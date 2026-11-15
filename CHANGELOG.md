@@ -5,7 +5,19 @@
 
 ## [Unreleased]
 
-- 暂无。
+### 安全：MCP 摘除落盘型 CLI 工具（v1.10.62）
+
+- **`bio_align` / `bio_samtools` / `bio_variant` effect 修正为 `WRITE`**（冻结规则 5 违例，同
+  v1.4.29 的 `bio_generate_report`）：三者向调用方指定的 `output`/`output_bam` 落盘（无根目录
+  约束），并把原样 `extra_args` 拼进 bwa/minimap2/samtools/bcftools 命令行（可注入 `-o`/`-d`
+  另写任意路径）。此前误标 `COMPUTE`，在 local-trusted/debug（D3+）Profile 下经 MCP 直接暴露，
+  绕过 `bacmap_create_plan` 的人工确认；内置对话（`agent/llm/chat.py`）的工具面同样按 effect
+  过滤，因此三者一并退出对话可调用面。改标后注册表写类工具 4→7、读/算 23→20，
+  `docs/reference/tools` 与 README 双语同步。
+- 未做（后续可单独立项）：把 output 限死在 `BACMAP_HOME` 下、拒绝 `extra_args` 中的
+  `-o/-O/-d/--output`。三者已是 WRITE，MCP 与对话面均不可达，攻击路径已关闭。
+- 测试：新增 local-trusted（D4）Profile 下 `exposed_specs`/`build_server` 不再列出三者的回归
+  测试，基线 2567 → 2568。
 
 ## [0.1.10] - 2026-11-30
 
@@ -24,7 +36,7 @@
 
 ### 安装
 
-- **新增 `bacmap update`（v1.10.72，只跟随发布 tag）**：一条命令完成「代码 + 依赖 + 数据库
+- **新增 `bacmap update`（v1.10.61，只跟随发布 tag）**：一条命令完成「代码 + 依赖 + 数据库
   schema」升级，**只认发布 tag**（`v*`，按语义版本倒序取最新），不跟踪分支 HEAD——`main`
   上未发布的提交不会被装到生产；本地 HEAD 已超过最新 tag（开发分支）时不切换、只提示；
   `--list` 列可用发布、`--tag vX.Y.Z` 装指定发布（降级给警告，schema 降级仍拒绝）、
