@@ -80,8 +80,7 @@ def exposed_specs(profile: ProfileSpec) -> list[Any]:
     return [
         spec
         for spec in tool_registry.list_specs()
-        if spec.effect in (Effect.READ, Effect.COMPUTE)
-        and profile.allows(spec.output_data_class)
+        if spec.effect in (Effect.READ, Effect.COMPUTE) and profile.allows(spec.output_data_class)
     ]
 
 
@@ -95,16 +94,10 @@ def build_server(engine: Any = None, profile: ProfileSpec | None = None) -> MCPS
     测试 monkeypatch DEFAULT_PROFILE 不生效——D4/D1 裁剪随环境漂移）。
     """
     if profile is None:
-        profile = (
-            DEFAULT_PROFILE
-            if DEFAULT_PROFILE is not _BOOT_PROFILE
-            else _default_profile()
-        )
+        profile = DEFAULT_PROFILE if DEFAULT_PROFILE is not _BOOT_PROFILE else _default_profile()
     server = MCPServer(
         name="bacmap",
-        instructions=external_operating_rules(
-            profile.profile.value, profile.max_data_class.name
-        ),
+        instructions=external_operating_rules(profile.profile.value, profile.max_data_class.name),
     )
 
     for spec in exposed_specs(profile):
@@ -124,10 +117,9 @@ def build_server(engine: Any = None, profile: ProfileSpec | None = None) -> MCPS
 
     _register_capabilities(server, profile)
     _register_gaxis_upstream(server, profile)
+    _register_amr_figure(server, profile)
     _register_role_prompts(server)
-    _register_skill_resources(
-        server, Path(engine.home) if engine is not None else None
-    )
+    _register_skill_resources(server, Path(engine.home) if engine is not None else None)
 
     return server
 
@@ -158,6 +150,22 @@ def _register_gaxis_upstream(server: MCPServer, profile: ProfileSpec) -> None:
     )
 
 
+def _register_amr_figure(server: MCPServer, profile: ProfileSpec) -> None:
+    """One-call AMR figure tool: bacmap run -> exported table -> gaxis recipe."""
+    try:
+        from bacmap.interfaces.mcp.upstream.amr_figure import register
+    except ImportError as exc:
+        logger.info("gaxis amr figure skipped (%s)", exc)
+        return
+    try:
+        names = register(server, profile)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gaxis amr figure not registered: %s", exc)
+        return
+    if names:
+        logger.info("gaxis amr figure: %s", ", ".join(names))
+
+
 def _register_role_prompts(server: MCPServer) -> None:
     """角色说明书经 MCP prompts 暴露（ADR-12：外部助手获得领域指导）。
 
@@ -167,6 +175,7 @@ def _register_role_prompts(server: MCPServer) -> None:
     from bacmap.agent import roledef
 
     for role in roledef.list_roles():
+
         def _prompt(role_name: str = role) -> str:
             return roledef.build_system_prompt(role_name, audience="external")
 
@@ -182,15 +191,12 @@ def _register_role_prompts(server: MCPServer) -> None:
         )(_prompt)
 
 
-def _register_legacy_tool(
-    server: MCPServer, spec: Any, model: type, profile: ProfileSpec
-) -> None:
+def _register_legacy_tool(server: MCPServer, spec: Any, model: type, profile: ProfileSpec) -> None:
     def _fn(params: Any) -> str:
         # 调用层二次校验（防御纵深）：发现层已按 Profile 过滤，此处再拒一次。
         if not profile.allows(spec.output_data_class):
             return json.dumps(
-                {"error": f"{spec.name} exceeds profile data class "
-                          f"{profile.max_data_class.name}"},
+                {"error": f"{spec.name} exceeds profile data class {profile.max_data_class.name}"},
                 ensure_ascii=False,
             )
         raw = spec.legacy_handler(params.model_dump(exclude_none=True))
@@ -234,8 +240,10 @@ def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
         # 参数，经内建智能体或 Web 提交；此处暴露会退化为空任务）。
         if tt not in (TaskType.ANALYZE, TaskType.CURATE):
             return json.dumps(
-                {"error": f"task_type {tt.value!r} is not submittable via MCP "
-                          f"(use analyze or curate)"},
+                {
+                    "error": f"task_type {tt.value!r} is not submittable via MCP "
+                    f"(use analyze or curate)"
+                },
                 ensure_ascii=False,
             )
         if samples:
@@ -244,9 +252,7 @@ def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
 
             bad = [s for s in samples if not _validate_sample_id(s)]
             if bad:
-                return json.dumps(
-                    {"error": f"invalid sample id(s): {bad!r}"}, ensure_ascii=False
-                )
+                return json.dumps({"error": f"invalid sample id(s): {bad!r}"}, ensure_ascii=False)
         params: dict[str, Any] = {}
         if samples:
             params["samples"] = samples
@@ -334,9 +340,7 @@ def _register_plan_tools(server: MCPServer, engine: Any, actor: str) -> None:  #
             "parameters (including the script/draft) before confirming."
         ),
     )
-    def create_plan(
-        tasks: list[PlannableTask], rationale: str = "", callback_url: str = ""
-    ) -> str:
+    def create_plan(tasks: list[PlannableTask], rationale: str = "", callback_url: str = "") -> str:
         from bacmap.tasks.notifications import register_watch, validate_callback_url
 
         if callback_url:
@@ -422,7 +426,12 @@ def _register_capabilities(server: MCPServer, profile: ProfileSpec) -> None:
                 "profile": profile.profile.value,
                 "max_data_class": profile.max_data_class.name,
                 "plannable_task_types": [
-                    "analyze", "reanalyze", "curate", "mine", "write", "research"
+                    "analyze",
+                    "reanalyze",
+                    "curate",
+                    "mine",
+                    "write",
+                    "research",
                 ],
                 "recommended_write_path": (
                     "bacmap_create_plan -> user confirms in bacmap CLI/Web -> "
@@ -542,17 +551,11 @@ def _register_record_tool(server: MCPServer, engine: Any, profile: ProfileSpec) 
         try:
             parse_record(payload)
         except ValueError as exc:
-            return json.dumps(
-                {"code": "validation_error", "error": str(exc)}, ensure_ascii=False
-            )
+            return json.dumps({"code": "validation_error", "error": str(exc)}, ensure_ascii=False)
         try:
-            tid = engine.submit(
-                TaskType.RECORD, payload, f"{profile.actor} (record_data)"
-            )
+            tid = engine.submit(TaskType.RECORD, payload, f"{profile.actor} (record_data)")
         except ValueError as exc:
-            return json.dumps(
-                {"code": "validation_error", "error": str(exc)}, ensure_ascii=False
-            )
+            return json.dumps({"code": "validation_error", "error": str(exc)}, ensure_ascii=False)
         return json.dumps(
             {"task_id": tid, "kind": payload["kind"], "state": "running"},
             ensure_ascii=False,
@@ -715,6 +718,7 @@ def _register_database_tool(server: MCPServer, engine: Any, profile: ProfileSpec
         }
         return json.dumps(payload, ensure_ascii=False)
 
+
 def _register_task_control_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
     from bacmap.tasks.spec import TaskId
 
@@ -761,7 +765,6 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             out["run_id"] = result.get("run_id")
             out.update(_gate_summary(result, profile))
         return json.dumps(out, ensure_ascii=False)
-
 
     @server.tool(
         name="bacmap_task_watch",
@@ -820,9 +823,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             _time.sleep(1)
         if items:
             cursor = int(items[-1]["seq"])
-        return json.dumps(
-            {"notifications": items, "cursor": cursor}, ensure_ascii=False
-        )
+        return json.dumps({"notifications": items, "cursor": cursor}, ensure_ascii=False)
 
 
 def _register_dag_tools(server: MCPServer, engine: Any) -> None:
@@ -864,8 +865,7 @@ def _register_dag_tools(server: MCPServer, engine: Any) -> None:
                     "error": "planner_unavailable",
                     "message": str(exc),
                     "hint": (
-                        "add `planner = <endpoint>` under [llm.routing] in "
-                        f"{config_path(home)}"
+                        f"add `planner = <endpoint>` under [llm.routing] in {config_path(home)}"
                     ),
                 },
                 ensure_ascii=False,
@@ -977,9 +977,7 @@ def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpe
         from bacmap.research import recipes
 
         items = recipes.list_recipes(executable_only=executable_only)
-        return json.dumps(
-            [recipe.model_dump(mode="json") for recipe in items], ensure_ascii=False
-        )
+        return json.dumps([recipe.model_dump(mode="json") for recipe in items], ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_power",
@@ -1038,9 +1036,7 @@ def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpe
             checklist = reporting.checklist_for_study(_Path(engine.home), study_id)
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        return json.dumps(
-            checklist.model_dump(mode="json", by_alias=True), ensure_ascii=False
-        )
+        return json.dumps(checklist.model_dump(mode="json", by_alias=True), ensure_ascii=False)
 
     _register_dag_tools(server, engine)
 
@@ -1069,9 +1065,7 @@ def _register_evidence_tools(server: MCPServer, engine: Any, service: Any) -> No
             drafts = service.list_drafts(session_id)
         except ResearchError as exc:
             return json.dumps({"error": exc.message}, ensure_ascii=False)
-        return json.dumps(
-            [draft.model_dump(mode="json") for draft in drafts], ensure_ascii=False
-        )
+        return json.dumps([draft.model_dump(mode="json") for draft in drafts], ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_evidence",
@@ -1085,9 +1079,7 @@ def _register_evidence_tools(server: MCPServer, engine: Any, service: Any) -> No
 
         with ResearchObjectStore(_Path(engine.home)) as store:
             edges = store.list_edges_for_id(identifier)
-        return json.dumps(
-            [edge.model_dump(mode="json") for edge in edges], ensure_ascii=False
-        )
+        return json.dumps([edge.model_dump(mode="json") for edge in edges], ensure_ascii=False)
 
 
 def _register_request_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
@@ -1125,9 +1117,7 @@ def _register_request_tools(server: MCPServer, engine: Any, profile: ProfileSpec
             "figure": "figure",
         }
         if analysis not in analyses:
-            return json.dumps(
-                {"error": f"unknown analysis: {analysis!r}"}, ensure_ascii=False
-            )
+            return json.dumps({"error": f"unknown analysis: {analysis!r}"}, ensure_ascii=False)
         try:
             request_obj = ResearchRequestService(_Path(engine.home)).propose_request(
                 question,
@@ -1144,9 +1134,7 @@ def _register_request_tools(server: MCPServer, engine: Any, profile: ProfileSpec
             )
         except (ValueError, ResearchError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        return json.dumps(
-            request_obj.model_dump(mode="json"), ensure_ascii=False
-        )
+        return json.dumps(request_obj.model_dump(mode="json"), ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_requests",
@@ -1164,9 +1152,7 @@ def _register_request_tools(server: MCPServer, engine: Any, profile: ProfileSpec
             )
         except (ValueError, ResearchError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        return json.dumps(
-            [item.model_dump(mode="json") for item in items], ensure_ascii=False
-        )
+        return json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False)
 
 
 def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
@@ -1189,9 +1175,7 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
             )
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        return json.dumps(
-            [item.model_dump(mode="json") for item in items], ensure_ascii=False
-        )
+        return json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_analysis",
@@ -1240,18 +1224,14 @@ def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
             "it before rendering XML. D3; local-trusted only."
         ),
     )
-    def research_phylo_plan(
-        alignment: str, goal: str = "bayesian", dates_file: str = ""
-    ) -> str:
+    def research_phylo_plan(alignment: str, goal: str = "bayesian", dates_file: str = "") -> str:
         from bacmap.research import phylo
 
         if goal not in {"ml", "bayesian"}:
             return json.dumps({"error": f"unknown goal: {goal!r}"}, ensure_ascii=False)
         try:
             profile_obj = phylo.profile_alignment(alignment, dates=dates_file or None)
-            plan = phylo.recommend_plan(
-                profile_obj, "ml" if goal == "ml" else "bayesian"
-            )
+            plan = phylo.recommend_plan(profile_obj, "ml" if goal == "ml" else "bayesian")
         except phylo.PhyloError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps(
@@ -1270,15 +1250,11 @@ def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
             "p-values and diagnostics. D3; local-trusted only. Deterministic, read-only."
         ),
     )
-    def research_logistic(
-        data_path: str, outcome: str, predictors: list[str]
-    ) -> str:
+    def research_logistic(data_path: str, outcome: str, predictors: list[str]) -> str:
         from bacmap.research import regression
 
         try:
-            rows, outcomes, dropped = regression.load_table(
-                data_path, outcome, predictors
-            )
+            rows, outcomes, dropped = regression.load_table(data_path, outcome, predictors)
             result = regression.fit_logistic(rows, outcomes, predictors)
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)

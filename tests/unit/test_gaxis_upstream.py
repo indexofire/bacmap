@@ -43,10 +43,11 @@ def test_local_trusted_profile_exposes_every_gaxis_tool(
 ) -> None:
     monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
     names = _chart_tools(DataClass.D4)
-    assert len(names) == 12
+    assert len(names) == 13
     assert "bacmap_chart_render_chart_from_data" in names
     assert "bacmap_chart_list_figure_recipes" in names
     assert "bacmap_chart_render_figure_recipe" in names
+    assert "bacmap_chart_amr_summary" in names
 
 
 def test_registration_is_fail_open_for_a_broken_upstream(
