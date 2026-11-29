@@ -24,11 +24,29 @@ def test_version_prints_and_exits(
     assert out.strip().split()[-1].count(".") >= 2  # 形如 0.1.8
 
 
-def test_missing_subcommand_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["bacmap"])
+@pytest.mark.parametrize("argv", [["bacmap"], ["bacmap", "task"]])
+def test_missing_subcommand_prints_help(
+    argv: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """不带子命令等价于该层 -h：打印帮助并正常退出（不报 usage 错）。"""
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    captured = capsys.readouterr()
+    assert captured.out.startswith("usage: ")
+    assert captured.err == ""
+
+
+def test_unknown_subcommand_still_rejected(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """未知子命令仍走 argparse 报错（退出 2），帮助默认值不吞错。"""
+    monkeypatch.setattr(sys, "argv", ["bacmap", "task", "nope"])
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
 
 
 def test_mcp_help_lists_flags(
@@ -175,11 +193,14 @@ def test_interface_commands_live_under_start(monkeypatch):
         assert exc.value.code == 2
 
 
-def test_start_without_target_rejected(monkeypatch):
+def test_start_without_target_prints_help(monkeypatch, capsys):
+    """`bacmap start` 不带目标：打印该层帮助（等价 -h），不报错。"""
     monkeypatch.setattr(sys, "argv", ["bacmap", "start"])
-    with pytest.raises(SystemExit) as exc:
-        main()
-    assert exc.value.code == 2
+    main()
+    captured = capsys.readouterr()
+    assert captured.out.startswith("usage: bacmap start")
+    assert "{mcp,web,tui,console}" in captured.out
+    assert captured.err == ""
 
 
 def test_start_help_lists_interfaces(monkeypatch, capsys):

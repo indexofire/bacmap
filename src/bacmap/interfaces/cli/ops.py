@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 _DB_NAMES = (
@@ -505,7 +506,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "运维：doctor / backup / restore / results / events",
         ),
     )
-    ops_sub = ops.add_subparsers(dest="ops_command", required=True)
+    ops_sub = add_subcommands(ops, dest="ops_command")
 
     o_doctor = ops_sub.add_parser(
         "doctor", help=T("read-only health check", "只读体检"),
@@ -600,7 +601,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "结果目录维护（P2：run 级布局）",
         ),
     )
-    rs = res.add_subparsers(dest="results_command", required=True)
+    rs = add_subcommands(res, dest="results_command")
     rm = rs.add_parser(
         "migrate",
         help=T(
@@ -643,7 +644,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     rr.set_defaults(func=results_reindex)
 
     e = sub.add_parser("events", help=T("domain events maintenance", "领域事件维护"))
-    es = e.add_subparsers(dest="events_command", required=True)
+    es = add_subcommands(e, dest="events_command")
     p = es.add_parser(
         "prune",
         help=T(

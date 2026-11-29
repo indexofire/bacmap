@@ -11,6 +11,11 @@ The `bacmap` executable has two kinds of top-level entries:
 
 `--version` prints the program version.
 
+Running a command group without its sub-command (`bacmap`, `bacmap task`, `bacmap start` …)
+behaves like adding `-h` at that level: it prints that level's help and exits `0`, so the next
+step is always visible. Genuinely wrong input (an unknown sub-command, a missing required
+option) still exits `2` with an argparse error on stderr.
+
 | Common flag | Meaning |
 |---|---|
 | `--home DIR` | override `BACMAP_HOME` for this command |

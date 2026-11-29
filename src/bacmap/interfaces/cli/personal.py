@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.store.personal import create_personal, personal_status
 
@@ -87,7 +88,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "个人模式访问密钥（单用户工作站）",
         ),
     )
-    p_sub = p.add_subparsers(dest="personal_command", required=True)
+    p_sub = add_subcommands(p, dest="personal_command")
 
     p_init = p_sub.add_parser(
         "init",

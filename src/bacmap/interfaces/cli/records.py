@@ -11,6 +11,7 @@ import argparse
 import json
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -107,7 +108,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "记录元数据/化验/文献知识库（经任务层，v1.7）",
         ),
     )
-    rec = p.add_subparsers(dest="record_command", required=True)
+    rec = add_subcommands(p, dest="record_command")
 
     m = rec.add_parser(
         "metadata", help=T("add or update isolate metadata", "录入/更新菌株元数据")

@@ -6,6 +6,7 @@ import argparse
 import json
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -198,7 +199,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "运行记录查询与产物清理（ADR-18 证据链）",
         ),
     )
-    r = p.add_subparsers(dest="run_command", required=True)
+    r = add_subcommands(p, dest="run_command")
     ls = r.add_parser("list", aliases=["ls"], help=T("recent run records", "最近运行记录"))
     ls.add_argument("--limit", type=int, default=20)
     add_home(ls)
@@ -269,7 +270,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     cmp_.set_defaults(func=run_compare)
 
     g = sub.add_parser("gom", help=T("read-only queries on GOM objects", "GOM 对象只读查询"))
-    gs = g.add_subparsers(dest="gom_command", required=True)
+    gs = add_subcommands(g, dest="gom_command")
     gl = gs.add_parser(
         "list", aliases=["ls"], help=T("list objects at their latest versions", "最新版本对象列表")
     )

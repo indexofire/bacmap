@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.store.users import Role, UserService
 
@@ -155,7 +156,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         help=T("manage local accounts (admin shell command)",
                 "管理本地账号（本机管理员命令）"),
     )
-    p_sub = p.add_subparsers(dest="user_command", required=True)
+    p_sub = add_subcommands(p, dest="user_command")
 
     p_ls = p_sub.add_parser("list", aliases=["ls"], help=T("list users", "列出用户"))
     add_home(p_ls)
@@ -198,7 +199,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p_passwd.set_defaults(func=run_passwd)
 
     p_token = p_sub.add_parser("token", help=T("manage personal API tokens", "管理个人 API 令牌"))
-    t_sub = p_token.add_subparsers(dest="token_command", required=True)
+    t_sub = add_subcommands(p_token, dest="token_command")
     for name, help_text in (("create", T("create a token", "创建令牌")),
                             ("list", T("list tokens", "列出令牌"))):
         t = t_sub.add_parser(name, help=help_text)

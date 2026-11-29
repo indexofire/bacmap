@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -276,7 +277,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "样本实体：列表/详情/导入/关联/同名回填/删除",
         ),
     )
-    s = p.add_subparsers(dest="specimen_command", required=True)
+    s = add_subcommands(p, dest="specimen_command")
 
     ls = s.add_parser("list", aliases=["ls"], help=T("list specimens", "列出样本"))
     add_home(ls)

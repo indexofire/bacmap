@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.store.import_jobs import ImportJobService
 
@@ -91,7 +92,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "imports",
         help=T("list or prune import proposals", "列出或清理导入/修改提案"),
     )
-    p_sub = p.add_subparsers(dest="imports_command", required=True)
+    p_sub = add_subcommands(p, dest="imports_command")
 
     p_list = p_sub.add_parser("list", aliases=["ls"], help=T("list proposals", "列出提案"))
     add_home(p_list)

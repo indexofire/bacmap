@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -116,7 +117,7 @@ def config_path_cmd(args: argparse.Namespace) -> None:
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p = sub.add_parser("config", help=T("config template and paths", "配置模板与路径"))
-    s = p.add_subparsers(dest="config_command", required=True)
+    s = add_subcommands(p, dest="config_command")
 
     init = s.add_parser(
         "init",

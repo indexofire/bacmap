@@ -35,6 +35,7 @@ from typing import Any
 from bacmap.config import BACMAP_HOME
 from bacmap.core.tool_selection import SelectionError
 from bacmap.interfaces.cli import selection as selection_cli
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -905,9 +906,9 @@ def _add_start_parsers(sub: Any) -> None:
             "启动长驻界面：mcp | web | tui | console",
         ),
     )
-    start_sub = p_start.add_subparsers(
+    start_sub = add_subcommands(
+        p_start,
         dest="start_target",
-        required=True,
         metavar="{mcp,web,tui,console}",
     )
 
@@ -1092,9 +1093,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"bacmap {pkg_version('bacmap')}",
     )
-    sub = parser.add_subparsers(
+    sub = add_subcommands(
+        parser,
         dest="command",
-        required=True,
         metavar=_COMMAND_METAVAR,
     )
 
@@ -1107,7 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ov.set_defaults(func=_run_overview)
 
     p_task = sub.add_parser("task", help=T("task queries and write operations", "任务查询与写操作"))
-    task_sub = p_task.add_subparsers(dest="task_command", required=True)
+    task_sub = add_subcommands(p_task, dest="task_command")
 
     t_ls = task_sub.add_parser("list", aliases=["ls"], help=T("list recent tasks", "列出最近任务"))
     _add_home(t_ls)
@@ -1264,7 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_quickwin_parser(sub, _add_home, _add_json)
 
     p_sample = sub.add_parser("sample", help=T("sample queries", "样本查询"))
-    sample_sub = p_sample.add_subparsers(dest="sample_command", required=True)
+    sample_sub = add_subcommands(p_sample, dest="sample_command")
     s_ls = sample_sub.add_parser("ls", help=T("list completed samples", "列出已完成样本"))
     s_ls.add_argument("--limit", type=int, default=0, help=T("0=all", "0=全部"))
     s_ls.add_argument("--offset", type=int, default=0, help=T("skip N rows", "跳过 N 行"))
@@ -1278,7 +1279,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_show.set_defaults(func=_run_sample_show)
 
     def _add_selection_commands(parent: Any, *, default_tool: str, dest: str) -> None:
-        subparsers = parent.add_subparsers(dest=dest, required=True)
+        subparsers = add_subcommands(parent, dest=dest)
 
         d_path = subparsers.add_parser(
             "path", help=T("show the resolved selection path", "显示工具选择解析路径")

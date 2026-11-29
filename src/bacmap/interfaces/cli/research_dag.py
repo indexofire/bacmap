@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.research.dag import DagValidationError, ResearchDag
 
@@ -411,7 +412,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "研究编排 DAG（P1：线性 + 检查点）",
         ),
     )
-    s = p.add_subparsers(dest="dag_command", required=True)
+    s = add_subcommands(p, dest="dag_command")
 
     cat = s.add_parser("catalog", help=T("List registered operators", "列出已注册算子"))
     add_json(cat)

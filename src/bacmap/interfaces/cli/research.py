@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.research import phylo, recipes, regression, reporting
 from bacmap.research.analyses import ResearchAnalysisService
@@ -1119,7 +1120,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p = sub.add_parser(
         "research", help=T("Research Workbench (P1 thin path)", "Research Workbench（P1 薄链路）")
     )
-    s = p.add_subparsers(dest="research_command", required=True)
+    s = add_subcommands(p, dest="research_command")
 
     ls = s.add_parser("list", aliases=["ls"], help=T("List research sessions", "列出研究会话"))
     ls.add_argument("--limit", type=int, default=50)
@@ -1176,7 +1177,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "Publication figure contract (spec/attach)", "发表级图片契约（spec/attach）"
         ),
     )
-    fig_sub = fig.add_subparsers(dest="figure_command", required=True)
+    fig_sub = add_subcommands(fig, dest="figure_command")
     fig_runtimes = fig_sub.add_parser(
         "runtimes", help=T("check recipe runtimes (R/Python/container)", "检查 recipe 运行时")
     )
@@ -1319,7 +1320,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "系统发育规划（profile/plan/XML）",
         ),
     )
-    phylo_sub = phylo_p.add_subparsers(dest="phylo_command", required=True)
+    phylo_sub = add_subcommands(phylo_p, dest="phylo_command")
     phylo_prof = phylo_sub.add_parser(
         "profile", help=T("summarise an alignment", "统计比对特征")
     )
@@ -1370,7 +1371,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     stats = s.add_parser(
         "stats", help=T("Deterministic statistics", "确定性统计")
     )
-    stats_sub = stats.add_subparsers(dest="stats_command", required=True)
+    stats_sub = add_subcommands(stats, dest="stats_command")
     logistic = stats_sub.add_parser(
         "logistic", help=T("multivariable logistic regression", "多变量 logistic 回归")
     )
@@ -1438,7 +1439,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "高级统计（ADR-22：渲染/审阅容器脚本）",
         ),
     )
-    adv_sub = adv.add_subparsers(dest="advstats_command", required=False)
+    adv_sub = add_subcommands(adv, dest="advstats_command")
     adv_render = adv_sub.add_parser(
         "render",
         help=T("render the deterministic R script for review", "渲染确定性 R 脚本供审阅"),
@@ -1480,7 +1481,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     request_p = s.add_parser(
         "request", help=T("Research request inbox", "研究请求收件箱")
     )
-    request_sub = request_p.add_subparsers(dest="request_command", required=True)
+    request_sub = add_subcommands(request_p, dest="request_command")
     req_create = request_sub.add_parser(
         "create", help=T("propose a research request", "提交研究请求草案")
     )
@@ -1533,7 +1534,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     analysis = s.add_parser(
         "analysis", help=T("persisted analysis results", "持久化分析结果")
     )
-    analysis_sub = analysis.add_subparsers(dest="analysis_command", required=True)
+    analysis_sub = add_subcommands(analysis, dest="analysis_command")
     ana_save = analysis_sub.add_parser(
         "save", help=T("save a result to a Study", "保存结果到 Study")
     )
@@ -1570,7 +1571,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     evidence.set_defaults(func=run_evidence)
 
     study = s.add_parser("study", help=T("Study object", "Study 对象"))
-    study_sub = study.add_subparsers(dest="study_command", required=True)
+    study_sub = add_subcommands(study, dest="study_command")
     st_c = study_sub.add_parser("create", help=T("Create a Study", "创建 Study"))
     st_c.add_argument("--question", required=True)
     st_c.add_argument("--pathogen", default="")
@@ -1591,7 +1592,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     st_s.set_defaults(func=run_study_show)
 
     cohort = s.add_parser("cohort", help=T("Cohort object", "Cohort 对象"))
-    cohort_sub = cohort.add_subparsers(dest="cohort_command", required=True)
+    cohort_sub = add_subcommands(cohort, dest="cohort_command")
     co_c = cohort_sub.add_parser("create", help=T("Create a Cohort", "创建 Cohort"))
     co_c.add_argument("--study", dest="study_id", required=True)
     co_c.add_argument("--name", default="")
@@ -1630,7 +1631,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     co_ls.set_defaults(func=run_cohort_ls)
 
     plan = s.add_parser("plan", help=T("AnalysisPlan object", "AnalysisPlan 对象"))
-    plan_sub = plan.add_subparsers(dest="plan_command", required=True)
+    plan_sub = add_subcommands(plan, dest="plan_command")
     pl_c = plan_sub.add_parser(
         "create", help=T("Create a plan (requires a frozen Cohort)", "创建计划（需已冻结 Cohort）")
     )
@@ -1657,7 +1658,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     pl_r.set_defaults(func=run_plan_run)
 
     claim = s.add_parser("claim", help=T("Claim object", "Claim 对象"))
-    claim_sub = claim.add_subparsers(dest="claim_command", required=True)
+    claim_sub = add_subcommands(claim, dest="claim_command")
     cl_c = claim_sub.add_parser("create", help=T("Create a Claim draft", "创建 Claim 草案"))
     cl_c.add_argument("--study", dest="study_id", required=True)
     cl_c.add_argument("--type", dest="claim_type", required=True,
@@ -1686,7 +1687,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     cl_ls.set_defaults(func=run_claim_ls)
 
     experiment = s.add_parser("experiment", help=T("Experiment ledger", "Experiment 账本"))
-    exp_sub = experiment.add_subparsers(dest="experiment_command", required=True)
+    exp_sub = add_subcommands(experiment, dest="experiment_command")
     ex_r = exp_sub.add_parser("record", help=T("Record an actual run", "记录一次实际执行"))
     ex_r.add_argument("--plan", dest="plan_id", required=True)
     ex_r.add_argument("--status", required=True,

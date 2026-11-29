@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 from bacmap.agent import harnesses, roledef
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -100,7 +101,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "为用户自选的 agent harness 安装/检查指导文件",
         ),
     )
-    s = p.add_subparsers(dest="agent_command", required=True)
+    s = add_subcommands(p, dest="agent_command")
 
     ls = s.add_parser("list", help=T("list supported harnesses", "列出支持的 harness"))
     add_json(ls)

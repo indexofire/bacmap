@@ -15,6 +15,7 @@ from typing import Any
 
 from bacmap.application.errors import ApplicationError
 from bacmap.application.plans import PlanRecord, PlanService
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -182,7 +183,7 @@ def add_parser(
             "分析计划：查看 / 确认提交 / 拒绝（v1.5）",
         ),
     )
-    plan_sub = p_plan.add_subparsers(dest="plan_command", required=True)
+    plan_sub = add_subcommands(p_plan, dest="plan_command")
 
     ls = plan_sub.add_parser(
         "list",

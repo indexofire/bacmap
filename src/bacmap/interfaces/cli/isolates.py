@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -69,7 +70,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p = sub.add_parser(
         "isolate", help=T("isolate entities and passage lineage (I3)", "菌株实体与传代谱系（I3）")
     )
-    s = p.add_subparsers(dest="isolate_command", required=True)
+    s = add_subcommands(p, dest="isolate_command")
     ls = s.add_parser(
         "list", aliases=["ls"], help=T("list registered isolates", "列出已登记 isolate")
     )

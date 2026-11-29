@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 
 
@@ -263,7 +264,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "species",
         help=T("species code registry (list/resolve)", "物种码注册表（list/resolve）"),
     )
-    species_sub = p_species.add_subparsers(dest="species_command", required=True)
+    species_sub = add_subcommands(p_species, dest="species_command")
     sp_ls = species_sub.add_parser(
         "list", aliases=["ls"], help=T("list all species codes", "列出全部物种码"),
     )
@@ -278,7 +279,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "reference",
         help=T("reference genome management", "参考基因组管理"),
     )
-    ref_sub = p_ref.add_subparsers(dest="reference_command", required=True)
+    ref_sub = add_subcommands(p_ref, dest="reference_command")
     ref_ls = ref_sub.add_parser("list", aliases=["ls"], help=T("list reference genomes", "列出参考基因组"))
     add_home(ref_ls)
     add_json(ref_ls)
@@ -288,7 +289,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "database",
         help=T("database/reference preflight (no download)", "数据库/参考基因组预检（不下载）"),
     )
-    database_sub = p_database.add_subparsers(dest="database_command", required=True)
+    database_sub = add_subcommands(p_database, dest="database_command")
     db_status = database_sub.add_parser(
         "status", help=T("check required resources for an analyze run", "检查 analyze 所需资源")
     )
