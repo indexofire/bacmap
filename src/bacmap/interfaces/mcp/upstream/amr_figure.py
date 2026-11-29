@@ -62,6 +62,25 @@ def _export_metadata(run_dir: Path, out_dir: Path) -> Path | None:
     return path
 
 
+def _choose_tree_recipe(metadata: Path) -> str:
+    """Pick the richest annotation the run actually has: source > ST > species."""
+    with metadata.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    for column, recipe in (
+        ("source", "amr-tree-source-summary"),
+        ("st", "amr-tree-st-summary"),
+    ):
+        values = {
+            value.strip()
+            for row in rows
+            if (value := (row.get(column) or "").strip())
+            and value.upper() not in {"NA", "N/A", "-", "UNKNOWN"}
+        }
+        if len(values) > 1:
+            return recipe
+    return "amr-tree-metadata-summary"
+
+
 def _convert_tree(tree: Path, out_dir: Path, metadata: Path | None = None) -> Path:
     binary = shutil.which("gaxis")
     if not binary:
@@ -145,7 +164,7 @@ async def _render(args: dict[str, Any]) -> str:
             except (OSError, RuntimeError) as exc:
                 return json.dumps({"error": f"tree conversion failed: {exc}"})
             inputs["tree_edges"] = str(converted)
-            recipe_id = "amr-tree-metadata-summary" if metadata else "amr-sample-tree-summary"
+            recipe_id = _choose_tree_recipe(metadata) if metadata else "amr-sample-tree-summary"
     try:
         async with GaxisClient(url, token=token, timeout_s=900) as client:
             result = await client.render_figure_recipe(

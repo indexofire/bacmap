@@ -59,3 +59,24 @@ def test_registration_is_fail_open_for_a_broken_upstream(
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert "bacmap_capabilities" in names or "bacmap_create_plan" in names
     assert any(name.startswith("bacmap_chart_") for name in names)
+
+
+def test_tree_recipe_follows_metadata_variation(tmp_path) -> None:
+    from bacmap.interfaces.mcp.upstream.amr_figure import _choose_tree_recipe
+
+    path = tmp_path / "metadata.csv"
+    path.write_text(
+        "sample,species,serotype,st\nA,Species,NA,ST1\nB,Species,NA,ST2\n",
+        encoding="utf-8",
+    )
+    assert _choose_tree_recipe(path) == "amr-tree-st-summary"
+    path.write_text(
+        "sample,species,source,st\nA,Species,human,ST1\nB,Species,swine,ST1\n",
+        encoding="utf-8",
+    )
+    assert _choose_tree_recipe(path) == "amr-tree-source-summary"
+    path.write_text(
+        "sample,species,serotype,st\nA,Species,NA,NA\nB,Species,NA,NA\n",
+        encoding="utf-8",
+    )
+    assert _choose_tree_recipe(path) == "amr-tree-metadata-summary"
