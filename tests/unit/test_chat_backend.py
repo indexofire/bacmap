@@ -85,7 +85,10 @@ class TestChatStore:
             after = store.get_session(session.session_id, "u1")
             assert after is not None and after.title == "x" * 60
             store.append_message(
-                session.session_id, "u1", role="assistant", content="answer",
+                session.session_id,
+                "u1",
+                role="assistant",
+                content="answer",
                 tool_calls=[{"id": "t1", "name": "bio_x"}],
                 cards=[{"kind": "bacmap.plan_card", "plan_id": "p1"}],
             )
@@ -196,7 +199,7 @@ class TestAgui:
         assert data == {"type": "RUN_STARTED", "timestamp": 123, "threadId": "t1", "runId": "r1"}
         sse = encode_sse(TextMessageContentEvent(message_id="m1", delta="hi"))
         assert sse.startswith("data: ") and sse.endswith("\n\n")
-        payload = json.loads(sse[len("data: "):])
+        payload = json.loads(sse[len("data: ") :])
         assert payload["type"] == "TEXT_MESSAGE_CONTENT"
         assert payload["messageId"] == "m1" and payload["delta"] == "hi"
 
@@ -287,9 +290,7 @@ class TestBuiltinBackend:
             store = ChatStore(home / "data" / "bacmap.sqlite")
             with store:
                 session = store.create_session(actor.user_id)
-            events = await _collect(
-                orch.stream_run(session.session_id, "你好", actor)
-            )
+            events = await _collect(orch.stream_run(session.session_id, "你好", actor))
             return session, events
 
         session, events = _run(go())
@@ -318,11 +319,7 @@ class TestBuiltinBackend:
             if has_return:
                 yield "没有任务"
             else:
-                yield {
-                    0: DeltaToolCall(
-                        name="bacmap_list_tasks", json_args='{"limit": 5}'
-                    )
-                }
+                yield {0: DeltaToolCall(name="bacmap_list_tasks", json_args='{"limit": 5}')}
 
         home = tmp_path / "home"
         home.mkdir()
@@ -383,10 +380,7 @@ class TestBuiltinBackend:
             return session, events
 
         session, events = _run(go())
-        cards = [
-            e for e in events
-            if e.type == "CUSTOM" and e.name == "bacmap.plan_card"
-        ]
+        cards = [e for e in events if e.type == "CUSTOM" and e.name == "bacmap.plan_card"]
         assert len(cards) == 1
         card = cards[0].value
         assert card["state"] == "awaiting_confirmation"
@@ -428,8 +422,12 @@ class TestBuiltinBackend:
         home = tmp_path / "home"
         home.mkdir()
         user_actor = _actor(
-            user_id="u_alice", username="alice", role="user",
-            can_read_all=False, can_confirm_plans=False, is_admin=False,
+            user_id="u_alice",
+            username="alice",
+            role="user",
+            can_read_all=False,
+            can_confirm_plans=False,
+            is_admin=False,
         )
         _, orch, actor = _backend(home, stream_fn, actor=user_actor)
 
@@ -442,9 +440,7 @@ class TestBuiltinBackend:
         events = _run(go())
         result = next(e for e in events if e.type == "TOOL_CALL_RESULT")
         assert "只能创建 analyze/reanalyze" in result.content
-        assert not [
-            e for e in events if e.type == "CUSTOM" and e.name == "bacmap.plan_card"
-        ]
+        assert not [e for e in events if e.type == "CUSTOM" and e.name == "bacmap.plan_card"]
 
     def test_data_class_filtering_cloud_d1(self, tmp_path):
         home = tmp_path / "home"
@@ -483,8 +479,12 @@ class TestBuiltinBackend:
         home.mkdir()
         backend, _, _ = _backend(home, _never_called)
         user_actor = _actor(
-            user_id="u_alice", username="alice", role="user",
-            can_read_all=False, can_confirm_plans=False, is_admin=False,
+            user_id="u_alice",
+            username="alice",
+            role="user",
+            can_read_all=False,
+            can_confirm_plans=False,
+            is_admin=False,
         )
         _, ceiling = backend.resolve_chat_endpoint()
         tools = backend._build_tools(_ctx(user_actor), ceiling, [])
@@ -510,8 +510,12 @@ class TestBuiltinBackend:
         engine = backend._engine
         engine.get_task = lambda tid: {"task_id": tid, "submitted_by": "bob"}
         user_actor = _actor(
-            user_id="u_alice", username="alice", role="user",
-            can_read_all=False, can_confirm_plans=False, is_admin=False,
+            user_id="u_alice",
+            username="alice",
+            role="user",
+            can_read_all=False,
+            can_confirm_plans=False,
+            is_admin=False,
         )
         _, ceiling = backend.resolve_chat_endpoint()
         tools = {t.name: t for t in backend._build_tools(_ctx(user_actor), ceiling, [])}
@@ -535,7 +539,10 @@ class TestBuiltinBackend:
         from pydantic_ai.models.function import FunctionModel
 
         backend = BuiltinChatBackend(
-            home, engine, empty, WebChatConfig().builtin,
+            home,
+            engine,
+            empty,
+            WebChatConfig().builtin,
             model_override=FunctionModel(stream_function=stream_fn),
         )
         actor = _actor()
@@ -556,3 +563,91 @@ def _run(coro):
     import asyncio
 
     return asyncio.run(coro)
+
+
+class TestGaxisChatTools:
+    """可选 gaxis 上游：未配置时不可见；D3 只对可信角色开放。"""
+
+    def test_absent_without_environment(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("BACMAP_GAXIS_URL", raising=False)
+        backend, _, actor = _backend(tmp_path / "home", _never_called)
+        _ep, ceiling = backend.resolve_chat_endpoint()
+        names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
+        assert not [name for name in names if name.startswith("bacmap_chart_")]
+
+    def test_d1_only_for_cloud_ceiling(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+        monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
+        backend, _, actor = _backend(
+            tmp_path / "home",
+            _never_called,
+            llm_config=_llm_config(location="cloud", cloud_max=DataClass.D1),
+        )
+        _ep, ceiling = backend.resolve_chat_endpoint()
+        names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
+        assert "bacmap_chart_health" in names
+        assert "bacmap_chart_list_figure_recipes" in names
+        assert "bacmap_chart_render_chart_from_data" not in names
+        assert "bacmap_chart_amr_summary" not in names
+
+    def test_local_admin_gets_d3_and_amr(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+        monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
+        backend, _, actor = _backend(tmp_path / "home", _never_called)
+        _ep, ceiling = backend.resolve_chat_endpoint()
+        names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
+        assert "bacmap_chart_render_chart_from_data" in names
+        assert "bacmap_chart_render_figure_recipe" in names
+        assert "bacmap_chart_amr_summary" in names
+        # 长任务走 plan/task，不阻塞聊天
+        assert "bacmap_chart_ingest_paper" not in names
+        assert "bacmap_chart_reproduce_chart_code" not in names
+
+    def test_regular_user_does_not_get_d3(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+        monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
+        backend, _, _ = _backend(tmp_path / "home", _never_called)
+        user = _actor(
+            user_id="u_alice",
+            username="alice",
+            role="user",
+            can_read_all=False,
+            can_confirm_plans=False,
+            is_admin=False,
+        )
+        _ep, ceiling = backend.resolve_chat_endpoint()
+        names = {t.name for t in backend._build_tools(_ctx(user), ceiling, [])}
+        assert "bacmap_chart_health" in names
+        assert "bacmap_chart_render_chart_from_data" not in names
+        assert "bacmap_chart_amr_summary" not in names
+
+    def test_amr_tool_hides_other_users_run(self, tmp_path, monkeypatch):
+        import asyncio
+        import types as _types
+
+        monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+        monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
+        backend, _, _ = _backend(tmp_path / "home", _never_called)
+        backend._engine.get_task = lambda tid: {
+            "task_id": tid,
+            "submitted_by": "bob",
+        }
+        monkeypatch.setattr(
+            "bacmap.store.runs.read_run",
+            lambda run_id, db: _types.SimpleNamespace(run_id=run_id, task_id="t1"),
+        )
+        from bacmap.agent.llm.chat import _GaxisChatTooling
+
+        user = _actor(
+            user_id="u_alice",
+            username="alice",
+            role="user",
+            can_read_all=False,
+            can_confirm_plans=False,
+            is_admin=False,
+        )
+        tooling = _GaxisChatTooling(tmp_path / "home", backend._engine, user, DataClass.D4)
+        tool = tooling._amr_tool()
+        assert tool is not None
+        out = asyncio.run(tool.function(run_id="r1"))
+        assert json.loads(out) == {"error": "run not found"}

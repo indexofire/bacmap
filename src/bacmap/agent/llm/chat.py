@@ -198,8 +198,7 @@ class _TaskTooling:
                 self.task_status,
                 name="bacmap_task_status",
                 description=(
-                    "查询任务状态（state: running/succeeded/failed/"
-                    "awaiting_approval/cancelled）。"
+                    "查询任务状态（state: running/succeeded/failed/awaiting_approval/cancelled）。"
                 ),
             )
         ]
@@ -319,9 +318,7 @@ class _PlanTooling:
 
         return self._run_guarded("create", _do)
 
-    def revise_plan(
-        self, plan_id: str, tasks: list[PlannableTask], rationale: str = ""
-    ) -> str:
+    def revise_plan(self, plan_id: str, tasks: list[PlannableTask], rationale: str = "") -> str:
         """修订未确认/已拒绝的计划（产生新版本，旧版本作废）。"""
         rejected = self._check_user_tasks(tasks)
         if rejected is not None:
@@ -353,6 +350,158 @@ class _PlanTooling:
             return _dump({"error": "plan not found"})
         self._emit(rec)
         return _dump(self._card(rec))
+
+
+class _GaxisChatTooling:
+    """把可选的 gaxis 上游工具接入 Web 对话（与 MCP 适配器同一套数据级别门控）。
+
+    gaxis 仍是独立进程；这里只做工具注册、JSON 调用和 run 归属校验，不 import 渲染器。
+    未设置 ``BACMAP_GAXIS_URL`` 时返回空列表，对话行为完全不变。
+
+    论文 ingest 和代码复现是长任务（网络/沙箱），不在同步聊天里直接开放；
+    它们应走 plan/task 审批，避免一轮对话被数分钟的任务阻塞。
+    """
+
+    _DEFERRED = frozenset({"ingest_paper", "reproduce_chart_code"})
+
+    def __init__(self, home: Path, engine: Any, actor: Any, ceiling: DataClass) -> None:
+        self._home = Path(home)
+        self._engine = engine
+        self._actor = actor
+        self._ceiling = ceiling
+        self._upstream: Any | None = None
+
+    def _build(self) -> Any:
+        if self._upstream is not None:
+            return self._upstream
+        from bacmap.interfaces.mcp.profiles import McpProfile, ProfileSpec
+        from bacmap.interfaces.mcp.upstream.gaxis import build_upstream
+
+        profile = ProfileSpec(
+            profile=(
+                McpProfile.LOCAL_TRUSTED if self._ceiling >= DataClass.D3 else McpProfile.CLOUD
+            ),
+            max_data_class=self._ceiling,
+            actor=self._actor.username,
+        )
+        self._upstream = build_upstream(profile)
+        return self._upstream
+
+    def _run_visible(self, run_id: str) -> bool:
+        """A normal user may only ask for a run from one of their own tasks."""
+        if self._actor.can_read_all:
+            return True
+        from bacmap.store.runs import read_run
+
+        try:
+            run = read_run(run_id, self._home / "runs.sqlite")
+        except Exception:
+            return False
+        if run is None or not run.task_id:
+            return False
+        try:
+            task = self._engine.get_task(run.task_id)
+        except Exception:
+            return False
+        return str(task.get("submitted_by", "")) == self._actor.username
+
+    def _amr_tool(self) -> Tool | None:
+        from bacmap.interfaces.mcp.upstream.amr_figure import _render
+
+        async def run(
+            run_id: str,
+            min_prevalence: float = 0.3,
+            min_support: int = 2,
+            tree_edges_path: str | None = None,
+            tree_annotation: str = "auto",
+            out_dir: str | None = None,
+        ) -> str:
+            if not self._run_visible(run_id):
+                return _dump({"error": "run not found"})
+            return await _render(
+                {
+                    "run_id": run_id,
+                    "min_prevalence": min_prevalence,
+                    "min_support": min_support,
+                    "tree_edges_path": tree_edges_path,
+                    "tree_annotation": tree_annotation,
+                    "out_dir": out_dir,
+                }
+            )
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "description": "bacmap results run id",
+                },
+                "min_prevalence": {
+                    "type": "number",
+                    "default": 0.3,
+                    "description": "drop genes below this sample prevalence",
+                },
+                "min_support": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "minimum co-occurrence support",
+                },
+                "tree_edges_path": {
+                    "type": "string",
+                    "description": "optional tree_edges.csv (otherwise auto-detect cgMLST)",
+                },
+                "tree_annotation": {
+                    "type": "string",
+                    "enum": ["auto", "source", "st", "species", "none"],
+                    "default": "auto",
+                    "description": "tree colour column for an auto-detected cgMLST tree",
+                },
+                "out_dir": {
+                    "type": "string",
+                    "description": "optional output root (defaults under BACMAP_HOME)",
+                },
+            },
+            "required": ["run_id"],
+        }
+        return Tool.from_schema(
+            run,
+            name="bacmap_chart_amr_summary",
+            description=(
+                "[gaxis/D3] Export AMR calls from a bacmap run and render the gaxis "
+                "AMR summary composite (network + tree + prevalence)."
+            ),
+            json_schema=schema,
+        )
+
+    def tools(self) -> list[Tool]:
+        upstream = self._build()
+        if upstream is None:
+            return []
+        tools: list[Tool] = []
+        for spec in upstream.visible_specs():
+            if spec.name in self._DEFERRED:
+                continue
+            data_class = str(spec.data_class)
+            if data_class != "D1" and not self._actor.can_read_all:
+                continue
+            name = f"{upstream.prefix}{spec.name}"
+
+            async def run(_name: str = name, **kwargs: Any) -> str:
+                return await upstream.call(_name, kwargs)
+
+            tools.append(
+                Tool.from_schema(
+                    run,
+                    name=name,
+                    description=f"[gaxis/{data_class}] {spec.summary}",
+                    json_schema=dict(spec.input_schema),
+                )
+            )
+        if self._actor.can_read_all and self._ceiling >= DataClass.D3:
+            amr = self._amr_tool()
+            if amr is not None:
+                tools.append(amr)
+        return tools
 
 
 class BuiltinChatBackend:
@@ -388,11 +537,7 @@ class BuiltinChatBackend:
             from bacmap.config import debug_allow_cloud_d4
 
             policy = self._llm_config.policy.cloud_max_data_class
-            cloud_cap = (
-                policy
-                if policy <= DataClass.D2 or debug_allow_cloud_d4()
-                else DataClass.D2
-            )
+            cloud_cap = policy if policy <= DataClass.D2 or debug_allow_cloud_d4() else DataClass.D2
             ceiling = min(ceiling, cloud_cap)
         return endpoint, ceiling
 
@@ -409,15 +554,21 @@ class BuiltinChatBackend:
             "回答时引用具体的样本/run/task 标识；用户角色为 "
             f"{ctx.actor.role}，严格遵守当前数据级别上限，不要输出超出权限的数据。"
         )
-        parts = [base, web_rules]
+        gaxis_rules = (
+            "若工具列表中存在 bacmap_chart_*（gaxis 上游）：它们用于发表级图，"
+            "先 describe_data_schema，再用 render_chart_from_data / render_figure_recipe；"
+            "对已有 bacmap run 的 AMR 总结图优先调用 bacmap_chart_amr_summary，"
+            "不要重新计算 AMR。没有数据时只能给 plan，禁止伪造表格；"
+            "必须把 lint 结论转述给用户，不能只报成功。"
+        )
+        parts = [base, web_rules, gaxis_rules]
         extra = self._chat_config.system_prompt_extra.strip()
         if extra:
             parts.append(extra)
         page = ctx.page_context
         if page is not None and (page.entity_type or page.route):
             parts.append(
-                "当前用户正在浏览: "
-                f"{page.entity_type} {page.entity_id} ({page.route})".strip()
+                f"当前用户正在浏览: {page.entity_type} {page.entity_id} ({page.route})".strip()
             )
         return "\n".join(parts)
 
@@ -444,14 +595,20 @@ class BuiltinChatBackend:
     def _wrap_legacy(name: str, description: str, spec: Any) -> Tool:
         def run(**kwargs: Any) -> str:
             try:
-                return str(
-                    spec.legacy_handler({k: v for k, v in kwargs.items() if v is not None})
-                )
+                return str(spec.legacy_handler({k: v for k, v in kwargs.items() if v is not None}))
             except Exception as exc:
                 return _dump({"error": _safe_error(exc)})
 
         schema = dict(spec.legacy_schema.get("parameters") or {"type": "object"})
         return Tool.from_schema(run, name=name, description=description, json_schema=schema)
+
+    def _gaxis_tools(self, ctx: ChatRunContext, ceiling: DataClass) -> list[Tool]:
+        """Optional gaxis tools; absent without BACMAP_GAXIS_URL (behaviour unchanged)."""
+        try:
+            return _GaxisChatTooling(self._home, self._engine, ctx.actor, ceiling).tools()
+        except Exception as exc:
+            logger.warning("gaxis chat tools skipped: %s", exc)
+            return []
 
     def _task_tools(
         self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
@@ -489,6 +646,7 @@ class BuiltinChatBackend:
         self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
     ) -> list[Tool]:
         tools = self._registry_tools(ceiling, ctx.actor.can_read_all)
+        tools.extend(self._gaxis_tools(ctx, ceiling))
         tools.extend(self._task_tools(ctx, ceiling, side))
         tools.extend(self._plan_tools(ctx, side))
         return tools
@@ -595,9 +753,7 @@ class BuiltinChatBackend:
                 elif isinstance(delta, TextPartDelta) and delta.content_delta:
                     mid = text_ids.get(event.index)
                     if mid is not None:
-                        yield TextMessageContentEvent(
-                            messageId=mid, delta=delta.content_delta
-                        )
+                        yield TextMessageContentEvent(messageId=mid, delta=delta.content_delta)
             elif isinstance(event, PartEndEvent):
                 part = event.part
                 if isinstance(part, ThinkingPart) and thinking_open.pop(event.index, False):
