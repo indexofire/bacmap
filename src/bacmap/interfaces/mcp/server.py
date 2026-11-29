@@ -159,7 +159,7 @@ def _register_amr_figure(server: MCPServer, profile: ProfileSpec) -> None:
         return
     try:
         names = register(server, profile)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("gaxis amr figure not registered: %s", exc)
         return
     if names:

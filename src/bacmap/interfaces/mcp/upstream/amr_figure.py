@@ -10,6 +10,8 @@ import asyncio
 import csv
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -24,6 +26,32 @@ from bacmap.interfaces.mcp.upstream.gaxis import _local_or_private
 from bacmap.tools.spec import DataClass
 
 RANK = {"D1": 1, "D2": 2, "D3": 3, "D4": 4}
+
+
+def _find_tree(run_dir: Path) -> Path | None:
+    for pattern in ("cgmlst/*/core.treefile", "cgmlst/*/*.treefile", "**/*.treefile", "**/*.nwk"):
+        matches = sorted(run_dir.glob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def _convert_tree(tree: Path, out_dir: Path) -> Path:
+    binary = shutil.which("gaxis")
+    if not binary:
+        raise RuntimeError("gaxis CLI not found for newick conversion")
+    completed = subprocess.run(
+        [binary, "analysis", "run", "newick-to-table", "--input", str(tree), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError((completed.stderr or completed.stdout)[-300:])
+    matches = sorted(out_dir.glob("*/tree_edges.csv"))
+    if not matches:
+        raise RuntimeError("newick-to-table produced no tree_edges.csv")
+    return matches[-1]
 
 
 def _export_run(run_id: str, out_dir: Path) -> Path:
@@ -67,12 +95,22 @@ async def _render(args: dict[str, Any]) -> str:
     except (OSError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
     tree_edges = args.get("tree_edges_path")
+    recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
     inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
+    if tree_edges is None:
+        tree = _find_tree(Path(BACMAP_HOME) / "results" / "runs" / run_id)
+        if tree is not None:
+            try:
+                converted = _convert_tree(tree, out_dir / "tree")
+            except (OSError, RuntimeError) as exc:
+                return json.dumps({"error": f"tree conversion failed: {exc}"})
+            inputs["tree_edges"] = str(converted)
+            recipe_id = "amr-sample-tree-summary"
     try:
         async with GaxisClient(url, token=token, timeout_s=900) as client:
             result = await client.render_figure_recipe(
                 RenderFigureRecipeRequest(
-                    recipe_id="amr-tree-summary" if tree_edges else "amr-summary",
+                    recipe_id=recipe_id,
                     data_path=str(data_path),
                     out_dir=str(out_dir / "figure"),
                     run_analysis=True,
