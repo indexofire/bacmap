@@ -36,12 +36,50 @@ def _find_tree(run_dir: Path) -> Path | None:
     return None
 
 
-def _convert_tree(tree: Path, out_dir: Path) -> Path:
+def _export_metadata(run_dir: Path, out_dir: Path) -> Path | None:
+    import json
+
+    rows = [["sample", "species", "serotype", "st"]]
+    for summary in sorted(run_dir.glob("*/report/*_summary.json")):
+        try:
+            payload = json.loads(summary.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        steps = payload.get("steps", {}) if isinstance(payload, dict) else {}
+        species = steps.get("species", {})
+        species_name = species.get("species", "") if isinstance(species, dict) else str(species)
+        serotype = steps.get("serotype", {})
+        sero = serotype.get("value", "") if isinstance(serotype, dict) else ""
+        mlst = steps.get("mlst", {})
+        st = mlst.get("st", "") if isinstance(mlst, dict) else ""
+        rows.append([summary.parts[-3], str(species_name), str(sero), str(st)])
+    if len(rows) == 1:
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "metadata.csv"
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        csv.writer(handle).writerows(rows)
+    return path
+
+
+def _convert_tree(tree: Path, out_dir: Path, metadata: Path | None = None) -> Path:
     binary = shutil.which("gaxis")
     if not binary:
         raise RuntimeError("gaxis CLI not found for newick conversion")
+    command = [
+        binary,
+        "analysis",
+        "run",
+        "newick-to-table",
+        "--input",
+        str(tree),
+        "--out",
+        str(out_dir),
+    ]
+    if metadata is not None:
+        command += ["--metadata", str(metadata)]
     completed = subprocess.run(
-        [binary, "analysis", "run", "newick-to-table", "--input", str(tree), "--out", str(out_dir)],
+        command,
         capture_output=True,
         text=True,
         timeout=120,
@@ -98,14 +136,16 @@ async def _render(args: dict[str, Any]) -> str:
     recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
     inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
     if tree_edges is None:
-        tree = _find_tree(Path(BACMAP_HOME) / "results" / "runs" / run_id)
+        run_dir = Path(BACMAP_HOME) / "results" / "runs" / run_id
+        tree = _find_tree(run_dir)
         if tree is not None:
+            metadata = _export_metadata(run_dir, out_dir / "tree")
             try:
-                converted = _convert_tree(tree, out_dir / "tree")
+                converted = _convert_tree(tree, out_dir / "tree", metadata)
             except (OSError, RuntimeError) as exc:
                 return json.dumps({"error": f"tree conversion failed: {exc}"})
             inputs["tree_edges"] = str(converted)
-            recipe_id = "amr-sample-tree-summary"
+            recipe_id = "amr-tree-metadata-summary" if metadata else "amr-sample-tree-summary"
     try:
         async with GaxisClient(url, token=token, timeout_s=900) as client:
             result = await client.render_figure_recipe(
