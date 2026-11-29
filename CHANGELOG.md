@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+### CLI
+
+- 不带子命令调用命令组（`bacmap`、`bacmap task`、`bacmap start` …）等价于在该层加
+  `-h`：打印该层帮助并以 `0` 退出，不再以 usage 错误退出 `2`。未知子命令、缺必填
+  参数仍由 argparse 报错退出 `2`。实现集中在 `interfaces/cli/parsers.py::add_subcommands`
+  （子命令组不再 `required=True`，改由本层 `func` 默认值打印帮助）。
+- 测试基线 2513 → 2515（+2：缺层帮助 2 个参数化用例，未知子命令报错保留）。
+
+### Web 控制台
+
+- **修复控制台首页 `/console/theme-init.js` 被当作 HTML 返回**：构建产物根下的真实
+  文件（`theme-init.js`、`favicon.svg` 等）此前落入 SPA catch-all 路由，以
+  `text/html` 返回并被 `X-Content-Type-Options: nosniff` 拒绝执行（首屏主题不生效）。
+  现在按文件自身的 MIME 返回，仅未知路径（SPA 深链）才回退 `index.html`；路径穿越
+  （`..`/`%2f`）一律回退，不会读到 `console/` 目录外的文件。
+- **LLM 端点支持 `extra_headers`**：`[llm.endpoints.<name>.extra_headers]` 子表把额外
+  HTTP 头注入 OpenAI 客户端，供要求会话/路由头的代理端点使用（opencode-go 缺
+  `x-opencode-session` 会直接 `400 MissingSessionID`）。模型构造统一收敛到
+  `agent/llm/endpoints.py::build_openai_model`（网关与内置对话共用）。
+- 测试基线 2515 → 2518（+3：`extra_headers` 解析/注入 2、控制台静态文件 MIME 回归 1）。
+
 ## [0.1.9] - 2026-11-27
 
 ### 版本与 CLI
