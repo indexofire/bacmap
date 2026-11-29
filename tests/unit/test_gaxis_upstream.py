@@ -62,7 +62,7 @@ def test_registration_is_fail_open_for_a_broken_upstream(
 
 
 def test_tree_recipe_follows_metadata_variation(tmp_path) -> None:
-    from bacmap.interfaces.mcp.upstream.amr_figure import _choose_tree_recipe
+    from bacmap.interfaces.mcp.upstream.amr_figure import _choose_tree_recipe, _select_tree_recipe
 
     path = tmp_path / "metadata.csv"
     path.write_text(
@@ -80,3 +80,7 @@ def test_tree_recipe_follows_metadata_variation(tmp_path) -> None:
         encoding="utf-8",
     )
     assert _choose_tree_recipe(path) == "amr-tree-metadata-summary"
+    assert _select_tree_recipe(path, "species") == "amr-tree-metadata-summary"
+    assert _select_tree_recipe(path, "none") == "amr-sample-tree-summary"
+    with pytest.raises(ValueError):
+        _select_tree_recipe(path, "source")

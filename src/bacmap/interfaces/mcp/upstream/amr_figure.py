@@ -62,6 +62,34 @@ def _export_metadata(run_dir: Path, out_dir: Path) -> Path | None:
     return path
 
 
+TREE_RECIPES = {
+    "source": "amr-tree-source-summary",
+    "st": "amr-tree-st-summary",
+    "species": "amr-tree-metadata-summary",
+    "none": "amr-sample-tree-summary",
+}
+
+
+def _select_tree_recipe(metadata: Path | None, requested: str = "auto") -> str:
+    """Honour an explicit annotation column, else pick the richest varied one."""
+    requested = (requested or "auto").strip().lower()
+    if requested == "auto":
+        return _choose_tree_recipe(metadata) if metadata else "amr-sample-tree-summary"
+    if requested not in TREE_RECIPES:
+        raise ValueError(f"tree_annotation must be auto|source|st|species|none, got {requested!r}")
+    if requested == "none":
+        return TREE_RECIPES[requested]
+    if metadata is None:
+        raise ValueError(f"run has no summary metadata for tree_annotation={requested!r}")
+    with metadata.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if requested not in (rows[0] if rows else {}):
+        raise ValueError(f"metadata has no {requested!r} column")
+    if not any((row.get(requested) or "").strip() for row in rows):
+        raise ValueError(f"metadata has no values for tree_annotation={requested!r}")
+    return TREE_RECIPES[requested]
+
+
 def _choose_tree_recipe(metadata: Path) -> str:
     """Pick the richest annotation the run actually has: source > ST > species."""
     with metadata.open(newline="", encoding="utf-8") as handle:
@@ -164,7 +192,11 @@ async def _render(args: dict[str, Any]) -> str:
             except (OSError, RuntimeError) as exc:
                 return json.dumps({"error": f"tree conversion failed: {exc}"})
             inputs["tree_edges"] = str(converted)
-            recipe_id = _choose_tree_recipe(metadata) if metadata else "amr-sample-tree-summary"
+            annotation = str(args.get("tree_annotation") or "auto")
+            try:
+                recipe_id = _select_tree_recipe(metadata, annotation)
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)})
     try:
         async with GaxisClient(url, token=token, timeout_s=900) as client:
             result = await client.render_figure_recipe(
@@ -209,7 +241,8 @@ def register(server: MCPServer, profile: ProfileSpec) -> list[str]:
         name="bacmap_chart_amr_summary",
         description=(
             "[gaxis/D3] Export AMR calls from a bacmap results run and render the gaxis "
-            "AMR summary (network + prevalence, or + tree when tree_edges_path is given)."
+            "AMR summary (network + prevalence, or + tree when tree_edges_path is given). "
+            "tree_annotation: auto|source|st|species|none for the auto-detected cgMLST tree."
         ),
     )
     def bacmap_chart_amr_summary(
@@ -217,6 +250,7 @@ def register(server: MCPServer, profile: ProfileSpec) -> list[str]:
         min_prevalence: float = 0.3,
         min_support: int = 2,
         tree_edges_path: str | None = None,
+        tree_annotation: str = "auto",
         out_dir: str | None = None,
     ) -> str:
         return asyncio.run(
@@ -226,6 +260,7 @@ def register(server: MCPServer, profile: ProfileSpec) -> list[str]:
                     "min_prevalence": min_prevalence,
                     "min_support": min_support,
                     "tree_edges_path": tree_edges_path,
+                    "tree_annotation": tree_annotation,
                     "out_dir": out_dir,
                 }
             )
