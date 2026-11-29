@@ -356,6 +356,48 @@ def _build_redirect_routes(app: FastAPI) -> None:  # noqa: C901
         return RedirectResponse("/console/overview", status_code=307)
 
 
+def _mount_console(app: FastAPI) -> None:
+    """挂载 Vue 3 SPA 控制台（构建产物在 static/console；无 Node 运行时）。
+
+    - `/console/assets/*` 走 StaticFiles（构建产物带内容哈希，可缓存）；
+    - 其余 `/console/<path>`：先看构建产物根下是否有该真实文件（`theme-init.js`、
+      `favicon.svg` 等），有则按文件自身 MIME 返回；否则回退 `index.html`
+      交给前端路由。此前一律返回 index.html，会把 JS 当 `text/html` 发出去，
+      被 `X-Content-Type-Options: nosniff` 拒绝执行（首屏主题不生效）。
+    """
+    # v1.10.24：SPA 资源经 /console/assets/ 可达（<base href="/console/"> 的
+    # 相对路径解析正确；否则 catch-all 返回 HTML 导致 MIME type 错误）。
+    console_dir = STATIC_DIR / "console"
+    console_assets = console_dir / "assets"
+    if console_assets.is_dir():
+        app.mount(
+            "/console/assets",
+            StaticFiles(directory=console_assets),
+            name="console-assets",
+        )
+
+    console_index = console_dir / "index.html"
+    console_dir_resolved = console_dir.resolve()
+
+    @app.get("/console", response_class=HTMLResponse, include_in_schema=False)
+    def console_root() -> Response:
+        return RedirectResponse("/console/", status_code=307)
+
+    @app.get("/console/{path:path}", response_class=HTMLResponse, include_in_schema=False)
+    def console(path: str = "") -> FileResponse:
+        if not console_index.is_file():
+            raise HTTPException(
+                503,
+                "前端尚未构建：在仓库根目录运行 `pixi run -e web web-build`",
+            )
+        # 只放行 console 目录内的文件；路径穿越（../、%2f）一律回退到 index.html。
+        if path:
+            candidate = (console_dir / path).resolve()
+            if candidate.is_file() and candidate.is_relative_to(console_dir_resolved):
+                return FileResponse(candidate)
+        return FileResponse(console_index)
+
+
 def create_app(
     engine: DbosTaskEngine, auth_token: str | None = None, host: str = "127.0.0.1"
 ) -> FastAPI:
@@ -452,31 +494,7 @@ def create_app(
         )
     # 静态资源仅本地（CSS/图标/脚本；零外联，ADR-16）
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-    # v1.10.24：SPA 资源经 /console/assets/ 可达（<base href="/console/"> 的
-    # 相对路径解析正确；否则 catch-all 返回 HTML 导致 MIME type 错误）。
-    console_assets = STATIC_DIR / "console" / "assets"
-    if console_assets.is_dir():
-        app.mount(
-            "/console/assets",
-            StaticFiles(directory=console_assets),
-            name="console-assets",
-        )
-
-    # v0.2.0：Vue 3 SPA 控制台（构建产物在 static/console；无 Node 运行时）。
-    console_index = STATIC_DIR / "console" / "index.html"
-
-    @app.get("/console", response_class=HTMLResponse, include_in_schema=False)
-    def console_root() -> Response:
-        return RedirectResponse("/console/", status_code=307)
-
-    @app.get("/console/{path:path}", response_class=HTMLResponse, include_in_schema=False)
-    def console(path: str = "") -> FileResponse:
-        if not console_index.is_file():
-            raise HTTPException(
-                503,
-                "前端尚未构建：在仓库根目录运行 `pixi run -e web web-build`",
-            )
-        return FileResponse(console_index)
+    _mount_console(app)
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:

@@ -103,6 +103,28 @@ class TestWebInterface:
         assert c.get("/console/tasks").status_code == 200
         assert c.get("/static/console/index.html").status_code == 200
 
+    def test_console_root_files_keep_their_mime(self, client):
+        """构建产物根下的真实文件按自身 MIME 返回，只有 SPA 路由回退到 index.html。
+
+        回归：`/console/theme-init.js` 曾落入 catch-all 以 text/html 返回，被
+        `X-Content-Type-Options: nosniff` 拒绝执行（首屏主题不生效）。
+        """
+        c, _ = client
+        js = c.get("/console/theme-init.js")
+        assert js.status_code == 200
+        assert js.headers["content-type"].startswith("text/javascript")
+        assert "localStorage" in js.text  # 文件本体，而不是 SPA 的 index.html
+        svg = c.get("/console/favicon.svg")
+        assert svg.status_code == 200
+        assert svg.headers["content-type"].startswith("image/svg+xml")
+        deep = c.get("/console/tasks")
+        assert deep.headers["content-type"].startswith("text/html")
+        assert '<div id="app">' in deep.text
+        # 路径穿越不得读到 console 目录外的文件（回退 index.html）
+        trav = c.get("/console/..%2f..%2fAGENTS.md")
+        assert trav.headers["content-type"].startswith("text/html")
+        assert "AGENTS.md" not in trav.text
+
     def test_legacy_paths_redirect_to_console(self, client):
         c, _ = client
         for old, new in (
