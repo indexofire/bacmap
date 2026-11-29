@@ -126,6 +126,7 @@ endpoint by name.
 | `constrained_decoding` | `false` | capability metadata |
 | `request_timeout_s` | `300` | per-request timeout |
 | `admin_url` | — | Strata `/load` `/unload` management endpoint |
+| `extra_headers` | `{}` | extra HTTP headers (sub-table) for proxy endpoints; e.g. opencode-go requires `x-opencode-session` and returns `400` without it |
 
 ### 3.2 Routing
 

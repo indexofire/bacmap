@@ -52,6 +52,8 @@
 #   constrained_decoding      受限解码（结构化输出）
 #   request_timeout_s         请求超时秒数（默认 300）
 #   admin_url                 Strata /load /unload 管理端点（ADR-17 内存仲裁用）
+#   extra_headers             额外 HTTP 头（子表）。代理类端点例如 opencode-go
+#                             要求 x-opencode-session，缺头服务端直接 400
 # [llm.endpoints.strata]                 # 本地端点示例（无配置时的内置默认）
 # location = "local"
 # base_url = "http://127.0.0.1:8080/v1"
@@ -65,6 +67,13 @@
 # api_key_env = "GLM_API_KEY"
 # tier = "T2"
 # supports_tools_with_schema = true
+# [llm.endpoints.opencode-go]            # 需额外请求头的代理端点示例
+# location = "cloud"
+# base_url = "https://opencode.ai/inference/go/openai/v1"
+# model = "deepseek-v4.1-flash"
+# api_key_env = "OPENCODE_GO_PI_API_KEY"
+# [llm.endpoints.opencode-go.extra_headers]
+# "x-opencode-session" = "bacmap-web-chat"
 
 # 用途路由：purpose → 端点名。三个内置 purpose：
 #   interpretation     分析解读（T1；无路由条目时回落首个 enabled 端点并告警）

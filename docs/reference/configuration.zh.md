@@ -127,6 +127,7 @@ allow_drafts = false
 | `constrained_decoding` | `false` | 能力元数据 |
 | `request_timeout_s` | `300` | 每请求超时 |
 | `admin_url` | — | Strata `/load` `/unload` 管理端点 |
+| `extra_headers` | `{}` | 额外 HTTP 头（子表），供代理类端点使用；如 opencode-go 要求 `x-opencode-session`，缺头直接 `400` |
 
 ### 3.2 路由
 

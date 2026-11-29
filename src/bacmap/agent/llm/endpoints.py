@@ -10,6 +10,7 @@ debug 双开关例外）。
 from __future__ import annotations
 
 import logging
+import os
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +43,10 @@ class LlmEndpoint(BaseModel):
     constrained_decoding: bool = False
     request_timeout_s: int = 300
     admin_url: str | None = None  # Strata /load、/unload 管理端点（ADR-17）
+    # 额外 HTTP 头（如 opencode-go 的路由头 ``x-opencode-session``）。空表时
+    # 走最朴素的 OpenAIProvider，不构造自定义 client。
+    # 只允许静态字符串：值不进日志，也不从文件读密钥。
+    extra_headers: dict[str, str] = Field(default_factory=dict)
 
 
 class LlmResources(BaseModel):
@@ -106,6 +111,39 @@ class LlmConfig(BaseModel):
             )
             return ep
         return None
+
+
+def resolve_api_key(endpoint: LlmEndpoint) -> str:
+    """端点密钥：无 ``api_key_env`` 时用占位值（本地端点不校验）。"""
+    if not endpoint.api_key_env:
+        return "local"
+    return os.environ.get(endpoint.api_key_env, "missing")
+
+
+def build_openai_model(endpoint: LlmEndpoint, *, api_key: str | None = None) -> Any:
+    """按端点配置构造 pydantic-ai 的 OpenAI 兼容模型（唯一构造入口）。
+
+    ``extra_headers`` 非空时经 ``AsyncOpenAI(default_headers=...)`` 注入——
+    代理类端点（如 opencode-go 要求 ``x-opencode-session``）缺头会直接 400。
+    """
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    key = resolve_api_key(endpoint) if api_key is None else api_key
+    provider: Any
+    if endpoint.extra_headers:
+        from openai import AsyncOpenAI
+
+        provider = OpenAIProvider(
+            openai_client=AsyncOpenAI(
+                base_url=endpoint.base_url,
+                api_key=key,
+                default_headers=dict(endpoint.extra_headers),
+            )
+        )
+    else:
+        provider = OpenAIProvider(base_url=endpoint.base_url, api_key=key)
+    return OpenAIChatModel(endpoint.model, provider=provider)
 
 
 def default_config() -> LlmConfig:

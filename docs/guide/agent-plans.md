@@ -174,6 +174,27 @@ mode = "builtin"
 - External URLs follow the same discipline as `agent_embed`:
   loopback http(s) only, no embedded credentials.
 
+**Proxy endpoints need request headers first**: some OpenAI-compatible services (e.g.
+opencode-go) require an extra session/routing header and answer `400` without it
+(`MissingSessionID` for opencode-go). Declare it in the endpoint sub-table:
+
+```toml
+[llm.endpoints.opencode-go]
+location = "cloud"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = "OPENCODE_GO_PI_API_KEY"   # name of the env var only
+
+[llm.endpoints.opencode-go.extra_headers]
+"x-opencode-session" = "bacmap-web-chat"
+```
+
+Cloud endpoints stay under ADR-16: the ceiling is D1 by default (chat works, D2
+sample-level results are withheld by the tool layer); raising it to D2 is an explicit admin
+choice via `[llm.data_policy] cloud_max_data_class = "D2"`.
+After changing `[web.chat]` / `[llm.*]`, restart the Web process — the config is read once at
+startup.
+
 ### Connecting external harnesses (`mode = "external" | "both"`)
 
 All four harnesses ship with built-in protocol adapters; subprocesses are pooled per

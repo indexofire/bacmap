@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -511,16 +510,9 @@ class BuiltinChatBackend:
     def _build_model(self, endpoint: LlmEndpoint) -> Any:
         if self._model_override is not None:
             return self._model_override
-        from pydantic_ai.models.openai import OpenAIChatModel
-        from pydantic_ai.providers.openai import OpenAIProvider
+        from bacmap.agent.llm.endpoints import build_openai_model
 
-        api_key = "local"
-        if endpoint.api_key_env:
-            api_key = os.environ.get(endpoint.api_key_env, "missing")
-        return OpenAIChatModel(
-            endpoint.model,
-            provider=OpenAIProvider(base_url=endpoint.base_url, api_key=api_key),
-        )
+        return build_openai_model(endpoint)
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncIterator[AgUiEvent]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)

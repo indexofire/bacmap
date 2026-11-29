@@ -114,6 +114,41 @@ cloud_max_data_class = "D1"
         cfg = load_llm_config(tmp_path / "nope.toml")
         assert "strata" in cfg.endpoints
 
+    def test_extra_headers_parsed_and_sent(self, tmp_path: Path):
+        """代理类端点（opencode-go）必须带 ``x-opencode-session``：配置可声明
+        额外请求头，且真的注入到 OpenAI 客户端（缺头服务端直接 400）。"""
+        from bacmap.agent.llm.endpoints import build_openai_model
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            """
+[llm.endpoints.opencode-go]
+location = "cloud"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = "OPENCODE_GO_PI_API_KEY"
+
+[llm.endpoints.opencode-go.extra_headers]
+"x-opencode-session" = "bacmap-web-chat"
+""",
+            encoding="utf-8",
+        )
+        ep = load_llm_config(cfg_file).endpoints["opencode-go"]
+        assert ep.extra_headers == {"x-opencode-session": "bacmap-web-chat"}
+        client = build_openai_model(ep, api_key="k").client
+        assert client.default_headers["x-opencode-session"] == "bacmap-web-chat"
+        assert str(client.base_url).rstrip("/") == "https://opencode.ai/inference/go/openai/v1"
+
+    def test_no_extra_headers_keeps_plain_client(self):
+        from bacmap.agent.llm.endpoints import build_openai_model
+
+        ep = LlmEndpoint(name="e", base_url="http://x/v1", model="m")
+        assert ep.extra_headers == {}
+        client = build_openai_model(ep).client
+        assert "x-opencode-session" not in {
+            k.lower() for k in client.default_headers
+        }
+
     def test_resolve_by_purpose_prefers_routing(self):
         cfg = _make_config()
         assert cfg.resolve("p").name == "e"

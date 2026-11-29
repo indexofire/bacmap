@@ -161,6 +161,24 @@ mode = "builtin"
   以及独立全页 `/chat`（会话列表 + 完整工作区）。
 - 外部条目 URL 与 `agent_embed` 同纪律：仅回环 http(s)、不得含凭据。
 
+**代理类端点要先配请求头**：部分 OpenAI 兼容服务（例如 opencode-go）要求额外的
+会话/路由头，缺头会直接 `400`（opencode-go 报 `MissingSessionID`）。用端点子表声明：
+
+```toml
+[llm.endpoints.opencode-go]
+location = "cloud"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+api_key_env = "OPENCODE_GO_PI_API_KEY"   # 只写环境变量名
+
+[llm.endpoints.opencode-go.extra_headers]
+"x-opencode-session" = "bacmap-web-chat"
+```
+
+cloud 端点仍受 ADR-16 约束：默认上限 D1（对话可用，D2 的样本级结果由工具层
+withhold）；确需 D2 时由管理员在 `[llm.data_policy] cloud_max_data_class = "D2"` 显式放开。
+改完 `[web.chat]` / `[llm.*]` 必须重启 Web 进程，配置只在启动时读一次。
+
 ### 接入外部 Harness（`mode = "external" | "both"`）
 
 四个 Harness 已内置协议适配，子进程按会话持久复用，bacmap 计划/任务结果自动提取为

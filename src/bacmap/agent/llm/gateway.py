@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -58,16 +57,10 @@ def _default_agent_factory(
     endpoint: LlmEndpoint, output_type: type[BaseModel], instructions: str | None = None
 ) -> Any:
     from pydantic_ai import Agent
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
 
-    api_key = "local"
-    if endpoint.api_key_env:
-        api_key = os.environ.get(endpoint.api_key_env, "missing")
-    model = OpenAIChatModel(
-        endpoint.model,
-        provider=OpenAIProvider(base_url=endpoint.base_url, api_key=api_key),
-    )
+    from bacmap.agent.llm.endpoints import build_openai_model
+
+    model = build_openai_model(endpoint)
     return Agent(
         model,
         output_type=output_type,
