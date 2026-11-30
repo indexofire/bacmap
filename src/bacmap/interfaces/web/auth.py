@@ -46,6 +46,9 @@ PUBLIC_PATHS = frozenset(
         "/api/v1/auth/status",
         "/api/v1/auth/login",
         "/api/v1/auth/logout",
+        # 控制台静态伞文件：登录页也要能加载（否则首屏主题脚本 401 失效）
+        "/console/theme-init.js",
+        "/console/favicon.svg",
     }
 )
 
