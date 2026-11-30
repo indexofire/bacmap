@@ -24,7 +24,9 @@ pixi run -e web web-build     # 重建 static/console（产物需提交）
 ```
 
 这些门全部通过，改动才算完成。CI 按相同顺序执行；前端产物由 `web` job 重建并
-校验与源码一致。
+校验与源码一致。`web` 环境的 Node 固定为 26.x（`pixi.toml` `nodejs = "26.*"`，补丁由 `pixi.lock`
+锁定），以保证本机与 CI 的构建产物一致；`static/console/` 在 `.gitattributes` 中标为生成文件
+（不显示文本 diff，冲突时重新构建而非文本合并）。
 
 ## Debug 模式（仅开发）
 

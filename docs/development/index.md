@@ -24,7 +24,11 @@ pixi run -e web web-install   # npm ci for the Vue console
 pixi run -e web web-build     # rebuild static/console (commit the result)
 ```
 
-All five must be green before a change is considered done. CI runs the same order.
+All five must be green before a change is considered done. CI runs the same order;
+the `web` job rebuilds the console and checks it matches the committed assets. The `web`
+environment pins Node to 26.x (`nodejs = "26.*"` in `pixi.toml`, patch locked by `pixi.lock`) so
+local and CI builds stay byte-identical; `static/console/` is marked generated in `.gitattributes`
+(no text diff; on merge conflicts rebuild instead of merging text).
 
 ## Debug mode (development only)
 

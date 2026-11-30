@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### 构建
+
+- 控制台构建环境 Node 固定为 26.x LTS（`pixi.toml` `nodejs = "26.*"`、`frontend/package.json`
+  `engines`），避免主版本漂移导致 CI 产物校验失败；`.gitattributes` 将 `static/console/` 标为生成文件
+  （`linguist-generated -diff merge=binary`），`frontend/package-lock.json` 标为生成文件。
+
 ### 修复
 
 - **测序数据列表/检索的耐药、毒力、质粒数恒为 0**：旧索引行（计数列加入前写入）的

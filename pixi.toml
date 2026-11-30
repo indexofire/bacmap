@@ -101,7 +101,9 @@ coverage = { cmd = "pytest --cov=bacmap --cov-report=term-missing", env = { PYTH
 
 # Vue 3 控制台构建（ADR-01：Node 只在构建期；独立环境避免与主环境 libzlib 冲突）。
 [feature.web.dependencies]
-nodejs = ">=22"
+# 固定主版本：Node 26 'Lithium'（Active LTS 至 2027-10，EOL 2029-04）。补丁版本由 pixi.lock 锁定；
+# 主版本变化会让 CI 的 static/console 产物校验漂移——升级时同步 frontend/package.json engines 并重建产物。
+nodejs = "26.*"
 
 [feature.web.tasks]
 web-install = { cmd = "npm --prefix frontend ci --no-audit --no-fund" }

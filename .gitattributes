@@ -1,2 +1,5 @@
 # SCM syntax highlighting & preventing 3-way merges
 pixi.lock merge=binary linguist-language=YAML linguist-generated=true -diff
+# Vue 控制台构建产物（vite build 生成、随仓库提交）：不参与 diff/统计，合并冲突时重建而非文本合并
+src/bacmap/interfaces/web/static/console/** linguist-generated=true -diff merge=binary
+frontend/package-lock.json linguist-generated=true

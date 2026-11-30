@@ -12,7 +12,12 @@ pixi run -e web web-dev         # Vite dev server（默认 5173）
 pixi run -e web web-build       # vue-tsc + vite build → static/console
 ```
 
-单独用系统 Node 也可以：`npm install && npm run dev|build`。
+Node 版本固定为 26.x（`pixi.toml` 的 `nodejs = "26.*"` + `package.json` 的 `engines`，补丁版本由
+`pixi.lock` 锁定）。单独用系统 Node 也可以（需 26.x，否则 npm 会给出 engines 警告且构建产物
+可能与 CI 不一致）：`npm ci && npm run dev|build`。
+
+构建产物在 `.gitattributes` 中标记为 `linguist-generated -diff merge=binary`：`git diff` 只显示
+“Binary files differ”，合并冲突时不做文本合并——解决方式是重新 `web-build` 后提交。
 
 ## 结构
 
