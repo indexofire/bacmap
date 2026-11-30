@@ -355,6 +355,36 @@ def _build_redirect_routes(app: FastAPI) -> None:  # noqa: C901
     def overview_redirect() -> RedirectResponse:
         return RedirectResponse("/console/overview", status_code=307)
 
+    # v1.10.62：补齐其余控制台页面的旧路径——此前只有 tasks/plans/runs/gom/
+    # samples/search/overview 有重定向，`/specimens`、`/isolates`、`/imports`、
+    # `/species`、`/chat`、`/admin/users` 直接抛 404 JSON（同一产品里两种深链
+    # 行为，复制粘贴链接的人会看到裸 JSON）。`/research` 不在此列：它仍是旧
+    # Jinja 研究工具的挂载点，由 `_build_research_routes` 提供页面。
+    def _console_prefix_redirect(prefix: str) -> Any:
+        def _list(request: Request) -> RedirectResponse:
+            return RedirectResponse(f"/console/{prefix}{_q(request)}", status_code=307)
+
+        def _detail(request: Request, rest: str) -> RedirectResponse:
+            return RedirectResponse(f"/console/{prefix}/{rest}{_q(request)}", status_code=307)
+
+        app.add_api_route(f"/{prefix}", _list, methods=["GET"], include_in_schema=False)
+        app.add_api_route(
+            f"/{prefix}/{{rest:path}}",
+            _detail,
+            methods=["GET"],
+            include_in_schema=False,
+        )
+
+    for _prefix in (
+        "specimens",
+        "isolates",
+        "imports",
+        "species",
+        "chat",
+        "admin/users",
+    ):
+        _console_prefix_redirect(_prefix)
+
 
 def _mount_console(app: FastAPI) -> None:
     """挂载 Vue 3 SPA 控制台（构建产物在 static/console；无 Node 运行时）。
@@ -367,17 +397,27 @@ def _mount_console(app: FastAPI) -> None:
     """
     # v1.10.24：SPA 资源经 /console/assets/ 可达（<base href="/console/"> 的
     # 相对路径解析正确；否则 catch-all 返回 HTML 导致 MIME type 错误）。
+    # 构建产物带内容哈希：可以长缓存；但 SPA 壳（index.html、theme-init.js）
+    # 必须每次复验，否则升级后浏览器继续用旧壳引用已删除的 chunk（白屏）。
     console_dir = STATIC_DIR / "console"
     console_assets = console_dir / "assets"
     if console_assets.is_dir():
+
+        class _ImmutableAssets(StaticFiles):
+            async def get_response(self, path: str, scope: Any) -> Response:
+                response = await super().get_response(path, scope)
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                return response
+
         app.mount(
             "/console/assets",
-            StaticFiles(directory=console_assets),
+            _ImmutableAssets(directory=console_assets),
             name="console-assets",
         )
 
     console_index = console_dir / "index.html"
     console_dir_resolved = console_dir.resolve()
+    shell_headers = {"Cache-Control": "no-cache, must-revalidate"}
 
     @app.get("/console", response_class=HTMLResponse, include_in_schema=False)
     def console_root() -> Response:
@@ -394,8 +434,8 @@ def _mount_console(app: FastAPI) -> None:
         if path:
             candidate = (console_dir / path).resolve()
             if candidate.is_file() and candidate.is_relative_to(console_dir_resolved):
-                return FileResponse(candidate)
-        return FileResponse(console_index)
+                return FileResponse(candidate, headers=shell_headers)
+        return FileResponse(console_index, headers=shell_headers)
 
 
 def create_app(

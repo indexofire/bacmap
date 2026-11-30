@@ -125,6 +125,29 @@ class TestWebInterface:
         assert trav.headers["content-type"].startswith("text/html")
         assert "AGENTS.md" not in trav.text
 
+    def test_console_shell_revalidates_and_assets_are_immutable(self, client):
+        """SPA 壳必须每次复验（升级后旧壳引用已删 chunk → 白屏），
+        带内容哈希的 /console/assets/* 才可长缓存。"""
+        c, _ = client
+        shell = c.get("/console/")
+        assert "no-cache" in shell.headers["cache-control"]
+        assert "no-cache" in c.get("/console/theme-init.js").headers["cache-control"]
+        assets_dir = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "bacmap"
+            / "interfaces"
+            / "web"
+            / "static"
+            / "console"
+            / "assets"
+        )
+        asset = next(iter(sorted(assets_dir.glob("*.js"))), None)
+        if asset is not None:
+            res = c.get(f"/console/assets/{asset.name}")
+            assert res.status_code == 200
+            assert "immutable" in res.headers["cache-control"]
+
     def test_legacy_paths_redirect_to_console(self, client):
         c, _ = client
         for old, new in (
@@ -137,6 +160,15 @@ class TestWebInterface:
             ("/gom", "/console/gom"),
             ("/overview", "/console/overview"),
             ("/search?q=SAM", "/console/search?q=SAM"),
+            # v1.10.62：此前这些旧路径直接 404 裸 JSON（同一产品两种深链行为）
+            ("/specimens", "/console/specimens"),
+            ("/specimens/SP-1", "/console/specimens/SP-1"),
+            ("/isolates", "/console/isolates"),
+            ("/isolates/ISO-1", "/console/isolates/ISO-1"),
+            ("/imports", "/console/imports"),
+            ("/species", "/console/species"),
+            ("/chat", "/console/chat"),
+            ("/admin/users", "/console/admin/users"),
         ):
             r = c.get(old, follow_redirects=False)
             assert r.status_code == 307, old
