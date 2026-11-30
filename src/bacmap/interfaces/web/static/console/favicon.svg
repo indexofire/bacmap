@@ -1,11 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#0f1011" />
-  <path
-    d="M6 16h5l3 8 4-16 3 8h5"
-    fill="none"
-    stroke="#828fff"
-    stroke-width="2"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="32" height="32" role="img" aria-label="bacmap">
+  <rect width="24" height="24" rx="5.2" fill="#5e6ad2"/>
+  <!-- 7 rings: center + 6 at radius 6.35（图形约占 87%） -->
+  <g fill="none" stroke="#ffffff" stroke-width="1.45">
+    <circle cx="12.00" cy="12.00" r="3.31"/>
+    <circle cx="18.35" cy="12.00" r="3.31"/>
+    <circle cx="15.17" cy="6.50" r="3.31"/>
+    <circle cx="8.83" cy="6.50" r="3.31"/>
+    <circle cx="5.65" cy="12.00" r="3.31"/>
+    <circle cx="8.83" cy="17.50" r="3.31"/>
+    <circle cx="15.17" cy="17.50" r="3.31"/>
+  </g>
+  <!-- ring nuclei -->
+  <g fill="#ffffff">
+    <circle cx="12.00" cy="12.00" r="1.24"/>
+    <circle cx="18.35" cy="12.00" r="1.24"/>
+    <circle cx="15.17" cy="6.50" r="1.24"/>
+    <circle cx="8.83" cy="6.50" r="1.24"/>
+    <circle cx="5.65" cy="12.00" r="1.24"/>
+    <circle cx="8.83" cy="17.50" r="1.24"/>
+    <circle cx="15.17" cy="17.50" r="1.24"/>
+  </g>
 </svg>
