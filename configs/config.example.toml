@@ -45,6 +45,8 @@
 #   base_url                  OpenAI 兼容 API 地址
 #   model                     模型 ID（须与服务端实际开通的一致）
 #   api_key_env               存 API 密钥的环境变量名（只写名字，不写密钥）
+#   api_key_file              凭据文件路径（可选，0600，单行密钥）；daemon 无 shell
+#                             环境时用它，与 api_key_env 同时存在时文件优先
 #   tier                      T1=仅解读 T2=完整对话/工具调用
 #   enabled                   false 时该端点不参与路由
 #   max_concurrency           并发上限（本地小模型建议 1）

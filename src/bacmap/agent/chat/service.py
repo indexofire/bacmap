@@ -59,6 +59,11 @@ def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
             "未配置可用的 LLM 端点：请在 config.toml 的 [llm.endpoints] 配置端点，"
             "并在 [llm.routing] 指派 chat 或 interpretation 用途"
         )
+    from bacmap.agent.llm.endpoints import credential_status
+
+    ready, reason = credential_status(endpoint)
+    if not ready:
+        return False, reason
     return True, ""
 
 

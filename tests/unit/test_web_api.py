@@ -143,6 +143,17 @@ class TestTasks:
         hits = c.get("/api/v1/search?q=S1").json()["items"]
         assert {row["sample_id"] for row in hits} == {"S1"}
 
+    def test_record_schema_lists_writable_fields(self, env):
+        """记录表单白名单出库：前端据此就地校验未知字段（v1.10.68）。"""
+        _, c, _ = env
+        body = c.get("/api/v1/records/schema").json()
+        assert {"metadata", "lab_result"} <= set(body)
+        assert "sample_id" in body["metadata"] and "collection_date" in body["metadata"]
+        assert "test_name" in body["lab_result"] and "result" in body["lab_result"]
+        # 控制字段不该出现在可写业务字段里
+        assert "kind" not in body["lab_result"]
+        assert "owner_user_id" not in body["lab_result"]
+
     def test_record_submit(self, env):
         _, c, _ = env
         r = c.post(

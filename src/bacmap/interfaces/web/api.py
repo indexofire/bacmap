@@ -1008,6 +1008,21 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
             "limit": _limit(limit, 500),
         }
 
+    @router.get("/records/schema")
+    def record_schema(request: Request) -> dict[str, Any]:
+        """记录表单的可写字段清单（前端就地校验，避免提交后才报 unknown field）。"""
+        require_permission(request, Permission.RECORD_WRITE)
+        from bacmap.store.strain_metadata import METADATA_FIELDS
+        from bacmap.tasks.records import LabResultRecord
+
+        # 化验结果的业务字段 = 模型字段去掉控制字段（kind/归属/审计）
+        control = {"kind", "subject_type", "subject_id", "extra", "owner_user_id"}
+        lab_fields = [name for name in LabResultRecord.model_fields if name not in control]
+        return {
+            "metadata": list(METADATA_FIELDS),
+            "lab_result": lab_fields,
+        }
+
     @router.post("/records/{kind}")
     def create_record(request: Request, kind: str, body: RecordBody) -> dict[str, Any]:
         _require_csrf(request)

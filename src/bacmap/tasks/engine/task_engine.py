@@ -365,15 +365,29 @@ class DbosTaskEngine:
         )
 
     def get_task(self, task_id: TaskId) -> dict[str, Any]:
-        """任务行（含提交者）；不存在抛 KeyError。读取前对账该任务状态。"""
-        self.status(task_id)
+        """任务行（含提交者与阶段/进度/ETA）；不存在抛 KeyError。读取前对账状态。
+
+        v1.10.64：Web 详情页需要「已运行 / 预计剩余」，这里把 ``status()`` 的
+        阶段/进度字段并进任务行（此前只有 CLI/TUI 能拿到）。
+        """
+        status = self.status(task_id)
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT task_id, task_type, state, submitted_by, created_at, updated_at,"
                 " current_step, message FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-        return dict(row)
+        data = dict(row)
+        data.update(
+            {
+                "stage": status.stage or "",
+                "progress_pct": status.progress_pct,
+                "elapsed_seconds": status.elapsed_seconds,
+                "eta_seconds": status.eta_seconds,
+                "estimated": status.estimated,
+            }
+        )
+        return data
 
     def workflow_result(self, task_id: TaskId) -> dict[str, Any] | None:
         """工作流已结束时的返回值（门评估、run_id 等）；未结束或不可得返回 None。"""
@@ -678,7 +692,22 @@ class DbosTaskEngine:
                 base + where + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (*params, max(1, min(limit, 500)), max(0, offset)),
             ).fetchall()
-        return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            # v1.10.64：列表行也带阶段/进度/ETA（Web 列表要显示「运行中 · 42%」）。
+            # 只对未结束任务计算，历史中位耗时按 task_type 记忆，避免逐行重复查询。
+            from bacmap.tasks.progress import compute as compute_progress
+
+            for raw in rows:
+                item = dict(raw)
+                # 终态也算（pct=100、eta=0）：口径统一，前端不必两套分支。
+                progress = compute_progress(conn, item)
+                item["stage"] = str(progress.get("stage") or "")
+                item["progress_pct"] = progress.get("progress_pct")
+                item["elapsed_seconds"] = progress.get("elapsed_seconds")
+                item["eta_seconds"] = progress.get("eta_seconds")
+                item["estimated"] = bool(progress.get("estimated", False))
+                out.append(item)
+        return out
 
     def count_tasks(
         self, *, task_type: str = "", submitted_by: str | None = None

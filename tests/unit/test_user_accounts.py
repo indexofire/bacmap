@@ -119,6 +119,21 @@ class TestAccountsWeb:
         assert client.get("/api/v1/stats").status_code == 403
         assert client.get("/api/v1/research/capabilities").status_code == 403
 
+    def test_console_shell_assets_are_public(self, accounts_home):
+        """登录页要能加载主题脚本与图标：/console 的静态伞文件免鉴权（v1.10.70）。
+
+        回归：这些路径被中间件按未登录处理返回 401，登录页首屏主题脚本失效；
+        而 SPA 壳本身（/console/<路由>）仍应 303 到登录页。
+        """
+        _, _, client, _, _ = accounts_home
+        for path in ("/console/theme-init.js", "/console/favicon.svg"):
+            r = client.get(path)
+            assert r.status_code == 200, path
+        html = {"accept": "text/html"}
+        r = client.get("/console/tasks", headers=html, follow_redirects=False)
+        assert r.status_code == 303
+        assert r.headers["location"].startswith("/console/login?next=")
+
     def test_user_sees_only_own_tasks(self, accounts_home):
         _, _, client, alice_task, bob_task = accounts_home
         _login(client, "alice", "alice-pass")

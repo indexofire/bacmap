@@ -120,6 +120,25 @@ class TestDbosTaskEngine:
         # 本夹具替换了运行记录步骤，最后真实执行的带进度步骤是管线本身。
         assert st.current_step == "pipeline"
 
+    def test_progress_fields_exposed_in_list_and_get(self, engine):
+        """v1.10.64：Web 列表/详情要显示「已运行 / 预计剩余」——进度字段必须出库。
+
+        回归：此前只有 ``status()``/CLI/TUI 能拿到 progress_pct/eta_seconds，
+        ``list_tasks()``/``get_task()`` 的行里没有，Web 端只能显示创建时间。
+        """
+        tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-001"]}, "tester")
+        _wait(engine, tid)
+        listed = next(r for r in engine.list_tasks(10) if r["task_id"] == tid)
+        detail = engine.get_task(tid)
+        for row in (listed, detail):
+            assert "progress_pct" in row
+            assert "elapsed_seconds" in row
+            assert "eta_seconds" in row
+            assert "estimated" in row
+        # 终态任务进度固定 100，已运行时长非负
+        assert detail["progress_pct"] == 100
+        assert (detail["elapsed_seconds"] or 0) >= 0
+
     def test_cancel_terminal_task_is_rejected(self, engine):
         """终态任务不得被 cancel 改写（回归：曾无条件置 CANCELLED）。"""
         tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-001"]}, "tester")

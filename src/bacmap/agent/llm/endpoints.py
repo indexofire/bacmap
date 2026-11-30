@@ -36,6 +36,9 @@ class LlmEndpoint(BaseModel):
     tier: str = "T2"
     max_concurrency: int = 1
     api_key_env: str | None = None
+    # 凭据文件（0600）：daemon/systemd 场景不依赖启动 shell 的环境变量；
+    # 与 api_key_env 同时声明时文件优先。内容为单行密钥，首尾空白忽略。
+    api_key_file: str | None = None
     enabled: bool = True
     # 冻结设计 §4.5 声明的能力/管理字段（此前缺失，extra="forbid" 会拒绝按
     # 文档编写的 config.toml——修复为可解析；默认值对齐 §4.5 示例）。
@@ -114,10 +117,42 @@ class LlmConfig(BaseModel):
 
 
 def resolve_api_key(endpoint: LlmEndpoint) -> str:
-    """端点密钥：无 ``api_key_env`` 时用占位值（本地端点不校验）。"""
+    """端点密钥：``api_key_file`` > ``api_key_env`` > 占位值（本地端点不校验）。
+
+    缺凭据时抛 ``RuntimeError`` 而不是把字符串 ``"missing"`` 发给服务端——
+    后者只会换回一个看不懂的 ``401 Invalid credential``。错误文案要能照着修。
+    """
+    if endpoint.api_key_file:
+        path = Path(endpoint.api_key_file).expanduser()
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(
+                f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
+                f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
+            ) from exc
+        if not key:
+            raise RuntimeError(f"端点 {endpoint.name!r} 的凭据文件为空：{path}")
+        return key
     if not endpoint.api_key_env:
         return "local"
-    return os.environ.get(endpoint.api_key_env, "missing")
+    key = os.environ.get(endpoint.api_key_env, "").strip()
+    if not key:
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据未配置：环境变量 {endpoint.api_key_env} 为空。"
+            "请在启动 Web 的 shell 里 export 该变量，或在 "
+            f"[llm.endpoints.{endpoint.name}] 里配置 api_key_file"
+        )
+    return key
+
+
+def credential_status(endpoint: LlmEndpoint) -> tuple[bool, str]:
+    """凭据是否就绪（可用性探测用；不抛异常）。"""
+    try:
+        resolve_api_key(endpoint)
+    except RuntimeError as exc:
+        return False, str(exc)
+    return True, ""
 
 
 def build_openai_model(endpoint: LlmEndpoint, *, api_key: str | None = None) -> Any:

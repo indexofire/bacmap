@@ -15,6 +15,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime
 from statistics import median
+from typing import Any, Protocol
 
 # step → 进度下限（跨任务类型；step 名称本身足够区分）
 _STEP_FLOOR: dict[str, int] = {
@@ -75,7 +76,13 @@ def _median_duration(conn: sqlite3.Connection, task_type: str) -> float | None:
     return float(median(durations)) if durations else None
 
 
-def compute(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, object]:
+class TaskRowLike(Protocol):
+    """``sqlite3.Row`` 与 ``dict`` 都只要求按列名取值（列表接口传的是 dict）。"""
+
+    def __getitem__(self, key: str) -> Any: ...
+
+
+def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
     """任务行 → 可序列化进度块（API/MCP/通知共用）。"""
     state = str(row["state"])
     step = str(row["current_step"] or row["task_type"])

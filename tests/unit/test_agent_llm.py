@@ -72,6 +72,76 @@ def _make_config(
     )
 
 
+class TestCredentials:
+    """v1.10.64：凭据来源与「缺凭据」的可读错误（401 Invalid credential 的正解）。"""
+
+    def test_api_key_file_wins_over_env(self, tmp_path, monkeypatch):
+        from bacmap.agent.llm.endpoints import resolve_api_key
+
+        key_file = tmp_path / "opencode-go.key"
+        key_file.write_text("  sk-from-file \n", encoding="utf-8")
+        monkeypatch.setenv("BACMAP_TEST_KEY", "sk-from-env")
+        ep = LlmEndpoint(
+            name="e",
+            base_url="http://x/v1",
+            model="m",
+            api_key_env="BACMAP_TEST_KEY",
+            api_key_file=str(key_file),
+        )
+        assert resolve_api_key(ep) == "sk-from-file"
+
+    def test_missing_env_raises_actionable_error(self, monkeypatch):
+        from bacmap.agent.llm.endpoints import credential_status, resolve_api_key
+
+        monkeypatch.delenv("BACMAP_TEST_MISSING_KEY", raising=False)
+        ep = LlmEndpoint(
+            name="opencode-go",
+            base_url="http://x/v1",
+            model="m",
+            api_key_env="BACMAP_TEST_MISSING_KEY",
+        )
+        with pytest.raises(RuntimeError, match="BACMAP_TEST_MISSING_KEY"):
+            resolve_api_key(ep)
+        ready, reason = credential_status(ep)
+        assert ready is False
+        assert "BACMAP_TEST_MISSING_KEY" in reason
+        assert "api_key_file" in reason
+
+    def test_missing_key_file_raises(self, tmp_path):
+        from bacmap.agent.llm.endpoints import resolve_api_key
+
+        ep = LlmEndpoint(
+            name="e",
+            base_url="http://x/v1",
+            model="m",
+            api_key_file=str(tmp_path / "nope.key"),
+        )
+        with pytest.raises(RuntimeError, match="读取失败"):
+            resolve_api_key(ep)
+
+    def test_chat_availability_reports_missing_credential(self, tmp_path, monkeypatch):
+        """内置对话的不可用理由要指出是「凭据没配」，而不是笼统的端点问题。"""
+        from bacmap.agent.chat.service import _builtin_availability
+
+        monkeypatch.delenv("BACMAP_TEST_CHAT_KEY", raising=False)
+        (tmp_path / "config.toml").write_text(
+            """
+[llm.endpoints.opencode-go]
+location = "cloud"
+base_url = "https://example.invalid/v1"
+model = "m"
+api_key_env = "BACMAP_TEST_CHAT_KEY"
+
+[llm.routing]
+chat = "opencode-go"
+""",
+            encoding="utf-8",
+        )
+        ready, reason = _builtin_availability(tmp_path, "chat")
+        assert ready is False
+        assert "BACMAP_TEST_CHAT_KEY" in reason
+
+
 class TestEndpoints:
     def test_default_config_has_strata(self):
         cfg = default_config()
