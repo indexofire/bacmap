@@ -626,7 +626,21 @@ export interface ChatTaskRefCard {
   plan_id?: string
 }
 
-export type ChatCard = ChatPlanCard | ChatTaskRefCard | ({ kind: string } & Record<string, unknown>)
+export interface ChatFigureCard {
+  kind: 'bacmap.figure_ref'
+  figure_id: string
+  run_id: string
+  figure_kind?: 'figure' | 'composite'
+  analysis_run_id?: string | null
+  lint_ok?: boolean | null
+  panels?: Array<Record<string, unknown>>
+}
+
+export type ChatCard =
+  | ChatPlanCard
+  | ChatTaskRefCard
+  | ChatFigureCard
+  | ({ kind: string } & Record<string, unknown>)
 
 export interface ChatMessage {
   message_id: string

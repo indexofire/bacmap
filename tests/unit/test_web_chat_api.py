@@ -186,6 +186,37 @@ class TestLegacyModeChat:
         )
         assert missing.status_code == 404
 
+    def test_figure_preview_is_session_scoped(self, chat_env):
+        home, monkeypatch = chat_env
+        client = _make_chat_app(home, monkeypatch, _text_stream)
+        sid = client.post("/api/v1/chat/sessions", json={}).json()["session_id"]
+        fig_dir = home / "results" / "figures" / "run1" / "figure"
+        fig_dir.mkdir(parents=True)
+        (fig_dir / "composition-abc.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (fig_dir / "composition-abc.pdf").write_bytes(b"%PDF-1.4\n")
+        png = client.get(
+            f"/api/v1/chat/sessions/{sid}/figures/run1/composition-abc/png"
+        )
+        assert png.status_code == 200
+        assert png.headers["content-type"].startswith("image/png")
+        pdf = client.get(
+            f"/api/v1/chat/sessions/{sid}/figures/run1/composition-abc/pdf"
+        )
+        assert pdf.status_code == 200
+        assert pdf.headers["content-type"].startswith("application/pdf")
+        assert (
+            client.get(
+                f"/api/v1/chat/sessions/{sid}/figures/run1/composition-abc/svg"
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/api/v1/chat/sessions/{sid}/figures/../../etc/passwd/png"
+            ).status_code
+            == 404
+        )
+
     def test_session_crud(self, chat_env):
         home, monkeypatch = chat_env
         client = _make_chat_app(home, monkeypatch, _text_stream)

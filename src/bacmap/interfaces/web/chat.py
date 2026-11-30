@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from bacmap.agent.chat.agui import encode_sse
@@ -139,6 +139,7 @@ def build_chat_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     _session_read_routes(router, engine)
     _session_write_routes(router, engine)
     _run_route(router, engine)
+    _figure_routes(router, engine)
 
 
 def _session_read_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
@@ -265,4 +266,77 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
             events(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+
+def _run_readable(engine: DbosTaskEngine, actor: ChatActor, run_id: str) -> bool:
+    """Chat figure URLs obey the same run ownership rule as the AMR tool."""
+    if actor.can_read_all:
+        return True
+    from bacmap.store.runs import read_run
+
+    try:
+        run = read_run(run_id, Path(engine.home) / "runs.sqlite")
+    except Exception:
+        return False
+    if run is None or not run.task_id:
+        return False
+    try:
+        from bacmap.tools.spec import TaskId
+
+        task = engine.get_task(TaskId(run.task_id))
+    except Exception:
+        return False
+    return str(task.get("submitted_by", "")) == actor.username
+
+
+def _figure_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
+    """Read-only preview/download for figures produced in a chat.
+
+    The URL is scoped by session + run so a guessed figure id cannot escape the
+    session owner's runs; files are searched only below that run's figure root.
+    """
+    import re
+
+    from bacmap.interfaces.web.rbac import Permission, require_permission
+
+    safe_id = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+    @router.get("/chat/sessions/{session_id}/figures/{run_id}/{figure_id}/{kind}")
+    def chat_figure(
+        session_id: str,
+        run_id: str,
+        figure_id: str,
+        kind: str,
+        request: Request,
+    ) -> FileResponse:
+        require_permission(request, Permission.DATA_READ)
+        actor = _chat_actor(request)
+        with _store(engine) as store:
+            if store.get_session(session_id, actor.user_id) is None:
+                raise HTTPException(404, "chat session not found")
+        if kind not in {"png", "pdf"}:
+            raise HTTPException(404, "figure not found")
+        if not (safe_id.fullmatch(run_id) and safe_id.fullmatch(figure_id)):
+            raise HTTPException(404, "figure not found")
+        if not _run_readable(engine, actor, run_id):
+            raise HTTPException(404, "figure not found")
+        base = Path(engine.home) / "results" / "figures" / run_id
+        if not base.is_dir():
+            raise HTTPException(404, "figure not found")
+        root = base.resolve()
+        candidates = [
+            path
+            for path in base.rglob(f"{figure_id}.{kind}")
+            if path.is_file() and path.resolve().is_relative_to(root)
+        ]
+        if not candidates:
+            raise HTTPException(404, "figure not found")
+        path = max(candidates, key=lambda item: item.stat().st_mtime)
+        media = "image/png" if kind == "png" else "application/pdf"
+        return FileResponse(
+            path,
+            media_type=media,
+            filename=f"{figure_id}.{kind}",
+            content_disposition_type="inline",
         )

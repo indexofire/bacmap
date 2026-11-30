@@ -35,7 +35,7 @@ from bacmap.tools.spec import DataClass
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 16_000
-_CARD_EVENTS = ("bacmap.plan_card", "bacmap.task_ref")
+_CARD_EVENTS = ("bacmap.plan_card", "bacmap.task_ref", "bacmap.figure_ref")
 
 BuiltinFactory = Callable[[], ChatBackend]
 ExternalFactory = Callable[[str], ChatBackend | None]

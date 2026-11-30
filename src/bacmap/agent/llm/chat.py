@@ -364,11 +364,19 @@ class _GaxisChatTooling:
 
     _DEFERRED = frozenset({"ingest_paper", "reproduce_chart_code"})
 
-    def __init__(self, home: Path, engine: Any, actor: Any, ceiling: DataClass) -> None:
+    def __init__(
+        self,
+        home: Path,
+        engine: Any,
+        actor: Any,
+        ceiling: DataClass,
+        side: list[AgUiEvent],
+    ) -> None:
         self._home = Path(home)
         self._engine = engine
         self._actor = actor
         self._ceiling = ceiling
+        self._side = side
         self._upstream: Any | None = None
 
     def _build(self) -> Any:
@@ -418,7 +426,7 @@ class _GaxisChatTooling:
         ) -> str:
             if not self._run_visible(run_id):
                 return _dump({"error": "run not found"})
-            return await _render(
+            text = await _render(
                 {
                     "run_id": run_id,
                     "min_prevalence": min_prevalence,
@@ -428,6 +436,25 @@ class _GaxisChatTooling:
                     "out_dir": out_dir,
                 }
             )
+            try:
+                payload = json.loads(text)
+            except (TypeError, ValueError):
+                return text
+            if isinstance(payload, dict) and payload.get("figure_id"):
+                self._side.append(
+                    CustomEvent(
+                        name="bacmap.figure_ref",
+                        value={
+                            "figure_id": str(payload["figure_id"]),
+                            "run_id": run_id,
+                            "figure_kind": str(payload.get("kind") or "figure"),
+                            "analysis_run_id": payload.get("analysis_run_id"),
+                            "lint_ok": payload.get("lint_ok"),
+                            "panels": payload.get("panels") or [],
+                        },
+                    )
+                )
+            return text
 
         schema = {
             "type": "object",
@@ -602,10 +629,12 @@ class BuiltinChatBackend:
         schema = dict(spec.legacy_schema.get("parameters") or {"type": "object"})
         return Tool.from_schema(run, name=name, description=description, json_schema=schema)
 
-    def _gaxis_tools(self, ctx: ChatRunContext, ceiling: DataClass) -> list[Tool]:
+    def _gaxis_tools(
+        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
+    ) -> list[Tool]:
         """Optional gaxis tools; absent without BACMAP_GAXIS_URL (behaviour unchanged)."""
         try:
-            return _GaxisChatTooling(self._home, self._engine, ctx.actor, ceiling).tools()
+            return _GaxisChatTooling(self._home, self._engine, ctx.actor, ceiling, side).tools()
         except Exception as exc:
             logger.warning("gaxis chat tools skipped: %s", exc)
             return []
@@ -646,7 +675,7 @@ class BuiltinChatBackend:
         self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
     ) -> list[Tool]:
         tools = self._registry_tools(ceiling, ctx.actor.can_read_all)
-        tools.extend(self._gaxis_tools(ctx, ceiling))
+        tools.extend(self._gaxis_tools(ctx, ceiling, side))
         tools.extend(self._task_tools(ctx, ceiling, side))
         tools.extend(self._plan_tools(ctx, side))
         return tools

@@ -646,8 +646,43 @@ class TestGaxisChatTools:
             can_confirm_plans=False,
             is_admin=False,
         )
-        tooling = _GaxisChatTooling(tmp_path / "home", backend._engine, user, DataClass.D4)
+        tooling = _GaxisChatTooling(tmp_path / "home", backend._engine, user, DataClass.D4, [])
         tool = tooling._amr_tool()
         assert tool is not None
         out = asyncio.run(tool.function(run_id="r1"))
         assert json.loads(out) == {"error": "run not found"}
+
+
+def test_amr_tool_emits_figure_card(tmp_path, monkeypatch):
+    import asyncio
+
+    from bacmap.agent.chat.agui import CustomEvent
+    from bacmap.agent.llm.chat import _GaxisChatTooling
+
+    async def fake_render(args):
+        return json.dumps(
+            {
+                "figure_id": "composition-abc",
+                "kind": "composite",
+                "analysis_run_id": "a1",
+                "lint_ok": True,
+                "panels": [{"label": "A"}],
+                "outputs": [],
+            }
+        )
+
+    monkeypatch.setattr(
+        "bacmap.interfaces.mcp.upstream.amr_figure._render", fake_render
+    )
+    side = []
+    actor = _actor()
+    tooling = _GaxisChatTooling(tmp_path / "home", None, actor, DataClass.D4, side)
+    tool = tooling._amr_tool()
+    assert tool is not None
+    raw = asyncio.run(tool.function(run_id="run1"))
+    assert json.loads(raw)["figure_id"] == "composition-abc"
+    event = next(item for item in side if isinstance(item, CustomEvent))
+    assert event.name == "bacmap.figure_ref"
+    assert event.value["figure_id"] == "composition-abc"
+    assert event.value["run_id"] == "run1"
+    assert event.value["figure_kind"] == "composite"

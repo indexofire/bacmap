@@ -3,11 +3,12 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from './Icon.vue'
 import ChatPlanCard from './ChatPlanCard.vue'
+import ChatFigureCard from './ChatFigureCard.vue'
 import TaskProgressSteps from './TaskProgressSteps.vue'
 import { renderSafeMarkdown } from '../lib/markdown'
 import { useChat } from '../composables/useChat'
 import { useTaskEvents } from '../composables/useTaskEvents'
-import type { ChatPlanCard as PlanCardT, ChatTaskRefCard } from '../types'
+import type { ChatFigureCard as FigureCardT, ChatPlanCard as PlanCardT, ChatTaskRefCard } from '../types'
 import { shortId } from '../lib/format'
 
 const props = defineProps<{ mode: 'drawer' | 'page' }>()
@@ -54,6 +55,9 @@ function isPlanCard(card: { kind: string }): card is PlanCardT {
 }
 function isTaskRef(card: { kind: string }): card is ChatTaskRefCard {
   return card.kind === 'bacmap.task_ref'
+}
+function isFigureRef(card: { kind: string }): card is FigureCardT {
+  return card.kind === 'bacmap.figure_ref'
 }
 function md(text: string): string {
   return renderSafeMarkdown(text)
@@ -240,6 +244,7 @@ function backendLabel(id: string): string {
               </RouterLink>
               <TaskProgressSteps :task-id="card.task_id" />
             </template>
+            <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" />
           </template>
         </template>
       </div>

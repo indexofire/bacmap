@@ -7,6 +7,7 @@ import type {
   AgUiEvent,
   ChatCapabilities,
   ChatCard,
+  ChatFigureCard,
   ChatMessage,
   ChatPageContext,
   ChatPlanCard,
@@ -187,6 +188,18 @@ function upsertCard(cards: ChatCard[], card: ChatCard): void {
     else cards.push(card)
     return
   }
+  if (card.kind === 'bacmap.figure_ref') {
+    const fig = card as ChatFigureCard
+    const idx = cards.findIndex(
+      (c) =>
+        c.kind === 'bacmap.figure_ref' &&
+        (c as ChatFigureCard).figure_id === fig.figure_id &&
+        (c as ChatFigureCard).run_id === fig.run_id,
+    )
+    if (idx >= 0) cards.splice(idx, 1, card)
+    else cards.push(card)
+    return
+  }
   if (card.kind === 'bacmap.task_ref') {
     const ref = card as ChatTaskRefCard
     const idx = cards.findIndex(
@@ -248,7 +261,11 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       if (ev.name === 'bacmap.queue_status') {
         const value = ev.value as { queued?: boolean }
         queueWaiting.value = value.queued === true
-      } else if (ev.name === 'bacmap.plan_card' || ev.name === 'bacmap.task_ref') {
+      } else if (
+        ev.name === 'bacmap.plan_card' ||
+        ev.name === 'bacmap.task_ref' ||
+        ev.name === 'bacmap.figure_ref'
+      ) {
         const value = ev.value as Record<string, unknown>
         upsertCard(draft.cards, { kind: ev.name, ...value } as ChatCard)
       }
