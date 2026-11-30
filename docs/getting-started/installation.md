@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/indexofire/bacmap/main/scripts/setu
 git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # all environments: Python 3.12 + Snakemake 9 + tools
 pixi shell            # activate it
-bacmap --version      # 0.1.10
+bacmap --version      # 0.1.11
 ```
 
 What `pixi install` provides:

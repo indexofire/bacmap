@@ -78,7 +78,7 @@ Prefer to wire it yourself:
 git clone <repo> bacmap && cd bacmap
 pixi install            # runtime environment (Python 3.12 + bioinformatics tools)
 pixi shell
-bacmap --version        # 0.1.10
+bacmap --version        # 0.1.11
 bacmap config init      # optional: create config from config.example.toml
 bacmap doctor           # health check
 bacmap start web        # http://127.0.0.1:8800/console/

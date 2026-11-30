@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+- 暂无。
+
+## [0.1.11] - 2026-11-30
+
+仅此一项安全修复（补 v0.1.10 未覆盖的内容）：`bacmap update` 到 v0.1.11 即可获得。
+
 ### 安全：MCP 摘除落盘型 CLI 工具（v1.10.62）
 
 - **`bio_align` / `bio_samtools` / `bio_variant` effect 修正为 `WRITE`**（冻结规则 5 违例，同
