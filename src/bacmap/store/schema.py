@@ -16,6 +16,7 @@ DDL 的唯一来源仍是各 store 模块（本模块只做**文件级**汇总�
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from bacmap.store.migrations import Migration, migrate
@@ -164,6 +165,42 @@ def knowledge_migrations() -> tuple[Migration, ...]:
     from bacmap.store.knowledge import DDL_STATEMENTS
 
     return (Migration(1, "baseline: knowledge entries + fts", DDL_STATEMENTS),)
+
+
+def schema_targets(home: Path | str) -> list[tuple[Path, tuple[Migration, ...]]]:
+    """每个物理库 → 该库的迁移清单（``bacmap update`` / doctor 共用）。
+
+    只列**已声明**的库；是否已创建由调用方判断（新库在首次使用时建到最新）。
+    """
+    from bacmap.research.store import RESEARCH_MIGRATIONS
+    from bacmap.store.baseline import BASELINE_MIGRATIONS
+    from bacmap.store.genome_object_service import GOM_MIGRATIONS
+    from bacmap.store.runs import RUNS_MIGRATIONS
+    from bacmap.tasks.spec import TASKS_MIGRATIONS
+
+    root = Path(home)
+    return [
+        (root / "tasks.sqlite", TASKS_MIGRATIONS),
+        (root / "gom.sqlite", GOM_MIGRATIONS),
+        (root / "runs.sqlite", RUNS_MIGRATIONS),
+        (root / "baseline.sqlite", BASELINE_MIGRATIONS),
+        (root / "research.sqlite", RESEARCH_MIGRATIONS),
+        (root / "data" / "bacmap.sqlite", data_migrations()),
+        (root / "data" / "knowledge.sqlite", knowledge_migrations()),
+    ]
+
+
+def pending_migrations(
+    db_path: Path | str, migrations: Sequence[Migration]
+) -> list[Migration]:
+    """``db_path`` 上尚未应用的迁移（库不存在时返回空：首次使用会建到最新）。"""
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    from bacmap.store.migrations import schema_version
+
+    current = schema_version(path)
+    return [m for m in migrations if m.version > current]
 
 
 def ensure_data_schema(db_path: Path | str) -> None:

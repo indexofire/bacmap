@@ -11,6 +11,20 @@
 
 `--version` 打印程序版本。
 
+## `bacmap update`（升级）
+
+```text
+bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
+              [--no-restart] [--dry-run] [--json] [--home H]
+```
+
+- `--check`：只读报告本地/远端提交、依赖是否变化、各库当前版本与待迁移条数（`--json` 可脚本化）；
+- 代码用 `git pull --ff-only`；工作区有未提交改动时拒绝（`--force` 放行）；
+- 依赖只在 `pixi.toml` / `pixi.lock` / `pyproject.toml` 变化时跑 `pixi install`（`--skip-deps` 不跑）；
+- 数据库逐库执行已声明的编号迁移（ADR-13：迁移前自动备份、IMMEDIATE 事务、拒绝降级）；
+- 检测到 Web 守护进程在跑时用新代码重启（`--no-restart` 关闭）；
+- checkout 定位顺序：`$BACMAP_HOME/install.json`（安装器写入）→ 源码布局 → pixi 环境布局，可用 `--repo` 显式指定。
+
 不带子命令调用某个命令组（`bacmap`、`bacmap task`、`bacmap start` …）等价于在该层加
 `-h`：打印该层帮助并以 `0` 退出，让下一步始终可见。真正写错（未知子命令、缺必填参数）
 仍由 argparse 报错，退出码 `2`，错误信息进 stderr。

@@ -11,6 +11,22 @@ The `bacmap` executable has two kinds of top-level entries:
 
 `--version` prints the program version.
 
+## `bacmap update`
+
+```text
+bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
+              [--no-restart] [--dry-run] [--json] [--home H]
+```
+
+`--check` reports local/remote commits, whether dependencies changed, and each database's
+current version plus pending migrations (`--json` for scripts). Code is updated with
+`git pull --ff-only` (refused when the checkout is dirty unless `--force`); `pixi install`
+only runs when `pixi.toml` / `pixi.lock` / `pyproject.toml` changed; every declared numbered
+migration is applied (ADR-13: automatic backup, IMMEDIATE transaction, downgrade refused);
+a running web daemon is restarted with the new code unless `--no-restart`. The checkout is
+located via `$BACMAP_HOME/install.json` (written by the installer), then the source layout,
+then the pixi environment layout; `--repo` overrides.
+
 Running a command group without its sub-command (`bacmap`, `bacmap task`, `bacmap start` …)
 behaves like adding `-h` at that level: it prints that level's help and exits `0`, so the next
 step is always visible. Genuinely wrong input (an unknown sub-command, a missing required

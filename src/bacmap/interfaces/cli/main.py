@@ -1249,12 +1249,14 @@ def build_parser() -> argparse.ArgumentParser:
     from bacmap.interfaces.cli.records import add_parser as add_record_parser
     from bacmap.interfaces.cli.research import add_parser as add_research_parser
     from bacmap.interfaces.cli.specimens import add_parser as add_specimen_parser
+    from bacmap.interfaces.cli.update_cmd import add_parser as add_update_parser
     from bacmap.interfaces.cli.users import add_parser as add_user_parser
 
     add_record_parser(sub, _add_home, _add_json)
     add_config_parser(sub, _add_home, _add_json)
     add_research_parser(sub, _add_home, _add_json)
     add_agent_parser(sub, _add_home, _add_json)
+    add_update_parser(sub, _add_home, _add_json)
     add_evidence_parser(sub, _add_home, _add_json)
     add_imports_parser(sub, _add_home, _add_json)
     add_isolate_parser(sub, _add_home, _add_json)

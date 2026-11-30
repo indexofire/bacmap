@@ -15,6 +15,16 @@
 
 ### 安装
 
+- **新增 `bacmap update`（v1.10.72）**：一条命令完成「代码 + 依赖 + 数据库 schema」升级。
+  `--check` 只读报告（本地/远端提交、依赖是否变化、每个库的当前版本与待迁移条数，`--json`
+  可脚本化）；代码用 `git pull --ff-only`（工作区脏时拒绝，`--force` 放行）；依赖仅在
+  `pixi.toml`/`pixi.lock`/`pyproject.toml` 变化时才 `pixi install`；数据库按 `store/schema.py`
+  的文件级清单逐库执行编号迁移（沿用 ADR-13 的自动备份/事务/拒绝降级）；检测到 Web
+  守护进程在跑时用新代码重启（`--no-restart` 关闭）；checkout 定位顺序为
+  `$BACMAP_HOME/install.json` → 源码布局 → pixi 环境布局，`--repo` 可覆盖。安装器同步写入
+  `install.json`，升级提示改为 `bacmap update`。文档（CLI 参考与安装页双语）同步。
+  测试基线 2551 → 2560（+9 update 契约测试）。
+
 - **新增交互式安装器 `docs/install.sh`（发布为 <https://bacmap.dev/install.sh>）**：
   `curl -fsSL https://bacmap.dev/install.sh | bash` 一条命令装完系统与配套软件。
   ①双语（English / 中文，按 `LANG` 预选、可 `--lang` 指定）；②三种安装模式——

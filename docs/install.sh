@@ -129,7 +129,7 @@ t_en() {
         sum_mcp) echo "MCP server  : %s start mcp";;
         sum_cmds) echo "Commands    : bacmap-web start|stop, bacmap doctor, bacmap start mcp";;
         sum_cmds_mcp) echo "Commands    : bacmap start mcp (stdio), bacmap doctor, bacmap --help";;
-        sum_upgrade) echo "Upgrade     : re-run this installer (git pull + pixi install + restart)";;
+        sum_upgrade) echo "Upgrade     : bacmap update (or re-run this installer)";;
         sum_docs) echo "Docs        : https://bacmap.dev/";;
         uninstall_step) echo "Uninstalling";;
         uninstall_stop) echo "Stopping the web console";;
@@ -217,7 +217,7 @@ t_zh() {
         sum_mcp) echo "MCP 服务    ：%s start mcp";;
         sum_cmds) echo "常用命令    ：bacmap-web start|stop、bacmap doctor、bacmap start mcp";;
         sum_cmds_mcp) echo "常用命令    ：bacmap start mcp（stdio）、bacmap doctor、bacmap --help";;
-        sum_upgrade) echo "升级        ：重新运行本脚本（git pull + pixi install + 重启）";;
+        sum_upgrade) echo "升级        ：bacmap update（或重新运行本脚本）";;
         sum_docs) echo "文档        ：https://bacmap.dev/zh/";;
         uninstall_step) echo "卸载";;
         uninstall_stop) echo "停止控制台";;
@@ -836,6 +836,20 @@ if [ "$SKIP_DB" = "0" ]; then
     run "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" python "$INSTALL_DIR/scripts/setup_annotation_dbs.py"
 else
     info "$(t db_skip)"
+fi
+
+# ── install metadata（bacmap update 靠它定位 checkout） ─────────────────────
+if [ "$DRY_RUN" = "0" ]; then
+    mkdir -p "$HOME/.local/share/bacmap"
+    cat >"$HOME/.local/share/bacmap/install.json" <<EOF
+{
+  "repo_dir": "$INSTALL_DIR",
+  "repo_url": "$REPO_URL",
+  "mode": "$MODE",
+  "installed_at": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
+  "installer": "$INSTALLER_VERSION"
+}
+EOF
 fi
 
 # ── doctor ──────────────────────────────────────────────────────────────────

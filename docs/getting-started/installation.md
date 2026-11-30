@@ -221,6 +221,13 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 
 </details>
 
+### Upgrade
+
+```bash
+bacmap update --check   # dry run: what would change
+bacmap update           # pull + deps (only when changed) + migrations + restart
+```
+
 ## 3. Data root and first health check
 
 bacmap stores everything under `BACMAP_HOME` (default `~/.local/share/bacmap`):

@@ -203,6 +203,13 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 
 </details>
 
+### 升级
+
+```bash
+bacmap update --check   # 先看会变什么（只读）
+bacmap update           # 拉代码 + 装依赖（仅在变化时）+ 迁移数据库 + 重启控制台
+```
+
 ## 3. 数据根目录与首次体检
 
 bacmap 把所有内容存放在 `BACMAP_HOME`（默认 `~/.local/share/bacmap`）之下：
