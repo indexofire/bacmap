@@ -522,9 +522,9 @@ class StrainGenotypeIndex:
             "gc_pct": row["gc_pct"],
             "st": str(row["mlst_st"] or "N/A"),
             "serovar": str(row["serotype"] or "N/A"),
-            "n_card": int(row["n_card"] or 0),
-            "n_vfdb": int(row["n_vfdb"] or 0),
-            "n_plasmid": int(row["n_plasmid"] or 0),
+            "n_card": int(row["n_card"]) if row["n_card"] is not None else None,
+            "n_vfdb": int(row["n_vfdb"]) if row["n_vfdb"] is not None else None,
+            "n_plasmid": int(row["n_plasmid"]) if row["n_plasmid"] is not None else None,
             "specimen_id": str(row["specimen_id"] or ""),
             "isolate_id": str(row["isolate_id"] or ""),
             "owner_user_id": str(row["owner_user_id"] or ""),
@@ -563,6 +563,12 @@ class StrainGenotypeIndex:
             item["plasmids"] = sorted(
                 {str(p) for p in plasmids if str(p).strip()}
             ) if isinstance(plasmids, list) else []
+            if item["n_card"] is None:
+                item["n_card"] = len(item["card_genes"])
+            if item["n_vfdb"] is None:
+                item["n_vfdb"] = len(item["vfdb_genes"])
+            if item["n_plasmid"] is None:
+                item["n_plasmid"] = len(item["plasmids"])
 
     def find_similar(
         self,

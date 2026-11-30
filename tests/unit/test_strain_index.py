@@ -325,3 +325,50 @@ class TestDeepAuditFixes:
         assert idx.find_similar("U") == []
         # 有分型的对照组不受影响
         assert [m.strain_id for m in idx.find_similar("S1")] == []
+
+
+def test_null_counts_filled_from_gene_lists(idx):
+    idx.upsert(
+        strain_id="LEG-001",
+        organism="Escherichia coli",
+        species="E.coli",
+        plasmid_types=["IncFIB", "IncFII"],
+        amr_genes=[
+            {"gene": "blaCTX-M-15", "database": "card", "coverage": 100.0, "identity": 99.0},
+            {"gene": "tet(A)", "database": "card", "coverage": 100.0, "identity": 98.0},
+            {"gene": "stx2", "database": "vfdb", "coverage": 100.0, "identity": 99.0},
+        ],
+    )
+    idx._conn.execute(
+        "UPDATE strain_genotype_index SET n_card=NULL, n_vfdb=NULL, n_plasmid=NULL"
+        " WHERE strain_id = ?",
+        ("LEG-001",),
+    )
+    idx._conn.commit()
+    rows, total = idx.sample_page(query="LEG-001")
+    assert total == 1
+    row = rows[0]
+    assert row["n_card"] == 2
+    assert row["n_vfdb"] == 1
+    assert row["n_plasmid"] == 2
+
+
+def test_explicit_counts_not_overwritten(idx):
+    idx.upsert(
+        strain_id="LEG-002",
+        organism="Escherichia coli",
+        species="E.coli",
+        plasmid_types=["IncFIB"],
+        amr_genes=[
+            {"gene": "blaCTX-M-15", "database": "card", "coverage": 100.0, "identity": 99.0},
+            {"gene": "stx2", "database": "vfdb", "coverage": 100.0, "identity": 99.0},
+        ],
+        n_card=7,
+        n_vfdb=3,
+        n_plasmid=4,
+    )
+    rows, _ = idx.sample_page(query="LEG-002")
+    row = rows[0]
+    assert row["n_card"] == 7
+    assert row["n_vfdb"] == 3
+    assert row["n_plasmid"] == 4
