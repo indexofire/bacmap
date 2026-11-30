@@ -44,10 +44,52 @@ in-task interpretation/gateway paths degrade (C3).
 ### One-line install (Linux/macOS)
 
 ```bash
+curl -fsSL https://bacmap.dev/install.sh | bash
+```
+
+The installer is interactive (English / 中文) and asks for the install mode:
+
+| Mode | What you get |
+|---|---|
+| **Workstation** | one operator; a personal access key (`bacmap personal init`), web console bound to loopback |
+| **Lab** | multiple users with roles; creates an admin account (`BACMAP_WEB_AUTH=accounts`) |
+| **Headless** | MCP server only — no web console, no login |
+
+It then installs pixi if needed, clones this repository, runs `pixi install`, writes
+`~/.config/bacmap/config.toml`, adds `bacmap` / `bacmap-web` shims to `~/.local/bin`,
+optionally installs a systemd user unit, starts the console and runs `bacmap doctor`.
+Everything stays under `$HOME` (no root); re-running upgrades the checkout in place.
+
+Useful flags (all optional):
+
+```bash
+# fully non-interactive, e.g. for automation
+curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
+
+--lang en|zh          interface language
+--mode workstation|lab|mcp
+--dir PATH            install directory (default ~/bacmap)
+--port N / --bind ADDR
+--skip-deps           do not run `pixi install` (fast smoke install)
+--with-db             also download annotation databases (tens of GB)
+--with-systemd | --no-systemd | --no-start
+--dry-run             print the plan and change nothing
+--uninstall           stop the console and remove shims/unit (data is kept)
+```
+
+Non-interactive secrets: `BACMAP_ADMIN_PASSWORD` (lab mode) supplies the admin password;
+`BACMAP_SKIP_DOCTOR=1` skips the final health check.
+
+<details>
+<summary>Non-interactive script for CI (no TUI, no web console)</summary>
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/indexofire/bacmap/main/scripts/setup.sh | bash
 ```
 
-This checks prerequisites, clones the repo, runs `pixi install` and `bacmap doctor`.
+`scripts/setup.sh` is the previous minimal installer: prerequisites + clone + `pixi install`
++ `bacmap doctor`, no questions asked.
+</details>
 
 <details>
 <summary>Manual install (step by step)</summary>
@@ -56,7 +98,7 @@ This checks prerequisites, clones the repo, runs `pixi install` and `bacmap doct
 git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # all environments: Python 3.12 + Snakemake 9 + tools
 pixi shell            # activate it
-bacmap --version      # 0.1.5
+bacmap --version      # 0.1.10
 ```
 
 What `pixi install` provides:

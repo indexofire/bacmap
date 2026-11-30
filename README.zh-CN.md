@@ -61,6 +61,12 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
 ## 快速开始
 
 ```bash
+curl -fsSL https://bacmap.dev/install.sh | bash   # 交互式：中/英，workstation | lab | headless
+```
+
+也可以按下面的步骤手动装：
+
+```bash
 git clone <repo> bacmap && cd bacmap
 pixi install            # 运行时环境（Python 3.12 + 生信工具链）
 pixi shell

@@ -1,0 +1,121 @@
+"""`docs/install.sh` 的静态与行为约定（发布为 https://bacmap.dev/install.sh）。
+
+只做低成本检查：语法、帮助/版本、i18n 覆盖、非交互守卫、dry-run 计划，
+以及 CI 依赖的「绝不阻塞在提示上」。真正的安装流程靠人工/发布前冒烟。
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "docs" / "install.sh"
+
+
+def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    base = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        # 隔离宿主环境影响
+        "BACMAP_SKIP_DOCTOR": "1",
+    }
+    if env:
+        base.update(env)
+    for key in ("BACMAP_INSTALL_LANG", "BACMAP_INSTALL_MODE", "BACMAP_INSTALL_DIR"):
+        base.pop(key, None)
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        stdin=subprocess.DEVNULL,  # 模拟 `curl | bash`（stdin 不是终端）
+        env=base,
+    )
+
+
+def test_script_is_present_and_executable_syntax():
+    assert SCRIPT.is_file()
+    res = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_help_and_version():
+    help_out = _run("--help")
+    assert help_out.returncode == 0
+    for flag in ("--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps"):
+        assert flag in help_out.stdout
+
+    ver = _run("--version")
+    assert ver.returncode == 0
+    assert ver.stdout.startswith("install.sh ")
+
+
+def test_non_interactive_without_mode_explains_itself():
+    """`curl | bash` 没有终端又没给 --mode 时：给出可复制的命令行，而不是默默安装。"""
+    res = _run("--dry-run")
+    assert res.returncode == 1
+    combined = res.stdout + res.stderr
+    assert "--mode workstation" in combined
+    assert "--mode lab" in combined
+
+
+def test_dry_run_plans_without_touching_the_system(tmp_path: Path):
+    target = tmp_path / "bacmap-dry"
+    res = _run(
+        "--yes",
+        "--dry-run",
+        "--lang",
+        "zh",
+        "--mode",
+        "lab",
+        "--dir",
+        str(target),
+        "--port",
+        "8899",
+        "--skip-deps",
+        "--no-start",
+        "--no-systemd",
+        env={"HOME": str(tmp_path / "home")},
+    )
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+    # 中文界面 + 计划内容
+    assert "安装方案" in out
+    assert "lab" in out
+    # dry-run 必须不落盘：目录/配置/入口都不应出现
+    assert not target.exists()
+    home = tmp_path / "home"
+    assert not (home / ".local/bin/bacmap").exists()
+    assert not (home / ".config/bacmap/install.env").exists()
+
+
+@pytest.mark.parametrize("lang,needle", [("en", "Install mode"), ("zh", "安装模式")])
+def test_language_switch(lang: str, needle: str, tmp_path: Path):
+    res = _run(
+        "--yes",
+        "--dry-run",
+        "--lang",
+        lang,
+        "--mode",
+        "workstation",
+        "--dir",
+        str(tmp_path / "d"),
+        "--skip-deps",
+        "--no-start",
+        "--no-systemd",
+        env={"HOME": str(tmp_path / "h")},
+    )
+    # --yes 时不打印菜单，但横幅/阶段标题应已本地化
+    combined = res.stdout + res.stderr
+    assert ("installer" if lang == "en" else "安装向导") in combined
+    assert res.returncode == 0
+
+
+def test_prompts_use_dev_tty_for_pipe_installs():
+    """`curl ... | bash` 时 stdin 是脚本本身：交互必须走 /dev/tty。"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert "/dev/tty" in src
+    assert "read -r ans <&" in src

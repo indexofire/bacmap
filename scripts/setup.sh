@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# bacmap one-line installer (PLAN #2)
+# bacmap non-interactive installer (CI / automation).
+#
+# For humans use the interactive installer instead:
+#   curl -fsSL https://bacmap.dev/install.sh | bash
+#
+# Original one-line installer (PLAN #2)
 # Usage: curl -fsSL https://raw.githubusercontent.com/indexofire/bacmap/main/scripts/setup.sh | bash
 #
 # Steps:
