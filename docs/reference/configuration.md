@@ -121,6 +121,7 @@ endpoint by name.
 | `tier` | `T2` | capability tier; roles declare a minimum |
 | `max_concurrency` | `1` | per-endpoint semaphore (local models often need 1) |
 | `api_key_env` | — | **name** of the env var holding the key |
+| `api_key_file` | — | path to a `0600` one-line key file; takes precedence over `api_key_env` and keeps daemons (no shell env) working |
 | `enabled` | `true` | disable without deleting |
 | `supports_tools_with_schema` | `false` | endpoint capability metadata |
 | `constrained_decoding` | `false` | capability metadata |

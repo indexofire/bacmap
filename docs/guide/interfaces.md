@@ -42,6 +42,7 @@ Console routes:
 | `/console/tasks` | task list, filters and submit drawer (analyze/curate) |
 | `/console/tasks/{id}` | task detail, event timeline, approval card, cancel |
 | `/console/plans`, `/console/plans/{id}` | agent-proposed plans, full parameters, confirm/reject |
+| `/console/chat` | Full-page AI assistant (session list + workspace); the top-right 「AI 助手」 button opens the same workspace as a drawer: drag to resize 360–720px (width remembered), `Esc` closes, full-screen sheet on narrow viewports, and it only pushes the page at ≥1740px (otherwise it floats above it) |
 | `/console/specimens`, `/console/specimens/{id}` | specimens, their isolates and libraries; an inline form links unassigned isolates/datasets to a specimen; the detail page can delete a specimen (empty by default, or unlink its isolates first — isolates/data are kept) |
 | `/console/isolates`, `/console/isolates/{id}` | isolate entities, specimen link and libraries; the detail page can delete an empty isolate (linked data blocks deletion) |
 | `/console/samples`, `/console/samples/{id}` | libraries (sequencing data): the list shows species, genome size, contig count and GC per library; every column header sorts instantly in the browser (all rows are loaded once, so sorting/filtering/paging make no further requests); the detail page adds per-library results/annotation, a visual assembly-QC panel (QUAST KPIs, contig length/GC distributions, Nx curve) and a “full report” tab that embeds the report, with new-tab/download shortcuts |
@@ -56,6 +57,8 @@ Console routes:
 | `/research` | advanced research tooling (phylogenetics, logistic, object writes; Jinja) |
 | `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=light|gray` for the light/gray report (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
 | `/api/v1/*` | JSON API (see [HTTP API reference](../reference/api.md)) |
+
+Console static assets: `/console/assets/*` are content-hashed and cached as `immutable`; the SPA shell (`/console/`, `index.html`, `theme-init.js`) revalidates on every load (`no-cache`), so an upgrade never serves an old shell pointing at deleted chunks. Legacy paths (`/tasks`, `/specimens`, `/isolates`, `/imports`, `/species`, `/chat`, `/admin/users`, …) 307-redirect to `/console/...`.
 
 The sample detail page has two tabs: **details** and **full report**. The report tab embeds the
 same standalone HTML in a same-origin iframe; “open in new tab” and “download HTML” remain

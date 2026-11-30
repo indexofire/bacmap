@@ -122,6 +122,7 @@ allow_drafts = false
 | `tier` | `T2` | 能力档位；角色声明最低要求 |
 | `max_concurrency` | `1` | 每端点信号量（本地模型通常需要 1） |
 | `api_key_env` | — | 存放密钥的环境变量**名** |
+| `api_key_file` | — | 密钥文件路径（`0600`，单行）；与 `api_key_env` 同时声明时**文件优先**，用于 daemon/systemd 这类拿不到 shell 环境的场景 |
 | `enabled` | `true` | 不删除即可停用 |
 | `supports_tools_with_schema` | `false` | 端点能力元数据 |
 | `constrained_decoding` | `false` | 能力元数据 |

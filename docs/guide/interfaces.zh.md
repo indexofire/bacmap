@@ -35,10 +35,11 @@ pixi run -e web web-build
 | 路由 | 用途 |
 |---|---|
 | `/console/` | 仪表盘：先数据库概览，再任务（KPI/7 天趋势/状态/待审批），最后物种优先的型别统计 |
-| `/console/tasks` | 任务列表、筛选与提交抽屉（analyze/curate） |
+| `/console/tasks` | 任务列表：状态/类型/时间范围筛选、ID 一键复制、键盘可达；仪表盘 KPI 卡片带 `?state=…` 直达同一筛选 |
 | `/console/tasks/{id}` | 任务详情、事件时间线、审批卡、取消 |
-| `/console/plans`、`/console/plans/{id}` | 智能体提出的计划、完整参数、确认/拒绝 |
-| `/console/specimens`, `/console/specimens/{id}` | 样本、其菌株与测序数据；页面内可直接把未关联菌株/测序数据关联到样本；详情页可删除样本（默认仅空样本，或先解除菌株关联再删——菌株/数据保留） |
+| `/console/plans`、`/console/plans/{id}` | 智能体提出的计划：列表按「类型 · 样本数」给出意图、理由两行摘要与「待确认」筛选；详情页确认只需勾选「我已核对参数与计划哈希」（服务端仍校验 plan_hash），拒绝走带必填理由的弹层 |
+| `/console/chat` | AI 助手完整页（会话列表 + 工作区）；任意页面右上角「AI 助手」打开同一工作区的侧栏：可拖动改宽 360–720px（记忆上次宽度）、`Esc` 关闭、窄屏为全屏 sheet、≥1740px 时推挤主内容否则浮层覆盖 |
+| `/console/specimens`, `/console/specimens/{id}` | 样本列表（首屏即列表）；右上「新建 / 关联」打开抽屉完成新建样本或把未关联菌株/测序数据挂到样本（含菌株搜索、全选、已选计数）；详情页可删除样本（默认仅空样本，或先解除菌株关联再删——菌株/数据保留） |
 | `/console/isolates`, `/console/isolates/{id}` | 菌株实体、所属样本与测序数据 |
 | `/console/samples`、`/console/samples/{id}` | 测序数据（library）：列表展示物种、基因组大小、contigs 数量与 GC 含量；任意表头都可在浏览器内即时排序（全量行只加载一次，排序/筛选/翻页不再发请求）；详情页另有单库结果/注释、可视化组装质控（QUAST 指标、contig 长度/GC 分布、Nx 曲线）与内嵌完整报告的页签（可新标签打开/下载） |
 | `/console/runs`、`/console/runs/{id}` | 不可变运行记录与来源比较；列表/详情可清理物理产物（保留记录与 GOM；运行中或最新 run 拒绝） |
@@ -52,6 +53,8 @@ pixi run -e web web-build
 | `/research` | 高级研究工具（系统发育、logistic、对象写操作；Jinja） |
 | `/samples/{id}/report` | 独立报告页：自带固定目录导航与“返回控制台”；`?download=1` 改为附件，`?theme=light|gray` 浅色/灰色渲染，缺省时跟随控制台主题 cookie（`?embed=1` 隐藏独立页的返回链接，供控制台页签内嵌） |
 | `/api/v1/*` | JSON API（见 [HTTP API 参考](../reference/api.zh.md)） |
+
+控制台静态产物：`/console/assets/*` 带内容哈希，按 `immutable` 长缓存；SPA 壳（`/console/`、`index.html`、`theme-init.js`）按 `no-cache` 每次复验——升级后不会继续用旧壳引用已删除的 chunk。旧路径（`/tasks`、`/specimens`、`/isolates`、`/imports`、`/species`、`/chat`、`/admin/users` 等）307 重定向到 `/console/...`。
 
 样本详情页有两个页签：**结果详情** 与 **完整报告**。报告页签用同源 iframe 内嵌同一份
 独立 HTML，并保留“新标签打开”“下载 HTML”入口。单独打开报告页时自带固定目录导航

@@ -168,9 +168,14 @@ mode = "builtin"
 - **Plan confirmation stays in bacmap**: plans created in chat render as native confirmation
   cards; confirm/reject goes through the same `PlanService` as the `/plans` page and the CLI
   (plan_hash + version checked). `user` cannot confirm plans and waits for an analyst/admin.
-- **Dual-mode UI**: a collapsible right-hand drawer on any page (optionally carrying the
-  current page's entity context, e.g. sample/task/plan) plus a dedicated full-page `/chat`
-  with a session list and the full workspace.
+- **Dual-mode UI**: the top-right「AI 助手」(AI assistant) button opens the same workspace as
+  a right-hand drawer (optionally carrying the current page's entity context, e.g.
+  sample/task/plan), and `/chat` is the full page with a session list. The drawer is resizable
+  (360–720px, remembered), closes on `Esc`, focuses the composer on open and restores focus to
+  the trigger; on narrow viewports it becomes a full-screen sheet (scroll locked), pushes the
+  page only at ≥1740px and floats above it in between, so table columns never get squeezed into
+  broken words. The empty state spells out the boundaries: read-only tools, writes need console
+  confirmation, plus the active endpoint and data-class ceiling.
 - External URLs follow the same discipline as `agent_embed`:
   loopback http(s) only, no embedded credentials.
 
