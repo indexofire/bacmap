@@ -452,7 +452,7 @@ onBeforeUnmount(() => {
   background: var(--st-fail-bg);
   color: var(--st-fail-text);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   white-space: pre-wrap;
 }
 
@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
   color: var(--text);
   border-radius: 999px;
   padding: 2px 10px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
 
@@ -491,7 +491,7 @@ onBeforeUnmount(() => {
   margin: 0;
   white-space: pre-wrap;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   line-height: 1.6;
   max-height: 60vh;
   overflow: auto;

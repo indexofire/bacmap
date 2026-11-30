@@ -7,6 +7,7 @@ import PlanBadge from '../components/PlanBadge.vue'
 import { api } from '../api'
 import type { PlanRecord, TaskEvent } from '../types'
 import { fmtTime, jsonText, shortId } from '../lib/format'
+import { planIntent } from '../lib/plans'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
@@ -29,26 +30,8 @@ const rejectField = ref<HTMLInputElement>()
 
 const hashPrefix = computed(() => plan.value?.plan_hash.slice(0, 12) ?? '')
 
-const TASK_LABELS: Record<string, string> = {
-  analyze: '分析',
-  reanalyze: '重分析',
-  curate: '本地库构建',
-  mine: '挖掘',
-  write: '写作',
-  research: '研究',
-}
 /** 标题用人话意图：`重分析 · 24 个样本`（与计划列表同一套说法）。 */
-const planIntent = computed(() => {
-  const record = plan.value
-  if (!record) return ''
-  return record.tasks
-    .map((task) => {
-      const label = TASK_LABELS[task.task_type] ?? task.task_type
-      const samples = Array.isArray(task.samples) ? task.samples.length : 0
-      return samples ? `${label} · ${samples} 个样本` : label
-    })
-    .join(' + ')
-})
+const intent = computed(() => (plan.value ? planIntent(plan.value) : ''))
 
 type ParamKind = 'text' | 'mono' | 'code' | 'samples' | 'run' | 'list' | 'nested'
 
@@ -286,7 +269,7 @@ onMounted(async () => {
           </RouterLink>
         </div>
         <h1 class="pagehead__title inline-actions" style="gap: 10px">
-          {{ plan ? planIntent : '计划详情' }}
+          {{ plan ? intent : '计划详情' }}
           <PlanBadge v-if="plan" :state="plan.state" />
           <span v-if="plan" class="mono pagehead__version">v{{ plan.version }}</span>
         </h1>
@@ -454,7 +437,7 @@ onMounted(async () => {
                 <div>
                   <div class="timeline__top">
                     <span class="timeline__type">{{ event.type }}</span>
-                    <span class="muted" style="font-size: 11.5px">{{ event.actor }}</span>
+                    <span class="muted text-xs">{{ event.actor }}</span>
                     <span class="timeline__time">{{ fmtTime(event.occurred_at) }}</span>
                   </div>
                   <div class="timeline__body">{{ event.payload ? jsonText(event.payload) : '—' }}</div>
@@ -470,7 +453,7 @@ onMounted(async () => {
         <div class="stack">
           <section class="card card--pad">
             <h2 class="card__title" style="margin-bottom: 14px">版本信息</h2>
-            <div class="meta-grid">
+            <dl class="meta-grid">
               <div class="meta-item">
                 <dt>计划 ID</dt>
                 <dd class="mono">{{ plan.plan_id }}</dd>
@@ -487,7 +470,7 @@ onMounted(async () => {
                 <dt>状态</dt>
                 <dd><PlanBadge :state="plan.state" /></dd>
               </div>
-            </div>
+            </dl>
             <div v-if="plan.task_ids.length" class="divider" style="margin: 16px 0" />
             <div v-if="plan.task_ids.length" class="stack">
               <div class="kv__k">已提交任务</div>
@@ -495,8 +478,7 @@ onMounted(async () => {
                 v-for="tid in plan.task_ids"
                 :key="tid"
                 :to="`/tasks/${tid}`"
-                class="link-cell"
-                style="font-size: 11.5px"
+                class="link-cell text-xs"
               >
                 {{ tid }}
               </RouterLink>

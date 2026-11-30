@@ -67,7 +67,7 @@ onMounted(() => void load())
         </div>
         <div class="kpi">
           <div class="kpi__label"><Icon name="server" /> 沙箱</div>
-          <div class="kpi__value" style="font-size: 18px">{{ overview.sandbox }}</div>
+          <div class="kpi__value" style="font-size: var(--fs-md)">{{ overview.sandbox }}</div>
           <div class="kpi__foot">mine / write 执行后端</div>
         </div>
         <div class="kpi">
@@ -105,7 +105,7 @@ onMounted(() => void load())
                     <td data-label="名称"><code>{{ endpoint.name }}</code></td>
                     <td data-label="位置">{{ endpoint.location }}</td>
                     <td data-label="模型" class="mono">{{ endpoint.model }}</td>
-                    <td data-label="地址" class="mono muted" style="font-size: 11px">{{ endpoint.base_url }}</td>
+                    <td data-label="地址" class="mono muted text-2xs">{{ endpoint.base_url }}</td>
                     <td data-label="状态">
                       <span class="badge" :class="endpoint.enabled ? 'badge--succeeded' : 'badge--cancelled'">
                         <span class="badge__dot" />

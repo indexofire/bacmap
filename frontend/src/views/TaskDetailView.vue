@@ -7,7 +7,8 @@ import StatusBadge from '../components/StatusBadge.vue'
 import TaskProgressSteps from '../components/TaskProgressSteps.vue'
 import { api } from '../api'
 import type { RunRow, TaskEvent, TaskRow } from '../types'
-import { fmtDuration, fmtTime, jsonText, shortId, stepLabel, submitterShort } from '../lib/format'
+import { fmtDuration, fmtTime, jsonText, runDuration, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
+import { failureReason } from '../lib/tasks'
 import { usePolling } from '../composables/usePolling'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useToast } from '../composables/useToast'
@@ -37,6 +38,29 @@ const singleGate = computed(
 )
 
 const active = computed(() => !!task.value && !terminal.includes(task.value.state))
+
+const failReason = computed(() =>
+  task.value?.state === 'failed' ? failureReason(task.value.message) : '',
+)
+const failEmpty = computed(
+  () => task.value?.state === 'failed' && !failReason.value,
+)
+const failMissing = computed(() => {
+  const text = (task.value?.message ?? '').trim()
+  return !text || text === '{}' || text === '[]'
+})
+
+// 门结论（JSON）失败时由下方结构化门区块说明原因，不再显示失败原因卡片。
+const showFailCallout = computed(
+  () =>
+    task.value?.state === 'failed' &&
+    !(failEmpty.value && (gateContext.value || sampleGates.value.length)),
+)
+
+function durationText(row: TaskRow): string {
+  if (!terminal.includes(row.state)) return fmtDuration(row.elapsed_seconds)
+  return runDuration(row.created_at, row.updated_at)
+}
 
 const stateLabels: Record<string, string> = {
   pending: '排队中',
@@ -226,6 +250,10 @@ function eventDetail(event: TaskEvent): string {
   const state = typeof payload.state === 'string' ? payload.state : ''
   if (state) {
     const message = typeof payload.message === 'string' ? payload.message.trim() : ''
+    if (state === 'failed') {
+      const reason = failureReason(message)
+      if (reason) return `${stateLabel(state)} · ${reason}`
+    }
     const gate = parseGateMessage(message)
     const rows = parseSampleGates(message)
     const suffix = gate
@@ -259,6 +287,13 @@ const messageText = computed(() => {
 const planRef = computed<PlanRef | null>(() => {
   const match = task.value?.submitted_by.match(/plan\s+([0-9a-f]{16})@v(\d+)/i)
   return match ? { id: match[1], version: Number(match[2]) } : null
+})
+// 概要卡提交人：via plan 提交时只显示操作者，计划另起一行链接。
+const submitterActor = computed(() => {
+  const raw = task.value?.submitted_by ?? ''
+  if (!planRef.value) return submitterShort(raw)
+  const actor = raw.split(/\s+via\s+plan/i)[0].trim()
+  return submitterShort(actor || raw)
 })
 
 async function loadRun(taskId: string) {
@@ -388,7 +423,7 @@ onMounted(() => void load())
           </RouterLink>
         </div>
         <h1 class="pagehead__title inline-actions" style="gap: 10px">
-          {{ task ? `${task.task_type} 任务` : '任务详情' }}
+          {{ task ? `${taskTypeLabel(task.task_type)}任务` : '任务详情' }}
           <StatusBadge v-if="task" :state="task.state" />
         </h1>
         <p class="pagehead__sub inline-actions" style="gap: 8px">
@@ -432,14 +467,33 @@ onMounted(() => void load())
     <template v-else-if="task">
       <div class="detail-grid">
         <div class="stack">
+          <section
+            v-if="showFailCallout"
+            class="card card--pad fail-callout"
+          >
+            <h2 class="card__title">失败原因</h2>
+            <p v-if="failEmpty && failMissing" style="margin: 6px 0 0">
+              该任务没有记录失败原因，请查看事件时间线或运行日志。
+            </p>
+            <template v-else>
+              <p style="margin: 6px 0 0">{{ failReason }}</p>
+              <details v-if="(task.message ?? '').trim()" style="margin-top: 10px">
+                <summary class="card__hint" style="cursor: pointer">完整错误输出</summary>
+                <div class="inline-actions" style="margin-top: 8px; justify-content: flex-end">
+                  <CopyButton :value="task.message ?? ''" label="错误输出" />
+                </div>
+                <pre class="code-block" style="margin-top: 4px; max-height: 280px; overflow-y: auto">{{ task.message }}</pre>
+              </details>
+            </template>
+          </section>
+
           <section class="card">
             <div class="card__head">
               <div>
                 <div class="detail-head" style="margin: 0">
-                  <span class="card__title">执行状态</span>
-                  <StatusBadge :state="task.state" />
+                  <h2 class="card__title" style="margin: 0">执行详情</h2>
                 </div>
-                <p v-if="task.message" class="card__hint" style="margin-top: 4px">
+                <p v-if="gateContext || sampleGates.length" class="card__hint" style="margin-top: 4px">
                   {{ sampleGates.length ? sampleGateSummary(sampleGates) : '下方为最近一次门结论' }}
                 </p>
               </div>
@@ -450,15 +504,11 @@ onMounted(() => void load())
             </div>
             <div class="card__body">
               <dl class="statuslist">
-                <div class="statuslist__row">
-                  <dt>状态</dt>
-                  <dd><StatusBadge :state="task.state" /></dd>
-                </div>
                 <div v-if="task.current_step" class="statuslist__row">
                   <dt>{{ active ? '当前步骤' : '结束阶段' }}</dt>
                   <dd>
                     {{ stepLabel(task.current_step) }}
-                    <span class="muted mono" style="font-size: 11.5px">{{ task.current_step }}</span>
+                    <span class="muted mono text-xs">{{ task.current_step }}</span>
                   </dd>
                 </div>
                 <div v-if="active" class="statuslist__row">
@@ -470,12 +520,13 @@ onMounted(() => void load())
                         :class="{ 'progress__bar--estimated': task.estimated }"
                         :style="{ width: `${task.progress_pct ?? 0}%` }"
                         role="progressbar"
+                        aria-label="任务进度"
                         :aria-valuenow="task.progress_pct ?? 0"
                         aria-valuemin="0"
                         aria-valuemax="100"
                       />
                     </div>
-                    <span class="mono" style="font-size: 11.5px">
+                    <span class="mono text-xs">
                       {{ task.progress_pct ?? 0 }}%
                       <span v-if="task.estimated" class="muted">（按历史耗时估算）</span>
                     </span>
@@ -501,10 +552,11 @@ onMounted(() => void load())
                 </div>
               </dl>
 
+              <template v-if="!showFailCallout">
               <div class="divider" style="margin: 16px 0" />
 
               <div class="inline-actions" style="justify-content: space-between; margin-bottom: 6px">
-                <h3 class="card__title" style="font-size: 13px">
+                <h3 class="card__title text-sm">
                   {{ gateContext ? '审批上下文' : '消息' }}
                 </h3>
                 <span
@@ -558,13 +610,13 @@ onMounted(() => void load())
               </details>
               <div v-else-if="sampleGates.length">
                 <div class="inline-actions" style="justify-content: space-between; margin-bottom: 6px">
-                  <h3 class="card__title" style="font-size: 13px">
+                  <h3 class="card__title text-sm">
                     逐样本门结论
                     <span v-if="singleGate" class="muted">· {{ gateLabel(sampleGates[0].gate) }}</span>
                   </h3>
                   <span class="card__hint">{{ sampleGates.length }} 个样本</span>
                 </div>
-                <div class="table-wrap" style="max-height: 260px; overflow-y: auto">
+                <div class="table-wrap" style="max-height: 260px; overflow-y: auto" tabindex="0">
                   <table class="table table--compact">
                     <thead>
                       <tr>
@@ -601,6 +653,7 @@ onMounted(() => void load())
                 <pre class="code-block" style="margin-top: 8px; max-height: 180px">{{ messageText }}</pre>
               </details>
               <p v-else class="muted">—</p>
+              </template>
             </div>
           </section>
 
@@ -630,7 +683,7 @@ onMounted(() => void load())
                 <div>
                   <div class="timeline__top">
                     <span class="timeline__type">{{ eventLabels[event.type] ?? event.type }}</span>
-                    <span v-if="event.actor" class="muted" style="font-size: 11.5px">{{ event.actor }}</span>
+                    <span v-if="event.actor" class="muted text-xs">{{ event.actor }}</span>
                     <span class="timeline__time">{{ fmtTime(event.occurred_at) }}</span>
                   </div>
                   <div class="timeline__body">{{ eventDetail(event) }}</div>
@@ -644,6 +697,44 @@ onMounted(() => void load())
         </div>
 
         <div class="stack">
+          <section class="card card--pad">
+            <h2 class="card__title">概要</h2>
+            <dl class="statuslist" style="margin-top: 10px">
+              <div class="statuslist__row">
+                <dt>状态</dt>
+                <dd><StatusBadge :state="task.state" /></dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>类型</dt>
+                <dd>{{ taskTypeLabel(task.task_type) }}</dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>耗时</dt>
+                <dd class="mono">{{ durationText(task) }}</dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>提交人</dt>
+                <dd :title="task.submitted_by">{{ submitterActor }}</dd>
+              </div>
+              <div v-if="planRef" class="statuslist__row">
+                <dt>计划</dt>
+                <dd>
+                  <RouterLink class="link-cell" :to="`/plans/${planRef.id}?version=${planRef.version}`">
+                    {{ shortId(planRef.id, 12) }} · v{{ planRef.version }}
+                  </RouterLink>
+                </dd>
+              </div>
+              <div v-if="run" class="statuslist__row">
+                <dt>运行记录</dt>
+                <dd>
+                  <RouterLink class="link-cell" :to="`/runs/${run.run_id}`">
+                    {{ shortId(run.run_id, 16) }}
+                  </RouterLink>
+                </dd>
+              </div>
+            </dl>
+          </section>
+
           <section v-if="task.state === 'awaiting_approval'" class="card card--pad" style="border-top: 2px solid var(--st-await-dot)">
             <h2 class="card__title">审批签名</h2>
             <p class="card__hint" style="margin: 4px 0 16px">
@@ -728,23 +819,6 @@ onMounted(() => void load())
             </div>
           </section>
 
-          <section v-else class="card card--pad">
-            <h2 class="card__title">任务已结束</h2>
-            <p class="card__hint" style="margin-top: 6px">
-              状态：{{ stateLabel(task.state) }}。运行记录可在「运行记录」页查看。
-            </p>
-            <div class="inline-actions" style="margin-top: 14px">
-              <RouterLink v-if="run" :to="`/runs/${run.run_id}`" class="btn btn--ghost btn--sm">
-                <Icon name="runs" />
-                查看运行记录
-              </RouterLink>
-              <RouterLink v-else to="/runs" class="btn btn--ghost btn--sm">
-                <Icon name="runs" />
-                查看运行记录
-              </RouterLink>
-
-            </div>
-          </section>
         </div>
       </div>
     </template>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
+import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
@@ -25,6 +26,15 @@ const newIsolate = ref({
 })
 const creating = ref(false)
 const createMessage = ref('')
+const createOpen = ref(false)
+
+async function toggleCreate() {
+  createOpen.value = !createOpen.value
+  if (createOpen.value) {
+    await nextTick()
+    document.getElementById('new-isolate-id')?.focus()
+  }
+}
 let timer: ReturnType<typeof setTimeout> | undefined
 
 function goRow(event: Event, path: string) {
@@ -104,6 +114,7 @@ async function createIsolate() {
       throw new Error('当前角色无提交权限')
     }
     newIsolate.value = { isolate_id: '', specimen_id: '', lineage_id: '', passage: '' }
+    createOpen.value = false
     await load()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '创建菌株失败'
@@ -112,12 +123,37 @@ async function createIsolate() {
   }
 }
 
-function displaySpecies(value?: string): string {
-  return String(value ?? '').replaceAll('_', ' ') || '—'
-}
-
 function joinOrDash(values?: string[]): string {
   return values?.length ? values.join(' / ') : '—'
+}
+
+// 本页全空的文本列自动隐藏（会话级，不入 localStorage）：物种/ST/血清型/最近分析。
+const forcedShow = ref(false)
+
+const emptyColumnLabels = computed(() => {
+  if (!rows.value.length) return [] as string[]
+  const checks: Array<{ key: string; label: string; empty: boolean }> = [
+    { key: 'species', label: '物种', empty: rows.value.every((row) => !row.species) },
+    { key: 'st', label: 'ST', empty: rows.value.every((row) => !row.sts?.length) },
+    { key: 'serotype', label: '血清型', empty: rows.value.every((row) => !row.serotypes?.length) },
+    { key: 'last', label: '最近分析', empty: rows.value.every((row) => !row.last_analysis) },
+  ]
+  return checks.filter((c) => c.empty).map((c) => c.label)
+})
+
+const hiddenKeys = computed(() => {
+  if (forcedShow.value) return new Set<string>()
+  const out = new Set<string>()
+  if (!rows.value.length) return out
+  if (rows.value.every((row) => !row.species)) out.add('species')
+  if (rows.value.every((row) => !row.sts?.length)) out.add('st')
+  if (rows.value.every((row) => !row.serotypes?.length)) out.add('serotype')
+  if (rows.value.every((row) => !row.last_analysis)) out.add('last')
+  return out
+})
+
+function showCol(key: string): boolean {
+  return !hiddenKeys.value.has(key)
 }
 
 function formatDate(value?: string): string {
@@ -151,12 +187,22 @@ onBeforeUnmount(() => {
           <Icon name="refresh-cw" />
           刷新
         </button>
+        <button
+          v-if="canEdit"
+          class="btn btn--primary"
+          type="button"
+          :aria-expanded="createOpen"
+          @click="toggleCreate"
+        >
+          <Icon name="plus" />
+          新建菌株
+        </button>
       </div>
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
-    <section v-if="canEdit" class="card card--pad" style="margin-bottom: 16px">
+    <section v-if="canEdit && createOpen" class="card card--pad" style="margin-bottom: 16px">
       <div class="card__head">
         <h2 class="card__title">新建菌株</h2>
         <span class="card__hint">可先创建空菌株，再关联测序数据或补充湿实验信息</span>
@@ -220,17 +266,26 @@ onBeforeUnmount(() => {
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
       <div v-else-if="rows.length" class="table-wrap">
+        <p
+          v-if="emptyColumnLabels.length && !forcedShow"
+          class="card__hint"
+          style="padding: 8px 12px 0; margin: 0"
+        >
+          本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
+          ·
+          <button class="link-btn" type="button" @click="forcedShow = true">显示</button>
+        </p>
         <table class="table">
           <thead>
             <tr>
               <th scope="col">菌株</th>
               <th scope="col">样本</th>
-              <th scope="col">物种</th>
-              <th scope="col">ST</th>
-              <th scope="col">血清型</th>
+              <th v-if="showCol('species')" scope="col">物种</th>
+              <th v-if="showCol('st')" scope="col">ST</th>
+              <th v-if="showCol('serotype')" scope="col">血清型</th>
               <th scope="col">测序数据</th>
               <th scope="col">结果数</th>
-              <th scope="col">最近分析</th>
+              <th v-if="showCol('last')" scope="col">最近分析</th>
             </tr>
           </thead>
           <tbody>
@@ -257,12 +312,12 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-else class="muted">未关联</span>
               </td>
-              <td data-label="物种"><i>{{ displaySpecies(row.species) }}</i></td>
-              <td data-label="ST"><span class="mono">{{ joinOrDash(row.sts) }}</span></td>
-              <td data-label="血清型">{{ joinOrDash(row.serotypes) }}</td>
+              <td v-if="showCol('species')" data-label="物种"><SpeciesName :value="row.species" /></td>
+              <td v-if="showCol('st')" data-label="ST"><span class="mono">{{ joinOrDash(row.sts) }}</span></td>
+              <td v-if="showCol('serotype')" data-label="血清型">{{ joinOrDash(row.serotypes) }}</td>
               <td data-label="测序数据"><span class="mono">{{ row.n_libraries ?? 0 }}</span></td>
               <td data-label="结果数"><span class="mono">{{ row.n_results ?? 0 }}</span></td>
-              <td data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
+              <td v-if="showCol('last')" data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
             </tr>
           </tbody>
         </table>

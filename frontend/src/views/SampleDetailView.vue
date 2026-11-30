@@ -9,6 +9,7 @@ import { api } from '../api'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useTheme } from '../composables/useTheme'
 import type { AssemblyContigStats, GvixbLink, RunRow, SampleDetail } from '../types'
+import SpeciesName from '../components/SpeciesName.vue'
 import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
 
 const MAX_GENE_CHIPS = 24
@@ -291,7 +292,7 @@ onMounted(() => {
               <div class="statuslist__row">
                 <dt>物种判定</dt>
                 <dd>
-                  <em v-if="speciesText">{{ speciesText }}</em>
+                  <SpeciesName v-if="speciesText" :value="speciesText" />
                   <span v-else class="muted">不适用</span>
                 </dd>
               </div>
@@ -371,7 +372,7 @@ onMounted(() => {
               <span class="card__hint">{{ annotation.status ?? '—' }}</span>
             </div>
             <div class="card__body">
-              <div class="meta-grid">
+              <dl class="meta-grid">
                 <div class="meta-item"><dt>CDS 总数</dt><dd class="mono">{{ annotation.total_CDS ?? '—' }}</dd></div>
                 <div class="meta-item"><dt>已注释 CDS</dt><dd class="mono">{{ annotation.annotated_CDS ?? '—' }}</dd></div>
                 <div class="meta-item">
@@ -382,7 +383,7 @@ onMounted(() => {
                   <dt>eggNOG 已注释</dt>
                   <dd class="mono">{{ (annotation.eggnog as Record<string, unknown>)?.annotated ?? '—' }}</dd>
                 </div>
-              </div>
+              </dl>
               <div v-if="topGenes.length" style="margin-top: 16px">
                 <div class="kv__k" style="margin-bottom: 8px">重点基因</div>
                 <div class="table-wrap">
@@ -440,7 +441,7 @@ onMounted(() => {
   background: none;
   color: var(--text-3);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   cursor: pointer;
 }
@@ -502,7 +503,7 @@ onMounted(() => {
   gap: var(--sp-3);
   padding: 16px var(--sp-5);
   color: var(--text-2);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   cursor: pointer;
 }

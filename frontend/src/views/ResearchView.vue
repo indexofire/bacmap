@@ -19,10 +19,10 @@ const toast = useToast()
 const router = useRouter()
 const tabs = [
   { key: 'sessions', label: '会话' },
-  { key: 'studies', label: 'Studies' },
-  { key: 'cohorts', label: 'Cohorts' },
-  { key: 'plans', label: 'Plans' },
-  { key: 'claims', label: 'Claims' },
+  { key: 'studies', label: '研究' },
+  { key: 'cohorts', label: '队列' },
+  { key: 'plans', label: '计划' },
+  { key: 'claims', label: '断言' },
 ] as const
 const active = ref<(typeof tabs)[number]['key']>('sessions')
 
@@ -119,7 +119,7 @@ onMounted(() => void load())
       <div>
         <h1 class="pagehead__title">研究</h1>
         <p class="pagehead__sub">
-          AMR 关联会话、Study/Cohort/Plan/Claim 与证据链。P1 薄链路：不做因果/机制推断。
+          AMR 关联会话、研究、队列、计划与断言，全部可追溯到证据链；不做因果或机制推断。
         </p>
       </div>
       <div class="pagehead__actions">

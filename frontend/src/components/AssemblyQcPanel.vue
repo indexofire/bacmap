@@ -315,20 +315,20 @@ watch([() => props.stats, resolvedTheme], () => {
 
 .qc-kpi__label {
   color: var(--text-3);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
 .qc-kpi__value {
   color: var(--text-1);
-  font-size: 17px;
+  font-size: var(--fs-md);
   font-weight: 600;
 }
 
 .qc-kpi__hint {
   color: var(--text-4);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
 }
 
 .qc-charts {
@@ -352,7 +352,7 @@ watch([() => props.stats, resolvedTheme], () => {
 .qc-chart__title {
   margin: 0 0 6px;
   color: var(--text-2);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
 
@@ -372,7 +372,7 @@ watch([() => props.stats, resolvedTheme], () => {
 .qc-raw summary {
   cursor: pointer;
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 @media (max-width: 900px) {

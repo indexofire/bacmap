@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
+import { RouterLink, RouterView, useRoute } from 'vue-router'
 import Icon from './Icon.vue'
 import ToastHost from './ToastHost.vue'
 import ChatDrawer from './ChatDrawer.vue'
 import BrandMark from './BrandMark.vue'
 import SettingsDialog from './SettingsDialog.vue'
 import LoginDialog from './LoginDialog.vue'
+import CommandPalette from './CommandPalette.vue'
 import { api } from '../api'
 import { appUrl } from '../lib/format'
 import type { AgentEmbedLink, AuthStatus } from '../types'
@@ -14,7 +15,6 @@ import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
 
 const route = useRoute()
-const router = useRouter()
 const menuOpen = ref(false)
 const settingsOpen = ref(false)
 const loginOpen = ref(false)
@@ -25,7 +25,48 @@ function toggleRail() {
   localStorage.setItem('bacmap-sidebar-rail', rail.value ? '1' : '0')
 }
 const version = ref('0.2.0')
-const search = ref('')
+const paletteOpen = ref(false)
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
+let palettePreviousFocus: HTMLElement | null = null
+
+function openPalette() {
+  palettePreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  paletteOpen.value = true
+}
+
+function closePalette() {
+  paletteOpen.value = false
+  palettePreviousFocus?.focus()
+  palettePreviousFocus = null
+}
+
+const navFlat = computed(() => groups.value.flatMap((group) => group.items))
+
+function onPaletteShortcut(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    if (paletteOpen.value) closePalette()
+    else openPalette()
+    return
+  }
+  if (event.key === 'Escape' && paletteOpen.value) {
+    closePalette()
+    return
+  }
+  if (event.key === '/' && !paletteOpen.value) {
+    const target = event.target as HTMLElement | null
+    const inField =
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    if (!inField) {
+      event.preventDefault()
+      openPalette()
+    }
+  }
+}
 const pendingApprovals = ref(0)
 let pendingTimer: ReturnType<typeof setInterval> | undefined
 
@@ -105,6 +146,7 @@ watch(
 )
 
 onMounted(async () => {
+  window.addEventListener('keydown', onPaletteShortcut)
   void loadPending()
   void loadAuth()
   pendingTimer = setInterval(() => void loadPending(), 60_000)
@@ -120,6 +162,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onPaletteShortcut)
   eventSource?.close()
   eventSource = undefined
   if (pendingTimer) clearInterval(pendingTimer)
@@ -188,11 +231,6 @@ async function logout() {
   window.location.assign('/console/login')
 }
 
-function submitSearch() {
-  const q = search.value.trim()
-  if (!q) return
-  router.push({ path: '/search', query: { q } })
-}
 </script>
 
 <template>
@@ -305,24 +343,26 @@ function submitSearch() {
           <span class="crumbs__now">{{ title }}</span>
         </nav>
 
-        <form class="topbar__search" role="search" @submit.prevent="submitSearch">
-          <Icon name="search" />
-          <input
-            v-model="search"
-            type="search"
-            placeholder="搜索样本、ID…"
-            aria-label="全局搜索"
-          />
-        </form>
-
-        <RouterLink
-          to="/search"
-          class="icon-btn topbar__search-mobile"
-          aria-label="搜索样本"
-          title="搜索样本"
+        <button
+          class="topbar__search topbar__palette-btn"
+          type="button"
+          aria-label="搜索或跳转"
+          @click="openPalette"
         >
           <Icon name="search" />
-        </RouterLink>
+          <span class="topbar__palette-placeholder">搜索或跳转…</span>
+          <kbd class="topbar__palette-kbd">{{ isMac ? '⌘K' : 'Ctrl K' }}</kbd>
+        </button>
+
+        <button
+          class="icon-btn topbar__search-mobile"
+          type="button"
+          aria-label="搜索或跳转"
+          title="搜索或跳转"
+          @click="openPalette"
+        >
+          <Icon name="search" />
+        </button>
 
         <button
           v-if="showChatToggle"
@@ -342,10 +382,15 @@ function submitSearch() {
       </header>
 
       <main id="main" class="content" tabindex="-1">
-        <RouterView />
+        <RouterView v-slot="{ Component, route: r }">
+          <Transition name="page" mode="out-in">
+            <component :is="Component" :key="r.path" />
+          </Transition>
+        </RouterView>
       </main>
     </div>
 
+    <CommandPalette :open="paletteOpen" :nav-items="navFlat" @close="closePalette" />
     <ChatDrawer v-if="showChatToggle" />
     <SettingsDialog :open="settingsOpen" :version="version" @close="settingsOpen = false" />
     <LoginDialog :open="loginOpen" :auth="auth" @close="loginOpen = false" />

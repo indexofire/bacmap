@@ -194,7 +194,7 @@ onMounted(() => void load())
   gap: var(--sp-3);
   padding: 16px var(--sp-5);
   color: var(--text-2);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   cursor: pointer;
 }
 

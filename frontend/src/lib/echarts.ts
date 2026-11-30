@@ -19,6 +19,7 @@ export async function echartsCore(): Promise<typeof import('echarts/core')> {
         components.LegendComponent,
         components.GridComponent,
         components.DatasetComponent,
+        components.GraphicComponent,
         renderers.CanvasRenderer,
       ])
       return core

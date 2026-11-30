@@ -72,13 +72,17 @@ function changeLimit(event: Event) {
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .pager__controls {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.pager__summary {
+  font-variant-numeric: tabular-nums;
 }
 
 .pager__summary strong {
@@ -90,7 +94,7 @@ function changeLimit(event: Event) {
   width: 104px;
   height: 28px;
   padding: 0 24px 0 8px;
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 @media (max-width: 640px) {

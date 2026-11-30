@@ -9,7 +9,8 @@ import Pager from '../components/Pager.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { TaskRow, TaskState } from '../types'
-import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort } from '../lib/format'
+import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
+import { failureReason } from '../lib/tasks'
 
 const route = useRoute()
 const router = useRouter()
@@ -226,8 +227,9 @@ onMounted(() => {
           </button>
           <select
             v-model="typeFilter"
-            class="select"
-            style="width: 150px; height: 28px; padding: 0 28px 0 9px; font-size: 11.5px"
+            class="select text-xs"
+            aria-label="类型筛选"
+            style="width: 150px; height: 28px; padding: 0 28px 0 9px"
           >
             <option value="all">全部类型</option>
             <option v-for="type in types" :key="type" :value="type">{{ type }}</option>
@@ -267,28 +269,43 @@ onMounted(() => {
                   <RouterLink class="link-cell" :to="`/tasks/${task.task_id}`">
                     {{ shortId(task.task_id) }}
                   </RouterLink>
-                  <CopyButton :value="task.task_id" label="任务 ID" />
+                  <span class="row-reveal">
+                    <CopyButton :value="task.task_id" label="任务 ID" />
+                  </span>
                 </span>
               </td>
-              <td data-label="类型" class="nowrap col-sm-hide"><code>{{ task.task_type }}</code></td>
-              <td data-label="状态">
+              <td data-label="类型" data-card="title" class="nowrap">{{ taskTypeLabel(task.task_type) }}</td>
+              <td data-label="状态" data-card="badge">
                 <span class="inline-actions" style="gap: 6px">
                   <StatusBadge :state="task.state" />
                   <span
                     v-if="isActive(task)"
-                    class="mono muted"
-                    style="font-size: 11px"
+                    class="mono muted text-2xs"
                     :title="task.estimated ? '按同类型历史耗时估算' : '按步骤下限估算'"
                   >
                     {{ task.progress_pct ?? 0 }}%
                   </span>
                 </span>
+                <div
+                  v-if="task.state === 'failed' && failureReason(task.message)"
+                  class="table__sub task-fail-reason sm-only"
+                  :title="(task.message ?? '').slice(0, 500)"
+                >
+                  {{ failureReason(task.message) }}
+                </div>
               </td>
               <td data-label="当前步骤" class="nowrap col-sm-hide">
                 <span v-if="task.current_step" :title="task.current_step">
                   {{ stepLabel(task.current_step) }}
                 </span>
                 <span v-else class="muted">—</span>
+                <div
+                  v-if="task.state === 'failed' && failureReason(task.message)"
+                  class="table__sub task-fail-reason"
+                  :title="(task.message ?? '').slice(0, 500)"
+                >
+                  {{ failureReason(task.message) }}
+                </div>
               </td>
               <td data-label="提交人" class="col-sm-hide">
                 <span class="cell-trunc" :title="task.submitted_by">
@@ -297,7 +314,7 @@ onMounted(() => {
               </td>
               <td data-label="创建时间" class="nowrap">
                 <span class="mono muted">{{ fmtTime(task.created_at) }}</span>
-                <div v-if="isActive(task)" class="muted" style="font-size: 10.5px">
+                <div v-if="isActive(task)" class="muted text-2xs">
                   已运行 {{ fmtDuration(task.elapsed_seconds) }}
                 </div>
               </td>

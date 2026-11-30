@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ColumnMenu from '../components/ColumnMenu.vue'
+import SpeciesName from '../components/SpeciesName.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { SampleRow, SpeciesSummary } from '../types'
+import { displaySpecies } from '../lib/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -109,24 +111,50 @@ function zeroColumnKeys(): Set<string> {
   return out
 }
 
-const storedKeys = (() => {
-  const raw = localStorage.getItem(COLUMN_STORAGE)
-  return raw ? raw.split(',').filter(Boolean) : null
-})()
-const visibleKeys = ref<string[]>(storedKeys ?? columns.map((c) => c.key))
+// 列显示：用户手动勾选过（localStorage 有记录）就以勾选为准；
+// 否则自动隐藏本页全空的列（可用「显示」一键展开并转为手动）。
+const allKeys = columns.map((c) => c.key)
+const visibleKeys = ref<string[]>(
+  (() => {
+    const raw = localStorage.getItem(COLUMN_STORAGE)
+    return raw ? raw.split(',').filter(Boolean) : allKeys
+  })(),
+)
+const explicitKeys = ref(localStorage.getItem(COLUMN_STORAGE) !== null)
 
-const availableKeys = computed(() => {
-  const zero = zeroColumnKeys()
-  return columns.map((c) => c.key).filter((k) => !zero.has(k) || visibleKeys.value.includes(k))
+async function onColumnsUpdate(keys: string[]) {
+  visibleKeys.value = keys
+  // ColumnMenu 在 emit 之后才写/删 localStorage；下一拍再判断是否已转为手动。
+  await nextTick()
+  explicitKeys.value = localStorage.getItem(COLUMN_STORAGE) !== null
+}
+
+const autoHiddenKeys = computed(() => {
+  if (explicitKeys.value) return [] as string[]
+  return allKeys.filter((key) => zeroColumnKeys().has(key))
 })
 
+const autoHiddenLabels = computed(() =>
+  autoHiddenKeys.value.map((key) => columns.find((c) => c.key === key)?.label ?? key),
+)
+
+const assemblyHidden = computed(() =>
+  ['genome_size', 'contigs', 'gc_pct'].every((key) => autoHiddenKeys.value.includes(key)),
+)
+
+function showAllColumns() {
+  visibleKeys.value = [...allKeys]
+  localStorage.setItem(COLUMN_STORAGE, allKeys.join(','))
+  explicitKeys.value = true
+}
+
 const visibleColumns = computed(() =>
-  columns.filter(
-    (c) =>
-      visibleKeys.value.includes(c.key) &&
-      (!zeroColumnKeys().has(c.key) || visibleKeys.value.includes(c.key)) &&
-      (c.key !== 'species' || !singleSpecies.value || species.value),
-  ),
+  columns.filter((c) => {
+    if (!visibleKeys.value.includes(c.key)) return false
+    if (!explicitKeys.value && zeroColumnKeys().has(c.key)) return false
+    if (c.key === 'species' && singleSpecies.value && !species.value) return false
+    return true
+  }),
 )
 
 /** 表体单元格与表头保持同步：列被隐藏时对应 <td> 一并移除。 */
@@ -246,10 +274,6 @@ function resetFilters() {
   gene.value = ''
 }
 
-function displaySpecies(value: string): string {
-  return String(value ?? '').replaceAll('_', ' ') || '—'
-}
-
 function formatBases(value: number | null): string {
   if (value == null || !Number.isFinite(value)) return '—'
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)} Mb`
@@ -284,7 +308,7 @@ onBeforeUnmount(() => {
         <p class="pagehead__sub">
           已完成分析的测序数据；按物种、型别、耐药基因检索，点击编号查看结果与报告。
           <span v-if="singleSpecies && !species" class="pagehead__inline-note">
-            · 当前结果集全部为 <i>{{ displaySpecies(singleSpecies) }}</i>
+            · 当前结果集全部为 <SpeciesName :value="singleSpecies" />
           </span>
         </p>
       </div>
@@ -305,7 +329,7 @@ onBeforeUnmount(() => {
     </div>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--wide">
         <label class="search-mini">
           <Icon name="search" />
           <input
@@ -325,7 +349,7 @@ onBeforeUnmount(() => {
           <span v-if="activeFilterCount" class="chip__count">{{ activeFilterCount }}</span>
         </button>
         <div class="filters__group" :class="{ 'is-open': filtersOpen }">
-          <select v-model="species" class="input" style="max-width: 220px">
+          <select v-model="species" class="input" aria-label="物种筛选" style="max-width: 220px">
             <option value="">全部物种</option>
             <option v-for="item in speciesOptions" :key="item.species" :value="item.species">
               {{ displaySpecies(item.species) }}（{{ item.n_samples }}）
@@ -334,16 +358,21 @@ onBeforeUnmount(() => {
           <input v-model="st" class="input" style="max-width: 120px" placeholder="ST" />
           <input v-model="serotype" class="input" style="max-width: 150px" placeholder="血清型" />
           <input v-model="gene" class="input" style="max-width: 170px" placeholder="耐药基因" />
-          <button class="btn btn--ghost btn--sm" type="button" @click="resetFilters">
+          <button
+            v-if="activeFilterCount > 0 || query.trim()"
+            class="btn btn--ghost btn--sm"
+            type="button"
+            @click="resetFilters"
+          >
             <Icon name="x" :size="13" />
             清除
           </button>
         </div>
         <ColumnMenu
-          :columns="columns.filter((c) => availableKeys.includes(c.key))"
-          :model-value="visibleKeys"
+          :columns="columns"
+          :model-value="visibleColumns.map((c) => c.key)"
           :storage-key="COLUMN_STORAGE"
-          @update:model-value="visibleKeys = $event"
+          @update:model-value="onColumnsUpdate"
         />
         <span class="filter-spacer" />
         <span class="card__hint">{{ total }} 条</span>
@@ -351,7 +380,17 @@ onBeforeUnmount(() => {
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
-      <div v-else-if="rows.length" class="table-wrap">
+      <template v-else-if="rows.length">
+        <p v-if="autoHiddenKeys.length" class="card__hint" style="padding: 8px 16px 0; margin: 0">
+          本页 {{ autoHiddenKeys.length }} 列全部为空，已自动隐藏：{{ autoHiddenLabels.join('、') }}
+          ·
+          <button class="link-btn" type="button" @click="showAllColumns">显示</button>
+        </p>
+        <p v-if="autoHiddenKeys.length && assemblyHidden" class="card__hint" style="padding: 2px 16px 0; margin: 0">
+          组装指标尚未回填，可在本机执行
+          <code>bacmap results reindex --backfill-metadata</code>
+        </p>
+        <div class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -389,7 +428,7 @@ onBeforeUnmount(() => {
                 <span v-if="row.prelim" class="muted"> · 初步</span>
               </td>
               <td data-label="物种">
-                <i>{{ displaySpecies(row.verdict) }}</i>
+                <SpeciesName :value="row.verdict" />
               </td>
               <td v-if="showCol('genome_size')" data-label="基因组大小">
                 <span class="mono" :title="row.genome_size ? `${row.genome_size} bp` : ''">
@@ -429,7 +468,8 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
-      </div>
+        </div>
+      </template>
 
       <EmptyState
         v-else-if="total === 0"

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
+import SpeciesName from '../components/SpeciesName.vue'
 import { api } from '../api'
 import type { SpeciesSummary } from '../types'
 
@@ -30,10 +31,6 @@ async function load() {
   } finally {
     loading.value = false
   }
-}
-
-function displaySpecies(value: string): string {
-  return String(value ?? '').replaceAll('_', ' ') || 'Unknown'
 }
 
 function formatDate(value: string): string {
@@ -101,7 +98,7 @@ onMounted(() => void load())
                   class="link-cell"
                   :to="{ path: '/samples', query: { species: row.species } }"
                 >
-                  <i>{{ displaySpecies(row.species) }}</i>
+                  <SpeciesName :value="row.species" fallback="Unknown" />
                 </RouterLink>
               </td>
               <td data-label="基因组"><span class="mono">{{ row.n_samples }}</span></td>

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
+import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import SpecimenDrawer from '../components/SpecimenDrawer.vue'
@@ -77,14 +78,36 @@ function changeLimit(value: number) {
   void load()
 }
 
-function displaySpecies(value?: string): string {
-  return String(value ?? '').replaceAll('_', ' ') || '—'
-}
-
 function formatDate(value?: string): string {
   if (!value) return '—'
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value.slice(0, 10) : date.toLocaleDateString('zh-CN')
+}
+
+// 本页全空的文本列自动隐藏（会话级）：物种/最近分析/备注。
+const forcedShow = ref(false)
+
+const emptyColumnLabels = computed(() => {
+  if (!rows.value.length) return [] as string[]
+  const checks: Array<{ label: string; empty: boolean }> = [
+    { label: '物种', empty: rows.value.every((row) => !row.species) },
+    { label: '最近分析', empty: rows.value.every((row) => !row.last_analysis) },
+    { label: '备注', empty: rows.value.every((row) => !row.note) },
+  ]
+  return checks.filter((c) => c.empty).map((c) => c.label)
+})
+
+const hiddenKeys = computed(() => {
+  if (forcedShow.value || !rows.value.length) return new Set<string>()
+  const out = new Set<string>()
+  if (rows.value.every((row) => !row.species)) out.add('species')
+  if (rows.value.every((row) => !row.last_analysis)) out.add('last')
+  if (rows.value.every((row) => !row.note)) out.add('note')
+  return out
+})
+
+function showCol(key: string): boolean {
+  return !hiddenKeys.value.has(key)
 }
 
 onMounted(async () => {
@@ -136,16 +159,25 @@ onBeforeUnmount(() => {
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
       <div v-else-if="rows.length" class="table-wrap">
+        <p
+          v-if="emptyColumnLabels.length && !forcedShow"
+          class="card__hint"
+          style="padding: 8px 12px 0; margin: 0"
+        >
+          本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
+          ·
+          <button class="link-btn" type="button" @click="forcedShow = true">显示</button>
+        </p>
         <table class="table">
           <thead>
             <tr>
               <th scope="col">样本</th>
-              <th scope="col">物种</th>
+              <th v-if="showCol('species')" scope="col">物种</th>
               <th scope="col">菌株数</th>
               <th scope="col">结果数</th>
-              <th scope="col">最近分析</th>
+              <th v-if="showCol('last')" scope="col">最近分析</th>
               <th scope="col">来源</th>
-              <th scope="col">备注</th>
+              <th v-if="showCol('note')" scope="col">备注</th>
             </tr>
           </thead>
           <tbody>
@@ -162,12 +194,12 @@ onBeforeUnmount(() => {
                   {{ row.specimen_id }}
                 </RouterLink>
               </td>
-              <td data-label="物种"><i>{{ displaySpecies(row.species) }}</i></td>
+              <td v-if="showCol('species')" data-label="物种"><SpeciesName :value="row.species" /></td>
               <td data-label="菌株数"><span class="mono">{{ row.n_isolates ?? 0 }}</span></td>
               <td data-label="结果数"><span class="mono">{{ row.n_results ?? 0 }}</span></td>
-              <td data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
+              <td v-if="showCol('last')" data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
               <td data-label="来源">{{ row.origin || '—' }}</td>
-              <td data-label="备注" class="muted">{{ row.note || '—' }}</td>
+              <td v-if="showCol('note')" data-label="备注" class="muted">{{ row.note || '—' }}</td>
             </tr>
           </tbody>
         </table>

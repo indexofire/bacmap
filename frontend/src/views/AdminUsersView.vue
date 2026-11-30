@@ -1,11 +1,20 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import type { UserRow } from '../types'
 
 const rows = ref<UserRow[]>([])
+const authMode = ref('')
+
+const AUTH_MODE_LABELS: Record<string, string> = {
+  disabled: '未启用（本机免登录）',
+  bearer: 'API 令牌（Bearer）',
+  cookie: '单令牌浏览器登录',
+  personal: '个人访问密钥',
+}
+const authModeLabel = computed(() => AUTH_MODE_LABELS[authMode.value] ?? authMode.value)
 const loading = ref(true)
 const error = ref('')
 const message = ref('')
@@ -24,6 +33,11 @@ const newToken = ref('')
 async function load() {
   loading.value = true
   error.value = ''
+  try {
+    authMode.value = (await api.authStatus()).mode
+  } catch {
+    authMode.value = ''
+  }
   try {
     rows.value = await api.listUsers()
   } catch (err) {
@@ -144,10 +158,18 @@ onMounted(() => void load())
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
     <div v-if="message" class="card__hint" style="margin-bottom: 16px">{{ message }}</div>
 
+    <section v-if="authMode && authMode !== 'accounts'" class="card card--pad info-callout" style="margin-bottom: 16px">
+      <h2 class="card__title">账号登录未启用</h2>
+      <p class="card__hint" style="margin: 6px 0 0">
+        当前鉴权模式：{{ authModeLabel }}。这里创建的账号需设置
+        <code>BACMAP_WEB_AUTH=accounts</code>
+        并重启 Web 进程后才能用于登录。
+      </p>
+    </section>
+
     <section class="card card--pad" style="margin-bottom: 16px">
       <div class="card__head">
         <h2 class="card__title">创建用户</h2>
-        <span class="card__hint">首个管理员请在本机用 CLI 创建</span>
       </div>
       <form class="form" @submit.prevent="createUser">
         <div class="meta-grid">
@@ -246,7 +268,7 @@ onMounted(() => void load())
           </tbody>
         </table>
       </div>
-      <EmptyState v-else title="还没有用户" hint="用上方表单创建第一个用户；角色决定能做什么（admin / analyst / user）。" icon="shield" />
+      <EmptyState v-else title="还没有用户" hint="用上方表单创建，或在本机执行 bacmap user create <用户名> --role admin；角色决定权限（admin / analyst / user）。" icon="shield" />
     </section>
 
     <section v-if="selected" class="card card--pad" style="margin-top: 16px">

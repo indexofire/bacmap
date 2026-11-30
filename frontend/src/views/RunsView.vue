@@ -6,7 +6,7 @@ import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { RunRow } from '../types'
-import { fmtTime, shortId } from '../lib/format'
+import { fmtTime, runDuration, shortId } from '../lib/format'
 
 const router = useRouter()
 const runs = ref<RunRow[]>([])
@@ -18,21 +18,6 @@ const purging = ref('')
 const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
-
-function fmtDuration(started?: string | null, finished?: string | null): string {
-  if (!started) return '—'
-  if (!finished) return '运行中'
-  const start = new Date(started).getTime()
-  const end = new Date(finished).getTime()
-  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return '—'
-  const total = Math.round((end - start) / 1000)
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  if (hours > 0) return `${hours}h ${minutes}m`
-  if (minutes > 0) return `${minutes}m ${seconds}s`
-  return `${seconds}s`
-}
 
 function strainText(ids: string[] | undefined): string {
   const text = (ids ?? []).join(', ')
@@ -113,7 +98,7 @@ onMounted(() => void load(true))
       <div>
         <h1 class="pagehead__title">运行记录</h1>
         <p class="pagehead__sub">
-          ADR-18 证据链：每次分析的工具版本、参考库、配置、输入哈希与种子。
+          每次分析的工具版本、参考库、配置、输入指纹与随机种子，用于复现与比对。
         </p>
       </div>
       <div class="pagehead__actions">
@@ -177,19 +162,19 @@ onMounted(() => void load(true))
                 <span class="mono muted">{{ fmtTime(run.started_at) }}</span>
               </td>
               <td data-label="耗时">
-                <span class="mono muted">{{ fmtDuration(run.started_at, run.finished_at) }}</span>
+                <span class="mono muted">{{ runDuration(run.started_at, run.finished_at) }}</span>
               </td>
               <td data-label="操作">
                 <button
-                  class="btn btn--danger btn--sm"
+                  class="icon-btn icon-btn--danger"
                   type="button"
                   :disabled="purging === run.run_id"
-                  title="删除物理产物，保留运行记录与 GOM"
+                  title="清理产物：删除物理产物，保留运行记录与 GOM"
+                  aria-label="清理产物"
                   @click="purgeRun(run)"
                 >
                   <span v-if="purging === run.run_id" class="spinner" />
                   <Icon v-else name="trash" />
-                  清理产物
                 </button>
               </td>
             </tr>

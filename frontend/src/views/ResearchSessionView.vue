@@ -321,7 +321,7 @@ onMounted(() => void load())
                 <tbody>
                   <tr v-for="art in view.artifacts" :key="`${art.kind}-${art.sha256}`">
                     <td :title="art.kind">{{ artifactLabel(art.kind) }}</td>
-                    <td class="mono muted" style="font-size: 10.5px" :title="art.sha256">{{ art.sha256.slice(0, 16) }}…</td>
+                    <td class="mono muted text-2xs" :title="art.sha256">{{ art.sha256.slice(0, 16) }}…</td>
                     <td v-if="hasArtifactSize" class="mono muted">{{ artifactSize(art) || '—' }}</td>
                     <td>
                       <a v-if="artifactLink(art.kind)" :href="artifactLink(art.kind)!" target="_blank" rel="noopener">打开</a>
@@ -384,7 +384,7 @@ onMounted(() => void load())
 .figure-caption__title {
   margin-bottom: 2px;
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
@@ -400,7 +400,7 @@ onMounted(() => void load())
   gap: var(--sp-3);
   padding: 16px var(--sp-5);
   color: var(--text-2);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   cursor: pointer;
 }

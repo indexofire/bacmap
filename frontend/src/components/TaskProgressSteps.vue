@@ -82,7 +82,7 @@ function formatLen(n: number): string {
   padding: 6px 10px;
   border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
   border-radius: 8px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   line-height: 1.6;
 }
 .step-subject {

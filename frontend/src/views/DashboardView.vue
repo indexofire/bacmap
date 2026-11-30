@@ -7,7 +7,8 @@ import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { ApiError, api } from '../api'
 import type { CountItem, DatabaseStats, Overview, TaskRow } from '../types'
-import { fmtRelative, fmtTime, shortId } from '../lib/format'
+import SpeciesName from '../components/SpeciesName.vue'
+import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeLabel } from '../lib/format'
 import { mountChart } from '../lib/echarts'
 import { useTheme } from '../composables/useTheme'
 
@@ -50,8 +51,7 @@ function stateCount(state: string): number {
 const total = computed(() => (stats.value ? stats.value.tasks.total : tasks.value.length))
 const awaitingCount = computed(() => stateCount('awaiting_approval'))
 const pending = computed(() => tasks.value.filter((t) => t.state === 'awaiting_approval'))
-const shownPending = computed(() => pending.value.slice(0, 4))
-const unlistedPending = computed(() => Math.max(0, awaitingCount.value - shownPending.value.length))
+const shownPending = computed(() => pending.value.slice(0, 3))
 
 // “最近任务”分页：每页 5 条（与趋势图/状态环图等高的一行三栏布局）。
 const RECENT_PAGE_SIZE = 5
@@ -156,13 +156,18 @@ const trend = computed(() => {
   return days
 })
 
+/** 全部 7 天都是 0（但确实有任务）：旧任务不在窗口内，空图坐标轴没有信息量。 */
+const trendEmpty = computed(
+  () => tasks.value.length > 0 && trend.value.every((d) => d.value === 0),
+)
+
 // 任务 KPI 与数据库概览同构：可点击进入对应筛选结果（此前只有数据库卡片可点）。
 const taskKpis = computed(() => [
   {
     key: 'total',
     label: '总任务',
     value: total.value,
-    foot: statsAvailable.value ? '统计库全部任务记录' : '最近 200 条任务记录',
+    foot: statsAvailable.value ? '全部任务记录' : '最近 200 条任务记录',
     icon: 'tasks',
     tone: '',
     to: { path: '/tasks' },
@@ -182,7 +187,7 @@ const taskKpis = computed(() => [
     value: awaitingCount.value,
     foot: '等待人工签名的门',
     icon: 'clock',
-    tone: 'kpi--await',
+    tone: awaitingCount.value > 0 ? 'kpi--await kpi--alert' : 'kpi--await',
     to: { path: '/tasks', query: { state: 'awaiting_approval' } },
   },
   {
@@ -200,7 +205,7 @@ const taskKpis = computed(() => [
     value: stateCount('failed'),
     foot: '执行失败的任务',
     icon: 'alert-triangle',
-    tone: 'kpi--fail',
+    tone: stateCount('failed') > 0 ? 'kpi--fail kpi--alert' : 'kpi--fail',
     to: { path: '/tasks', query: { state: 'failed' } },
   },
   {
@@ -221,14 +226,14 @@ const dbKpis = computed(() => {
       label: '已分析菌株',
       value: s ? s.strains.total : '—',
       icon: 'records',
-      foot: `已登记 ${s?.strains.registered ?? '—'} · strain_genotype_index`,
+      foot: `已登记 ${s?.strains.registered ?? '—'} 株`,
       to: '/samples',
     },
     {
       label: '基因组对象',
       value: s ? s.gom.genome_objects : '—',
       icon: 'server',
-      foot: `分离物 ${s ? s.gom.isolates : '—'} · GOM 不可变对象`,
+      foot: `${s ? s.gom.isolates : '—'} 个分离物 · 版本不可变`,
       to: '/gom',
     },
     {
@@ -263,7 +268,7 @@ const dbKpis = computed(() => {
       label: '运行记录',
       value: s ? s.runs.total : '—',
       icon: 'runs',
-      foot: 'runs.sqlite',
+      foot: '可复现的运行证据',
       to: '/runs',
     },
     {
@@ -356,7 +361,25 @@ const statusOption = computed(() => ({
     itemGap: 14,
   },
   graphic: statusItems.value.some((item) => item.value > 0)
-    ? undefined
+    ? [
+        {
+          type: 'text',
+          left: 'center',
+          top: '33%',
+          style: {
+            text: String(total.value),
+            fill: chartPalette.value.text,
+            fontSize: 22,
+            fontWeight: 600,
+          },
+        },
+        {
+          type: 'text',
+          left: 'center',
+          top: '47%',
+          style: { text: '任务', fill: chartPalette.value.muted, fontSize: 11 },
+        },
+      ]
     : {
         type: 'text',
         left: 'center',
@@ -419,6 +442,9 @@ async function renderCharts() {
   if (trendEl.value) {
     if (trendChart) trendChart.setOption(trendOption.value)
     else trendChart = await mountChart(trendEl.value, trendOption.value)
+  } else if (trendChart) {
+    trendChart.dispose()
+    trendChart = undefined
   }
 }
 
@@ -524,12 +550,39 @@ watch([statusItems, trend, resolvedTheme], () => {
       <div class="pending-banner__text">
         <strong class="pending-banner__title">{{ awaitingCount }} 个任务等待审批</strong>
         <span class="pending-banner__hint">curate 发布、mine 产物签字等门需要人工确认后才会继续。</span>
+        <div v-if="shownPending.length" class="pending-banner__list">
+          <RouterLink
+            v-for="task in shownPending"
+            :key="task.task_id"
+            :to="`/tasks/${task.task_id}`"
+            class="pending-item"
+          >
+            <div>
+              <span class="text-xs" style="color: var(--text-1)">
+                {{ taskTypeLabel(task.task_type) }} · {{ fmtRelative(task.created_at) }}
+              </span>
+              <span class="muted mono text-xs" style="margin-left: 8px">
+                {{ shortId(task.task_id, 12) }}
+              </span>
+            </div>
+            <Icon name="chevron-right" />
+          </RouterLink>
+        </div>
       </div>
       <RouterLink
-        :to="pending.length ? `/tasks/${pending[0].task_id}` : '/tasks'"
+        v-if="awaitingCount === 1 && shownPending.length === 1"
+        :to="`/tasks/${shownPending[0].task_id}`"
         class="btn btn--ghost btn--sm"
       >
         去审批
+        <Icon name="arrow-right" />
+      </RouterLink>
+      <RouterLink
+        v-else
+        to="/tasks?state=awaiting_approval"
+        class="btn btn--ghost btn--sm"
+      >
+        查看全部 {{ awaitingCount }} 个
         <Icon name="arrow-right" />
       </RouterLink>
     </div>
@@ -567,7 +620,7 @@ watch([statusItems, trend, resolvedTheme], () => {
       <section class="section">
         <div class="section__head">
           <h2 class="section__title">任务</h2>
-          <span class="section__hint">{{ statsAvailable ? '全部任务（统计库）' : '最近 200 条' }}</span>
+          <span class="section__hint">{{ statsAvailable ? '全部任务' : '最近 200 条' }}</span>
         </div>
         <div class="kpi-grid kpi-grid--tasks">
           <RouterLink v-for="item in taskKpis" :key="item.key" :to="item.to" class="kpi kpi--link" :class="item.tone">
@@ -581,63 +634,20 @@ watch([statusItems, trend, resolvedTheme], () => {
         </div>
       </section>
 
-      <section class="card section">
-        <div class="card__head">
-          <h2 class="card__title">待审批</h2>
-          <span class="badge badge--awaiting_approval">
-            <span class="badge__dot" aria-hidden="true" />
-            {{ awaitingCount }}
-          </span>
-        </div>
-        <div v-if="pending.length" class="stack" style="padding: 12px 16px 16px">
-          <RouterLink
-            v-for="task in shownPending"
-            :key="task.task_id"
-            :to="`/tasks/${task.task_id}`"
-            class="pending-item"
-          >
-            <div>
-              <div class="mono" style="color: var(--text-1); font-size: 12px">
-                {{ shortId(task.task_id, 16) }}
-              </div>
-              <div class="muted" style="font-size: 11.5px">
-                {{ task.task_type }} · {{ fmtRelative(task.created_at) }}
-              </div>
-            </div>
-            <Icon name="chevron-right" />
-          </RouterLink>
-          <p v-if="unlistedPending" class="pending-note">
-            另有 {{ unlistedPending }} 个待审批任务未在此列出。
-            <RouterLink to="/tasks" class="link-cell">前往任务页</RouterLink>
-          </p>
-        </div>
-        <div v-else-if="awaitingCount" class="card__body">
-          <p class="pending-note">
-            统计库显示 {{ awaitingCount }} 个待审批任务，但它们不在最近 200 条任务列表中。
-          </p>
-          <RouterLink to="/tasks" class="btn btn--ghost btn--sm" style="margin-top: 10px">
-            前往任务页
-          </RouterLink>
-        </div>
-        <div v-else class="card__body pending-empty">
-          <Icon name="check-circle" :size="18" />
-          <div>
-            <strong>没有待审批任务</strong>
-            <p class="muted" style="margin: 2px 0 0">
-              curate 发布、mine 产物签字等门会在这里提醒你。
-            </p>
-          </div>
-        </div>
-      </section>
-
       <div class="dash-row">
         <section class="card dash-row__panel">
           <div class="card__head">
             <h2 class="card__title"><Icon name="chart" /> 最近 7 天任务</h2>
           </div>
-          <div v-if="tasks.length" class="card__body card__body--fill">
+          <div v-if="tasks.length && !trendEmpty" class="card__body card__body--fill">
             <div ref="trendEl" class="chart chart--sm" role="img" aria-label="最近 7 天任务数量柱状图" />
           </div>
+          <EmptyState
+            v-else-if="trendEmpty"
+            title="最近 7 天没有新任务"
+            hint="新提交的任务会按天出现在这里。"
+            icon="chart"
+          />
           <EmptyState v-else title="还没有任务" hint="提交分析任务后，这里显示最近 7 天的任务趋势。" icon="chart" />
         </section>
 
@@ -705,9 +715,9 @@ watch([statusItems, trend, resolvedTheme], () => {
                     </RouterLink>
                     <div class="muted mono table__sub">{{ fmtTime(task.created_at) }}</div>
                   </td>
-                  <td data-label="类型"><code>{{ task.task_type }}</code></td>
-                  <td data-label="状态"><StatusBadge :state="task.state" /></td>
-                  <td data-label="提交人">{{ task.submitted_by }}</td>
+                  <td data-label="类型"><span class="nowrap">{{ taskTypeLabel(task.task_type) }}</span></td>
+                  <td data-label="状态" data-card="badge"><StatusBadge :state="task.state" /></td>
+                  <td data-label="提交人"><span class="cell-trunc" :title="task.submitted_by">{{ submitterShort(task.submitted_by) }}</span></td>
                 </tr>
               </tbody>
             </table>
@@ -740,7 +750,7 @@ watch([statusItems, trend, resolvedTheme], () => {
               :aria-selected="entry.name === selectedSpecies"
               @click="selectedSpecies = entry.name"
             >
-              <span>{{ entry.name.replace(/_/g, ' ') }}</span>
+              <span><SpeciesName :value="entry.name" /></span>
               <span class="species-tab__count mono">{{ entry.count }}</span>
             </button>
           </div>
@@ -789,12 +799,12 @@ watch([statusItems, trend, resolvedTheme], () => {
           <h2 class="card__title">系统状态</h2>
           <RouterLink to="/overview" class="btn btn--ghost btn--sm">概览</RouterLink>
         </div>
-        <div v-if="overview" class="meta-grid">
+        <dl v-if="overview" class="meta-grid">
           <div class="meta-item"><dt>沙箱</dt><dd>{{ overview.sandbox }}</dd></div>
           <div class="meta-item"><dt>数据上限</dt><dd>{{ overview.cloud_max_data_class }}</dd></div>
           <div class="meta-item"><dt>LLM 端点</dt><dd>{{ overview.endpoints.length }} 个</dd></div>
           <div class="meta-item"><dt>bacmap</dt><dd class="mono">{{ overview.versions.bacmap ?? '—' }}</dd></div>
-        </div>
+        </dl>
       </section>
     </template>
   </div>
@@ -826,7 +836,7 @@ watch([statusItems, trend, resolvedTheme], () => {
   background: transparent;
   color: var(--text-3);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   cursor: pointer;
   transition:
     background-color var(--t-micro, 0.15s) ease,
@@ -846,7 +856,7 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .species-tab__count {
   color: var(--text-4);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 .species-metrics {
@@ -879,13 +889,13 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .species-metric__title {
   color: var(--text-1);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
 .species-metric__hint {
   color: var(--text-3);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 @media (max-width: 900px) {
@@ -917,13 +927,14 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .section__title {
   color: var(--text-1);
-  font-size: 16px;
+  font-size: var(--fs-lg);
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .section__hint {
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .kpi-grid--tasks {
@@ -932,10 +943,6 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .kpi-grid--db {
   grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.kpi--cancel {
-  --kpi-glow: rgba(138, 143, 152, 0.14);
 }
 
 .pending-banner {
@@ -966,23 +973,33 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .pending-banner__title {
   color: var(--st-await-text);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
 .pending-banner__hint {
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .pending-banner .btn {
   flex: none;
 }
 
+.pending-banner__list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pending-banner__list .pending-item {
+  padding: 7px 10px;
+}
+
 .pending-note {
   margin: 0;
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   line-height: 1.6;
 }
 
@@ -1066,7 +1083,7 @@ watch([statusItems, trend, resolvedTheme], () => {
 .pager__state {
   min-width: 46px;
   text-align: center;
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   color: var(--text-3);
 }
 
@@ -1076,11 +1093,11 @@ watch([statusItems, trend, resolvedTheme], () => {
 
 .table--compact td {
   padding: 7px 12px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .table__sub {
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
 }
 
 /* 数据库概览卡片：可点击导航 */
@@ -1137,7 +1154,7 @@ watch([statusItems, trend, resolvedTheme], () => {
   grid-template-columns: minmax(110px, 180px) minmax(0, 1fr) 48px;
   align-items: center;
   gap: 10px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .distribution__name {

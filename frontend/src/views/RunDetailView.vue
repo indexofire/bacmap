@@ -5,7 +5,7 @@ import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
-import { fmtTime, jsonText, shortId } from '../lib/format'
+import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
 
 interface ToolVersionRow {
   name: string
@@ -40,21 +40,6 @@ const sectionLabels: Record<string, string> = {
   seeds: '随机种子',
   nondeterministic_steps: '非确定性步骤',
   host: '主机信息',
-}
-
-function fmtDuration(started?: string | null, finished?: string | null): string {
-  if (!started) return '—'
-  if (!finished) return '运行中'
-  const start = new Date(started).getTime()
-  const end = new Date(finished).getTime()
-  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return '—'
-  const total = Math.round((end - start) / 1000)
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  if (hours > 0) return `${hours}h ${minutes}m`
-  if (minutes > 0) return `${minutes}m ${seconds}s`
-  return `${seconds}s`
 }
 
 function toolVersionRows(value: unknown): ToolVersionRow[] {
@@ -92,6 +77,48 @@ function gvixbViewRows(value: unknown): GvixbLink[] {
 }
 
 const gvixbViews = computed(() => gvixbViewRows(run.value?.gvixb_views))
+
+// 密度控制（v1.10.69）：长清单默认折叠，按需展开。
+const expanded = ref<Record<string, boolean>>({})
+
+function isExpanded(key: string): boolean {
+  return expanded.value[key] === true
+}
+
+function toggleExpanded(key: string) {
+  expanded.value = { ...expanded.value, [key]: !isExpanded(key) }
+}
+
+function clippedRows<T>(key: string, rows: T[], size = 10): T[] {
+  if (isExpanded(key) || rows.length <= size) return rows
+  return rows.slice(0, size)
+}
+
+const strainsExpanded = computed(() => isExpanded('strains'))
+const shownStrains = computed(() => {
+  const ids = run.value?.strain_ids ?? []
+  if (strainsExpanded.value || ids.length <= 12) return ids
+  return ids.slice(0, 12)
+})
+
+/** 旧版运行记录 start == finish：耗时显示 '—' 并解释原因。 */
+function legacyDuration(runRow: RunRow): boolean {
+  if (!runRow.started_at || !runRow.finished_at) return false
+  const start = new Date(runRow.started_at).getTime()
+  const end = new Date(runRow.finished_at).getTime()
+  return !Number.isNaN(start) && !Number.isNaN(end) && end - start < 1000
+}
+
+function sectionLines(value: unknown): number {
+  return jsonText(value).split('\n').length
+}
+
+/** 折叠卡片的摘要提示：对象数键、数组数项，其余给行数。 */
+function sectionHint(value: unknown): string {
+  if (Array.isArray(value)) return `${value.length} 项`
+  if (value && typeof value === 'object') return `${Object.keys(value as Record<string, unknown>).length} 个键`
+  return `${sectionLines(value)} 行`
+}
 
 const sections = computed(() => {
   const current = run.value
@@ -251,13 +278,22 @@ onMounted(() => void load())
                   <dd>
                     <template v-if="run.strain_ids.length">
                       <RouterLink
-                        v-for="(strain, index) in run.strain_ids"
+                        v-for="(strain, index) in shownStrains"
                         :key="`${strain}-${index}`"
                         class="link-cell"
                         :to="`/samples/${strain}`"
                       >
-                        {{ strain }}<span v-if="index < run.strain_ids.length - 1">, </span>
+                        {{ strain }}<span v-if="index < shownStrains.length - 1">, </span>
                       </RouterLink>
+                      <button
+                        v-if="run.strain_ids.length > 12"
+                        class="btn btn--ghost btn--sm"
+                        type="button"
+                        style="margin-left: 6px"
+                        @click="toggleExpanded('strains')"
+                      >
+                        {{ strainsExpanded ? '收起' : `显示全部（${run.strain_ids.length}）` }}
+                      </button>
                     </template>
                     <span v-else>—</span>
                   </dd>
@@ -272,7 +308,12 @@ onMounted(() => void load())
                 </div>
                 <div class="statuslist__row">
                   <dt>耗时</dt>
-                  <dd class="mono">{{ fmtDuration(run.started_at, run.finished_at) }}</dd>
+                  <dd
+                    class="mono"
+                    :title="legacyDuration(run) ? '旧版运行记录未保存真实起止区间' : undefined"
+                  >
+                    {{ runDuration(run.started_at, run.finished_at) }}
+                  </dd>
                 </div>
                 <div class="statuslist__row">
                   <dt>基线版本</dt>
@@ -297,13 +338,22 @@ onMounted(() => void load())
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="item in toolVersions" :key="item.name">
+                    <tr v-for="item in clippedRows('tools', toolVersions)" :key="item.name">
                       <td><code>{{ item.name }}</code></td>
                       <td class="mono">{{ item.version }}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
+              <button
+                v-if="toolVersions.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 8px"
+                @click="toggleExpanded('tools')"
+              >
+                {{ isExpanded('tools') ? '收起' : `显示全部（${toolVersions.length}）` }}
+              </button>
             </div>
             <div v-else class="card__body"><p class="muted">无工具版本记录。</p></div>
           </section>
@@ -324,7 +374,7 @@ onMounted(() => void load())
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="db in refDatabases" :key="db.name">
+                    <tr v-for="db in clippedRows('refdbs', refDatabases)" :key="db.name">
                       <td><code>{{ db.name }}</code></td>
                       <td class="mono">{{ db.version }}</td>
                       <td class="mono muted" :title="db.checksum || undefined">
@@ -334,6 +384,15 @@ onMounted(() => void load())
                   </tbody>
                 </table>
               </div>
+              <button
+                v-if="refDatabases.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 8px"
+                @click="toggleExpanded('refdbs')"
+              >
+                {{ isExpanded('refdbs') ? '收起' : `显示全部（${refDatabases.length}）` }}
+              </button>
             </div>
             <div v-else class="card__body"><p class="muted">无参考数据库记录。</p></div>
           </section>
@@ -347,7 +406,7 @@ onMounted(() => void load())
               <div class="table-wrap">
                 <table class="table">
                   <tbody>
-                    <tr v-for="view in gvixbViews" :key="view.id">
+                    <tr v-for="view in clippedRows('gvixb', gvixbViews)" :key="view.id">
                       <td>{{ view.label }}</td>
                       <td class="muted">{{ view.context }}</td>
                       <td><a class="btn btn--ghost btn--sm" :href="view.url">查看</a></td>
@@ -355,18 +414,33 @@ onMounted(() => void load())
                   </tbody>
                 </table>
               </div>
+              <button
+                v-if="gvixbViews.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 8px"
+                @click="toggleExpanded('gvixb')"
+              >
+                {{ isExpanded('gvixb') ? '收起' : `显示全部（${gvixbViews.length}）` }}
+              </button>
             </div>
             <div v-else class="card__body"><p class="muted">本次运行还没有可视化产物。</p></div>
           </section>
 
-          <section v-for="section in sections" :key="section.key" class="card">
-            <div class="card__head">
-              <h2 class="card__title">{{ section.label }}</h2>
-            </div>
-            <div class="card__body">
-              <pre class="code-block">{{ jsonText(section.value) }}</pre>
-            </div>
-          </section>
+          <details
+            v-for="section in sections"
+            :key="section.key"
+            class="card card--pad"
+            :open="sectionLines(section.value) <= 3"
+          >
+            <summary class="card__title" style="cursor: pointer">
+              {{ section.label }}
+              <span class="muted text-2xs" style="font-weight: 400">
+                · {{ sectionHint(section.value) }}
+              </span>
+            </summary>
+            <pre class="code-block" style="margin-top: 14px">{{ jsonText(section.value) }}</pre>
+          </details>
 
           <details class="card card--pad">
             <summary class="card__title" style="cursor: pointer">原始记录（JSON）</summary>

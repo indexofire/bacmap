@@ -67,13 +67,19 @@
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas,
     "Noto Sans Mono CJK SC", monospace;
 
-  --fs-display: 16px;
-  --fs-h2: 16px;
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
   --fs-body: 14px;
-  --fs-body-lg: 15px;
-  --fs-label: 12.5px;
-  --fs-caption: 12px;
-  --fs-mono: 12.5px;
+  --fs-md: 16px;
+  --fs-lg: 20px;
+  --fs-xl: 24px;
+  --fs-2xl: 32px;
+  --fs-display: var(--fs-2xl);
+  --fs-h2: var(--fs-md);
+  --fs-label: var(--fs-sm);
+  --fs-caption: var(--fs-xs);
+  --fs-mono: var(--fs-xs);
 
   --sp-1: 4px;
   --sp-2: 8px;

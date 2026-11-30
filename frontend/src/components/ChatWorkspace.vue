@@ -541,7 +541,7 @@ function backendLabel(id: string): string {
 .ws__more-label {
   padding: 2px 4px;
   color: var(--text-4);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -553,7 +553,7 @@ function backendLabel(id: string): string {
   background: transparent;
   color: var(--text-2);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   text-align: left;
   cursor: pointer;
   overflow: hidden;
@@ -576,7 +576,7 @@ function backendLabel(id: string): string {
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-3);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
 }
 .ws__title {
   display: inline-flex;
@@ -906,7 +906,7 @@ function backendLabel(id: string): string {
   border-radius: var(--r-sm);
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 .ws__attachment-x {
   display: inline-grid;

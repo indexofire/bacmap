@@ -80,7 +80,7 @@ watch(type, () => {
 
     <section class="card">
       <div class="filters">
-        <select v-model="type" class="select" style="width: 180px; height: 30px; padding: 0 30px 0 10px; font-size: 12px">
+        <select v-model="type" class="select text-xs" style="width: 180px; height: 30px; padding: 0 30px 0 10px">
           <option value="">全部类型</option>
           <option v-for="item in allTypes" :key="item" :value="item">{{ item }}</option>
         </select>
@@ -120,7 +120,7 @@ watch(type, () => {
               <td data-label="版本"><span class="mono">v{{ obj.version }}</span></td>
               <td data-label="菌株">{{ obj.strain_id || '—' }}</td>
               <td data-label="载荷键">
-                <span class="mono muted" style="font-size: 11px">{{ (obj.payload_keys ?? []).join(', ') }}</span>
+                <span class="mono muted text-2xs">{{ (obj.payload_keys ?? []).join(', ') }}</span>
               </td>
               <td data-label="时间"><span class="mono muted">{{ fmtTime(obj.created_at) }}</span></td>
             </tr>

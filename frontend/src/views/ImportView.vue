@@ -354,14 +354,14 @@ onMounted(async () => {
                   <span class="badge">{{ kindLabel(job) }}</span>
                   <span class="mono cell-trunc" :title="job.filename">{{ job.filename }}</span>
                 </div>
-                <div class="muted mono" style="font-size: 11px; margin-top: 2px">
+                <div class="muted mono text-2xs" style="margin-top: 2px">
                   {{ shortId(job.job_id, 16) }}
                 </div>
                 <div v-if="job.errors?.length" class="form-error" style="margin-top: 6px">
                   {{ job.errors.slice(0, 2).join('；') }}
                 </div>
               </td>
-              <td data-label="状态">
+              <td data-label="状态" data-card="badge">
                 <span class="badge" :class="statusClass[job.status] ?? ''">{{ statusLabel[job.status] }}</span>
                 <div v-if="job.task_id" style="margin-top: 6px">
                   <RouterLink class="link-cell" :to="`/tasks/${job.task_id}`">

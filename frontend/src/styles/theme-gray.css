@@ -71,7 +71,7 @@
   border-radius: 0;
   color: #3f3f3b;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -128,7 +128,7 @@
 
 :root[data-theme="gray"] .crumbs {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -144,7 +144,7 @@
   border-radius: 0;
   background: #f7f7f2;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 :root[data-theme="gray"] .topbar__search input:hover,
@@ -202,7 +202,7 @@
 .theme-menu__head {
   padding: 6px 8px 8px;
   color: var(--text-3);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
@@ -238,13 +238,13 @@
 
 .theme-menu__label strong {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   letter-spacing: 0.08em;
 }
 
 .theme-menu__label small {
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   opacity: 0.7;
 }
 
@@ -305,7 +305,7 @@
   max-width: 74ch;
   margin-top: 12px;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.01em;
   line-height: 1.55;
 }
@@ -322,7 +322,7 @@
 :root[data-theme="gray"] .section__hint,
 :root[data-theme="gray"] .card__hint {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.03em;
 }
 
@@ -345,7 +345,7 @@
 
 :root[data-theme="gray"] .kpi__label {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -363,7 +363,7 @@
 :root[data-theme="gray"] .kpi__foot {
   margin-top: 9px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.02em;
 }
 
@@ -384,7 +384,7 @@
   border: 1px solid #111;
   border-radius: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -431,7 +431,7 @@
   border-radius: 0;
   color: #111;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -455,7 +455,7 @@
   background: #f7f7f2;
   color: #111;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 /* v1.10.21 走查：静息态去掉黑框（多输入表单会出现整片黑盒子）——
@@ -476,7 +476,7 @@
 
 :root[data-theme="gray"] .field__label {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
@@ -484,7 +484,7 @@
 :root[data-theme="gray"] .field__hint,
 :root[data-theme="gray"] .field__optional {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
 }
 
 /* ---------- Tables ---------- */
@@ -492,7 +492,7 @@
   border-bottom: 1px solid #111;
   color: #111;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.11em;
 }
 
@@ -602,7 +602,7 @@
 :root[data-theme="gray"] .meta-item dt {
   color: #3f3f3b;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -616,7 +616,7 @@
 :root[data-theme="gray"] .badge {
   border-radius: 0;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -667,7 +667,7 @@
 :root[data-theme="gray"] .pending-banner__title {
   color: #111;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -703,7 +703,7 @@
 :root[data-theme="gray"] .distribution__row {
   padding: 2px 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 /* v1.10.21 走查修复：筛选表单等非数据格场景不再出现黑色框线
@@ -754,7 +754,7 @@
 .gray-hero__logo {
   color: #111;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -773,7 +773,7 @@
 .gray-hero__meta {
   color: #3f3f3b;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0.04em;
   line-height: 1.7;
   text-transform: uppercase;

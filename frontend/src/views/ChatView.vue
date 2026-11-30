@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
+import EmptyState from '../components/EmptyState.vue'
+import CopyButton from '../components/CopyButton.vue'
 import ChatWorkspace from '../components/ChatWorkspace.vue'
 import { useChat } from '../composables/useChat'
 import { fmtRelative as timeAgo } from '../lib/format'
 
 const chat = useChat()
 const confirmDelete = ref('')
+const enableSnippet = '[web.chat]\nmode = "builtin"'
 
 onMounted(() => {
   if (!chat.config.value) void chat.init()
@@ -24,71 +27,81 @@ async function remove(id: string) {
 </script>
 
 <template>
-  <div class="pagehead">
-    <div>
-      <h1 class="pagehead__title">AI 助手</h1>
-      <p class="pagehead__sub">
-        与内置助手对话查数据、看任务、起草分析计划；写操作与计划确认仍回到控制台完成。
-      </p>
-    </div>
-  </div>
-
-  <div class="chat-page">
-    <aside class="chat-page__side">
-      <div class="chat-page__side-head">
-        <span class="chat-page__side-title">会话</span>
-        <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="chat.newSession()">
-          <Icon name="plus" />
-        </button>
+  <div>
+    <div class="pagehead">
+      <div>
+        <h1 class="pagehead__title">AI 助手</h1>
+        <p class="pagehead__sub">
+          与内置助手对话查数据、看任务、起草分析计划；写操作与计划确认仍回到控制台完成。
+        </p>
       </div>
-      <button
-        class="chat-page__new"
-        :class="{ 'chat-page__session--active': !chat.activeSessionId.value }"
-        type="button"
-        @click="chat.newSession()"
-      >
-        <Icon name="plus" :size="12" /> 新对话
-      </button>
-      <div
-        v-for="s in chat.sessions.value"
-        :key="s.session_id"
-        class="chat-page__session"
-        :class="{ 'chat-page__session--active': s.session_id === chat.activeSessionId.value }"
-        role="button"
-        tabindex="0"
-        @click="chat.selectSession(s.session_id)"
-        @keydown.enter="chat.selectSession(s.session_id)"
-      >
-        <div class="chat-page__session-main">
-          <span class="chat-page__session-title">{{ s.title || '未命名会话' }}</span>
-          <span class="chat-page__session-meta">{{ timeAgo(s.updated_at) }}</span>
+    </div>
+
+    <div class="chat-page">
+      <aside v-if="chat.config.value?.enabled !== false" class="chat-page__side">
+        <div class="chat-page__side-head">
+          <span class="chat-page__side-title">会话</span>
+          <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="chat.newSession()">
+            <Icon name="plus" />
+          </button>
         </div>
         <button
-          class="icon-btn chat-page__session-del"
-          :class="{ 'chat-page__session-del--confirm': confirmDelete === s.session_id }"
+          class="chat-page__new"
+          :class="{ 'chat-page__session--active': !chat.activeSessionId.value }"
           type="button"
-          :title="confirmDelete === s.session_id ? '再次点击确认删除' : '删除会话'"
-          :aria-label="'删除会话'"
-          @click.stop="remove(s.session_id)"
+          @click="chat.newSession()"
         >
-          <Icon name="trash" :size="13" />
+          <Icon name="plus" :size="12" /> 新对话
         </button>
-      </div>
-      <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">
-        还没有会话。点「新对话」提问，例如「查看最近的分析任务状态」。
-      </p>
-    </aside>
-    <main class="chat-page__main">
-      <div v-if="!chat.config.value" class="chat-page__off">
-        <div class="skeleton" style="height: 220px; margin: 0 var(--sp-5)" />
-        <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
-      </div>
-      <div v-else-if="chat.config.value.enabled === false" class="chat-page__off muted">
-        AI 助手未启用：在 config.toml 配置 <code>[web.chat] mode = "builtin"</code>
-        后重启 Web 进程。
-      </div>
-      <ChatWorkspace v-else mode="page" />
-    </main>
+        <div
+          v-for="s in chat.sessions.value"
+          :key="s.session_id"
+          class="chat-page__session"
+          :class="{ 'chat-page__session--active': s.session_id === chat.activeSessionId.value }"
+          role="button"
+          tabindex="0"
+          @click="chat.selectSession(s.session_id)"
+          @keydown.enter="chat.selectSession(s.session_id)"
+        >
+          <div class="chat-page__session-main">
+            <span class="chat-page__session-title">{{ s.title || '未命名会话' }}</span>
+            <span class="chat-page__session-meta">{{ timeAgo(s.updated_at) }}</span>
+          </div>
+          <button
+            class="icon-btn chat-page__session-del"
+            :class="{ 'chat-page__session-del--confirm': confirmDelete === s.session_id }"
+            type="button"
+            :title="confirmDelete === s.session_id ? '再次点击确认删除' : '删除会话'"
+            :aria-label="'删除会话'"
+            @click.stop="remove(s.session_id)"
+          >
+            <Icon name="trash" :size="13" />
+          </button>
+        </div>
+        <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">
+          还没有会话。点「新对话」提问，例如「查看最近的分析任务状态」。
+        </p>
+      </aside>
+      <main class="chat-page__main">
+        <div v-if="!chat.config.value" class="chat-page__off">
+          <div class="skeleton" style="height: 220px; margin: 0 var(--sp-5)" />
+          <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
+        </div>
+        <div v-else-if="chat.config.value.enabled === false" class="chat-page__off">
+          <EmptyState
+            icon="message-square"
+            title="AI 助手未启用"
+            hint="在 $BACMAP_HOME/config.toml 中启用后重启 Web 进程。"
+          >
+            <div class="inline-actions" style="justify-content: center; margin-top: 12px">
+              <pre class="mono" style="margin: 0">{{ enableSnippet }}</pre>
+              <CopyButton :value="enableSnippet" label="配置片段" />
+            </div>
+          </EmptyState>
+        </div>
+        <ChatWorkspace v-else mode="page" />
+      </main>
+    </div>
   </div>
 </template>
 

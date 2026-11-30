@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import Pager from '../components/Pager.vue'
+import MetadataFieldsEditor from '../components/MetadataFieldsEditor.vue'
 import { api } from '../api'
 import type { TaskRow } from '../types'
 import { fmtTime, shortId } from '../lib/format'
+import { validateMetadataValue } from '../lib/metadata'
 import { useToast } from '../composables/useToast'
 
 const toast = useToast()
@@ -27,43 +29,15 @@ const offset = ref(0)
 const limit = ref(25)
 const total = ref(0)
 
-const metadata = ref({ strain_id: '', sample_id: '', fields: '' })
+const metadata = ref({ strain_id: '', sample_id: '' })
+const metadataFields = ref<Record<string, string>>({})
+const metadataEditor = ref<InstanceType<typeof MetadataFieldsEditor>>()
 const lab = ref({ strain_id: '', category: '', test_name: '', result: '', unit: '' })
 const knowledge = ref({ title: '', identifier: '', content: '' })
 const approve = ref({ entry_id: '' })
 
 // ---- 字段白名单（/api/v1/records/schema）与就地校验 ----
 const schema = ref<{ metadata: string[]; lab_result: string[] }>({ metadata: [], lab_result: [] })
-
-const parsedFields = computed(() => {
-  const raw = metadata.value.fields
-    .split(/[,\n]/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-  return raw.map((part) => {
-    const at = part.indexOf('=')
-    const key = (at >= 0 ? part.slice(0, at) : part).trim()
-    return { raw: part, key, ok: at > 0 && key.length > 0 }
-  })
-})
-
-const allowed = computed(() => new Set(schema.value.metadata))
-const unknownFields = computed(() =>
-  parsedFields.value.filter((f) => f.ok && allowed.value.size > 0 && !allowed.value.has(f.key)),
-)
-const malformedFields = computed(() => parsedFields.value.filter((f) => !f.ok))
-const fieldProblem = computed(() => {
-  if (malformedFields.value.length) return '每行需写成 key=value'
-  if (unknownFields.value.length)
-    return `未知字段：${unknownFields.value.map((f) => f.key).join('、')}（见下方允许字段）`
-  return ''
-})
-
-function appendField(key: string) {
-  const current = metadata.value.fields.trim()
-  const sep = current && !/[,\n]\s*$/.test(current) ? ', ' : ''
-  metadata.value.fields = `${current}${sep}${key}=`
-}
 
 function goRow(event: Event, path: string) {
   const target = event.target
@@ -103,10 +77,23 @@ function changeLimit(value: number) {
   void load()
 }
 
+function metadataProblem(): string {
+  const entries = Object.entries(metadataFields.value)
+  if (!entries.length) return '请至少填写一个字段'
+  for (const [key, value] of entries) {
+    const problem = validateMetadataValue(key, value)
+    if (problem) return problem
+  }
+  return ''
+}
+
 async function submit() {
-  if (active.value === 'metadata' && fieldProblem.value) {
-    error.value = fieldProblem.value
-    return
+  if (active.value === 'metadata') {
+    const problem = metadataProblem()
+    if (problem) {
+      error.value = problem
+      return
+    }
   }
   busy.value = true
   error.value = ''
@@ -116,9 +103,11 @@ async function submit() {
       task = await api.createRecord('metadata', {
         strain_id: metadata.value.strain_id,
         sample_id: metadata.value.sample_id,
-        fields: metadata.value.fields,
+        fields: { ...metadataFields.value },
       })
-      metadata.value = { strain_id: '', sample_id: '', fields: '' }
+      metadata.value = { strain_id: '', sample_id: '' }
+      metadataFields.value = {}
+      metadataEditor.value?.reset()
     } else if (active.value === 'lab') {
       task = await api.createRecord('lab', { ...lab.value })
       lab.value = { strain_id: '', category: '', test_name: '', result: '', unit: '' }
@@ -173,7 +162,7 @@ onMounted(() => {
           </button>
         </div>
 
-        <form class="card__body form" @submit.prevent="submit">
+        <form class="card__body form" novalidate @submit.prevent="submit">
           <template v-if="active === 'metadata'">
             <div class="field">
               <label class="field__label" for="md-strain">菌株 / 样本 ID</label>
@@ -187,30 +176,16 @@ onMounted(() => {
               <input id="md-sample" v-model="metadata.sample_id" class="input" autocomplete="off" />
             </div>
             <div class="field">
-              <label class="field__label" for="md-fields">字段</label>
-              <textarea
-                id="md-fields"
-                v-model="metadata.fields"
-                class="textarea textarea--mono"
-                rows="4"
-                placeholder="collection_date=2026-01-01, location=HZ"
+              <label class="field__label">字段</label>
+              <MetadataFieldsEditor
+                ref="metadataEditor"
+                v-model="metadataFields"
+                :allowed="schema.metadata"
+                :disabled="busy"
               />
               <p class="field__hint">
-                每行或逗号分隔的 <code>k=v</code>；只接受白名单字段（点下方字段名快速插入）。
+                点下方字段名快速添加；日期、年龄、电话有格式校验。
               </p>
-              <div v-if="schema.metadata.length" class="field-chips">
-                <button
-                  v-for="key in schema.metadata"
-                  :key="key"
-                  type="button"
-                  class="chip"
-                  :class="{ 'is-active': parsedFields.some((f) => f.key === key) }"
-                  @click="appendField(key)"
-                >
-                  {{ key }}
-                </button>
-              </div>
-              <p v-if="fieldProblem" class="form-error" role="alert">{{ fieldProblem }}</p>
             </div>
           </template>
 
@@ -309,7 +284,7 @@ onMounted(() => {
                     {{ shortId(task.task_id) }}
                   </RouterLink>
                 </td>
-                <td data-label="状态"><StatusBadge :state="task.state" /></td>
+                <td data-label="状态" data-card="badge"><StatusBadge :state="task.state" /></td>
                 <td data-label="创建时间">
                   <span class="mono muted">{{ fmtTime(task.created_at) }}</span>
                 </td>

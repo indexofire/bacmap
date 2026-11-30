@@ -39,15 +39,15 @@ Console routes:
 | Route | Purpose |
 |---|---|
 | `/console/` | dashboard: database overview first, then tasks (KPIs, 7-day trend, status, approvals), then species-first typing stats |
-| `/console/tasks` | task list, filters and submit drawer (analyze/curate) |
-| `/console/tasks/{id}` | task detail, event timeline, approval card, cancel |
+| `/console/tasks` | task list, filters and submit drawer; failed tasks show a one-line failure reason under the current step (in the status cell on mobile) |
+| `/console/tasks/{id}` | task detail, event timeline, approval card, cancel; a 「概要」 card on the right summarizes state/type/duration/submitter/plan/run record; failed tasks get a 「失败原因」 callout at the top (one-line reason + collapsible full error output) |
 | `/console/plans`, `/console/plans/{id}` | agent-proposed plans, full parameters, confirm/reject |
 | `/console/chat` | Full-page AI assistant (session list + workspace); the top-right 「AI 助手」 button opens the same workspace as a drawer: drag to resize 360–720px (width remembered), `Esc` closes, full-screen sheet on narrow viewports, and it only pushes the page at ≥1740px (otherwise it floats above it) |
 | `/console/specimens`, `/console/specimens/{id}` | specimens, their isolates and libraries; an inline form links unassigned isolates/datasets to a specimen; the detail page can delete a specimen (empty by default, or unlink its isolates first — isolates/data are kept) |
 | `/console/isolates`, `/console/isolates/{id}` | isolate entities, specimen link and libraries; the detail page can delete an empty isolate (linked data blocks deletion) |
-| `/console/samples`, `/console/samples/{id}` | libraries (sequencing data): the list shows species, genome size, contig count and GC per library; every column header sorts instantly in the browser (all rows are loaded once, so sorting/filtering/paging make no further requests); the detail page adds per-library results/annotation, a visual assembly-QC panel (QUAST KPIs, contig length/GC distributions, Nx curve) and a “full report” tab that embeds the report, with new-tab/download shortcuts |
+| `/console/samples`, `/console/samples/{id}` | libraries (sequencing data): the list shows species, genome size, contig count and GC per library; every column header sorts (sorting/filtering/paging are all server-side); optional columns that are empty across the current page are auto-hidden with a one-line note and a one-click restore; the detail page adds per-library results/annotation, a visual assembly-QC panel (QUAST KPIs, contig length/GC distributions, Nx curve) and a “full report” tab that embeds the report, with new-tab/download shortcuts |
 | `/console/runs`, `/console/runs/{id}` | immutable run records and source comparison; list/detail can purge physical artifacts (record and GOM are kept; latest/active runs are refused) |
-| `/console/records` | metadata, lab result, knowledge import/approval forms |
+| `/console/records` | metadata, lab result, knowledge import/approval forms; metadata is a field-by-field editor (Chinese-labelled dropdown + quick-add chips) — dates must be YYYY-MM-DD, age an integer 0–150, phone digits and `+ - ( )` only, with inline errors blocking submit |
 | `/console/gom`, `/console/gom/{id}` | GOM objects, immutable versions and payload |
 | `/console/research` | research sessions and Study/Cohort/Plan/Claim overview |
 | `/console/research/sessions/{id}` | research statistics, figure, artifacts and ledger |
@@ -57,6 +57,17 @@ Console routes:
 | `/research` | advanced research tooling (phylogenetics, logistic, object writes; Jinja) |
 | `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=light|gray` for the light/gray report (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
 | `/api/v1/*` | JSON API (see [HTTP API reference](../reference/api.md)) |
+
+Command palette: press `Ctrl/⌘K` anywhere (or `/` when focus is not in an input) to open the
+“search or jump” palette; the topbar search button and the mobile search icon open it too.
+Results are grouped into pages, sequencing data, specimens/isolates and tasks (↑/↓ to move,
+Enter to open, Esc to close, hover selects); with an empty query it shows recently visited
+pages, and the last item is always “search this in the search page”.
+
+List pages (libraries, isolates, specimens) auto-hide optional columns that are empty across
+the current page, with a one-line note above the table and a 「显示」 button to bring them back;
+the library column choice persists in the browser, while isolate/specimen expansion is
+session-only.
 
 Console static assets: `/console/assets/*` are content-hashed and cached as `immutable`; the SPA shell (`/console/`, `index.html`, `theme-init.js`) revalidates on every load (`no-cache`), so an upgrade never serves an old shell pointing at deleted chunks. Legacy paths (`/tasks`, `/specimens`, `/isolates`, `/imports`, `/species`, `/chat`, `/admin/users`, …) 307-redirect to `/console/...`.
 
@@ -76,8 +87,8 @@ consistency and persists the text, so the report shows “AI interpretation & NL
 (passed or needs human review). Without an LLM the report contains deterministic results only.
 Data list pages (tasks, runs, GOM, specimens, isolates, records, search) share the same
 server-side pagination controls (page size, page x/y, total). The records page lists all record
-tasks with paging instead of only the latest ten. The sequencing-data list is the exception: it
-loads all rows once and paginates in the browser so every column can sort instantly.
+tasks with paging instead of only the latest ten. The sequencing-data list also uses
+server-side pagination and sorting (`sort`/`order` parameters, missing values sort last).
 
 Strain counts use two explicit measures: **analyzed strains** is `strains.total` from
 `strain_genotype_index` (the source of the species/typing breakdown), while **registered

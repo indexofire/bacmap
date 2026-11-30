@@ -7,6 +7,7 @@ import KeyValueEditor from '../components/KeyValueEditor.vue'
 import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { METADATA_FIELDS, metadataLabel } from '../lib/metadata'
 import type {
   AuthStatus,
   IsolateDetail,
@@ -51,66 +52,6 @@ const canEdit = computed(() => canWrite.value || canPropose.value)
 const isolate = computed(() => data.value?.isolate ?? null)
 const specimen = computed(() => data.value?.specimen ?? null)
 const libraries = computed(() => data.value?.libraries ?? [])
-const METADATA_FIELDS = new Set([
-  'sample_id',
-  'submitting_lab',
-  'submit_date',
-  'receiver',
-  'patient_id',
-  'patient_name',
-  'patient_age',
-  'patient_gender',
-  'patient_phone',
-  'isolation_date',
-  'province',
-  'city',
-  'district',
-  'facility',
-  'sample_source',
-  'sample_type',
-  'food_category',
-  'food_name',
-  'collection_date',
-  'symptoms',
-  'onset_date',
-  'diagnosis',
-  'outcome',
-  'hospital',
-  'outbreak_id',
-  'cluster_note',
-])
-const metadataLabels: Record<string, string> = {
-  sample_id: '样本编号',
-  submitting_lab: '送检单位',
-  submit_date: '送检日期',
-  receiver: '接收人',
-  patient_id: '患者编号',
-  patient_name: '患者姓名',
-  patient_age: '年龄',
-  patient_gender: '性别',
-  patient_phone: '电话',
-  isolation_date: '分离日期',
-  province: '省份',
-  city: '城市',
-  district: '区县',
-  facility: '机构',
-  sample_source: '样本来源',
-  sample_type: '样本类型',
-  food_category: '食品类别',
-  food_name: '食品名称',
-  collection_date: '采集日期',
-  symptoms: '症状',
-  onset_date: '发病日期',
-  diagnosis: '诊断',
-  outcome: '转归',
-  hospital: '医院',
-  outbreak_id: '暴发编号',
-  cluster_note: '聚集性备注',
-}
-
-function metadataLabel(key: string): string {
-  return metadataLabels[key] ?? key
-}
 
 function libraryMeta(lib: LibraryRow): string {
   const meta = lib.metadata

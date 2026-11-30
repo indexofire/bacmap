@@ -78,7 +78,7 @@ const STEP_LABELS: Record<string, string> = {
 
 export function stepLabel(step: string | null | undefined): string {
   if (!step) return '—'
-  return STEP_LABELS[step] ?? step
+  return STEP_LABELS[step] ?? TASK_TYPE_LABELS[step] ?? step
 }
 
 /** 表格里展示提交人：把 `actor via plan <id>@v1` 折叠成人话，原文放 title。 */
@@ -122,4 +122,45 @@ export function appUrl(path: string): string {
   if (!mount) return path
   if (path === mount || path.startsWith(`${mount}/`)) return path
   return `${mount}${path}`
+}
+
+/** 任务类型 → 中文标签；未知值退回原文。 */
+export const TASK_TYPE_LABELS: Record<string, string> = {
+  analyze: '分析',
+  reanalyze: '重分析',
+  curate: '本地库构建',
+  mine: '挖掘',
+  write: '写作',
+  record: '数据录入',
+  research: '研究',
+}
+
+export function taskTypeLabel(type: string | null | undefined): string {
+  if (!type) return '—'
+  return TASK_TYPE_LABELS[type] ?? type
+}
+
+/** 物种名展示：下划线转空格；非拉丁双名（如 DEC 代码）原样输出。 */
+export function displaySpecies(value: string | null | undefined, fallback = '—'): string {
+  if (!value) return fallback
+  return value.replace(/_/g, ' ')
+}
+
+/** 拉丁双名判定：Genus species（首字母大写属名 + 小写种加词）。 */
+export function isBinomial(value: string | null | undefined): boolean {
+  if (!value) return false
+  return /^[A-Z][a-z]+ [a-z]+/.test(value.replace(/_/g, ' '))
+}
+
+/** 运行起止 → 人话时长；无开始时间或旧版 start==finish（区间 < 1s）返回 '—'。 */
+export function runDuration(
+  started?: string | null,
+  finished?: string | null,
+): string {
+  if (!started) return '—'
+  if (!finished) return '运行中'
+  const start = new Date(started).getTime()
+  const end = new Date(finished).getTime()
+  if (Number.isNaN(start) || Number.isNaN(end) || end - start < 1000) return '—'
+  return fmtDuration((end - start) / 1000)
 }

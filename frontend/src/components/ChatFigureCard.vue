@@ -89,11 +89,11 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
 }
 .figcard__ok {
   color: var(--st-ok-dot);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 .figcard__bad {
   color: var(--st-fail-dot);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 .figcard__canvas {
   display: grid;
@@ -113,7 +113,7 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
 .figcard__fallback {
   padding: 20px;
   color: var(--text-3);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   text-align: center;
 }
 .figcard__meta {
@@ -122,7 +122,7 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
   gap: 8px;
   margin: 8px 0;
   color: var(--text-3);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 .figcard__actions {
   justify-content: flex-end;

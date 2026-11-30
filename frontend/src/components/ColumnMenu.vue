@@ -105,7 +105,7 @@ onBeforeUnmount(() => {
   padding: 5px 6px;
   border-radius: var(--r-sm);
   color: var(--text-2);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
 .colmenu__item:hover {
@@ -122,7 +122,7 @@ onBeforeUnmount(() => {
   background: none;
   color: var(--text-3);
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
 .colmenu__reset:hover {

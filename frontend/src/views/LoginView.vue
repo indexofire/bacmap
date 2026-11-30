@@ -240,7 +240,7 @@ async function submit() {
 
 .login-word {
   font-family: var(--font-display, system-ui, sans-serif);
-  font-size: 20px;
+  font-size: var(--fs-lg);
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text-1);
@@ -249,14 +249,14 @@ async function submit() {
 .login-tag {
   color: var(--text-3);
   font-family: var(--font-mono, monospace);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   text-transform: uppercase;
   letter-spacing: 0.08em;
 }
 
 .login-title {
   margin: 0 0 8px;
-  font-size: 18px;
+  font-size: var(--fs-md);
   font-weight: 600;
   letter-spacing: 0;
   color: var(--text-1);
@@ -265,7 +265,7 @@ async function submit() {
 .login-hint {
   margin: 0 0 20px;
   color: var(--text-3);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   line-height: 1.6;
 }
 
@@ -274,7 +274,7 @@ async function submit() {
   border-radius: 4px;
   background: var(--code-bg);
   font-family: var(--font-mono, monospace);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 
 .login-form {
@@ -290,7 +290,7 @@ async function submit() {
 .login-foot {
   margin: 18px 0 0;
   color: var(--text-4);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   line-height: 1.5;
 }
 </style>

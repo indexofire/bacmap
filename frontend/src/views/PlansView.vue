@@ -7,6 +7,7 @@ import EmptyState from '../components/EmptyState.vue'
 import { api } from '../api'
 import type { PlanRecord, PlanTask } from '../types'
 import { fmtRelative, fmtTime, shortId } from '../lib/format'
+import { planIntent } from '../lib/plans'
 
 const router = useRouter()
 const plans = ref<PlanRecord[]>([])
@@ -15,29 +16,10 @@ const refreshing = ref(false)
 const error = ref('')
 const filter = ref<'all' | 'pending' | 'done'>('all')
 
-const TASK_LABELS: Record<string, string> = {
-  analyze: '分析',
-  reanalyze: '重分析',
-  curate: '本地库构建',
-  mine: '挖掘',
-  write: '写作',
-  research: '研究',
-}
 
 function taskSamples(task: PlanTask): number {
   const value = task.samples
   return Array.isArray(value) ? value.length : 0
-}
-
-/** 一行说清「这个计划要做什么」——此前列表只有 plan_id/hash，24 行完全不可区分。 */
-function intent(plan: PlanRecord): string {
-  return plan.tasks
-    .map((task) => {
-      const label = TASK_LABELS[task.task_type] ?? task.task_type
-      const n = taskSamples(task)
-      return n ? `${label} · ${n} 个样本` : label
-    })
-    .join(' + ')
 }
 
 function totalSamples(plan: PlanRecord): number {
@@ -143,7 +125,7 @@ onMounted(() => void load(true))
         >
           <div class="planlist__main">
             <div class="planlist__top">
-              <span class="planlist__intent">{{ intent(plan) }}</span>
+              <span class="planlist__intent">{{ planIntent(plan) }}</span>
               <PlanBadge :state="plan.state" />
               <span class="planlist__version mono">v{{ plan.version }}</span>
             </div>

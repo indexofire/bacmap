@@ -49,8 +49,8 @@ onMounted(() => void load())
             返回研究
           </RouterLink>
         </div>
-        <h1 class="pagehead__title">Study</h1>
-        <p class="pagehead__sub">研究问题、Cohort、AnalysisPlan 与 Claim 的只读视图。</p>
+        <h1 class="pagehead__title">研究</h1>
+        <p class="pagehead__sub">研究问题、队列、分析计划与断言的只读视图。</p>
       </div>
       <div class="pagehead__actions">
         <RouterLink class="btn btn--ghost" :to="`/research/studies/${id}/package`">
@@ -95,7 +95,7 @@ onMounted(() => void load())
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">Cohorts</h2><span class="card__hint">{{ cohorts.length }} 个</span></div>
+            <div class="card__head"><h2 class="card__title">队列</h2><span class="card__hint">{{ cohorts.length }} 个</span></div>
             <div v-if="cohorts.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>cohort</th><th>status</th><th>members</th></tr></thead>
@@ -108,11 +108,11 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有 Cohort。</p>
+            <p v-else class="muted" style="padding: 20px">还没有队列。</p>
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">AnalysisPlans</h2><span class="card__hint">{{ plans.length }} 个</span></div>
+            <div class="card__head"><h2 class="card__title">分析计划</h2><span class="card__hint">{{ plans.length }} 个</span></div>
             <div v-if="plans.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>plan</th><th>status</th></tr></thead>
@@ -124,11 +124,11 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有 AnalysisPlan。</p>
+            <p v-else class="muted" style="padding: 20px">还没有分析计划。</p>
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">Claims</h2><span class="card__hint">{{ claims.length }} 个</span></div>
+            <div class="card__head"><h2 class="card__title">断言</h2><span class="card__hint">{{ claims.length }} 个</span></div>
             <div v-if="claims.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>claim</th><th>type</th><th>level</th><th>status</th><th>wording</th></tr></thead>
@@ -143,13 +143,13 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有 Claim。</p>
+            <p v-else class="muted" style="padding: 20px">还没有断言。</p>
           </section>
         </div>
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 12px">原始 Study</h2>
+            <h2 class="card__title" style="margin-bottom: 12px">原始研究</h2>
             <pre class="code-block">{{ jsonText(study) }}</pre>
           </section>
         </div>

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
+import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
@@ -131,10 +132,6 @@ async function runSearch() {
 onMounted(() => {
   if (query.value || serotype.value || mlst.value || gene.value) void runSearch()
 })
-
-function displaySpecies(value: string): string {
-  return String(value ?? '').replaceAll('_', ' ') || '—'
-}
 
 function displayOrDash(value: string): string {
   return !value || value === 'N/A' ? '—' : value
@@ -334,7 +331,7 @@ function reset() {
             <tbody>
               <tr v-for="row in results" :key="row.sample_id">
                 <td data-label="测序数据"><span class="link-cell">{{ row.sample_id }}</span></td>
-                <td data-label="物种"><i>{{ displaySpecies(row.verdict) }}</i></td>
+                <td data-label="物种"><SpeciesName :value="row.verdict" /></td>
                 <td data-label="ST" class="mono">{{ displayOrDash(row.st) }}</td>
                 <td data-label="血清型">{{ displayOrDash(row.serovar) }}</td>
                 <td data-label="CARD" class="mono">{{ row.n_card }}</td>
