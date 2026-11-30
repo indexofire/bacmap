@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from bacmap.interfaces.cli.db_inventory import schema_targets
 from bacmap.interfaces.cli.main import build_parser
 from bacmap.interfaces.cli.update_cmd import (
     _apply_release,
@@ -19,7 +20,7 @@ from bacmap.interfaces.cli.update_cmd import (
     repo_root,
 )
 from bacmap.store.migrations import Migration, MigrationError, migrate
-from bacmap.store.schema import pending_migrations, schema_targets
+from bacmap.store.schema import pending_migrations
 
 
 def _git(repo: Path, *args: str) -> str:

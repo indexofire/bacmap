@@ -157,7 +157,8 @@ def deps_changed(repo: Path, older: str, newer: str) -> bool:
 # ── migrations ──────────────────────────────────────────────────────────────
 def migration_report(home: Path) -> list[dict[str, Any]]:
     """每个已存在的库：当前版本、最新版本、待迁移条数。"""
-    from bacmap.store.schema import pending_migrations, schema_targets
+    from bacmap.interfaces.cli.db_inventory import schema_targets
+    from bacmap.store.schema import pending_migrations
 
     rows: list[dict[str, Any]] = []
     for db_path, migrations in schema_targets(home):
@@ -190,8 +191,9 @@ def migration_report(home: Path) -> list[dict[str, Any]]:
 
 
 def apply_migrations(home: Path) -> list[dict[str, Any]]:
+    from bacmap.interfaces.cli.db_inventory import schema_targets
     from bacmap.store.migrations import migrate
-    from bacmap.store.schema import pending_migrations, schema_targets
+    from bacmap.store.schema import pending_migrations
 
     applied: list[dict[str, Any]] = []
     for db_path, migrations in schema_targets(home):

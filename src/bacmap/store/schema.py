@@ -167,29 +167,6 @@ def knowledge_migrations() -> tuple[Migration, ...]:
     return (Migration(1, "baseline: knowledge entries + fts", DDL_STATEMENTS),)
 
 
-def schema_targets(home: Path | str) -> list[tuple[Path, tuple[Migration, ...]]]:
-    """每个物理库 → 该库的迁移清单（``bacmap update`` / doctor 共用）。
-
-    只列**已声明**的库；是否已创建由调用方判断（新库在首次使用时建到最新）。
-    """
-    from bacmap.research.store import RESEARCH_MIGRATIONS
-    from bacmap.store.baseline import BASELINE_MIGRATIONS
-    from bacmap.store.genome_object_service import GOM_MIGRATIONS
-    from bacmap.store.runs import RUNS_MIGRATIONS
-    from bacmap.tasks.spec import TASKS_MIGRATIONS
-
-    root = Path(home)
-    return [
-        (root / "tasks.sqlite", TASKS_MIGRATIONS),
-        (root / "gom.sqlite", GOM_MIGRATIONS),
-        (root / "runs.sqlite", RUNS_MIGRATIONS),
-        (root / "baseline.sqlite", BASELINE_MIGRATIONS),
-        (root / "research.sqlite", RESEARCH_MIGRATIONS),
-        (root / "data" / "bacmap.sqlite", data_migrations()),
-        (root / "data" / "knowledge.sqlite", knowledge_migrations()),
-    ]
-
-
 def pending_migrations(
     db_path: Path | str, migrations: Sequence[Migration]
 ) -> list[Migration]:
