@@ -635,7 +635,8 @@ export interface ChatTaskRefCard {
 export interface ChatFigureCard {
   kind: 'bacmap.figure_ref'
   figure_id: string
-  run_id: string
+  storage?: 'run' | 'chat'
+  run_id?: string
   figure_kind?: 'figure' | 'composite'
   analysis_run_id?: string | null
   lint_ok?: boolean | null
@@ -647,6 +648,12 @@ export type ChatCard =
   | ChatTaskRefCard
   | ChatFigureCard
   | ({ kind: string } & Record<string, unknown>)
+
+export interface ChatAttachmentUpload {
+  attachment_id: string
+  filename: string
+  bytes: number
+}
 
 export interface ChatMessage {
   message_id: string

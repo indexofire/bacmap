@@ -371,12 +371,15 @@ class _GaxisChatTooling:
         actor: Any,
         ceiling: DataClass,
         side: list[AgUiEvent],
+        attachments: list[Any] | None = None,
     ) -> None:
         self._home = Path(home)
         self._engine = engine
         self._actor = actor
         self._ceiling = ceiling
         self._side = side
+        self._attachments = {str(item.attachment_id): item for item in (attachments or [])}
+        self._session = ""
         self._upstream: Any | None = None
 
     def _build(self) -> Any:
@@ -394,6 +397,62 @@ class _GaxisChatTooling:
         )
         self._upstream = build_upstream(profile)
         return self._upstream
+
+    def _resolve_paths(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Only uploaded attachments may be used as gaxis table paths in chat."""
+        resolved = dict(arguments)
+        for key in ("data_path", "schema_path", "query_image_path"):
+            raw = resolved.get(key)
+            if not isinstance(raw, str) or not raw:
+                continue
+            if not raw.startswith("attachment:"):
+                raise ValueError(f"{key} must be attachment:<id> in chat")
+            attachment = self._attachments.get(raw.removeprefix("attachment:"))
+            if attachment is None:
+                raise ValueError(f"unknown attachment: {raw}")
+            resolved[key] = attachment.path
+        if resolved.get("inputs"):
+            raise ValueError("input paths are not available in chat; use data_path")
+        return resolved
+
+    def _card_from_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        storage: str,
+        run_id: str | None = None,
+    ) -> None:
+        figure_id = str(payload.get("figure_id") or "")
+        if not figure_id:
+            return
+        paths: dict[str, str] = {}
+        if storage == "chat":
+            from bacmap.agent.chat.attachments import ChatAttachmentStore
+
+            outputs = payload.get("outputs") or []
+            if isinstance(outputs, list):
+                paths = ChatAttachmentStore(self._home).save_figure(
+                    self._session_id(),
+                    figure_id,
+                    [item for item in outputs if isinstance(item, dict)],
+                )
+            if not paths:
+                return
+        value: dict[str, Any] = {
+            "figure_id": figure_id,
+            "storage": storage,
+            "figure_kind": str(payload.get("kind") or "figure"),
+            "analysis_run_id": payload.get("analysis_run_id"),
+            "lint_ok": payload.get("lint_ok"),
+            "panels": payload.get("panels") or [],
+        }
+        if run_id:
+            value["run_id"] = run_id
+        self._side.append(CustomEvent(name="bacmap.figure_ref", value=value))
+
+    def _session_id(self) -> str:
+        # The attachment root is session-scoped; the tooling is built per run.
+        return self._session
 
     def _run_visible(self, run_id: str) -> bool:
         """A normal user may only ask for a run from one of their own tasks."""
@@ -440,20 +499,8 @@ class _GaxisChatTooling:
                 payload = json.loads(text)
             except (TypeError, ValueError):
                 return text
-            if isinstance(payload, dict) and payload.get("figure_id"):
-                self._side.append(
-                    CustomEvent(
-                        name="bacmap.figure_ref",
-                        value={
-                            "figure_id": str(payload["figure_id"]),
-                            "run_id": run_id,
-                            "figure_kind": str(payload.get("kind") or "figure"),
-                            "analysis_run_id": payload.get("analysis_run_id"),
-                            "lint_ok": payload.get("lint_ok"),
-                            "panels": payload.get("panels") or [],
-                        },
-                    )
-                )
+            if isinstance(payload, dict):
+                self._card_from_payload(payload, storage="run", run_id=run_id)
             return text
 
         schema = {
@@ -514,7 +561,18 @@ class _GaxisChatTooling:
             name = f"{upstream.prefix}{spec.name}"
 
             async def run(_name: str = name, **kwargs: Any) -> str:
-                return await upstream.call(_name, kwargs)
+                try:
+                    resolved = self._resolve_paths(kwargs)
+                except ValueError as exc:
+                    return _dump({"error": str(exc)})
+                text = await upstream.call(_name, resolved)
+                try:
+                    payload = json.loads(text)
+                except (TypeError, ValueError):
+                    return text
+                if isinstance(payload, dict) and payload.get("figure_id"):
+                    self._card_from_payload(payload, storage="chat")
+                return text
 
             tools.append(
                 Tool.from_schema(
@@ -589,6 +647,13 @@ class BuiltinChatBackend:
             "必须把 lint 结论转述给用户，不能只报成功。"
         )
         parts = [base, web_rules, gaxis_rules]
+        if ctx.attachments:
+            lines = [
+                "用户已上传以下附件；调用 gaxis 工具时 data_path 只能写 "
+                f"attachment:{item.attachment_id}（{item.filename}，{item.bytes} bytes）："
+                for item in ctx.attachments
+            ]
+            parts.append("\n".join(lines))
         extra = self._chat_config.system_prompt_extra.strip()
         if extra:
             parts.append(extra)

@@ -5,6 +5,7 @@ import { streamChatRun } from '../lib/agui'
 import { useToast } from './useToast'
 import type {
   AgUiEvent,
+  ChatAttachmentUpload,
   ChatCapabilities,
   ChatCard,
   ChatFigureCard,
@@ -282,21 +283,34 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
   }
 }
 
-async function sendMessage(text: string, pageContext: ChatPageContext | null) {
-  const content = text.trim()
-  if (!content || streaming.value) return
-  error.value = ''
-  if (!activeSessionId.value) {
-    try {
-      const session = await api.createChatSession({ backend_id: selectedBackendId.value })
-      activeSessionId.value = session.session_id
-      await refreshSessions()
-    } catch (exc) {
-      error.value = exc instanceof Error ? exc.message : String(exc)
-      return
-    }
+async function ensureSession(): Promise<string | null> {
+  if (activeSessionId.value) return activeSessionId.value
+  try {
+    const session = await api.createChatSession({ backend_id: selectedBackendId.value })
+    activeSessionId.value = session.session_id
+    await refreshSessions()
+    return session.session_id
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : String(exc)
+    return null
   }
-  messages.value.push(localMessage('user', content))
+}
+
+async function sendMessage(
+  text: string,
+  pageContext: ChatPageContext | null,
+  attachments: ChatAttachmentUpload[] = [],
+) {
+  const content = text.trim()
+  if ((!content && !attachments.length) || streaming.value) return
+  error.value = ''
+  const sessionId = await ensureSession()
+  if (!sessionId) return
+  const names = attachments.map((item) => item.filename).join('、')
+  const display = content || `请分析附件：${names}`
+  messages.value.push(
+    localMessage('user', names ? `${display}\n\n附件：${names}` : display),
+  )
   const draft = localMessage('assistant', '')
   draft.streaming = true
   draft.backend_id = selectedBackendId.value
@@ -309,9 +323,10 @@ async function sendMessage(text: string, pageContext: ChatPageContext | null) {
   try {
     await streamChatRun({
       sessionId: activeSessionId.value,
-      message: content,
+      message: display,
       backendId: selectedBackendId.value,
       pageContext: includePageContext.value ? pageContext : null,
+      attachmentIds: attachments.map((item) => item.attachment_id),
       signal: controller.signal,
       onEvent: (ev) => applyEvent(ev, draft),
     })
@@ -391,6 +406,7 @@ export function useChat() {
     refreshSessions,
     selectSession,
     newSession,
+    ensureSession,
     renameSession,
     removeSession,
     setBackend,

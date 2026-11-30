@@ -239,6 +239,34 @@ class TestResearchParams:
         spec = p.advstats_spec("/input/ds-1/data.csv")
         assert spec.data_path == "/input/ds-1/data.csv"
 
+    def test_gaxis_ingest_requires_source(self):
+        with pytest.raises(ValueError, match="requires source"):
+            ResearchParams(analysis="gaxis", gaxis_action="ingest")
+        p = ResearchParams(
+            analysis="gaxis", gaxis_action="ingest", source="10.1099/mgen.0.000001"
+        )
+        assert p.gaxis_mode == "full"
+
+    def test_gaxis_reproduce_requires_manifest_and_code(self):
+        with pytest.raises(ValueError, match="manifest_id and code_path"):
+            ResearchParams(analysis="gaxis", gaxis_action="reproduce")
+        p = ResearchParams(
+            analysis="gaxis",
+            gaxis_action="reproduce",
+            manifest_id="pdf-1/fig-1",
+            code_path="/abs/figure.py",
+        )
+        assert p.code_path == "/abs/figure.py"
+
+    def test_gaxis_code_path_must_be_absolute(self):
+        with pytest.raises(ValueError, match="absolute"):
+            ResearchParams(
+                analysis="gaxis",
+                gaxis_action="reproduce",
+                manifest_id="pdf-1/fig-1",
+                code_path="figure.py",
+            )
+
 
 class _FakeSandboxResult:
     def __init__(self, returncode=0, result_payload: dict | None = None):
@@ -401,3 +429,47 @@ class TestPlanIntegration:
         data.write_text("days,died,tx\n1,1,1\n", encoding="utf-8")
         p2 = svc.create(tasks=[task], rationale="r", actor="t")
         assert p1.plan_hash != p2.plan_hash
+
+
+def test_gaxis_step_runs_ingest_through_client(tmp_path, monkeypatch):
+    import types
+
+    import gaxis.client as gaxis_client
+
+    import bacmap.tasks.engine.dbos_engine as eng
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def ingest_paper(self, request):
+            assert request.source == "10.1099/mgen.0.000001"
+            return types.SimpleNamespace(
+                paper_id="pdf-1",
+                manifest_ids=["pdf-1/fig-1"],
+                charts_found=1,
+                message="ok",
+                model_dump=lambda mode: {"paper_id": "pdf-1"},
+            )
+
+    monkeypatch.setattr(gaxis_client, "GaxisClient", FakeClient)
+    monkeypatch.setattr(eng, "_progress", lambda *args: None)
+    monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+    out = eng._step_gaxis_action.__wrapped__(
+        {
+            "home": str(tmp_path),
+            "task_id": "t1",
+            "gaxis_action": "ingest",
+            "source": "10.1099/mgen.0.000001",
+            "gaxis_mode": "kb_first",
+        }
+    )
+    assert out["status"] == "SUCCEEDED"
+    assert out["paper_id"] == "pdf-1"
+    assert out["manifest_ids"] == ["pdf-1/fig-1"]

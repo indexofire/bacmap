@@ -686,3 +686,70 @@ def test_amr_tool_emits_figure_card(tmp_path, monkeypatch):
     assert event.value["figure_id"] == "composition-abc"
     assert event.value["run_id"] == "run1"
     assert event.value["figure_kind"] == "composite"
+
+
+class TestChatAttachments:
+    def test_store_roundtrip_and_limits(self, tmp_path):
+        from bacmap.agent.chat.attachments import ChatAttachmentError, ChatAttachmentStore
+
+        store = ChatAttachmentStore(tmp_path)
+        item = store.save("cs_1", "data.csv", b"a,b\n1,2\n")
+        assert item.bytes == 8
+        got = store.get("cs_1", item.attachment_id)
+        assert got is not None
+        assert got.filename == "data.csv"
+        with pytest.raises(ChatAttachmentError):
+            store.save("cs_1", "data.xlsx", b"x")
+        store.delete_session("cs_1")
+        assert store.get("cs_1", item.attachment_id) is None
+
+    def test_attachment_paths_are_the_only_table_paths(self, tmp_path):
+        from bacmap.agent.chat.attachments import ChatAttachmentStore
+        from bacmap.agent.chat.types import ChatAttachment
+        from bacmap.agent.llm.chat import _GaxisChatTooling
+
+        store = ChatAttachmentStore(tmp_path)
+        item = store.save("cs_1", "data.csv", b"a,b\n1,2\n")
+        attachment = ChatAttachment(
+            attachment_id=item.attachment_id,
+            filename=item.filename,
+            path=item.path,
+            bytes=item.bytes,
+        )
+        tooling = _GaxisChatTooling(
+            tmp_path, None, _actor(), DataClass.D4, [], [attachment]
+        )
+        tooling._session = "cs_1"
+        resolved = tooling._resolve_paths({"data_path": f"attachment:{item.attachment_id}"})
+        assert resolved["data_path"] == item.path
+        with pytest.raises(ValueError):
+            tooling._resolve_paths({"data_path": "/etc/passwd"})
+        with pytest.raises(ValueError):
+            tooling._resolve_paths({"data_path": "attachment:missing"})
+
+    def test_generic_figure_is_copied_into_session(self, tmp_path):
+        from bacmap.agent.chat.attachments import ChatAttachmentStore
+        from bacmap.agent.llm.chat import _GaxisChatTooling
+
+        source = tmp_path / "source.png"
+        source.write_bytes(b"png")
+        side = []
+        tooling = _GaxisChatTooling(
+            tmp_path, None, _actor(), DataClass.D4, side, []
+        )
+        tooling._session = "cs_1"
+        tooling._card_from_payload(
+            {
+                "figure_id": "scatter-abc",
+                "kind": "figure",
+                "outputs": [{"format": "png", "path": str(source)}],
+                "lint_ok": True,
+            },
+            storage="chat",
+        )
+        path = ChatAttachmentStore(tmp_path).figure_path(
+            "cs_1", "scatter-abc", "png"
+        )
+        assert path is not None and path.read_bytes() == b"png"
+        assert side[-1].value["storage"] == "chat"
+        assert side[-1].value["figure_id"] == "scatter-abc"

@@ -1448,8 +1448,92 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@DBOS.step()
+def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Run a long gaxis action only after the plan/task was approved."""
+    import asyncio
+    import os
+
+    _progress(params, "gaxis_action")
+    url = (os.environ.get("BACMAP_GAXIS_URL") or "").strip()
+    token = (os.environ.get("BACMAP_GAXIS_TOKEN") or "").strip() or None
+    if not url:
+        return {
+            "status": "FAILED",
+            "analysis": "gaxis",
+            "message": "BACMAP_GAXIS_URL is not configured",
+        }
+
+    try:
+        from gaxis.client import GaxisClient
+        from gaxis.models.tools import IngestPaperRequest, ReproduceChartCodeRequest
+    except Exception as exc:
+        return {
+            "status": "FAILED",
+            "analysis": "gaxis",
+            "message": f"gaxis client unavailable: {exc}",
+        }
+
+    action = str(params.get("gaxis_action", "ingest"))
+    timeout = float(params.get("timeout_s") or 900)
+
+    async def call() -> dict[str, Any]:
+        async with GaxisClient(url, token=token, timeout_s=timeout) as client:
+            if action == "reproduce":
+                result = await client.reproduce_chart_code(
+                    ReproduceChartCodeRequest(
+                        manifest_id=str(params.get("manifest_id", "")),
+                        code_path=str(params.get("code_path", "")),
+                        data_path=str(params.get("data_path", "")) or None,
+                        engine=str(params.get("gaxis_engine", "podman")),
+                    )
+                )
+                payload = result.model_dump(mode="json")
+                ok = result.run_status == "success"
+                return {
+                    "status": "SUCCEEDED" if ok else "FAILED",
+                    "analysis": "gaxis",
+                    "action": "reproduce",
+                    "level": result.level,
+                    "run_status": result.run_status,
+                    "message": result.failure_reason or "reproduced",
+                    "outputs": [item.path for item in result.outputs],
+                    "lint_ok": result.lint.ok,
+                    "result": payload,
+                }
+            result = await client.ingest_paper(
+                IngestPaperRequest(
+                    source=str(params.get("source", "")),
+                    mode=str(params.get("gaxis_mode", "full")),
+                    reproduce=str(params.get("gaxis_mode", "full")) == "full",
+                )
+            )
+            return {
+                "status": "SUCCEEDED",
+                "analysis": "gaxis",
+                "action": "ingest",
+                "paper_id": result.paper_id,
+                "manifest_ids": result.manifest_ids,
+                "charts_found": result.charts_found,
+                "message": result.message or "ingested",
+                "result": result.model_dump(mode="json"),
+            }
+
+    try:
+        return asyncio.run(call())
+    except Exception as exc:
+        return {
+            "status": "FAILED",
+            "analysis": "gaxis",
+            "action": action,
+            "message": f"{type(exc).__name__}: {exc}",
+        }
+
+
 @DBOS.workflow()
 def research_workflow(params: dict[str, Any]) -> dict[str, Any]:
+    if params.get("analysis") == "gaxis":
+        return _step_gaxis_action(params)
     if params.get("analysis") == "dag":
         # 研究编排层 P1：节点级 step 在 dag_engine（模块级 @DBOS.step），
         # 这里不另开工作流，保持同一 task 身份与既有恢复/检查点语义。

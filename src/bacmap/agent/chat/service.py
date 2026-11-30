@@ -188,6 +188,7 @@ class ChatOrchestrator:
         page_context: PageContext | None = None,
         thread_id: str | None = None,
         run_id: str | None = None,
+        attachments: list[Any] | None = None,
     ) -> AsyncIterator[AgUiEvent]:
         text = message.strip()
         if not text:
@@ -217,6 +218,7 @@ class ChatOrchestrator:
             history=history,
             actor=actor,
             page_context=page_context,
+            attachments=attachments or [],
             backend_id=backend_id or session.backend_id,
         )
         collector = _RunCollector(self._db, session_id, actor.user_id)

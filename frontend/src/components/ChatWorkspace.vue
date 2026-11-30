@@ -5,10 +5,16 @@ import Icon from './Icon.vue'
 import ChatPlanCard from './ChatPlanCard.vue'
 import ChatFigureCard from './ChatFigureCard.vue'
 import TaskProgressSteps from './TaskProgressSteps.vue'
+import { api } from '../api'
 import { renderSafeMarkdown } from '../lib/markdown'
 import { useChat } from '../composables/useChat'
 import { useTaskEvents } from '../composables/useTaskEvents'
-import type { ChatFigureCard as FigureCardT, ChatPlanCard as PlanCardT, ChatTaskRefCard } from '../types'
+import type {
+  ChatAttachmentUpload,
+  ChatFigureCard as FigureCardT,
+  ChatPlanCard as PlanCardT,
+  ChatTaskRefCard,
+} from '../types'
 import { shortId } from '../lib/format'
 
 const props = defineProps<{ mode: 'drawer' | 'page' }>()
@@ -19,6 +25,10 @@ const taskEvents = useTaskEvents()
 const route = useRoute()
 const router = useRouter()
 const input = ref('')
+const attachments = ref<ChatAttachmentUpload[]>([])
+const attachInput = ref<HTMLInputElement | null>(null)
+const uploading = ref(false)
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 // 抽屉被拖窄（或窄屏）时，会话/后端两个下拉挤不下：收进「…」弹层
 const root = ref<HTMLElement | null>(null)
 const narrow = ref(false)
@@ -117,9 +127,46 @@ watch(
 
 function submit() {
   const text = input.value
-  if (!text.trim() || chat.streaming.value) return
+  if ((!text.trim() && !attachments.value.length) || chat.streaming.value) return
+  const files = attachments.value
   input.value = ''
-  void chat.sendMessage(text, pageContext.value)
+  attachments.value = []
+  void chat.sendMessage(text, pageContext.value, files)
+}
+
+function pickAttachment() {
+  attachInput.value?.click()
+}
+
+async function onAttachment(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  const inputEl = event.target as HTMLInputElement
+  inputEl.value = ''
+  if (!file || uploading.value) return
+  if (!/\.(csv|tsv)$/i.test(file.name)) {
+    chat.error.value = '只支持 CSV/TSV 附件'
+    return
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    chat.error.value = '附件超过 20 MB'
+    return
+  }
+  uploading.value = true
+  chat.error.value = ''
+  try {
+    const sessionId = await chat.ensureSession()
+    if (!sessionId) return
+    const uploaded = await api.uploadChatAttachment(sessionId, file)
+    attachments.value.push(uploaded)
+  } catch (err) {
+    chat.error.value = err instanceof Error ? err.message : '附件上传失败'
+  } finally {
+    uploading.value = false
+  }
+}
+
+function removeAttachment(id: string) {
+  attachments.value = attachments.value.filter((item) => item.attachment_id !== id)
 }
 
 function onEnter(event: KeyboardEvent) {
@@ -387,7 +434,36 @@ function backendLabel(id: string): string {
           <Icon name="x" :size="12" />
         </button>
       </div>
+      <div v-if="attachments.length" class="ws__attachments">
+        <span v-for="item in attachments" :key="item.attachment_id" class="ws__attachment">
+          {{ item.filename }}
+          <button
+            type="button"
+            class="ws__attachment-x"
+            :aria-label="`移除 ${item.filename}`"
+            @click="removeAttachment(item.attachment_id)"
+          >
+            <Icon name="x" :size="10" />
+          </button>
+        </span>
+      </div>
       <div class="ws__inputrow">
+        <input
+          ref="attachInput"
+          type="file"
+          accept=".csv,.tsv"
+          class="ws__attach-input"
+          @change="onAttachment"
+        />
+        <button
+          class="btn btn--ghost ws__attach"
+          type="button"
+          title="上传 CSV/TSV，用于 gaxis 出图"
+          :disabled="uploading"
+          @click="pickAttachment"
+        >
+          <Icon :name="uploading ? 'refresh-cw' : 'upload'" :size="14" />
+        </button>
         <textarea
           v-model="input"
           class="input ws__input"
@@ -410,7 +486,7 @@ function backendLabel(id: string): string {
           class="btn btn--primary ws__send"
           type="button"
           title="发送"
-          :disabled="!input.trim()"
+          :disabled="(!input.trim() && !attachments.length) || uploading"
           @click="submit"
         >
           <Icon name="send" :size="14" />
@@ -806,4 +882,40 @@ function backendLabel(id: string): string {
   text-align: center;
   font-size: var(--fs-caption);
 }
+.ws__attach-input {
+  display: none;
+}
+.ws__attach {
+  flex: 0 0 auto;
+  width: 34px;
+  padding: 0;
+}
+.ws__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 6px;
+}
+.ws__attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+}
+.ws__attachment-x {
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-4);
+  cursor: pointer;
+  padding: 0;
+}
+
 </style>

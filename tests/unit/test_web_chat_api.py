@@ -186,6 +186,43 @@ class TestLegacyModeChat:
         )
         assert missing.status_code == 404
 
+    def test_attachment_upload_and_artifact_preview(self, chat_env):
+        home, monkeypatch = chat_env
+        client = _make_chat_app(home, monkeypatch, _text_stream)
+        sid = client.post("/api/v1/chat/sessions", json={}).json()["session_id"]
+        uploaded = client.post(
+            f"/api/v1/chat/sessions/{sid}/attachments",
+            files={"file": ("expr.csv", b"gene,value\nA,1\n", "text/csv")},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        attachment_id = uploaded.json()["attachment_id"]
+        assert attachment_id.startswith("att_")
+        run = client.post(
+            f"/api/v1/chat/sessions/{sid}/run",
+            json={"message": "画图", "attachment_ids": [attachment_id]},
+        )
+        assert run.status_code == 200
+        bad = client.post(
+            f"/api/v1/chat/sessions/{sid}/run",
+            json={"message": "画图", "attachment_ids": ["att_missing"]},
+        )
+        assert bad.status_code == 404
+
+        fig_dir = home / "uploads" / "chat" / sid / "figures"
+        fig_dir.mkdir(parents=True)
+        (fig_dir / "scatter-abc.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        preview = client.get(
+            f"/api/v1/chat/sessions/{sid}/artifacts/scatter-abc/png"
+        )
+        assert preview.status_code == 200
+        assert preview.headers["content-type"].startswith("image/png")
+        assert (
+            client.get(
+                f"/api/v1/chat/sessions/{sid}/artifacts/../../etc/passwd/png"
+            ).status_code
+            == 404
+        )
+
     def test_figure_preview_is_session_scoped(self, chat_env):
         home, monkeypatch = chat_env
         client = _make_chat_app(home, monkeypatch, _text_stream)

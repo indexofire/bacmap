@@ -44,6 +44,13 @@ class BackendInfo(BaseModel):
     reason: str = ""
 
 
+class ChatAttachment(BaseModel):
+    attachment_id: str
+    filename: str
+    path: str
+    bytes: int
+
+
 class ChatRunContext(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -54,6 +61,7 @@ class ChatRunContext(BaseModel):
     history: list[ChatMessage] = Field(default_factory=list)
     actor: ChatActor
     page_context: PageContext | None = None
+    attachments: list[ChatAttachment] = Field(default_factory=list)
     backend_id: str = "builtin"
 
 

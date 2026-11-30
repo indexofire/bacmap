@@ -12,8 +12,11 @@ const broken = ref(false)
 const sessionId = computed(() => chat.activeSessionId.value ?? '')
 const base = computed(() => {
   const sid = encodeURIComponent(sessionId.value)
-  const run = encodeURIComponent(props.card.run_id)
   const fig = encodeURIComponent(props.card.figure_id)
+  if (props.card.storage === 'chat' || !props.card.run_id) {
+    return appUrl(`/api/v1/chat/sessions/${sid}/artifacts/${fig}`)
+  }
+  const run = encodeURIComponent(props.card.run_id)
   return appUrl(`/api/v1/chat/sessions/${sid}/figures/${run}/${fig}`)
 })
 const png = computed(() => `${base.value}/png`)
@@ -43,7 +46,9 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
       <span v-if="props.card.analysis_run_id" class="mono">
         analysis {{ shortId(props.card.analysis_run_id, 10) }}
       </span>
-      <span class="mono muted">run {{ shortId(props.card.run_id, 10) }}</span>
+      <span v-if="props.card.run_id" class="mono muted">
+        run {{ shortId(props.card.run_id, 10) }}
+      </span>
     </div>
 
     <footer class="figcard__actions">

@@ -14,11 +14,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from bacmap.agent.chat.agui import encode_sse
+from bacmap.agent.chat.attachments import ChatAttachmentError, ChatAttachmentStore
 from bacmap.agent.chat.config import load_chat_config
 from bacmap.agent.chat.service import ChatOrchestrator
 from bacmap.agent.chat.types import ChatActor, PageContext
@@ -111,6 +112,7 @@ class RunBody(BaseModel):
     run_id: str | None = None
     # AG-UI RunAgentInput 兼容形状：messages 末条 user 消息作为输入。
     messages: list[dict[str, Any]] | None = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
     def effective_message(self) -> str:
         if self.message.strip():
@@ -138,6 +140,7 @@ def _store(engine: DbosTaskEngine) -> ChatStore:
 def build_chat_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     _session_read_routes(router, engine)
     _session_write_routes(router, engine)
+    _attachment_routes(router, engine)
     _run_route(router, engine)
     _figure_routes(router, engine)
 
@@ -211,6 +214,10 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         if not deleted:
             raise HTTPException(404, "chat session not found")
         try:
+            ChatAttachmentStore(engine.home).delete_session(session_id)
+        except Exception:
+            logger.debug("chat: attachment cleanup failed", exc_info=True)
+        try:
             from bacmap.agent.chat.external import aclose_external_session
 
             await aclose_external_session(session_id)
@@ -235,6 +242,13 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
         message = body.effective_message()
         if not message.strip():
             raise HTTPException(400, "message must not be empty")
+        attachment_store = ChatAttachmentStore(engine.home)
+        attachments = []
+        for attachment_id in body.attachment_ids:
+            attachment = attachment_store.get(session_id, attachment_id)
+            if attachment is None:
+                raise HTTPException(404, "chat attachment not found")
+            attachments.append(attachment)
         try:
             orch.validate_backend(body.backend_id or session.backend_id or None, actor)
         except KeyError:
@@ -252,6 +266,7 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
                     page_context=body.page_context,
                     thread_id=body.thread_id,
                     run_id=body.run_id,
+                    attachments=attachments,
                 ):
                     yield encode_sse(event)
             except KeyError:
@@ -333,6 +348,51 @@ def _figure_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         if not candidates:
             raise HTTPException(404, "figure not found")
         path = max(candidates, key=lambda item: item.stat().st_mtime)
+        media = "image/png" if kind == "png" else "application/pdf"
+        return FileResponse(
+            path,
+            media_type=media,
+            filename=f"{figure_id}.{kind}",
+            content_disposition_type="inline",
+        )
+
+
+def _attachment_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
+    @router.post("/chat/sessions/{session_id}/attachments")
+    def chat_upload_attachment(
+        session_id: str,
+        request: Request,
+        file: UploadFile = File(...),  # noqa: B008 — FastAPI dependency signature
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.DATA_READ)
+        actor = _chat_actor(request)
+        with _store(engine) as store:
+            if store.get_session(session_id, actor.user_id) is None:
+                raise HTTPException(404, "chat session not found")
+        data = file.file.read(20 * 1024 * 1024 + 1)
+        try:
+            attachment = ChatAttachmentStore(engine.home).save(
+                session_id, file.filename or "", data
+            )
+        except ChatAttachmentError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            "attachment_id": attachment.attachment_id,
+            "filename": attachment.filename,
+            "bytes": attachment.bytes,
+        }
+
+    @router.get("/chat/sessions/{session_id}/artifacts/{figure_id}/{kind}")
+    def chat_artifact(session_id: str, figure_id: str, kind: str, request: Request) -> FileResponse:
+        require_permission(request, Permission.DATA_READ)
+        actor = _chat_actor(request)
+        with _store(engine) as store:
+            if store.get_session(session_id, actor.user_id) is None:
+                raise HTTPException(404, "chat session not found")
+        path = ChatAttachmentStore(engine.home).figure_path(session_id, figure_id, kind)
+        if path is None:
+            raise HTTPException(404, "figure not found")
         media = "image/png" if kind == "png" else "application/pdf"
         return FileResponse(
             path,

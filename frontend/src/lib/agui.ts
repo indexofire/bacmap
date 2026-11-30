@@ -11,12 +11,14 @@ export async function streamChatRun(opts: {
   message: string
   backendId?: string
   pageContext?: ChatPageContext | null
+  attachmentIds?: string[]
   signal?: AbortSignal
   onEvent: (ev: AgUiEvent) => void
 }): Promise<void> {
   const body: Record<string, unknown> = { message: opts.message }
   if (opts.backendId) body.backend_id = opts.backendId
   if (opts.pageContext) body.page_context = opts.pageContext
+  if (opts.attachmentIds?.length) body.attachment_ids = opts.attachmentIds
 
   const response = await fetch(
     appUrl(`/api/v1/chat/sessions/${encodeURIComponent(opts.sessionId)}/run`),

@@ -174,7 +174,7 @@ class ResearchParams(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_type: Literal["research"] = "research"
-    analysis: Literal["session", "advstats", "dag"]
+    analysis: Literal["session", "advstats", "dag", "gaxis"]
     # dag（研究编排层，schema=bacmap.research.dag/1）：
     dag: dict[str, Any] | None = None
     # session：
@@ -183,6 +183,13 @@ class ResearchParams(BaseModel):
     test_name: str = ""
     profile: Literal["open-test", "research", "publication"] = "research"
     note: str = Field(default="", max_length=2000)
+    # gaxis（长任务：论文 ingest / 沙箱复现；计划确认后由任务执行）：
+    gaxis_action: Literal["ingest", "reproduce"] = "ingest"
+    source: str = ""
+    manifest_id: str = ""
+    code_path: str = ""
+    gaxis_mode: Literal["kb_first", "full"] = "full"
+    gaxis_engine: Literal["podman", "local"] = "podman"
     # advstats（字段语义见 research.advstats.AnalysisSpec）：
     method: Literal[
         "mixed_logistic", "iptw", "matching", "survival_km", "cox"
@@ -203,11 +210,11 @@ class ResearchParams(BaseModel):
     def _strip(cls, v: str) -> str:
         return v.strip()
 
-    @field_validator("data_path")
+    @field_validator("data_path", "code_path")
     @classmethod
     def _absolute(cls, v: str) -> str:
         if v and not PurePosixPath(v).is_absolute():
-            raise ValueError(f"data_path must be an absolute path: {v!r}")
+            raise ValueError(f"path must be absolute: {v!r}")
         return v
 
     @model_validator(mode="after")
@@ -216,6 +223,15 @@ class ResearchParams(BaseModel):
             if not (self.run_id and self.gene and self.test_name):
                 raise ValueError(
                     "research/session requires run_id, gene and test_name"
+                )
+        elif self.analysis == "gaxis":
+            if self.gaxis_action == "ingest" and not self.source.strip():
+                raise ValueError("research/gaxis ingest requires source")
+            if self.gaxis_action == "reproduce" and not (
+                self.manifest_id.strip() and self.code_path.strip()
+            ):
+                raise ValueError(
+                    "research/gaxis reproduce requires manifest_id and code_path"
                 )
         elif self.analysis == "dag":
             if not self.dag:

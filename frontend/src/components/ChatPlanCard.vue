@@ -41,6 +41,13 @@ function taskRow(task: Record<string, unknown>): TaskRow {
   if (typeof task.objective === 'string' && task.objective) {
     summary.push(task.objective.slice(0, 80))
   }
+  if (task.analysis === 'gaxis') {
+    summary.push(
+      task.gaxis_action === 'reproduce'
+        ? `gaxis 复现 ${String(task.manifest_id ?? '')}`
+        : `gaxis 导入 ${String(task.source ?? '')}`,
+    )
+  }
   let detailKind: TaskRow['detailKind'] = ''
   let detail = ''
   if (typeof task.script === 'string' && task.script) {

@@ -285,6 +285,35 @@ export const api = {
     request<{ items: ChatSession[] }>(`/chat/sessions?limit=${limit}&offset=${offset}`),
   createChatSession: (payload: { title?: string; backend_id?: string } = {}) =>
     request<ChatSession>('/chat/sessions', json(payload)),
+  uploadChatAttachment: async (sessionId: string, file: File) => {
+    const body = new FormData()
+    body.append('file', file)
+    const response = await fetch(
+      appUrl(`/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/attachments`),
+      {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' },
+        body,
+        credentials: 'same-origin',
+      },
+    )
+    const text = await response.text()
+    let parsed: unknown = null
+    try {
+      parsed = text ? JSON.parse(text) : null
+    } catch {
+      parsed = text
+    }
+    if (!response.ok) {
+      const record = (parsed ?? {}) as Record<string, unknown>
+      throw new ApiError(
+        response.status,
+        String(record.code ?? 'http_error'),
+        String(record.error ?? record.detail ?? response.statusText),
+      )
+    }
+    return parsed as { attachment_id: string; filename: string; bytes: number }
+  },
   getChatSession: (id: string) =>
     request<{ session: ChatSession; messages: ChatMessage[] }>(
       `/chat/sessions/${encodeURIComponent(id)}`,
