@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="bacmap 本地病原菌基因组分析任务台——任务提交、进度跟踪与审批签名。">
 <title>{% block title %}bacmap 任务台{% endblock %}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237170ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='22 12 18 12 15 21 9 3 6 12 2 12'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%225.2%22%20fill%3D%22%235e6ad2%22%2F%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%221.05%22%3E%3Ccircle%20cx%3D%2212.00%22%20cy%3D%2212.00%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%2216.60%22%20cy%3D%2212.00%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%2214.30%22%20cy%3D%228.02%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%229.70%22%20cy%3D%228.02%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%227.40%22%20cy%3D%2212.00%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%229.70%22%20cy%3D%2215.98%22%20r%3D%222.4%22%2F%3E%3Ccircle%20cx%3D%2214.30%22%20cy%3D%2215.98%22%20r%3D%222.4%22%2F%3E%3C%2Fg%3E%3Cg%20fill%3D%22%23fff%22%3E%3Ccircle%20cx%3D%2212.00%22%20cy%3D%2212.00%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%2216.60%22%20cy%3D%2212.00%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%2214.30%22%20cy%3D%228.02%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%229.70%22%20cy%3D%228.02%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%227.40%22%20cy%3D%2212.00%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%229.70%22%20cy%3D%2215.98%22%20r%3D%220.9%22%2F%3E%3Ccircle%20cx%3D%2214.30%22%20cy%3D%2215.98%22%20r%3D%220.9%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E">
 <link rel="stylesheet" href="/static/css/app.css">
 <script src="/static/js/theme-sync.js"></script>
 </head>
@@ -14,7 +14,7 @@
 <header class="topbar">
   <div class="topbar__inner">
     <a class="brand" href="/console/">
-      <span class="brand__mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
+      <span class="brand__mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.05"><circle cx="12.00" cy="12.00" r="2.4"/><circle cx="16.60" cy="12.00" r="2.4"/><circle cx="14.30" cy="8.02" r="2.4"/><circle cx="9.70" cy="8.02" r="2.4"/><circle cx="7.40" cy="12.00" r="2.4"/><circle cx="9.70" cy="15.98" r="2.4"/><circle cx="14.30" cy="15.98" r="2.4"/></g><g fill="currentColor"><circle cx="12.00" cy="12.00" r="0.9"/><circle cx="16.60" cy="12.00" r="0.9"/><circle cx="14.30" cy="8.02" r="0.9"/><circle cx="9.70" cy="8.02" r="0.9"/><circle cx="7.40" cy="12.00" r="0.9"/><circle cx="9.70" cy="15.98" r="0.9"/><circle cx="14.30" cy="15.98" r="0.9"/></g></svg></span>
       <span class="brand__name">bacmap</span>
       <span class="brand__tag">研究工具</span>
     </a>

@@ -4,23 +4,26 @@ import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import Icon from './Icon.vue'
 import ToastHost from './ToastHost.vue'
 import ChatDrawer from './ChatDrawer.vue'
+import BrandMark from './BrandMark.vue'
+import SettingsDialog from './SettingsDialog.vue'
+import LoginDialog from './LoginDialog.vue'
 import { api } from '../api'
 import { appUrl } from '../lib/format'
 import type { AgentEmbedLink, AuthStatus } from '../types'
-import { useTheme } from '../composables/useTheme'
 import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
 
 const route = useRoute()
 const router = useRouter()
-const { resolved: resolvedTheme, setTheme } = useTheme()
 const menuOpen = ref(false)
-const themeMenuOpen = ref(false)
-const themeOptions = [
-  { id: 'dark', label: 'INK', hint: '暗色仪器', icon: 'moon' },
-  { id: 'light', label: 'PAPER', hint: '浅色文档', icon: 'sun' },
-  { id: 'gray', label: 'CONCRETE', hint: '瑞士灰', icon: 'grid' },
-] as const
+const settingsOpen = ref(false)
+const loginOpen = ref(false)
+// 侧栏折叠（只显示图标）；桌面端记忆在 localStorage，窄屏走抽屉不受影响。
+const rail = ref(localStorage.getItem('bacmap-sidebar-rail') === '1')
+function toggleRail() {
+  rail.value = !rail.value
+  localStorage.setItem('bacmap-sidebar-rail', rail.value ? '1' : '0')
+}
 const version = ref('0.2.0')
 const search = ref('')
 const pendingApprovals = ref(0)
@@ -40,7 +43,6 @@ const isManager = computed(() => !role.value || role.value === 'admin' || role.v
 const isAdmin = computed(() => role.value === 'admin')
 const chatEnabled = computed(() => chat.config.value?.enabled === true)
 const showChatToggle = computed(() => chatEnabled.value && route.path !== '/chat')
-const drawerDesktopOpen = computed(() => showChatToggle.value && chat.drawerOpen.value)
 
 type NavItem = { to: string; label: string; icon: string; exact?: boolean }
 
@@ -51,31 +53,31 @@ const groups = computed(() => {
     { to: '/plans', label: '计划', icon: 'plans' },
   ]
   if (isManager.value) {
-    workbench.push({ to: '/research', label: '研究', icon: 'chart' })
+    workbench.push({ to: '/research', label: '研究', icon: 'flask-conical' })
   }
   if (chatEnabled.value) {
-    workbench.push({ to: '/chat', label: 'AI 对话', icon: 'message-square' })
+    workbench.push({ to: '/chat', label: 'AI 助手', icon: 'message-square' })
   }
   const evidence: NavItem[] = [
-    { to: '/species', label: '物种', icon: 'grid' },
-    { to: '/specimens', label: '样本', icon: 'records' },
-    { to: '/isolates', label: '菌株', icon: 'grid' },
+    { to: '/species', label: '物种', icon: 'dna' },
+    { to: '/specimens', label: '样本', icon: 'test-tube' },
+    { to: '/isolates', label: '菌株', icon: 'circle-dot' },
     { to: '/samples', label: '测序数据', icon: 'activity' },
-    { to: '/imports', label: '湿实验导入', icon: 'file-text' },
+    { to: '/imports', label: '湿实验导入', icon: 'upload' },
   ]
   if (isManager.value) {
     evidence.push(
-      { to: '/runs', label: '运行记录', icon: 'runs' },
-      { to: '/records', label: '数据记录', icon: 'file-text' },
+      { to: '/runs', label: '运行记录', icon: 'history' },
+      { to: '/records', label: '数据记录', icon: 'database' },
       { to: '/gom', label: 'GOM', icon: 'server' },
     )
   }
   const system: NavItem[] = [
-    { to: '/overview', label: '系统概览', icon: 'overview' },
+    { to: '/overview', label: '系统概览', icon: 'monitor' },
     { to: '/search', label: '检索', icon: 'search' },
   ]
   if (isAdmin.value) {
-    system.push({ to: '/admin/users', label: '用户管理', icon: 'shield' })
+    system.push({ to: '/admin/users', label: '用户管理', icon: 'users' })
   }
   const base = [
     { label: '工作台', items: workbench },
@@ -103,8 +105,6 @@ watch(
 )
 
 onMounted(async () => {
-  window.addEventListener('click', onDocumentClick)
-  window.addEventListener('keydown', onDocumentKey)
   void loadPending()
   void loadAuth()
   pendingTimer = setInterval(() => void loadPending(), 60_000)
@@ -123,24 +123,7 @@ onBeforeUnmount(() => {
   eventSource?.close()
   eventSource = undefined
   if (pendingTimer) clearInterval(pendingTimer)
-  window.removeEventListener('click', onDocumentClick)
-  window.removeEventListener('keydown', onDocumentKey)
 })
-
-function onDocumentClick(event: MouseEvent) {
-  const target = event.target
-  if (target instanceof Element && target.closest('.theme-control')) return
-  themeMenuOpen.value = false
-}
-
-function onDocumentKey(event: KeyboardEvent) {
-  if (event.key === 'Escape') themeMenuOpen.value = false
-}
-
-function chooseTheme(id: 'dark' | 'light' | 'gray') {
-  setTheme(id)
-  themeMenuOpen.value = false
-}
 
 async function loadPending() {
   if (!isManager.value) {
@@ -214,12 +197,21 @@ function submitSearch() {
 
 <template>
   <a class="skip-link" href="#main">跳到主要内容</a>
-  <div class="shell">
+  <div class="shell" :class="{ 'shell--rail': rail }">
     <aside class="sidebar" :class="{ 'is-open': menuOpen }" aria-label="主导航">
       <div class="sidebar__brand">
-        <span class="brand-mark"><Icon name="activity" :size="16" /></span>
+        <span class="brand-mark"><BrandMark :size="24" :scale="1.38" /></span>
         <span class="brand-word">bacmap</span>
-        <span class="brand-tag">console</span>
+        <button
+          class="icon-btn sidebar__rail-toggle"
+          type="button"
+          :title="rail ? '展开菜单' : '收起为图标'"
+          :aria-label="rail ? '展开菜单' : '收起为图标'"
+          :aria-expanded="!rail"
+          @click="toggleRail"
+        >
+          <Icon :name="rail ? 'chevron-right' : 'chevron-left'" :size="15" />
+        </button>
       </div>
 
       <nav class="sidebar__nav">
@@ -230,10 +222,11 @@ function submitSearch() {
             :key="item.to"
             :to="item.to"
             class="nav-link"
+            :title="item.label"
             :class="{ 'router-link-active': item.exact ? route.path === '/' : route.path.startsWith(item.to) }"
           >
             <Icon :name="item.icon" />
-            <span>{{ item.label }}</span>
+            <span class="nav-link__label">{{ item.label }}</span>
             <span
               v-if="item.to === '/tasks' && pendingApprovals"
               class="nav-link__count nav-link__count--alert"
@@ -246,17 +239,56 @@ function submitSearch() {
       </nav>
 
       <div class="sidebar__foot">
-        <div class="locality">
-          <Icon name="shield" />
-          <span>数据不出本地网络 · ADR-16</span>
+        <button
+          class="side-action"
+          type="button"
+          title="设置（主题等）"
+          aria-haspopup="dialog"
+          :aria-expanded="settingsOpen"
+          @click="settingsOpen = true"
+        >
+          <Icon name="settings-2" :size="16" />
+          <span class="side-action__label">设置</span>
+        </button>
+
+        <button
+          v-if="auth?.enabled && auth.authenticated"
+          class="side-action"
+          type="button"
+          :title="`${auth.operator || '已登录'} · 点击登出`"
+          @click="logout"
+        >
+          <Icon name="log-out" :size="16" />
+          <span class="side-action__label">
+            {{ auth.operator || '已登录' }} · 登出
+          </span>
+        </button>
+        <button
+          v-else-if="auth === null || auth.enabled"
+          class="side-action side-action--primary"
+          type="button"
+          title="登录控制台"
+          aria-haspopup="dialog"
+          @click="loginOpen = true"
+        >
+          <Icon name="log-in" :size="16" />
+          <span class="side-action__label">登录</span>
+        </button>
+        <div v-else class="locality locality--muted" title="鉴权未启用：本机用户即全权操作员">
+          <Icon name="user" :size="14" />
+          <span>本机模式</span>
         </div>
-        <div class="sidebar__version">bacmap v{{ version }}</div>
+
+        <div class="locality" title="数据不出本地网络 · ADR-16">
+          <Icon name="shield" :size="14" />
+          <span>数据不出本地网络</span>
+        </div>
       </div>
     </aside>
 
     <div v-if="menuOpen" class="sidebar__scrim" @click="menuOpen = false" />
 
-    <div class="main" :class="{ 'main--chat-open': drawerDesktopOpen }">
+    <div class="main">
       <header class="topbar">
         <button
           class="icon-btn topbar__menu"
@@ -292,72 +324,21 @@ function submitSearch() {
           <Icon name="search" />
         </RouterLink>
 
-        <div
-          v-if="auth?.enabled && auth.authenticated"
-          class="operator"
-          :title="`鉴权模式：${auth.mode}`"
-        >
-          <Icon name="shield" :size="13" />
-          <span class="operator__name">{{ auth.operator || '已登录' }}</span>
-          <button
-            class="icon-btn operator__logout"
-            type="button"
-            title="登出"
-            aria-label="登出"
-            @click="logout"
-          >
-            <Icon name="log-out" :size="15" />
-          </button>
-        </div>
-
         <button
           v-if="showChatToggle"
           class="chat-toggle"
           :class="{ 'chat-toggle--active': chat.drawerOpen.value }"
           type="button"
-          title="AI 助手"
-          aria-label="AI 助手"
+          :title="chat.drawerOpen.value ? '收起 AI 助手（Esc）' : '打开 AI 助手'"
+          :aria-label="chat.drawerOpen.value ? '收起 AI 助手' : '打开 AI 助手'"
+          :aria-expanded="chat.drawerOpen.value"
+          aria-controls="chat-dock-panel"
           @click="chat.toggleDrawer()"
         >
           <Icon name="message-square" :size="14" />
           <span>AI 助手</span>
         </button>
 
-        <div class="theme-control">
-          <button
-            class="icon-btn topbar__theme"
-            type="button"
-            aria-label="切换主题"
-            title="切换主题"
-            aria-haspopup="menu"
-            :aria-expanded="themeMenuOpen"
-            @click="themeMenuOpen = !themeMenuOpen"
-          >
-            <Icon
-              :name="resolvedTheme === 'dark' ? 'moon' : resolvedTheme === 'light' ? 'sun' : 'grid'"
-            />
-          </button>
-          <div v-if="themeMenuOpen" class="theme-menu" role="menu" aria-label="主题">
-            <div class="theme-menu__head mono">THEME / 模板</div>
-            <button
-              v-for="option in themeOptions"
-              :key="option.id"
-              type="button"
-              class="theme-menu__item"
-              :class="{ 'is-active': resolvedTheme === option.id }"
-              role="menuitemradio"
-              :aria-checked="resolvedTheme === option.id"
-              @click="chooseTheme(option.id)"
-            >
-              <span class="theme-menu__swatch" :class="`theme-menu__swatch--${option.id}`" />
-              <span class="theme-menu__label">
-                <strong>{{ option.label }}</strong>
-                <small>{{ option.hint }}</small>
-              </span>
-              <Icon :name="option.icon" :size="14" />
-            </button>
-          </div>
-        </div>
       </header>
 
       <main id="main" class="content" tabindex="-1">
@@ -366,6 +347,8 @@ function submitSearch() {
     </div>
 
     <ChatDrawer v-if="showChatToggle" />
+    <SettingsDialog :open="settingsOpen" :version="version" @close="settingsOpen = false" />
+    <LoginDialog :open="loginOpen" :auth="auth" @close="loginOpen = false" />
     <ToastHost />
   </div>
 </template>

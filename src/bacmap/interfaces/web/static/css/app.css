@@ -63,7 +63,7 @@
     "Noto Sans Mono CJK SC", monospace;
 
   /* 字阶（DESIGN.md §3.2） */
-  --fs-display: 26px;
+  --fs-display: 16px;
   --fs-h2: 15px;
   --fs-body: 14px;
   --fs-body-lg: 15px;
@@ -84,7 +84,7 @@
 
   /* 圆角 / 动效 */
   --r-ctl: 6px;
-  --r-card: 8px;
+  --r-card: 10px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --t-micro: 120ms;
 }
@@ -176,8 +176,8 @@ svg {
   display: flex;
   align-items: center;
   gap: var(--sp-5);
-  max-width: 1200px;
-  height: 56px;
+  max-width: 1320px;
+  height: 60px;
   margin: 0 auto;
   padding: 0 var(--sp-5);
 }
@@ -196,17 +196,23 @@ svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: var(--r-ctl);
-  background: rgba(94, 106, 210, 0.16);
-  border: 1px solid rgba(94, 106, 210, 0.32);
-  color: var(--link);
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  /* 与控制台品牌位一致：实心主题色方块 + 白色环簇 */
+  background: var(--accent);
+  color: #fff;
+  flex-shrink: 0;
 }
 
 .brand__mark svg {
-  width: 14px;
-  height: 14px;
+  width: 20px;
+  height: 20px;
+}
+
+/* 品牌标签与控制台一致：方角 + 弱边框（不再是 9999px 药丸） */
+.brand__tag {
+  border-radius: var(--r-ctl);
 }
 
 .brand__tag {
@@ -351,15 +357,15 @@ svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--sp-2);
-  height: 36px;
-  padding: 0 var(--sp-4);
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
   border: 1px solid transparent;
   border-radius: var(--r-ctl);
   font-family: inherit;
   font-size: var(--fs-label);
-  font-weight: 500;
-  letter-spacing: 0.02em;
+  font-weight: 550;
+  letter-spacing: 0.01em;
   cursor: pointer;
   transition:
     background-color var(--t-micro) ease-out,

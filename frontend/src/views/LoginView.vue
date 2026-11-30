@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
+import BrandMark from '../components/BrandMark.vue'
 import { api } from '../api'
 import type { AuthStatus } from '../types'
 
@@ -62,9 +63,8 @@ async function submit() {
   <div class="login-screen">
     <section class="login-panel" aria-labelledby="login-title">
       <div class="login-brand">
-        <span class="login-mark"><Icon name="activity" :size="18" /></span>
+        <span class="login-mark"><BrandMark :size="26" :scale="1.38" /></span>
         <span class="login-word">bacmap</span>
-        <span class="login-tag">console</span>
       </div>
 
       <h1 id="login-title" class="login-title">登录控制台</h1>
@@ -177,9 +177,9 @@ async function submit() {
 
       <template v-else-if="status && !status.enabled">
         <p class="login-hint">
-          鉴权未启用（未设置 <code>BACMAP_WEB_TOKEN</code>），可直接进入控制台。
+          鉴权未启用（未设置 <code>BACMAP_WEB_TOKEN</code>），本机用户即全权操作员，可直接进入控制台。
         </p>
-        <a class="btn btn--primary login-submit" href="/console/">进入控制台</a>
+        <a class="btn btn--primary login-submit" :href="next">进入控制台</a>
       </template>
 
       <template v-else-if="status?.mode === 'bearer'">
@@ -193,7 +193,7 @@ async function submit() {
       <template v-else>
         <p class="login-hint">{{ error || '无法获取登录状态。' }}</p>
         <button class="btn login-submit" type="button" @click="refresh">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           重试
         </button>
       </template>
@@ -230,12 +230,12 @@ async function submit() {
 
 .login-mark {
   display: inline-grid;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
   place-items: center;
-  background: var(--accent-soft);
-  color: var(--link);
+  background: var(--accent);
+  color: #fff;
 }
 
 .login-word {
@@ -256,9 +256,9 @@ async function submit() {
 
 .login-title {
   margin: 0 0 8px;
-  font-size: 24px;
+  font-size: 18px;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: 0;
   color: var(--text-1);
 }
 
