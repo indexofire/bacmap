@@ -206,8 +206,9 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 ### 升级
 
 ```bash
-bacmap update --check   # 先看会变什么（只读）
-bacmap update           # 拉代码 + 装依赖（仅在变化时）+ 迁移数据库 + 重启控制台
+bacmap update --list    # 列可用发布 tag
+bacmap update --check   # 只读报告：当前 tag / 落后多少 / 依赖与迁移
+bacmap update           # 切到最新发布 tag + 依赖（仅变化时）+ 迁移数据库 + 重启
 ```
 
 ## 3. 数据根目录与首次体检

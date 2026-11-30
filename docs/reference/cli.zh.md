@@ -18,8 +18,13 @@ bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
               [--no-restart] [--dry-run] [--json] [--home H]
 ```
 
-- `--check`：只读报告本地/远端提交、依赖是否变化、各库当前版本与待迁移条数（`--json` 可脚本化）；
-- 代码用 `git pull --ff-only`；工作区有未提交改动时拒绝（`--force` 放行）；
+只跟随**发布 tag**（`v*`，按语义版本倒序取最新），不跟踪分支 HEAD——`main` 上未发布的提交不会被安装。
+
+- `--check`：只读报告当前 tag/提交、最新发布、是否落后、依赖是否变化、各库版本与待迁移条数（`--json` 可脚本化）；
+- `--list`：列出可用发布 tag（当前所在 tag 标 `*`）；
+- `--tag vX.Y.Z`：安装指定发布（允许降级，会打印警告；schema 降级仍被拒绝）；
+- 本地 HEAD 已超过最新 tag（开发分支）时**不做任何切换**，只提示；
+- 工作区有未提交改动时拒绝切换（`--force` 丢弃改动后切换）；
 - 依赖只在 `pixi.toml` / `pixi.lock` / `pyproject.toml` 变化时跑 `pixi install`（`--skip-deps` 不跑）；
 - 数据库逐库执行已声明的编号迁移（ADR-13：迁移前自动备份、IMMEDIATE 事务、拒绝降级）；
 - 检测到 Web 守护进程在跑时用新代码重启（`--no-restart` 关闭）；

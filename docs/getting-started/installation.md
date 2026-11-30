@@ -224,8 +224,9 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 ### Upgrade
 
 ```bash
-bacmap update --check   # dry run: what would change
-bacmap update           # pull + deps (only when changed) + migrations + restart
+bacmap update --list    # available release tags
+bacmap update --check   # read-only: current tag, how far behind, deps + migrations
+bacmap update           # switch to the latest tag + deps (when changed) + migrations + restart
 ```
 
 ## 3. Data root and first health check

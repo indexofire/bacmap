@@ -18,9 +18,16 @@ bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
               [--no-restart] [--dry-run] [--json] [--home H]
 ```
 
-`--check` reports local/remote commits, whether dependencies changed, and each database's
-current version plus pending migrations (`--json` for scripts). Code is updated with
-`git pull --ff-only` (refused when the checkout is dirty unless `--force`); `pixi install`
+Updates follow **release tags only** (`v*`, newest by semantic version) — unpublished commits on
+`main` are never installed.
+
+`--check` reports the current tag/commit, the latest release, how far behind it is, whether
+dependencies changed, and each database's version plus pending migrations (`--json` for
+scripts). `--list` prints the available tags (the current one marked `*`); `--tag vX.Y.Z`
+installs a specific release (downgrades allowed with a warning, schema downgrades still
+refused). If HEAD already contains commits beyond the latest tag (a development branch) nothing
+is switched. A dirty checkout refuses to switch unless `--force` (local changes are
+discarded); `pixi install`
 only runs when `pixi.toml` / `pixi.lock` / `pyproject.toml` changed; every declared numbered
 migration is applied (ADR-13: automatic backup, IMMEDIATE transaction, downgrade refused);
 a running web daemon is restarted with the new code unless `--no-restart`. The checkout is

@@ -1,22 +1,23 @@
-"""``bacmap update``：升级代码、依赖与数据库 schema（ADR-13 的运维入口）。
+"""``bacmap update``：升级到**发布 tag**（不做分支 pull）。
 
-设计取舍：
+策略（用户裁定）：
 
-- **只升级，不做迁移魔术**：代码用 ``git pull --ff-only``，依赖在 ``pixi.toml`` /
-  ``pixi.lock`` 变化时才重装，数据库用各 store 已声明的编号迁移（迁移本身负责备份、
-  IMMEDIATE 事务与拒绝降级，本命令只负责“列出待迁移项 → 触发 → 报告”）；
-- **可预演**：``--check`` 只读地报告本地/远端提交、依赖是否变化、待迁移库与条数；
-- **不猜路径**：先读安装器写的 ``$BACMAP_HOME/install.json``，再按源码布局 /
-  pixi 环境布局推断 checkout，找不到就给可执行的报错（``bacmap update --repo``）；
-- **谨慎重启**：只有检测到正在运行的 Web 守护进程时才重启（``--no-restart`` 可关），
-  重启发生在代码与迁移都完成之后，用新代码拉起；
-- **可脚本化**：``--json`` 输出一份结构化报告，``--dry-run`` 只打印计划。
+- 只认 tag（默认 ``v*``，按语义版本倒序取最新）。**不跟踪分支 HEAD**——`main` 上
+  未发布的提交不会被装上，避免把半成品带到生产；
+- 已显式 ``--tag`` 时按指定发布装（允许降级，但会打醒目提示，schema 降级仍被拒绝）；
+- 本地 HEAD 已有提交在最新 tag 之上（开发分支）时默认**不动**，只报告；
+- 依赖只在 ``pixi.toml`` / ``pixi.lock`` / ``pyproject.toml`` 有变化时重装；
+- 数据库按各 store 已声明的编号迁移（ADR-13：备份、IMMEDIATE 事务、拒绝降级）；
+- 检测到 Web 守护进程在跑时用新代码重启（``--no-restart`` 关闭）。
+
+``--check`` 只读报告；``--list`` 列可用发布；``--dry-run`` 只打印计划；``--json`` 结构化。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from bacmap.interfaces.i18n import T
 
 _INSTALL_META = "install.json"
 _DEPS_FILES = ("pixi.toml", "pixi.lock", "pyproject.toml")
+_TAG_GLOB = "v*"
 
 
 # ── 定位 checkout ───────────────────────────────────────────────────────────
@@ -65,10 +67,12 @@ def _repo_from_executable() -> Path | None:
 
 
 def repo_root(home: Path) -> Path | None:
-    for finder in (_repo_from_install_meta, lambda h: _repo_from_source_layout()):
-        found = finder(home)
-        if found is not None:
-            return found
+    found = _repo_from_install_meta(home)
+    if found is not None:
+        return found
+    found = _repo_from_source_layout()
+    if found is not None:
+        return found
     return _repo_from_executable()
 
 
@@ -89,33 +93,63 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 
 def _git_out(repo: Path, *args: str) -> str:
-    return _git(repo, *args).stdout.strip()
+    return _git(repo, *args, check=False).stdout.strip()
 
 
-def git_state(repo: Path) -> dict[str, Any]:
-    branch = _git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    head = _git_out(repo, "rev-parse", "--short", "HEAD")
-    dirty = bool(_git_out(repo, "status", "--porcelain"))
-    upstream = _git(
-        repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False
-    ).stdout.strip()
-    return {"branch": branch, "head": head, "dirty": dirty, "upstream": upstream}
+def fetch_tags(repo: Path) -> None:
+    _git(repo, "fetch", "--tags", "--quiet", "origin", check=False)
 
 
-def remote_behind(repo: Path, upstream: str) -> int | None:
-    """落后多少个提交；无 upstream（离线/游离 HEAD）返回 None。"""
-    if not upstream:
-        return None
-    _git(repo, "fetch", "--quiet", check=False)
-    out = _git_out(repo, "rev-list", "--count", f"HEAD..{upstream}")
+def list_tags(repo: Path) -> list[tuple[str, str]]:
+    """发布 tag（``v*``，按语义版本倒序）：[(tag, 日期)]。"""
+    out = _git_out(
+        repo,
+        "for-each-ref",
+        "--sort=-v:refname",
+        "--format=%(refname:short)\t%(creatordate:short)",
+        f"refs/tags/{_TAG_GLOB}",
+    )
+    rows: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        name, _, date = line.partition("\t")
+        if name:
+            rows.append((name, date))
+    return rows
+
+
+def latest_tag(repo: Path) -> str | None:
+    tags = list_tags(repo)
+    return tags[0][0] if tags else None
+
+
+def head_tag(repo: Path) -> str | None:
+    """HEAD 恰好落在某个 tag 上时返回该 tag，否则 None。"""
+    out = _git_out(repo, "describe", "--tags", "--exact-match", "HEAD")
+    return out or None
+
+
+def head_commit(repo: Path) -> str:
+    return _git_out(repo, "rev-parse", "--short", "HEAD")
+
+
+def commit_of(repo: Path, ref: str) -> str:
+    return _git_out(repo, "rev-parse", f"{ref}^{{commit}}")
+
+
+def is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    return _git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def commits_between(repo: Path, older: str, newer: str) -> int | None:
+    out = _git_out(repo, "rev-list", "--count", f"{older}..{newer}")
     try:
         return int(out)
     except ValueError:
         return None
 
 
-def deps_changed(repo: Path, old: str, new: str) -> bool:
-    diff = _git(repo, "diff", "--name-only", f"{old}..{new}", check=False).stdout
+def deps_changed(repo: Path, older: str, newer: str) -> bool:
+    diff = _git(repo, "diff", "--name-only", f"{older}..{newer}", check=False).stdout
     touched = {line.strip() for line in diff.splitlines() if line.strip()}
     return any(name in touched for name in _DEPS_FILES)
 
@@ -157,13 +191,13 @@ def migration_report(home: Path) -> list[dict[str, Any]]:
 
 def apply_migrations(home: Path) -> list[dict[str, Any]]:
     from bacmap.store.migrations import migrate
-    from bacmap.store.schema import schema_targets
+    from bacmap.store.schema import pending_migrations, schema_targets
 
     applied: list[dict[str, Any]] = []
     for db_path, migrations in schema_targets(home):
         if not db_path.is_file():
             continue
-        before = len(migrations) - len(_pending(db_path, migrations))
+        before = len(migrations) - len(pending_migrations(db_path, migrations))
         after = migrate(db_path, migrations)
         applied.append(
             {
@@ -174,12 +208,6 @@ def apply_migrations(home: Path) -> list[dict[str, Any]]:
             }
         )
     return applied
-
-
-def _pending(db_path: Path, migrations: Any) -> list[Any]:
-    from bacmap.store.schema import pending_migrations
-
-    return pending_migrations(db_path, migrations)
 
 
 # ── 重启 ───────────────────────────────────────────────────────────────────
@@ -194,8 +222,6 @@ def web_daemon_running(home: Path) -> bool:
     if pid <= 0:
         return False
     try:
-        import os
-
         os.kill(pid, 0)
     except OSError:
         return False
@@ -215,19 +241,135 @@ def restart_daemon(home: Path) -> bool:
     return result.returncode == 0
 
 
+# ── 计划 ───────────────────────────────────────────────────────────────────
+def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any]:
+    """算出「当前 → 目标」的差异（只读）。不改变工作区。"""
+    fetch_tags(repo)
+    tags = list_tags(repo)
+    current_tag = head_tag(repo)
+    current_commit = head_commit(repo)
+    target = requested or (tags[0][0] if tags else "")
+
+    plan: dict[str, Any] = {
+        "repo": str(repo),
+        "current_tag": current_tag or "",
+        "current_commit": current_commit,
+        "latest_tag": tags[0][0] if tags else "",
+        "target_tag": target,
+        "tags_available": len(tags),
+        "action": "none",
+        "behind": 0,
+        "ahead": 0,
+        "deps_changed": False,
+        "databases": migration_report(home),
+    }
+    if not target:
+        plan["action"] = "no_tags"
+        return plan
+    if commit_of(repo, target) == commit_of(repo, "HEAD"):
+        return plan  # 已在目标发布上
+
+    target_ancestor = is_ancestor(repo, target, "HEAD")
+    if target_ancestor and not requested:
+        # 本地已超过最新发布（开发分支）：不降级
+        plan["action"] = "ahead"
+        plan["ahead"] = commits_between(repo, target, "HEAD") or 0
+        return plan
+
+    plan["action"] = "downgrade" if target_ancestor else "update"
+    plan["behind"] = commits_between(repo, "HEAD", target) or 0
+    plan["deps_changed"] = deps_changed(repo, "HEAD", target)
+    return plan
+
+
+def _print_plan(plan: dict[str, Any]) -> None:
+    print(T(f"checkout : {plan['repo']}", f"代码目录 : {plan['repo']}"))
+    current = plan["current_tag"] or f"HEAD@{plan['current_commit']}"
+    print(T(f"current  : {current}", f"当前版本 : {current}"))
+    latest = plan["latest_tag"] or T("(none)", "（无）")
+    print(T(f"latest   : {latest}", f"最新发布 : {latest}"))
+    action = plan["action"]
+    if action == "no_tags":
+        print(
+            T(
+                "publish : no v* tag found in this checkout",
+                "发布     : 本 checkout 没有任何 v* tag",
+            )
+        )
+    elif action == "ahead":
+        print(
+            T(
+                f"publish : local commits are {plan['ahead']} ahead of the latest tag "
+                "(branch work is never installed by update)",
+                f"发布     : 本地提交比最新 tag 多 {plan['ahead']} 个"
+                "（update 只装发布 tag，不上分支提交）",
+            )
+        )
+    elif plan["target_tag"] and action == "none":
+        print(T("publish : already on the target release", "发布     : 已在目标发布上"))
+    else:
+        verb = "downgrade" if action == "downgrade" else "update"
+        print(
+            T(
+                f"publish : {verb} {plan['target_tag']} ({plan['behind']} commit(s))",
+                f"发布     : {'降级到' if action == 'downgrade' else '升级到'}"
+                f" {plan['target_tag']}（{plan['behind']} 个提交）",
+            )
+        )
+    changed = plan["deps_changed"]
+    print(
+        T(
+            f"deps     : {'pixi install needed' if changed else 'unchanged'}",
+            f"依赖     : {'需要 pixi install' if changed else '未变化'}",
+        )
+    )
+    for row in plan["databases"]:
+        if row.get("error"):
+            print(T(f"  {row['db']}: {row['error']}", f"  {row['db']}：{row['error']}"))
+        elif row["pending"]:
+            print(
+                T(
+                    f"  {row['db']}: v{row['current']} → v{row['latest']} "
+                    f"({row['pending']} pending)",
+                    f"  {row['db']}：v{row['current']} → v{row['latest']}"
+                    f"（待迁移 {row['pending']} 条）",
+                )
+            )
+        else:
+            print(
+                T(
+                    f"  {row['db']}: v{row['current']} (current)",
+                    f"  {row['db']}：v{row['current']}（最新）",
+                )
+            )
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p = sub.add_parser(
         "update",
         help=T(
-            "update code, dependencies and database schema",
-            "升级代码、依赖与数据库 schema",
+            "update to the latest release tag (code, deps, schema)",
+            "升级到最新发布 tag（代码/依赖/schema）",
         ),
     )
     p.add_argument(
         "--check",
         action="store_true",
         help=T("report what would change; change nothing", "只报告将发生的变化，不做改动"),
+    )
+    p.add_argument(
+        "--list",
+        action="store_true",
+        help=T("list available release tags", "列出可用发布 tag"),
+    )
+    p.add_argument(
+        "--tag",
+        default="",
+        help=T(
+            "install a specific release tag (allows downgrade)",
+            "安装指定发布 tag（允许降级）",
+        ),
     )
     p.add_argument(
         "--repo",
@@ -240,7 +382,10 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p.add_argument(
         "--force",
         action="store_true",
-        help=T("allow updating a checkout with local changes", "允许在工作区有改动时升级"),
+        help=T(
+            "allow switching tags with local changes (they are discarded)",
+            "允许在有本地改动时切换 tag（改动会被丢弃）",
+        ),
     )
     p.add_argument(
         "--skip-deps",
@@ -267,70 +412,11 @@ def _emit(payload: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
-def _emit_check(report: dict[str, Any], *, behind: int | None, deps_pending: bool) -> None:
-    print(T(f"checkout : {report['repo']}", f"代码目录 : {report['repo']}"))
-    print(
-        T(
-            f"branch   : {report['branch']} @ {report['head']}",
-            f"分支     : {report['branch']} @ {report['head']}",
-        )
-    )
-    if behind is None:
-        print(
-            T(
-                "remote   : no upstream (offline or detached HEAD)",
-                "远端     : 无 upstream（离线或游离 HEAD）",
-            )
-        )
-    elif behind == 0:
-        print(T("remote   : up to date", "远端     : 已是最新"))
-    else:
-        print(T(f"remote   : {behind} commit(s) behind", f"远端     : 落后 {behind} 个提交"))
-    print(
-        T(
-            f"deps     : {'pixi install needed' if deps_pending else 'unchanged'}",
-            f"依赖     : {'需要 pixi install' if deps_pending else '未变化'}",
-        )
-    )
-    _print_databases(report["databases"])
-
-
-def _update_code(
-    repo: Path, state: dict[str, Any], behind: int | None, args: argparse.Namespace
-) -> bool:
-    if behind is None:
-        print(T("no upstream configured; code left as is", "未配置 upstream；跳过代码更新"))
-        return False
-    if behind == 0:
-        print(T("code already up to date", "代码已是最新"))
-        return False
-    if state["dirty"] and not args.force:
-        raise SystemExit(
-            T(
-                f"{repo} has local changes; commit/stash them or pass --force",
-                f"{repo} 有未提交改动；请先提交/暂存，或加 --force",
-            )
-        )
-    if args.dry_run:
-        print(T(f"would pull {behind} commit(s)", f"将拉取 {behind} 个提交"))
-        return False
-    pull = _git(repo, "pull", "--ff-only", check=False)
-    if pull.returncode != 0:
-        raise SystemExit(
-            T(
-                "git pull failed:\n" + (pull.stderr or pull.stdout).strip(),
-                "git pull 失败：\n" + (pull.stderr or pull.stdout).strip(),
-            )
-        )
-    print(T(f"pulled {behind} commit(s)", f"已拉取 {behind} 个提交"))
-    return True
-
-
-def _update_deps(repo: Path, *, needed: bool, args: argparse.Namespace) -> bool:
+def _update_deps(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
     if args.skip_deps:
         print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
         return False
-    if not needed:
+    if not plan["deps_changed"]:
         print(T("dependencies unchanged", "依赖未变化"))
         return False
     pixi = shutil.which("pixi")
@@ -390,6 +476,65 @@ def _maybe_restart(home: Path, args: argparse.Namespace) -> bool:
     return restarted
 
 
+def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
+    """把工作区切到目标 tag（不碰分支）。返回是否发生切换。"""
+    if plan["action"] == "none":
+        print(T("already on the target release", "已在目标发布上"))
+        return False
+    if plan["action"] == "ahead":
+        print(
+            T(
+                "local commits are ahead of the latest tag; nothing to install "
+                "(update only follows release tags)",
+                "本地提交已超过最新 tag；不会安装分支提交（update 只跟随发布 tag）",
+            )
+        )
+        return False
+    if plan["action"] == "no_tags":
+        raise SystemExit(
+            T(
+                "this checkout has no v* release tag; nothing to update to",
+                "该 checkout 没有任何 v* 发布 tag，无可升级目标",
+            )
+        )
+    if plan["action"] == "downgrade":
+        print(
+            T(
+                f"warning: downgrading from {plan['current_tag'] or plan['current_commit']} "
+                f"to {plan['target_tag']}",
+                f"警告：从 {plan['current_tag'] or plan['current_commit']} 降级到 "
+                f"{plan['target_tag']}",
+            )
+        )
+    dirty = bool(_git_out(repo, "status", "--porcelain"))
+    if dirty and not args.force:
+        raise SystemExit(
+            T(
+                f"{repo} has local changes; commit/stash them or pass --force "
+                "(local changes will be discarded)",
+                f"{repo} 有未提交改动；请先提交/暂存，或加 --force（本地改动会被丢弃）",
+            )
+        )
+    if args.dry_run:
+        print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
+        return False
+    checkout = _git(repo, "checkout", "-q", *(["-f"] if dirty else []), plan["target_tag"])
+    if checkout.returncode != 0:
+        raise SystemExit(
+            T(
+                "git checkout failed:\n" + (checkout.stderr or checkout.stdout).strip(),
+                "git checkout 失败：\n" + (checkout.stderr or checkout.stdout).strip(),
+            )
+        )
+    print(
+        T(
+            f"checked out {plan['target_tag']} ({plan['behind']} commit(s))",
+            f"已切换到 {plan['target_tag']}（{plan['behind']} 个提交）",
+        )
+    )
+    return True
+
+
 def run_update(args: argparse.Namespace) -> None:
     home = Path(args.home).expanduser()
     as_json = bool(getattr(args, "json", False))
@@ -405,55 +550,45 @@ def run_update(args: argparse.Namespace) -> None:
             )
         )
 
-    state = git_state(repo)
-    behind = remote_behind(repo, state["upstream"])
-    deps_pending = False
-    if behind:
-        old = _git_out(repo, "rev-parse", "HEAD")
-        target = _git_out(repo, "rev-parse", state["upstream"]) if state["upstream"] else ""
-        if target:
-            deps_pending = deps_changed(repo, old, target)
-    databases = migration_report(home)
+    if args.list:
+        fetch_tags(repo)
+        rows = list_tags(repo)
+        current = head_tag(repo)
+        if as_json:
+            payload = {
+                "current": current or "",
+                "tags": [{"tag": t, "date": d} for t, d in rows],
+            }
+            _emit(payload, True)
+            return
+        if not rows:
+            print(T("no v* release tag in this checkout", "该 checkout 没有任何 v* 发布 tag"))
+            return
+        for tag, date in rows:
+            mark = " *" if tag == current else ""
+            print(f"  {tag:14s} {date}{mark}")
+        return
 
-    report: dict[str, Any] = {
-        "repo": str(repo),
-        "branch": state["branch"],
-        "head": state["head"],
-        "upstream": state["upstream"],
-        "dirty": state["dirty"],
-        "behind": behind,
-        "deps_changed": deps_pending,
-        "databases": databases,
-        "code_updated": False,
-        "deps_updated": False,
-        "migrations_applied": [],
-        "restarted": False,
-    }
-
+    plan = plan_update(repo, home, requested=args.tag)
     if args.check:
         if not as_json:
-            _emit_check(report, behind=behind, deps_pending=deps_pending)
-        _emit(report, as_json)
+            _print_plan(plan)
+        _emit(plan, as_json)
         return
 
-    report["code_updated"] = _update_code(repo, state, behind, args)
-    report["deps_updated"] = _update_deps(repo, needed=deps_pending, args=args)
-    report["migrations_applied"] = _update_databases(home, databases, args)
-    report["restarted"] = _maybe_restart(home, args)
-    _emit(report, as_json)
-
-
-def _print_databases(rows: list[dict[str, Any]]) -> None:
-    if not rows:
-        print(T("databases : none created yet", "数据库   : 尚未创建"))
-        return
-    for row in rows:
-        if row.get("error"):
-            print(T(f"  {row['db']}: {row['error']}", f"  {row['db']}：{row['error']}"))
-        else:
-            state = (
-                T(f"v{row['current']} → v{row['latest']}", f"v{row['current']} → v{row['latest']}")
-                if row["pending"]
-                else T(f"v{row['current']} (current)", f"v{row['current']}（最新）")
-            )
-            print(f"  {row['db']}: {state}")
+    if not as_json:
+        _print_plan(plan)
+    code_updated = _apply_release(repo, plan, args)
+    deps_updated = _update_deps(repo, plan, args)
+    applied = _update_databases(home, plan["databases"], args)
+    restarted = _maybe_restart(home, args)
+    _emit(
+        {
+            **plan,
+            "code_updated": code_updated,
+            "deps_updated": deps_updated,
+            "migrations_applied": applied,
+            "restarted": restarted,
+        },
+        as_json,
+    )
