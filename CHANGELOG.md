@@ -13,7 +13,20 @@
   （子命令组不再 `required=True`，改由本层 `func` 默认值打印帮助）。
 - 测试基线 2513 → 2515（+2：缺层帮助 2 个参数化用例，未知子命令报错保留）。
 
-### Web 控制台
+### 安装
+
+- **新增交互式安装器 `docs/install.sh`（发布为 <https://bacmap.dev/install.sh>）**：
+  `curl -fsSL https://bacmap.dev/install.sh | bash` 一条命令装完系统与配套软件。
+  ①双语（English / 中文，按 `LANG` 预选、可 `--lang` 指定）；②三种安装模式——
+  **workstation**（单操作员 + 个人访问密钥，`personal`）、**lab**（多用户 RBAC +
+  管理员账号，`accounts`）、**headless**（只装 MCP）；③自动装 pixi、克隆/升级仓库、
+  `pixi install`、写 `~/.config/bacmap/config.toml`、生成 `~/.local/bin/{bacmap,bacmap-web}`
+  入口、可选 systemd 用户单元、启动控制台并跑 `bacmap doctor`；④`curl | bash` 的 stdin
+  是脚本本身，所有提示改从 `/dev/tty` 读取，无终端时给出可直接复制的 `--yes` 命令；
+  ⑤`--dry-run` 只打印计划（CI/测试用），`--skip-deps` / `--with-db` / `--no-start` /
+  `--uninstall` 覆盖常见场景；lab 模式的管理员密码可用 `BACMAP_ADMIN_PASSWORD` 注入，
+  缺省随机生成并打印。文档（README 双语 + installation 双语）与 `scripts/setup.sh`
+  的非交互定位同步更新。测试基线 2532 → 2551（本批安装器 +7；并行提交的 chat CSV 附件/长任务 gaxis/任意路径 opt-in 另 +12）。
 
 - **会话后端下拉只在真正有多个后端时出现（v1.10.71）**：`[web.chat] mode = "builtin"` 只有
   一个后端（`bacmap 内置助手`），顶栏那个单选项下拉没有信息量，已隐藏；只有一个后端且
