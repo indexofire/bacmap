@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
+import ColumnMenu from '../components/ColumnMenu.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { SampleRow, SpeciesSummary } from '../types'
@@ -10,6 +11,7 @@ import type { SampleRow, SpeciesSummary } from '../types'
 const route = useRoute()
 const router = useRouter()
 const rows = ref<SampleRow[]>([])
+const filtersOpen = ref(false)
 const speciesOptions = ref<SpeciesSummary[]>([])
 const loading = ref(true)
 const error = ref('')
@@ -21,6 +23,15 @@ const gene = ref(String(route.query.amr_gene ?? ''))
 const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
+// 结果集只有一个物种时不再逐行重复物种名（数据全量在浏览器内，可安全判定）
+const activeFilterCount = computed(
+  () => [species.value, st.value, serotype.value, gene.value].filter((v) => v.trim()).length,
+)
+
+const singleSpecies = computed(() => {
+  const set = new Set(rows.value.map((r) => String(r.verdict ?? '')).filter(Boolean))
+  return set.size === 1 ? [...set][0] : ''
+})
 const indexed = ref(true)
 let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -36,22 +47,92 @@ type SortKey =
   | 'n_vfdb'
   | 'n_plasmid'
   | 'analysis_date'
-const sort = ref<SortKey>('sample_id')
-const order = ref<'asc' | 'desc'>('asc')
+const SORT_STORAGE = 'bacmap-samples-sort'
+const storedSort = (() => {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE)
+    if (!raw) return null
+    const [k, o] = raw.split(':')
+    return { key: k as SortKey, order: o === 'desc' ? 'desc' : 'asc' } as const
+  } catch {
+    return null
+  }
+})()
+const sort = ref<SortKey>(storedSort?.key ?? 'sample_id')
+const order = ref<'asc' | 'desc'>(storedSort?.order ?? 'asc')
 
-const columns: { key: SortKey; label: string }[] = [
-  { key: 'sample_id', label: '测序数据' },
-  { key: 'species', label: '物种' },
-  { key: 'genome_size', label: '基因组大小' },
-  { key: 'contigs', label: 'Contigs' },
-  { key: 'gc_pct', label: 'GC 含量' },
-  { key: 'st', label: 'MLST' },
-  { key: 'serovar', label: '血清型' },
-  { key: 'n_card', label: 'CARD' },
-  { key: 'n_vfdb', label: 'VFDB' },
-  { key: 'n_plasmid', label: '质粒' },
-  { key: 'analysis_date', label: '分析时间' },
+function rememberSort() {
+  try {
+    localStorage.setItem(SORT_STORAGE, `${sort.value}:${order.value}`)
+  } catch {
+    // 无痕模式：不记忆
+  }
+}
+
+const columns: { key: SortKey; label: string; hint?: string }[] = [
+  { key: 'sample_id', label: '测序数据', hint: '一条测序数据（library）及其所属菌株' },
+  { key: 'species', label: '物种', hint: 'gside 物种鉴定结论' },
+  { key: 'genome_size', label: '基因组大小', hint: '组装总长（bp）' },
+  { key: 'contigs', label: 'Contigs', hint: '组装 contig 数量，越少越完整' },
+  { key: 'gc_pct', label: 'GC 含量', hint: '组装 GC 百分比' },
+  { key: 'st', label: 'MLST', hint: 'MLST 序列型（ST）；同一物种方案内可比' },
+  { key: 'serovar', label: '血清型', hint: 'gside/gspec 血清型判定结果' },
+  { key: 'n_card', label: '耐药', hint: 'CARD 耐药基因命中数' },
+  { key: 'n_vfdb', label: '毒力', hint: 'VFDB 毒力基因命中数' },
+  { key: 'n_plasmid', label: '质粒', hint: 'PlasmidFinder 复制子命中数' },
+  { key: 'analysis_date', label: '分析时间', hint: '最近一次分析完成时间' },
 ]
+
+function goRow(event: Event, path: string) {
+  const target = event.target
+  if (target instanceof Element && target.closest('a,button')) return
+  void router.push(path)
+}
+
+const COLUMN_STORAGE = 'bacmap-samples-columns'
+
+/** 全列都为 0/空时视为「无信息列」，默认折叠（用户可手动打开）。 */
+function zeroColumnKeys(): Set<string> {
+  const rowsNow = rows.value
+  if (!rowsNow.length) return new Set()
+  const out = new Set<string>()
+  for (const col of columns) {
+    if (['sample_id', 'species', 'analysis_date'].includes(col.key)) continue
+    const hasValue = rowsNow.some((row) => {
+      const v = (row as unknown as Record<string, unknown>)[col.key]
+      if (v == null || v === '' || v === 'N/A') return false
+      if (typeof v === 'number') return v !== 0
+      return true
+    })
+    if (!hasValue) out.add(col.key)
+  }
+  return out
+}
+
+const storedKeys = (() => {
+  const raw = localStorage.getItem(COLUMN_STORAGE)
+  return raw ? raw.split(',').filter(Boolean) : null
+})()
+const visibleKeys = ref<string[]>(storedKeys ?? columns.map((c) => c.key))
+
+const availableKeys = computed(() => {
+  const zero = zeroColumnKeys()
+  return columns.map((c) => c.key).filter((k) => !zero.has(k) || visibleKeys.value.includes(k))
+})
+
+const visibleColumns = computed(() =>
+  columns.filter(
+    (c) =>
+      visibleKeys.value.includes(c.key) &&
+      (!zeroColumnKeys().has(c.key) || visibleKeys.value.includes(c.key)) &&
+      (c.key !== 'species' || !singleSpecies.value || species.value),
+  ),
+)
+
+/** 表体单元格与表头保持同步：列被隐藏时对应 <td> 一并移除。 */
+function showCol(key: string): boolean {
+  return visibleColumns.value.some((c) => c.key === key)
+}
 
 async function load() {
   loading.value = true
@@ -144,6 +225,7 @@ function changeSort(key: SortKey) {
     sort.value = key
     order.value = 'asc'
   }
+  rememberSort()
 }
 
 function ariaSort(key: SortKey): 'ascending' | 'descending' | 'none' {
@@ -166,10 +248,6 @@ function resetFilters() {
 
 function displaySpecies(value: string): string {
   return String(value ?? '').replaceAll('_', ' ') || '—'
-}
-
-function displayOrDash(value: string): string {
-  return !value || value === 'N/A' ? '—' : value
 }
 
 function formatBases(value: number | null): string {
@@ -205,11 +283,14 @@ onBeforeUnmount(() => {
         <h1 class="pagehead__title">测序数据（基因组）</h1>
         <p class="pagehead__sub">
           已完成分析的测序数据；按物种、型别、耐药基因检索，点击编号查看结果与报告。
+          <span v-if="singleSpecies && !species" class="pagehead__inline-note">
+            · 当前结果集全部为 <i>{{ displaySpecies(singleSpecies) }}</i>
+          </span>
         </p>
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -224,7 +305,7 @@ onBeforeUnmount(() => {
     </div>
 
     <section class="card">
-      <div class="filters" style="flex-wrap: wrap; gap: 8px">
+      <div class="filters">
         <label class="search-mini">
           <Icon name="search" />
           <input
@@ -233,16 +314,37 @@ onBeforeUnmount(() => {
             placeholder="搜索编号 / 物种 / ST / 血清型 / 基因…"
           />
         </label>
-        <select v-model="species" class="input" style="max-width: 220px">
-          <option value="">全部物种</option>
-          <option v-for="item in speciesOptions" :key="item.species" :value="item.species">
-            {{ displaySpecies(item.species) }}（{{ item.n_samples }}）
-          </option>
-        </select>
-        <input v-model="st" class="input" style="max-width: 120px" placeholder="ST" />
-        <input v-model="serotype" class="input" style="max-width: 150px" placeholder="血清型" />
-        <input v-model="gene" class="input" style="max-width: 170px" placeholder="耐药基因" />
-        <button class="btn btn--ghost" type="button" @click="resetFilters">清除</button>
+        <button
+          class="btn btn--ghost btn--sm filters__toggle"
+          type="button"
+          :aria-expanded="filtersOpen"
+          @click="filtersOpen = !filtersOpen"
+        >
+          <Icon name="sliders" :size="13" />
+          筛选
+          <span v-if="activeFilterCount" class="chip__count">{{ activeFilterCount }}</span>
+        </button>
+        <div class="filters__group" :class="{ 'is-open': filtersOpen }">
+          <select v-model="species" class="input" style="max-width: 220px">
+            <option value="">全部物种</option>
+            <option v-for="item in speciesOptions" :key="item.species" :value="item.species">
+              {{ displaySpecies(item.species) }}（{{ item.n_samples }}）
+            </option>
+          </select>
+          <input v-model="st" class="input" style="max-width: 120px" placeholder="ST" />
+          <input v-model="serotype" class="input" style="max-width: 150px" placeholder="血清型" />
+          <input v-model="gene" class="input" style="max-width: 170px" placeholder="耐药基因" />
+          <button class="btn btn--ghost btn--sm" type="button" @click="resetFilters">
+            <Icon name="x" :size="13" />
+            清除
+          </button>
+        </div>
+        <ColumnMenu
+          :columns="columns.filter((c) => availableKeys.includes(c.key))"
+          :model-value="visibleKeys"
+          :storage-key="COLUMN_STORAGE"
+          @update:model-value="visibleKeys = $event"
+        />
         <span class="filter-spacer" />
         <span class="card__hint">{{ total }} 条</span>
       </div>
@@ -253,11 +355,17 @@ onBeforeUnmount(() => {
         <table class="table">
           <thead>
             <tr>
-              <th v-for="col in columns" :key="col.key" scope="col" :aria-sort="ariaSort(col.key)">
+              <th
+                v-for="col in visibleColumns"
+                :key="col.key"
+                scope="col"
+                :aria-sort="ariaSort(col.key)"
+              >
                 <button
                   type="button"
                   class="th-sort"
                   :class="{ 'is-active': sort === col.key }"
+                  :title="col.hint ? `${col.label}：${col.hint}（点击排序）` : `点击按${col.label}排序`"
                   @click="changeSort(col.key)"
                 >
                   {{ col.label }} <span class="th-sort__arrow">{{ sortArrow(col.key) }}</span>
@@ -266,29 +374,58 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in rows" :key="row.sample_id" class="row-click">
-              <td data-label="测序数据">
+            <tr
+              v-for="row in rows"
+              :key="row.sample_id"
+              class="row-click"
+              tabindex="0"
+              @click="goRow($event, `/samples/${row.sample_id}`)"
+              @keydown.enter="goRow($event, `/samples/${row.sample_id}`)"
+            >
+              <td v-if="showCol('sample_id')" data-label="测序数据">
                 <RouterLink class="link-cell" :to="`/samples/${row.sample_id}`">
                   {{ row.sample_id }}
                 </RouterLink>
                 <span v-if="row.prelim" class="muted"> · 初步</span>
               </td>
-              <td data-label="物种"><i>{{ displaySpecies(row.verdict) }}</i></td>
-              <td data-label="基因组大小">
+              <td data-label="物种">
+                <i>{{ displaySpecies(row.verdict) }}</i>
+              </td>
+              <td v-if="showCol('genome_size')" data-label="基因组大小">
                 <span class="mono" :title="row.genome_size ? `${row.genome_size} bp` : ''">
                   {{ formatBases(row.genome_size) }}
                 </span>
               </td>
-              <td data-label="Contigs">
+              <td v-if="showCol('contigs')" data-label="Contigs">
                 <span class="mono">{{ row.contigs ?? '—' }}</span>
               </td>
-              <td data-label="GC 含量"><span class="mono">{{ formatGc(row.gc_pct) }}</span></td>
-              <td data-label="MLST"><span class="mono">{{ displayOrDash(row.st) }}</span></td>
-              <td data-label="血清型">{{ displayOrDash(row.serovar) }}</td>
-              <td data-label="CARD"><span class="mono">{{ row.n_card }}</span></td>
-              <td data-label="VFDB"><span class="mono">{{ row.n_vfdb }}</span></td>
-              <td data-label="质粒"><span class="mono">{{ row.n_plasmid }}</span></td>
-              <td data-label="分析时间">{{ formatDate(row.analysis_date) }}</td>
+              <td v-if="showCol('gc_pct')" data-label="GC 含量"><span class="mono">{{ formatGc(row.gc_pct) }}</span></td>
+              <td v-if="showCol('st')" data-label="MLST">
+                <RouterLink
+                  v-if="row.st"
+                  class="mono link-cell"
+                  :to="`/search?mlst_st=${encodeURIComponent(String(row.st))}`"
+                  :title="`查看所有 ST${row.st} 的测序数据`"
+                >
+                  {{ row.st }}
+                </RouterLink>
+                <span v-else class="muted">—</span>
+              </td>
+              <td v-if="showCol('serovar')" data-label="血清型">
+                <RouterLink
+                  v-if="row.serovar"
+                  class="link-cell"
+                  :to="`/search?serotype=${encodeURIComponent(String(row.serovar))}`"
+                  :title="`查看所有 ${row.serovar} 的测序数据`"
+                >
+                  {{ row.serovar }}
+                </RouterLink>
+                <span v-else class="muted">—</span>
+              </td>
+              <td v-if="showCol('n_card')" data-label="耐药"><span class="mono">{{ row.n_card }}</span></td>
+              <td v-if="showCol('n_vfdb')" data-label="毒力"><span class="mono">{{ row.n_vfdb }}</span></td>
+              <td v-if="showCol('n_plasmid')" data-label="质粒"><span class="mono">{{ row.n_plasmid }}</span></td>
+              <td v-if="showCol('analysis_date')" data-label="分析时间">{{ formatDate(row.analysis_date) }}</td>
             </tr>
           </tbody>
         </table>
@@ -297,7 +434,7 @@ onBeforeUnmount(() => {
       <EmptyState
         v-else-if="total === 0"
         title="没有匹配的测序数据"
-        hint="调整筛选条件，或确认结果索引已回填。"
+        hint="调整筛选条件；若结果索引未回填，在本机执行 bacmap results reindex。"
         icon="search"
       />
       <Pager

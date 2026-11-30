@@ -68,8 +68,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     credentials: 'same-origin',
   })
   if (response.status === 401) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search)
-    window.location.assign(appUrl(`/console/login?next=${next}`))
+    // 已经是登录页时不再跳转：否则每次 401 都把 `/console/login?next=…` 当成 next
+    // 再套一层，URL 指数增长、页面反复刷新（v1.10.70 修复）。
+    const onLoginPage = window.location.pathname.startsWith('/console/login')
+    if (!onLoginPage) {
+      // 去掉已有的 next，避免参数嵌套；超长时退回控制台首页。
+      const raw = window.location.pathname + window.location.search
+      const safe = raw.startsWith('/console/login') ? '/console/' : raw
+      const next = encodeURIComponent(safe.length > 512 ? '/console/' : safe)
+      window.location.assign(appUrl(`/console/login?next=${next}`))
+    }
     throw new ApiError(401, 'unauthorized', '需要登录')
   }
   const text = await response.text()
@@ -301,6 +309,8 @@ export const api = {
     if (taskType) q.set('task_type', taskType)
     return request<Page<TaskRow>>(`/tasks?${q.toString()}`)
   },
+  recordSchema: () =>
+    request<{ metadata: string[]; lab_result: string[] }>('/records/schema'),
   recordPage: (offset = 0, limit = 50) =>
     request<Page<TaskRow>>(`/records?offset=${offset}&limit=${limit}`),
   getTask: (id: string) => request<TaskRow>(`/tasks/${encodeURIComponent(id)}`),

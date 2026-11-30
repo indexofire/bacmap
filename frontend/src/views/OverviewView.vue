@@ -48,7 +48,7 @@ onMounted(() => void load())
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -161,7 +161,7 @@ onMounted(() => void load())
                 <span class="kv__k">{{ stateLabel(String(key)) }}</span>
                 <span class="kv__v mono">{{ value }}</span>
               </div>
-              <p v-if="!Object.keys(overview.task_counts).length" class="muted">暂无任务。</p>
+              <p v-if="!Object.keys(overview.task_counts).length" class="muted">还没有任务。</p>
             </div>
           </section>
         </div>

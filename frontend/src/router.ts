@@ -42,7 +42,7 @@ const router = createRouter({
       path: '/chat',
       name: 'chat',
       component: () => import('./views/ChatView.vue'),
-      meta: { title: 'AI 对话' },
+      meta: { title: 'AI 助手' },
     },
     {
       path: '/species',
@@ -255,14 +255,40 @@ router.beforeEach(async (to) => {
   const roles = to.meta.roles as string[] | undefined
   if (!roles?.length) return true
   const status = await loadAuthOnce()
+  // 旧服务端没有 /auth/status：不拦截（与 v1.4 行为一致）。
   if (!status) return true
-  if (!status.enabled || !status.authenticated) {
+  // 鉴权未启用 = 单机本地模式（回环 + 无 token），本地用户即全权操作员。
+  // 此前把 enabled=false 也判成“未登录”并重定向 /login，导致「运行记录 / GOM /
+  // 数据记录 / 系统概览 / 研究」在默认部署下永远进不去（login 页又提示
+  // “可直接进入”，形成死循环）。
+  if (status.enabled === false) return true
+  if (!status.authenticated) {
     return { path: '/login', query: { next: `/console${to.fullPath}` } }
   }
   if (status.role && !roles.includes(status.role)) {
     return { path: '/' }
   }
   return true
+})
+
+// 升级后「点菜单没反应」的根因：浏览器缓存了旧 SPA 壳，壳里引用的按路由 chunk 已被
+// 新构建删除，动态 import 直接 reject，路由切换被中止（页面停在原地、控制台只有一条
+// "Failed to fetch dynamically imported module"）。这里捕获该错误并一次性整页重载，
+// 让浏览器拿到新壳与新的 chunk 清单。
+router.onError((error, to) => {
+  const text = String((error as Error)?.message ?? error)
+  const chunkFailure =
+    /dynamically imported module|Importing a module script failed|Failed to fetch/i.test(text)
+  if (!chunkFailure) return
+  const key = 'bacmap-chunk-reload'
+  const target = to?.fullPath ?? window.location.pathname
+  try {
+    if (sessionStorage.getItem(key) === target) return // 已重载过同一目标：不再循环
+    sessionStorage.setItem(key, target)
+  } catch {
+    // sessionStorage 不可用时直接重载（浏览器仍能拿到新壳）。
+  }
+  window.location.assign(`${window.location.origin}/console/`)
 })
 
 router.afterEach((to) => {

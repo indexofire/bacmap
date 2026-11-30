@@ -62,7 +62,7 @@ onMounted(() => void load())
           高级操作
         </RouterLink>
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -108,7 +108,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">暂无 Cohort。</p>
+            <p v-else class="muted" style="padding: 20px">还没有 Cohort。</p>
           </section>
 
           <section class="card">
@@ -124,7 +124,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">暂无 AnalysisPlan。</p>
+            <p v-else class="muted" style="padding: 20px">还没有 AnalysisPlan。</p>
           </section>
 
           <section class="card">
@@ -143,7 +143,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">暂无 Claim。</p>
+            <p v-else class="muted" style="padding: 20px">还没有 Claim。</p>
           </section>
         </div>
 

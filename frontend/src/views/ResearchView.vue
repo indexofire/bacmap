@@ -124,7 +124,7 @@ onMounted(() => void load())
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
         <RouterLink class="btn btn--ghost" to="/research/workbench">
@@ -163,7 +163,9 @@ onMounted(() => void load())
                     v-for="s in sessions"
                     :key="s.session_id"
                     class="row-click"
+                    tabindex="0"
                     @click="goRow($event, `/research/sessions/${s.session_id}`)"
+                    @keydown.enter="goRow($event, `/research/sessions/${s.session_id}`)"
                   >
                     <td data-label="session">
                       <RouterLink class="link-cell" :to="`/research/sessions/${s.session_id}`">
@@ -179,7 +181,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="暂无研究会话" hint="在右侧创建第一个 AMR 关联会话。" icon="chart" />
+            <EmptyState v-else title="还没有研究会话" hint="在右侧创建第一个 AMR 关联会话。" icon="chart" />
           </div>
 
           <div v-else-if="active === 'studies'">
@@ -191,7 +193,9 @@ onMounted(() => void load())
                     v-for="s in studies"
                     :key="s.study_id"
                     class="row-click"
+                    tabindex="0"
                     @click="goRow($event, `/research/studies/${s.study_id}`)"
+                    @keydown.enter="goRow($event, `/research/studies/${s.study_id}`)"
                   >
                     <td data-label="study"><RouterLink class="link-cell" :to="`/research/studies/${s.study_id}`">{{ shortId(s.study_id) }}</RouterLink></td>
                     <td data-label="question">{{ s.question }}</td>
@@ -201,7 +205,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="暂无 Study" hint="Study 由 MCP 研究请求或旧版研究页创建。" icon="plans" />
+            <EmptyState v-else title="还没有 Study" hint="Study 由 MCP 研究请求或旧版研究页创建。" icon="plans" />
           </div>
 
           <div v-else-if="active === 'cohorts'">
@@ -218,7 +222,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="暂无 Cohort" hint="在 Study 页面创建并冻结队列。" icon="records" />
+            <EmptyState v-else title="还没有 Cohort" hint="在 Study 页面创建并冻结队列。" icon="records" />
           </div>
 
           <div v-else-if="active === 'plans'">
@@ -234,7 +238,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="暂无 AnalysisPlan" hint="在 Study 页面创建并冻结分析计划。" icon="plans" />
+            <EmptyState v-else title="还没有 AnalysisPlan" hint="在 Study 页面创建并冻结分析计划。" icon="plans" />
           </div>
 
           <div v-else>
@@ -252,7 +256,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="暂无 Claim" hint="Claim 需要 Study 与证据链支持。" icon="check-circle" />
+            <EmptyState v-else title="还没有 Claim" hint="Claim 需要 Study 与证据链支持。" icon="check-circle" />
           </div>
         </template>
       </section>
@@ -272,7 +276,7 @@ onMounted(() => void load())
                   {{ shortId(run.run_id, 16) }} · {{ run.strain_ids.join(', ') || '无样本' }}
                 </option>
               </select>
-              <p v-if="!runs.length" class="field__hint">暂无可用运行记录，请先完成一次分析。</p>
+              <p v-if="!runs.length" class="field__hint">还没有可用的运行记录；请先完成一次分析。</p>
             </div>
             <div class="field">
               <label class="field__label" for="r-gene">基因</label>

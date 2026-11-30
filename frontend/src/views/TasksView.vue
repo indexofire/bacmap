@@ -6,9 +6,10 @@ import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
 import Pager from '../components/Pager.vue'
+import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { TaskRow, TaskState } from '../types'
-import { fmtTime, shortId } from '../lib/format'
+import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort } from '../lib/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -18,11 +19,47 @@ const loading = ref(true)
 const refreshing = ref(false)
 const error = ref('')
 const drawerOpen = ref(false)
-const stateFilter = ref<'all' | TaskState>('all')
+const STATE_VALUES: Array<'all' | TaskState> = [
+  'all',
+  'running',
+  'awaiting_approval',
+  'succeeded',
+  'failed',
+  'cancelled',
+]
+function stateFromQuery(value: unknown): 'all' | TaskState {
+  const raw = String(value ?? '')
+  return (STATE_VALUES as string[]).includes(raw) ? (raw as 'all' | TaskState) : 'all'
+}
+const stateFilter = ref<'all' | TaskState>(stateFromQuery(route.query.state))
 const typeFilter = ref('all')
 const query = ref('')
+const range = ref<'all' | '24h' | '7d' | '30d'>('all')
+const filtersOpen = ref(false)
+const activeFilterCount = computed(
+  () =>
+    (stateFilter.value !== 'all' ? 1 : 0) +
+    (range.value !== 'all' ? 1 : 0) +
+    (typeFilter.value !== 'all' ? 1 : 0),
+)
+const rangeChips: Array<{ value: 'all' | '24h' | '7d' | '30d'; label: string }> = [
+  { value: 'all', label: '全部时间' },
+  { value: '24h', label: '24 小时' },
+  { value: '7d', label: '7 天' },
+  { value: '30d', label: '30 天' },
+]
+const RANGE_MS: Record<'24h' | '7d' | '30d', number> = {
+  '24h': 24 * 3600_000,
+  '7d': 7 * 24 * 3600_000,
+  '30d': 30 * 24 * 3600_000,
+}
 const offset = ref(0)
 const limit = ref(25)
+
+/** 未结束（运行/排队/待审批）：显示进度与已运行时长。 */
+function isActive(task: TaskRow): boolean {
+  return ['running', 'pending', 'awaiting_approval'].includes(String(task.state))
+}
 
 const stateChips: Array<{ value: 'all' | TaskState; label: string }> = [
   { value: 'all', label: '全部' },
@@ -30,15 +67,22 @@ const stateChips: Array<{ value: 'all' | TaskState; label: string }> = [
   { value: 'awaiting_approval', label: '待审批' },
   { value: 'succeeded', label: '已完成' },
   { value: 'failed', label: '失败' },
+  { value: 'cancelled', label: '已取消' },
 ]
 
 const types = computed(() => Array.from(new Set(tasks.value.map((t) => t.task_type))).sort())
 
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
+  const since =
+    range.value === 'all' ? 0 : Date.now() - RANGE_MS[range.value as '24h' | '7d' | '30d']
   return tasks.value.filter((task) => {
     if (stateFilter.value !== 'all' && task.state !== stateFilter.value) return false
     if (typeFilter.value !== 'all' && task.task_type !== typeFilter.value) return false
+    if (since) {
+      const created = Date.parse(task.created_at)
+      if (!Number.isNaN(created) && created < since) return false
+    }
     if (!q) return true
     return (
       task.task_id.toLowerCase().includes(q) ||
@@ -52,9 +96,17 @@ const filtered = computed(() => {
 
 const paged = computed(() => filtered.value.slice(offset.value, offset.value + limit.value))
 
-watch([stateFilter, typeFilter, query], () => {
+watch([stateFilter, typeFilter, query, range], () => {
   offset.value = 0
 })
+
+// 仪表盘 KPI 卡片跳转带 ?state=…；地址栏变化时同步筛选（可前进/后退）。
+watch(
+  () => route.query.state,
+  (value) => {
+    stateFilter.value = stateFromQuery(value)
+  },
+)
 
 function changePage(value: number) {
   offset.value = value
@@ -122,7 +174,7 @@ onMounted(() => {
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="refreshing" @click="load()">
           <span v-if="refreshing" class="spinner" />
-          <Icon v-else name="refresh" />
+          <Icon v-else name="refresh-cw" />
           刷新
         </button>
         <button class="btn btn--primary" type="button" @click="openDrawer">
@@ -136,25 +188,53 @@ onMounted(() => {
 
     <section class="card">
       <div class="filters">
-        <button
-          v-for="chip in stateChips"
-          :key="chip.value"
-          type="button"
-          class="chip"
-          :class="{ 'is-active': stateFilter === chip.value }"
-          @click="stateFilter = chip.value"
-        >
-          {{ chip.label }}
-        </button>
-        <span class="filter-spacer" />
-        <select v-model="typeFilter" class="select" style="width: 150px; height: 28px; padding: 0 28px 0 9px; font-size: 11.5px">
-          <option value="all">全部类型</option>
-          <option v-for="type in types" :key="type" :value="type">{{ type }}</option>
-        </select>
         <label class="search-mini">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索 ID / 提交人 / 步骤…" />
         </label>
+        <button
+          class="btn btn--ghost btn--sm filters__toggle"
+          type="button"
+          :aria-expanded="filtersOpen"
+          @click="filtersOpen = !filtersOpen"
+        >
+          <Icon name="sliders" :size="13" />
+          筛选
+          <span v-if="activeFilterCount" class="chip__count">{{ activeFilterCount }}</span>
+        </button>
+        <div class="filters__group" :class="{ 'is-open': filtersOpen }">
+          <button
+            v-for="chip in stateChips"
+            :key="chip.value"
+            type="button"
+            class="chip"
+            :class="{ 'is-active': stateFilter === chip.value }"
+            @click="stateFilter = chip.value"
+          >
+            {{ chip.label }}
+          </button>
+          <span class="filter-divider" aria-hidden="true" />
+          <button
+            v-for="chip in rangeChips"
+            :key="chip.value"
+            type="button"
+            class="chip chip--quiet"
+            :class="{ 'is-active': range === chip.value }"
+            @click="range = chip.value"
+          >
+            {{ chip.label }}
+          </button>
+          <select
+            v-model="typeFilter"
+            class="select"
+            style="width: 150px; height: 28px; padding: 0 28px 0 9px; font-size: 11.5px"
+          >
+            <option value="all">全部类型</option>
+            <option v-for="type in types" :key="type" :value="type">{{ type }}</option>
+          </select>
+        </div>
+        <span class="filter-spacer" />
+        <span class="card__hint">{{ filtered.length }} / {{ tasks.length }} 条</span>
       </div>
 
       <div v-if="loading" class="card__body">
@@ -178,21 +258,49 @@ onMounted(() => {
               v-for="task in paged"
               :key="task.task_id"
               class="row-click"
+              tabindex="0"
               @click="goRow($event, `/tasks/${task.task_id}`)"
+              @keydown.enter="goRow($event, `/tasks/${task.task_id}`)"
             >
               <td data-label="任务 ID">
-                <RouterLink class="link-cell" :to="`/tasks/${task.task_id}`">
-                  {{ shortId(task.task_id) }}
-                </RouterLink>
+                <span class="inline-actions" style="gap: 2px">
+                  <RouterLink class="link-cell" :to="`/tasks/${task.task_id}`">
+                    {{ shortId(task.task_id) }}
+                  </RouterLink>
+                  <CopyButton :value="task.task_id" label="任务 ID" />
+                </span>
               </td>
-              <td data-label="类型"><code>{{ task.task_type }}</code></td>
-              <td data-label="状态"><StatusBadge :state="task.state" /></td>
-              <td data-label="当前步骤">
-                <span v-if="task.current_step" class="mono" style="font-size: 11.5px">{{ task.current_step }}</span>
+              <td data-label="类型" class="nowrap col-sm-hide"><code>{{ task.task_type }}</code></td>
+              <td data-label="状态">
+                <span class="inline-actions" style="gap: 6px">
+                  <StatusBadge :state="task.state" />
+                  <span
+                    v-if="isActive(task)"
+                    class="mono muted"
+                    style="font-size: 11px"
+                    :title="task.estimated ? '按同类型历史耗时估算' : '按步骤下限估算'"
+                  >
+                    {{ task.progress_pct ?? 0 }}%
+                  </span>
+                </span>
+              </td>
+              <td data-label="当前步骤" class="nowrap col-sm-hide">
+                <span v-if="task.current_step" :title="task.current_step">
+                  {{ stepLabel(task.current_step) }}
+                </span>
                 <span v-else class="muted">—</span>
               </td>
-              <td data-label="提交人">{{ task.submitted_by }}</td>
-              <td data-label="创建时间"><span class="mono muted">{{ fmtTime(task.created_at) }}</span></td>
+              <td data-label="提交人" class="col-sm-hide">
+                <span class="cell-trunc" :title="task.submitted_by">
+                  {{ submitterShort(task.submitted_by) }}
+                </span>
+              </td>
+              <td data-label="创建时间" class="nowrap">
+                <span class="mono muted">{{ fmtTime(task.created_at) }}</span>
+                <div v-if="isActive(task)" class="muted" style="font-size: 10.5px">
+                  已运行 {{ fmtDuration(task.elapsed_seconds) }}
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -201,7 +309,7 @@ onMounted(() => {
       <EmptyState
         v-else-if="tasks.length === 0"
         title="还没有任务"
-        hint="提交第一个分析任务；任务会经过运行、审批门与证据归档。"
+        hint="提交第一个分析任务；任务会经过运行、审批门与证据归档。下一步：点右上「提交任务」。"
         icon="tasks"
       >
         <button class="btn btn--primary btn--sm" type="button" @click="openDrawer">
@@ -213,7 +321,7 @@ onMounted(() => {
       <EmptyState
         v-else
         title="没有匹配的任务"
-        hint="调整状态、类型或关键词筛选。"
+        hint="调整状态、时间、类型或关键词筛选。"
         icon="search"
       />
       <Pager

@@ -196,7 +196,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load()">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
         <button
@@ -215,7 +215,7 @@ onBeforeUnmount(() => {
           type="button"
           :disabled="!!busy"
           @click="act('cancel')"
-        >
+        ><Icon name="x" />
           取消
         </button>
       </div>
@@ -241,7 +241,7 @@ onBeforeUnmount(() => {
             placeholder="签名（可选）"
             style="max-width: 240px"
           />
-          <button class="btn" type="button" :disabled="!!busy" @click="act('approve')">
+          <button class="btn" type="button" :disabled="!!busy" @click="act('approve')"><Icon name="check" />
             批准
           </button>
           <button
@@ -249,7 +249,7 @@ onBeforeUnmount(() => {
             type="button"
             :disabled="!!busy"
             @click="act('reject')"
-          >
+          ><Icon name="ban" />
             拒绝
           </button>
         </div>
@@ -343,13 +343,13 @@ onBeforeUnmount(() => {
                 <td class="num">{{ fmtBytes(artifact.size_bytes) }}</td>
                 <td>{{ fmtTime(artifact.created_at) }}</td>
                 <td>
-                  <button class="btn btn--ghost btn--sm" type="button" @click="openArtifact(artifact)">
+                  <button class="btn btn--ghost btn--sm" type="button" @click="openArtifact(artifact)"><Icon name="eye" :size="13" />
                     查看
                   </button>
                 </td>
               </tr>
               <tr v-if="!artifacts.length">
-                <td colspan="6" class="muted">暂无产物</td>
+                <td colspan="6" class="muted">还没有产物</td>
               </tr>
             </tbody>
           </table>
@@ -363,7 +363,7 @@ onBeforeUnmount(() => {
           <div class="card__title">
             {{ preview.type }} · <span class="mono">{{ shortId(preview.row.sha256, 12) }}</span>
           </div>
-          <button class="btn btn--ghost btn--sm" type="button" @click="closePreview">关闭</button>
+          <button class="btn btn--ghost btn--sm" type="button" @click="closePreview"><Icon name="x" :size="13" />关闭</button>
         </div>
         <div class="card__body">
           <pre v-if="preview.type === 'Text'" class="dag-preview__text">{{ previewMarkdown }}</pre>

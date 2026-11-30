@@ -31,9 +31,68 @@ export function fmtRelative(value: string | null | undefined): string {
   return value
 }
 
+/** 秒 → 人话时长：48s / 12m / 1h23m / 2d4h（进度 ETA 与已运行时长共用）。 */
+export function fmtDuration(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—'
+  const s = Math.round(seconds)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  if (h < 24) return m % 60 ? `${h}h${String(m % 60).padStart(2, '0')}m` : `${h}h`
+  const d = Math.floor(h / 24)
+  return h % 24 ? `${d}d${h % 24}h` : `${d}d`
+}
+
 export function shortId(value: string | null | undefined, size = 12): string {
   if (!value) return '—'
   return value.length > size ? `${value.slice(0, size)}…` : value
+}
+
+/** 引擎写入的 `current_step` 是封闭枚举；UI 层显示人话，未知值退回原文。 */
+const STEP_LABELS: Record<string, string> = {
+  register_inputs: '登记输入',
+  prelim_ready: '初步结果就绪',
+  pipeline: '管线执行',
+  sandbox: '沙箱执行',
+  draft: '起草',
+  curate_build: '知识库构建',
+  run_record: '运行归档',
+  ingest_and_gates: '入库与门禁',
+  record: '数据录入',
+  research_session: '研究会话',
+  advstats_sandbox: '高级统计',
+  species: '物种鉴定',
+  assembly: '组装质控',
+  mlst: 'MLST 分型',
+  serotype: '血清型',
+  amr: '耐药基因',
+  vfdb: '毒力基因',
+  card: 'CARD 耐药库',
+  plasmid: '质粒',
+  prelim_summary: '初步汇总',
+  final_summary: '最终汇总',
+  report: '报告生成',
+  cgmlst: 'cgMLST',
+}
+
+export function stepLabel(step: string | null | undefined): string {
+  if (!step) return '—'
+  return STEP_LABELS[step] ?? step
+}
+
+/** 表格里展示提交人：把 `actor via plan <id>@v1` 折叠成人话，原文放 title。 */
+export function submitterShort(value: string | null | undefined): string {
+  const raw = (value ?? '').trim()
+  if (!raw) return '—'
+  const viaPlan = raw.match(/^(.+?)\s+via\s+plan\s+([0-9a-f]{6,})(?:@v?(\d+))?$/i)
+  if (viaPlan) {
+    const plan = shortId(viaPlan[2], 8)
+    return `${viaPlan[1]} · 计划 ${plan}${viaPlan[3] ? ` v${viaPlan[3]}` : ''}`
+  }
+  const mcp = raw.match(/^mcp-[a-z]+:([a-z-]+):(.+)$/i)
+  if (mcp) return `MCP(${mcp[1]}) · ${mcp[2]}`
+  return raw
 }
 
 export function jsonText(value: unknown): string {

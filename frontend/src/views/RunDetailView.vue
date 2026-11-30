@@ -356,7 +356,7 @@ onMounted(() => void load())
                 </table>
               </div>
             </div>
-            <div v-else class="card__body"><p class="muted">本次运行暂无可视化产物。</p></div>
+            <div v-else class="card__body"><p class="muted">本次运行还没有可视化产物。</p></div>
           </section>
 
           <section v-for="section in sections" :key="section.key" class="card">

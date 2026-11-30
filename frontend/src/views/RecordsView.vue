@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import EmptyState from '../components/EmptyState.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
@@ -11,6 +10,7 @@ import { fmtTime, shortId } from '../lib/format'
 import { useToast } from '../composables/useToast'
 
 const toast = useToast()
+const router = useRouter()
 const tabs = [
   { key: 'metadata', label: '元数据' },
   { key: 'lab', label: '化验结果' },
@@ -31,6 +31,53 @@ const metadata = ref({ strain_id: '', sample_id: '', fields: '' })
 const lab = ref({ strain_id: '', category: '', test_name: '', result: '', unit: '' })
 const knowledge = ref({ title: '', identifier: '', content: '' })
 const approve = ref({ entry_id: '' })
+
+// ---- 字段白名单（/api/v1/records/schema）与就地校验 ----
+const schema = ref<{ metadata: string[]; lab_result: string[] }>({ metadata: [], lab_result: [] })
+
+const parsedFields = computed(() => {
+  const raw = metadata.value.fields
+    .split(/[,\n]/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+  return raw.map((part) => {
+    const at = part.indexOf('=')
+    const key = (at >= 0 ? part.slice(0, at) : part).trim()
+    return { raw: part, key, ok: at > 0 && key.length > 0 }
+  })
+})
+
+const allowed = computed(() => new Set(schema.value.metadata))
+const unknownFields = computed(() =>
+  parsedFields.value.filter((f) => f.ok && allowed.value.size > 0 && !allowed.value.has(f.key)),
+)
+const malformedFields = computed(() => parsedFields.value.filter((f) => !f.ok))
+const fieldProblem = computed(() => {
+  if (malformedFields.value.length) return '每行需写成 key=value'
+  if (unknownFields.value.length)
+    return `未知字段：${unknownFields.value.map((f) => f.key).join('、')}（见下方允许字段）`
+  return ''
+})
+
+function appendField(key: string) {
+  const current = metadata.value.fields.trim()
+  const sep = current && !/[,\n]\s*$/.test(current) ? ', ' : ''
+  metadata.value.fields = `${current}${sep}${key}=`
+}
+
+function goRow(event: Event, path: string) {
+  const target = event.target
+  if (target instanceof Element && target.closest('a,button,input,textarea')) return
+  void router.push(path)
+}
+
+async function loadSchema() {
+  try {
+    schema.value = await api.recordSchema()
+  } catch {
+    // 旧服务端没有 schema 接口：退化为只做 key=value 形状校验
+  }
+}
 
 async function load() {
   loading.value = true
@@ -57,6 +104,10 @@ function changeLimit(value: number) {
 }
 
 async function submit() {
+  if (active.value === 'metadata' && fieldProblem.value) {
+    error.value = fieldProblem.value
+    return
+  }
   busy.value = true
   error.value = ''
   try {
@@ -88,7 +139,10 @@ async function submit() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  void loadSchema()
+  void load()
+})
 </script>
 
 <template>
@@ -141,7 +195,22 @@ onMounted(() => void load())
                 rows="4"
                 placeholder="collection_date=2026-01-01, location=HZ"
               />
-              <p class="field__hint">每行或逗号分隔的 k=v；字段白名单由记录任务校验。</p>
+              <p class="field__hint">
+                每行或逗号分隔的 <code>k=v</code>；只接受白名单字段（点下方字段名快速插入）。
+              </p>
+              <div v-if="schema.metadata.length" class="field-chips">
+                <button
+                  v-for="key in schema.metadata"
+                  :key="key"
+                  type="button"
+                  class="chip"
+                  :class="{ 'is-active': parsedFields.some((f) => f.key === key) }"
+                  @click="appendField(key)"
+                >
+                  {{ key }}
+                </button>
+              </div>
+              <p v-if="fieldProblem" class="form-error" role="alert">{{ fieldProblem }}</p>
             </div>
           </template>
 
@@ -227,7 +296,14 @@ onMounted(() => void load())
               </tr>
             </thead>
             <tbody>
-              <tr v-for="task in tasks" :key="task.task_id">
+              <tr
+                v-for="task in tasks"
+                :key="task.task_id"
+                class="row-click"
+                tabindex="0"
+                @click="goRow($event, `/tasks/${task.task_id}`)"
+                @keydown.enter="goRow($event, `/tasks/${task.task_id}`)"
+              >
                 <td data-label="任务">
                   <RouterLink class="link-cell" :to="`/tasks/${task.task_id}`">
                     {{ shortId(task.task_id) }}
@@ -241,12 +317,15 @@ onMounted(() => void load())
             </tbody>
           </table>
         </div>
-        <EmptyState
-          v-else
-          title="还没有记录任务"
-          hint="提交一条元数据或化验结果，任务会经过同一套证据链。"
-          icon="records"
-        />
+        <div v-else class="card__body pending-empty">
+          <Icon name="inbox" :size="18" />
+          <div>
+            <strong>还没有记录任务</strong>
+            <p class="muted" style="margin: 2px 0 0">
+              提交一条元数据或化验结果，任务会经过同一套证据链。
+            </p>
+          </div>
+        </div>
         <Pager
           :offset="offset"
           :limit="limit"

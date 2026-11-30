@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from './Icon.vue'
 import ChatPlanCard from './ChatPlanCard.vue'
@@ -19,6 +19,29 @@ const taskEvents = useTaskEvents()
 const route = useRoute()
 const router = useRouter()
 const input = ref('')
+// 抽屉被拖窄（或窄屏）时，会话/后端两个下拉挤不下：收进「…」弹层
+const root = ref<HTMLElement | null>(null)
+const narrow = ref(false)
+const moreOpen = ref(false)
+let resizeObserver: ResizeObserver | null = null
+
+function measure() {
+  const w = root.value?.clientWidth ?? 0
+  narrow.value = w > 0 && w < 430
+  if (!narrow.value) moreOpen.value = false
+}
+
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && root.value) {
+    resizeObserver = new ResizeObserver(measure)
+    resizeObserver.observe(root.value)
+  }
+  measure()
+})
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
 const feed = ref<HTMLElement | null>(null)
 const pinnedBottom = ref(true)
 
@@ -128,10 +151,14 @@ function backendLabel(id: string): string {
 </script>
 
 <template>
-  <div class="ws" :class="`ws--${mode}`">
+  <div ref="root" class="ws" :class="`ws--${mode}`">
     <div class="ws__bar">
+      <span v-if="mode === 'drawer'" class="ws__title">
+        <Icon name="message-square" :size="14" />
+        <span>AI 助手</span>
+      </span>
       <select
-        v-if="mode === 'drawer' && chat.sessions.value.length"
+        v-if="mode === 'drawer' && chat.sessions.value.length && !narrow"
         class="input ws__sessions"
         :value="chat.activeSessionId.value"
         title="切换会话"
@@ -144,7 +171,7 @@ function backendLabel(id: string): string {
         </option>
       </select>
       <select
-        v-if="backends.length"
+        v-if="backends.length && !narrow"
         class="input ws__backend"
         :value="chat.selectedBackendId.value"
         title="对话后端"
@@ -157,6 +184,60 @@ function backendLabel(id: string): string {
       <span v-if="chat.runtimeMeta.value?.endpoint" class="ws__runtime mono" title="当前端点与数据级别上限">
         {{ chat.runtimeMeta.value.endpoint }} · {{ chat.runtimeMeta.value.data_class_ceiling }}
       </span>
+      <button
+        v-if="narrow"
+        class="icon-btn ws__more-btn"
+        type="button"
+        title="会话与后端"
+        aria-label="会话与后端"
+        :aria-expanded="moreOpen"
+        @click="moreOpen = !moreOpen"
+      >
+        <Icon name="more-horizontal" />
+      </button>
+      <div v-if="narrow && moreOpen" class="ws__more" role="dialog" aria-label="会话与后端">
+        <div class="ws__more-section">
+          <div class="ws__more-label">后端</div>
+          <button
+            v-for="b in backends"
+            :key="b.id"
+            type="button"
+            class="ws__more-item"
+            :class="{ 'is-active': chat.selectedBackendId.value === b.id }"
+            :disabled="!b.available"
+            :title="b.reason || b.name"
+            @click="chat.setBackend(b.id); moreOpen = false"
+          >
+            {{ backendLabel(b.id) }}
+          </button>
+        </div>
+        <div v-if="mode === 'drawer' && chat.sessions.value.length" class="ws__more-section">
+          <div class="ws__more-label">会话</div>
+          <button
+            type="button"
+            class="ws__more-item"
+            :class="{ 'is-active': !chat.activeSessionId.value }"
+            @click="chat.newSession(); moreOpen = false"
+          >
+            新对话
+          </button>
+          <button
+            v-for="s in chat.sessions.value"
+            :key="s.session_id"
+            type="button"
+            class="ws__more-item"
+            :class="{ 'is-active': chat.activeSessionId.value === s.session_id }"
+            :title="s.title || '未命名会话'"
+            @click="chat.selectSession(s.session_id); moreOpen = false"
+          >
+            {{ s.title || '未命名会话' }}
+          </button>
+        </div>
+        <div v-if="chat.runtimeMeta.value?.endpoint" class="ws__more-meta mono">
+          {{ chat.runtimeMeta.value.endpoint }} · {{ chat.runtimeMeta.value.data_class_ceiling }}
+        </div>
+      </div>
+
       <span class="ws__spacer" />
       <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="chat.newSession()">
         <Icon name="plus" />
@@ -182,10 +263,32 @@ function backendLabel(id: string): string {
       </button>
     </div>
 
-    <div ref="feed" class="ws__feed" @scroll="onScroll">
+    <div
+      ref="feed"
+      class="ws__feed"
+      role="log"
+      aria-live="polite"
+      :aria-busy="chat.streaming.value ? 'true' : 'false'"
+      aria-label="对话记录"
+      @scroll="onScroll"
+    >
       <div v-if="!chat.messages.value.length" class="ws__empty">
         <Icon name="message-square" :size="28" />
-        <p class="muted">bacmap 内置助手：问数据、查任务、规划分析。</p>
+        <p class="ws__empty-title">bacmap 内置助手</p>
+        <p class="muted ws__empty-sub">问数据、查任务、规划分析——结果直接引用样本/任务/计划标识。</p>
+        <ul class="ws__limits">
+          <li>
+            <Icon name="shield" :size="12" />
+            <span>只读工具：写操作仍需你在控制台确认（计划不会自动执行）</span>
+          </li>
+          <li v-if="chat.runtimeMeta.value?.endpoint">
+            <Icon name="server" :size="12" />
+            <span class="mono">
+              端点 {{ chat.runtimeMeta.value.endpoint }} · 数据上限
+              {{ chat.runtimeMeta.value.data_class_ceiling || 'D1' }}
+            </span>
+          </li>
+        </ul>
         <div class="ws__starters">
           <button
             v-for="s in starters"
@@ -278,6 +381,7 @@ function backendLabel(id: string): string {
           v-model="input"
           class="input ws__input"
           rows="2"
+          aria-label="消息输入框"
           placeholder="输入消息，Enter 发送，Shift+Enter 换行"
           @keydown.enter="onEnter"
         />
@@ -315,19 +419,102 @@ function backendLabel(id: string): string {
   color: var(--text-1);
 }
 .ws__bar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
+  min-height: 44px;
   border-bottom: 1px solid var(--border);
 }
+.ws__more-btn[aria-expanded='true'] {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+.ws__more {
+  position: absolute;
+  top: calc(100% - 4px);
+  right: var(--sp-3);
+  z-index: 20;
+  display: grid;
+  gap: 8px;
+  width: min(260px, calc(100% - 24px));
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+}
+.ws__more-section {
+  display: grid;
+  gap: 2px;
+}
+.ws__more-label {
+  padding: 2px 4px;
+  color: var(--text-4);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.ws__more-item {
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws__more-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+.ws__more-item.is-active {
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+.ws__more-item:disabled {
+  color: var(--text-4);
+  cursor: not-allowed;
+}
+.ws__more-meta {
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.ws__title {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-label);
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+.ws__title svg {
+  color: var(--accent);
+}
 .ws__backend {
-  max-width: 180px;
+  max-width: 150px;
+  min-width: 0;
+  flex: 0 1 auto;
   font-size: var(--fs-caption);
   padding: 2px var(--sp-2);
 }
 .ws__sessions {
-  max-width: 150px;
+  max-width: 120px;
+  min-width: 0;
+  flex: 0 1 auto;
   font-size: var(--fs-caption);
   padding: 2px var(--sp-2);
 }
@@ -358,6 +545,42 @@ function backendLabel(id: string): string {
   flex-direction: column;
   align-items: center;
   gap: var(--sp-2);
+  max-width: 340px;
+}
+.ws__empty-title {
+  margin: 0;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.ws__empty-sub {
+  margin: 0;
+  line-height: 1.6;
+}
+.ws__limits {
+  list-style: none;
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  text-align: left;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-ctl);
+  background: var(--surface-soft);
+  font-size: var(--fs-caption);
+}
+.ws__limits li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  line-height: 1.5;
+}
+.ws__limits svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-3);
 }
 .ws__starters {
   display: flex;

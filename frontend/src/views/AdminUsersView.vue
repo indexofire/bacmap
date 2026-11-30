@@ -135,7 +135,7 @@ onMounted(() => void load())
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -231,10 +231,10 @@ onMounted(() => void load())
               <td data-label="创建时间">{{ row.created_at.slice(0, 10) }}</td>
               <td data-label="操作">
                 <div class="inline-actions">
-                  <button class="btn btn--ghost" type="button" @click="resetPassword(row)">
+                  <button class="btn btn--ghost" type="button" @click="resetPassword(row)"><Icon name="lock" />
                     重置密码
                   </button>
-                  <button class="btn btn--ghost" type="button" @click="openTokens(row)">
+                  <button class="btn btn--ghost" type="button" @click="openTokens(row)"><Icon name="key" />
                     令牌
                   </button>
                   <button class="btn btn--ghost" type="button" @click="toggleDisabled(row)">
@@ -246,20 +246,20 @@ onMounted(() => void load())
           </tbody>
         </table>
       </div>
-      <EmptyState v-else title="暂无用户" hint="用上方表单创建第一个业务用户。" icon="shield" />
+      <EmptyState v-else title="还没有用户" hint="用上方表单创建第一个用户；角色决定能做什么（admin / analyst / user）。" icon="shield" />
     </section>
 
     <section v-if="selected" class="card card--pad" style="margin-top: 16px">
       <div class="card__head">
         <h2 class="card__title">{{ selected.username }} 的 API 令牌</h2>
-        <button class="btn btn--ghost" type="button" @click="selected = null">关闭</button>
+        <button class="btn btn--ghost" type="button" @click="selected = null"><Icon name="x" />关闭</button>
       </div>
       <div v-if="newToken" class="form-error" style="margin-bottom: 12px">
         新令牌只显示一次：<code class="mono">{{ newToken }}</code>
       </div>
       <form class="inline-actions" @submit.prevent="createToken">
         <input v-model="tokenName" class="input" placeholder="令牌用途，如 cli-laptop" />
-        <button class="btn btn--primary" type="submit">创建令牌</button>
+        <button class="btn btn--primary" type="submit"><Icon name="plus" />创建令牌</button>
       </form>
       <ul v-if="tokens.length" style="margin-top: 12px">
         <li v-for="token in tokens" :key="String(token.id)">
@@ -271,12 +271,12 @@ onMounted(() => void load())
             class="btn btn--ghost"
             type="button"
             @click="revokeToken(String(token.id))"
-          >
+          ><Icon name="ban" />
             吊销
           </button>
         </li>
       </ul>
-      <p v-else class="card__hint">暂无令牌。</p>
+      <p v-else class="card__hint">还没有令牌。</p>
     </section>
   </div>
 </template>

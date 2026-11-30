@@ -79,6 +79,7 @@ function pageContextFromRoute(
 }
 
 async function init(cap?: ChatCapabilities) {
+  const startedAt = performance.now()
   if (cap) config.value = cap
   if (!config.value) {
     try {
@@ -98,6 +99,8 @@ async function init(cap?: ChatCapabilities) {
   if (initialized) return
   initialized = true
   await refreshSessions()
+  // 冷启动可见性（v1.10.63）：首开会话页曾出现数十秒空白，留一条可复现的耗时读数。
+  console.debug(`[bacmap] chat init ${Math.round(performance.now() - startedAt)} ms`)
 }
 
 async function refreshSessions() {

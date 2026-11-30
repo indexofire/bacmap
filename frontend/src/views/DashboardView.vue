@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import type { ECharts } from 'echarts/core'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -12,6 +12,7 @@ import { mountChart } from '../lib/echarts'
 import { useTheme } from '../composables/useTheme'
 
 const { resolved: resolvedTheme } = useTheme()
+const router = useRouter()
 
 const tasks = ref<TaskRow[]>([])
 const overview = ref<Overview | null>(null)
@@ -154,6 +155,64 @@ const trend = computed(() => {
   }
   return days
 })
+
+// 任务 KPI 与数据库概览同构：可点击进入对应筛选结果（此前只有数据库卡片可点）。
+const taskKpis = computed(() => [
+  {
+    key: 'total',
+    label: '总任务',
+    value: total.value,
+    foot: statsAvailable.value ? '统计库全部任务记录' : '最近 200 条任务记录',
+    icon: 'tasks',
+    tone: '',
+    to: { path: '/tasks' },
+  },
+  {
+    key: 'running',
+    label: '运行中',
+    value: stateCount('running'),
+    foot: '正在执行的分析管线',
+    icon: 'runs',
+    tone: 'kpi--running',
+    to: { path: '/tasks', query: { state: 'running' } },
+  },
+  {
+    key: 'awaiting',
+    label: '待审批',
+    value: awaitingCount.value,
+    foot: '等待人工签名的门',
+    icon: 'clock',
+    tone: 'kpi--await',
+    to: { path: '/tasks', query: { state: 'awaiting_approval' } },
+  },
+  {
+    key: 'succeeded',
+    label: '已完成',
+    value: stateCount('succeeded'),
+    foot: '成功结束的任务',
+    icon: 'check-circle',
+    tone: 'kpi--ok',
+    to: { path: '/tasks', query: { state: 'succeeded' } },
+  },
+  {
+    key: 'failed',
+    label: '已失败',
+    value: stateCount('failed'),
+    foot: '执行失败的任务',
+    icon: 'alert-triangle',
+    tone: 'kpi--fail',
+    to: { path: '/tasks', query: { state: 'failed' } },
+  },
+  {
+    key: 'cancelled',
+    label: '已取消',
+    value: stateCount('cancelled'),
+    foot: '人工取消的任务',
+    icon: 'ban',
+    tone: 'kpi--cancel',
+    to: { path: '/tasks', query: { state: 'cancelled' } },
+  },
+])
 
 const dbKpis = computed(() => {
   const s = stats.value
@@ -302,7 +361,7 @@ const statusOption = computed(() => ({
         type: 'text',
         left: 'center',
         top: 'middle',
-        style: { text: '暂无任务', fill: chartPalette.value.muted, fontSize: 12 },
+        style: { text: '还没有任务', fill: chartPalette.value.muted, fontSize: 12 },
       },
   series: [
     {
@@ -403,6 +462,12 @@ function maxCount(rows: CountItem[]): number {
   return Math.max(1, ...rows.map((row) => row.count))
 }
 
+function goRow(event: Event, path: string) {
+  const target = event.target
+  if (target instanceof Element && target.closest('a,button')) return
+  void router.push(path)
+}
+
 onMounted(() => {
   void load()
   window.addEventListener('resize', resize)
@@ -485,7 +550,7 @@ watch([statusItems, trend, resolvedTheme], () => {
       <section class="section">
         <div class="section__head">
           <h2 class="section__title">数据库概览</h2>
-          <span class="section__hint">点击卡片进入对应页面 · GOM · 菌株索引 · 研究 · 知识库</span>
+          <span class="section__hint">GOM · 菌株索引 · 研究 · 知识库</span>
         </div>
         <div class="kpi-grid kpi-grid--db">
           <RouterLink v-for="item in dbKpis" :key="item.label" :to="item.to" class="kpi kpi--link">
@@ -505,38 +570,14 @@ watch([statusItems, trend, resolvedTheme], () => {
           <span class="section__hint">{{ statsAvailable ? '全部任务（统计库）' : '最近 200 条' }}</span>
         </div>
         <div class="kpi-grid kpi-grid--tasks">
-          <div class="kpi">
-            <div class="kpi__label"><Icon name="tasks" /> 总任务</div>
-            <div class="kpi__value">{{ total }}</div>
+          <RouterLink v-for="item in taskKpis" :key="item.key" :to="item.to" class="kpi kpi--link" :class="item.tone">
+            <div class="kpi__label"><Icon :name="item.icon" /> {{ item.label }}</div>
+            <div class="kpi__value">{{ item.value }}</div>
             <div class="kpi__foot">
-              {{ statsAvailable ? '统计库全部任务记录' : '最近 200 条任务记录' }}
+              {{ item.foot }}
+              <Icon name="arrow-right" class="kpi__go" />
             </div>
-          </div>
-          <div class="kpi kpi--running">
-            <div class="kpi__label"><Icon name="runs" /> 运行中</div>
-            <div class="kpi__value">{{ stateCount('running') }}</div>
-            <div class="kpi__foot">正在执行的分析管线</div>
-          </div>
-          <div class="kpi kpi--await">
-            <div class="kpi__label"><Icon name="clock" /> 待审批</div>
-            <div class="kpi__value">{{ awaitingCount }}</div>
-            <div class="kpi__foot">等待人工签名的门</div>
-          </div>
-          <div class="kpi kpi--ok">
-            <div class="kpi__label"><Icon name="check-circle" /> 已完成</div>
-            <div class="kpi__value">{{ stateCount('succeeded') }}</div>
-            <div class="kpi__foot">成功结束的任务</div>
-          </div>
-          <div class="kpi kpi--fail">
-            <div class="kpi__label"><Icon name="alert-triangle" /> 已失败</div>
-            <div class="kpi__value">{{ stateCount('failed') }}</div>
-            <div class="kpi__foot">执行失败的任务</div>
-          </div>
-          <div class="kpi kpi--cancel">
-            <div class="kpi__label"><Icon name="ban" /> 已取消</div>
-            <div class="kpi__value">{{ stateCount('cancelled') }}</div>
-            <div class="kpi__foot">人工取消的任务</div>
-          </div>
+          </RouterLink>
         </div>
       </section>
 
@@ -578,12 +619,15 @@ watch([statusItems, trend, resolvedTheme], () => {
             前往任务页
           </RouterLink>
         </div>
-        <EmptyState
-          v-else
-          title="没有待审批任务"
-          hint="curate 发布、mine 产物签字等门会在这里提醒你。"
-          icon="check-circle"
-        />
+        <div v-else class="card__body pending-empty">
+          <Icon name="check-circle" :size="18" />
+          <div>
+            <strong>没有待审批任务</strong>
+            <p class="muted" style="margin: 2px 0 0">
+              curate 发布、mine 产物签字等门会在这里提醒你。
+            </p>
+          </div>
+        </div>
       </section>
 
       <div class="dash-row">
@@ -594,7 +638,7 @@ watch([statusItems, trend, resolvedTheme], () => {
           <div v-if="tasks.length" class="card__body card__body--fill">
             <div ref="trendEl" class="chart chart--sm" role="img" aria-label="最近 7 天任务数量柱状图" />
           </div>
-          <EmptyState v-else title="暂无任务" hint="提交任务后，这里会显示最近 7 天的任务趋势。" icon="chart" />
+          <EmptyState v-else title="还没有任务" hint="提交分析任务后，这里显示最近 7 天的任务趋势。" icon="chart" />
         </section>
 
         <section class="card dash-row__panel">
@@ -605,7 +649,7 @@ watch([statusItems, trend, resolvedTheme], () => {
           <div v-if="total" class="card__body card__body--fill">
             <div ref="statusEl" class="chart chart--fill" role="img" aria-label="任务状态分布环形图" />
           </div>
-          <EmptyState v-else title="暂无任务" hint="任务状态分布会在提交第一个任务后出现。" icon="tasks" />
+          <EmptyState v-else title="还没有任务" hint="提交第一个任务后，这里显示各状态占比。" icon="tasks" />
         </section>
 
         <section class="card dash-row__panel dash-row__recent">
@@ -647,7 +691,14 @@ watch([statusItems, trend, resolvedTheme], () => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="task in recentPaged" :key="task.task_id" class="row-click">
+                <tr
+                  v-for="task in recentPaged"
+                  :key="task.task_id"
+                  class="row-click"
+                  tabindex="0"
+                  @click="goRow($event, `/tasks/${task.task_id}`)"
+                  @keydown.enter="goRow($event, `/tasks/${task.task_id}`)"
+                >
                   <td data-label="任务 ID">
                     <RouterLink class="link-cell" :to="`/tasks/${task.task_id}`">
                       {{ shortId(task.task_id) }}
@@ -713,7 +764,7 @@ watch([statusItems, trend, resolvedTheme], () => {
                   <span class="distribution__count mono">{{ row.count }}</span>
                 </div>
               </div>
-              <EmptyState v-else title="该物种暂无数据" hint="完成该物种的分析后，型别与耐药统计会出现在这里。" icon="chart" />
+              <EmptyState v-else title="该物种还没有数据" hint="完成该物种的分析后，型别与耐药统计会出现在这里。" icon="chart" />
             </section>
           </div>
         </section>
@@ -726,7 +777,7 @@ watch([statusItems, trend, resolvedTheme], () => {
           />
           <EmptyState
             v-else
-            title="暂无菌株统计"
+            title="还没有菌株统计"
             hint="完成一次分析并写入 GOM 后，物种及其 MLST、血清型与 AMR 分布会出现在这里。"
             icon="chart"
           />

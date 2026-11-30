@@ -24,6 +24,15 @@ async function remove(id: string) {
 </script>
 
 <template>
+  <div class="pagehead">
+    <div>
+      <h1 class="pagehead__title">AI 助手</h1>
+      <p class="pagehead__sub">
+        与内置助手对话查数据、看任务、起草分析计划；写操作与计划确认仍回到控制台完成。
+      </p>
+    </div>
+  </div>
+
   <div class="chat-page">
     <aside class="chat-page__side">
       <div class="chat-page__side-head">
@@ -65,11 +74,18 @@ async function remove(id: string) {
           <Icon name="trash" :size="13" />
         </button>
       </div>
-      <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">暂无会话</p>
+      <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">
+        还没有会话。点「新对话」提问，例如「查看最近的分析任务状态」。
+      </p>
     </aside>
     <main class="chat-page__main">
-      <div v-if="chat.config.value?.enabled === false" class="chat-page__off muted">
-        AI 对话未启用（chat.mode = off）。
+      <div v-if="!chat.config.value" class="chat-page__off">
+        <div class="skeleton" style="height: 220px; margin: 0 var(--sp-5)" />
+        <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
+      </div>
+      <div v-else-if="chat.config.value.enabled === false" class="chat-page__off muted">
+        AI 助手未启用：在 config.toml 配置 <code>[web.chat] mode = "builtin"</code>
+        后重启 Web 进程。
       </div>
       <ChatWorkspace v-else mode="page" />
     </main>
@@ -79,7 +95,7 @@ async function remove(id: string) {
 <style scoped>
 .chat-page {
   display: flex;
-  height: calc(100vh - var(--topbar-height) - 2 * var(--sp-5));
+  height: calc(100vh - var(--topbar-height) - 2 * var(--sp-5) - 92px);
   min-height: 420px;
   border: 1px solid var(--border);
   border-radius: var(--r-card);

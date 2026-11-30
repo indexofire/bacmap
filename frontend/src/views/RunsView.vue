@@ -119,7 +119,7 @@ onMounted(() => void load(true))
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="refreshing" @click="load()">
           <span v-if="refreshing" class="spinner" />
-          <Icon v-else name="refresh" />
+          <Icon v-else name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -154,7 +154,9 @@ onMounted(() => void load(true))
               v-for="run in runs"
               :key="run.run_id"
               class="row-click"
+              tabindex="0"
               @click="goRow($event, `/runs/${run.run_id}`)"
+              @keydown.enter="goRow($event, `/runs/${run.run_id}`)"
             >
               <td data-label="运行 ID">
                 <RouterLink class="link-cell" :to="`/runs/${run.run_id}`">

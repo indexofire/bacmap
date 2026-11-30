@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
@@ -8,6 +8,7 @@ import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
 import type { AuthStatus, IsolateRow } from '../types'
 
+const router = useRouter()
 const rows = ref<IsolateRow[]>([])
 const loading = ref(true)
 const error = ref('')
@@ -25,6 +26,12 @@ const newIsolate = ref({
 const creating = ref(false)
 const createMessage = ref('')
 let timer: ReturnType<typeof setTimeout> | undefined
+
+function goRow(event: Event, path: string) {
+  const target = event.target
+  if (target instanceof Element && target.closest('a,button')) return
+  void router.push(path)
+}
 
 async function load() {
   loading.value = true
@@ -141,7 +148,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -227,7 +234,14 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in rows" :key="row.isolate_id">
+            <tr
+              v-for="row in rows"
+              :key="row.isolate_id"
+              class="row-click"
+              tabindex="0"
+              @click="goRow($event, `/isolates/${row.isolate_id}`)"
+              @keydown.enter="goRow($event, `/isolates/${row.isolate_id}`)"
+            >
               <td data-label="菌株">
                 <RouterLink class="link-cell" :to="`/isolates/${row.isolate_id}`">
                   <code>{{ row.isolate_id }}</code>
@@ -256,10 +270,10 @@ onBeforeUnmount(() => {
 
       <EmptyState
         v-else-if="!query"
-        title="暂无菌株"
+        title="还没有菌株"
         hint="登记分析数据或导入样本关联后，菌株会出现在这里。"
       />
-      <EmptyState v-else title="没有匹配的菌株" hint="换个关键词试试。" />
+      <EmptyState v-else title="没有匹配的菌株" hint="调整关键词或筛选条件。" />
       <Pager
         :offset="offset"
         :limit="limit"

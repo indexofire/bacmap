@@ -4,8 +4,8 @@ import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
+import SpecimenDrawer from '../components/SpecimenDrawer.vue'
 import { api } from '../api'
-import { requireSucceeded, waitForTask } from '../lib/tasks'
 import type { AuthStatus, IsolateRow, SpecimenRow } from '../types'
 
 const router = useRouter()
@@ -17,18 +17,10 @@ const query = ref('')
 const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
-const assignSpecimenId = ref('')
-const selectedIsolates = ref<string[]>([])
-const assignDatasets = ref('')
-const assignMessage = ref('')
-const assigning = ref(false)
+const drawerOpen = ref(false)
 const auth = ref<AuthStatus | null>(null)
-const newSpecimen = ref({ specimen_id: '', origin: 'manual', note: '' })
-const creating = ref(false)
-const createMessage = ref('')
 let timer: ReturnType<typeof setTimeout> | undefined
 
-const unassigned = computed(() => isolates.value.filter((row) => !row.specimen_id))
 const canWrite = computed(() => {
   const value = auth.value
   if (!value || !value.enabled) return true
@@ -85,82 +77,6 @@ function changeLimit(value: number) {
   void load()
 }
 
-async function createSpecimen() {
-  const specimenId = newSpecimen.value.specimen_id.trim()
-  if (!specimenId) return
-  creating.value = true
-  createMessage.value = ''
-  error.value = ''
-  try {
-    if (canWrite.value) {
-      const result = await api.createSpecimen({
-        specimen_id: specimenId,
-        origin: newSpecimen.value.origin || 'manual',
-        note: newSpecimen.value.note,
-      })
-      requireSucceeded(await waitForTask(result.task_id))
-      createMessage.value = `样本 ${specimenId} 已创建`
-    } else if (canPropose.value) {
-      await api.proposeWetlab({
-        kind: 'specimen_create',
-        specimen_id: specimenId,
-        origin: newSpecimen.value.origin || 'manual',
-        note: newSpecimen.value.note,
-      })
-      createMessage.value = `已提交新建样本提案：${specimenId}，等待审核`
-    } else {
-      throw new Error('当前角色无提交权限')
-    }
-    newSpecimen.value = { specimen_id: '', origin: 'manual', note: '' }
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '创建样本失败'
-  } finally {
-    creating.value = false
-  }
-}
-
-async function assign() {
-  const specimenId = assignSpecimenId.value.trim()
-  const datasets = assignDatasets.value
-    .split(/[,\s]+/)
-    .map((value) => value.trim())
-    .filter(Boolean)
-  if (!specimenId || (!selectedIsolates.value.length && !datasets.length)) return
-  assigning.value = true
-  assignMessage.value = ''
-  error.value = ''
-  try {
-    if (canWrite.value) {
-      const result = await api.assignSpecimen({
-        specimen_id: specimenId,
-        isolates: selectedIsolates.value,
-        datasets,
-      })
-      assignMessage.value =
-        `已关联 ${result.updated} 行` +
-        (result.missing.length ? `；未找到：${result.missing.join(', ')}` : '')
-    } else if (canPropose.value) {
-      await api.proposeWetlab({
-        kind: 'specimen_assign',
-        specimen_id: specimenId,
-        isolates: selectedIsolates.value,
-        datasets,
-      })
-      assignMessage.value = '已提交关联提案，等待审核'
-    } else {
-      throw new Error('当前角色无提交权限')
-    }
-    selectedIsolates.value = []
-    assignDatasets.value = ''
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '关联失败'
-  } finally {
-    assigning.value = false
-  }
-}
-
 function displaySpecies(value?: string): string {
   return String(value ?? '').replaceAll('_', ' ') || '—'
 }
@@ -195,111 +111,17 @@ onBeforeUnmount(() => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
+        </button>
+        <button v-if="canEdit" class="btn btn--primary" type="button" @click="drawerOpen = true">
+          <Icon name="plus" />
+          新建 / 关联
         </button>
       </div>
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-
-    <section v-if="canEdit" class="card card--pad" style="margin-bottom: 16px">
-      <div class="card__head">
-        <h2 class="card__title">新建样本</h2>
-        <span class="card__hint">样本编号由实验室提供；创建后可在详情页补充湿实验信息</span>
-      </div>
-      <form class="form" @submit.prevent="createSpecimen">
-        <div class="meta-grid">
-          <div class="field">
-            <label class="field__label" for="new-specimen-id">样本编号</label>
-            <input
-              id="new-specimen-id"
-              v-model="newSpecimen.specimen_id"
-              class="input input--mono"
-              placeholder="A03-SN-002"
-              required
-            />
-          </div>
-          <div class="field">
-            <label class="field__label" for="new-specimen-origin">来源</label>
-            <input id="new-specimen-origin" v-model="newSpecimen.origin" class="input" placeholder="manual" />
-          </div>
-        </div>
-        <div class="field">
-          <label class="field__label" for="new-specimen-note">备注（可选）</label>
-          <input id="new-specimen-note" v-model="newSpecimen.note" class="input" />
-        </div>
-        <div class="form__actions">
-          <button class="btn btn--primary" type="submit" :disabled="creating || !newSpecimen.specimen_id.trim()">
-            <span v-if="creating" class="spinner" />
-            <Icon v-else name="plus" />
-            {{ canWrite ? '创建样本' : '提交新建提案' }}
-          </button>
-          <span v-if="createMessage" class="card__hint">{{ createMessage }}</span>
-        </div>
-      </form>
-    </section>
-
-    <section v-if="canEdit" class="card card--pad" style="margin-bottom: 16px">
-      <div class="card__head">
-        <h2 class="card__title">关联数据到样本</h2>
-        <span class="card__hint">样本编号由实验室提供；菌株/测序数据可后补关联</span>
-      </div>
-      <form class="form" @submit.prevent="assign">
-        <div class="meta-grid">
-          <div class="field">
-            <label class="field__label" for="specimen-id">样本编号</label>
-            <input
-              id="specimen-id"
-              v-model="assignSpecimenId"
-              class="input input--mono"
-              placeholder="A03-SN-001"
-            />
-          </div>
-          <div class="field">
-            <label class="field__label" for="specimen-datasets">测序数据（可选）</label>
-            <input
-              id="specimen-datasets"
-              v-model="assignDatasets"
-              class="input input--mono"
-              placeholder="逗号分隔，如 26SAL0501, 26SAL0501__ont"
-            />
-          </div>
-        </div>
-        <div v-if="unassigned.length" class="field">
-          <label class="field__label">未关联菌株（可多选）</label>
-          <div class="inline-actions" style="flex-wrap: wrap; gap: 8px">
-            <label
-              v-for="row in unassigned"
-              :key="row.isolate_id"
-              class="chip"
-              :class="{ 'is-active': selectedIsolates.includes(row.isolate_id) }"
-            >
-              <input
-                v-model="selectedIsolates"
-                type="checkbox"
-                :value="row.isolate_id"
-                style="margin-right: 6px"
-              />
-              {{ row.isolate_id }}
-            </label>
-          </div>
-        </div>
-        <p v-else class="card__hint">没有待关联的菌株；可在“测序数据”栏手动指定。</p>
-        <div class="form__actions">
-          <button
-            class="btn btn--primary"
-            type="submit"
-            :disabled="assigning || !assignSpecimenId.trim()"
-          >
-            <span v-if="assigning" class="spinner" />
-            <Icon v-else name="check" />
-            {{ canWrite ? '关联' : '提交关联提案' }}
-          </button>
-          <span v-if="assignMessage" class="card__hint">{{ assignMessage }}</span>
-        </div>
-      </form>
-    </section>
 
     <section class="card">
       <div class="filters">
@@ -331,7 +153,9 @@ onBeforeUnmount(() => {
               v-for="row in rows"
               :key="row.specimen_id"
               class="row-click"
+              tabindex="0"
               @click="goRow($event, `/specimens/${row.specimen_id}`)"
+              @keydown.enter="goRow($event, `/specimens/${row.specimen_id}`)"
             >
               <td data-label="样本">
                 <RouterLink class="link-cell" :to="`/specimens/${row.specimen_id}`">
@@ -351,10 +175,10 @@ onBeforeUnmount(() => {
 
       <EmptyState
         v-else-if="!query"
-        title="暂无样本"
+        title="还没有样本"
         hint="登记分析数据后，样本会自动出现在这里（旧数据迁移为影子样本）。"
       />
-      <EmptyState v-else title="没有匹配的样本" hint="换个关键词试试。" />
+      <EmptyState v-else title="没有匹配的样本" hint="调整关键词或筛选条件。" />
       <Pager
         :offset="offset"
         :limit="limit"
@@ -364,5 +188,14 @@ onBeforeUnmount(() => {
         @update:limit="changeLimit"
       />
     </section>
+
+    <SpecimenDrawer
+      :open="drawerOpen"
+      :isolates="isolates"
+      :can-write="canWrite"
+      :can-propose="canPropose"
+      @close="drawerOpen = false"
+      @done="load()"
+    />
   </div>
 </template>

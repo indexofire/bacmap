@@ -22,10 +22,33 @@ const actionError = ref('')
 const submitting = ref(false)
 
 const confirmer = ref('')
-const hashInput = ref('')
 const rejectReason = ref('')
+const reviewed = ref(false)
+const rejectOpen = ref(false)
+const rejectField = ref<HTMLInputElement>()
 
 const hashPrefix = computed(() => plan.value?.plan_hash.slice(0, 12) ?? '')
+
+const TASK_LABELS: Record<string, string> = {
+  analyze: '分析',
+  reanalyze: '重分析',
+  curate: '本地库构建',
+  mine: '挖掘',
+  write: '写作',
+  research: '研究',
+}
+/** 标题用人话意图：`重分析 · 24 个样本`（与计划列表同一套说法）。 */
+const planIntent = computed(() => {
+  const record = plan.value
+  if (!record) return ''
+  return record.tasks
+    .map((task) => {
+      const label = TASK_LABELS[task.task_type] ?? task.task_type
+      const samples = Array.isArray(task.samples) ? task.samples.length : 0
+      return samples ? `${label} · ${samples} 个样本` : label
+    })
+    .join(' + ')
+})
 
 type ParamKind = 'text' | 'mono' | 'code' | 'samples' | 'run' | 'list' | 'nested'
 
@@ -186,18 +209,13 @@ async function load() {
   }
 }
 
-function useCurrentHash() {
-  hashInput.value = hashPrefix.value
-}
-
 async function confirmPlan() {
   if (!plan.value) return
-  if (!confirmer.value.trim()) {
-    actionError.value = '确认人不能为空'
-    return
-  }
-  if (hashInput.value.trim().length < 12) {
-    actionError.value = '请输入计划哈希前 12 位以确认版本'
+  // 走查（v1.10.63）：原先要求手抄哈希前 12 位，旁边还有「填入当前」一键——
+  // 纯仪式性摩擦，既不提升安全又制造挫败感。改为显式勾选「我已核对」+
+  // 服务端仍校验 plan_hash（客户端始终发送当前版本哈希）。
+  if (!reviewed.value) {
+    actionError.value = '请先勾选「我已核对参数与哈希」'
     return
   }
   submitting.value = true
@@ -205,7 +223,7 @@ async function confirmPlan() {
   try {
     plan.value = await api.confirmPlan(plan.value.plan_id, {
       version: plan.value.version,
-      plan_hash: hashInput.value.trim().toLowerCase(),
+      plan_hash: plan.value.plan_hash,
       confirmer: confirmer.value.trim(),
     })
     toast.ok('计划已确认并提交')
@@ -217,13 +235,18 @@ async function confirmPlan() {
   }
 }
 
+function openReject() {
+  actionError.value = ''
+  rejectOpen.value = true
+  requestAnimationFrame(() => rejectField.value?.focus())
+}
+
 async function rejectPlan() {
   if (!plan.value) return
   if (!rejectReason.value.trim()) {
     actionError.value = '拒绝理由不能为空'
     return
   }
-  if (!window.confirm('拒绝后该计划版本不会执行。确定拒绝？')) return
   submitting.value = true
   actionError.value = ''
   try {
@@ -231,6 +254,7 @@ async function rejectPlan() {
       version: plan.value.version,
       reason: rejectReason.value.trim(),
     })
+    rejectOpen.value = false
     toast.ok('计划已拒绝')
     await load()
   } catch (err) {
@@ -240,7 +264,15 @@ async function rejectPlan() {
   }
 }
 
-onMounted(() => void load())
+onMounted(async () => {
+  try {
+    const status = await api.authStatus()
+    confirmer.value = status.username || status.operator || ''
+  } catch {
+    // 旧服务端无 /auth/status：保留空值，由用户填写。
+  }
+  await load()
+})
 </script>
 
 <template>
@@ -253,19 +285,22 @@ onMounted(() => void load())
             返回计划
           </RouterLink>
         </div>
-        <h1 class="pagehead__title">
-          <span class="inline-actions" style="gap: 10px">
-            <span class="mono" :title="plan?.plan_id ?? ''">
-              {{ plan ? shortId(plan.plan_id, 16) : '计划详情' }}
-            </span>
-            <CopyButton v-if="plan" :value="plan.plan_id" label="计划 ID" />
-          </span>
+        <h1 class="pagehead__title inline-actions" style="gap: 10px">
+          {{ plan ? planIntent : '计划详情' }}
+          <PlanBadge v-if="plan" :state="plan.state" />
+          <span v-if="plan" class="mono pagehead__version">v{{ plan.version }}</span>
         </h1>
-        <p class="pagehead__sub">计划详情 · 确认只对当前版本与哈希生效；修订后需要重新确认。</p>
+        <p class="pagehead__sub inline-actions" style="gap: 8px">
+          <span class="mono" :title="plan?.plan_id ?? ''">
+            {{ plan ? shortId(plan.plan_id, 22) : '' }}
+          </span>
+          <CopyButton v-if="plan" :value="plan.plan_id" label="计划 ID" />
+          <span v-if="plan" class="muted">· {{ plan.created_by }}</span>
+        </p>
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -427,7 +462,7 @@ onMounted(() => void load())
               </div>
             </div>
             <div v-else class="empty" style="padding: 32px">
-              <p class="empty__hint">暂无事件。</p>
+              <p class="empty__hint">还没有事件。</p>
             </div>
           </section>
         </div>
@@ -474,52 +509,43 @@ onMounted(() => void load())
             style="border-top: 2px solid var(--st-await-dot)"
           >
             <h2 class="card__title">确认计划</h2>
-            <p class="card__hint" style="margin: 4px 0 16px">
-              核对参数与哈希后确认。确认事实由服务端记录，外部 Harness 不能代替。
+            <p class="card__hint" style="margin: 4px 0 14px">
+              确认事实由服务端记录，外部 Harness 不能代替。确认后该版本立即进入任务队列。
             </p>
+
+            <dl class="statuslist" style="margin-bottom: 14px">
+              <div class="statuslist__row">
+                <dt>计划版本</dt>
+                <dd class="mono">v{{ plan.version }}</dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>计划哈希</dt>
+                <dd class="inline-actions" style="gap: 6px">
+                  <code class="mono" :title="plan.plan_hash">{{ hashPrefix }}…</code>
+                  <CopyButton :value="plan.plan_hash" label="完整哈希" />
+                </dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>确认人</dt>
+                <dd>{{ confirmer || '（当前登录身份）' }}</dd>
+              </div>
+            </dl>
+
             <form class="form" @submit.prevent="confirmPlan">
-              <div class="field">
-                <label class="field__label" for="confirmer">确认人</label>
-                <input id="confirmer" v-model="confirmer" class="input" required autocomplete="off" />
-              </div>
-              <div class="field">
-                <label class="field__label" for="hash">
-                  哈希前 12 位
-                  <button type="button" class="btn btn--ghost btn--sm" style="margin-left: auto" @click="useCurrentHash">
-                    填入当前
-                  </button>
-                </label>
-                <input
-                  id="hash"
-                  v-model="hashInput"
-                  class="input input--mono"
-                  :placeholder="hashPrefix"
-                  required
-                  autocomplete="off"
-                />
-                <p class="field__hint">当前版本：{{ hashPrefix }}…</p>
-              </div>
+              <label class="checkline">
+                <input v-model="reviewed" type="checkbox" />
+                <span>我已核对上方参数与计划哈希，确认按此版本执行</span>
+              </label>
               <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
               <div class="form__actions">
-                <button class="btn btn--primary" type="submit" :disabled="submitting">
+                <button class="btn btn--primary" type="submit" :disabled="submitting || !reviewed">
                   <span v-if="submitting" class="spinner" />
                   <Icon v-else name="check" />
                   确认并提交
                 </button>
-              </div>
-            </form>
-
-            <div class="divider" style="margin: 20px 0" />
-
-            <form class="form" @submit.prevent="rejectPlan">
-              <div class="field">
-                <label class="field__label" for="reason">拒绝理由</label>
-                <input id="reason" v-model="rejectReason" class="input" required autocomplete="off" />
-              </div>
-              <div class="form__actions">
-                <button class="btn btn--danger" type="submit" :disabled="submitting">
+                <button class="btn btn--ghost" type="button" :disabled="submitting" @click="openReject">
                   <Icon name="ban" />
-                  拒绝计划
+                  拒绝…
                 </button>
               </div>
             </form>
@@ -527,5 +553,41 @@ onMounted(() => void load())
         </div>
       </div>
     </template>
+
+    <Teleport to="body">
+      <template v-if="rejectOpen">
+        <div class="overlay" @click="!submitting && (rejectOpen = false)" />
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reject-title">
+          <h2 id="reject-title" class="modal__title">拒绝计划 v{{ plan?.version }}</h2>
+          <p class="card__hint" style="margin: 4px 0 14px">
+            拒绝后该版本不会执行；请写明理由，它会随事件记录留档。
+          </p>
+          <form class="form" @submit.prevent="rejectPlan">
+            <div class="field">
+              <label class="field__label" for="reason">拒绝理由</label>
+              <input
+                id="reason"
+                ref="rejectField"
+                v-model="rejectReason"
+                class="input"
+                required
+                autocomplete="off"
+              />
+            </div>
+            <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
+            <div class="form__actions">
+              <button class="btn btn--ghost" type="button" :disabled="submitting" @click="rejectOpen = false"><Icon name="x" />
+                取消
+              </button>
+              <button class="btn btn--danger" type="submit" :disabled="submitting || !rejectReason.trim()">
+                <span v-if="submitting" class="spinner" />
+                <Icon v-else name="ban" />
+                确认拒绝
+              </button>
+            </div>
+          </form>
+        </div>
+      </template>
+    </Teleport>
   </div>
 </template>

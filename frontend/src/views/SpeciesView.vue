@@ -56,7 +56,7 @@ onMounted(() => void load())
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -118,11 +118,11 @@ onMounted(() => void load())
 
       <EmptyState
         v-else-if="!items.length"
-        title="暂无物种数据"
+        title="还没有物种数据"
         hint="完成分析并写入索引后，物种会出现在这里。"
         icon="chart"
       />
-      <EmptyState v-else title="没有匹配的物种" hint="换个关键词试试。" icon="search" />
+      <EmptyState v-else title="没有匹配的物种" hint="调整关键词或筛选条件。" icon="search" />
     </section>
   </div>
 </template>

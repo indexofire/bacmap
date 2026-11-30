@@ -290,7 +290,7 @@ onMounted(async () => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
         <button
@@ -394,7 +394,7 @@ onMounted(async () => {
                     type="button"
                     :disabled="savingMeta"
                     @click="editingMeta = false"
-                  >
+                  ><Icon name="x" />
                     取消
                   </button>
                   <button
@@ -402,7 +402,7 @@ onMounted(async () => {
                     type="button"
                     :disabled="savingMeta"
                     @click="deleteMetadata"
-                  >
+                  ><Icon name="trash" />
                     删除全部
                   </button>
                 </div>
@@ -465,10 +465,10 @@ onMounted(async () => {
                       <td data-label="日期">{{ lab.tested_date || '—' }}</td>
                       <td v-if="canEdit" data-label="操作">
                         <div class="inline-actions">
-                          <button class="btn btn--ghost btn--sm" type="button" @click="editLab(lab)">
+                          <button class="btn btn--ghost btn--sm" type="button" @click="editLab(lab)"><Icon name="edit" :size="13" />
                             编辑
                           </button>
-                          <button class="btn btn--danger btn--sm" type="button" @click="removeLab(lab)">
+                          <button class="btn btn--danger btn--sm" type="button" @click="removeLab(lab)"><Icon name="trash" :size="13" />
                             删除
                           </button>
                         </div>
@@ -519,7 +519,7 @@ onMounted(async () => {
                             class="btn btn--ghost btn--sm"
                             type="button"
                             @click="editLibrary(lib)"
-                          >
+                          ><Icon name="edit" :size="13" />
                             编辑元数据
                           </button>
                           <button
@@ -527,7 +527,7 @@ onMounted(async () => {
                             class="btn btn--danger btn--sm"
                             type="button"
                             @click="deleteLibrary(lib)"
-                          >
+                          ><Icon name="trash" :size="13" />
                             删除元数据
                           </button>
                         </div>
@@ -544,7 +544,7 @@ onMounted(async () => {
               >
                 <div class="card__head">
                   <h3 class="card__title">编辑 {{ libraryEditing }} 的测序元数据</h3>
-                  <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''">
+                  <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''"><Icon name="x" :size="13" />
                     关闭
                   </button>
                 </div>
@@ -593,10 +593,10 @@ onMounted(async () => {
                     </tbody>
                   </table>
                 </div>
-                <p v-else class="muted">该菌株暂无登记测序数据。</p>
+                <p v-else class="muted">该菌株还没有登记测序数据。</p>
               </div>
             </div>
-            <EmptyState v-else title="该样本暂无菌株" hint="样本级测序（mNGS/tNGS）将在后续版本接入。" />
+            <EmptyState v-else title="该样本还没有关联菌株" hint="样本级测序（mNGS/tNGS）将在后续版本接入。" />
           </section>
         </div>
       </div>

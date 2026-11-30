@@ -6,6 +6,7 @@ import Icon from '../components/Icon.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { AuthStatus, ImportJob, MappingAdvice } from '../types'
+import { fmtBytes, shortId } from '../lib/format'
 
 const jobs = ref<ImportJob[]>([])
 const loading = ref(true)
@@ -13,6 +14,32 @@ const uploading = ref(false)
 const error = ref('')
 const message = ref('')
 const file = ref<File | null>(null)
+const dragOver = ref(false)
+
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+function acceptFile(next: File | null | undefined) {
+  if (!next) return
+  if (next.size > MAX_UPLOAD_BYTES) {
+    error.value = `文件过大（${fmtBytes(next.size)}），上限 20 MB`
+    return
+  }
+  error.value = ''
+  file.value = next
+}
+
+function onPick(event: Event) {
+  acceptFile((event.target as HTMLInputElement).files?.[0])
+}
+
+function onDrop(event: DragEvent) {
+  dragOver.value = false
+  acceptFile(event.dataTransfer?.files?.[0])
+}
+
+function clearFile() {
+  file.value = null
+}
 const specimenSheet = ref('')
 const isolateSheet = ref('')
 const librarySheet = ref('')
@@ -207,7 +234,7 @@ onMounted(async () => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -224,14 +251,36 @@ onMounted(async () => {
       <form class="form" @submit.prevent="upload">
         <div class="field">
           <label class="field__label" for="import-file">文件</label>
-          <input
-            id="import-file"
-            class="input"
-            type="file"
-            accept=".xlsx,.xlsm,.csv,.tsv,.txt"
-            @change="file = ($event.target as HTMLInputElement).files?.[0] ?? null"
-          />
-          <p class="field__hint">最大 20 MB；不建议上传含宏的 xlsm。</p>
+          <label
+            class="dropzone"
+            :class="{ 'dropzone--over': dragOver, 'dropzone--filled': !!file }"
+            @dragover.prevent="dragOver = true"
+            @dragleave.prevent="dragOver = false"
+            @drop.prevent="onDrop"
+          >
+            <input
+              id="import-file"
+              class="dropzone__input"
+              type="file"
+              accept=".xlsx,.xlsm,.csv,.tsv,.txt"
+              @change="onPick"
+            />
+            <template v-if="file">
+              <Icon name="file-text" :size="20" />
+              <span class="dropzone__main mono">{{ file.name }}</span>
+              <span class="dropzone__meta">{{ fmtBytes(file.size) }}</span>
+              <button class="btn btn--ghost btn--sm" type="button" @click.prevent="clearFile">
+                <Icon name="x" :size="13" />
+                换一个
+              </button>
+            </template>
+            <template v-else>
+              <Icon name="upload" :size="20" />
+              <span class="dropzone__main">拖入文件，或点击选择</span>
+              <span class="dropzone__meta">XLSX / XLSM / CSV / TSV / TXT · ≤ 20 MB</span>
+            </template>
+          </label>
+          <p class="field__hint">不建议上传含宏的 xlsm；上传只生成待审核提案，不写业务表。</p>
         </div>
         <div class="meta-grid">
           <div class="field">
@@ -300,10 +349,14 @@ onMounted(async () => {
           </thead>
           <tbody>
             <tr v-for="job in jobs" :key="job.job_id">
-              <td data-label="类型 / 文件">
-                <span class="badge">{{ kindLabel(job) }}</span>
-                <div class="mono" style="margin-top: 4px">{{ job.filename }}</div>
-                <div class="muted" style="font-size: 11px">{{ job.job_id }}</div>
+              <td data-label="类型 / 文件" class="import-file-cell">
+                <div class="inline-actions" style="gap: 6px">
+                  <span class="badge">{{ kindLabel(job) }}</span>
+                  <span class="mono cell-trunc" :title="job.filename">{{ job.filename }}</span>
+                </div>
+                <div class="muted mono" style="font-size: 11px; margin-top: 2px">
+                  {{ shortId(job.job_id, 16) }}
+                </div>
                 <div v-if="job.errors?.length" class="form-error" style="margin-top: 6px">
                   {{ job.errors.slice(0, 2).join('；') }}
                 </div>
@@ -321,14 +374,14 @@ onMounted(async () => {
               <td data-label="审核人">{{ job.reviewed_by || '—' }}</td>
               <td data-label="操作">
                 <div class="inline-actions" style="flex-wrap: wrap; gap: 8px">
-                  <button class="btn btn--ghost btn--sm" type="button" @click="openPreview(job)">
+                  <button class="btn btn--ghost btn--sm" type="button" @click="openPreview(job)"><Icon name="eye" :size="13" />
                     预览
                   </button>
                   <template v-if="job.status === 'pending_review' && isReviewer">
-                    <button class="btn btn--primary btn--sm" type="button" @click="approve(job)">
+                    <button class="btn btn--primary btn--sm" type="button" @click="approve(job)"><Icon name="check" :size="13" />
                       通过并写入
                     </button>
-                    <button class="btn btn--danger btn--sm" type="button" @click="reject(job)">
+                    <button class="btn btn--danger btn--sm" type="button" @click="reject(job)"><Icon name="ban" :size="13" />
                       拒绝
                     </button>
                   </template>
@@ -337,7 +390,7 @@ onMounted(async () => {
                     class="btn btn--ghost btn--sm"
                     type="button"
                     @click="withdraw(job)"
-                  >
+                  ><Icon name="undo" :size="13" />
                     撤回
                   </button>
                   <span v-if="job.review_note" class="muted">{{ job.review_note }}</span>
@@ -350,8 +403,8 @@ onMounted(async () => {
 
       <EmptyState
         v-else
-        title="暂无导入提案"
-        hint="上传 XLSX/CSV/TSV 后，这里会显示待审核内容。"
+        title="还没有导入提案"
+        hint="上传 XLSX/CSV/TSV 后，这里显示待审核内容。下一步：在审核页批准或拒绝。"
         icon="file-text"
       />
       <Pager
@@ -379,7 +432,7 @@ onMounted(async () => {
             <Icon v-else name="plus" />
             AI 映射建议
           </button>
-          <button class="btn btn--ghost btn--sm" type="button" @click="closePreview">关闭</button>
+          <button class="btn btn--ghost btn--sm" type="button" @click="closePreview"><Icon name="x" :size="13" />关闭</button>
         </div>
       </div>
       <p class="card__hint">仅显示前 20 行；D4 数据只在本地控制台可见。</p>

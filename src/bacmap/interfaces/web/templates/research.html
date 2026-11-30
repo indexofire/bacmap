@@ -52,7 +52,7 @@
       </form>
     </article>
     {% endfor %}
-  {% else %}<p class="card__lead">暂无待确认的研究请求。</p>{% endif %}
+  {% else %}<p class="card__lead">还没有待确认的研究请求。</p>{% endif %}
 </section>
 
 <section class="card card--form" aria-labelledby="research-create">
@@ -110,7 +110,7 @@
     {% endfor %}
     </tbody>
   </table>
-  {% else %}<p class="card__lead">暂无研究会话。</p>{% endif %}
+  {% else %}<p class="card__lead">还没有研究会话。</p>{% endif %}
 </section>
 
 <section class="card card--form" aria-labelledby="research-study-create">
@@ -138,7 +138,7 @@
     <thead><tr><th>study</th><th>question</th><th>status</th><th>D</th></tr></thead>
     <tbody>{% for s in studies %}<tr><td><a href="/research/studies/{{ s.study_id }}">{{ s.study_id }}</a></td><td>{{ s.question }}</td><td>{{ s.status.value }}</td><td>D{{ s.data_class }}</td></tr>{% endfor %}</tbody>
   </table>
-  {% else %}<p class="card__lead">暂无 Study。</p>{% endif %}
+  {% else %}<p class="card__lead">还没有 Study。</p>{% endif %}
   {% if claims %}
   <table class="table">
     <thead><tr><th>claim</th><th>type</th><th>level</th><th>status</th><th>wording</th></tr></thead>

@@ -67,7 +67,10 @@ async function submit() {
         <div class="drawer__head">
           <div>
             <h2 id="task-drawer-title" class="drawer__title">提交任务</h2>
-            <p class="card__hint" style="margin-top: 2px">写入只经任务层；提交后进入运行队列。</p>
+            <p class="card__hint" style="margin-top: 2px">
+              提交后<strong>立即进入运行队列</strong>；若要先审阅参数再执行，请让智能体创建计划，
+              在「计划」页确认后由服务端提交。
+            </p>
           </div>
           <button class="icon-btn" type="button" aria-label="关闭" :disabled="busy" @click="emit('close')">
             <Icon name="x" />
@@ -119,7 +122,7 @@ async function submit() {
         </form>
 
         <div class="drawer__foot">
-          <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')">
+          <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')"><Icon name="x" />
             取消
           </button>
           <button class="btn btn--primary" type="button" :disabled="busy" @click="submit">

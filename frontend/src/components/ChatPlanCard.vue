@@ -126,7 +126,7 @@ async function reject() {
         type="button"
         :disabled="busy"
         @click="rejecting = !rejecting"
-      >
+      ><Icon name="ban" :size="13" />
         拒绝
       </button>
       <div v-if="rejecting" class="plan-card__reject">

@@ -135,7 +135,7 @@ async function submit() {
           <Icon v-else name="check" />
           {{ proposal ? '提交修改提案' : '保存化验结果' }}
         </button>
-        <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('cancel')">
+        <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('cancel')"><Icon name="x" />
           取消
         </button>
       </div>

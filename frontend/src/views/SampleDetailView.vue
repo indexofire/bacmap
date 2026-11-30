@@ -214,7 +214,7 @@ onMounted(() => {
           下载报告
         </a>
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>

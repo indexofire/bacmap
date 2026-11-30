@@ -159,6 +159,12 @@ export interface TaskRow {
   updated_at: string
   current_step: string | null
   message: string | null
+  // v1.10.64：未结束任务带阶段/进度/ETA（终态行可能没有这些字段）
+  stage?: string
+  progress_pct?: number | null
+  elapsed_seconds?: number | null
+  eta_seconds?: number | null
+  estimated?: boolean
 }
 
 export interface TaskEvent {

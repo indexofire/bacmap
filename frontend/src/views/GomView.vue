@@ -70,7 +70,7 @@ watch(type, () => {
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -107,7 +107,9 @@ watch(type, () => {
               v-for="obj in objects"
               :key="`${obj.object_id}-${obj.version}`"
               class="row-click"
+              tabindex="0"
               @click="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
+              @keydown.enter="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
             >
               <td data-label="object_id">
                 <RouterLink class="link-cell" :to="`/gom/${obj.object_id}?version=${obj.version}`">
@@ -128,8 +130,8 @@ watch(type, () => {
 
       <EmptyState
         v-else
-        title="暂无 GOM 对象"
-        hint="完成一次分析后，样本与分析对象会出现在这里。"
+        title="还没有 GOM 对象"
+        hint="完成一次分析后，样本与分析对象会出现在这里；可在任务详情查看具体产物。"
         icon="records"
       />
       <Pager

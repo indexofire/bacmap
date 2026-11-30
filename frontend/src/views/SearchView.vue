@@ -203,7 +203,7 @@ function reset() {
             type="button"
             :disabled="loading"
             @click="reset"
-          >
+          ><Icon name="x" />
             清空条件
           </button>
           <button class="btn btn--primary" type="submit" :disabled="loading">

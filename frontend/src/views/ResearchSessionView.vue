@@ -167,7 +167,7 @@ onMounted(() => void load())
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
-          <Icon name="refresh" />
+          <Icon name="refresh-cw" />
           刷新
         </button>
       </div>
@@ -271,7 +271,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">暂无 ledger 记录。</p>
+            <p v-else class="muted" style="padding: 20px">还没有 ledger 记录。</p>
           </section>
         </div>
 
@@ -294,7 +294,7 @@ onMounted(() => void load())
                   </a>
                 </figcaption>
               </figure>
-              <p v-else class="muted">暂无标准图。</p>
+              <p v-else class="muted">还没有标准图。</p>
               <div class="inline-actions" style="margin-top: 14px">
                 <a class="btn btn--ghost btn--sm" :href="appUrl(`/api/v1/research/sessions/${encodeURIComponent(id)}/report.md`)" target="_blank" rel="noopener">
                   <Icon name="file-text" /> 报告 Markdown
@@ -331,7 +331,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <div v-else class="empty" style="padding: 24px"><p class="empty__hint">暂无产物。</p></div>
+            <div v-else class="empty" style="padding: 24px"><p class="empty__hint">还没有产物。</p></div>
           </section>
         </div>
       </div>
