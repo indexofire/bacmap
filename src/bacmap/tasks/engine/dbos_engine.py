@@ -61,9 +61,7 @@ def _clear_stale_snakemake_locks(home: Path) -> bool:
     import subprocess as _sp
 
     try:
-        alive = _sp.run(
-            ["pgrep", "-x", "snakemake"], capture_output=True, text=True
-        ).stdout.strip()
+        alive = _sp.run(["pgrep", "-x", "snakemake"], capture_output=True, text=True).stdout.strip()
     except OSError:
         return False
     if alive:
@@ -107,9 +105,7 @@ def _run_targets_with_retry(
         if _clear_stale_snakemake_locks(home):
             continue
         wait_s = 45 * (attempt + 1)
-        logger.warning(
-            "snakemake 目录锁被占用（attempt %d/4），%ds 后重试", attempt + 1, wait_s
-        )
+        logger.warning("snakemake 目录锁被占用（attempt %d/4），%ds 后重试", attempt + 1, wait_s)
         _time.sleep(wait_s)
     return result
 
@@ -190,9 +186,7 @@ def _cohort_targets(deployed: Path, params: dict[str, Any], run_dir: Path) -> li
 
     # 按样本（不是按去重后的物种码）计数：同组 2 株必须算 2。
     run_codes = [
-        code
-        for code in (resolve_species(species.get(str(s), "")) for s in samples)
-        if code
+        code for code in (resolve_species(species.get(str(s), "")) for s in samples) if code
     ]
     targets: list[str] = []
     if cfg.get("cgmlst", {}).get("run_cgmlst_cohort"):
@@ -238,19 +232,14 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         )
     except OSError:
         logger.warning("cannot write run request manifest for preflight", exc_info=True)
-    runner = WorkflowRunner(
-        deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600)
-    )
+    runner = WorkflowRunner(deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600))
     # v1.10.23 流式两阶段：阶段1 目标=prelim summary（快步骤：物种/分型/AMR，
     # 分钟级）→ 完成即出初步报告（web 可见）；阶段2 目标=最终 summary
     # （注释 Bakta/eggNOG 在此自然垫底）→ 完整报告升级。
     prelim_targets = [
-        str(run_dir / s / "report" / f"{s}_summary.prelim.json")
-        for s in params["samples"]
+        str(run_dir / s / "report" / f"{s}_summary.prelim.json") for s in params["samples"]
     ]
-    targets = [
-        str(run_dir / s / "report" / f"{s}_summary.json") for s in params["samples"]
-    ]
+    targets = [str(run_dir / s / "report" / f"{s}_summary.json") for s in params["samples"]]
     targets += _cohort_targets(deployed, params, run_dir)
     # 同一部署目录有 Snakemake 目录锁：并发 analyze（TUI+CLI 同时提交是合法用户行为）
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
@@ -276,7 +265,13 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         # 阶段1：prelim（快步骤）。失败不致命——最终阶段会重跑并补全；
         # 成功即建立扁平别名（web 立即可读 live 步骤状态与 prelim 报告）。
         prelim = _run_targets_with_retry(
-            runner, prelim_targets, cores, overrides, home, task_id, params,
+            runner,
+            prelim_targets,
+            cores,
+            overrides,
+            home,
+            task_id,
+            params,
             env_overrides,
         )
         if prelim.returncode == 0:
@@ -307,9 +302,7 @@ def _run_results_base(home: Path, run_dir_s: str | None) -> Path:
     return home / "results"
 
 
-def _load_summary(
-    home: Path, sample: str, run_dir: Path | None = None
-) -> dict[str, Any]:
+def _load_summary(home: Path, sample: str, run_dir: Path | None = None) -> dict[str, Any]:
     """读取样本 summary；``run_dir`` 存在时只读该次运行的物理目录（v1.9.3）。"""
     base = _run_results_base(home, str(run_dir) if run_dir is not None else None)
     p = base / sample / "report" / f"{sample}_summary.json"
@@ -433,7 +426,6 @@ def _run_times(
     started = _parse(run_result.get("started_at")) or _parse(params.get("submitted_at"))
     ended = _parse(run_result.get("ended_at"))
     return started, ended
-
 
 
 @DBOS.step()
@@ -603,9 +595,7 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
     steps = summary.get("steps", {}) or {}
     metrics = summary_metrics(steps if isinstance(steps, dict) else {})
     sp = steps.get("species", {}) or {}
-    species = (
-        str(sp.get("verdict") or sp.get("species") or "") if isinstance(sp, dict) else str(sp)
-    )
+    species = str(sp.get("verdict") or sp.get("species") or "") if isinstance(sp, dict) else str(sp)
     payload: dict[str, Any] = {
         "analysis_type": "sample_analysis",
         "sample_id": sample,
@@ -648,12 +638,11 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
             contigs=metrics.get("contigs"),
             gc_pct=metrics.get("gc_pct"),
             n_card=sum(
-                1 for g in genes if str(g.get("database", "")).lower()
-                in ("card", "ncbi", "amrfinderplus")
+                1
+                for g in genes
+                if str(g.get("database", "")).lower() in ("card", "ncbi", "amrfinderplus")
             ),
-            n_vfdb=sum(
-                1 for g in genes if str(g.get("database", "")).lower() == "vfdb"
-            ),
+            n_vfdb=sum(1 for g in genes if str(g.get("database", "")).lower() == "vfdb"),
             n_plasmid=len(genotype["plasmid_types"]),
             owner_user_id=identity["owner_user_id"],
         )
@@ -708,9 +697,7 @@ def _step_ingest_cgmlst_profiles(
 
 
 @DBOS.step()
-def _step_ingest_cohorts(
-    home_s: str, run_id: str, run_dir_s: str | None = None
-) -> int:
+def _step_ingest_cohorts(home_s: str, run_id: str, run_dir_s: str | None = None) -> int:
     """入库队列级 SNP / cgMLST 汇总（ANALYSIS，strain_id = cohort:<group>-<kind>）。"""
     home = Path(home_s)
     base = _run_results_base(home, run_dir_s)
@@ -761,9 +748,7 @@ def _step_gate(
 ) -> dict[str, Any]:
     from bacmap.tasks import gates
 
-    summary = _load_summary(
-        Path(home_s), sample, Path(run_dir_s) if run_dir_s else None
-    )
+    summary = _load_summary(Path(home_s), sample, Path(run_dir_s) if run_dir_s else None)
     if not summary:
         return {
             "gate": "analysis_claims",
@@ -904,9 +889,7 @@ def _step_register_inputs(params: dict[str, Any]) -> dict[str, Any]:
             if sample_owner(home, str(sample)) not in ("", owner)
         ]
         if denied:
-            raise ValueError(
-                "samples are assigned to another user: " + ", ".join(denied[:5])
-            )
+            raise ValueError("samples are assigned to another user: " + ", ".join(denied[:5]))
     _report_skipped_inputs(params, list(reg.get("skipped") or []))
     return reg
 
@@ -925,9 +908,7 @@ def _task_state_cancelled(task_id: str, home_s: str) -> bool:
         return False
     try:
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-            row = conn.execute(
-                "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone()
+            row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     except sqlite3.Error:
         return False
     # paused 与 cancelled/failed 同为工作流停止态：用户暂停后，重放的工作流
@@ -1071,9 +1052,7 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _generate_report_for(
-    sample_id: str, results_dir: str | None = None
-) -> dict[str, Any]:
+def _generate_report_for(sample_id: str, results_dir: str | None = None) -> dict[str, Any]:
     """任务末尾模板化分析报告（冻结 §2 注①：确定性路径、C3 无 LLM 可用）。
 
     ``results_dir`` 指定本次运行的物理目录（v1.9.3）；报告失败不拖垮分析任务——
@@ -1195,7 +1174,9 @@ def _mine_sandbox_failure(exc: Exception, workspace: Path, datasets: list[Any]) 
 
     hint = (
         "（安装 Apptainer 或 Podman 即解，见安装指南 §6；受控开发环境可设 "
-        "BACMAP_ALLOW_UNSANDBOXED=1）" if "no apptainer" in str(exc) else ""
+        "BACMAP_ALLOW_UNSANDBOXED=1）"
+        if "no apptainer" in str(exc)
+        else ""
     )
     return SandboxResult(
         returncode=1,
@@ -1388,9 +1369,7 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     payload_path = workspace / "result.json"
     try:
         payload = (
-            json.loads(payload_path.read_text(encoding="utf-8"))
-            if payload_path.is_file()
-            else {}
+            json.loads(payload_path.read_text(encoding="utf-8")) if payload_path.is_file() else {}
         )
     except json.JSONDecodeError:
         payload = {}
@@ -1404,9 +1383,7 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     summary = advstats.summarize(payload)
     summary["task_id"] = task_id
     summary["spec_sha256"] = hashlib.sha256(
-        json.dumps(
-            params, sort_keys=True, ensure_ascii=False, default=str
-        ).encode("utf-8")
+        json.dumps(params, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     ).hexdigest()
     summary["script_sha256"] = digest
     summary["image"] = sandbox_spec.image
@@ -1674,9 +1651,7 @@ def _write_specimen_metadata(home: Path, record: Any) -> dict[str, Any]:
     from bacmap.store.specimen_metadata import SpecimenMetadataService
 
     with SpecimenMetadataService(home / "data" / "bacmap.sqlite") as store:
-        merged = store.upsert(
-            record.specimen_id, dict(record.data), replace=bool(record.replace)
-        )
+        merged = store.upsert(record.specimen_id, dict(record.data), replace=bool(record.replace))
     from bacmap.store.ownership import claim_owner
 
     claim_owner(home, "specimen", record.specimen_id, record.owner_user_id)
@@ -1700,13 +1675,9 @@ def _write_library_metadata(home: Path, record: Any) -> dict[str, Any]:
     specimen_id = record.specimen_id or links["specimen_id"]
     isolate_id = record.isolate_id or links["isolate_id"]
     if record.specimen_id and not links["specimen_id"]:
-        raise ValueError(
-            f"library {record.library_id} is not linked to a specimen"
-        )
+        raise ValueError(f"library {record.library_id} is not linked to a specimen")
     if record.isolate_id and not links["isolate_id"]:
-        raise ValueError(
-            f"library {record.library_id} is not linked to an isolate"
-        )
+        raise ValueError(f"library {record.library_id} is not linked to an isolate")
     if record.specimen_id and links["specimen_id"] and record.specimen_id != links["specimen_id"]:
         raise ValueError(
             f"library {record.library_id} belongs to specimen {links['specimen_id']}, "
@@ -2099,9 +2070,7 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
     try:
         with _memory_arbiter().heavy_step():
             deployed = deploy()
-            runner = WorkflowRunner(
-                deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600)
-            )
+            runner = WorkflowRunner(deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600))
             from bacmap.tasks.reanalyze import reanalysis_targets
 
             targets = reanalysis_targets(run_dir, list(params["samples"]), steps)

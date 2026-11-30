@@ -91,9 +91,7 @@ class ChatOrchestrator:
     def available_backends(self, actor: ChatActor) -> list[BackendInfo]:
         out: list[BackendInfo] = []
         if self._config.mode in ("builtin", "both"):
-            available, reason = _builtin_availability(
-                self._home, self._config.builtin.purpose
-            )
+            available, reason = _builtin_availability(self._home, self._config.builtin.purpose)
             if self._builtin_factory is not None:
                 available, reason = True, ""
             out.append(
@@ -136,9 +134,7 @@ class ChatOrchestrator:
             "enabled": self._config.enabled,
             "mode": self._config.mode,
             "default_backend": self._config.default_backend,
-            "backends": [
-                b.model_dump(mode="json") for b in self.available_backends(actor)
-            ],
+            "backends": [b.model_dump(mode="json") for b in self.available_backends(actor)],
             "can_confirm_plans": actor.can_confirm_plans,
         }
 
@@ -173,7 +169,8 @@ class ChatOrchestrator:
     def validate_backend(self, backend_id: str | None, actor: ChatActor) -> None:
         """运行前置校验：后端对该操作者可用，否则 KeyError/RuntimeError。"""
         self._resolve_backend(
-            backend_id or self._config.default_backend, actor,
+            backend_id or self._config.default_backend,
+            actor,
         )
 
     # ---- 运行与持久化 -------------------------------------------------------------
@@ -205,7 +202,8 @@ class ChatOrchestrator:
                 actor,
             )
             history = store.list_recent_messages(
-                session_id, actor.user_id,
+                session_id,
+                actor.user_id,
                 limit=self._config.builtin.max_history_messages,
             )
             store.append_message(session_id, actor.user_id, role="user", content=text)

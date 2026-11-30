@@ -134,9 +134,7 @@ class MineParams(BaseModel):
         min_length=1, max_length=20_000, description="Python 脚本全文（沙箱内执行）"
     )
     input_paths: list[str] = Field(default_factory=list, description="只读挂载的输入（绝对路径）")
-    sandbox_image: str = Field(
-        default="docker://python:3.12-slim", min_length=1, max_length=200
-    )
+    sandbox_image: str = Field(default="docker://python:3.12-slim", min_length=1, max_length=200)
     input_data_class: Literal["D2", "D3", "D4"] = "D3"
 
     @field_validator("input_paths")
@@ -191,9 +189,7 @@ class ResearchParams(BaseModel):
     gaxis_mode: Literal["kb_first", "full"] = "full"
     gaxis_engine: Literal["podman", "local"] = "podman"
     # advstats（字段语义见 research.advstats.AnalysisSpec）：
-    method: Literal[
-        "mixed_logistic", "iptw", "matching", "survival_km", "cox"
-    ] = "mixed_logistic"
+    method: Literal["mixed_logistic", "iptw", "matching", "survival_km", "cox"] = "mixed_logistic"
     data_path: str = ""
     outcome: str = ""
     treatment: str = ""
@@ -221,18 +217,14 @@ class ResearchParams(BaseModel):
     def _analysis_requirements(self) -> ResearchParams:
         if self.analysis == "session":
             if not (self.run_id and self.gene and self.test_name):
-                raise ValueError(
-                    "research/session requires run_id, gene and test_name"
-                )
+                raise ValueError("research/session requires run_id, gene and test_name")
         elif self.analysis == "gaxis":
             if self.gaxis_action == "ingest" and not self.source.strip():
                 raise ValueError("research/gaxis ingest requires source")
             if self.gaxis_action == "reproduce" and not (
                 self.manifest_id.strip() and self.code_path.strip()
             ):
-                raise ValueError(
-                    "research/gaxis reproduce requires manifest_id and code_path"
-                )
+                raise ValueError("research/gaxis reproduce requires manifest_id and code_path")
         elif self.analysis == "dag":
             if not self.dag:
                 raise ValueError("research/dag requires a dag spec")
@@ -279,12 +271,7 @@ class ResearchParams(BaseModel):
 
 
 PlannableTask = Annotated[
-    AnalyzeParams
-    | ReanalyzeParams
-    | CurateParams
-    | MineParams
-    | WriteParams
-    | ResearchParams,
+    AnalyzeParams | ReanalyzeParams | CurateParams | MineParams | WriteParams | ResearchParams,
     Field(discriminator="task_type"),
 ]
 

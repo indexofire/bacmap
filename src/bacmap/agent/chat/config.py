@@ -90,9 +90,7 @@ def load_chat_config(config_path: Path) -> WebChatConfig:
     if not Path(config_path).is_file():
         return WebChatConfig()
     try:
-        data: dict[str, Any] = tomllib.loads(
-            Path(config_path).read_text(encoding="utf-8")
-        )
+        data: dict[str, Any] = tomllib.loads(Path(config_path).read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         logger.warning("chat config: %s unreadable; chat disabled", config_path)
         return WebChatConfig()
@@ -103,9 +101,7 @@ def load_chat_config(config_path: Path) -> WebChatConfig:
 
     builtin_raw = raw.get("builtin", {})
     builtin = (
-        BuiltinChatConfig(**builtin_raw)
-        if isinstance(builtin_raw, dict)
-        else BuiltinChatConfig()
+        BuiltinChatConfig(**builtin_raw) if isinstance(builtin_raw, dict) else BuiltinChatConfig()
     )
     externals: list[ExternalAgentConfig] = []
     for entry in raw.get("external", []) or []:
