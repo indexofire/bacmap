@@ -36,6 +36,9 @@
 # 数据一旦发出不可撤回；MCP `cloud` Profile 的 D4 同样受双开关控制，`local-trusted` 不受影响。
 # [llm.data_policy]
 # cloud_max_data_class = "D1"
+# 显式单用户/受控开发例外：允许 cloud D3（不含 D4）。默认 false；
+# 一旦为 true，序列/比对级数据会发送到 cloud 模型。
+# cloud_allow_d3 = true
 # AI 总上限（默认 D4）：所有 purpose 的实际级别取 min(本上限, 端点位置, 角色上限)。
 # 组织模式可收紧到 D2/D1；导入映射顾问在收紧后自动只发 schema/聚合统计。
 # ai_max_data_class = "D2"
@@ -124,6 +127,9 @@ allow_local_trusted = false
 # default_backend  新建会话默认后端（builtin 或某个 external 条目的 id）
 #
 # [web.chat.builtin]
+#   allow_arbitrary_paths     默认 false。true 时允许可信角色在 gaxis 工具里
+#                             使用绝对路径（不限于聊天附件）；仅在 debug 模式或
+#                             无 Web 鉴权的本地单用户 + 非 cloud 端点生效。
 #   purpose                   对话端点路由用途（对应 [llm.routing] 的键，默认 chat；
 #                             无该路由条目时回落 interpretation）
 #   max_history_messages      每次请求携带的最近消息数（2–200，默认 40）

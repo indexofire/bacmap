@@ -207,7 +207,12 @@ class TestAgui:
 # ---- 内置后端（FunctionModel，零网络） ------------------------------------------
 
 
-def _llm_config(location: str = "local", cloud_max: DataClass = DataClass.D1) -> LlmConfig:
+def _llm_config(
+    location: str = "local",
+    cloud_max: DataClass = DataClass.D1,
+    *,
+    cloud_allow_d3: bool = False,
+) -> LlmConfig:
     ep = LlmEndpoint(
         name="test-ep",
         base_url="http://127.0.0.1:9/v1",
@@ -217,7 +222,9 @@ def _llm_config(location: str = "local", cloud_max: DataClass = DataClass.D1) ->
     return LlmConfig(
         endpoints={"test-ep": ep},
         routing={"chat": "test-ep"},
-        policy=DataPolicy(cloud_max_data_class=cloud_max),
+        policy=DataPolicy(
+            cloud_max_data_class=cloud_max, cloud_allow_d3=cloud_allow_d3
+        ),
     )
 
 
@@ -753,3 +760,52 @@ class TestChatAttachments:
         assert path is not None and path.read_bytes() == b"png"
         assert side[-1].value["storage"] == "chat"
         assert side[-1].value["figure_id"] == "scatter-abc"
+
+
+def test_cloud_d3_is_visible_with_explicit_policy(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    backend, _, actor = _backend(
+        home,
+        _never_called,
+        llm_config=_llm_config(
+            location="cloud",
+            cloud_max=DataClass.D3,
+            cloud_allow_d3=True,
+        ),
+    )
+    endpoint, ceiling = backend.resolve_chat_endpoint()
+    assert endpoint.location == "cloud"
+    assert ceiling == DataClass.D3
+    monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+    monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
+    names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
+    assert "bacmap_chart_render_chart_from_data" in names
+
+
+def test_arbitrary_paths_require_explicit_effective_flag(tmp_path, monkeypatch):
+    from bacmap.agent.llm.chat import _GaxisChatTooling
+
+    tooling = _GaxisChatTooling(tmp_path, None, _actor(), DataClass.D4, [])
+    tooling._allow_arbitrary_paths = True
+    resolved = tooling._resolve_paths(
+        {
+            "data_path": "/tmp/expr.csv",
+            "inputs": {"tree_edges": "/tmp/tree.csv"},
+        }
+    )
+    assert resolved["data_path"] == "/tmp/expr.csv"
+    assert resolved["inputs"]["tree_edges"] == "/tmp/tree.csv"
+    with pytest.raises(ValueError, match="absolute"):
+        tooling._resolve_paths({"data_path": "relative.csv"})
+
+    backend, _, actor = _backend(tmp_path / "home", _never_called)
+    backend._chat_config.allow_arbitrary_paths = True
+    monkeypatch.setattr("bacmap.config.debug_mode", lambda: True)
+    assert backend._allow_arbitrary_paths(_ctx(actor), "local") is True
+    monkeypatch.setattr("bacmap.config.debug_mode", lambda: False)
+    monkeypatch.setattr(
+        "bacmap.interfaces.web.auth.WebAuthConfig.from_env",
+        classmethod(lambda cls, token=None: types.SimpleNamespace(enabled=True)),
+    )
+    assert backend._allow_arbitrary_paths(_ctx(actor), "local") is False

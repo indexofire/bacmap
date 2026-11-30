@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from bacmap.tools.spec import DataClass
 
@@ -63,30 +63,32 @@ class LlmResources(BaseModel):
 
 class DataPolicy(BaseModel):
     cloud_max_data_class: DataClass = DataClass.D1
+    # 显式单用户/受控开发例外：允许 cloud D3（不含 D4）。
+    # 这不是默认值；配置它意味着序列/比对级数据会离开本机。
+    cloud_allow_d3: bool = False
     # AI 总上限（v1.10.54）：任何 purpose 的载荷都不得超过；组织模式可用
     # ``[llm.data_policy] ai_max_data_class = "D2"`` 收紧。实际生效级别
     # = min(本上限, 端点位置上限, 角色 max_data_class)。
     ai_max_data_class: DataClass = DataClass.D4
 
-    @field_validator("cloud_max_data_class")
-    @classmethod
-    def _clamp_cloud_limit(cls, v: DataClass) -> DataClass:
-        """ADR-16：cloud 默认最多 D2；D3/D4 仅在双开关调试模式下允许。
+    @model_validator(mode="after")
+    def _guard_cloud_limit(self) -> DataPolicy:
+        """ADR-16：cloud 默认最多 D2；D3 需显式 ``cloud_allow_d3``，D4 仅调试双开关。"""
+        v = self.cloud_max_data_class
+        if v <= DataClass.D2:
+            return self
+        from bacmap.config import debug_allow_cloud_d4
 
-        双开关 = ``BACMAP_DEBUG``（环境变量或 config.toml）+
-        ``BACMAP_DEBUG_ALLOW_CLOUD_D4=1``（仅环境变量）。默认与生产部署
-        仍 fail-closed；MCP Profile 不受此开关影响。
-        """
-        if v > DataClass.D2:
-            from bacmap.config import debug_allow_cloud_d4
-
-            if not debug_allow_cloud_d4():
-                raise ValueError(
-                    "cloud_max_data_class 最多可放宽到 D2；D3/D4 仅允许在"
-                    " BACMAP_DEBUG=1 且 BACMAP_DEBUG_ALLOW_CLOUD_D4=1 时配置"
-                    f"（收到 {v.name}）"
-                )
-        return v
+        debug_ok = debug_allow_cloud_d4()
+        if v == DataClass.D3 and (self.cloud_allow_d3 or debug_ok):
+            return self
+        if v == DataClass.D4 and debug_ok:
+            return self
+        detail = (
+            "D3 需要 cloud_allow_d3=true 或 BACMAP_DEBUG=1 + "
+            "BACMAP_DEBUG_ALLOW_CLOUD_D4=1；D4 仅允许后者"
+        )
+        raise ValueError(f"cloud_max_data_class={v.name} 被拒绝：{detail}")
 
 
 class LlmConfig(BaseModel):
@@ -104,13 +106,16 @@ class LlmConfig(BaseModel):
             if not ep.enabled or ep.location == "cloud":
                 # 漏配路由的 purpose 只回退到非 cloud 端点——云端点必须靠
                 # [llm.routing] 显式点名；否则默认 D0 流量会被静默外发
-                #（ADR-16 面：漏配即数据出境事故，宁缺毋滥返回 None）。
+                # （ADR-16 面：漏配即数据出境事故，宁缺毋滥返回 None）。
                 continue
             _logger.warning(
                 "no routing entry for purpose %r; falling back to first enabled"
                 " non-cloud endpoint %r [%s] — add [llm.routing] %s = <name>"
                 " to pin it",
-                purpose, ep.name, ep.location, purpose,
+                purpose,
+                ep.name,
+                ep.location,
+                purpose,
             )
             return ep
         return None
@@ -204,7 +209,11 @@ def _policy_from(raw: dict[str, Any]) -> DataPolicy:
     limit = DataClass[raw_limit] if isinstance(raw_limit, str) else DataClass(raw_limit)
     raw_ai = raw.get("ai_max_data_class", "D4")
     ai_limit = DataClass[raw_ai] if isinstance(raw_ai, str) else DataClass(raw_ai)
-    return DataPolicy(cloud_max_data_class=limit, ai_max_data_class=ai_limit)
+    return DataPolicy(
+        cloud_max_data_class=limit,
+        cloud_allow_d3=bool(raw.get("cloud_allow_d3", False)),
+        ai_max_data_class=ai_limit,
+    )
 
 
 def load_llm_config(config_path: Path) -> LlmConfig:
@@ -217,18 +226,14 @@ def load_llm_config(config_path: Path) -> LlmConfig:
         return default_config()
 
     resources_raw = llm.get("resources", {})
-    resources = (
-        LlmResources(**resources_raw) if isinstance(resources_raw, dict) else LlmResources()
-    )
+    resources = LlmResources(**resources_raw) if isinstance(resources_raw, dict) else LlmResources()
 
     if not llm.get("endpoints"):
         # 无端点段时端点/路由取默认，但 resources 与 data_policy 独立生效
-        #（ADR-17 / ADR-16；此前 policy 被默认 D1 静默覆盖）。
+        # （ADR-17 / ADR-16；此前 policy 被默认 D1 静默覆盖）。
         policy_raw = llm.get("data_policy", {})
         policy = _policy_from(policy_raw if isinstance(policy_raw, dict) else {})
-        return default_config().model_copy(
-            update={"resources": resources, "policy": policy}
-        )
+        return default_config().model_copy(update={"resources": resources, "policy": policy})
 
     endpoints: dict[str, LlmEndpoint] = {}
     for name, raw in llm["endpoints"].items():

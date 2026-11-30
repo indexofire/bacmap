@@ -29,6 +29,10 @@ class BuiltinChatConfig(BaseModel):
     max_history_messages: int = 40
     auto_interpret_milestones: bool = True
     system_prompt_extra: str = ""
+    # Explicit escape hatch for a trusted single-user/local installation.
+    # Effective only with debug mode or no web auth on a non-cloud endpoint;
+    # never for a cloud model unless debug_allow_cloud_d4 is also set.
+    allow_arbitrary_paths: bool = False
 
     @field_validator("max_history_messages")
     @classmethod

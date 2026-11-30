@@ -379,6 +379,7 @@ class _GaxisChatTooling:
         self._ceiling = ceiling
         self._side = side
         self._attachments = {str(item.attachment_id): item for item in (attachments or [])}
+        self._allow_arbitrary_paths = False
         self._session = ""
         self._upstream: Any | None = None
 
@@ -405,14 +406,29 @@ class _GaxisChatTooling:
             raw = resolved.get(key)
             if not isinstance(raw, str) or not raw:
                 continue
-            if not raw.startswith("attachment:"):
+            if raw.startswith("attachment:"):
+                attachment = self._attachments.get(raw.removeprefix("attachment:"))
+                if attachment is None:
+                    raise ValueError(f"unknown attachment: {raw}")
+                resolved[key] = attachment.path
+                continue
+            if not self._allow_arbitrary_paths:
                 raise ValueError(f"{key} must be attachment:<id> in chat")
-            attachment = self._attachments.get(raw.removeprefix("attachment:"))
-            if attachment is None:
-                raise ValueError(f"unknown attachment: {raw}")
-            resolved[key] = attachment.path
-        if resolved.get("inputs"):
-            raise ValueError("input paths are not available in chat; use data_path")
+            if not Path(raw).expanduser().is_absolute():
+                raise ValueError(f"{key} must be an absolute path")
+            resolved[key] = str(Path(raw).expanduser())
+        inputs = resolved.get("inputs")
+        if inputs:
+            if not self._allow_arbitrary_paths:
+                raise ValueError("input paths are not available in chat; use data_path")
+            if not isinstance(inputs, dict) or not all(
+                isinstance(value, str) and Path(value).expanduser().is_absolute()
+                for value in inputs.values()
+            ):
+                raise ValueError("all input paths must be absolute")
+            resolved["inputs"] = {
+                key: str(Path(value).expanduser()) for key, value in inputs.items()
+            }
         return resolved
 
     def _card_from_payload(
@@ -622,7 +638,12 @@ class BuiltinChatBackend:
             from bacmap.config import debug_allow_cloud_d4
 
             policy = self._llm_config.policy.cloud_max_data_class
-            cloud_cap = policy if policy <= DataClass.D2 or debug_allow_cloud_d4() else DataClass.D2
+            allow_d3 = policy == DataClass.D3 and self._llm_config.policy.cloud_allow_d3
+            cloud_cap = (
+                policy
+                if policy <= DataClass.D2 or allow_d3 or debug_allow_cloud_d4()
+                else DataClass.D2
+            )
             ceiling = min(ceiling, cloud_cap)
         return endpoint, ceiling
 
@@ -694,8 +715,24 @@ class BuiltinChatBackend:
         schema = dict(spec.legacy_schema.get("parameters") or {"type": "object"})
         return Tool.from_schema(run, name=name, description=description, json_schema=schema)
 
+    def _allow_arbitrary_paths(self, ctx: ChatRunContext, location: str) -> bool:
+        if not self._chat_config.allow_arbitrary_paths or not ctx.actor.can_read_all:
+            return False
+        from bacmap.config import debug_allow_cloud_d4, debug_mode
+
+        if location == "cloud":
+            return debug_allow_cloud_d4()
+        if debug_mode():
+            return True
+        try:
+            from bacmap.interfaces.web.auth import WebAuthConfig
+
+            return not WebAuthConfig.from_env(None).enabled
+        except Exception:
+            return False
+
     def _gaxis_tools(
-        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
+        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent], location: str
     ) -> list[Tool]:
         """Optional gaxis tools; absent without BACMAP_GAXIS_URL (behaviour unchanged)."""
         try:
@@ -737,10 +774,14 @@ class BuiltinChatBackend:
         ]
 
     def _build_tools(
-        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
+        self,
+        ctx: ChatRunContext,
+        ceiling: DataClass,
+        side: list[AgUiEvent],
+        location: str = "local",
     ) -> list[Tool]:
         tools = self._registry_tools(ceiling, ctx.actor.can_read_all)
-        tools.extend(self._gaxis_tools(ctx, ceiling, side))
+        tools.extend(self._gaxis_tools(ctx, ceiling, side, location))
         tools.extend(self._task_tools(ctx, ceiling, side))
         tools.extend(self._plan_tools(ctx, side))
         return tools
@@ -801,7 +842,7 @@ class BuiltinChatBackend:
                 agent = Agent(
                     self._build_model(endpoint),
                     instructions=self._instructions(ctx),
-                    tools=self._build_tools(ctx, ceiling, side),
+                    tools=self._build_tools(ctx, ceiling, side, endpoint.location),
                 )
                 async for event in self._stream_agent(agent, ctx, side):
                     yield event
