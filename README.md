@@ -134,7 +134,7 @@ pixi install -e dev
 pixi run -e dev test        # pytest (current baseline: 2061 passed)
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
-pixi run -e dev contracts   # import-linter (5 contracts)
+pixi run -e dev contracts   # import-linter (6 contracts)
 pixi run -e dev docs-build  # mkdocs, both languages
 ```
 

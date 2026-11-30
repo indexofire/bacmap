@@ -126,13 +126,13 @@ pixi install -e dev
 pixi run -e dev test        # pytest（当前基线：2061 passed）
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
-pixi run -e dev contracts   # import-linter（5 条契约）
+pixi run -e dev contracts   # import-linter（6 条契约）
 pixi run -e dev docs-build  # mkdocs，中英双语
 ```
 
 > pytest/ruff 只在 dev 环境；必须带 `-e dev`，默认环境只有运行时依赖。
 
-依赖方向与贡献规则：[开发](docs/development/index.zh.md) 与 [AGENTS.md](AGENTS.md)。
+依赖方向与贡献规则：[开发](docs/development/index.zh.md) 与 [AGENTS.zh.md](AGENTS.zh.md)。
 
 ## 许可证
 

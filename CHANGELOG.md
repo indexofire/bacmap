@@ -11,6 +11,10 @@
   `engines`），避免主版本漂移导致 CI 产物校验失败；`.gitattributes` 将 `static/console/` 标为生成文件
   （`linguist-generated -diff merge=binary`），`frontend/package-lock.json` 标为生成文件。
 
+### 文档
+
+- AGENTS.md / DESIGN.md 改为英文默认版，中文移至 AGENTS.zh.md / DESIGN.zh.md（规则 9），并修正开发文档中过期的测试基线（2061 → 2570）。
+
 ### 修复
 
 - **测序数据列表/检索的耐药、毒力、质粒数恒为 0**：旧索引行（计数列加入前写入）的

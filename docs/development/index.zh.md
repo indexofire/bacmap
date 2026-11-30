@@ -1,6 +1,6 @@
 # 开发
 
-本页面向修改 bacmap 本身的人。黄金规则见 `AGENTS.md`；这里讲实际工作流。
+本页面向修改 bacmap 本身的人。黄金规则见 `AGENTS.zh.md`；这里讲实际工作流。
 
 ## 1. 环境
 
@@ -14,10 +14,10 @@ pixi shell
 回退到没有 DBOS 的 Python）。
 
 ```bash
-pixi run -e dev test          # pytest；当前基线 2061 passed
+pixi run -e dev test          # pytest；当前基线 2570 passed
 pixi run -e dev lint          # ruff（src + tests）
 pixi run -e dev typecheck     # 对 src/bacmap 跑 mypy
-pixi run -e dev contracts     # import-linter（5 条契约）
+pixi run -e dev contracts     # import-linter（6 条契约）
 pixi run -e dev docs-build    # mkdocs（英文 + 中文）
 pixi run -e web web-install   # Vue 控制台的 npm ci
 pixi run -e web web-build     # 重建 static/console（产物需提交）
@@ -134,7 +134,7 @@ dev/               仅本地的调研笔记/脚本（不入库）
 - 对于行为变更，先添加一个表达新契约的失败测试。
 - 路径/DBOS/网络使用 `monkeypatch`；绝不触碰真实的 `BACMAP_HOME`。
 - 保持测试相互独立；DBOS 测试必须在 teardown 中调用 `shutdown_dbos()`。
-- 仅对合法的功能删除更新 `AGENTS.md`、冻结修订与 CHANGELOG 中的基线，并记录原因。
+- 仅对合法的功能删除更新 `AGENTS.zh.md`、冻结修订与 CHANGELOG 中的基线，并记录原因。
 
 ## 8. 文档
 
@@ -151,7 +151,7 @@ dev/               仅本地的调研笔记/脚本（不入库）
 - 程序版本：`pyproject.toml` / `pixi.toml`（当前 0.1.5），仅在明确发布决定后更改。
 - 冻结设计修订：`docs/concepts/frozen-design.zh.md` 中的标题与修订表（v1.10.0），
   独立于程序版本。
-- 测试基线：`AGENTS.md` 规则 7（当前 2061）。
+- 测试基线：`AGENTS.zh.md` 规则 7（当前 2570）。
 
 ## 10. 提交清单
 
