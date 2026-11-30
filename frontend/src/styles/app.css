@@ -350,7 +350,7 @@
 
 .pagehead__title {
   color: var(--text-1);
-  font-size: clamp(24px, 4vw, 32px);
+  font-size: clamp(24px, 4.6vw, 32px);
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.2;
@@ -2330,4 +2330,17 @@ code {
   .import-file-cell .inline-actions {
     flex-wrap: wrap;
   }
+}
+
+/* 单后端且不可用时的行内提示（v1.10.71） */
+.ws__backend-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 60%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--st-await-text);
+  font-size: 10.5px;
 }

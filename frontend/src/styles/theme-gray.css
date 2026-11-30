@@ -292,10 +292,12 @@
 
 :root[data-theme="gray"] .pagehead__title {
   font-family: "Helvetica Neue", Helvetica, Arial, "Noto Sans CJK SC", sans-serif;
-  font-size: clamp(38px, 4.6vw, 62px);
-  font-weight: 800;
-  letter-spacing: -0.055em;
-  line-height: 0.94;
+  /* 与控制台其它模板同一量级：CONCRETE 主题保留海报体（字重/大写），
+     但不再用 38–62px 的展板字号（v1.10.71）。 */
+  font-size: clamp(24px, 4.6vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
   text-transform: uppercase;
 }
 
@@ -903,7 +905,7 @@
 
 @media (max-width: 640px) {
   :root[data-theme="gray"] .pagehead__title {
-    font-size: clamp(34px, 10vw, 46px);
+    font-size: clamp(22px, 7.5vw, 28px);
   }
 
   :root[data-theme="gray"] .kpi__value {

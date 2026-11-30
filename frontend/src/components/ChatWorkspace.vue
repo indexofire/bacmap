@@ -65,6 +65,9 @@ function taskState(taskId: string, fallback: string): string {
 }
 
 const backends = computed(() => chat.config.value?.backends ?? [])
+// 只有一个后端时下拉框没有信息量：直接不显示（不可用则用一行提示代替）
+const multiBackend = computed(() => backends.value.length > 1)
+const soleBackend = computed(() => (backends.value.length === 1 ? backends.value[0] : null))
 const pageContext = computed(() => chat.pageContextFromRoute(route))
 
 const starters = [
@@ -171,7 +174,7 @@ function backendLabel(id: string): string {
         </option>
       </select>
       <select
-        v-if="backends.length && !narrow"
+        v-if="multiBackend && !narrow"
         class="input ws__backend"
         :value="chat.selectedBackendId.value"
         title="对话后端"
@@ -181,6 +184,14 @@ function backendLabel(id: string): string {
           {{ backendLabel(b.id) }}
         </option>
       </select>
+      <span
+        v-if="soleBackend && !soleBackend.available"
+        class="ws__backend-warn"
+        :title="soleBackend.reason"
+      >
+        <Icon name="alert-circle" :size="12" />
+        {{ soleBackend.reason || '当前对话后端不可用' }}
+      </span>
       <span v-if="chat.runtimeMeta.value?.endpoint" class="ws__runtime mono" title="当前端点与数据级别上限">
         {{ chat.runtimeMeta.value.endpoint }} · {{ chat.runtimeMeta.value.data_class_ceiling }}
       </span>
@@ -196,7 +207,7 @@ function backendLabel(id: string): string {
         <Icon name="more-horizontal" />
       </button>
       <div v-if="narrow && moreOpen" class="ws__more" role="dialog" aria-label="会话与后端">
-        <div class="ws__more-section">
+        <div v-if="multiBackend" class="ws__more-section">
           <div class="ws__more-label">后端</div>
           <button
             v-for="b in backends"
