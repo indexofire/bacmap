@@ -1,7 +1,5 @@
 # bacmap Web Console Design System (DESIGN.md)
 
-> Chinese version: [DESIGN.zh.md](DESIGN.zh.md). Edit both files together.
-
 > Scope: `src/bacmap/interfaces/web/` and `frontend/` (Vue 3 console / legacy Jinja pages).
 > Hard constraint: local single-machine deployment, **zero external connections** (ADR-16) — no CDN, no webfonts, no external icon packs;
 > the default interface is the Vue 3 SPA (`/console/`); the legacy Jinja console has been removed, with legacy paths 307-redirecting to `/console/...`;

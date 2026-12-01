@@ -1,7 +1,5 @@
 # AGENTS.md — Working guide for AI coding agents
 
-> Chinese version: [AGENTS.zh.md](AGENTS.zh.md). Edit both files together.
-
 bacmap: a local pathogen genomics analysis system (single workstation, data never
 leaves the network, MCP-only access).
 This file tells any AI agent working in this repository: what the rules are, what
@@ -173,16 +171,15 @@ the commands are, and where the boundaries lie.
 8. **The dev/ directory is not committed**: development research material
    (evidence/debates) is read locally only (already gitignored); architecture and
    other project documentation goes in docs/ and is committed with the repository.
-9. **Bilingual documentation with timely sync**: English is the default language
-   (README.md, docs/<name>.md), and Chinese versions carry the `.zh.md` suffix;
-   the site provides Chinese/English switching at the top of each page via
-   `mkdocs-static-i18n` (`/` and `/zh/`); source files no longer hand-write
-   language links. The root `AGENTS.md` and `DESIGN.md` follow the same scheme
-   (English default, `.zh.md` Chinese), and both versions must change together.
-   When editing documentation, change both versions in sync; the frozen
-   architecture document is authoritative in Chinese
-   (`docs/concepts/frozen-design.zh.md`) — the English version is a reference
-   translation.
+9. **Documentation languages with timely sync**: user-facing documentation is
+   bilingual — English is the default (README.md, docs/<name>.md), Chinese
+   versions carry the `.zh.md` suffix, and the site switches languages via
+   `mkdocs-static-i18n` (`/` and `/zh/`). The root `AGENTS.md` and `DESIGN.md`
+   are **English-only canonical** developer documents; do not create translated
+   copies that can drift. When editing user-facing docs, change both language
+   versions in sync; the frozen architecture document is authoritative in
+   Chinese (`docs/concepts/frozen-design.zh.md`) — the English version is a
+   reference translation.
 10. **Feature changes must update documentation in the same batch**: when adding
     or changing features (tools, routes, task behavior, CLI, configuration
     options), the same batch of changes must update the affected documentation —

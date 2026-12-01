@@ -13,7 +13,8 @@
 
 ### 文档
 
-- AGENTS.md / DESIGN.md 改为英文默认版，中文移至 AGENTS.zh.md / DESIGN.zh.md（规则 9），并修正开发文档中过期的测试基线（2061 → 2570）。
+- `AGENTS.md` / `DESIGN.md` 仅保留英文权威版，删除 `AGENTS.zh.md` / `DESIGN.zh.md`
+  副本，避免两套全文长期漂移；`docs/` 用户文档仍保持中英双语（规则 9）。
 
 ### 修复
 
