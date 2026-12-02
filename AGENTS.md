@@ -33,7 +33,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 2570 passed. Deleting tests
+7. **The test baseline must not regress**: currently 2571 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -144,7 +144,9 @@ the commands are, and where the boundaries lie.
    v1.10.62 bio_align/bio_samtools/bio_variant relabeled WRITE (write-type tools
    4→7, MCP-exposed 23→20) added 1 test, baseline 2567 → 2568; console UX
    walkthrough (sample-list NULL counts falling back to gene lists) added 2
-   tests, baseline 2568 → 2570; console static root files (theme-init.js/favicon.svg)
+   tests, baseline 2568 → 2570; the installer default directory moved to `~/.bacmap`
+   and git became optional (source-archive fallback), adding 1 test, baseline
+   2570 → 2571; console static root files (theme-init.js/favicon.svg)
    served with real MIME types (fixing nosniff refusal to execute) and LLM endpoint
    `extra_headers` added 3 tests, baseline 2515 → 2518; Web console walkthrough
    (route gating P0 with auth disabled, AI-assistant sidebar rework, task

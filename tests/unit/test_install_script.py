@@ -47,10 +47,23 @@ def test_help_and_version():
     assert help_out.returncode == 0
     for flag in ("--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps"):
         assert flag in help_out.stdout
+    # 默认安装目录是隐藏目录（不再污染 $HOME 顶层）
+    assert "~/.bacmap" in help_out.stdout
 
     ver = _run("--version")
     assert ver.returncode == 0
     assert ver.stdout.startswith("install.sh ")
+
+
+def test_git_is_optional_and_falls_back_to_a_source_archive():
+    """缺 git 时不能卡在 preflight：应改用源码归档安装。"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert "BACMAP_TARBALL_URL" in src
+    assert "archive/refs/heads/main.tar.gz" in src
+    # git 不再是硬性依赖（curl 才是）
+    assert "for cmd in git curl" not in src
+    assert "command -v curl" in src
+    assert "fetch_tarball" in src
 
 
 def test_non_interactive_without_mode_explains_itself():

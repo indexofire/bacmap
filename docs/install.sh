@@ -6,7 +6,8 @@
 # Non-interactive use (CI / automation):
 #   curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 #
-# Everything is installed under $HOME (no root): pixi, a git checkout, the pixi
+# Everything is installed under $HOME (no root): pixi, a source checkout (git
+# clone when git is available, otherwise the GitHub source archive), the pixi
 # environment, config, a `bacmap` / `bacmap-web` shim in ~/.local/bin, and
 # (optionally) a systemd user unit. Re-running upgrades the checkout in place.
 #
@@ -14,15 +15,17 @@
 
 set -euo pipefail
 
-INSTALLER_VERSION="1.0.0"
+INSTALLER_VERSION="1.1.0"
 REPO_URL="${BACMAP_REPO_URL:-https://github.com/indexofire/bacmap.git}"
-DEFAULT_DIR="${BACMAP_INSTALL_DIR:-$HOME/bacmap}"
+TARBALL_URL="${BACMAP_TARBALL_URL:-https://github.com/indexofire/bacmap/archive/refs/heads/main.tar.gz}"
+DEFAULT_DIR="${BACMAP_INSTALL_DIR:-$HOME/.bacmap}"
 DEFAULT_PORT="${BACMAP_PORT:-8800}"
 DEFAULT_BIND="127.0.0.1"
 PIXI_URL="https://pixi.sh/install.sh"
 
 # ── state ───────────────────────────────────────────────────────────────────
 UI_LANG=""          # en | zh
+HAVE_GIT=0          # 1 when git is available (set in preflight)
 MODE=""             # workstation | lab | mcp
 INSTALL_DIR=""
 PORT="$DEFAULT_PORT"
@@ -94,7 +97,14 @@ t_en() {
         repo_step) echo "Fetching bacmap";;
         repo_clone) echo "Cloning %s into %s";;
         repo_update) echo "Updating existing checkout";;
+        repo_tarball) echo "Fetching the source archive (tarball)";;
+        repo_tarball_upgrade) echo "Updating the archive install in place (local edits to tracked files are overwritten)";;
+        repo_tarball_fail) echo "Source archive download/extract failed; install git (e.g. sudo apt install git) or check the URL.";;
+        repo_no_git) echo "A git checkout exists, but git is not installed; using the current tree";;
         repo_ok) echo "Checkout ready at %s";;
+        git_missing) echo "git not found: installing from a source archive; 'bacmap update' requires git";;
+        legacy_dir) echo "reusing the existing install at %s (the new default is ~/.bacmap)";;
+        plan_source) echo "source  : %s";;
         deps_step) echo "Installing the analysis environment (this can take 10-30 minutes)";;
         deps_skip) echo "Skipped (--skip-deps); run 'pixi install' inside %s later";;
         deps_ok) echo "Environment ready";;
@@ -130,6 +140,7 @@ t_en() {
         sum_cmds) echo "Commands    : bacmap-web start|stop, bacmap doctor, bacmap start mcp";;
         sum_cmds_mcp) echo "Commands    : bacmap start mcp (stdio), bacmap doctor, bacmap --help";;
         sum_upgrade) echo "Upgrade     : bacmap update (or re-run this installer)";;
+        sum_upgrade_tarball) echo "Upgrade     : re-run this installer (git not available)";;
         sum_docs) echo "Docs        : https://bacmap.dev/";;
         uninstall_step) echo "Uninstalling";;
         uninstall_stop) echo "Stopping the web console";;
@@ -182,7 +193,14 @@ t_zh() {
         repo_step) echo "获取 bacmap 代码";;
         repo_clone) echo "克隆 %s 到 %s";;
         repo_update) echo "更新已有代码";;
+        repo_tarball) echo "下载源码归档（tarball）";;
+        repo_tarball_upgrade) echo "原地更新归档安装（对已跟踪文件的本地修改会被覆盖）";;
+        repo_tarball_fail) echo "源码归档下载/解压失败；请安装 git（例如 sudo apt install git）或检查地址";;
+        repo_no_git) echo "检测到 git 代码目录，但系统没有 git；继续使用当前代码";;
         repo_ok) echo "代码已就绪：%s";;
+        git_missing) echo "未找到 git：改用源码归档安装；bacmap update 需要 git";;
+        legacy_dir) echo "复用已有安装：%s（新默认目录是 ~/.bacmap）";;
+        plan_source) echo "源码来源：%s";;
         deps_step) echo "安装分析环境（可能需要 10–30 分钟）";;
         deps_skip) echo "已跳过（--skip-deps）；稍后可在 %s 内执行 pixi install";;
         deps_ok) echo "环境就绪";;
@@ -218,6 +236,7 @@ t_zh() {
         sum_cmds) echo "常用命令    ：bacmap-web start|stop、bacmap doctor、bacmap start mcp";;
         sum_cmds_mcp) echo "常用命令    ：bacmap start mcp（stdio）、bacmap doctor、bacmap --help";;
         sum_upgrade) echo "升级        ：bacmap update（或重新运行本脚本）";;
+        sum_upgrade_tarball) echo "升级        ：重新运行本安装器（无 git）";;
         sum_docs) echo "文档        ：https://bacmap.dev/zh/";;
         uninstall_step) echo "卸载";;
         uninstall_stop) echo "停止控制台";;
@@ -300,7 +319,7 @@ show_help() {
 
   --lang en|zh          interface language / 界面语言
   --mode workstation|lab|mcp
-  --dir PATH            install directory (default: ~/bacmap)
+  --dir PATH            install directory (default: ~/.bacmap)
   --port N              web console port (default: 8800)
   --bind ADDR           bind address (default: 127.0.0.1)
   --yes                 accept defaults, never prompt
@@ -316,7 +335,7 @@ show_help() {
   -h, --help            this help
 
 Environment overrides: BACMAP_INSTALL_DIR, BACMAP_PORT, BACMAP_REPO_URL,
-BACMAP_INSTALL_LANG, BACMAP_INSTALL_MODE, BACMAP_SKIP_DOCTOR.
+BACMAP_TARBALL_URL, BACMAP_INSTALL_LANG, BACMAP_INSTALL_MODE, BACMAP_SKIP_DOCTOR.
 EOF
 }
 
@@ -387,7 +406,16 @@ OS_NAME=$(uname -s 2>/dev/null || echo unknown)
 OS_ARCH=$(uname -m 2>/dev/null || echo unknown)
 
 # ── interactive plan ────────────────────────────────────────────────────────
-if [ -z "$INSTALL_DIR" ]; then INSTALL_DIR="$DEFAULT_DIR"; fi
+if [ -z "$INSTALL_DIR" ]; then
+    # Backward compatibility: installs made before the default moved to
+    # ~/.bacmap keep using ~/bacmap instead of silently creating a second copy.
+    if [ -z "${BACMAP_INSTALL_DIR:-}" ] && [ ! -e "$HOME/.bacmap" ] && [ -f "$HOME/bacmap/pixi.toml" ]; then
+        INSTALL_DIR="$HOME/bacmap"
+        warn "$(tf legacy_dir "$INSTALL_DIR")"
+    else
+        INSTALL_DIR="$DEFAULT_DIR"
+    fi
+fi
 
 if [ -z "$MODE" ] && [ "$ASSUME_YES" != "1" ] && have_tty && [ "$UNINSTALL" = "0" ]; then
     step "$(t mode_q)"
@@ -458,6 +486,13 @@ banner_plan() {
     fi
     info "deps    : $( [ "$SKIP_DEPS" = "1" ] && echo skip || echo "pixi install" )"
     info "db      : $( [ "$SKIP_DB" = "1" ] && echo skip || echo download )"
+    if [ -d "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR/.git" ]; then
+        info "$(tf plan_source tarball)"
+    elif command -v git >/dev/null 2>&1; then
+        info "$(tf plan_source git)"
+    else
+        info "$(tf plan_source tarball)"
+    fi
 }
 
 # show what will happen (also in --yes / --dry-run), then go
@@ -491,12 +526,22 @@ case "$OS_NAME" in
     *) die "$(tf os_bad "$OS_NAME" "$OS_ARCH")";;
 esac
 
-for cmd in git curl; do
-    command -v "$cmd" >/dev/null 2>&1 || {
-        warn "$(tf need_cmd "$cmd")"
-        die "$(tf install_hint "$cmd")"
+command -v curl >/dev/null 2>&1 || {
+    warn "$(tf need_cmd curl)"
+    die "$(tf install_hint curl)"
+}
+# git is preferred (and required by `bacmap update`), but not a hard prerequisite:
+# without it the installer falls back to the GitHub source archive.
+HAVE_GIT=0
+if command -v git >/dev/null 2>&1; then
+    HAVE_GIT=1
+else
+    warn "$(t git_missing)"
+    command -v tar >/dev/null 2>&1 || {
+        warn "$(tf need_cmd tar)"
+        die "$(tf install_hint tar)"
     }
-done
+fi
 
 mkdir -p "$CONFIG_DIR" 2>/dev/null || true
 if [ "$DRY_RUN" = "0" ]; then
@@ -555,15 +600,60 @@ if [ -n "$PIXI" ]; then ok "$(tf pixi_have "$("$PIXI" --version 2>/dev/null || e
 
 # ── repo ────────────────────────────────────────────────────────────────────
 step "$(t repo_step)"
-if [ -d "$INSTALL_DIR/.git" ]; then
-    info "$(t repo_update)"
-    # 本地有未提交改动时 git 会拒绝 fast-forward；不阻断安装，按现状使用
-    if [ "$DRY_RUN" = "0" ] && ! git -C "$INSTALL_DIR" pull --ff-only; then
-        warn "checkout has local changes; continuing with the current tree"
+
+# fetch_tarball — git-free source install. GitHub archives unpack into one
+# top-level `<repo>-<branch>/` directory. Upgrading an existing archive install
+# re-extracts over the tree, leaving `.pixi/` (and untracked files) in place.
+fetch_tarball() {
+    info "$(t repo_tarball)"
+    if [ "$DRY_RUN" = "1" ]; then
+        info "$C_DIM+\$ curl -fsSL $TARBALL_URL | tar -xz -C <tmp>$C_RESET"
+        return 0
     fi
-else
+    _tmp=$(mktemp -d) || die "$(t repo_tarball_fail)"
+    if ! curl -fsSL "$TARBALL_URL" | tar -xz -C "$_tmp"; then
+        rm -rf "$_tmp"
+        die "$(t repo_tarball_fail)"
+    fi
+    _src=""
+    for _candidate in "$_tmp"/*; do
+        if [ -d "$_candidate" ]; then _src="$_candidate"; break; fi
+    done
+    if [ -z "$_src" ]; then
+        rm -rf "$_tmp"
+        die "$(t repo_tarball_fail)"
+    fi
+    if [ -d "$INSTALL_DIR" ]; then
+        info "$(t repo_tarball_upgrade)"
+        if ! ( cd "$_src" && tar -cf - . ) | ( cd "$INSTALL_DIR" && tar -xf - ); then
+            rm -rf "$_tmp"
+            die "$(t repo_tarball_fail)"
+        fi
+    else
+        mkdir -p "$(dirname "$INSTALL_DIR")"
+        mv "$_src" "$INSTALL_DIR"
+    fi
+    rm -rf "$_tmp"
+}
+
+if [ -d "$INSTALL_DIR/.git" ]; then
+    if [ "$HAVE_GIT" = "1" ]; then
+        info "$(t repo_update)"
+        # 本地有未提交改动时 git 会拒绝 fast-forward；不阻断安装，按现状使用
+        if [ "$DRY_RUN" = "0" ] && ! git -C "$INSTALL_DIR" pull --ff-only; then
+            warn "checkout has local changes; continuing with the current tree"
+        fi
+    else
+        warn "$(t repo_no_git)"
+    fi
+elif [ -d "$INSTALL_DIR" ]; then
+    # Existing archive install: refresh it (git clone refuses a non-empty dir).
+    fetch_tarball
+elif [ "$HAVE_GIT" = "1" ]; then
     info "$(tf repo_clone "$REPO_URL" "$INSTALL_DIR")"
     run git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+else
+    fetch_tarball
 fi
 ok "$(tf repo_ok "$INSTALL_DIR")"
 
@@ -867,6 +957,10 @@ else
     info "$(tf sum_mcp "$CLI_SHIM")"
 fi
 if [ "$MODE" = "mcp" ]; then info "$(t sum_cmds_mcp)"; else info "$(t sum_cmds)"; fi
-info "$(t sum_upgrade)"
+if [ -d "$INSTALL_DIR/.git" ] && [ "$HAVE_GIT" = "1" ]; then
+    info "$(t sum_upgrade)"
+else
+    info "$(t sum_upgrade_tarball)"
+fi
 info "$(t sum_docs)"
-[ "$DRY_RUN" = "1" ] && warn "$(t dry_run)"
+if [ "$DRY_RUN" = "1" ]; then warn "$(t dry_run)"; fi

@@ -53,9 +53,14 @@ curl -fsSL https://bacmap.dev/install.sh | bash
 | **Lab（实验室）** | 多用户与角色；创建管理员账号（`BACMAP_WEB_AUTH=accounts`） |
 | **Headless（纯 MCP）** | 只提供 MCP 服务，不装控制台、不设登录 |
 
-之后自动安装 pixi（若缺）、克隆仓库、`pixi install`、写 `~/.config/bacmap/config.toml`、
-在 `~/.local/bin` 生成 `bacmap` / `bacmap-web` 入口、可选安装 systemd 用户服务、启动控制台
-并运行 `bacmap doctor`。全部装在 `$HOME` 下（不需要 root），重复运行等于就地升级。
+之后自动安装 pixi（若缺）、获取源码（有 git 时 `git clone`，否则下载 `main` 源码归档）、
+`pixi install`、写 `~/.config/bacmap/config.toml`、在 `~/.local/bin` 生成 `bacmap` /
+`bacmap-web` 入口、可选安装 systemd 用户服务、启动控制台并运行 `bacmap doctor`。
+全部装在 `$HOME` 下（不需要 root），重复运行等于就地升级。
+
+硬性前提只有 `curl`（没有 `git` 时还需要 `tar`）。推荐安装 `git`：`bacmap update`
+按发布 tag 升级，因此需要 git 代码目录；归档安装通过重新运行本安装器升级。默认安装
+目录是 `~/.bacmap`。
 
 常用参数（都可省略）：
 
@@ -65,7 +70,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 
 --lang en|zh          界面语言
 --mode workstation|lab|mcp
---dir PATH            安装目录（默认 ~/bacmap）
+--dir PATH            安装目录（默认 ~/.bacmap）
 --port N / --bind ADDR
 --skip-deps           不执行 pixi install（快速冒烟安装）
 --with-db             顺便下载注释数据库（数十 GB）
@@ -75,7 +80,9 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 ```
 
 无人值守时：`BACMAP_ADMIN_PASSWORD` 提供 lab 模式的管理员密码（未提供则随机生成并打印）；
-`BACMAP_SKIP_DOCTOR=1` 跳过最后的健康检查。
+`BACMAP_SKIP_DOCTOR=1` 跳过最后的健康检查。环境变量：`BACMAP_INSTALL_DIR`、
+`BACMAP_PORT`、`BACMAP_REPO_URL`、`BACMAP_TARBALL_URL`、`BACMAP_INSTALL_LANG`、
+`BACMAP_INSTALL_MODE`。
 
 <details>
 <summary>CI 用的非交互脚本（无界面、不装控制台）</summary>

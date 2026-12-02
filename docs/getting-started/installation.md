@@ -55,10 +55,16 @@ The installer is interactive (English / 中文) and asks for the install mode:
 | **Lab** | multiple users with roles; creates an admin account (`BACMAP_WEB_AUTH=accounts`) |
 | **Headless** | MCP server only — no web console, no login |
 
-It then installs pixi if needed, clones this repository, runs `pixi install`, writes
+It then installs pixi if needed, fetches the source — `git clone` when `git` is
+available, otherwise the `main` source archive (tarball) — runs `pixi install`, writes
 `~/.config/bacmap/config.toml`, adds `bacmap` / `bacmap-web` shims to `~/.local/bin`,
 optionally installs a systemd user unit, starts the console and runs `bacmap doctor`.
 Everything stays under `$HOME` (no root); re-running upgrades the checkout in place.
+
+The only hard prerequisite is `curl` (plus `tar` when `git` is absent). `git` is
+recommended: `bacmap update` upgrades by release tag and therefore needs a git
+checkout; archive installs upgrade by re-running this installer. The default
+install directory is `~/.bacmap`.
 
 Useful flags (all optional):
 
@@ -68,7 +74,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 
 --lang en|zh          interface language
 --mode workstation|lab|mcp
---dir PATH            install directory (default ~/bacmap)
+--dir PATH            install directory (default ~/.bacmap)
 --port N / --bind ADDR
 --skip-deps           do not run `pixi install` (fast smoke install)
 --with-db             also download annotation databases (tens of GB)
@@ -76,6 +82,9 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --dry-run             print the plan and change nothing
 --uninstall           stop the console and remove shims/unit (data is kept)
 ```
+
+Environment overrides: `BACMAP_INSTALL_DIR`, `BACMAP_PORT`, `BACMAP_REPO_URL`,
+`BACMAP_TARBALL_URL`, `BACMAP_INSTALL_LANG`, `BACMAP_INSTALL_MODE`, `BACMAP_SKIP_DOCTOR`.
 
 Non-interactive secrets: `BACMAP_ADMIN_PASSWORD` (lab mode) supplies the admin password;
 `BACMAP_SKIP_DOCTOR=1` skips the final health check.

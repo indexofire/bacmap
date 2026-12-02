@@ -14,12 +14,12 @@
 #   4. Run bacmap doctor (health check)
 #
 # Override defaults:
-#   BACMAP_INSTALL_DIR=~/repos/bacmap  (clone destination)
+#   BACMAP_INSTALL_DIR=~/.bacmap       (clone destination)
 #   BACMAP_SKIP_DOCTOR=1               (skip health check)
 
 set -euo pipefail
 
-BACMAP_INSTALL_DIR="${BACMAP_INSTALL_DIR:-$HOME/repos/bacmap}"
+BACMAP_INSTALL_DIR="${BACMAP_INSTALL_DIR:-$HOME/.bacmap}"
 REPO_URL="https://github.com/indexofire/bacmap.git"
 
 info() { echo "▸ $*"; }
