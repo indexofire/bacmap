@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -32,6 +33,19 @@ class TestDoctor:
         assert {"home", "database", "sandbox", "llm", "disk"} <= names
         assert data["home"] == str(home)
         assert isinstance(data["ok"], bool)
+
+    def test_external_tools_found_next_to_python(self, home, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "env" / "bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("gside", "gspec", "gmlst", "snakemake"):
+            exe = bin_dir / name
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+        monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+        from bacmap.interfaces.cli.ops import collect_checks
+
+        tools = next(c for c in collect_checks(home) if c["name"] == "tools")
+        assert tools["status"] == "ok"
 
     def test_missing_home_fails(self, tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:

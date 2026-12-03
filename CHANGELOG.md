@@ -11,6 +11,19 @@
   `engines`），避免主版本漂移导致 CI 产物校验失败；`.gitattributes` 将 `static/console/` 标为生成文件
   （`linguist-generated -diff merge=binary`），`frontend/package-lock.json` 标为生成文件。
 
+### 安装器
+
+- 默认安装目录统一为 `~/.bacmap`（已有 `~/bacmap` 安装继续复用）。
+- 源码安装默认获取**最新发布 tag**（git 按 tag 克隆；无 git 时下载 tag 归档），
+  找不到 tag 才回退 `main`；`bacmap update` 的 tag 语义保持一致。
+- `pixi install` 与数据库下载增加实时心跳/进度提示，避免长时间静默。
+- 注释数据库改为交互询问（默认不下载），并新增 `--skip-db`；`--with-db` 仍可自动化。
+- 非回环绑定强制要求 lab/accounts 模式，安装器提示 TLS/防火墙，并为外网 Host
+  白名单写入 `BACMAP_WEB_ALLOWED_HOSTS="*"`（鉴权已启用，可按域名收紧）。
+- `bacmap`/`bacmap-web` 入口把 pixi 环境 bin 加入 PATH；`bacmap doctor` 也会从
+  当前 Python 所在环境查找 gside/gspec/gmlst/snakemake，修复“已安装却报缺失”。
+- 安装器版本 1.2.0。测试基线 2571 → 2575（4 个新测试）。
+
 ### 文档
 
 - `AGENTS.md` / `DESIGN.md` 仅保留英文权威版，删除 `AGENTS.zh.md` / `DESIGN.zh.md`

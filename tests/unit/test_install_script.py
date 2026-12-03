@@ -45,7 +45,7 @@ def test_script_is_present_and_executable_syntax():
 def test_help_and_version():
     help_out = _run("--help")
     assert help_out.returncode == 0
-    for flag in ("--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps"):
+    for flag in ("--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps", "--skip-db"):
         assert flag in help_out.stdout
     # 默认安装目录是隐藏目录（不再污染 $HOME 顶层）
     assert "~/.bacmap" in help_out.stdout
@@ -60,6 +60,10 @@ def test_git_is_optional_and_falls_back_to_a_source_archive():
     src = SCRIPT.read_text(encoding="utf-8")
     assert "BACMAP_TARBALL_URL" in src
     assert "archive/refs/heads/main.tar.gz" in src
+    # 默认安装拉最新发布 tag（不是移动的 main）；归档回退仍保留。
+    assert "ls-remote --tags --refs --sort=-v:refname" in src
+    assert "archive/refs/tags/$LATEST_TAG.tar.gz" in src
+    assert "--branch \"$LATEST_TAG\"" in src
     # git 不再是硬性依赖（curl 才是）
     assert "for cmd in git curl" not in src
     assert "command -v curl" in src
@@ -125,6 +129,71 @@ def test_language_switch(lang: str, needle: str, tmp_path: Path):
     combined = res.stdout + res.stderr
     assert ("installer" if lang == "en" else "安装向导") in combined
     assert res.returncode == 0
+
+
+def test_shims_add_the_pixi_environment_to_path():
+    """Doctor/Snakemake must find gside/gspec/gmlst from the installed env."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert 'PATH="$INSTALL_DIR/.pixi/envs/default/bin:$PATH"' in src
+    assert 'PATH="$INSTALL_DIR/.pixi/envs/default/bin:$PATH" "$BACMAP_BIN"' in src
+
+
+def test_non_loopback_bind_requires_lab_accounts(tmp_path: Path):
+    wildcard = "0.0.0.0"  # noqa: S104 — test input, not a listener
+    res = _run(
+        "--yes",
+        "--dry-run",
+        "--mode",
+        "workstation",
+        "--bind",
+        wildcard,
+        "--dir",
+        str(tmp_path / "d"),
+        "--skip-deps",
+        env={"HOME": str(tmp_path / "h")},
+    )
+    assert res.returncode == 1
+    assert "lab mode" in (res.stdout + res.stderr)
+
+    ok = _run(
+        "--yes",
+        "--dry-run",
+        "--mode",
+        "lab",
+        "--bind",
+        wildcard,
+        "--dir",
+        str(tmp_path / "d"),
+        "--skip-deps",
+        "--no-start",
+        "--no-systemd",
+        env={"HOME": str(tmp_path / "h")},
+    )
+    assert ok.returncode == 0, ok.stderr
+    combined = ok.stdout + ok.stderr
+    assert wildcard in combined
+    assert "External bind" in combined
+
+
+def test_database_download_is_opt_in(tmp_path: Path):
+    base = [
+        "--yes",
+        "--dry-run",
+        "--mode",
+        "lab",
+        "--dir",
+        str(tmp_path / "d"),
+        "--skip-deps",
+        "--no-start",
+        "--no-systemd",
+    ]
+    default = _run(*base, env={"HOME": str(tmp_path / "h1")})
+    assert default.returncode == 0
+    assert "db      : skip" in default.stdout
+
+    with_db = _run(*base, "--with-db", env={"HOME": str(tmp_path / "h2")})
+    assert with_db.returncode == 0
+    assert "db      : download" in with_db.stdout
 
 
 def test_prompts_use_dev_tty_for_pipe_installs():

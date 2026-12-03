@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import zipfile
 from contextlib import closing
@@ -174,8 +176,15 @@ def collect_checks(home: Path) -> list[dict[str, str]]:
         )
     )
 
+    # The installed `bacmap` shim prepends the pixi env's bin directory, but a
+    # direct `.pixi/envs/default/bin/bacmap doctor` should also see its own tools.
+    tool_path = os.pathsep.join(
+        [str(Path(sys.executable).parent), os.environ.get("PATH", "")]
+    )
     missing = [
-        t for t in ("gside", "gspec", "gmlst", "snakemake") if shutil.which(t) is None
+        t
+        for t in ("gside", "gspec", "gmlst", "snakemake")
+        if shutil.which(t, path=tool_path) is None
     ]
     tools_detail = (
         T("missing external tools: ", "外部工具缺失：") + ", ".join(missing)

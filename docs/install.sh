@@ -15,9 +15,11 @@
 
 set -euo pipefail
 
-INSTALLER_VERSION="1.1.0"
+INSTALLER_VERSION="1.2.0"
 REPO_URL="${BACMAP_REPO_URL:-https://github.com/indexofire/bacmap.git}"
-TARBALL_URL="${BACMAP_TARBALL_URL:-https://github.com/indexofire/bacmap/archive/refs/heads/main.tar.gz}"
+DEFAULT_TARBALL_URL="https://github.com/indexofire/bacmap/archive/refs/heads/main.tar.gz"
+TARBALL_URL="${BACMAP_TARBALL_URL:-}"
+TARBALL_URL_OVERRIDE="${BACMAP_TARBALL_URL:-}"
 DEFAULT_DIR="${BACMAP_INSTALL_DIR:-$HOME/.bacmap}"
 DEFAULT_PORT="${BACMAP_PORT:-8800}"
 DEFAULT_BIND="127.0.0.1"
@@ -34,10 +36,15 @@ ASSUME_YES=0
 DRY_RUN=0
 SKIP_DEPS=0
 SKIP_DB=1
+DB_SET=0
 NO_START=0
 WITH_ALL_ENVS=0
 WANT_SYSTEMD=""     # "" = ask, 1 = yes, 0 = no
 ADMIN_USER="admin"
+LATEST_TAG=""
+BIND_IS_LOOPBACK=1
+EXTERNAL_HOST=""
+HEALTH_URL=""
 UNINSTALL=0
 TTY_FD=""           # 3 when prompts can use /dev/tty
 LOG_FILE=""
@@ -108,6 +115,17 @@ t_en() {
         deps_step) echo "Installing the analysis environment (this can take 10-30 minutes)";;
         deps_skip) echo "Skipped (--skip-deps); run 'pixi install' inside %s later";;
         deps_ok) echo "Environment ready";;
+        deps_hint) echo "pixi may be quiet while resolving/downloading; progress is logged to %s";;
+        deps_progress) echo "still installing the analysis environment (resolve/download/link)";;
+        db_progress) echo "still downloading annotation databases";;
+        tag_latest) echo "Latest release tag: %s";;
+        tag_missing) echo "No release tag found; falling back to the main branch";;
+        shim_updated) echo "Updated %s";;
+        external_needs_accounts) echo "A non-loopback bind exposes the console; use lab mode (accounts), not personal mode.";;
+        switch_lab_q) echo "Switch to lab mode (accounts + roles) for external access?";;
+        external_warning) echo "External bind: use a TLS reverse proxy/firewall; Host allowlist is '*' because auth is enabled (tighten BACMAP_WEB_ALLOWED_HOSTS if you know the domain).";;
+        sum_db) echo "Databases   : installed";;
+        sum_db_skip) echo "Databases   : skipped (run: python scripts/setup_annotation_dbs.py)";;
         cfg_step) echo "Writing configuration";;
         cfg_keep) echo "Existing config kept: %s";;
         cfg_new) echo "Created %s";;
@@ -204,6 +222,17 @@ t_zh() {
         deps_step) echo "安装分析环境（可能需要 10–30 分钟）";;
         deps_skip) echo "已跳过（--skip-deps）；稍后可在 %s 内执行 pixi install";;
         deps_ok) echo "环境就绪";;
+        deps_hint) echo "pixi 在解析/下载时可能长时间无输出；进度写入 %s";;
+        deps_progress) echo "仍在安装分析环境（解析/下载/链接）";;
+        db_progress) echo "仍在下载注释数据库";;
+        tag_latest) echo "最新发布 tag：%s";;
+        tag_missing) echo "未找到发布 tag，回退到 main 分支";;
+        shim_updated) echo "已更新 %s";;
+        external_needs_accounts) echo "绑定非回环地址会暴露控制台；请使用 lab 模式（本地账号/角色），不要用 personal 单密钥模式。";;
+        switch_lab_q) echo "是否切换为 lab 模式（accounts + 角色）以支持外网访问？";;
+        external_warning) echo "外网绑定：请使用 TLS 反向代理/防火墙；鉴权已启用，Host 白名单暂设为 *（知道域名后可收紧 BACMAP_WEB_ALLOWED_HOSTS）。";;
+        sum_db) echo "数据库      ：已安装";;
+        sum_db_skip) echo "数据库      ：未安装（运行 python scripts/setup_annotation_dbs.py）";;
         cfg_step) echo "写入配置";;
         cfg_keep) echo "保留已有配置：%s";;
         cfg_new) echo "已创建 %s";;
@@ -312,6 +341,26 @@ run() {
     "$@"
 }
 
+# Long package/database operations can be quiet for many minutes. Keep the
+# command's own output visible and print a periodic elapsed-time heartbeat.
+run_with_progress() {
+    local label="$1"; shift
+    if [ "$DRY_RUN" = "1" ]; then
+        info "$C_DIM+\$ $*$C_RESET"
+        return 0
+    fi
+    local start now pid
+    start=$(date +%s)
+    "$@" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 15
+        now=$(date +%s)
+        printf '  %s… %s (%ss)%s\n' "$C_DIM" "$label" "$((now - start))" "$C_RESET" >&2
+    done
+    wait "$pid"
+}
+
 # ── flags ───────────────────────────────────────────────────────────────────
 show_help() {
     t help_usage
@@ -321,12 +370,13 @@ show_help() {
   --mode workstation|lab|mcp
   --dir PATH            install directory (default: ~/.bacmap)
   --port N              web console port (default: 8800)
-  --bind ADDR           bind address (default: 127.0.0.1)
+  --bind ADDR           bind address (default: 127.0.0.1; non-loopback requires --mode lab)
   --yes                 accept defaults, never prompt
   --dry-run             print the plan, change nothing
   --skip-deps           do not run `pixi install`
   --all-envs            run `pixi install --all` (extra dev/recomb envs)
   --with-db             also download annotation databases
+  --skip-db             never download annotation databases (default)
   --with-systemd        install the systemd user unit (lab/workstation)
   --no-systemd          never install the systemd user unit
   --no-start            do not start the web console
@@ -350,7 +400,8 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift;;
         --skip-deps) SKIP_DEPS=1; shift;;
         --all-envs) WITH_ALL_ENVS=1; shift;;
-        --with-db) SKIP_DB=0; shift;;
+        --with-db) SKIP_DB=0; DB_SET=1; shift;;
+        --skip-db) SKIP_DB=1; DB_SET=1; shift;;
         --with-systemd) WANT_SYSTEMD=1; shift;;
         --no-systemd) WANT_SYSTEMD=0; shift;;
         --no-start) NO_START=1; shift;;
@@ -457,12 +508,65 @@ if [ "$UNINSTALL" = "0" ] && [ "$ASSUME_YES" != "1" ] && have_tty; then
     if [ "$MODE" != "mcp" ] && [ "$BIND" = "$DEFAULT_BIND" ]; then
         BIND=$(ask "$(t bind_q)" "$BIND")
     fi
+    if [ "$MODE" != "mcp" ] && [ "$DB_SET" = "0" ]; then
+        if ask_yn "$(t db_q)" n; then SKIP_DB=0; else SKIP_DB=1; fi
+    fi
 fi
 
-# web console URL (loopback and wildcard binds print a browsable address)
+# Non-loopback bind needs the accounts model (lab mode); personal mode is a
+# single access key and is not suitable for multiple external users.
+is_loopback_bind() {
+    case "$1" in
+        127.0.0.1|localhost|::1|0:0:0:0:0:0:0:1) return 0;;
+        *) return 1;;
+    esac
+}
+if [ "$MODE" != "mcp" ]; then
+    if is_loopback_bind "$BIND"; then BIND_IS_LOOPBACK=1; else BIND_IS_LOOPBACK=0; fi
+fi
+if [ "$MODE" = "workstation" ] && [ "$BIND_IS_LOOPBACK" = "0" ]; then
+    warn "$(t external_needs_accounts)"
+    if [ "$ASSUME_YES" = "1" ] || ! have_tty; then
+        die "$(t external_needs_accounts)"
+    fi
+    if ask_yn "$(t switch_lab_q)" y; then
+        MODE="lab"
+        ADMIN_USER=$(ask "$(t admin_user_q)" "$ADMIN_USER")
+    else
+        die "$(t external_needs_accounts)"
+    fi
+fi
+if [ "$MODE" != "mcp" ] && [ "$BIND_IS_LOOPBACK" = "0" ]; then
+    warn "$(t external_warning)"
+fi
+
+# Detect a useful external address for the summary/allowed Host list. The
+# health check always stays on loopback even when the console binds 0.0.0.0.
+detect_external_host() {
+    local host=""
+    if command -v hostname >/dev/null 2>&1; then
+        host=$(hostname -I 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -z "$host" ] && command -v ip >/dev/null 2>&1; then
+        host=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+    fi
+    if [ -z "$host" ] && command -v ipconfig >/dev/null 2>&1; then
+        host=$(ipconfig getifaddr en0 2>/dev/null || true)
+    fi
+    printf '%s' "$host"
+}
+
 case "$BIND" in
-    0.0.0.0|::) URL_HOST="127.0.0.1";;
-    *) URL_HOST="$BIND";;
+    0.0.0.0|::)
+        EXTERNAL_HOST=$(detect_external_host)
+        URL_HOST="${EXTERNAL_HOST:-127.0.0.1}"
+        HEALTH_URL="http://127.0.0.1:$PORT/"
+        ;;
+    *)
+        URL_HOST="$BIND"
+        EXTERNAL_HOST="$BIND"
+        HEALTH_URL="http://$BIND:$PORT/"
+        ;;
 esac
 URL="http://$URL_HOST:$PORT/"
 CONFIG_DIR="$HOME/.config/bacmap"
@@ -542,6 +646,27 @@ else
         die "$(tf install_hint tar)"
     }
 fi
+
+# Install a published release tag by default, not the moving main branch.
+# Dry-run does not touch the network; it shows the archive fallback.
+LATEST_TAG=""
+if [ "$HAVE_GIT" = "1" ] && [ "$DRY_RUN" = "0" ]; then
+    LATEST_TAG=$(git ls-remote --tags --refs --sort=-v:refname \
+        "$REPO_URL" 'refs/tags/v*' 2>/dev/null \
+        | sed -n '1s#.*refs/tags/##p')
+fi
+if [ -n "$LATEST_TAG" ]; then
+    info "$(tf tag_latest "$LATEST_TAG")"
+    if [ -z "$TARBALL_URL_OVERRIDE" ]; then
+        TARBALL_URL="https://github.com/indexofire/bacmap/archive/refs/tags/$LATEST_TAG.tar.gz"
+    fi
+else
+    if [ "$HAVE_GIT" = "1" ] && [ "$DRY_RUN" = "0" ]; then
+        warn "$(t tag_missing)"
+    fi
+    [ -n "$TARBALL_URL" ] || TARBALL_URL="$DEFAULT_TARBALL_URL"
+fi
+[ -n "$TARBALL_URL" ] || TARBALL_URL="$DEFAULT_TARBALL_URL"
 
 mkdir -p "$CONFIG_DIR" 2>/dev/null || true
 if [ "$DRY_RUN" = "0" ]; then
@@ -639,9 +764,25 @@ fetch_tarball() {
 if [ -d "$INSTALL_DIR/.git" ]; then
     if [ "$HAVE_GIT" = "1" ]; then
         info "$(t repo_update)"
-        # 本地有未提交改动时 git 会拒绝 fast-forward；不阻断安装，按现状使用
-        if [ "$DRY_RUN" = "0" ] && ! git -C "$INSTALL_DIR" pull --ff-only; then
-            warn "checkout has local changes; continuing with the current tree"
+        if [ "$DRY_RUN" = "0" ]; then
+            if [ -n "$LATEST_TAG" ]; then
+                if git -C "$INSTALL_DIR" fetch --depth 1 --force origin \
+                    "refs/tags/$LATEST_TAG:refs/tags/$LATEST_TAG" >/dev/null 2>&1; then
+                    # Shallow checkouts may not share history; a clean tracked tree
+                    # is the safe condition for switching to the release tag.
+                    if git -C "$INSTALL_DIR" diff --quiet \
+                        && git -C "$INSTALL_DIR" diff --cached --quiet; then
+                        git -C "$INSTALL_DIR" checkout -q "$LATEST_TAG" || \
+                            warn "could not switch to $LATEST_TAG; keeping the current tree"
+                    else
+                        warn "checkout has local changes; continuing with the current tree"
+                    fi
+                else
+                    warn "could not fetch release tag $LATEST_TAG; keeping the current tree"
+                fi
+            elif ! git -C "$INSTALL_DIR" pull --ff-only; then
+                warn "checkout has local changes; continuing with the current tree"
+            fi
         fi
     else
         warn "$(t repo_no_git)"
@@ -651,7 +792,11 @@ elif [ -d "$INSTALL_DIR" ]; then
     fetch_tarball
 elif [ "$HAVE_GIT" = "1" ]; then
     info "$(tf repo_clone "$REPO_URL" "$INSTALL_DIR")"
-    run git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    if [ -n "$LATEST_TAG" ]; then
+        run git clone --depth 1 --branch "$LATEST_TAG" "$REPO_URL" "$INSTALL_DIR"
+    else
+        run git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    fi
 else
     fetch_tarball
 fi
@@ -662,10 +807,11 @@ step "$(t deps_step)"
 if [ "$SKIP_DEPS" = "1" ]; then
     warn "$(tf deps_skip "$INSTALL_DIR")"
 else
+    info "$(tf deps_hint "$LOG_FILE")"
     if [ "$WITH_ALL_ENVS" = "1" ]; then
-        run "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml" --all
+        run_with_progress "$(t deps_progress)" "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml" --all
     else
-        run "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml"
+        run_with_progress "$(t deps_progress)" "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml"
     fi
     ok "$(t deps_ok)"
 fi
@@ -673,7 +819,7 @@ fi
 # helper: run the installed CLI (falls back to pixi run when deps were skipped)
 bacmap_cli() {
     if [ -x "$BACMAP_BIN" ]; then
-        "$BACMAP_BIN" "$@"
+        PATH="$INSTALL_DIR/.pixi/envs/default/bin:$PATH" "$BACMAP_BIN" "$@"
     else
         "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" bacmap "$@"
     fi
@@ -723,8 +869,12 @@ if [ "$MODE" != "mcp" ]; then
         # keep the secret/personal state, only refresh the auth mode
         if [ "$DRY_RUN" = "0" ]; then
             tmp=$(mktemp)
-            grep -v '^export BACMAP_WEB_AUTH=' "$ENV_FILE" >"$tmp" || true
+            grep -v '^export BACMAP_WEB_AUTH=' "$ENV_FILE" \
+                | grep -v '^export BACMAP_WEB_ALLOWED_HOSTS=' >"$tmp" || true
             printf 'export BACMAP_WEB_AUTH=%s\n' "$( [ "$MODE" = "lab" ] && echo accounts || echo personal )" >>"$tmp"
+            if [ "$BIND_IS_LOOPBACK" = "0" ]; then
+                printf 'export BACMAP_WEB_ALLOWED_HOSTS="*"\n' >>"$tmp"
+            fi
             mv "$tmp" "$ENV_FILE"
             chmod 600 "$ENV_FILE"
         fi
@@ -743,6 +893,9 @@ if [ "$MODE" != "mcp" ]; then
                 fi
                 if [ -n "$secret" ]; then
                     echo "export BACMAP_WEB_SECRET=$secret"
+                fi
+                if [ "$BIND_IS_LOOPBACK" = "0" ]; then
+                    echo "export BACMAP_WEB_ALLOWED_HOSTS=\"*\""
                 fi
             } >"$ENV_FILE"
             chmod 600 "$ENV_FILE"
@@ -816,7 +969,13 @@ step "$(t shim_step)"
 mk_shim() {
     local target="$1" content="$2"
     if [ -e "$target" ]; then
-        warn "$(tf shim_exists "$target")"
+        if [ "$DRY_RUN" = "0" ] && [ "$(cat "$target" 2>/dev/null)" != "$content" ]; then
+            printf '%s\n' "$content" >"$target"
+            chmod 755 "$target"
+            ok "$(tf shim_updated "$target")"
+        else
+            warn "$(tf shim_exists "$target")"
+        fi
         return 0
     fi
     if [ "$DRY_RUN" = "1" ]; then
@@ -832,6 +991,7 @@ mk_shim() {
 mk_shim "$CLI_SHIM" "#!/usr/bin/env bash
 set -euo pipefail
 [ -f \"$ENV_FILE\" ] && set -a && . \"$ENV_FILE\" && set +a
+export PATH=\"$INSTALL_DIR/.pixi/envs/default/bin:\$PATH\"
 if [ -x \"$BACMAP_BIN\" ]; then exec \"$BACMAP_BIN\" \"\$@\"; fi
 exec \"$PIXI\" run --manifest-path \"$INSTALL_DIR/pixi.toml\" bacmap \"\$@\""
 
@@ -839,6 +999,7 @@ if [ "$MODE" != "mcp" ]; then
     mk_shim "$WEB_SHIM" "#!/usr/bin/env bash
 set -euo pipefail
 [ -f \"$ENV_FILE\" ] && set -a && . \"$ENV_FILE\" && set +a
+export PATH=\"$INSTALL_DIR/.pixi/envs/default/bin:\$PATH\"
 if [ -x \"$BACMAP_BIN\" ]; then exec \"$BACMAP_BIN\" start web --port \"$PORT\" --host \"$BIND\" \"\$@\"; fi
 exec \"$PIXI\" run --manifest-path \"$INSTALL_DIR/pixi.toml\" bacmap start web --port \"$PORT\" --host \"$BIND\" \"\$@\""
 fi
@@ -906,7 +1067,7 @@ if [ "$MODE" != "mcp" ]; then
             up=0
             i=0
             while [ "$i" -lt 30 ]; do
-                if curl -fsS -o /dev/null --max-time 2 "$URL"; then up=1; break; fi
+                if curl -fsS -o /dev/null --max-time 2 "$HEALTH_URL"; then up=1; break; fi
                 sleep 1; i=$((i + 1))
             done
             if [ "$up" = "1" ]; then
@@ -923,7 +1084,7 @@ fi
 # ── databases ───────────────────────────────────────────────────────────────
 step "$(t db_step)"
 if [ "$SKIP_DB" = "0" ]; then
-    run "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" python "$INSTALL_DIR/scripts/setup_annotation_dbs.py"
+    run_with_progress "$(t db_progress)" "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" python "$INSTALL_DIR/scripts/setup_annotation_dbs.py"
 else
     info "$(t db_skip)"
 fi
@@ -957,6 +1118,7 @@ else
     info "$(tf sum_mcp "$CLI_SHIM")"
 fi
 if [ "$MODE" = "mcp" ]; then info "$(t sum_cmds_mcp)"; else info "$(t sum_cmds)"; fi
+if [ "$SKIP_DB" = "1" ]; then info "$(t sum_db_skip)"; else info "$(t sum_db)"; fi
 if [ -d "$INSTALL_DIR/.git" ] && [ "$HAVE_GIT" = "1" ]; then
     info "$(t sum_upgrade)"
 else

@@ -55,11 +55,14 @@ The installer is interactive (English / 中文) and asks for the install mode:
 | **Lab** | multiple users with roles; creates an admin account (`BACMAP_WEB_AUTH=accounts`) |
 | **Headless** | MCP server only — no web console, no login |
 
-It then installs pixi if needed, fetches the source — `git clone` when `git` is
-available, otherwise the `main` source archive (tarball) — runs `pixi install`, writes
+It then installs pixi if needed, fetches the **latest release tag** (a tagged
+`git clone` when `git` is available, otherwise the tagged source archive; `main` is
+only a fallback), runs `pixi install` with live progress, writes
 `~/.config/bacmap/config.toml`, adds `bacmap` / `bacmap-web` shims to `~/.local/bin`,
 optionally installs a systemd user unit, starts the console and runs `bacmap doctor`.
-Everything stays under `$HOME` (no root); re-running upgrades the checkout in place.
+Everything stays under `$HOME` (no root); re-running upgrades the checkout to the
+latest tag in place. The default console bind is loopback; a non-loopback bind
+requires **lab mode (accounts)** and should sit behind a TLS reverse proxy/firewall.
 
 The only hard prerequisite is `curl` (plus `tar` when `git` is absent). `git` is
 recommended: `bacmap update` upgrades by release tag and therefore needs a git
@@ -78,6 +81,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --port N / --bind ADDR
 --skip-deps           do not run `pixi install` (fast smoke install)
 --with-db             also download annotation databases (tens of GB)
+--skip-db             never download databases (default; interactive asks first)
 --with-systemd | --no-systemd | --no-start
 --dry-run             print the plan and change nothing
 --uninstall           stop the console and remove shims/unit (data is kept)
@@ -88,6 +92,13 @@ Environment overrides: `BACMAP_INSTALL_DIR`, `BACMAP_PORT`, `BACMAP_REPO_URL`,
 
 Non-interactive secrets: `BACMAP_ADMIN_PASSWORD` (lab mode) supplies the admin password;
 `BACMAP_SKIP_DOCTOR=1` skips the final health check.
+
+Database downloads are opt-in: the interactive installer asks once, and
+`--with-db`/`--skip-db` are available for automation. To expose the console on a
+server, use `--mode lab --bind 0.0.0.0`; accounts are required for external users,
+and the installer warns that HTTP alone is not encrypted. `BACMAP_WEB_ALLOWED_HOSTS`
+is set to `*` for a non-loopback bind because authentication is enabled; tighten it
+to your domain/IP when known.
 
 <details>
 <summary>Non-interactive script for CI (no TUI, no web console)</summary>
