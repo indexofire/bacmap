@@ -131,7 +131,7 @@ def interpret_summary(sample: str) -> None:
 
     serotype = summary.get("steps", {}).get("serotype", {})
     if isinstance(serotype, dict):
-        print(f"  🔬 Serotype (SISTR): {fields['serotype']}")
+        print(f"  🔬 Serotype: {fields['serotype']}")
 
     amr = summary.get("steps", {}).get("amr", {})
     if isinstance(amr, dict):

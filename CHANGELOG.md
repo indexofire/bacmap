@@ -11,6 +11,15 @@
   `engines`），避免主版本漂移导致 CI 产物校验失败；`.gitattributes` 将 `static/console/` 标为生成文件
   （`linguist-generated -diff merge=binary`），`frontend/package-lock.json` 标为生成文件。
 
+### 依赖与血清型
+
+- 移除 `sistr-cmd` 依赖及 `typing_sistr` 规则、`tools.sistr` 配置和
+  `serotype_engine` 注册表/路由字段；沙门菌/志贺菌/大肠埃希菌血清型统一读取
+  gspec `typing.json`（`sen_sero`/`shi_sero`/`ecoh`）。
+- 因 SISTR 的 `numpy<2` 约束解除，`numpy` 调整为 `>=2,<3`，当前锁定 2.5.5。
+- 旧 summary 的 `sistr` 字段仅保留读取兼容；新运行不再产生 SISTR 产物。
+- 测试基线保持 2575（路由断言改写，测试数不变）。
+
 ### 安装器
 
 - 默认安装目录统一为 `~/.bacmap`（已有 `~/bacmap` 安装继续复用）。

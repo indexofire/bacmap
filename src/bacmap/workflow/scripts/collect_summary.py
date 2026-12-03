@@ -119,7 +119,8 @@ if tgmlst_path:
         # v1.10.26：tgMLST 与 MLST 同为 gmlst-typing-v1 JSON。
         summary["steps"]["gmlst_tgmlst"] = parse_mlst(tgmlst_text)
 
-sistr_path = opt_input("sistr")  # 非沙门菌：不适用（不进入 DAG，不跑 SISTR）
+# SISTR 已移除；仅历史 workflow 配置可能仍传入 sistr 文件，保留读取兼容。
+sistr_path = opt_input("sistr")
 sistr = read_json(sistr_path, []) if sistr_path else []
 if isinstance(sistr, list) and sistr:
     sistr = sistr[0]
@@ -139,11 +140,6 @@ _h2 = _phase(_st["h2"])
 if _meaningful(_st["o_antigen"]) and (_h1 or _h2):
     _st["antigen_formula"] = f"{_st['o_antigen']}:{_h1 or '-'}:{_h2 or '-'}"
     _st["antigen_kind"] = "O:H1:H2"
-if sistr_path is None:
-    # v1.10.24：沙门菌已迁移到 gspec sen_sero——不再因无 SISTR 报
-    # not_applicable；血清型从 gspec typing 的 schemes 取（下方统一入口）。
-    pass
-
 # gspec 分型（registry 驱动；lmo_sero 等带 typing scheme 的库给出表型）
 from bacmap.core.analysis.gspec_typing import (  # noqa: E402
     ecoh_serotype_summary as _ecoh_serotype_summary,
@@ -295,10 +291,12 @@ if isinstance(_salmonella_gspec_entry, dict) and _salmonella_gspec_entry.get("sc
             _salmonella_gspec_entry.get("status", "unknown")
         )
 elif "value" not in summary["steps"]["serotype"]:
-    summary["steps"]["serotype"]["value"] = str(
-        summary["steps"]["serotype"].get("sistr", "N/A")
+    # 旧 summary 可能只有 sistr 字段；新运行没有 SISTR 产物，方法保持 N/A。
+    _legacy_serotype = str(summary["steps"]["serotype"].get("sistr", "N/A"))
+    summary["steps"]["serotype"]["value"] = _legacy_serotype
+    summary["steps"]["serotype"]["method"] = (
+        "sistr" if _legacy_serotype not in ("", "N/A") else "N/A"
     )
-    summary["steps"]["serotype"]["method"] = "sistr"
 
 # VPA O/K 血清型（gspec `vpa_ok` cluster 库是权威来源；未选库/无表型时如实
 # unavailable，不再由占位规则产出文件）。段仅在该样本物种声明了 vpa_ok 或

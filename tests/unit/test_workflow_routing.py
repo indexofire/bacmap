@@ -6,7 +6,7 @@ vpa/dec/shigella 规则与 report 依赖都未按物种门控。
 
 from __future__ import annotations
 
-from bacmap.core.analysis.routing import report_inputs, serotype_engine, uses_gspec_db
+from bacmap.core.analysis.routing import report_inputs, uses_gspec_db
 
 _COMMON = {
     "qc_json",
@@ -41,16 +41,22 @@ class TestAssemblyEntryGating:
         assert files["qc_json"] == "/w/S1/qc/S1_fastp.json"
 
 
-class TestSerotypeEngine:
-    def test_engines(self):
-        assert serotype_engine("SAL") == ""  # v1.10.24：沙门菌迁移到 gspec sen_sero
-        assert serotype_engine("Shigella") == ""  # 志贺菌血清型由 gspec shi_sero 承担
-        assert serotype_engine("DEC") == "ecoh"
-        assert serotype_engine("Escherichia_coli") == "ecoh"
+class TestGspecSerotypeRouting:
+    def test_no_sistr_input_for_any_species(self):
+        for species in (
+            "SAL",
+            "Shigella",
+            "DEC",
+            "Escherichia_coli",
+            "Listeria_monocytogenes",
+            "V_parahaemolyticus",
+        ):
+            assert "sistr" not in report_inputs("S1", species, "/w")
 
-    def test_no_engine(self):
-        assert serotype_engine("Listeria_monocytogenes") == ""
-        assert serotype_engine("not_a_species") == ""
+    def test_serotype_comes_from_gspec_typing(self):
+        files = report_inputs("S1", "SAL", "/w")
+        assert files["gspec_typing"] == "/w/S1/gspec/typing.json"
+        assert "sistr" not in files
 
 
 class TestGspecDbRouting:

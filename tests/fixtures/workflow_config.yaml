@@ -40,8 +40,6 @@ tools:
     min_coverage: 80
   mlst:
     scheme: "auto"
-  sistr:
-    threads: 4
   seqsero2:
     mapping_mode: "a"
     analysis_mode: "a"

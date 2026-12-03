@@ -105,8 +105,6 @@ tools:
     min_coverage: 80
   mlst:
     scheme: "auto"
-  sistr:
-    threads: 4
   amrfinderplus:
     organism: "Salmonella"
     min_coverage: 0.5

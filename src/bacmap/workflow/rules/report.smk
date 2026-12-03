@@ -1,8 +1,8 @@
 # 汇总报告：聚合所有步骤结果为 JSON
 #
 # v1.4.24：按病原注册表**条件依赖**——只请求该物种适用的步骤产物，不适用者
-#   既不进入 DAG、也不触发外部工具（SISTR 只属沙门菌；志贺菌血清型走 gspec shi_sero；
-#   ecoh 只属大肠埃希菌；vpara 只属副溶血弧菌；DEC 致病型只属 ECO/SHI）。
+#   既不进入 DAG、也不触发外部工具（血清型统一走 gspec：sen_sero/shi_sero/ecoh；
+#   vpara 只属副溶血弧菌；DEC 致病型只属 ECO/SHI）。
 
 
 from bacmap.core.analysis.routing import report_inputs as _routing_report_inputs  # noqa: E402

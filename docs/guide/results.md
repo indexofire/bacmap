@@ -171,7 +171,7 @@ payloads carry a flat summary view plus the original summary:
   "sample_id": "SAM-001",
   "run_id": "...",
   "species_verdict": "Salmonella",
-  "serotype": {"sistr": "Typhimurium"},
+  "serotype": {"value": "Typhimurium", "method": "gspec sen_sero"},
   "mlst": "ST19",
   "amr": {"abricate_card": [{"GENE": "blaCTX-M-15"}]},
   "summary": {"steps": {"...": "..."}}

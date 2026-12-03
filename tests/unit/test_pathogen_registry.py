@@ -46,9 +46,6 @@ GOLDEN_GSPEC_SCREENS = {
     "KPN": ["kpsc_k", "kpsc_o"],
     "ABA": ["ab_k", "ab_o"],
 }
-GOLDEN_SEROTYPE_ENGINES = {
-    "ECO": "ecoh",   # 大肠埃希菌 O/H：gspec ecoh（SAL 已迁移到 gspec_screens）
-}
 GOLDEN_SNP_GROUPS = {
     "salmonella": (DATA_DIR / "reference/genomes/salmonella_LT2.fasta", ["SAL"]),
     "ecoli": (DATA_DIR / "reference/genomes/ecoli_k12.fasta", ["SHI", "ECO"]),
@@ -136,7 +133,6 @@ class TestGoldenMigration:
         from bacmap.core.pathogen_registry import load_registry
 
         assert load_registry().gspec_screens() == GOLDEN_GSPEC_SCREENS
-        assert load_registry().serotype_engines() == GOLDEN_SEROTYPE_ENGINES
 
     def test_snp_groups_derived_from_membership(self):
         from bacmap.core.pathogen_registry import load_registry

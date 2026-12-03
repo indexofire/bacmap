@@ -13,8 +13,6 @@
 #     cgmlst_scheme       gmlst typing cgmlst 方案（缺省 null）
 #     amrfinder_organism  AMRFinderPlus -O（缺省 null → 不传 -O）
 #     gspec_screens       gspec 数据库（种以下判定：DEC 致病型、血清群、K/O 位点…）
-#     serotype_engine     血清型引擎：sistr（沙门菌）/ ecoh（大肠埃希菌 O/H，gspec）；
-#                         志贺菌血清型由 gspec_screens 的 shi_sero 库承担（ADR-20）
 #     snp_group           SNP cohort 分组名（仅当 snp_groups 已备参考基因组）
 #     plan                分析计划开关：{snp, cgmlst, recombination}
 #     enabled             false 则不进入任何查询表
@@ -30,7 +28,7 @@ pathogens:
     mlst_scheme: senterica_1
     cgmlst_scheme: senterica_2
     amrfinder_organism: Salmonella
-    # v1.10.24：血清型迁移到 gspec sen_sero（SISTR 退役）。
+    # v1.10.24：血清型由 gspec sen_sero 判定（无额外外部引擎）。
     # 需 gspec >= 0.10.3（serotype/2 schema 支持）。
     gspec_screens: [sen_sero]
     snp_group: salmonella
@@ -47,7 +45,6 @@ pathogens:
   ECO:
     display_name: 大肠埃希菌
     gside_labels: [DEC]
-    serotype_engine: ecoh
     mlst_scheme: ecoli_1
     cgmlst_scheme: ecoli_2
     amrfinder_organism: Escherichia

@@ -5,8 +5,6 @@ from pathlib import Path
 # Step 5-9: MLST + AMR + 毒力 + 质粒 + 血清型 (project.md §7.1 steps 5-9)
 
 from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species  # noqa: E402
-from bacmap.core.analysis.routing import serotype_engine as _routing_engine  # noqa: E402
-from bacmap.core.analysis.routing import uses_gspec_db as _routing_uses_db  # noqa: E402
 
 _TABLES = get_workflow_tables()
 
@@ -20,16 +18,6 @@ _AMRFINDER_ORGANISMS = _TABLES.amrfinder_organisms
 def _sample_code(sample):
     """samples.tsv species 值（码/标签/显示名）→ 三字母码。"""
     return resolve_species(SAMPLES_DF.loc[sample, "species"])
-
-
-def _serotype_engine(sample):
-    """样本物种 → 血清型引擎（sistr/ecoh…）；志贺菌走 gspec shi_sero；无声明 → ""。"""
-    return _routing_engine(SAMPLES_DF.loc[sample, "species"])
-
-
-def _uses_gspec_db(sample, db):
-    """样本物种是否声明了该 gspec 库（决定该分型步骤是否适用）。"""
-    return _routing_uses_db(SAMPLES_DF.loc[sample, "species"], db)
 
 
 def _mlst_scheme(sample):
@@ -106,24 +94,6 @@ rule typing_tgmlst:
         "echo '{{\"schema_version\":\"gmlst-typing-v1\",\"data\":[{{\"sample_id\":\"{wildcards.sample}\","
         "\"scheme\":\"tgmlst\",\"st\":null,\"status\":\"NO_SCHEME\"}}]}}' > {output.result}; "
         "fi"
-
-rule typing_sistr:
-    input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
-    output:
-        json = str(WORKDIR) + "/{sample}/typing/sistr.json",
-        cgmlst = str(WORKDIR) + "/{sample}/typing/sistr_cgmlst.csv"
-    threads: config["tools"]["sistr"]["threads"]
-    params:
-        prefix = str(WORKDIR) + "/{sample}/typing/{sample}_sistr"
-    shell:
-        "mkdir -p $(dirname {output.json}) && "
-        "sistr -i {input.contigs} {wildcards.sample} "
-        "-f json -o {params.prefix}.json -MM --more-results "
-        "--run-mash -p {output.cgmlst} -t {threads} -T $(dirname {output.json}) && "
-        "mv {params.prefix}.json {output.json} || "
-        "( echo '{{\"serovar\":\"N/A\",\"serogroup\":\"N/A\",\"o_antigen\":\"N/A\",\"h1\":\"N/A\",\"h2\":\"N/A\"}}' > {output.json} && "
-        "touch {output.cgmlst} )"
 
 rule gspec_screen_vfdb:
     input:

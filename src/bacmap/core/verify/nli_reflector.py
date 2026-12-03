@@ -82,7 +82,7 @@ _SEROTYPE_PATTERNS: tuple[re.Pattern[str], ...] = (
 def _normalize_serotype(value: str) -> str:
     """血清型值归一：casefold + 剥离 "S."/"s"/"salmonella" 属名前缀与尾点。
 
-    "S. Typhimurium" → "typhimurium"，与 facts 的 sistr serovar 名可比较。
+    "S. Typhimurium" → "typhimurium"，与 facts 的血清型值可比较。
     """
     v = value.casefold().strip().rstrip(".")
     for prefix in ("salmonella ", "s. ", "s "):

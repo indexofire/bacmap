@@ -41,7 +41,6 @@ _PATHOGEN_FIELDS = frozenset(
         "cgmlst_scheme",
         "amrfinder_organism",
         "gspec_screens",
-        "serotype_engine",
         "snp_group",
         "plan",
         "enabled",
@@ -61,7 +60,6 @@ class PathogenSpec:
     cgmlst_scheme: str | None = None
     amrfinder_organism: str | None = None
     gspec_screens: tuple[str, ...] = ()
-    serotype_engine: str | None = None
     snp_group: str | None = None
     plan: dict[str, bool] = field(default_factory=dict)
     enabled: bool = True
@@ -83,7 +81,6 @@ class WorkflowTables:
     cgmlst_schemes: dict[str, str]
     amrfinder_organisms: dict[str, str]
     gspec_screens: dict[str, list[str]]
-    serotype_engines: dict[str, str]
     snp_groups: dict[str, dict[str, Any]]
     cgmlst_species_groups: dict[str, dict[str, Any]]
     recombination_groups: list[str]
@@ -138,14 +135,6 @@ class PathogenRegistry:
             if p.enabled and p.gspec_screens
         }
 
-    def serotype_engines(self) -> dict[str, str]:
-        """物种码 → 血清型判定引擎（sistr / ecoh …）；志贺菌由 gspec shi_sero 承担。"""
-        return {
-            c: p.serotype_engine
-            for c, p in self.pathogens.items()
-            if p.enabled and p.serotype_engine is not None
-        }
-
     def groups_with_plan(self, key: str) -> list[str]:
         """声明了 ``plan[key]`` 的 SNP 组（如 recombination）。"""
         return [
@@ -196,7 +185,6 @@ class PathogenRegistry:
                     "cgmlst_scheme": p.cgmlst_scheme,
                     "amrfinder_organism": p.amrfinder_organism,
                     "gspec_screens": list(p.gspec_screens),
-                    "serotype_engine": p.serotype_engine,
                     "snp_group": p.snp_group,
                     "plan": p.plan,
                     "enabled": p.enabled,
@@ -256,7 +244,6 @@ def _validate_pathogen(code: str, raw: dict[str, Any]) -> PathogenSpec:
         cgmlst_scheme=raw.get("cgmlst_scheme"),
         amrfinder_organism=raw.get("amrfinder_organism"),
         gspec_screens=tuple(str(x) for x in screens),
-        serotype_engine=raw.get("serotype_engine"),
         snp_group=snp_group,
         plan={k: bool(v) for k, v in plan.items()},
         enabled=bool(raw.get("enabled", True)),
@@ -341,7 +328,6 @@ def get_workflow_tables() -> WorkflowTables:
         cgmlst_schemes=reg.cgmlst_schemes(),
         amrfinder_organisms=reg.amrfinder_organisms(),
         gspec_screens=reg.gspec_screens(),
-        serotype_engines=reg.serotype_engines(),
         snp_groups=reg.snp_groups(),
         cgmlst_species_groups=reg.cgmlst_species_groups(),
         recombination_groups=reg.groups_with_plan("recombination"),

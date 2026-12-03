@@ -27,8 +27,7 @@ openjdk = ">=11,<17"
 shovill = "1.1.0.*"
 snakemake = "9.27.*"
 pandas = ">=2.3"
-# sistr-cmd（bioconda）要求 numpy<2；显式钉住防止未来全量 pixi update 解到 numpy 2.x 破坏 sistr。
-numpy = "<2"
+numpy = ">=2,<3"
 # gspec 0.10 的 click CLI 需要 click>=8.2；>=8.5 与 gside/gspec 当前签名一致。
 click = ">=8.5"
 fastp = "1.3.5.*"
@@ -54,7 +53,6 @@ gmlst = "==0.6.3"
 # optional: upstream gaxis MCP adapter (bacmap_chart_* tools)
 gaxis = { git = "https://github.com/indexofire/gaxis.git", rev = "d6d8821" }
 biopython = ">=1.83"
-sistr-cmd = ">=1.1.3,<2"
 setuptools = "<81"
 pydantic = ">=2.0"
 pyrodigal = ">=3.0"
