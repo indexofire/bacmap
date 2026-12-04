@@ -22,9 +22,11 @@ blast = ">=2.16"
 bedtools = ">=2.31"
 seqkit = "2.13.*"
 sra-tools = ">=3.0"
-spades = ">=3.15"
+# Shovill 1.4.2 要求 SPAdes <4；bioconda build 0 无 python<3.12 约束，
+# build 1 引入该约束会与主环境 Python 3.12 冲突，故显式钉 build。
+spades = ">=3.15,<4"
 openjdk = ">=11,<17"
-shovill = "1.1.0.*"
+shovill = { version = "==1.4.2", build = "hdfd78af_0" }
 snakemake = "9.27.*"
 pandas = ">=2.3"
 numpy = ">=2,<3"
@@ -53,6 +55,7 @@ gmlst = "==0.6.3"
 # optional: upstream gaxis MCP adapter (bacmap_chart_* tools)
 gaxis = { git = "https://github.com/indexofire/gaxis.git", rev = "d6d8821" }
 biopython = ">=1.83"
+# SPAdes 3.15 仍 import distutils；Python 3.12 由 setuptools 提供兼容层，勿移除。
 setuptools = "<81"
 pydantic = ">=2.0"
 pyrodigal = ">=3.0"

@@ -11,6 +11,16 @@
   `engines`），避免主版本漂移导致 CI 产物校验失败；`.gitattributes` 将 `static/console/` 标为生成文件
   （`linguist-generated -diff merge=binary`），`frontend/package-lock.json` 标为生成文件。
 
+### 组装工具链
+
+- `shovill` 从 1.1.0 升级到 **1.4.2**（bioconda build `hdfd78af_0`；build 1 带有
+  `python <3.12` 约束，与主环境 Python 3.12 冲突）。
+- 为满足 Shovill 1.4.2 的 `spades >=3.14,<4` 约束，SPAdes 由 4.3.0 调整到
+  **3.15.5**。
+- 已验证 `shovill --check` 及双端 reads 小样本组装（25 contigs / 170 kb）；
+  Python 3.12 下 SPAdes 3.15.5 经 setuptools 的 distutils 兼容层运行。
+- 测试基线保持 2575。
+
 ### 依赖与血清型
 
 - 移除 `sistr-cmd` 依赖及 `typing_sistr` 规则、`tools.sistr` 配置和

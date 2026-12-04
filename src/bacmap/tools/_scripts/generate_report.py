@@ -1404,7 +1404,7 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     <h2>三元证据链</h2>
     <p><strong>strain_id:</strong> <span class="mono">{sample_id}</span></p>
     <p><strong>pipeline_version:</strong> <span class="mono">{summary.get("pipeline_version", "salmonella-workflow-v0.1")}</span></p>
-    <p><strong>tool_versions:</strong> fastp, Shovill 1.1.0, blastn 2.17.0+, gspec, gmlst, Bakta 1.12, eggNOG-mapper, QUAST, AMRFinderPlus 4.2.7</p>
+    <p><strong>tool_versions:</strong> fastp, Shovill 1.4.2, blastn 2.17.0+, gspec, gmlst, Bakta 1.12, eggNOG-mapper, QUAST, AMRFinderPlus 4.2.7</p>
     <p><strong>database_versions:</strong> CARD, VFDB, PlasmidFinder, PubMLST salmonella_2</p>
   </section>
 </main>
