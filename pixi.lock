@@ -359,6 +359,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/yte-1.9.4-pyhd8ed1ab_0.conda
       - pypi: ./
       - pypi: git+https://github.com/indexofire/gaxis.git?rev=d6d8821#d6d88211e7133cd9fae1c95d48ceca6172327491
+      - pypi: git+https://github.com/indexofire/gside.git?rev=9b3f4e9#9b3f4e9b79ef2aaf945d225a21778f431d801e3a
       - pypi: https://files.pythonhosted.org/packages/01/8e/1e35281b8ab6d5d72ebe9911edcdffa3f36b04ed9d51dec6dd140396e220/scipy-1.17.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/04/0e/fa173c5919b410923b849d6ab36da13b44e93c0ef45a6e3f9654b17104af/pydantic_ai_slim-2.68.0-py3-none-any.whl
@@ -408,7 +409,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/18/489c97b834dfff9cf2fc2507cede4bcd4b11e67f84bc462acd1992496f86/structlog-26.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/2d/610db864d7513158cebb8f36cc88e67e73bd6c7aa1905ef18d89e1281c81/opentelemetry_api-1.45.2-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/ad/8e/4bbfa12429ea0145e4bf069b2423abdb8579838ab6d1e76d80a044dfd0ca/gseek-0.10.5-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/af/c2/ce417c397afa5181f0e3c6ff01a4d01639414e1adef08730d97571297151/httpcore2-2.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/db/dceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5/cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
@@ -422,12 +422,12 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/dd/1b/6b1b4164ec734cac911460ab599bfbe46afedd42c5c9627fe4235942c314/python_multipart-0.0.33-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/de/02/1156d5f5307f573b901b14373848b84e69ca6cab09169b8cc97d16a181f9/griffelib-2.4.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/e4/a6/9dc1776d31e7c35c91a227eaa64bbfd6fec57bb9bc8e5161f75640bfc806/gside-0.2.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e9/3b/267f19a008d13c704dc0b044138a56239272a43531ccb05464129d0fbd01/tibs-0.5.7-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ec/1d/23801cf008f71575f0a4800463f349afa5f04b27fe783178a45cdc4d5edf/pyphen-0.18.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f4/5f/578ead50879d1f524e4c25c54b3b9f09e1fcda0477267fe82b3aa154dab3/screed-1.2.0.tar.gz
       - pypi: https://files.pythonhosted.org/packages/f8/1d/1da9410dddf9ce677a4b8edf99a31ab8687967b123769935210eb01bbf99/gmlst-0.6.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ff/7b/764ec39f604f812c3cef29d5ec1032c96169331eff5948253fd562501743/sourmash-4.9.4-py3-none-manylinux_2_28_x86_64.whl
   dev:
@@ -841,6 +841,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/yte-1.9.4-pyhd8ed1ab_0.conda
       - pypi: ./
       - pypi: git+https://github.com/indexofire/gaxis.git?rev=d6d8821#d6d88211e7133cd9fae1c95d48ceca6172327491
+      - pypi: git+https://github.com/indexofire/gside.git?rev=9b3f4e9#9b3f4e9b79ef2aaf945d225a21778f431d801e3a
       - pypi: https://files.pythonhosted.org/packages/01/8e/1e35281b8ab6d5d72ebe9911edcdffa3f36b04ed9d51dec6dd140396e220/scipy-1.17.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/04/0e/fa173c5919b410923b849d6ab36da13b44e93c0ef45a6e3f9654b17104af/pydantic_ai_slim-2.68.0-py3-none-any.whl
@@ -889,7 +890,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/9c/a0/d4f2b313c3236784264b88b5d4f1cc4a5cc78ca14c1fb8430e0af3173120/gmeta-0.1.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a1/38/df03f564f43cec2684823f3cccae1a652ee7face1cbaa76fb223096e64d7/werkzeug-3.1.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/18/489c97b834dfff9cf2fc2507cede4bcd4b11e67f84bc462acd1992496f86/structlog-26.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/ad/8e/4bbfa12429ea0145e4bf069b2423abdb8579838ab6d1e76d80a044dfd0ca/gseek-0.10.5-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/db/dceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5/cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/bb/28/96130c970c236e4278a188cb6b8dec2500ff395ddcebb74c6171f5fc6069/watchdog-7.1.0-py3-none-manylinux_2_17_x86_64.whl
@@ -902,13 +902,13 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/c9/e4/da953f0f6202c0f080a6b3e3e906a8bb7eb885615eacff28b9877d5eddf5/simplejson-4.3.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/de/02/1156d5f5307f573b901b14373848b84e69ca6cab09169b8cc97d16a181f9/griffelib-2.4.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/e4/a6/9dc1776d31e7c35c91a227eaa64bbfd6fec57bb9bc8e5161f75640bfc806/gside-0.2.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e9/3b/267f19a008d13c704dc0b044138a56239272a43531ccb05464129d0fbd01/tibs-0.5.7-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/ec/1d/23801cf008f71575f0a4800463f349afa5f04b27fe783178a45cdc4d5edf/pyphen-0.18.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ee/12/3f55cfffe037d84db1b37fee7a91b461ce02b6303417ae6ce4abf82d50c7/backrefs-8.3-py312-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f4/5f/578ead50879d1f524e4c25c54b3b9f09e1fcda0477267fe82b3aa154dab3/screed-1.2.0.tar.gz
       - pypi: https://files.pythonhosted.org/packages/f7/ec/67fbef5d497f86283db54c22eec6f6140243aae73265799baaaa19cd17fb/ghp_import-2.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f8/1d/1da9410dddf9ce677a4b8edf99a31ab8687967b123769935210eb01bbf99/gmlst-0.6.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ff/7b/764ec39f604f812c3cef29d5ec1032c96169331eff5948253fd562501743/sourmash-4.9.4-py3-none-manylinux_2_28_x86_64.whl
   recomb:
@@ -9330,6 +9330,23 @@ packages:
   - mkdocs-static-i18n>=1.2 ; extra == 'docs'
   - snakemake>=8 ; extra == 'analysis'
   requires_python: '>=3.12'
+- pypi: git+https://github.com/indexofire/gside.git?rev=9b3f4e9#9b3f4e9b79ef2aaf945d225a21778f431d801e3a
+  name: gside
+  version: 0.2.5
+  requires_dist:
+  - click>=8.0
+  - gseek>=0.10.8
+  - pydantic>=2
+  - pyyaml>=6.0
+  - rich>=13
+  - pytest>=8.0 ; extra == 'dev'
+  - pytest-cov>=5.0 ; extra == 'dev'
+  - ruff>=0.5 ; extra == 'dev'
+  - pyright>=1.1 ; extra == 'dev'
+  - mkdocs>=1.6 ; extra == 'dev'
+  - mkdocs-material>=9.0 ; extra == 'dev'
+  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
+  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/01/8e/1e35281b8ab6d5d72ebe9911edcdffa3f36b04ed9d51dec6dd140396e220/scipy-1.17.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   name: scipy
   version: 1.17.1
@@ -10216,24 +10233,6 @@ packages:
   requires_dist:
   - typing-extensions>=4.5.0
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/ad/8e/4bbfa12429ea0145e4bf069b2423abdb8579838ab6d1e76d80a044dfd0ca/gseek-0.10.5-py3-none-any.whl
-  name: gseek
-  version: 0.10.5
-  sha256: 7a9c96bd9389cdfd8061196c0fee6180dba118d2998d9dc08c6ea1c742e5ac5b
-  requires_dist:
-  - hypothesis>=6.100 ; extra == 'dev'
-  - mkdocs-material>=9.5 ; extra == 'dev'
-  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
-  - mkdocs>=1.6 ; extra == 'dev'
-  - pre-commit>=3.7 ; extra == 'dev'
-  - pyright>=1.1 ; extra == 'dev'
-  - pytest-cov>=5.0 ; extra == 'dev'
-  - pytest>=8.0 ; extra == 'dev'
-  - ruff>=0.6 ; extra == 'dev'
-  - mkdocs-material>=9.5 ; extra == 'docs'
-  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
-  - mkdocs>=1.6 ; extra == 'docs'
-  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/af/c2/ce417c397afa5181f0e3c6ff01a4d01639414e1adef08730d97571297151/httpcore2-2.16.0-py3-none-any.whl
   name: httpcore2
   version: 2.16.0
@@ -10335,24 +10334,6 @@ packages:
   - platformdirs>=4.2 ; extra == 'pypi'
   - wheel>=0.42 ; extra == 'pypi'
   requires_python: '>=3.11'
-- pypi: https://files.pythonhosted.org/packages/e4/a6/9dc1776d31e7c35c91a227eaa64bbfd6fec57bb9bc8e5161f75640bfc806/gside-0.2.4-py3-none-any.whl
-  name: gside
-  version: 0.2.4
-  sha256: ae3c2902cbff3f6d45b38c5b5c5994d62dd27e5d833cd9761cfd7f460a704a55
-  requires_dist:
-  - click>=8.0
-  - gseek>=0.10.4
-  - pydantic>=2
-  - pyyaml>=6.0
-  - rich>=13
-  - mkdocs-material>=9.0 ; extra == 'dev'
-  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
-  - mkdocs>=1.6 ; extra == 'dev'
-  - pyright>=1.1 ; extra == 'dev'
-  - pytest-cov>=5.0 ; extra == 'dev'
-  - pytest>=8.0 ; extra == 'dev'
-  - ruff>=0.5 ; extra == 'dev'
-  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/e9/3b/267f19a008d13c704dc0b044138a56239272a43531ccb05464129d0fbd01/tibs-0.5.7-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
   name: tibs
   version: 0.5.7
@@ -10430,6 +10411,24 @@ packages:
   - ruff>=0.4 ; extra == 'dev'
   - gseek>=0.10.3 ; extra == 'gseek'
   requires_python: '>=3.12,<3.13'
+- pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
+  name: gseek
+  version: 0.10.8
+  sha256: 821d1d900f7a7f6917190a14f4f06e85ed2861b4ad1be2d516cd19003d6d3744
+  requires_dist:
+  - hypothesis>=6.100 ; extra == 'dev'
+  - mkdocs-material>=9.5 ; extra == 'dev'
+  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
+  - mkdocs>=1.6 ; extra == 'dev'
+  - pre-commit>=3.7 ; extra == 'dev'
+  - pyright>=1.1 ; extra == 'dev'
+  - pytest-cov>=5.0 ; extra == 'dev'
+  - pytest>=8.0 ; extra == 'dev'
+  - ruff>=0.6 ; extra == 'dev'
+  - mkdocs-material>=9.5 ; extra == 'docs'
+  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
+  - mkdocs>=1.6 ; extra == 'docs'
+  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl
   name: textual
   version: 8.2.8
