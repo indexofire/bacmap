@@ -76,7 +76,7 @@ class TestRunEscalation:
         mod = _load()
         table = {"marker": _raw("Unknown"), "panel": _raw("Salmonella")}
 
-        def fake(contigs, mode):
+        def fake(contigs, mode, db=""):
             return table.get(mode), None
 
         monkeypatch.setattr(mod, "_call_gside", fake)
@@ -88,7 +88,9 @@ class TestRunEscalation:
 
     def test_all_tiers_fail_keeps_unknown_with_attempts(self, tmp_path, monkeypatch):
         mod = _load()
-        monkeypatch.setattr(mod, "_call_gside", lambda c, m: (None, f"{m}: db not provisioned"))
+        monkeypatch.setattr(
+            mod, "_call_gside", lambda c, m, db="": (None, f"{m}: db not provisioned")
+        )
         out = self._run(mod, tmp_path, ["--mode", "simple", "--escalation"])
         assert out["species"] == "Unknown"
         assert out["escalated"] is True
@@ -97,7 +99,9 @@ class TestRunEscalation:
 
     def test_no_escalation_single_attempt(self, tmp_path, monkeypatch):
         mod = _load()
-        monkeypatch.setattr(mod, "_call_gside", lambda c, m: (_raw("Klebsiella_pneumoniae"), None))
+        monkeypatch.setattr(
+            mod, "_call_gside", lambda c, m, db="": (_raw("Klebsiella_pneumoniae"), None)
+        )
         out = self._run(mod, tmp_path, ["--mode", "simple"])
         assert out["escalated"] is False
         assert len(out["attempts"]) == 1
@@ -119,3 +123,94 @@ class TestIsIdentified:
     def test_identity_check(self, species, expected):
         mod = _load()
         assert mod._is_identified(species) is expected
+
+
+class TestDatabasePassthrough:
+    def test_call_gside_forwards_db(self, monkeypatch):
+        mod = _load()
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return type(
+                "P", (), {"stdout": json.dumps(_raw("Salmonella")), "returncode": 0, "stderr": ""}
+            )()
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+        raw, err = mod._call_gside("c.fasta", "sourmash", "sourmash:/data/rocks")
+        assert err is None
+        assert raw["verdict"]["species"] == "Salmonella"
+        assert seen["cmd"] == [
+            "gside",
+            "scan",
+            "c.fasta",
+            "--mode",
+            "sourmash",
+            "-d",
+            "sourmash:/data/rocks",
+        ]
+
+    def test_main_passes_db_to_each_tier(self, tmp_path, monkeypatch):
+        mod = _load()
+        seen = []
+
+        def fake(contigs, mode, db=""):
+            seen.append((mode, db))
+            return _raw("Salmonella"), None
+
+        monkeypatch.setattr(mod, "_call_gside", fake)
+        out = tmp_path / "species_id.json"
+        sys.argv = [
+            "gside_species.py",
+            "--contigs",
+            "c.fasta",
+            "--out",
+            str(out),
+            "--mode",
+            "sourmash",
+            "--db",
+            "sourmash:/data/rocks",
+        ]
+        assert mod.main() == 0
+        assert seen == [("sourmash", "sourmash:/data/rocks")]
+        assert json.loads(out.read_text())["species"] == "Salmonella"
+
+
+class TestDbSelectorRouting:
+    def test_layer_prefix_only_reaches_matching_mode(self):
+        mod = _load()
+        assert mod._db_for_mode("sourmash:/data/db", "sourmash") == "sourmash:/data/db"
+        assert mod._db_for_mode("sourmash:/data/db", "marker") == ""
+        assert mod._db_for_mode("ani:/data/db", "panel") == "ani:/data/db"
+        assert mod._db_for_mode("/data/db", "marker") == "/data/db"
+        assert mod._db_for_mode("", "marker") == ""
+
+    def test_escalation_forwards_db_only_to_matching_tier(self, tmp_path, monkeypatch):
+        mod = _load()
+        seen = []
+
+        def fake(contigs, mode, db=""):
+            seen.append((mode, db))
+            return (_raw("Unknown"), None) if mode != "sourmash" else (_raw("Salmonella"), None)
+
+        monkeypatch.setattr(mod, "_call_gside", fake)
+        out = tmp_path / "species_id.json"
+        sys.argv = [
+            "gside_species.py",
+            "--contigs",
+            "c.fasta",
+            "--out",
+            str(out),
+            "--mode",
+            "marker",
+            "--escalation",
+            "--db",
+            "sourmash:/data/db",
+        ]
+        assert mod.main() == 0
+        assert seen[:4] == [
+            ("marker", ""),
+            ("panel", ""),
+            ("mash_refseq", ""),
+            ("sourmash", "sourmash:/data/db"),
+        ]

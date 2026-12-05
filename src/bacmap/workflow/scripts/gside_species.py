@@ -67,10 +67,23 @@ def _is_identified(species: object) -> bool:
     return bool(species) and species_code(str(species)) != UNK
 
 
-def _call_gside(contigs: str, mode: str) -> tuple[dict | None, str | None]:
+def _db_for_mode(db: str, mode: str) -> str:
+    """Forward a `LAYER:PATH` selector only to its matching gside mode."""
+    if not db:
+        return ""
+    prefix, sep, _ = db.partition(":")
+    if sep and prefix in MODE_MAP:
+        return db if MODE_MAP[prefix] == mode else ""
+    return db
+
+
+def _call_gside(contigs: str, mode: str, db: str = "") -> tuple[dict | None, str | None]:
+    cmd = ["gside", "scan", contigs, "--mode", mode]
+    if db:
+        cmd.extend(["-d", db])
     try:
         proc = subprocess.run(
-            ["gside", "scan", contigs, "--mode", mode],
+            cmd,
             capture_output=True,
             text=True,
             timeout=600,
@@ -113,13 +126,20 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--contigs", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--mode", default="simple", help="起始档（marker/ani/mash/sourmash/gtdbtk/all；兼容旧别名）")
+    ap.add_argument(
+        "--mode", default="simple", help="起始档（marker/ani/mash/sourmash/gtdbtk/all；兼容旧别名）"
+    )
     ap.add_argument(
         "--escalation",
         action="store_true",
         help="未定种时按档位阶梯升级（marker→ani→mash→sourmash→gtdbtk→all）",
     )
     ap.add_argument("--mode-max", default="all", help="升级上限档位")
+    ap.add_argument(
+        "--db",
+        default="",
+        help="gside database selector forwarded as -d (for example sourmash:/path/to/db)",
+    )
     args = ap.parse_args()
 
     ladder = _ladder(args.mode, args.escalation, args.mode_max)
@@ -127,7 +147,7 @@ def main() -> int:
     chosen: tuple[str, dict] | None = None
 
     for mode in ladder:
-        raw, err = _call_gside(args.contigs, mode)
+        raw, err = _call_gside(args.contigs, mode, _db_for_mode(args.db, mode))
         if raw is None:
             attempts.append({"mode": mode, "species": None, "confidence": None, "error": err})
             continue

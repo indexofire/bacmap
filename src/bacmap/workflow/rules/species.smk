@@ -5,6 +5,7 @@
 # gside `all` 模式内部已完成多法仲裁并自动纳入 GTDB-Tk 档（就绪后），
 # 故此处不再保留 species_ani / species_sourmash 等分档占位规则。
 
+import shlex
 import sys
 
 rule species_identify:
@@ -17,9 +18,14 @@ rule species_identify:
         python = sys.executable,
         mode = config["species_mode"],
         escalation = "--escalation" if config.get("species_escalation", False) else "",
-        mode_max = config.get("species_mode_max", "all")
+        mode_max = config.get("species_mode_max", "all"),
+        db = (
+            "--db " + shlex.quote(str(config["species_db"]))
+            if config.get("species_db")
+            else ""
+        )
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "{params.python} {params.py_script} "
         "--contigs {input.contigs} --out {output.result} --mode {params.mode} "
-        "--mode-max {params.mode_max} {params.escalation}"
+        "--mode-max {params.mode_max} {params.escalation} {params.db}"
