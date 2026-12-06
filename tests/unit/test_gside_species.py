@@ -76,7 +76,7 @@ class TestRunEscalation:
         mod = _load()
         table = {"marker": _raw("Unknown"), "panel": _raw("Salmonella")}
 
-        def fake(contigs, mode, db=""):
+        def fake(contigs, mode, db="", ncbi_metadata=""):
             return table.get(mode), None
 
         monkeypatch.setattr(mod, "_call_gside", fake)
@@ -89,7 +89,9 @@ class TestRunEscalation:
     def test_all_tiers_fail_keeps_unknown_with_attempts(self, tmp_path, monkeypatch):
         mod = _load()
         monkeypatch.setattr(
-            mod, "_call_gside", lambda c, m, db="": (None, f"{m}: db not provisioned")
+            mod,
+            "_call_gside",
+            lambda c, m, db="", ncbi_metadata="": (None, f"{m}: db not provisioned"),
         )
         out = self._run(mod, tmp_path, ["--mode", "simple", "--escalation"])
         assert out["species"] == "Unknown"
@@ -100,7 +102,9 @@ class TestRunEscalation:
     def test_no_escalation_single_attempt(self, tmp_path, monkeypatch):
         mod = _load()
         monkeypatch.setattr(
-            mod, "_call_gside", lambda c, m, db="": (_raw("Klebsiella_pneumoniae"), None)
+            mod,
+            "_call_gside",
+            lambda c, m, db="", ncbi_metadata="": (_raw("Klebsiella_pneumoniae"), None),
         )
         out = self._run(mod, tmp_path, ["--mode", "simple"])
         assert out["escalated"] is False
@@ -154,7 +158,7 @@ class TestDatabasePassthrough:
         mod = _load()
         seen = []
 
-        def fake(contigs, mode, db=""):
+        def fake(contigs, mode, db="", ncbi_metadata=""):
             seen.append((mode, db))
             return _raw("Salmonella"), None
 
@@ -189,7 +193,7 @@ class TestDbSelectorRouting:
         mod = _load()
         seen = []
 
-        def fake(contigs, mode, db=""):
+        def fake(contigs, mode, db="", ncbi_metadata=""):
             seen.append((mode, db))
             return (_raw("Unknown"), None) if mode != "sourmash" else (_raw("Salmonella"), None)
 
@@ -214,3 +218,102 @@ class TestDbSelectorRouting:
             ("mash_refseq", ""),
             ("sourmash", "sourmash:/data/db"),
         ]
+
+
+class TestNcbiSpeciesExtraction:
+    def _raw_with_ncbi(self, mode: str = "gtdbtk") -> dict:
+        raw = _raw("Sarcina_perfringens")
+        raw["methods"]["gtdbtk"] = {
+            "result": {
+                "species": "Sarcina_perfringens",
+                "ncbi_species": "Clostridium_perfringens",
+                "classification": "...g__Sarcina;s__Sarcina perfringens",
+            }
+        }
+        raw["verdict"]["basis"] = ["gtdbtk"]
+        return raw
+
+    def test_gtdbtk_payload_uses_ncbi_species(self):
+        mod = _load()
+        payload = mod._payload_from_raw(self._raw_with_ncbi(), "gtdbtk", [], False)
+        assert payload["species"] == "Clostridium_perfringens"
+        assert payload["ncbi_species"] == "Clostridium_perfringens"
+
+    def test_all_mode_uses_ncbi_when_gtdbtk_wins(self):
+        mod = _load()
+        payload = mod._payload_from_raw(self._raw_with_ncbi(), "all", [], True)
+        assert payload["species"] == "Clostridium_perfringens"
+
+    def test_without_ncbi_falls_back_to_gtdb_species(self):
+        mod = _load()
+        raw = _raw("Sarcina_perfringens")
+        raw["verdict"]["basis"] = ["gtdbtk"]
+        raw["methods"]["gtdbtk"] = {"result": {"species": "Sarcina_perfringens"}}
+        payload = mod._payload_from_raw(raw, "gtdbtk", [], False)
+        assert payload["species"] == "Sarcina_perfringens"
+        assert payload["ncbi_species"] is None
+
+    def test_call_gside_forwards_ncbi_metadata_for_gtdbtk(self, monkeypatch):
+        mod = _load()
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return type(
+                "P",
+                (),
+                {"stdout": json.dumps(_raw("Sarcina_perfringens")), "returncode": 0, "stderr": ""},
+            )()
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+        mod._call_gside("c.fasta", "gtdbtk", ncbi_metadata="bac120_metadata.tsv.gz")
+        assert seen["cmd"][-2:] == ["--gtdbtk-ncbi-metadata", "bac120_metadata.tsv.gz"]
+
+    def test_ncbi_metadata_is_not_sent_to_marker(self, monkeypatch):
+        mod = _load()
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return type(
+                "P", (), {"stdout": json.dumps(_raw("Salmonella")), "returncode": 0, "stderr": ""}
+            )()
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+        mod._call_gside("c.fasta", "marker", ncbi_metadata="bac120_metadata.tsv.gz")
+        assert "--gtdbtk-ncbi-metadata" not in seen["cmd"]
+
+
+class TestMainNcbiExtraction:
+    def test_main_writes_ncbi_species(self, tmp_path, monkeypatch):
+        mod = _load()
+        raw = _raw("Sarcina_perfringens")
+        raw["methods"]["gtdbtk"] = {
+            "result": {"species": "Sarcina_perfringens", "ncbi_species": "Clostridium_perfringens"}
+        }
+        raw["verdict"]["basis"] = ["gtdbtk"]
+        seen = {}
+
+        def fake(contigs, mode, db="", ncbi_metadata=""):
+            seen["ncbi"] = ncbi_metadata
+            return raw, None
+
+        monkeypatch.setattr(mod, "_call_gside", fake)
+        out = tmp_path / "species_id.json"
+        sys.argv = [
+            "gside_species.py",
+            "--contigs",
+            "c.fasta",
+            "--out",
+            str(out),
+            "--mode",
+            "gtdbtk",
+            "--gtdbtk-ncbi-metadata",
+            "bac120_metadata.tsv.gz",
+        ]
+        assert mod.main() == 0
+        payload = json.loads(out.read_text())
+        assert seen["ncbi"] == "bac120_metadata.tsv.gz"
+        assert payload["species"] == "Clostridium_perfringens"
+        assert payload["ncbi_species"] == "Clostridium_perfringens"
+        assert payload["attempts"][0]["species"] == "Clostridium_perfringens"

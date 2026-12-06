@@ -328,6 +328,12 @@ export CHECKM2_DB=/srv/db/checkm2
 export GTDBTK_DATA_PATH=/srv/db/gtdbtk
 ```
 
+GTDB-Tk species calls can include NCBI names. Place the GTDB metadata table at
+`$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or override
+`BACMAP_GTDBTK_NCBI_METADATA`); the workflow then passes
+`--gtdbtk-ncbi-metadata` automatically and records `ncbi_species` as the
+species call. Without the file, GTDB labels are used.
+
 Register external tool databases in `$BACMAP_HOME/refs/manifest.json` so every run record can name
 the exact versions used:
 

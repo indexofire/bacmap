@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+### 物种鉴定
+
+- GTDB-Tk 结果默认启用 NCBI 翻译：`species.smk` 会查找
+  `refs/gside/bac120_metadata.tsv.gz`（或 `BACMAP_HOME/bac120_metadata.tsv.gz`，
+  可用 `BACMAP_GTDBTK_NCBI_METADATA`/`species_ncbi_metadata` 覆盖），存在时向
+  `gside scan -m gtdbtk` 传入 `--gtdbtk-ncbi-metadata`。
+- `gside_species.py` 在 gtdbtk/all 档优先提取 `methods.gtdbtk.result.ncbi_species`
+  作为顶层 `species`（例如 GTDB 的 `Sarcina_perfringens` 报告为 NCBI 的
+  `Clostridium_perfringens`）；翻译缺失时回退 GTDB `species`，并在 payload
+  中保留 `ncbi_species`。
+- gside 固定到 `a998626`（NCBI 翻译 + gtdbtk 内存自适应默认参数），gseek
+  0.10.8；`pixi.lock` 已更新。
+- 测试基线 2575 → **2586**。
+
 ### 构建
 
 - 控制台构建环境 Node 固定为 26.x LTS（`pixi.toml` `nodejs = "26.*"`、`frontend/package.json`

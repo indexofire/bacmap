@@ -5,8 +5,37 @@
 # gside `all` 模式内部已完成多法仲裁并自动纳入 GTDB-Tk 档（就绪后），
 # 故此处不再保留 species_ani / species_sourmash 等分档占位规则。
 
+import os
 import shlex
 import sys
+from pathlib import Path
+
+def _resolve_ncbi_metadata() -> str:
+    configured = (
+        os.environ.get("BACMAP_GTDBTK_NCBI_METADATA")
+        or str(config.get("species_ncbi_metadata") or "")
+    ).strip()
+    refs = Path(os.environ.get("BACMAP_REFS_DIR", str(PROJECT_ROOT / "refs")))
+    candidates = [configured] if configured else []
+    candidates += [
+        str(refs / "gside" / "bac120_metadata.tsv.gz"),
+        str(PROJECT_ROOT / "bac120_metadata.tsv.gz"),
+    ]
+    for value in candidates:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        if path.is_file():
+            return str(path)
+    return ""
+
+
+_NCBI_METADATA = _resolve_ncbi_metadata()
+_NCBI_ARG = (
+    "--gtdbtk-ncbi-metadata " + shlex.quote(_NCBI_METADATA)
+    if _NCBI_METADATA
+    else ""
+)
 
 rule species_identify:
     input:
@@ -23,9 +52,10 @@ rule species_identify:
             "--db " + shlex.quote(str(config["species_db"]))
             if config.get("species_db")
             else ""
-        )
+        ),
+        ncbi = _NCBI_ARG
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "{params.python} {params.py_script} "
         "--contigs {input.contigs} --out {output.result} --mode {params.mode} "
-        "--mode-max {params.mode_max} {params.escalation} {params.db}"
+        "--mode-max {params.mode_max} {params.escalation} {params.db} {params.ncbi}"

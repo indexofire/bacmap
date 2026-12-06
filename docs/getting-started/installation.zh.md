@@ -305,6 +305,12 @@ export CHECKM2_DB=/srv/db/checkm2
 export GTDBTK_DATA_PATH=/srv/db/gtdbtk
 ```
 
+GTDB-Tk 物种结果可同时给出 NCBI 名称。把 GTDB metadata 表放在
+`$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或用
+`BACMAP_GTDBTK_NCBI_METADATA` 覆盖）；工作流会自动传入
+`--gtdbtk-ncbi-metadata`，并把 `ncbi_species` 作为物种结果。没有该文件时
+回退到 GTDB 标签。
+
 在 `$BACMAP_HOME/refs/manifest.json` 中登记外部工具数据库，这样每条运行记录都能写明所用
 的确切版本：
 

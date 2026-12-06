@@ -140,3 +140,17 @@ class TestFastqsEvidenceChain:
         _write_samples(wf_home, ["ASM-001\tSalmonella\t\t\tgs/ASM-001/ASM-001.fasta"])
         files = asyncio.run(asyncio.to_thread(_fastqs, wf_home, ["ASM-001"]))
         assert files == [wf_home / "gs" / "ASM-001" / "ASM-001.fasta"]
+
+
+def test_ncbi_metadata_flag_is_added_when_default_file_exists(wf_home: Path):
+    metadata = wf_home / "refs" / "gside" / "bac120_metadata.tsv.gz"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(b"x")
+    asm_dir = wf_home / "gs" / "ASM-NCBI"
+    asm_dir.mkdir(parents=True)
+    (asm_dir / "ASM-NCBI.fasta").write_text(">c1\nACGTACGTACGT\n", encoding="utf-8")
+    _write_samples(wf_home, ["ASM-NCBI\tSalmonella\t\t\tgs/ASM-NCBI/ASM-NCBI.fasta"])
+    proc = _dry(wf_home, "ASM-NCBI")
+    assert proc.returncode == 0, proc.stderr[-800:]
+    assert "--gtdbtk-ncbi-metadata" in proc.stdout
+    assert str(metadata) in proc.stdout

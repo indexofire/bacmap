@@ -29,6 +29,10 @@ species_mode_max: "all"
 # (for example "sourmash:/data/gtdb-k31.rocksdb"). gside auto-detects zip vs
 # rocksdb; bacmap never converts or copies the database. Empty = gside default.
 species_db: ""
+# GTDB→NCBI translation metadata for gside gtdbtk/all modes. Relative paths
+# are resolved against project_root (BACMAP_HOME); default refs/gside/.
+# Missing file = translation disabled and GTDB species names are used.
+species_ncbi_metadata: "refs/gside/bac120_metadata.tsv.gz"
 kraken2_prefilter: false
 
 samples_file: "config/samples.tsv"

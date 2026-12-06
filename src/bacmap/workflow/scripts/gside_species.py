@@ -13,7 +13,8 @@ legacy 名称（ani→panel、mash→mash_refseq），两代 gside 都可运行�
 提示人工 `gside db setup --tier <tier>`。
 
 gside 恒以退出码 0 结束，单法错误写入对应 method 条目——此处按 verdict 与
-attempts 决定是否降级。
+attempts 决定是否降级。gtdbtk/all 档若带 NCBI 翻译，顶层 `species` 优先取
+`methods.gtdbtk.result.ncbi_species`，否则回退 GTDB `species`。
 """
 
 from __future__ import annotations
@@ -77,10 +78,14 @@ def _db_for_mode(db: str, mode: str) -> str:
     return db
 
 
-def _call_gside(contigs: str, mode: str, db: str = "") -> tuple[dict | None, str | None]:
+def _call_gside(
+    contigs: str, mode: str, db: str = "", ncbi_metadata: str = ""
+) -> tuple[dict | None, str | None]:
     cmd = ["gside", "scan", contigs, "--mode", mode]
     if db:
         cmd.extend(["-d", db])
+    if ncbi_metadata and mode in {"gtdbtk", "all"}:
+        cmd.extend(["--gtdbtk-ncbi-metadata", ncbi_metadata])
     try:
         proc = subprocess.run(
             cmd,
@@ -99,15 +104,35 @@ def _call_gside(contigs: str, mode: str, db: str = "") -> tuple[dict | None, str
     return (raw if isinstance(raw, dict) else None), None
 
 
+def _gtdbtk_result(raw: dict) -> dict:
+    methods = raw.get("methods") or {}
+    entry = methods.get("gtdbtk") or {}
+    result = entry.get("result") or {}
+    return result if isinstance(result, dict) else {}
+
+
+def _reported_species(raw: dict, mode: str) -> str | None:
+    """Prefer the NCBI translation when the GTDB-Tk tier is in play."""
+    if mode in {"gtdbtk", "all"}:
+        ncbi = _gtdbtk_result(raw).get("ncbi_species")
+        if ncbi and str(ncbi).lower() != "unknown":
+            return str(ncbi)
+    verdict = raw.get("verdict") or {}
+    return verdict.get("species")
+
+
 def _payload_from_raw(raw: dict, mode: str, attempts: list[dict], escalated: bool) -> dict:
     verdict = raw.get("verdict") or {}
     methods = raw.get("methods") or {}
     marker = methods.get("marker") or {}
-    interp = marker.get("interpretation") or f"Identified as {verdict.get('species')} (gside)"
+    species = _reported_species(raw, mode)
+    ncbi_species = _gtdbtk_result(raw).get("ncbi_species") if mode in {"gtdbtk", "all"} else None
+    interp = marker.get("interpretation") or f"Identified as {species} (gside)"
     if escalated:
         interp = f"{interp} [escalated to {mode}]"
     return {
-        "species": verdict.get("species"),
+        "species": species,
+        "ncbi_species": ncbi_species or None,
         "confidence": verdict.get("confidence"),
         "method": "+".join(verdict.get("basis") or ["gside"]),
         "detected_markers": marker.get("detected_markers") or [],
@@ -140,6 +165,11 @@ def main() -> int:
         default="",
         help="gside database selector forwarded as -d (for example sourmash:/path/to/db)",
     )
+    ap.add_argument(
+        "--gtdbtk-ncbi-metadata",
+        default="",
+        help="GTDB bac120_metadata.tsv.gz for NCBI translation (gtdbtk/all modes)",
+    )
     args = ap.parse_args()
 
     ladder = _ladder(args.mode, args.escalation, args.mode_max)
@@ -147,20 +177,26 @@ def main() -> int:
     chosen: tuple[str, dict] | None = None
 
     for mode in ladder:
-        raw, err = _call_gside(args.contigs, mode, _db_for_mode(args.db, mode))
+        raw, err = _call_gside(
+            args.contigs,
+            mode,
+            _db_for_mode(args.db, mode),
+            args.gtdbtk_ncbi_metadata,
+        )
         if raw is None:
             attempts.append({"mode": mode, "species": None, "confidence": None, "error": err})
             continue
+        species = _reported_species(raw, mode)
         verdict = raw.get("verdict") or {}
         attempts.append(
             {
                 "mode": mode,
-                "species": verdict.get("species"),
+                "species": species,
                 "confidence": verdict.get("confidence"),
                 "error": None,
             }
         )
-        if _is_identified(verdict.get("species")):
+        if _is_identified(species):
             chosen = (mode, raw)
             break
 
