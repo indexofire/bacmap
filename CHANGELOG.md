@@ -15,8 +15,7 @@
   作为顶层 `species`（例如 GTDB 的 `Sarcina_perfringens` 报告为 NCBI 的
   `Clostridium_perfringens`）；翻译缺失时回退 GTDB `species`，并在 payload
   中保留 `ncbi_species`。
-- gside 固定到 `a998626`（NCBI 翻译 + gtdbtk 内存自适应默认参数），gseek
-  0.10.8；`pixi.lock` 已更新。
+- gside 升级到 **0.2.6**（PyPI；NCBI 翻译 + gtdbtk 内存自适应默认参数 + validate 兼容修复），gseek 0.10.8；`pixi.lock` 已更新。
 - 测试基线 2575 → **2586**。
 
 ### 构建
