@@ -42,6 +42,7 @@ $BACMAP_HOME/
 ├── runs.sqlite           # run records
 ├── gom.sqlite            # GOM objects, datasets, strain index
 ├── baseline.sqlite       # baseline candidates/releases
+├── themes/               # installed third-party console themes (global)
 └── refs/                 # external databases + manifest.json
 ```
 

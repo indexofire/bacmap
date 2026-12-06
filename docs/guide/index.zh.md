@@ -89,6 +89,7 @@ bacmap 有四类人工界面和一个机器接口。它们都对接同一个任�
 
 - **第一次分析**：[快速开始](../getting-started/index.zh.md) → [教程](../getting-started/tutorial.zh.md)。
 - **日常提交与监控**：[界面](interfaces.zh.md)。
+- **控制台主题与第三方主题**：[控制台主题](themes.zh.md)。
 - **由智能体驱动的工作**：[智能体与计划](agent-plans.zh.md)。
 - **样本登记与元数据**：[数据与身份](data.zh.md)。
 - **结果、报告、运行记录**：[结果与证据](results.zh.md)。

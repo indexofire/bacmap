@@ -11,11 +11,14 @@ dashboard); `/` redirects there. The old Jinja task console has been removed: le
 equivalents. The SPA is served as prebuilt static assets: no Node/Bun is needed at runtime
 (ADR-01); Node is only used when rebuilding the frontend.
 
-The console ships **INK / PAPER / CONCRETE themes**: the theme menu in the top bar switches
+The console ships **INK / PAPER / CONCRETE themes**: the theme picker in **Settings** switches
 instantly and persists the choice in `localStorage` (`bacmap-theme`). INK is the dark instrument
 console, PAPER is a TailAdmin-like light document surface, and CONCRETE is a Swiss/brutalist
 gray template (grid paper, hard rules, Helvetica display, monospaced data, split-screen dashboard
-poster). Charts and sample HTML reports follow the theme: console links pass `?theme=light|gray`, and direct report URLs fall back to the `bacmap-theme` cookie set by the console.
+poster). Charts and sample HTML reports follow the theme: console links pass the current
+theme id, and direct report URLs fall back to the `bacmap-theme` cookie set by the console.
+Administrators can install global third-party themes from **Settings**; see
+[Console Themes](themes.md) for the package format and CSS contract.
 
 **Console login**: the default is a single deployment token (`BACMAP_WEB_TOKEN` +
 `BACMAP_WEB_AUTH=cookie`, stored in `$BACMAP_HOME/web.env`, 0600). For a shared workstation set
@@ -55,7 +58,7 @@ Console routes:
 | `/console/overview` | system overview (versions, paths, policy, sandbox) |
 | `/console/search` | unified search: specimens (background), isolates (wet-lab metadata) and libraries (analysis results) |
 | `/research` | advanced research tooling (phylogenetics, logistic, object writes; Jinja) |
-| `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=light|gray` for the light/gray report (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
+| `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=<id>` for a built-in or installed report theme (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
 | `/api/v1/*` | JSON API (see [HTTP API reference](../reference/api.md)) |
 
 Command palette: press `Ctrl/⌘K` anywhere (or `/` when focus is not in an input) to open the

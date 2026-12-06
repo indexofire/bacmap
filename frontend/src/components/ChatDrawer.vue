@@ -223,14 +223,7 @@ onBeforeUnmount(() => {
   pointer-events: auto;
   background: var(--panel);
   border-left: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-pop);
-}
-/* 浅色主题下 --shadow-pop 偏柔，抽屉与页面几乎同色：加一层描边阴影分层 */
-:root[data-theme="light"] .chat-dock__panel,
-:root[data-theme="gray"] .chat-dock__panel {
-  box-shadow:
-    -1px 0 0 var(--border),
-    -18px 0 40px rgba(16, 24, 40, 0.12);
+  box-shadow: var(--chat-panel-shadow, var(--shadow-pop));
 }
 .chat-dock--resizing .chat-dock__panel {
   user-select: none;

@@ -224,6 +224,9 @@ def _iter_backup_files(home: Path) -> list[Path]:
     runs_dir = home / "runs"
     if runs_dir.is_dir():
         files.extend(p for p in runs_dir.rglob("run_manifest.json") if p.is_file())
+    themes_dir = home / "themes"
+    if themes_dir.is_dir():
+        files.extend(p for p in themes_dir.rglob("*") if p.is_file())
     return files
 
 

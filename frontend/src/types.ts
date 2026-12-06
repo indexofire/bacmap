@@ -701,3 +701,15 @@ export type AgUiEvent =
   | { type: 'STATE_SNAPSHOT'; snapshot: Record<string, unknown>; timestamp?: number }
   | { type: 'STATE_DELTA'; delta: Array<Record<string, unknown>>; timestamp?: number }
   | { type: 'CUSTOM'; name: string; value: unknown; timestamp?: number }
+
+export interface ThemeInfo {
+  id: string
+  name: string
+  description: string
+  author: string
+  version: string
+  colorScheme: 'dark' | 'light'
+  order: number
+  swatch: string
+  builtin: boolean
+}

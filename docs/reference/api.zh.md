@@ -91,6 +91,10 @@ Origin: http://127.0.0.1:8800
 | POST | `/api/v1/wetlab/lab` | 新增化验结果（isolate/specimen 主体；需 CSRF） |
 | POST | `/api/v1/wetlab/lab/{id}` | 部分更新化验结果（需 CSRF） |
 | POST | `/api/v1/wetlab/lab/{id}/delete` | 删除化验结果（需 CSRF） |
+| GET | `/api/v1/themes` | 已安装的第三方控制台主题（公开本地元数据） |
+| GET | `/api/v1/themes/{id}/theme.css` | 校验后的主题 CSS（公开本地静态资源） |
+| POST | `/api/v1/themes` | 安装主题 zip（`theme.manage`，admin；multipart；需 CSRF） |
+| DELETE | `/api/v1/themes/{id}` | 删除主题（`theme.manage`，admin；需 CSRF） |
 | GET | `/api/v1/overview` | 系统概览（版本、路径、数据策略、沙箱、任务计数） |
 | GET | `/api/v1/stats` | 数据库统计（任务/运行/GOM/菌株/血清型/MLST/AMR/研究/知识库） |
 | GET | `/api/v1/samples?offset=&limit=&q=&species=&st=&serotype=&amr_gene=` | 结果索引分页/检索（`sort=sample_id|species|st|serovar|genome_size|contigs|gc_pct|n_card|n_vfdb|n_plasmid|analysis_date`） |

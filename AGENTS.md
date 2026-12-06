@@ -33,7 +33,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 2575 passed. Deleting tests
+7. **The test baseline must not regress**: currently 2597 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -168,7 +168,10 @@ the commands are, and where the boundaries lie.
    attachments/long-task gaxis/arbitrary-path opt-in) added another 12 tests,
    baseline 2532 → 2551; this batch (brand icons/three walkthrough rounds/Sprint
    A–C/login-loop fix) added 8 tests in total with no deletions, actual baseline
-   2526 → 2532;
+   2526 → 2532; gside 0.2.6 / GTDB-Tk NCBI translation added 11 tests, baseline
+   2575 → 2586; the console theme system (built-in `styles/themes/` registry,
+   admin-installed third-party zip themes with scoped-CSS validation, report/legacy
+   sync) added 11 tests, baseline 2586 → 2597;
    legitimate adjustments caused by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)
@@ -257,7 +260,7 @@ runtime Node).
 
 ## External tool dependencies (pixi [pypi-dependencies])
 
-- `gside ==0.2.4`, `gspec ==0.10.6`, `gmlst ==0.6.3`, `gseek ==0.10.5`: PyPI
+- `gside ==0.2.6`, `gspec ==0.11.1`, `gmlst ==0.6.4`, `gseek ==0.10.8`: PyPI
   releases
 - `gmeta ==0.1.2`: mNGS metagenomic analysis and surveillance reports (optional
   dependency, not in the default analysis path)

@@ -34,6 +34,7 @@ import type {
   ChatCapabilities,
   ChatSession,
   ChatMessage,
+  ThemeInfo,
 } from './types'
 
 export class ApiError extends Error {
@@ -196,6 +197,42 @@ export const api = {
       limit?: number
       rows: Array<Record<string, unknown>>
     }>(`/imports/${encodeURIComponent(id)}/preview?limit=${limit}`),
+
+  listThemes: () => request<{ items: ThemeInfo[] }>('/themes'),
+  installTheme: async (file: File) => {
+    const body = new FormData()
+    body.append('file', file)
+    const response = await fetch(appUrl('/api/v1/themes'), {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' },
+      body,
+      credentials: 'same-origin',
+    })
+    if (response.status === 401) {
+      window.location.assign(appUrl('/console/login'))
+      throw new ApiError(401, 'unauthorized', '需要登录')
+    }
+    const text = await response.text()
+    let parsed: unknown = null
+    if (text) {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = text
+      }
+    }
+    if (!response.ok) {
+      const record = (parsed ?? {}) as Record<string, unknown>
+      throw new ApiError(
+        response.status,
+        String(record.code ?? 'http_error'),
+        String(record.error ?? record.detail ?? '主题安装失败'),
+      )
+    }
+    return parsed as ThemeInfo
+  },
+  deleteTheme: (id: string) =>
+    request<{ deleted: boolean }>(`/themes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   uploadImport: async (file: File, fields: Record<string, string> = {}) => {
     const body = new FormData()
     body.append('file', file)

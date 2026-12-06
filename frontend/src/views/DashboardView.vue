@@ -10,9 +10,9 @@ import type { CountItem, DatabaseStats, Overview, TaskRow } from '../types'
 import SpeciesName from '../components/SpeciesName.vue'
 import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeLabel } from '../lib/format'
 import { mountChart } from '../lib/echarts'
-import { useTheme } from '../composables/useTheme'
+import { useThemeColors } from '../lib/themeColors'
 
-const { resolved: resolvedTheme } = useTheme()
+const colors = useThemeColors()
 const router = useRouter()
 
 const tasks = ref<TaskRow[]>([])
@@ -74,60 +74,22 @@ function recentNext() {
   if (recentPage.value < recentPageCount.value) recentPage.value += 1
 }
 
-const chartPalette = computed(() => {
-  if (resolvedTheme.value === 'light') {
-    return {
-      tooltipBg: '#ffffff',
-      tooltipBorder: '#e4e7ec',
-      text: '#344054',
-      muted: '#667085',
-      axis: '#e4e7ec',
-      split: '#eef0f3',
-      pieBorder: '#ffffff',
-      bar: '#5e6ad2',
-      running: '#2e90fa',
-      await: '#f79009',
-      ok: '#12b76a',
-      fail: '#f04438',
-      cancel: '#98a2b3',
-      pending: '#98a2b3',
-    }
-  }
-  if (resolvedTheme.value === 'gray') {
-    return {
-      tooltipBg: '#f7f7f2',
-      tooltipBorder: '#111111',
-      text: '#111111',
-      muted: '#3f3f3b',
-      axis: '#111111',
-      split: 'rgba(10,10,10,.12)',
-      pieBorder: '#f7f7f2',
-      bar: '#111111',
-      running: '#111111',
-      await: '#b88a2e',
-      ok: '#1f5c3a',
-      fail: '#a11b1b',
-      cancel: '#5a5a54',
-      pending: '#3f3f3b',
-    }
-  }
-  return {
-    tooltipBg: '#202123',
-    tooltipBorder: 'rgba(255,255,255,.12)',
-    text: '#d0d6e0',
-    muted: '#8a8f98',
-    axis: '#2a2b2e',
-    split: 'rgba(255,255,255,.06)',
-    pieBorder: '#191a1b',
-    bar: '#5e6ad2',
-    running: '#6aa1ff',
-    await: '#e8b64a',
-    ok: '#2fbe77',
-    fail: '#e5484d',
-    cancel: '#5c6167',
-    pending: '#8a8f98',
-  }
-})
+const chartPalette = computed(() => ({
+  tooltipBg: colors.value.tooltipBg,
+  tooltipBorder: colors.value.tooltipBorder,
+  text: colors.value.text,
+  muted: colors.value.muted,
+  axis: colors.value.axis,
+  split: colors.value.split,
+  pieBorder: colors.value.panel,
+  bar: colors.value.accent,
+  running: colors.value.running,
+  await: colors.value.await,
+  ok: colors.value.ok,
+  fail: colors.value.fail,
+  cancel: colors.value.cancel,
+  pending: colors.value.pending,
+}))
 
 const statusItems = computed(() => [
   { key: 'running', label: '运行中', value: stateCount('running'), color: chartPalette.value.running },
@@ -505,7 +467,7 @@ onBeforeUnmount(() => {
   trendChart?.dispose()
 })
 
-watch([statusItems, trend, resolvedTheme], () => {
+watch([statusItems, trend, colors], () => {
   void renderCharts()
 })
 </script>

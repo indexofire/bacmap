@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ECharts } from 'echarts/core'
 import { mountChart } from '../lib/echarts'
-import { useTheme } from '../composables/useTheme'
+import { useThemeColors } from '../lib/themeColors'
 import type { AssemblyContigStats, ContigBin } from '../types'
 
 const props = defineProps<{
@@ -10,7 +10,7 @@ const props = defineProps<{
   quastText?: string
 }>()
 
-const { resolved: resolvedTheme } = useTheme()
+const colors = useThemeColors()
 
 const lengthEl = ref<HTMLElement>()
 const gcEl = ref<HTMLElement>()
@@ -19,39 +19,15 @@ let lengthChart: ECharts | undefined
 let gcChart: ECharts | undefined
 let nxChart: ECharts | undefined
 
-const palette = computed(() => {
-  if (resolvedTheme.value === 'light') {
-    return {
-      bar: '#5e6ad2',
-      text: '#344054',
-      muted: '#667085',
-      axis: '#e4e7ec',
-      split: '#eef0f3',
-      tooltipBg: '#ffffff',
-      tooltipBorder: '#e4e7ec',
-    }
-  }
-  if (resolvedTheme.value === 'gray') {
-    return {
-      bar: '#111111',
-      text: '#26251f',
-      muted: '#6b6a63',
-      axis: '#c9c7bd',
-      split: '#e4e2d9',
-      tooltipBg: '#f5f4ef',
-      tooltipBorder: '#c9c7bd',
-    }
-  }
-  return {
-    bar: '#828fff',
-    text: '#d0d6e0',
-    muted: '#8a8f98',
-    axis: 'rgba(255,255,255,0.08)',
-    split: 'rgba(255,255,255,0.05)',
-    tooltipBg: '#0f1011',
-    tooltipBorder: 'rgba(255,255,255,0.1)',
-  }
-})
+const palette = computed(() => ({
+  bar: colors.value.accent,
+  text: colors.value.text,
+  muted: colors.value.muted,
+  axis: colors.value.axis,
+  split: colors.value.split,
+  tooltipBg: colors.value.tooltipBg,
+  tooltipBorder: colors.value.tooltipBorder,
+}))
 
 function fmtBp(value: unknown): string {
   const n = Number(value)
@@ -236,7 +212,7 @@ onBeforeUnmount(() => {
   nxChart?.dispose()
 })
 
-watch([() => props.stats, resolvedTheme], () => {
+watch([() => props.stats, colors], () => {
   void renderCharts()
 })
 </script>

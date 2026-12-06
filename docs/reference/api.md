@@ -65,6 +65,10 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/auth/status` | auth mode, login state and operator fingerprint (public) |
 | POST | `/api/v1/auth/login` | single-token: token → cookie; accounts: username/password → server-side session (public) |
 | POST | `/api/v1/auth/logout` | clear session + CSRF cookies (CSRF-protected) |
+| GET | `/api/v1/themes` | installed third-party console themes (public local metadata) |
+| GET | `/api/v1/themes/{id}/theme.css` | validated theme CSS (public local asset) |
+| POST | `/api/v1/themes` | install a theme zip (`theme.manage`, admin; multipart; CSRF) |
+| DELETE | `/api/v1/themes/{id}` | remove a theme (`theme.manage`, admin; CSRF) |
 | GET | `/api/v1/overview` | system overview (versions, paths, policy, sandbox, counts) |
 | GET | `/api/v1/stats` | database statistics (tasks/runs/GOM/strains/serotypes/MLST/AMR/research/knowledge) |
 | GET | `/api/v1/samples?cursor=&limit=` | completed-sample page (only the page is parsed) |

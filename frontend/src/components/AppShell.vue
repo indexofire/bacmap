@@ -82,6 +82,7 @@ let eventSource: EventSource | undefined
 const role = computed(() => auth.value?.role ?? '')
 const isManager = computed(() => !role.value || role.value === 'admin' || role.value === 'analyst')
 const isAdmin = computed(() => role.value === 'admin')
+const canManageThemes = computed(() => !role.value || role.value === 'admin')
 const chatEnabled = computed(() => chat.config.value?.enabled === true)
 const showChatToggle = computed(() => chatEnabled.value && route.path !== '/chat')
 
@@ -392,7 +393,12 @@ async function logout() {
 
     <CommandPalette :open="paletteOpen" :nav-items="navFlat" @close="closePalette" />
     <ChatDrawer v-if="showChatToggle" />
-    <SettingsDialog :open="settingsOpen" :version="version" @close="settingsOpen = false" />
+    <SettingsDialog
+      :open="settingsOpen"
+      :version="version"
+      :can-manage-themes="canManageThemes"
+      @close="settingsOpen = false"
+    />
     <LoginDialog :open="loginOpen" :auth="auth" @close="loginOpen = false" />
     <ToastHost />
   </div>

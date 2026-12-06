@@ -37,6 +37,7 @@ plugins:
             Configuration: 配置
             Natural-language tutorial: 自然语言教程
             Interfaces: 界面
+            Console Themes: 控制台主题
             Tasks & Gates: 任务与门
             Data & Identity: 数据与身份
             Agents & Plans: 智能体与计划
@@ -102,6 +103,7 @@ nav:
   - Guide:
       - guide/index.md
       - Interfaces: guide/interfaces.md
+      - Console Themes: guide/themes.md
       - Tasks & Gates: guide/tasks.md
       - Data & Identity: guide/data.md
       - Agents & Plans: guide/agent-plans.md

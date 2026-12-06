@@ -76,6 +76,7 @@ so there is nothing to rebuild.
 | Delete specimens/isolates, purge runs | yes | yes | no |
 | Research, runs, GOM, system overview | yes | yes | no |
 | Manage users | yes | no | no |
+| Install/remove third-party console themes | yes | no | no |
 
 After approval, unowned specimens/isolates are claimed for the submitter; existing owners
 are never overwritten. For a `user`, "own" means tasks/plans whose `submitted_by` is their username, plus

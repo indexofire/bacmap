@@ -18,6 +18,7 @@ dependencies = [
     "mappy>=2.24",
     "pyyaml>=6.0",
     "textual>=0.80",
+    "tinycss2>=1.5",
 ]
 
 [project.optional-dependencies]

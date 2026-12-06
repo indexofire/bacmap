@@ -31,6 +31,7 @@ class Permission(StrEnum):
     RESEARCH_WRITE = "research.write"
     SYSTEM_READ = "system.read"
     USER_MANAGE = "user.manage"
+    THEME_MANAGE = "theme.manage"
 
 
 _ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {

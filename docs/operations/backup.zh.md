@@ -12,7 +12,8 @@ bacmap backup --out /backup/full.zip --with-results
 - 实际生效的 `config.toml`（可为 `$BACMAP_HOME`、XDG 用户目录或 `BACMAP_CONFIG` 指向的文件）、`refs/manifest.json`；
 - 全部 SQLite 数据库：`tasks`、`dbos`、`runs`、`gom`、`baseline`、`research`、
   `data/bacmap`、`data/knowledge` —— 用 SQLite backup API 取得一致快照；
-- `runs/*/run_manifest.json`（磁盘侧证据链）。
+- `runs/*/run_manifest.json`（磁盘侧证据链）；
+- `themes/` 下已安装的第三方控制台主题。
 
 `dbos.sqlite` 保存工作流/步骤检查点；纳入后恢复时运行中任务可继续。结果（`results/`）与
 `workspaces/` 默认不包含，需要时加 `--with-results`。

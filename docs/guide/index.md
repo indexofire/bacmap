@@ -90,6 +90,7 @@ over MCP is confirmed in the same place.
 
 - **First analysis**: [Getting started](../getting-started/index.md) → [Tutorial](../getting-started/tutorial.md).
 - **Daily submission and monitoring**: [Interfaces](interfaces.md).
+- **Console themes and third-party themes**: [Console themes](themes.md).
 - **Agent-driven work**: [Agents & plans](agent-plans.md).
 - **Sample registration and metadata**: [Data & identity](data.md).
 - **Results, reports, run records**: [Results & evidence](results.md).

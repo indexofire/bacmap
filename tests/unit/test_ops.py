@@ -63,6 +63,9 @@ class TestBackupRestore:
         e = DbosTaskEngine(home)
         e.submit(TaskType.RECORD, {"kind": "metadata", "strain_id": "S1", "fields": {}}, "cli")
         shutdown_dbos()
+        theme = home / "themes" / "ocean"
+        theme.mkdir(parents=True)
+        (theme / "theme.css").write_text(':root[data-theme="ocean"]{}', encoding="utf-8")
         out = tmp_path / "backup.zip"
         cli.main(["backup", "--home", str(home), "--out", str(out)])
         assert out.is_file()
@@ -71,6 +74,7 @@ class TestBackupRestore:
         assert any(n.endswith("tasks.sqlite") for n in names)
         assert any(n.endswith("dbos.sqlite") for n in names)  # 工作流检查点
         assert "config.toml" in names
+        assert "themes/ocean/theme.css" in names
 
         target = tmp_path / "restored"
         cli.main(["restore", "--from", str(out), "--home", str(target)])

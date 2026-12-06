@@ -1,0 +1,63 @@
+"""Third-party console theme API (admin-installed, local-only)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import Response
+
+from bacmap.application.themes import MAX_PACKAGE_BYTES, ThemeService
+from bacmap.interfaces.web.auth import verify_csrf
+from bacmap.interfaces.web.rbac import Permission, require_permission
+from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
+
+
+def build_theme_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
+    """Mount ``/api/v1/themes`` routes.
+
+    Listing and CSS are public local assets (the SPA's early-paint script asks
+    for a saved theme before its normal API requests).  Install/delete are
+    admin-only; in legacy token/loopback mode there is no account principal and
+    the deployment operator keeps the old trusted-interface semantics.
+    """
+
+    def _service() -> ThemeService:
+        return ThemeService(engine.home)
+
+    def _require_csrf(request: Request) -> None:
+        if not verify_csrf(request, request.headers.get("x-csrf-token", "")):
+            raise HTTPException(403, "CSRF check failed")
+
+    @router.get("/themes")
+    def list_themes() -> dict[str, Any]:
+        return {"items": [item.to_dict() for item in _service().list()]}
+
+    @router.get("/themes/{theme_id}/theme.css")
+    def theme_css(theme_id: str) -> Response:
+        css = _service().read_css(theme_id)
+        return Response(
+            css,
+            media_type="text/css",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @router.post("/themes")
+    async def install_theme(
+        request: Request,
+        file: UploadFile = File(...),  # noqa: B008 — FastAPI dependency injection
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.THEME_MANAGE)
+        _require_csrf(request)
+        data = await file.read(MAX_PACKAGE_BYTES + 1)
+        if len(data) > MAX_PACKAGE_BYTES:
+            raise HTTPException(413, "theme package is too large (max 2 MiB)")
+        info = _service().install(data)
+        return info.to_dict()
+
+    @router.delete("/themes/{theme_id}")
+    def delete_theme(request: Request, theme_id: str) -> dict[str, bool]:
+        require_permission(request, Permission.THEME_MANAGE)
+        _require_csrf(request)
+        _service().delete(theme_id)
+        return {"deleted": True}

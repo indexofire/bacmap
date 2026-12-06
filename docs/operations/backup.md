@@ -12,7 +12,8 @@ Included by default:
 - the actually active `config.toml` (whether under `$BACMAP_HOME`, in the XDG user directory, or pointed to by `BACMAP_CONFIG`) and `refs/manifest.json`;
 - every SQLite database: `tasks`, `dbos`, `runs`, `gom`, `baseline`, `research`,
   `data/bacmap`, `data/knowledge` — via SQLite's backup API for a consistent snapshot;
-- `runs/*/run_manifest.json` (the on-disk evidence chain).
+- `runs/*/run_manifest.json` (the on-disk evidence chain);
+- installed third-party console themes under `themes/`.
 
 `dbos.sqlite` contains workflow/step checkpoints; including it lets in-flight tasks resume after a
 restore. Results (`results/`) and `workspaces/` are not included unless `--with-results`.

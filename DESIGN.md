@@ -27,10 +27,15 @@ with tokens inherited from §2–§7 of this document into `frontend/src/styles/
   instead of the old light tables; printing switches to a light style. Reports are embedded in the "完整报告" (full report) tab of sample detail (sandboxed
   iframe); visiting legacy URLs directly 307s back to the panel; legacy-template reports are automatically re-rendered on first access based on the `bacmap-report`
   version marker.
-- **Themes**: **INK / PAPER / CONCRETE** — three templates. INK is the dark instrument console (default), PAPER is a
-  TailAdmin-style light theme (light-gray canvas, white cards, thin borders, soft shadows), CONCRETE is a Swiss/brutalist
-  gray template (grid paper, hard borders and hard offset shadows, Helvetica large headings, monospace data, split-screen poster-style home).
-  Switched from the theme menu at top right, persisted in `localStorage`; charts and HTML reports follow the theme (`?theme=light|gray`).
+- **Themes**: three built-ins — **INK** (dark instrument console, default), **PAPER** (TailAdmin-style light theme), **CONCRETE**
+  (Swiss/brutalist gray: grid paper, hard borders/offset shadows, Helvetica headings, monospace data, split-screen poster home).
+  Built-ins live in `frontend/src/styles/themes/`; `frontend/src/themes.ts` is the registry (id/order/scheme/swatch). The picker
+  is in **Settings**, persisted in `localStorage`; charts read CSS tokens (`--accent`, `--chart-*`, `--st-*-dot`) so a theme does
+  not need component changes; HTML reports follow the theme via `?theme=<id>` or the `bacmap-theme` cookie.
+- **Third-party themes**: admins install a zip (`theme.json` + `theme.css`) from Settings; packages are stored globally under
+  `$BACMAP_HOME/themes/<id>/` and are available to every user. Installation validates the ID, selector scope and the restricted
+  CSS subset (no external URLs/`@import`/`@font-face`/script vectors), and the console/report CSP blocks network access even if
+  validation is bypassed. Ordinary accounts can select, not install. See `docs/guide/themes.md`.
 - **Pages**: dashboard (KPIs, 7-day trend, status donut, pending approvals, system status), tasks (filtering/submission drawer/
   detail/approval/event timeline), plans (list/parameters/hash confirmation/rejection), samples (list/summary/genes/annotation/
   HTML report), run records (detail/provenance comparison), data records (metadata/lab results/knowledge import and review),
@@ -79,7 +84,7 @@ each status semantics occupies one restrained hue; task IDs and timestamps are a
 The moment a visitor will remember: the breathing dot on the running-task badge, and the premium feel of amber on the "待审批" (awaiting approval) card.
 
 Dials (taste-skill §1, operations-console revision): VARIANCE 4 / MOTION 3 / DENSITY 6.
-Theme lock: **dark only** (light mode recorded as accepted debt, see §10).
+Theme: built-in dark/light/gray plus admin-installed third-party CSS themes (see §10).
 
 ## 1. Atmosphere & Identity
 
@@ -281,7 +286,7 @@ the sole ambient light of the "moonlight command console"; it doesn't move with 
 
 | Item | Location | Why accepted | Exit |
 |------|----------|--------------|------|
-| Dark theme only (no light mode) | whole site | User specified the Linear dark-native direction; long hours of monitoring a dark surface in duty/monitoring scenarios is easier on the eyes; a local tool has no dual-theme branding need | If the lab requires a light theme, add a light token table per §2 + `prefers-color-scheme` switching |
+| Third-party themes are validated CSS, not arbitrary JavaScript | web console / reports | Keeps the zero-network CSP and report sandbox intact; themes can restyle but not execute code | Revisit only with a separate plugin sandbox and security review |
 | Status Chinese-label mapping maintained inside the `_badges.html` macro | templates/_badges.html | The Jinja environment cannot be changed (app.py only allows adding a static mount); the macro is the single source of truth | Move it up if the backend ever opens env.globals |
 | Detail-page polling interval fixed at 2s, not configurable | `/console/tasks/{id}` (SPA) and legacy `task_detail.html` | Keep the existing polling contract, minimal JS | Add a route query or config option when the need arises |
 | No Lighthouse automation gate (local intranet tool) | QA process | Real-browser breakpoint + state traversal instead; this stack is a local console — bundle size is not the primary metric | Introduce it if the page count grows |

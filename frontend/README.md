@@ -32,10 +32,20 @@ frontend/
 │   ├── components/         # AppShell / 状态徽章 / 图标 / 提交抽屉 / Toast
 │   ├── composables/        # 轮询、Toast
 │   ├── lib/                # ECharts 按需加载、格式化
-│   ├── styles/             # tokens.css + app.css（全局设计系统）
+│   ├── styles/             # tokens.css + app.css + themes/（内置主题）
+│   ├── themes.ts           # 内置主题注册表（名称/顺序/色板）
 │   └── views/              # Dashboard/Tasks/TaskDetail/Plans/Samples/GOM/Research/.../Search
 └── vite.config.ts          # base=/static/console/，outDir=../src/.../static/console
 ```
+
+## 主题
+
+- 内置主题：`styles/themes/light.css`、`styles/themes/gray.css`；dark 使用
+  `tokens.css` 的默认 token。
+- 新增内置主题：在 `themes.ts` 注册元数据，并新增 `styles/themes/<id>.css`；
+  `main.ts` 显式 import。图表从 CSS token 读取颜色，不需要按主题改组件。
+- 第三方主题：管理员在设置中上传 zip（`theme.json` + `theme.css`），服务端校验
+  CSS 作用域和外联资源；详见 `docs/guide/themes.md`。
 
 ## 设计约束
 

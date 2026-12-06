@@ -10,10 +10,12 @@
 重定向到对应的 `/console/...`。SPA 以预构建静态资源提供：运行期不需要 Node/Bun
 （ADR-01）；Node 只在重新构建前端时使用。
 
-控制台提供 **INK / PAPER / CONCRETE 三套主题**：右上角主题菜单即时切换，选择写入
+控制台提供 **INK / PAPER / CONCRETE 三套主题**：在**设置**中切换即时生效，选择写入
 `localStorage`（`bacmap-theme`），刷新后保持。INK 为暗色仪器台，PAPER 为 TailAdmin
 风格浅色文档，CONCRETE 为 Swiss/brutalist 灰色模板（网格纸、硬边框、Helvetica 大标题、
-等宽数据与分屏海报式首页）。图表与样本 HTML 报告同步主题：控制台链接带 `?theme=light|gray`，直接打开报告 URL 时回退到控制台写入的 `bacmap-theme` cookie。
+等宽数据与分屏海报式首页）。图表与样本 HTML 报告同步主题：控制台链接带当前主题 ID，
+直接打开报告 URL 时回退到控制台写入的 `bacmap-theme` cookie。管理员可在**设置**中安装全局
+第三方主题；包格式与 CSS 约束见[控制台主题](themes.zh.md)。
 
 **控制台登录**：默认是单部署令牌（`BACMAP_WEB_TOKEN` + `BACMAP_WEB_AUTH=cookie`，写入
 `$BACMAP_HOME/web.env`，0600）。多人共用工作站时设置 `BACMAP_WEB_AUTH=accounts`，先在本机
@@ -51,7 +53,7 @@ pixi run -e web web-build
 | `/console/overview` | 系统概览（版本、路径、数据策略、沙箱） |
 | `/console/search` | 统一检索：样本（背景信息）、菌株（湿实验元数据）与测序数据（分析结果） |
 | `/research` | 高级研究工具（系统发育、logistic、对象写操作；Jinja） |
-| `/samples/{id}/report` | 独立报告页：自带固定目录导航与“返回控制台”；`?download=1` 改为附件，`?theme=light|gray` 浅色/灰色渲染，缺省时跟随控制台主题 cookie（`?embed=1` 隐藏独立页的返回链接，供控制台页签内嵌） |
+| `/samples/{id}/report` | 独立报告页：自带固定目录导航与“返回控制台”；`?download=1` 改为附件，`?theme=<id>` 按内置或已安装主题渲染，缺省时跟随控制台主题 cookie（`?embed=1` 隐藏独立页的返回链接，供控制台页签内嵌） |
 | `/api/v1/*` | JSON API（见 [HTTP API 参考](../reference/api.zh.md)） |
 
 命令面板：任意页面按 `Ctrl/⌘K`（或焦点不在输入框时按 `/`）打开「搜索或跳转」面板，顶栏搜索按钮与移动端搜索图标同样打开。面板按分组给出页面导航、测序数据、样本/菌株与任务的即时匹配（↑/↓ 选择、Enter 跳转、Esc 关闭、鼠标悬停即选中），空查询时显示最近访问；最后一项总是「在检索页中搜索」。

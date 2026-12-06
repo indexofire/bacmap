@@ -210,6 +210,59 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
         return resp
 
 
+def _render_themed_report(
+    home: Path,
+    request: Request,
+    path: Path,
+    *,
+    theme: str,
+    embed: int,
+    headers: dict[str, str],
+) -> Response | None:
+    """Inject a built-in or installed theme into a standalone report.
+
+    Reports are self-contained HTML under a sandbox CSP; installed theme CSS
+    must be embedded instead of linked.  Built-in dark uses the original file
+    untouched.
+    """
+    from bacmap.application.themes import ThemeService
+
+    service = ThemeService(home)
+    installed = {item.id for item in service.list()}
+    valid = {"dark", "light", "gray"} | installed
+    if theme not in valid:
+        cookie_theme = request.cookies.get("bacmap-theme", "")
+        theme = cookie_theme if cookie_theme in valid else "dark"
+    installed_theme = service.get(theme) if theme in installed else None
+    if theme in {"light", "gray"} or embed or installed_theme is not None:
+        html = path.read_text(encoding="utf-8")
+        attrs: list[str] = []
+        if theme in {"light", "gray"}:
+            attrs.append(f'data-report-theme="{theme}"')
+        if installed_theme is not None:
+            attrs.extend(
+                [
+                    f'data-theme="{theme}"',
+                    f'data-report-theme="{theme}"',
+                    f'style="color-scheme: {installed_theme.color_scheme}"',
+                ]
+            )
+        if embed:
+            attrs.append('data-report-embed="1"')
+        html = html.replace(
+            '<html lang="zh-CN">', f'<html lang="zh-CN" {" ".join(attrs)}>', 1
+        )
+        if installed_theme is not None:
+            css = service.read_css(theme)
+            html = html.replace(
+                "</head>", f'<style data-theme="{theme}">{css}</style></head>', 1
+            )
+        if embed:
+            html = html.replace("</head>", _REPORT_EMBED_STYLE + "</head>", 1)
+        return HTMLResponse(html, headers=headers)
+    return None
+
+
 def _build_sample_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     """样本 HTML 报告：内嵌到 SPA 样本页，旧深链重定向回面板。"""
 
@@ -264,23 +317,16 @@ def _build_sample_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                 else f'inline; filename="{sample_id}_report.html"'
             ),
         }
-        # 控制台主题：优先显式 ?theme=，否则读控制台写入的 cookie
-        # （直接访问 /samples/{id}/report、新标签打开也会跟随当前主题）。
-        if theme not in {"light", "gray", "dark"}:
-            cookie_theme = request.cookies.get("bacmap-theme", "")
-            if cookie_theme in {"light", "gray"}:
-                theme = cookie_theme
-        if theme in {"light", "gray"} or embed:
-            html = path.read_text(encoding="utf-8")
-            attrs = [f'data-report-theme="{theme}"'] if theme in {"light", "gray"} else []
-            if embed:
-                attrs.append('data-report-embed="1"')
-            html = html.replace(
-                '<html lang="zh-CN">', f'<html lang="zh-CN" {" ".join(attrs)}>', 1
-            )
-            if embed:
-                html = html.replace("</head>", _REPORT_EMBED_STYLE + "</head>", 1)
-            return HTMLResponse(html, headers=headers)
+        themed = _render_themed_report(
+            engine.home,
+            request,
+            path,
+            theme=theme,
+            embed=embed,
+            headers=headers,
+        )
+        if themed is not None:
+            return themed
         return FileResponse(
             path,
             media_type="text/html",

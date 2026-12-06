@@ -5,7 +5,8 @@ import { initDensity } from './lib/prefs'
 import { initTheme } from './composables/useTheme'
 import './styles/tokens.css'
 import './styles/app.css'
-import './styles/theme-gray.css'
+import './styles/themes/light.css'
+import './styles/themes/gray.css'
 
 initTheme()
 initDensity()

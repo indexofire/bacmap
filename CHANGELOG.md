@@ -18,6 +18,17 @@
 - gside 升级到 **0.2.6**（PyPI；NCBI 翻译 + gtdbtk 内存自适应默认参数 + validate 兼容修复），gseek 0.10.8；`pixi.lock` 已更新。
 - 测试基线 2575 → **2586**。
 
+### 外部工具
+
+- 确认 **gside 0.2.6**、**gseek 0.10.8** 已是最新发布版本；升级
+  **gspec 0.10.6 → 0.11.1**、**gmlst 0.6.3 → 0.6.4**。
+- gspec 0.11 的 screen/typing JSON 契约、cluster/composite 结果和 gseek
+  引擎路径已用真实副溶血弧菌基因组做 screen/typing 冒烟验证；bacmap 的
+  `run_gspec_typing.py` 与 summary 归一结果正常。
+- gmlst 0.6.4 主要是仓库布局和 MST 修复，CLI 契约不变；真实
+  `vparahaemolyticus_1` MLST 冒烟结果为 PERFECT，既有 cgMLST 解析测试通过。
+- 测试基线保持 2597。
+
 ### 构建
 
 - 控制台构建环境 Node 固定为 26.x LTS（`pixi.toml` `nodejs = "26.*"`、`frontend/package.json`
@@ -33,6 +44,23 @@
 - 已验证 `shovill --check` 及双端 reads 小样本组装（25 contigs / 170 kb）；
   Python 3.12 下 SPAdes 3.15.5 经 setuptools 的 distutils 兼容层运行。
 - 测试基线保持 2575。
+
+### 主题系统
+
+- 内置主题拆分为 `frontend/src/styles/themes/`（light/gray）与 `tokens.css`
+  的 dark 基础 token，新增 `frontend/src/themes.ts` 注册表；主题元数据、排序、
+  色板不再散落在设置组件和 `useTheme` 中。
+- 图表颜色改为从 CSS token（`--accent`、`--chart-*`、`--st-*-dot`）读取，
+  `DashboardView`/`AssemblyQcPanel` 不再按 `light/gray` 硬编码调色板。
+- 新增第三方主题：管理员在设置中上传 zip（`theme.json` + `theme.css`），
+  服务端校验 ID、选择器作用域、CSS 外联与体积后写入
+  `$BACMAP_HOME/themes/<id>/`；所有用户可选择，普通账号不能安装。
+- 新增 `/api/v1/themes` 列表/CSS/安装/删除接口；安装/删除受
+  `theme.manage` 权限保护（账号模式仅 admin，旧令牌/回环仍由部署操作员管理）。
+- 控制台、旧 Jinja 页面和独立 HTML 报告均跟随已安装主题；报告在请求时内联主题
+  CSS，保持 sandbox CSP 与自包含。
+- 主题规范与安全模型见 `docs/guide/themes.md`（中英文）。测试基线 2586 → 2597
+  （+11：主题包/CSS 校验/API/报告注入/主题 ID 契约）。
 
 ### 依赖与血清型
 

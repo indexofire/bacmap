@@ -307,6 +307,9 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     from bacmap.interfaces.web.chat import build_chat_routes
 
     build_chat_routes(router, engine)
+    from bacmap.interfaces.web.themes import build_theme_routes
+
+    build_theme_routes(router, engine)
     _research_routes(router, engine)
     app.include_router(router)
 

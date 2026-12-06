@@ -41,6 +41,7 @@ $BACMAP_HOME/
 ├── runs.sqlite           # 运行记录
 ├── gom.sqlite            # GOM 对象、数据集、菌株索引
 ├── baseline.sqlite       # 基线候选/发布
+├── themes/               # 已安装的第三方控制台主题（全局）
 └── refs/                 # 外部数据库 + manifest.json
 ```
 

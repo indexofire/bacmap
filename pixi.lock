@@ -370,9 +370,9 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/1a/f1/b474e930c4d910328780e3940da76f5aa5cbc48ce1fc14e44d239d9ea9db/cryptography-50.0.2-cp311-abi3-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/22/8b/0c53c869f29d3273536b896dd17f092549e34e35ffba4c7a60a6de1cb1c2/weasyprint-70.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/23/5a/fef8ec5f2b01e9c385ef2c70f4831d0fcaadba21e5f8daacd7ef6c771a2b/gspec-0.10.6-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/24/3e/a3d19004f520444aa410bd4302196e50a044c401fbd3d8b49dd89f7b1e8a/dbos-3.5.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/2e/23/10ea6a368db24907e42c2579acb76f996cf036474a809b0ad9424b522674/gspec-0.11.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/33/d2/8b283f6fc644260bb1fd44add72695bfa036b99d9cf050a53b3b27eba774/mappy-2.31.tar.gz
       - pypi: https://files.pythonhosted.org/packages/38/0c/b54a4fdd7f90a3af8b02ebc9ce6712c2c208b7926a2f7bad95c33ebbe943/uvicorn-0.54.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/43/23/0813ab091f60403c33cb741392ae77db13324587748df6f52167bf3a2404/numba-0.68.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -404,6 +404,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/90/45/f458fa2c388e79dd9d8b9b0c99f1d31b568f27388f2fdba7bb66bbc0c6ed/cachetools-6.2.6-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/94/b8/f1f62a5e3c0ad2ff1d189590bfa4c46b4f3b6e49cef6f26c6ee4e575394d/setuptools-80.10.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9c/a0/d4f2b313c3236784264b88b5d4f1cc4a5cc78ca14c1fb8430e0af3173120/gmeta-0.1.2-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/9e/e2/d459c805649284c13bfbc0f30585f4d1c932643ab76d82e808c7ed6b62c7/gmlst-0.6.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a0/49/2d76050f652082f1435f34a8ac9af6207b9aed8b81cde42e0bb121fa7c5a/fastapi-0.162.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a1/38/df03f564f43cec2684823f3cccae1a652ee7face1cbaa76fb223096e64d7/werkzeug-3.1.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl
@@ -426,7 +427,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ec/1d/23801cf008f71575f0a4800463f349afa5f04b27fe783178a45cdc4d5edf/pyphen-0.18.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f4/5f/578ead50879d1f524e4c25c54b3b9f09e1fcda0477267fe82b3aa154dab3/screed-1.2.0.tar.gz
-      - pypi: https://files.pythonhosted.org/packages/f8/1d/1da9410dddf9ce677a4b8edf99a31ab8687967b123769935210eb01bbf99/gmlst-0.6.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ff/7b/764ec39f604f812c3cef29d5ec1032c96169331eff5948253fd562501743/sourmash-4.9.4-py3-none-manylinux_2_28_x86_64.whl
@@ -853,9 +853,9 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/22/5b/dbc6a8cddc9cfa9c4971d59fb12bb8d42e161b7e7f8cc89e49137c5b279c/mkdocs-1.6.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/22/8b/0c53c869f29d3273536b896dd17f092549e34e35ffba4c7a60a6de1cb1c2/weasyprint-70.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/23/5a/fef8ec5f2b01e9c385ef2c70f4831d0fcaadba21e5f8daacd7ef6c771a2b/gspec-0.10.6-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/24/3e/a3d19004f520444aa410bd4302196e50a044c401fbd3d8b49dd89f7b1e8a/dbos-3.5.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/19/04f9b178c2d8a15b076c8b5140708fa6ffc5601fb6f1e975537072df5b2a/mergedeep-1.3.4-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/2e/23/10ea6a368db24907e42c2579acb76f996cf036474a809b0ad9424b522674/gspec-0.11.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/33/d2/8b283f6fc644260bb1fd44add72695bfa036b99d9cf050a53b3b27eba774/mappy-2.31.tar.gz
       - pypi: https://files.pythonhosted.org/packages/43/23/0813ab091f60403c33cb741392ae77db13324587748df6f52167bf3a2404/numba-0.68.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/46/c2/59c5b6cf4b762d80de04cf60f2d0deba1da2f4172a91c41eaee8933080a8/regex-2026.11.9-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
@@ -888,6 +888,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/90/96/04b8e52da071d28f5e21a805b19cb9390aa17a47462ac87f5e2696b9566d/paginate-0.5.7-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/94/b8/f1f62a5e3c0ad2ff1d189590bfa4c46b4f3b6e49cef6f26c6ee4e575394d/setuptools-80.10.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9c/a0/d4f2b313c3236784264b88b5d4f1cc4a5cc78ca14c1fb8430e0af3173120/gmeta-0.1.2-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/9e/e2/d459c805649284c13bfbc0f30585f4d1c932643ab76d82e808c7ed6b62c7/gmlst-0.6.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a1/38/df03f564f43cec2684823f3cccae1a652ee7face1cbaa76fb223096e64d7/werkzeug-3.1.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/18/489c97b834dfff9cf2fc2507cede4bcd4b11e67f84bc462acd1992496f86/structlog-26.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/db/dceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5/cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
@@ -907,7 +908,6 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/ee/12/3f55cfffe037d84db1b37fee7a91b461ce02b6303417ae6ce4abf82d50c7/backrefs-8.3-py312-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f4/5f/578ead50879d1f524e4c25c54b3b9f09e1fcda0477267fe82b3aa154dab3/screed-1.2.0.tar.gz
       - pypi: https://files.pythonhosted.org/packages/f7/ec/67fbef5d497f86283db54c22eec6f6140243aae73265799baaaa19cd17fb/ghp_import-2.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/f8/1d/1da9410dddf9ce677a4b8edf99a31ab8687967b123769935210eb01bbf99/gmlst-0.6.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ff/7b/764ec39f604f812c3cef29d5ec1032c96169331eff5948253fd562501743/sourmash-4.9.4-py3-none-manylinux_2_28_x86_64.whl
@@ -9305,6 +9305,7 @@ packages:
   - mappy>=2.24
   - pyyaml>=6.0
   - textual>=0.80
+  - tinycss2>=1.5
   - pytest>=8.0 ; extra == 'dev'
   - pytest-cov>=4.0 ; extra == 'dev'
   - ruff>=0.5 ; extra == 'dev'
@@ -9611,16 +9612,6 @@ packages:
   - ruff ; extra == 'test'
   - pillow>=12.1.0 ; extra == 'test'
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/23/5a/fef8ec5f2b01e9c385ef2c70f4831d0fcaadba21e5f8daacd7ef6c771a2b/gspec-0.10.6-py3-none-any.whl
-  name: gspec
-  version: 0.10.6
-  sha256: d8a06d1cdc729ad7c663e97700406e28eec71c747f6f7662d4d0c3817614f914
-  requires_dist:
-  - click>=8.2
-  - pydantic>=2.7
-  - rich>=13
-  - gseek>=0.10.5 ; extra == 'gseek'
-  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/24/3e/a3d19004f520444aa410bd4302196e50a044c401fbd3d8b49dd89f7b1e8a/dbos-3.5.0-py3-none-any.whl
   name: dbos
   version: 3.5.0
@@ -9664,6 +9655,16 @@ packages:
   version: 1.3.4
   sha256: 70775750742b25c0d8f36c55aed03d24c3384d17c951b3175d898bd778ef0307
   requires_python: '>=3.6'
+- pypi: https://files.pythonhosted.org/packages/2e/23/10ea6a368db24907e42c2579acb76f996cf036474a809b0ad9424b522674/gspec-0.11.1-py3-none-any.whl
+  name: gspec
+  version: 0.11.1
+  sha256: 08b5c2c34b6117d7470942616b6738ad445fde1d90be9a4eefb39d9904eae518
+  requires_dist:
+  - click>=8.2
+  - pydantic>=2.7
+  - rich>=13
+  - gseek>=0.10.6 ; extra == 'gseek'
+  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/33/d2/8b283f6fc644260bb1fd44add72695bfa036b99d9cf050a53b3b27eba774/mappy-2.31.tar.gz
   name: mappy
   version: '2.31'
@@ -10151,6 +10152,30 @@ packages:
   - pytest>=8.0 ; extra == 'dev'
   - ruff>=0.5 ; extra == 'dev'
   requires_python: '>=3.12,<3.13'
+- pypi: https://files.pythonhosted.org/packages/9e/e2/d459c805649284c13bfbc0f30585f4d1c932643ab76d82e808c7ed6b62c7/gmlst-0.6.4-py3-none-any.whl
+  name: gmlst
+  version: 0.6.4
+  sha256: 34d58f87542ec643c85f17693a721ddc839098fbdb25b5c50cc47180254f6dff
+  requires_dist:
+  - click>=8.1
+  - flask>=3.0
+  - gseek>=0.10.3
+  - numba>=0.60
+  - numpy>=1.26
+  - pyrodigal>=3.4
+  - pyyaml>=6.0
+  - requests>=2.31
+  - rich>=13.0
+  - xxhash>=3.0
+  - mkdocs-material>=9.5 ; extra == 'dev'
+  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
+  - mkdocs>=1.6 ; extra == 'dev'
+  - pyright>=1.1.409 ; extra == 'dev'
+  - pytest-cov>=5 ; extra == 'dev'
+  - pytest>=8.0 ; extra == 'dev'
+  - ruff>=0.4 ; extra == 'dev'
+  - gseek>=0.10.3 ; extra == 'gseek'
+  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/a0/49/2d76050f652082f1435f34a8ac9af6207b9aed8b81cde42e0bb121fa7c5a/fastapi-0.162.7-py3-none-any.whl
   name: fastapi
   version: 0.162.7
@@ -10388,30 +10413,6 @@ packages:
   - markdown ; extra == 'dev'
   - flake8 ; extra == 'dev'
   - wheel ; extra == 'dev'
-- pypi: https://files.pythonhosted.org/packages/f8/1d/1da9410dddf9ce677a4b8edf99a31ab8687967b123769935210eb01bbf99/gmlst-0.6.3-py3-none-any.whl
-  name: gmlst
-  version: 0.6.3
-  sha256: edbbf5b99d0eb754c27606655d573f7d2dd40749f6d362e402d53960213c2d76
-  requires_dist:
-  - click>=8.1
-  - flask>=3.0
-  - gseek>=0.10.3
-  - numba>=0.60
-  - numpy>=1.26
-  - pyrodigal>=3.4
-  - pyyaml>=6.0
-  - requests>=2.31
-  - rich>=13.0
-  - xxhash>=3.0
-  - mkdocs-material>=9.5 ; extra == 'dev'
-  - mkdocs-static-i18n>=1.2 ; extra == 'dev'
-  - mkdocs>=1.6 ; extra == 'dev'
-  - pyright>=1.1.409 ; extra == 'dev'
-  - pytest-cov>=5 ; extra == 'dev'
-  - pytest>=8.0 ; extra == 'dev'
-  - ruff>=0.4 ; extra == 'dev'
-  - gseek>=0.10.3 ; extra == 'gseek'
-  requires_python: '>=3.12,<3.13'
 - pypi: https://files.pythonhosted.org/packages/fb/24/6527fbf90c041730fdf10fe5af45c8df427314953a5e467036049a280876/gseek-0.10.8-py3-none-any.whl
   name: gseek
   version: 0.10.8

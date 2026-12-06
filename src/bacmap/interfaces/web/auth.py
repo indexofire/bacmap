@@ -392,7 +392,16 @@ class WebAuthMiddleware:
             await self._app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if path in PUBLIC_PATHS or path.startswith(("/static/", "/console/assets/")):
+        method = str(scope.get("method", "GET")).upper()
+        # 主题清单/CSS 是本地静态资源；登录页的首屏主题脚本也要能加载。
+        # 安装/删除不走这个匿名分支，仍由路由层 THEME_MANAGE 权限保护。
+        theme_asset = (
+            (path == "/api/v1/themes" or path.startswith("/api/v1/themes/"))
+            and method in SAFE_METHODS
+        )
+        if path in PUBLIC_PATHS or theme_asset or path.startswith(
+            ("/static/", "/console/assets/")
+        ):
             # /auth/status 是公开路径，但仍需要解析已有会话以返回角色/用户名
             #（只放行请求，不等于匿名）。
             if (self._cfg.accounts or self._cfg.personal) and path in (

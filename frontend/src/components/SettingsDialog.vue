@@ -1,25 +1,45 @@
 <script setup lang="ts">
 /**
- * 设置弹层：主题切换（与顶栏旧下拉同一套 token）+ 界面语言提示 + 关于信息。
+ * 设置弹层：主题切换 + 第三方主题安装（管理员）+ 界面语言提示 + 关于信息。
  * 侧栏底部「设置」按钮打开；Esc / 点遮罩关闭。
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
+import { api } from '../api'
 import { useTheme } from '../composables/useTheme'
+import { useToast } from '../composables/useToast'
 import { applyDensity, readDensity, type Density } from '../lib/prefs'
+import type { ThemeInfo } from '../types'
 
-const props = defineProps<{ open: boolean; version?: string }>()
+const props = defineProps<{
+  open: boolean
+  version?: string
+  canManageThemes?: boolean
+}>()
 const emit = defineEmits<{ close: [] }>()
 
-const { resolved: resolvedTheme, setTheme } = useTheme()
-const themes = [
-  { id: 'dark', label: 'INK', hint: '暗色仪器', icon: 'moon' },
-  { id: 'light', label: 'PAPER', hint: '浅色文档', icon: 'sun' },
-  { id: 'gray', label: 'CONCRETE', hint: '瑞士灰', icon: 'grid' },
-] as const
-
+const { resolved: resolvedTheme, themes, setTheme, refreshThemes } = useTheme()
+const toast = useToast()
 const panel = ref<HTMLElement | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
+const uploading = ref(false)
+const installError = ref('')
 const density = ref<Density>(readDensity())
+
+const THEME_ICONS: Record<string, string> = {
+  dark: 'moon',
+  light: 'sun',
+  gray: 'grid',
+}
+
+function iconFor(theme: ThemeInfo): string {
+  return THEME_ICONS[theme.id] ?? 'grid'
+}
+
+function pick(id: string) {
+  setTheme(id)
+}
+
 function pickDensity(value: Density) {
   density.value = value
   applyDensity(value)
@@ -31,8 +51,40 @@ function onKey(event: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
-function pick(id: 'dark' | 'light' | 'gray') {
-  setTheme(id)
+function openInstall() {
+  installError.value = ''
+  fileInput.value?.click()
+}
+
+async function onFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  uploading.value = true
+  installError.value = ''
+  try {
+    const installed = await api.installTheme(file)
+    await refreshThemes()
+    setTheme(installed.id)
+    toast.ok(`主题已安装：${installed.name}`)
+  } catch (error) {
+    installError.value = error instanceof Error ? error.message : '主题安装失败'
+  } finally {
+    uploading.value = false
+    input.value = ''
+  }
+}
+
+async function removeTheme(theme: ThemeInfo) {
+  if (!window.confirm(`删除第三方主题「${theme.name}」？`)) return
+  try {
+    await api.deleteTheme(theme.id)
+    if (resolvedTheme.value === theme.id) setTheme('dark')
+    await refreshThemes()
+    toast.ok(`已删除主题：${theme.name}`)
+  } catch (error) {
+    toast.err(error instanceof Error ? error.message : '主题删除失败')
+  }
 }
 </script>
 
@@ -51,23 +103,63 @@ function pick(id: 'dark' | 'light' | 'gray') {
         <div class="settings-block">
           <div class="settings-block__label">主题</div>
           <div class="theme-choices" role="radiogroup" aria-label="主题">
+            <div v-for="theme in themes" :key="theme.id" class="theme-choice-row">
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="resolvedTheme === theme.id"
+                class="theme-choice"
+                :class="{ 'is-active': resolvedTheme === theme.id }"
+                @click="pick(theme.id)"
+              >
+                <span
+                  class="theme-choice__swatch"
+                  :style="{ background: theme.swatch }"
+                />
+                <span class="theme-choice__text">
+                  <strong>
+                    {{ theme.name }}
+                    <span v-if="!theme.builtin" class="theme-choice__badge">第三方</span>
+                  </strong>
+                  <small>{{ theme.description || theme.author || '自定义主题' }}</small>
+                </span>
+                <Icon :name="iconFor(theme)" :size="14" />
+              </button>
+              <button
+                v-if="canManageThemes && !theme.builtin"
+                type="button"
+                class="icon-btn theme-choice__remove"
+                :aria-label="`删除主题 ${theme.name}`"
+                :title="`删除主题 ${theme.name}`"
+                @click.stop="removeTheme(theme)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
+          </div>
+
+          <div v-if="canManageThemes" class="theme-install">
             <button
-              v-for="t in themes"
-              :key="t.id"
               type="button"
-              role="radio"
-              :aria-checked="resolvedTheme === t.id"
-              class="theme-choice"
-              :class="{ 'is-active': resolvedTheme === t.id }"
-              @click="pick(t.id)"
+              class="btn btn--ghost btn--sm"
+              :disabled="uploading"
+              @click="openInstall"
             >
-              <span class="theme-choice__swatch" :class="`theme-menu__swatch--${t.id}`" />
-              <span class="theme-choice__text">
-                <strong>{{ t.label }}</strong>
-                <small>{{ t.hint }}</small>
-              </span>
-              <Icon :name="t.icon" :size="14" />
+              <Icon name="upload" :size="13" />
+              {{ uploading ? '安装中…' : '安装第三方主题' }}
             </button>
+            <input
+              ref="fileInput"
+              type="file"
+              accept=".zip,application/zip"
+              hidden
+              @change="onFile"
+            />
+            <p class="settings-note">
+              管理员可安装全局主题；zip 内需包含 <code>theme.json</code> 与
+              <code>theme.css</code>，仅允许本地 CSS，不允许外联资源。
+            </p>
+            <p v-if="installError" class="form-error" role="alert">{{ installError }}</p>
           </div>
         </div>
 
@@ -121,3 +213,43 @@ function pick(id: 'dark' | 'light' | 'gray') {
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.theme-choice-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.theme-choice-row .theme-choice {
+  flex: 1;
+}
+.theme-choice__swatch {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border: 1px solid var(--text-1);
+}
+.theme-choice__badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 500;
+  vertical-align: 1px;
+}
+.theme-choice__remove {
+  align-self: center;
+  color: var(--text-4);
+}
+.theme-install {
+  margin-top: 10px;
+  display: grid;
+  gap: 6px;
+}
+.theme-install .settings-note {
+  margin: 0;
+}
+</style>
