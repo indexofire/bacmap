@@ -19,7 +19,7 @@ rule dec_pathotype:
         python = sys.executable,
         workdir = str(WORKDIR) + "/{sample}/dec",
         db = "eco_dec"
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "{params.python} {params.py_script} --contigs {input.contigs} "

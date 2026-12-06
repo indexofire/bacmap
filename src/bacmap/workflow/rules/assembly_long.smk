@@ -60,7 +60,8 @@ rule assembly_flye:
         reads = lambda wc: _longread_path(wc)
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/flye/contigs.fa"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("flye_mb")
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/flye",
         platform_flag = lambda wc: _flye_platform_flag(wc.sample),
@@ -97,7 +98,8 @@ rule assembly_unicycler:
         long = lambda wc: _longread_path(wc)
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/unicycler/contigs.fa"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("unicycler_mb")
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/unicycler",
         mode = UNICYCLER_MODE,
@@ -124,7 +126,8 @@ rule assembly_trycycler:
         reads = lambda wc: _longread_path(wc),
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/trycycler/contigs.fa"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("trycycler_mb")
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/trycycler",
         min_identity = TRYCYCLER_MIN_IDENTITY,

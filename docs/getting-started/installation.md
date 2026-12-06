@@ -80,21 +80,46 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --dir PATH            install directory (default ~/.bacmap)
 --port N / --bind ADDR
 --skip-deps           do not run `pixi install` (fast smoke install)
---with-db             also download annotation databases (tens of GB)
---skip-db             never download databases (default; interactive asks first)
+--db-profile P        skip | core | standard | full (interactive default: ask)
+--typing-species L    comma codes/names for MLST/cgMLST (default: common pathogens)
+--typing-mode M       mlst | cgmlst | both | none (default: both)
+--with-db             legacy alias for --db-profile full
+--skip-db             alias for --db-profile skip
 --with-systemd | --no-systemd | --no-start
 --dry-run             print the plan and change nothing
 --uninstall           stop the console and remove shims/unit (data is kept)
 ```
 
 Environment overrides: `BACMAP_INSTALL_DIR`, `BACMAP_PORT`, `BACMAP_REPO_URL`,
-`BACMAP_TARBALL_URL`, `BACMAP_INSTALL_LANG`, `BACMAP_INSTALL_MODE`, `BACMAP_SKIP_DOCTOR`.
+`BACMAP_TARBALL_URL`, `BACMAP_INSTALL_LANG`, `BACMAP_INSTALL_MODE`, `BACMAP_TYPING_SPECIES`, `BACMAP_TYPING_MODE`, `BACMAP_SKIP_DOCTOR`.
 
 Non-interactive secrets: `BACMAP_ADMIN_PASSWORD` (lab mode) supplies the admin password;
 `BACMAP_SKIP_DOCTOR=1` skips the final health check.
 
-Database downloads are opt-in: the interactive installer asks once, and
-`--with-db`/`--skip-db` are available for automation. To expose the console on a
+Database downloads are opt-in. The interactive installer shows a profile menu
+instead of one yes/no question:
+
+| Profile | Contents | Approx. disk |
+|---|---|---|
+| `skip` | no downloads; start immediately | 0 |
+| `core` | GSpec CARD/VFDB/PlasmidFinder + AMRFinderPlus | 2–5 GB |
+| `standard` | core + MLST/cgMLST for selected species + Bakta light | 15–30 GB |
+| `full` | standard + eggNOG-mapper | 40 GB+ |
+
+For `standard`/`full` it asks which species to pre-download (for example
+`SAL,ECO,VPA`; `all`/`none` accepted) and whether to fetch MLST only (small,
+gives ST types), cgMLST only (cluster/MST), both, or neither. Typical species
+codes are listed in the prompt. All downloads are resumable and can be added later:
+
+```bash
+pixi run python scripts/setup_databases.py --profile core
+pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile full --species all
+```
+
+The same script is used by the installer, prints every command, and keeps
+existing databases on failure. `--dry-run` shows the plan without downloading.
+To expose the console on a
 server, use `--mode lab --bind 0.0.0.0`; accounts are required for external users,
 and the installer warns that HTTP alone is not encrypted. `BACMAP_WEB_ALLOWED_HOSTS`
 is set to `*` for a non-loopback bind because authentication is enabled; tighten it
@@ -119,6 +144,7 @@ git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # all environments: Python 3.12 + Snakemake 9 + tools
 pixi shell            # activate it
 bacmap --version      # 0.1.11
+pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
 ```
 
 What `pixi install` provides:
@@ -134,10 +160,10 @@ What `pixi install` provides:
   **AMRFinderPlus** (genes + point mutations). AMRFinderPlus 4.2.7+ is also Bakta's
   internal AMR expert-system dependency; gspec's `ncbi` database provides presence-only
   screening of the same Reference Gene Catalog. `abricate` is no longer required.
-- **Annotation databases** are downloads, not part of `pixi install`: Bakta (light ≈4 GB) and
-  eggNOG-mapper (tens of GB). Fetch them once with
-  `pixi run python scripts/setup_annotation_dbs.py`; override paths with
-  `BACMAP_BAKTA_DB` / `BACMAP_EGGNOG_DATA_DIR`. If you do not need annotation, set
+- **Analysis databases** are downloads, not part of `pixi install`: GSpec core screens,
+  AMRFinderPlus, selected MLST/cgMLST schemes, Bakta (light ≈4 GB) and eggNOG-mapper
+  (tens of GB). Use `pixi run python scripts/setup_databases.py --profile core` (or
+  `standard`/`full`); override annotation paths with `BACMAP_BAKTA_DB` / `BACMAP_EGGNOG_DATA_DIR`. If you do not need annotation, set
   `BACMAP_ANNOTATION_ENABLED=0` (the pipeline writes a `disabled` placeholder, never fake
   annotations).
 - **eggNOG speed tuning** (batch runs): the default is `fast` without iterative

@@ -74,7 +74,8 @@ rule typing_cgmlst_batch:
             _CGMLST_SCHEME_SAMPLES.get(wc.scheme, [])
         ),
         candidate_cap=_CGMLST_CANDIDATE_CAP,
-    threads: _CGMLST_MAX_WORKERS
+    threads: _thread_cap(_CGMLST_MAX_WORKERS)
+    resources: mem_mb=_mem_mb("cgmlst_mb")
     wildcard_constraints:
         scheme="[^/]+"
     run:

@@ -104,7 +104,8 @@ class TestEngineWritesRunScoped:
         assert seen["targets"] == [
             str(tmp_path / "results" / "runs" / "t9" / "S1" / "report" / "S1_summary.json")
         ]
-        assert seen["overrides"] == {"workdir": "results/runs/t9"}
+        assert seen["overrides"]["workdir"] == "results/runs/t9"
+        assert 1 <= int(seen["overrides"]["threads"]) <= 2
         assert (tmp_path / "results" / "S1").is_symlink()
 
 

@@ -176,6 +176,40 @@ def collect_checks(home: Path) -> list[dict[str, str]]:
         )
     )
 
+    try:
+        from bacmap.core.pipeline.resources import workflow_config
+        from bacmap.core.resources import detect_resources, plan_resources
+
+        cfg = workflow_config(home)
+        configured = int(cfg.get("cores") or cfg.get("threads") or 8)
+        plan = plan_resources(
+            detect_resources(home),
+            configured_cores=configured,
+            configured_threads=int(cfg.get("threads") or configured),
+        )
+        checks.append(
+            _check(
+                "resources",
+                "ok",
+                T(
+                    f"{plan.host.cpu_count} CPUs, load {plan.host.load1:.1f}, "
+                    f"{plan.host.available_mb} MB free → cores={plan.cores}, "
+                    f"threads={plan.threads}, mem_budget={plan.mem_budget_mb} MB",
+                    f"{plan.host.cpu_count} 核，负载 {plan.host.load1:.1f}，"
+                    f"可用 {plan.host.available_mb} MB → 并发 {plan.cores}，"
+                    f"线程 {plan.threads}，内存预算 {plan.mem_budget_mb} MB",
+                ),
+            )
+        )
+    except Exception as exc:
+        checks.append(
+            _check(
+                "resources",
+                "warn",
+                T(f"probe failed: {type(exc).__name__}", f"探测失败：{type(exc).__name__}"),
+            )
+        )
+
     # The installed `bacmap` shim prepends the pixi env's bin directory, but a
     # direct `.pixi/envs/default/bin/bacmap doctor` should also see its own tools.
     tool_path = os.pathsep.join(

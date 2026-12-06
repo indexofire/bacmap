@@ -196,12 +196,16 @@ class TestRunnerSubprocess:
         r.run(
             ["results/S/report/s.json"], cores=4,
             config_overrides={"threads": "4"},
-            env_overrides={"BACMAP_ANNOTATION_ENABLED": "0"},
+            env_overrides={
+                "BACMAP_ANNOTATION_ENABLED": "0",
+                "BACMAP_SNAKEMAKE_MEM_MB": "8192",
+            },
         )
         cmd = recorded["cmd"]
         assert cmd[0] == "snakemake" and cmd[1] == "-s"
         assert "--cores" in cmd and "4" in cmd
         assert "--rerun-incomplete" in cmd
+        assert cmd[cmd.index("--resources") + 1] == "mem_mb=8192"
         # targets 必须在 --config 之前：--config 是 nargs="*"，会吞掉其后参数
         assert cmd.index("results/S/report/s.json") < cmd.index("--config")
         assert cmd[cmd.index("--config") + 1 :] == ["threads=4"]

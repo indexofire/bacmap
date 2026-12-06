@@ -156,3 +156,13 @@ cloud 接口按 Profile 过滤。
 - `bacmap backup` 包含 `dbos.sqlite`，因此恢复后可以继续在飞任务。
 
 这些机制周边的信任边界见[安全](security.zh.md)。
+
+## 9. 资源感知执行
+
+启动工作流前，引擎会重新计算主机方案（`core/resources.py`）：CPU 数、1 分钟负载、
+可用内存（含 cgroup 限制）与磁盘。配置里的 `threads`/`cores` 视为上限；在 30 GB
+机器上，或 Web/LLM 正忙时，`auto` 会降低 Snakemake `--cores` 和每规则线程数，并向
+Snakemake 传入 `mem_mb` 预算。shovill/flye/unicycler/Bakta/eggNOG/cgMLST/SNP/IQ-TREE
+等重规则声明内存请求，因此调度同时受 CPU 与内存约束。计划/任务可设置
+`resource_profile`（`auto|low|balanced|max`）；`bacmap doctor --json` 返回当前推荐值，
+供人与智能体读取。

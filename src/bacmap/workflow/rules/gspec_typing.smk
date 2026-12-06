@@ -30,7 +30,7 @@ rule gspec_typing:
         databases = lambda wc: _sample_databases(wc.sample),
         selection = str(TOOL_SELECTION_PATH),
         sample = "{sample}",
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "mkdir -p {params.workdir} && "
         "{params.python} {params.py_script} --contigs {input.contigs} "

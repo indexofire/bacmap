@@ -193,7 +193,24 @@ def test_database_download_is_opt_in(tmp_path: Path):
 
     with_db = _run(*base, "--with-db", env={"HOME": str(tmp_path / "h2")})
     assert with_db.returncode == 0
-    assert "db      : download" in with_db.stdout
+    assert "db      : full" in with_db.stdout
+
+    core = _run(*base, "--db-profile", "core", env={"HOME": str(tmp_path / "h3")})
+    assert core.returncode == 0
+    assert "db      : core" in core.stdout
+    standard = _run(
+        *base,
+        "--db-profile",
+        "standard",
+        "--typing-species",
+        "SAL,ECO",
+        "--typing-mode",
+        "mlst",
+        env={"HOME": str(tmp_path / "h4")},
+    )
+    assert standard.returncode == 0
+    assert "db      : standard" in standard.stdout
+    assert "typing  : SAL,ECO (mlst)" in standard.stdout
 
 
 def test_prompts_use_dev_tty_for_pipe_installs():

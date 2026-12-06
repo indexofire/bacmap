@@ -47,7 +47,7 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fasta_dir` | one of three | absolute directory of `.fna/.fasta/.fa`; registers each genome |
 | `fastq_dir` | one of three | absolute directory of paired `*_R1/_R2` (or `*_1/_2`) reads |
 | `species` | only with a directory | code or name; for FASTA it is auto-detected with gside when omitted; for FASTQ it defaults to `UNK` |
-| `cores` | no | Snakemake cores, default 8 |
+| `resource_profile` | no | `auto` (default), `low`, `balanced` or `max`; the engine caps threads/cores by live CPU load and free RAM |
 | `interpretation_text` | no | internal/engine-level only: optional text checked by the analysis-claims gate; not a CLI/plan field and not generated automatically |
 
 Exactly one input form is allowed. `samples` and a directory are mutually exclusive; `species`
@@ -64,7 +64,17 @@ bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads: paired files, known species
 bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+
+# Shared/busy workstation: force a conservative plan
+bacmap task submit --type analyze --samples SAM-TYP-001 --resource-profile low
 ```
+
+The task engine recomputes a resource plan at start (`bacmap doctor --json` exposes the
+same probe): configured `threads`/`cores` are maxima, not promises. The plan subtracts
+the machine's current load and free RAM, caps per-rule threads, and passes a `mem_mb`
+budget to Snakemake. A 30 GB machine therefore does not start 12 heavy jobs just because
+it has 12 CPUs. Plans can set `resource_profile`; MCP/CLI users can inspect the
+recommendation before running.
 
 Before the pipeline starts, bacmap runs a read-only database preflight
 (`bacmap database status`) and fails fast with install commands when a required

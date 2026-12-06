@@ -244,10 +244,38 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     # 同一部署目录有 Snakemake 目录锁：并发 analyze（TUI+CLI 同时提交是合法用户行为）
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
 
-    overrides = {"workdir": f"results/runs/{task_id}"} if task_id else None
-    # v1.10.19：cores 默认取部署 config.yaml 的 threads（此前写死 8，
-    # 多核机器上 config.threads 被 --cores 截断，规则线程永远 ≤8）。
-    cores = _snakemake_cores(deployed, params)
+    overrides = {"workdir": f"results/runs/{task_id}"} if task_id else {}
+    # Host-aware budget (v1.10.72): fixed threads/cores are unsafe on a 30 GB
+    # workstation or while the LLM/Web UI is busy.  The plan caps the
+    # deployment maxima by available RAM, current load and requested profile;
+    # the same values also feed Snakemake's mem_mb scheduler.
+    from bacmap.core.resources import detect_resources, plan_resources
+
+    cfg = _deployed_config(deployed)
+    configured_cores = _snakemake_cores(deployed, {})
+    try:
+        configured_threads = int(cfg.get("threads") or configured_cores)
+    except (TypeError, ValueError):
+        configured_threads = configured_cores
+    resource_plan = plan_resources(
+        detect_resources(home),
+        profile=str(params.get("resource_profile") or cfg.get("resource_profile") or "auto"),
+        configured_cores=configured_cores,
+        configured_threads=configured_threads,
+        requested_cores=params.get("cores"),
+        requested_threads=params.get("threads"),
+    )
+    cores = resource_plan.cores
+    overrides["threads"] = str(resource_plan.threads)
+    env_overrides["BACMAP_SNAKEMAKE_MEM_MB"] = str(resource_plan.mem_budget_mb)
+    logger.info(
+        "resource plan: cores=%d threads=%d mem_mb=%d profile=%s (%s)",
+        resource_plan.cores,
+        resource_plan.threads,
+        resource_plan.mem_budget_mb,
+        resource_plan.profile,
+        resource_plan.reason,
+    )
     # 步级实时推送（v1.10.x）：runner.run() 整包阻塞期间，daemon 线程轮询
     # run 目录产物——物种/MLST/耐药等快步骤一落盘就写 task.step 富化事件，
     # 前端经 SSE 渐进渲染，不再等整条管线跑完。事件是观察不是真相：

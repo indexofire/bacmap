@@ -32,7 +32,8 @@ rule assembly_shovill:
         r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz"
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/shovill/contigs.fa"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("shovill_mb")
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/shovill",
         minlen = SHOVILL_MINLEN,

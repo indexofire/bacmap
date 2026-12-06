@@ -8,6 +8,7 @@ BACMAP_HOME（ADR-03：数据库/结果均落在 BACMAP_HOME 下）；重部署�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import shutil
@@ -159,6 +160,10 @@ class WorkflowRunner:
         # targets 必须放在 --config 之前：snakemake 的 --config 是 nargs="*"，
         # 会贪婪吞掉其后所有参数，把目标文件当 KEY=VALUE 解析（v1.9.3 巡检）。
         cmd += targets
+        mem_budget = (env_overrides or {}).get("BACMAP_SNAKEMAKE_MEM_MB", "")
+        if mem_budget:
+            with contextlib.suppress(TypeError, ValueError):
+                cmd += ["--resources", f"mem_mb={int(mem_budget)}"]
         if config_overrides:
             cmd += ["--config"] + [f"{k}={v}" for k, v in config_overrides.items()]
         env = _env_with_src()

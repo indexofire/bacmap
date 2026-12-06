@@ -61,7 +61,7 @@ rule assembly_qc_quast:
     output:
         report = str(WORKDIR) + "/{sample}/assembly/quast/report.tsv",
         transposed = str(WORKDIR) + "/{sample}/assembly/quast/transposed_report.tsv"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/quast",
         min_contig = int(_QUAST_CFG.get("min_contig", 500)),
@@ -98,7 +98,8 @@ if _ANN_ENABLED:
             gff3 = str(WORKDIR) + "/{sample}/annotation/bakta/{sample}.gff3",
             faa = str(WORKDIR) + "/{sample}/annotation/bakta/{sample}.faa",
             tsv = str(WORKDIR) + "/{sample}/annotation/bakta/{sample}.tsv",
-        threads: config["threads"]
+        threads: _thread_cap(config["threads"])
+        resources: mem_mb=_mem_mb("bakta_mb")
         params:
             outdir = str(WORKDIR) + "/{sample}/annotation/bakta",
             db = BAKTA_DB,
@@ -122,7 +123,8 @@ if _ANN_ENABLED:
             faa = str(WORKDIR) + "/{sample}/annotation/bakta/{sample}.faa"
         output:
             annotations = str(WORKDIR) + "/{sample}/annotation/eggnog/{sample}.emapper.annotations"
-        threads: config["threads"]
+        threads: _thread_cap(config["threads"])
+        resources: mem_mb=_mem_mb("eggnog_mb")
         params:
             outdir = str(WORKDIR) + "/{sample}/annotation/eggnog",
             data_dir = EGGNOG_DATA_DIR,

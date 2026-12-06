@@ -29,6 +29,22 @@
   `vparahaemolyticus_1` MLST 冒烟结果为 PERFECT，既有 cgMLST 解析测试通过。
 - 测试基线保持 2597。
 
+### 资源调度
+
+- 新增 `core/resources.py`：任务启动时读取 CPU 数、1 分钟负载、可用内存
+  （含 cgroup 限制）和磁盘，按 `auto/low/balanced/max` 生成资源方案；
+  `threads`/`cores` 只是上限，繁忙机器自动降并发，30 GB 机器不会盲目开满线程。
+- 引擎把方案同时用于 Snakemake `--cores`、每规则线程上限和 `--resources
+  mem_mb=...`；shovill/flye/unicycler/bakta/eggnog/cgMLST/SNP/IQ-TREE 等重规则
+  声明内存需求，Snakemake 可按内存调度而不是只看线程数。
+- `bacmap doctor --json` 新增 `resources` 项；任务/计划参数新增
+  `resource_profile`，CLI 增加 `--resource-profile`，AI 可先查看推荐方案再提交。
+- 安装器新增数据库用途档位（skip/core/standard/full）和分型物种选择，
+  调用 `scripts/setup_databases.py` 安装 GSpec 核心库、AMRFinderPlus、
+  所选物种 MLST/cgMLST、Bakta/eggNOG；失败保留已有数据并打印重试命令。
+  安装器版本 1.3.0。
+- 测试基线 2597 → 2607（+10：资源探测/限流、数据库方案/分型档位规划）。
+
 ### 构建
 
 - 控制台构建环境 Node 固定为 26.x LTS（`pixi.toml` `nodejs = "26.*"`、`frontend/package.json`
@@ -82,7 +98,9 @@
   白名单写入 `BACMAP_WEB_ALLOWED_HOSTS="*"`（鉴权已启用，可按域名收紧）。
 - `bacmap`/`bacmap-web` 入口把 pixi 环境 bin 加入 PATH；`bacmap doctor` 也会从
   当前 Python 所在环境查找 gside/gspec/gmlst/snakemake，修复“已安装却报缺失”。
-- 安装器版本 1.2.0。测试基线 2571 → 2575（4 个新测试）。
+- 交互式数据库菜单：skip/core/standard/full；standard/full 选择预装分型物种。
+- 新增 `scripts/setup_databases.py`，可重复执行、支持 `--dry-run`/`--json`。
+- 安装器版本 1.3.0。
 
 ### 文档
 

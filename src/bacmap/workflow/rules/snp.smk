@@ -53,13 +53,14 @@ rule snp_calling:
         outdir = str(WORKDIR) + "/{sample}/snp",
         ref = lambda wc: _SPECIES_GROUPS[_SAMPLE_GROUP[wc.sample]]["ref"],
         pixi = _PIXI
-    threads: 8
+    threads: _thread_cap(8)
+    resources: mem_mb=_mem_mb("snp_mb")
     shell:
         "mkdir -p {params.outdir} && "
         "set -o pipefail && "
         "export PATH={params.pixi}:$PATH && "
         "bwa mem -t {threads} -Y -M {params.ref} {input.r1} {input.r2} | "
-        "samtools sort -@ 4 -o {output.bam} && "
+        "samtools sort -@ 2 -o {output.bam} && "
         "samtools index {output.bam}"
 
 
@@ -78,7 +79,8 @@ rule joint_variant_calling:
         ref = lambda wc: _SPECIES_GROUPS[wc.group]["ref"],
         samples = lambda wc: _GROUP_SAMPLES.get(wc.group, []),
         group = lambda wc: wc.group
-    threads: 8
+    threads: _thread_cap(8)
+    resources: mem_mb=_mem_mb("snp_mb")
     run:
         import subprocess
         grp = params.group

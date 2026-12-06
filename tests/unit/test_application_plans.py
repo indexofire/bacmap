@@ -116,6 +116,9 @@ class TestParams:
             "species": "SAL",
             "annotation": True,
         }
+        assert engine_params(
+            AnalyzeParams(fastq_dir="/r", species="SAL", resource_profile="low")
+        ) == {"fastq_dir": "/r", "species": "SAL", "annotation": True, "resource_profile": "low"}
         assert engine_params(CurateParams(scope=CurateScope(pathogen="SAL"))) == {
             "scope": {"pathogen": "SAL"}
         }

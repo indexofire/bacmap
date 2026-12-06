@@ -10,6 +10,19 @@ threads: 12
 #   cores: 12
 # cores: 12
 iqtree_seed: 42
+# Per-rule memory estimates (MB) used by Snakemake's mem_mb resource.
+# The task engine lowers these to the host-aware budget at run start.
+resources:
+  default_mb: 2048
+  shovill_mb: 8192
+  flye_mb: 8192
+  unicycler_mb: 8192
+  trycycler_mb: 8192
+  bakta_mb: 8192
+  eggnog_mb: 16384
+  cgmlst_mb: 16384
+  snp_mb: 4096
+  iqtree_mb: 4096
 # 运行记录（ADR-18）：seeds 覆盖/扩展固定种子；nondeterministic_steps 列出
 # 无法固定随机性、需在运行记录中标记的步骤名。留空即取默认。
 seeds: {}

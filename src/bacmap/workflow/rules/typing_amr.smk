@@ -62,7 +62,7 @@ rule typing_mlst:
         result = str(WORKDIR) + "/{sample}/typing/mlst.json"
     params:
         scheme = lambda wc: _mlst_scheme(wc.sample),
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "if [ -n \"{params.scheme}\" ]; then "
@@ -82,7 +82,7 @@ rule typing_tgmlst:
         result = str(WORKDIR) + "/{sample}/typing/tgmlst.json"
     params:
         enabled = lambda wc: _tgmlst_enabled(wc.sample)
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "if [ '{params.enabled}' = '1' ]; then "
@@ -117,7 +117,7 @@ rule gspec_screen_card:
         pixi = str(__import__("pathlib").Path(sys.executable).resolve().parent),
         minid = ABRICATE_MINID,
         mincov = ABRICATE_MINCOV
-    threads: 2
+    threads: _thread_cap(2)
     shell:
         "mkdir -p $(dirname {output.result}) && "
         "gspec screen {input.contigs} --db card --minid {params.minid} --mincov {params.mincov} "
@@ -151,7 +151,7 @@ rule amr_amrfinderplus:
         db = AMRFINDER_DB,
         mincov = AMRFINDER_MINCOV,
         org_flag = lambda wc: _amr_org_flag(wc.sample),
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "set -euo pipefail; "
         "if [ ! -e {params.db} ]; then "

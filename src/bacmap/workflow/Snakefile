@@ -50,6 +50,29 @@ TOOL_SELECTION_PATH = _tool_selection_path()
 TOOL_SELECTION = load_selection(TOOL_SELECTION_PATH)
 
 
+def _thread_cap(default: int) -> int:
+    """Rule threads cannot exceed the engine's host-aware ``threads`` budget."""
+    try:
+        cap = int(config.get("threads", default))
+    except (TypeError, ValueError):
+        cap = int(default)
+    try:
+        default = int(default)
+    except (TypeError, ValueError):
+        default = 1
+    return max(1, min(default, cap))
+
+
+def _mem_mb(name: str, default: int = 2048) -> int:
+    """Per-rule memory request (MB); the engine's --resources caps the sum."""
+    resources = config.get("resources") or {}
+    try:
+        value = int(resources.get(name, default))
+    except (TypeError, ValueError):
+        value = int(default)
+    return max(512, value)
+
+
 def _col(sample: str, col: str) -> str:
     """samples.tsv 单元格取值（列缺失/空/NaN 归一为空串）。"""
     if col not in SAMPLES_DF.columns:

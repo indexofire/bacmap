@@ -46,7 +46,7 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fasta_dir` | 三者之一 | `.fna/.fasta/.fa` 的绝对目录；逐个基因组登记 |
 | `fastq_dir` | 三者之一 | 成对 `*_R1/_R2`（或 `*_1/_2`）reads 的绝对目录 |
 | `species` | 仅与目录同用 | 代码或名称；FASTA 省略时用 gside 自动识别；FASTQ 默认 `UNK` |
-| `cores` | 否 | Snakemake 核数，默认 8 |
+| `resource_profile` | 否 | `auto`（默认）/`low`/`balanced`/`max`；引擎按实时 CPU 负载与可用内存限制核数和线程 |
 | `interpretation_text` | 否 | 仅内部/引擎层使用：由分析结论门校验的可选文本；不是 CLI/计划字段，也不会自动生成 |
 
 只允许一种输入形态。`samples` 与目录互斥；`species` 不能与 `samples` 组合使用。
@@ -62,7 +62,16 @@ bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads: paired files, known species
 bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+
+# 共享/繁忙工作站：强制保守方案
+bacmap task submit --type analyze --samples SAM-TYP-001 --resource-profile low
 ```
+
+任务启动时引擎会重新计算资源方案（`bacmap doctor --json` 可看到同一探测结果）：
+config 里的 `threads`/`cores` 只是上限，不是承诺值。方案会扣除当前机器负载与可用内存，
+限制每条规则的线程数，并把 `mem_mb` 预算传给 Snakemake。30 GB 内存的机器不会因为
+有 12 个 CPU 就盲目启动 12 个重任务。计划可设置 `resource_profile`；MCP/CLI 用户可以先
+查看推荐值再运行。
 
 管线启动前会执行只读数据库预检（`bacmap database status`）；缺 Bakta/eggNOG、gmlst scheme、
 gspec 库或 SNP 参考基因组时立即失败并给出安装命令，不会隐式下载。

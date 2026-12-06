@@ -141,7 +141,8 @@ bacmap task list|ls [--limit N] [--home H] [--json]
 bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
-                    [--species CODE] [--scope JSON] [--annotation|--no-annotation] [--by ACTOR] [--json]
+                    [--species CODE] [--scope JSON] [--annotation|--no-annotation]
+                    [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
 bacmap task approve <task_id> --approver NAME --decision {approve,reject}
                     --signature SIG [--comment TEXT]
 bacmap task cancel <task_id>
@@ -156,6 +157,7 @@ bacmap task submit --type analyze --samples SAM-001,SAM-002
 bacmap task submit --type analyze --fasta-dir /data/genomes --species VPA
 bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
 bacmap task submit --type analyze --samples SAM-001 --no-annotation
+bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 # Re-run only MLST on an existing run; a new immutable run is produced
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst --base-run <run_id>

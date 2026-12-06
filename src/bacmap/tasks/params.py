@@ -47,6 +47,10 @@ class AnalyzeParams(BaseModel):
         default=True,
         description="是否运行 Bakta/eggNOG 注释（false 时写 disabled 占位，流程更快）",
     )
+    resource_profile: Literal["auto", "low", "balanced", "max"] = Field(
+        default="auto",
+        description="主机资源档位；auto 按当前 CPU 负载/可用内存动态限流",
+    )
 
     @field_validator("samples")
     @classmethod
@@ -83,6 +87,10 @@ class ReanalyzeParams(BaseModel):
     samples: list[str] = Field(min_length=1)
     base_run_id: str = Field(default="", description="base run；省略则取这些样本共同的最近一次 run")
     steps: list[str] = Field(min_length=1, description="阶段名，如 mlst/amr/annotation")
+    resource_profile: Literal["auto", "low", "balanced", "max"] = Field(
+        default="auto",
+        description="主机资源档位；auto 按当前 CPU 负载/可用内存动态限流",
+    )
 
     @field_validator("samples")
     @classmethod
@@ -299,4 +307,6 @@ def engine_params(
     data = task.model_dump(mode="json", exclude={"task_type"}, exclude_none=True)
     if isinstance(task, AnalyzeParams) and not task.samples:
         data.pop("samples", None)
+    if data.get("resource_profile") == "auto":
+        data.pop("resource_profile", None)
     return data

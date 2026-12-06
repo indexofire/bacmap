@@ -32,7 +32,7 @@ rule qc_fastp:
         r2_clean = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz",
         json = str(WORKDIR) + "/{sample}/qc/{sample}_fastp.json",
         html = str(WORKDIR) + "/{sample}/qc/{sample}_fastp.html"
-    threads: config["threads"]
+    threads: _thread_cap(config["threads"])
     shell:
         "mkdir -p $(dirname {output.json}) && "
         "fastp -i {input.r1} -I {input.r2} "
@@ -61,7 +61,7 @@ rule kraken2_prefilter:
         python = sys.executable,
         species = lambda wc: str(SAMPLES_DF.loc[wc.sample, "species"]),
         outdir = str(WORKDIR) + "/{sample}/kraken2"
-    threads: 4
+    threads: _thread_cap(4)
     shell:
         "export PATH={params.pixi}:$PATH && mkdir -p {params.outdir} && "
         "kraken2 --paired --db {params.db} --threads {threads} "

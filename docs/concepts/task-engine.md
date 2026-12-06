@@ -163,3 +163,15 @@ Events are for coordination, not truth. After a disconnect, query tasks/plans. E
 - `bacmap backup` includes `dbos.sqlite`, so a restore can resume in-flight tasks.
 
 See [Security](security.md) for the trust boundaries around these mechanisms.
+
+## 9. Resource-aware execution
+
+Before launching the workflow the engine recomputes a host plan
+(`core/resources.py`): CPU count, 1-minute load, available RAM (including cgroup
+limits) and free disk. Configured `threads`/`cores` are treated as maxima. On a
+30 GB machine, or while the Web UI/LLM is busy, `auto` lowers Snakemake `--cores`
+and per-rule threads, and passes a `mem_mb` budget to Snakemake. Heavy rules
+(shovill/flye/unicycler/Bakta/eggNOG/cgMLST/SNP/IQ-TREE) declare memory requests,
+so scheduling is constrained by RAM as well as CPU. `resource_profile`
+(`auto|low|balanced|max`) can be set on a plan/task; `bacmap doctor --json`
+returns the current recommendation for humans and agents.

@@ -19,7 +19,8 @@ rule recombination_detect:
         python = sys.executable,
         workdir = str(WORKDIR) + "/snp/{group}/gubbins",
         seed = config["iqtree_seed"]
-    threads: 4
+    threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("snp_mb")
     shell:
         "mkdir -p {params.workdir} && "
         "{params.python} {params.py_script} --alignment {input.alignment} "

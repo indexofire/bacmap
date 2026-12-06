@@ -668,6 +668,8 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         params["samples"] = [s.strip() for s in args.samples.split(",") if s.strip()]
     if args.type == "analyze" and args.annotation is not None:
         params["annotation"] = args.annotation
+    if args.resource_profile and args.type in ("analyze", "reanalyze"):
+        params["resource_profile"] = args.resource_profile
     if args.type == "reanalyze":
         if not params.get("samples"):
             raise SystemExit(
@@ -1187,6 +1189,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=T(
             "run Bakta/eggNOG annotation (use --no-annotation for a faster run)",
             "运行 Bakta/eggNOG 注释（--no-annotation 可显著提速）",
+        ),
+    )
+    t_sub.add_argument(
+        "--resource-profile",
+        choices=["auto", "low", "balanced", "max"],
+        default="",
+        help=T(
+            "host resource profile (auto caps by CPU load and free RAM)",
+            "主机资源档位（auto 按 CPU 负载与可用内存自动限流）",
         ),
     )
     t_sub.add_argument("--by", default="cli", help=T("submitter", "提交者"))

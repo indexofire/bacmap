@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-INSTALLER_VERSION="1.2.0"
+INSTALLER_VERSION="1.3.0"
 REPO_URL="${BACMAP_REPO_URL:-https://github.com/indexofire/bacmap.git}"
 DEFAULT_TARBALL_URL="https://github.com/indexofire/bacmap/archive/refs/heads/main.tar.gz"
 TARBALL_URL="${BACMAP_TARBALL_URL:-}"
@@ -36,6 +36,9 @@ ASSUME_YES=0
 DRY_RUN=0
 SKIP_DEPS=0
 SKIP_DB=1
+DB_PROFILE=""
+TYPING_SPECIES="${BACMAP_TYPING_SPECIES:-default}"
+TYPING_MODE="${BACMAP_TYPING_MODE:-both}"
 DB_SET=0
 NO_START=0
 WITH_ALL_ENVS=0
@@ -83,7 +86,25 @@ t_en() {
         admin_pass2_q) echo "Repeat password";;
         pass_mismatch) echo "Passwords do not match";;
         pass_short) echo "Password must be at least 8 characters";;
-        db_q) echo "Download annotation databases now (Bakta/eggNOG/CARD/VFDB, tens of GB)?";;
+        db_plan_step) echo "Database and typing setup";;
+        db_intro) echo "Choose what to download now. You can add more later without reinstalling.";;
+        db_skip_label) echo "Skip — no downloads (fastest; add later with scripts/setup_databases.py)";;
+        db_core_label) echo "Core screening — GSpec CARD/VFDB/PlasmidFinder + AMRFinderPlus (about 2-5 GB)";;
+        db_standard_label) echo "Standard — core + MLST/cgMLST schemes for selected species + Bakta light (about 15-30 GB)";;
+        db_full_label) echo "Full — standard + eggNOG-mapper functional annotation (40 GB+)";;
+        db_choose) echo "Choose 1-4";;
+        species_q) echo "Typing species (comma codes: SAL,ECO,VPA,LMO,CJE,KPN,ABA,CDP; or all/none)";;
+        species_hint) echo "Start with the pathogens your lab actually reports; more schemes can be added later.";;
+        typing_q) echo "Which typing data should be pre-downloaded?";;
+        typing_mlst) echo "1) MLST only — small, gives ST sequence types";;
+        typing_cgmlst) echo "2) cgMLST only — larger, needed for cluster/MST analysis";;
+        typing_both) echo "3) MLST + cgMLST (recommended if you cluster isolates)";;
+        typing_none) echo "4) None — download later with scripts/setup_databases.py";;
+        typing_choose) echo "Choose 1-4";;
+        sum_typing) echo "Typing      : %s (species: %s)";;
+        db_profile) echo "Database profile: %s";;
+        db_failed) echo "Database setup did not finish; existing data is kept. Retry any failed command shown above.";;
+        db_more) echo "Add databases later: pixi run python scripts/setup_databases.py --profile core|standard|full";;
         systemd_q) echo "Install a systemd user service so the web console starts with your session?";;
         start_q) echo "Start the web console now?";;
         existing_q) echo "Existing installation found at %s. Upgrade in place?";;
@@ -117,7 +138,7 @@ t_en() {
         deps_ok) echo "Environment ready";;
         deps_hint) echo "pixi may be quiet while resolving/downloading; progress is logged to %s";;
         deps_progress) echo "still installing the analysis environment (resolve/download/link)";;
-        db_progress) echo "still downloading annotation databases";;
+        db_progress) echo "still downloading analysis databases";;
         tag_latest) echo "Latest release tag: %s";;
         tag_missing) echo "No release tag found; falling back to the main branch";;
         shim_updated) echo "Updated %s";;
@@ -125,7 +146,8 @@ t_en() {
         switch_lab_q) echo "Switch to lab mode (accounts + roles) for external access?";;
         external_warning) echo "External bind: use a TLS reverse proxy/firewall; Host allowlist is '*' because auth is enabled (tighten BACMAP_WEB_ALLOWED_HOSTS if you know the domain).";;
         sum_db) echo "Databases   : installed";;
-        sum_db_skip) echo "Databases   : skipped (run: python scripts/setup_annotation_dbs.py)";;
+        sum_db_profile) echo "Databases   : %s profile (typing species: %s)";;
+        sum_db_skip) echo "Databases   : skipped (pixi run python scripts/setup_databases.py)";;
         cfg_step) echo "Writing configuration";;
         cfg_keep) echo "Existing config kept: %s";;
         cfg_new) echo "Created %s";;
@@ -148,8 +170,8 @@ t_en() {
         start_fail) echo "The console did not answer in 30s; check %s";;
         start_skip) echo "Not started (--no-start); use 'bacmap-web -D' later";;
         doctor_step) echo "Health check";;
-        db_step) echo "Downloading annotation databases";;
-        db_skip) echo "Skipped — download later with: python scripts/setup_annotation_dbs.py";;
+        db_step) echo "Installing analysis databases";;
+        db_skip) echo "Skipped — add later with: pixi run python scripts/setup_databases.py";;
         summary) echo "Done";;
         sum_url) echo "Web console : %s";;
         sum_login) echo "Login       : personal access key (printed above)";;
@@ -190,7 +212,25 @@ t_zh() {
         admin_pass2_q) echo "再输入一次密码";;
         pass_mismatch) echo "两次密码不一致";;
         pass_short) echo "密码至少 8 位";;
-        db_q) echo "现在下载注释数据库吗（Bakta/eggNOG/CARD/VFDB，数十 GB）？";;
+        db_plan_step) echo "数据库与分型设置";;
+        db_intro) echo "选择现在下载哪些数据库；以后可随时补装，不必重装。";;
+        db_skip_label) echo "跳过 —— 不下载（最快；以后用 scripts/setup_databases.py 补装）";;
+        db_core_label) echo "核心筛查 —— GSpec CARD/VFDB/PlasmidFinder + AMRFinderPlus（约 2–5 GB）";;
+        db_standard_label) echo "标准 —— 核心 + 所选物种的 MLST/cgMLST + Bakta light（约 15–30 GB）";;
+        db_full_label) echo "完整 —— 标准 + eggNOG-mapper 功能注释（40 GB 以上）";;
+        db_choose) echo "请选择 1-4";;
+        species_q) echo "需要预装分型的物种（逗号码：SAL,ECO,VPA,LMO,CJE,KPN,ABA,CDP；或 all/none）";;
+        species_hint) echo "先选实验室实际报告的病原；以后可继续添加 scheme。";;
+        typing_q) echo "预装哪些分型数据？";;
+        typing_mlst) echo "1) 仅 MLST —— 体积小，给出 ST 型别";;
+        typing_cgmlst) echo "2) 仅 cgMLST —— 体积较大，用于聚类/MST";;
+        typing_both) echo "3) MLST + cgMLST（需要聚类时推荐）";;
+        typing_none) echo "4) 不预装 —— 以后用 scripts/setup_databases.py 补装";;
+        typing_choose) echo "请选择 1-4";;
+        sum_typing) echo "分型数据    ：%s（物种：%s）";;
+        db_profile) echo "数据库方案：%s";;
+        db_failed) echo "数据库安装未全部完成；已有数据保留。请按上方失败命令重试。";;
+        db_more) echo "以后补装：pixi run python scripts/setup_databases.py --profile core|standard|full";;
         systemd_q) echo "安装 systemd 用户服务，让控制台随会话自启？";;
         start_q) echo "现在启动控制台？";;
         existing_q) echo "检测到已有安装：%s，就地升级？";;
@@ -224,7 +264,7 @@ t_zh() {
         deps_ok) echo "环境就绪";;
         deps_hint) echo "pixi 在解析/下载时可能长时间无输出；进度写入 %s";;
         deps_progress) echo "仍在安装分析环境（解析/下载/链接）";;
-        db_progress) echo "仍在下载注释数据库";;
+        db_progress) echo "仍在下载分析数据库";;
         tag_latest) echo "最新发布 tag：%s";;
         tag_missing) echo "未找到发布 tag，回退到 main 分支";;
         shim_updated) echo "已更新 %s";;
@@ -232,7 +272,8 @@ t_zh() {
         switch_lab_q) echo "是否切换为 lab 模式（accounts + 角色）以支持外网访问？";;
         external_warning) echo "外网绑定：请使用 TLS 反向代理/防火墙；鉴权已启用，Host 白名单暂设为 *（知道域名后可收紧 BACMAP_WEB_ALLOWED_HOSTS）。";;
         sum_db) echo "数据库      ：已安装";;
-        sum_db_skip) echo "数据库      ：未安装（运行 python scripts/setup_annotation_dbs.py）";;
+        sum_db_profile) echo "数据库      ：%s 方案（分型物种：%s）";;
+        sum_db_skip) echo "数据库      ：未安装（pixi run python scripts/setup_databases.py）";;
         cfg_step) echo "写入配置";;
         cfg_keep) echo "保留已有配置：%s";;
         cfg_new) echo "已创建 %s";;
@@ -255,8 +296,8 @@ t_zh() {
         start_fail) echo "30 秒内未响应，请查看 %s";;
         start_skip) echo "未启动（--no-start）；稍后可用 bacmap-web -D";;
         doctor_step) echo "健康检查";;
-        db_step) echo "下载注释数据库";;
-        db_skip) echo "已跳过（稍后可运行 python scripts/setup_annotation_dbs.py 下载）";;
+        db_step) echo "安装分析数据库";;
+        db_skip) echo "已跳过（稍后可运行 pixi run python scripts/setup_databases.py 补装）";;
         summary) echo "完成";;
         sum_url) echo "控制台      ：%s";;
         sum_login) echo "登录方式    ：个人访问密钥（见上方）";;
@@ -375,8 +416,11 @@ show_help() {
   --dry-run             print the plan, change nothing
   --skip-deps           do not run `pixi install`
   --all-envs            run `pixi install --all` (extra dev/recomb envs)
-  --with-db             also download annotation databases
-  --skip-db             never download annotation databases (default)
+  --db-profile P        skip|core|standard|full (default: ask; --yes: skip)
+  --typing-species L    comma codes/names, all/none (default: common pathogens)
+  --typing-mode M       mlst|cgmlst|both|none (default: both for standard/full)
+  --with-db             legacy alias for --db-profile full
+  --skip-db             alias for --db-profile skip
   --with-systemd        install the systemd user unit (lab/workstation)
   --no-systemd          never install the systemd user unit
   --no-start            do not start the web console
@@ -400,8 +444,11 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift;;
         --skip-deps) SKIP_DEPS=1; shift;;
         --all-envs) WITH_ALL_ENVS=1; shift;;
-        --with-db) SKIP_DB=0; DB_SET=1; shift;;
-        --skip-db) SKIP_DB=1; DB_SET=1; shift;;
+        --with-db) SKIP_DB=0; DB_PROFILE="full"; DB_SET=1; shift;;
+        --skip-db) SKIP_DB=1; DB_PROFILE="skip"; DB_SET=1; shift;;
+        --db-profile) DB_PROFILE="${2:-}"; DB_SET=1; shift 2;;
+        --typing-species) TYPING_SPECIES="${2:-}"; shift 2;;
+        --typing-mode) TYPING_MODE="${2:-}"; shift 2;;
         --with-systemd) WANT_SYSTEMD=1; shift;;
         --no-systemd) WANT_SYSTEMD=0; shift;;
         --no-start) NO_START=1; shift;;
@@ -420,6 +467,14 @@ esac
 case "$MODE" in
     ""|workstation|lab|mcp) ;;
     *) die "--mode accepts workstation, lab or mcp (got '$MODE')";;
+esac
+case "$DB_PROFILE" in
+    ""|skip|core|standard|full) ;;
+    *) die "--db-profile accepts skip, core, standard or full (got '$DB_PROFILE')";;
+esac
+case "$TYPING_MODE" in
+    none|mlst|cgmlst|both) ;;
+    *) die "--typing-mode accepts mlst, cgmlst, both or none (got '$TYPING_MODE')";;
 esac
 
 # ── language ────────────────────────────────────────────────────────────────
@@ -508,9 +563,48 @@ if [ "$UNINSTALL" = "0" ] && [ "$ASSUME_YES" != "1" ] && have_tty; then
     if [ "$MODE" != "mcp" ] && [ "$BIND" = "$DEFAULT_BIND" ]; then
         BIND=$(ask "$(t bind_q)" "$BIND")
     fi
-    if [ "$MODE" != "mcp" ] && [ "$DB_SET" = "0" ]; then
-        if ask_yn "$(t db_q)" n; then SKIP_DB=0; else SKIP_DB=1; fi
+    if [ "$DB_SET" = "0" ]; then
+        step "$(t db_plan_step)"
+        info "$(t db_intro)"
+        info "1) $(t db_skip_label)"
+        info "2) $(t db_core_label)"
+        info "3) $(t db_standard_label)"
+        info "4) $(t db_full_label)"
+        answer=$(ask "$(t db_choose)" "2")
+        case "$answer" in
+            1|skip|Skip) DB_PROFILE="skip";;
+            3|standard|Standard) DB_PROFILE="standard";;
+            4|full|Full) DB_PROFILE="full";;
+            *) DB_PROFILE="core";;
+        esac
+        if [ "$DB_PROFILE" = "standard" ] || [ "$DB_PROFILE" = "full" ]; then
+            info "$(t species_hint)"
+            TYPING_SPECIES=$(ask "$(t species_q)" "$TYPING_SPECIES")
+            info "$(t typing_q)"
+            info "$(t typing_mlst)"
+            info "$(t typing_cgmlst)"
+            info "$(t typing_both)"
+            info "$(t typing_none)"
+            answer=$(ask "$(t typing_choose)" "$TYPING_MODE")
+            case "$answer" in
+                1|mlst|MLST) TYPING_MODE="mlst";;
+                2|cgmlst|cgMLST) TYPING_MODE="cgmlst";;
+                4|none|None) TYPING_MODE="none";;
+                *) TYPING_MODE="both";;
+            esac
+        fi
     fi
+fi
+
+# Non-interactive default: do not download tens of GB silently.  Use
+# --db-profile to opt in, or --with-db for the legacy full profile.
+if [ -z "$DB_PROFILE" ]; then
+    DB_PROFILE="skip"
+fi
+if [ "$DB_PROFILE" = "skip" ]; then
+    SKIP_DB=1
+else
+    SKIP_DB=0
 fi
 
 # Non-loopback bind needs the accounts model (lab mode); personal mode is a
@@ -589,7 +683,12 @@ banner_plan() {
         info "console : (not installed in mcp mode)"
     fi
     info "deps    : $( [ "$SKIP_DEPS" = "1" ] && echo skip || echo "pixi install" )"
-    info "db      : $( [ "$SKIP_DB" = "1" ] && echo skip || echo download )"
+    if [ "$SKIP_DB" = "1" ]; then
+        info "db      : skip"
+    else
+        info "db      : $DB_PROFILE"
+        info "typing  : $TYPING_SPECIES ($TYPING_MODE)"
+    fi
     if [ -d "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR/.git" ]; then
         info "$(tf plan_source tarball)"
     elif command -v git >/dev/null 2>&1; then
@@ -1084,10 +1183,15 @@ fi
 # ── databases ───────────────────────────────────────────────────────────────
 step "$(t db_step)"
 if [ "$SKIP_DB" = "0" ]; then
-    run_with_progress "$(t db_progress)" "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" python "$INSTALL_DIR/scripts/setup_annotation_dbs.py"
+    info "$(tf db_profile "$DB_PROFILE")"
+    if ! run_with_progress "$(t db_progress)" "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml"         python "$INSTALL_DIR/scripts/setup_databases.py"         --profile "$DB_PROFILE" --species "$TYPING_SPECIES" --typing-mode "$TYPING_MODE" --yes; then
+        warn "$(t db_failed)"
+    fi
+    info "$(t db_more)"
 else
     info "$(t db_skip)"
 fi
+
 
 # ── install metadata（bacmap update 靠它定位 checkout） ─────────────────────
 if [ "$DRY_RUN" = "0" ]; then
@@ -1118,7 +1222,15 @@ else
     info "$(tf sum_mcp "$CLI_SHIM")"
 fi
 if [ "$MODE" = "mcp" ]; then info "$(t sum_cmds_mcp)"; else info "$(t sum_cmds)"; fi
-if [ "$SKIP_DB" = "1" ]; then info "$(t sum_db_skip)"; else info "$(t sum_db)"; fi
+if [ "$SKIP_DB" = "1" ]; then
+    info "$(t sum_db_skip)"
+else
+    _db_species="$TYPING_SPECIES"
+    [ "$DB_PROFILE" = "core" ] && _db_species="-"
+    info "$(tf sum_db_profile "$DB_PROFILE" "$_db_species")"
+    info "$(tf sum_typing "$TYPING_MODE" "$_db_species")"
+    info "$(t db_more)"
+fi
 if [ -d "$INSTALL_DIR/.git" ] && [ "$HAVE_GIT" = "1" ]; then
     info "$(t sum_upgrade)"
 else

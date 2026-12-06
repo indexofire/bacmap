@@ -75,8 +75,11 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --dir PATH            安装目录（默认 ~/.bacmap）
 --port N / --bind ADDR
 --skip-deps           不执行 pixi install（快速冒烟安装）
---with-db             顺便下载注释数据库（数十 GB）
---skip-db             不下载数据库（默认；交互模式会先询问）
+--db-profile P        skip | core | standard | full（交互模式会询问）
+--typing-species L    预装 MLST/cgMLST 的物种码/名称（默认常见病原）
+--typing-mode M       mlst | cgmlst | both | none（默认 both）
+--with-db             旧别名，等同 --db-profile full
+--skip-db             等同 --db-profile skip
 --with-systemd | --no-systemd | --no-start
 --dry-run             只打印计划，不做任何改动
 --uninstall           停止控制台并移除命令入口/服务（数据保留）
@@ -85,14 +88,33 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 无人值守时：`BACMAP_ADMIN_PASSWORD` 提供 lab 模式的管理员密码（未提供则随机生成并打印）；
 `BACMAP_SKIP_DOCTOR=1` 跳过最后的健康检查。
 
-数据库下载是可选步骤：交互安装会询问一次，自动化可用 `--with-db`/`--skip-db`。
-要在服务器上开放控制台，使用 `--mode lab --bind 0.0.0.0`；外网用户必须走 accounts
+数据库下载是可选步骤。交互安装不再只问“是/否”，而是让用户选择用途档位：
+
+| 方案 | 内容 | 大约磁盘 |
+|---|---|---|
+| `skip` | 不下载，立即启动 | 0 |
+| `core` | GSpec CARD/VFDB/PlasmidFinder + AMRFinderPlus | 2–5 GB |
+| `standard` | 核心 + 所选物种的 MLST/cgMLST + Bakta light | 15–30 GB |
+| `full` | 标准 + eggNOG-mapper | 40 GB 以上 |
+
+选择 `standard`/`full` 时还会询问要预装哪些物种的分型方案（例如 `SAL,ECO,VPA`；
+支持 `all`/`none`），并选择只装 MLST（体积小，给出 ST）、只装 cgMLST（用于聚类/MST）、
+两者都装或都不装。提示中会列出常用物种码。下载可中断重试，也可以以后补装：
+
+```bash
+pixi run python scripts/setup_databases.py --profile core
+pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile full --species all
+```
+
+安装器调用同一个脚本；脚本会先打印每条命令，失败时保留已有数据库。`--dry-run`
+只展示计划、不下载。要在服务器上开放控制台，使用 `--mode lab --bind 0.0.0.0`；外网用户必须走 accounts
 模式，安装器会提示仅 HTTP 不加密。非回环绑定时 `BACMAP_WEB_ALLOWED_HOSTS` 设为 `*`
 （因为鉴权已启用）；知道域名/IP 后可收紧。
 
 环境变量：`BACMAP_INSTALL_DIR`、
 `BACMAP_PORT`、`BACMAP_REPO_URL`、`BACMAP_TARBALL_URL`、`BACMAP_INSTALL_LANG`、
-`BACMAP_INSTALL_MODE`。
+`BACMAP_INSTALL_MODE`、`BACMAP_TYPING_SPECIES`、`BACMAP_TYPING_MODE`。
 
 <details>
 <summary>CI 用的非交互脚本（无界面、不装控制台）</summary>
@@ -113,6 +135,7 @@ git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # 安装所有环境：Python 3.12 + Snakemake 9 + 工具
 pixi shell            # 激活环境
 bacmap --version      # 0.1.11
+pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
 ```
 
 `pixi install` 提供的内容：
@@ -128,9 +151,10 @@ bacmap --version      # 0.1.11
   **AMRFinderPlus**（基因 + 点突变）。AMRFinderPlus 4.2.7+ 同时是 Bakta 内部
   AMR 专家系统依赖；gspec `ncbi` 数据库提供同一 Reference Gene Catalog 的存在性
   筛查（不含点突变）。不再需要 `abricate`。
-- **注释数据库**不随 `pixi install` 下载：Bakta light ≈4 GB，eggNOG-mapper 数十 GB。
-  首次使用请运行 `pixi run python scripts/setup_annotation_dbs.py`；可用
-  `BACMAP_BAKTA_DB` / `BACMAP_EGGNOG_DATA_DIR` 覆盖路径。不需要注释时设置
+- **分析数据库**不随 `pixi install` 下载：GSpec 核心筛查库、AMRFinderPlus、
+  所选物种的 MLST/cgMLST、Bakta light ≈4 GB、eggNOG-mapper 数十 GB。请用
+  `pixi run python scripts/setup_databases.py --profile core`（或 `standard`/`full`）；
+  可用 `BACMAP_BAKTA_DB` / `BACMAP_EGGNOG_DATA_DIR` 覆盖注释路径。不需要注释时设置
   `BACMAP_ANNOTATION_ENABLED=0`（管线写 `disabled` 占位，绝不伪造注释结果）。
 - **eggNOG 速度调优**（批量运行）：默认 `fast` 且关闭迭代搜索。同株同线程实测
   （4.5k 蛋白 / 12 线程）：`fast` 99 s，`mid-sensitive` 3,151 s（约 32 倍）；

@@ -2,6 +2,17 @@
 # 路径可通过环境变量覆盖: BACMAP_RESULTS_DIR, BACMAP_DATA_DIR
 
 threads: 8
+resources:
+  default_mb: 2048
+  shovill_mb: 8192
+  flye_mb: 8192
+  unicycler_mb: 8192
+  trycycler_mb: 8192
+  bakta_mb: 8192
+  eggnog_mb: 16384
+  cgmlst_mb: 16384
+  snp_mb: 4096
+  iqtree_mb: 4096
 workdir: "results"
 project_root: "../.."
 
