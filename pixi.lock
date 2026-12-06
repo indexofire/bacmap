@@ -359,7 +359,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/yte-1.9.4-pyhd8ed1ab_0.conda
       - pypi: ./
       - pypi: git+https://github.com/indexofire/gaxis.git?rev=d6d8821#d6d88211e7133cd9fae1c95d48ceca6172327491
-      - pypi: git+https://github.com/indexofire/gside.git?rev=fc68150#fc68150e5fc9be46477454a4fa5b26c4499b0abb
+      - pypi: git+https://github.com/indexofire/gside.git?rev=a998626#a998626d25497fa2d468cdeaaea3300357f00b50
       - pypi: https://files.pythonhosted.org/packages/01/8e/1e35281b8ab6d5d72ebe9911edcdffa3f36b04ed9d51dec6dd140396e220/scipy-1.17.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/04/0e/fa173c5919b410923b849d6ab36da13b44e93c0ef45a6e3f9654b17104af/pydantic_ai_slim-2.68.0-py3-none-any.whl
@@ -841,7 +841,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/yte-1.9.4-pyhd8ed1ab_0.conda
       - pypi: ./
       - pypi: git+https://github.com/indexofire/gaxis.git?rev=d6d8821#d6d88211e7133cd9fae1c95d48ceca6172327491
-      - pypi: git+https://github.com/indexofire/gside.git?rev=fc68150#fc68150e5fc9be46477454a4fa5b26c4499b0abb
+      - pypi: git+https://github.com/indexofire/gside.git?rev=a998626#a998626d25497fa2d468cdeaaea3300357f00b50
       - pypi: https://files.pythonhosted.org/packages/01/8e/1e35281b8ab6d5d72ebe9911edcdffa3f36b04ed9d51dec6dd140396e220/scipy-1.17.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/04/0e/fa173c5919b410923b849d6ab36da13b44e93c0ef45a6e3f9654b17104af/pydantic_ai_slim-2.68.0-py3-none-any.whl
@@ -9330,7 +9330,7 @@ packages:
   - mkdocs-static-i18n>=1.2 ; extra == 'docs'
   - snakemake>=8 ; extra == 'analysis'
   requires_python: '>=3.12'
-- pypi: git+https://github.com/indexofire/gside.git?rev=fc68150#fc68150e5fc9be46477454a4fa5b26c4499b0abb
+- pypi: git+https://github.com/indexofire/gside.git?rev=a998626#a998626d25497fa2d468cdeaaea3300357f00b50
   name: gside
   version: 0.2.5
   requires_dist:
