@@ -1144,10 +1144,28 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     --fail: #a11b1b;
     --warn: #7a4a00;
   }}
+  :root[data-report-theme="mist"] {{
+    --bg: #f6f8f9;
+    --panel: #eef3f6;
+    --surface: #ffffff;
+    --text-1: #22303c;
+    --text-2: #3b4b58;
+    --text-3: #5d6d7a;
+    --text-4: #66747f;
+    --accent: #45719c;
+    --link: #2f6493;
+    --border: #dbe3ea;
+    --border-subtle: #eaeff4;
+    --code-bg: #f0f4f7;
+    --ok: #3f6b4c;
+    --fail: #8f3a2c;
+    --warn: #7a5a1e;
+  }}
   * {{ box-sizing: border-box; }}
   html {{ color-scheme: dark; }}
   html[data-report-theme="light"] {{ color-scheme: light; }}
   html[data-report-theme="gray"] {{ color-scheme: light; }}
+  html[data-report-theme="mist"] {{ color-scheme: light; }}
   body {{
     margin: 0;
     min-height: 100dvh;
@@ -1286,6 +1304,12 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
       linear-gradient(to right, rgba(10, 10, 10, 0.055) 1px, transparent 1px),
       linear-gradient(to bottom, rgba(10, 10, 10, 0.055) 1px, transparent 1px);
     background-size: 48px 48px;
+  }}
+  html[data-report-theme="mist"] body {{
+    background-image:
+      radial-gradient(52% 280px at 16% 0, rgba(181, 210, 245, 0.34), transparent 70%),
+      radial-gradient(40% 220px at 84% 2%, rgba(245, 211, 175, 0.22), transparent 70%),
+      radial-gradient(56% 320px at 52% 100%, rgba(182, 227, 190, 0.12), transparent 70%);
   }}
   html[data-report-theme="gray"] .pagehead {{ border-top: 4px solid #111; padding-top: 18px; }}
   html[data-report-theme="gray"] h1 {{

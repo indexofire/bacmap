@@ -10,10 +10,11 @@
 重定向到对应的 `/console/...`。SPA 以预构建静态资源提供：运行期不需要 Node/Bun
 （ADR-01）；Node 只在重新构建前端时使用。
 
-控制台提供 **INK / PAPER / CONCRETE 三套主题**：在**设置**中切换即时生效，选择写入
-`localStorage`（`bacmap-theme`），刷新后保持。INK 为暗色仪器台，PAPER 为 TailAdmin
-风格浅色文档，CONCRETE 为 Swiss/brutalist 灰色模板（网格纸、硬边框、Helvetica 大标题、
-等宽数据与分屏海报式首页）。图表与样本 HTML 报告同步主题：控制台链接带当前主题 ID，
+控制台提供 **INK / PAPER / CONCRETE / MIST 四套主题**：在**设置**中切换即时生效，选
+择写入 `localStorage`（`bacmap-theme`），刷新后保持。INK 为暗色仪器台，PAPER 为
+TailAdmin 风格浅色文档，CONCRETE 为 Swiss/brutalist 灰色模板（网格纸、硬边框、
+Helvetica 大标题、等宽数据与分屏海报式首页），MIST 为雾面水彩浅色主题（纸白底上的
+雾蓝、薰衣草、薄荷与蜜桃色晕染）。图表与样本 HTML 报告同步主题：控制台链接带当前主题 ID，
 直接打开报告 URL 时回退到控制台写入的 `bacmap-theme` cookie。管理员可在**设置**中安装全局
 第三方主题；包格式与 CSS 约束见[控制台主题](themes.zh.md)。
 

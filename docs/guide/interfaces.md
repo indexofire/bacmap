@@ -11,11 +11,12 @@ dashboard); `/` redirects there. The old Jinja task console has been removed: le
 equivalents. The SPA is served as prebuilt static assets: no Node/Bun is needed at runtime
 (ADR-01); Node is only used when rebuilding the frontend.
 
-The console ships **INK / PAPER / CONCRETE themes**: the theme picker in **Settings** switches
-instantly and persists the choice in `localStorage` (`bacmap-theme`). INK is the dark instrument
-console, PAPER is a TailAdmin-like light document surface, and CONCRETE is a Swiss/brutalist
-gray template (grid paper, hard rules, Helvetica display, monospaced data, split-screen dashboard
-poster). Charts and sample HTML reports follow the theme: console links pass the current
+The console ships **INK / PAPER / CONCRETE / MIST themes**: the theme picker in **Settings**
+switches instantly and persists the choice in `localStorage` (`bacmap-theme`). INK is the dark
+instrument console, PAPER is a TailAdmin-like light document surface, CONCRETE is a
+Swiss/brutalist gray template (grid paper, hard rules, Helvetica display, monospaced data,
+split-screen dashboard poster), and MIST is a pastel watercolor light theme with soft blue,
+lavender, mint and peach washes on paper white. Charts and sample HTML reports follow the theme: console links pass the current
 theme id, and direct report URLs fall back to the `bacmap-theme` cookie set by the console.
 Administrators can install global third-party themes from **Settings**; see
 [Console Themes](themes.md) for the package format and CSS contract.

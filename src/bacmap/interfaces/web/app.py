@@ -229,15 +229,15 @@ def _render_themed_report(
 
     service = ThemeService(home)
     installed = {item.id for item in service.list()}
-    valid = {"dark", "light", "gray"} | installed
+    valid = {"dark", "light", "gray", "mist"} | installed
     if theme not in valid:
         cookie_theme = request.cookies.get("bacmap-theme", "")
         theme = cookie_theme if cookie_theme in valid else "dark"
     installed_theme = service.get(theme) if theme in installed else None
-    if theme in {"light", "gray"} or embed or installed_theme is not None:
+    if theme in {"light", "gray", "mist"} or embed or installed_theme is not None:
         html = path.read_text(encoding="utf-8")
         attrs: list[str] = []
-        if theme in {"light", "gray"}:
+        if theme in {"light", "gray", "mist"}:
             attrs.append(f'data-report-theme="{theme}"')
         if installed_theme is not None:
             attrs.extend(

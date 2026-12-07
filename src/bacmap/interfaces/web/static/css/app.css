@@ -1076,6 +1076,36 @@ html[data-theme="gray"] {
   --st-fail-text: #a1160f;
 }
 
+html[data-theme="mist"] {
+  color-scheme: light;
+  --bg: #f6f8f9;
+  --panel: #fdfefe;
+  --surface: #ffffff;
+  --surface-hover: #eef3f7;
+  --surface-raise: #ffffff;
+  --text-1: #22303c;
+  --text-2: #3b4b58;
+  --text-3: #5d6d7a;
+  --text-4: #66747f;
+  --accent: #45719c;
+  --accent-hover: #375f87;
+  --link: #2f6493;
+  --border: #dbe3ea;
+  --border-subtle: #eaeff4;
+  --border-strong: #c2cedb;
+  --st-running-text: #2f5f8f;
+  --st-await-text: #7a5a1e;
+  --st-ok-text: #3f6b4c;
+  --st-fail-text: #8f3a2c;
+}
+
+html[data-theme="mist"] body {
+  background-image:
+    radial-gradient(52% 280px at 16% 0, rgba(181, 210, 245, 0.34), transparent 70%),
+    radial-gradient(40% 220px at 84% 2%, rgba(245, 211, 175, 0.22), transparent 70%),
+    radial-gradient(56% 320px at 52% 100%, rgba(182, 227, 190, 0.12), transparent 70%);
+}
+
 /* CONCRETE 细节：硬边框 + 网格纸（与控制台 gray 主题同语言） */
 html[data-theme="gray"] body {
   background-image:

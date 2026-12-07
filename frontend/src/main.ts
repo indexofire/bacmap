@@ -7,6 +7,7 @@ import './styles/tokens.css'
 import './styles/app.css'
 import './styles/themes/light.css'
 import './styles/themes/gray.css'
+import './styles/themes/mist.css'
 
 initTheme()
 initDensity()

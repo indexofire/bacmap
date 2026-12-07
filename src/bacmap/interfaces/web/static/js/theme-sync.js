@@ -6,7 +6,7 @@
  * 通过同一 /api/v1/themes/<id>/theme.css 资源加载。
  */
 (function () {
-  var builtin = { dark: 1, light: 1, gray: 1 }
+  var builtin = { dark: 1, light: 1, gray: 1, mist: 1 }
   var script = document.currentScript
   try {
     var saved = localStorage.getItem('bacmap-theme')
@@ -26,7 +26,10 @@
     }
     var scheme = localStorage.getItem('bacmap-theme-scheme')
     if (!scheme && builtin[resolved]) {
-      scheme = resolved === 'light' || resolved === 'gray' ? 'light' : 'dark'
+      scheme =
+        resolved === 'light' || resolved === 'gray' || resolved === 'mist'
+          ? 'light'
+          : 'dark'
     }
     if (scheme) document.documentElement.style.colorScheme = scheme
   } catch (e) {

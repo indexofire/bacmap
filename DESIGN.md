@@ -27,8 +27,9 @@ with tokens inherited from §2–§7 of this document into `frontend/src/styles/
   instead of the old light tables; printing switches to a light style. Reports are embedded in the "完整报告" (full report) tab of sample detail (sandboxed
   iframe); visiting legacy URLs directly 307s back to the panel; legacy-template reports are automatically re-rendered on first access based on the `bacmap-report`
   version marker.
-- **Themes**: three built-ins — **INK** (dark instrument console, default), **PAPER** (TailAdmin-style light theme), **CONCRETE**
-  (Swiss/brutalist gray: grid paper, hard borders/offset shadows, Helvetica headings, monospace data, split-screen poster home).
+- **Themes**: four built-ins — **INK** (dark instrument console, default), **PAPER** (TailAdmin-style light theme), **CONCRETE**
+  (Swiss/brutalist gray: grid paper, hard borders/offset shadows, Helvetica headings, monospace data, split-screen poster home), **MIST**
+  (pastel watercolor light: paper white, hairline rules, soft blue/lavender/mint/peach washes, serif page titles, pill controls).
   Built-ins live in `frontend/src/styles/themes/`; `frontend/src/themes.ts` is the registry (id/order/scheme/swatch). The picker
   is in **Settings**, persisted in `localStorage`; charts read CSS tokens (`--accent`, `--chart-*`, `--st-*-dot`) so a theme does
   not need component changes; HTML reports follow the theme via `?theme=<id>` or the `bacmap-theme` cookie.
@@ -84,7 +85,7 @@ each status semantics occupies one restrained hue; task IDs and timestamps are a
 The moment a visitor will remember: the breathing dot on the running-task badge, and the premium feel of amber on the "待审批" (awaiting approval) card.
 
 Dials (taste-skill §1, operations-console revision): VARIANCE 4 / MOTION 3 / DENSITY 6.
-Theme: built-in dark/light/gray plus admin-installed third-party CSS themes (see §10).
+Theme: built-in dark/light/gray/mist plus admin-installed third-party CSS themes (see §10).
 
 ## 1. Atmosphere & Identity
 

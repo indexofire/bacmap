@@ -30,7 +30,7 @@ from bacmap.application.theme_css import MAX_CSS_BYTES, validate_theme_css
 
 _logger = logging.getLogger(__name__)
 
-BUILTIN_THEME_IDS = frozenset({"dark", "light", "gray", "system"})
+BUILTIN_THEME_IDS = frozenset({"dark", "light", "gray", "mist", "system"})
 THEME_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 MAX_PACKAGE_BYTES = 2 * 1024 * 1024
 MAX_MANIFEST_BYTES = 32 * 1024

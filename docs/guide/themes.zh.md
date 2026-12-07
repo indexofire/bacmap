@@ -1,10 +1,11 @@
 # 控制台主题
 
-Vue 控制台内置三套主题：
+Vue 控制台内置四套主题：
 
 - **INK** —— 暗色仪器台（默认）
 - **PAPER** —— 浅色文档风格
 - **CONCRETE** —— 瑞士/粗野主义灰色模板
+- **MIST** —— 雾面水彩浅色主题（柔和的蓝、薰衣草、薄荷与蜜桃色晕染）
 
 在 **设置 → 主题** 中切换。选择存入 `localStorage`（`bacmap-theme`），并同步到
 `bacmap-theme` cookie，独立 HTML 报告也会跟随同一主题。
@@ -13,7 +14,7 @@ Vue 控制台内置三套主题：
 
 在 `frontend/src/styles/themes/<id>.css` 新增主题 CSS，在
 `frontend/src/themes.ts` 注册元数据，并在 `frontend/src/main.ts` import 该 CSS。
-dark 使用 `tokens.css` 的基础 token，light/gray 是主题文件。图表读取标准 CSS token，
+dark 使用 `tokens.css` 的基础 token，light/gray/mist 是主题文件。图表读取标准 CSS token，
 因此内置主题只需要 CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台。
 
 ## 第三方主题

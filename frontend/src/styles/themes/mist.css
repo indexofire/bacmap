@@ -1,0 +1,233 @@
+/* Mist / pastel watercolor: paper white, hairline rules and soft washes of
+   sky blue, lavender, mint and peach. Light scheme. */
+:root[data-theme="mist"] {
+  color-scheme: light;
+  --bg: #f6f8f9;
+  --panel: #fdfefe;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-hover: #eef3f7;
+  --surface-inset: #fbfcfd;
+  --surface-soft: rgba(45, 72, 94, 0.025);
+  --surface-faint: #eef2f6;
+  --surface-track: #e4ebf0;
+  --surface-sheen: rgba(45, 72, 94, 0.05);
+
+  --text-1: #22303c;
+  --text-2: #3b4b58;
+  --text-3: #5d6d7a;
+  --text-4: #66747f;
+
+  --accent: #45719c;
+  --accent-hover: #375f87;
+  --accent-soft: rgba(181, 210, 245, 0.32);
+  --accent-line: rgba(69, 113, 156, 0.36);
+  --link: #2f6493;
+
+  --border: #dbe3ea;
+  --border-subtle: #eaeff4;
+  --border-strong: #c2cedb;
+  --control-border-hover: #adbccd;
+
+  --topbar-bg: rgba(251, 252, 253, 0.9);
+  --body-glow: rgba(181, 210, 245, 0.3);
+  --code-bg: #f0f4f7;
+  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%235d6d7a%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  --scrim: rgba(34, 48, 60, 0.42);
+  --spinner-track: #dbe3ea;
+
+  --st-pending-dot: #9aa3b0;
+  --st-pending-text: #5d6675;
+  --st-pending-bg: #eff1f4;
+  --st-pending-line: #d8dce3;
+  --st-running-dot: #5b8fc4;
+  --st-running-text: #2f5f8f;
+  --st-running-bg: #eaf2fa;
+  --st-running-line: #c3d8ec;
+  --st-await-dot: #d3a45e;
+  --st-await-text: #7a5a1e;
+  --st-await-bg: #fbf4e6;
+  --st-await-line: #ecd6ab;
+  --st-ok-dot: #6fa87c;
+  --st-ok-text: #3f6b4c;
+  --st-ok-bg: #edf6ee;
+  --st-ok-line: #c6e0cb;
+  --st-fail-dot: #cc7a6d;
+  --st-fail-text: #8f3a2c;
+  --st-fail-bg: #fbeeeb;
+  --st-fail-line: #ecd0c8;
+  --st-cancel-dot: #a6a8c0;
+  --st-cancel-text: #5d5f75;
+  --st-cancel-bg: #f1f0f6;
+  --st-cancel-line: #dad9e5;
+
+  --shadow-pop: 0 24px 60px rgba(49, 71, 90, 0.18);
+  --chart-axis: var(--border);
+  --chart-split: var(--border-subtle);
+  --chart-tooltip-bg: var(--surface);
+  --chart-tooltip-border: var(--border);
+  --card-shadow:
+    0 1px 2px rgba(49, 71, 90, 0.05),
+    0 10px 28px rgba(49, 71, 90, 0.05);
+  --topbar-shadow: 0 1px 0 rgba(49, 71, 90, 0.03);
+  --chat-panel-shadow:
+    -1px 0 0 var(--border),
+    -18px 0 40px rgba(49, 71, 90, 0.1);
+  --r-card: 14px;
+  --r-lg: 18px;
+}
+
+/* ---------- Paper wash ---------- */
+:root[data-theme="mist"] body {
+  background-image:
+    radial-gradient(52% 280px at 16% 0, rgba(181, 210, 245, 0.34), transparent 70%),
+    radial-gradient(40% 220px at 84% 2%, rgba(245, 211, 175, 0.22), transparent 70%),
+    radial-gradient(56% 320px at 52% 100%, rgba(182, 227, 190, 0.12), transparent 70%);
+}
+
+:root[data-theme="mist"] ::selection {
+  background: rgba(181, 210, 245, 0.55);
+  color: #22303c;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme="mist"] .content > * {
+    animation: mist-rise 320ms var(--ease-out) both;
+  }
+}
+
+@keyframes mist-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---------- Shell ---------- */
+:root[data-theme="mist"] .sidebar {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.92),
+    rgba(246, 248, 249, 0.86)
+  );
+  border-right-color: var(--border);
+}
+
+:root[data-theme="mist"] .sidebar__brand {
+  border-bottom-color: var(--border);
+}
+
+:root[data-theme="mist"] .brand-mark {
+  border-color: transparent;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #7fa6cf, #45719c);
+}
+
+:root[data-theme="mist"] .nav-link.router-link-active {
+  background: linear-gradient(
+    90deg,
+    rgba(181, 210, 245, 0.42),
+    rgba(181, 210, 245, 0.14)
+  );
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+:root[data-theme="mist"] .nav-link.router-link-active .icon {
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] .sidebar__foot {
+  border-top-color: var(--border);
+}
+
+:root[data-theme="mist"] .topbar {
+  border-bottom-color: var(--border-subtle);
+}
+
+/* ---------- Page head: a bookplate rule with a serif title ---------- */
+:root[data-theme="mist"] .pagehead {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+:root[data-theme="mist"] .pagehead__title {
+  font-family:
+    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
+    "Noto Serif CJK SC", serif;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+:root[data-theme="mist"] .card__title {
+  font-family:
+    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
+    "Noto Serif CJK SC", serif;
+  font-weight: 600;
+}
+
+/* ---------- Cards / KPI ---------- */
+:root[data-theme="mist"] .card,
+:root[data-theme="mist"] .kpi {
+  background: linear-gradient(180deg, #ffffff, #fdfefe);
+}
+
+:root[data-theme="mist"] .card {
+  transition:
+    box-shadow 180ms var(--ease-out),
+    border-color 180ms var(--ease-out);
+}
+
+:root[data-theme="mist"] .card:hover {
+  border-color: var(--border-strong);
+  box-shadow:
+    0 1px 2px rgba(49, 71, 90, 0.06),
+    0 14px 34px rgba(49, 71, 90, 0.08);
+}
+
+/* ---------- Controls ---------- */
+:root[data-theme="mist"] .btn,
+:root[data-theme="mist"] .chip {
+  border-radius: 999px;
+}
+
+:root[data-theme="mist"] .btn--primary {
+  background: linear-gradient(135deg, #5b86b8, #45719c);
+  box-shadow: 0 1px 2px rgba(49, 71, 90, 0.18);
+}
+
+:root[data-theme="mist"] .btn--primary:hover {
+  background: linear-gradient(135deg, #4f7cae, #375f87);
+}
+
+:root[data-theme="mist"] .chip.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+:root[data-theme="mist"] .input,
+:root[data-theme="mist"] .select,
+:root[data-theme="mist"] .textarea {
+  border-radius: 10px;
+}
+
+:root[data-theme="mist"] .input:focus,
+:root[data-theme="mist"] .select:focus,
+:root[data-theme="mist"] .textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(181, 210, 245, 0.42);
+  background: var(--surface);
+}
+
+/* ---------- Tables ---------- */
+:root[data-theme="mist"] .table th {
+  letter-spacing: 0.08em;
+}
+
+:root[data-theme="mist"] .table tbody tr:hover {
+  background: rgba(181, 210, 245, 0.14);
+}

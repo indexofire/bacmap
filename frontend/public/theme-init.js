@@ -1,5 +1,5 @@
 (function () {
-  var builtin = { dark: 1, light: 1, gray: 1 }
+  var builtin = { dark: 1, light: 1, gray: 1, mist: 1 }
   try {
     var saved = localStorage.getItem('bacmap-theme')
     var pref = /^[a-z][a-z0-9-]{1,31}$/.test(saved || '') ? saved : 'dark'
@@ -19,7 +19,10 @@
     }
     var scheme = localStorage.getItem('bacmap-theme-scheme')
     if (!scheme && builtin[resolved]) {
-      scheme = resolved === 'light' || resolved === 'gray' ? 'light' : 'dark'
+      scheme =
+        resolved === 'light' || resolved === 'gray' || resolved === 'mist'
+          ? 'light'
+          : 'dark'
     }
     if (scheme) document.documentElement.style.colorScheme = scheme
   } catch (e) {

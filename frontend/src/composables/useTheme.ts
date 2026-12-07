@@ -45,7 +45,7 @@ function schemeFor(id: string): 'dark' | 'light' | null {
   const info = themeInfo(id)
   if (info) return info.colorScheme
   if (id === 'dark') return 'dark'
-  if (id === 'light' || id === 'gray') return 'light'
+  if (id === 'light' || id === 'gray' || id === 'mist') return 'light'
   return null
 }
 

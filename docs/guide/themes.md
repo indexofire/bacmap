@@ -1,10 +1,11 @@
 # Console themes
 
-The Vue console ships three built-in themes:
+The Vue console ships four built-in themes:
 
 - **INK** — dark instrument panel (default)
 - **PAPER** — calm light document surface
 - **CONCRETE** — Swiss/brutalist gray template
+- **MIST** — pastel watercolor light theme (soft blue, lavender, mint and peach washes)
 
 Switch them in **Settings → Theme**. The choice is stored in `localStorage`
 (`bacmap-theme`) and mirrored to the `bacmap-theme` cookie so standalone HTML
@@ -14,7 +15,7 @@ reports follow the same theme.
 
 Add `frontend/src/styles/themes/<id>.css`, register the metadata in
 `frontend/src/themes.ts`, and import the CSS from `frontend/src/main.ts`. Dark is
-the base token set in `tokens.css`; light and gray are theme files. Charts read
+the base token set in `tokens.css`; light, gray and mist are theme files. Charts read
 the standard CSS tokens, so a built-in theme only needs CSS and registry metadata.
 Rebuild the console with `pixi run -e web web-build`.
 

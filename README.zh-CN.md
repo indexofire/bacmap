@@ -48,7 +48,7 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
 - **仅 MCP 的智能体接入** — 20 个读/算注册表工具 + 计划/任务/记录工具，按固定的 `cloud`（默认）或
   `local-trusted` 数据分级 Profile 裁剪；配置 gaxis 上游后可额外获得 `bacmap_chart_*` 图表工具。
   可选 `[web.chat]` 原生控制台对话默认关闭（ADR-21 有限放宽，v1.10.58）。
-- **多种界面** — `/console/` 的 Vue 3 控制台（暗色/浅色/灰色内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K 命令面板）、CLI、TUI、
+- **多种界面** — `/console/` 的 Vue 3 控制台（暗色/浅色/灰色/雾面水彩内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K 命令面板）、CLI、TUI、
   JSON API `/api/v1`、MCP（stdio / Streamable HTTP）。
 - **个人模式或本地账号** — `BACMAP_WEB_AUTH=personal` 用 `bacmap personal init` 生成的一次性
   访问密钥登录，单用户拥有全部功能；`BACMAP_WEB_AUTH=accounts` 提供 admin/analyst/user 角色，
