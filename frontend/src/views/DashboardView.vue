@@ -83,6 +83,7 @@ const chartPalette = computed(() => ({
   split: colors.value.split,
   pieBorder: colors.value.panel,
   bar: colors.value.accent,
+  barTop: colors.value.accentSoft,
   running: colors.value.running,
   await: colors.value.await,
   ok: colors.value.ok,
@@ -351,10 +352,14 @@ const statusOption = computed(() => ({
   series: [
     {
       type: 'pie',
-      radius: ['56%', '76%'],
+      radius: ['58%', '78%'],
       center: ['50%', '43%'],
       avoidLabelOverlap: true,
-      itemStyle: { borderColor: chartPalette.value.pieBorder, borderWidth: 2 },
+      itemStyle: {
+        borderColor: chartPalette.value.pieBorder,
+        borderWidth: 3,
+        borderRadius: 8,
+      },
       label: { show: false },
       data: statusItems.value
         .filter((item) => item.value > 0)
@@ -390,7 +395,20 @@ const trendOption = computed(() => ({
       type: 'bar',
       data: trend.value.map((d) => d.value),
       barWidth: '44%',
-      itemStyle: { color: chartPalette.value.bar, borderRadius: [3, 3, 0, 0] },
+      itemStyle: {
+        color: {
+          type: 'linear',
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: chartPalette.value.barTop },
+            { offset: 1, color: chartPalette.value.bar },
+          ],
+        },
+        borderRadius: [6, 6, 0, 0],
+      },
     },
   ],
 }))

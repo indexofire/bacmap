@@ -12,7 +12,7 @@
 :root[data-theme="mist"] {
   color-scheme: light;
 
-  --bg: #f3f5f9;
+  --bg: #f4f2f9;
   --panel: #ffffff;
   --surface: #ffffff;
   --surface-raised: #ffffff;
@@ -26,7 +26,7 @@
   --text-1: #0d1526;
   --text-2: #31405a;
   --text-3: #64748b;
-  --text-4: #8b97ab;
+  --text-4: #7a869b;
 
   --accent: #3b6cf6;
   --accent-hover: #2c58e0;
@@ -50,9 +50,10 @@
   --chart-5: #f59e0b;
   --chart-6: #ec4899;
   --chart-7: #f43f5e;
+  --chart-accent-soft: #8fb2fb;
 
-  --border: #e2e8f4;
-  --border-subtle: #eaeff7;
+  --border: #e4e6f2;
+  --border-subtle: #edecf5;
   --border-strong: #cbd6e8;
   --control-border-hover: #aebfd8;
 
@@ -95,8 +96,9 @@
   --chart-tooltip-bg: #ffffff;
   --chart-tooltip-border: #e2e8f4;
   --card-shadow:
-    0 1px 2px rgba(16, 24, 40, 0.05),
-    0 12px 28px -20px rgba(16, 24, 40, 0.22);
+    0 1px 1px rgba(30, 27, 75, 0.04),
+    0 22px 44px -30px rgba(76, 29, 149, 0.4),
+    0 8px 20px -18px rgba(59, 108, 246, 0.3);
   --topbar-shadow: 0 1px 0 rgba(226, 232, 244, 0.9);
   --chat-panel-shadow:
     -1px 0 0 var(--border),
@@ -107,29 +109,39 @@
 }
 
 /* ---------- Watercolour page wash ----------
-   只在视口边缘留色，内容区保持接近白——卡片（纯白）才是视觉主体，
-   参考图里页面本身几乎无色，颜色全部来自数据与控件。 */
+   纸张底色带一点紫，四角与下缘铺开蓝、薰衣草、薄荷、蜜桃、玫瑰的湿画色晕；
+   内容仍是白纸卡片（半透明纸面 + 蓝紫投影），颜色来自晕染与数据，不来自边框。 */
 :root[data-theme="mist"] body {
-  background-color: #f3f5f9;
+  background-color: #f4f2f9;
   background-image:
-    radial-gradient(34% 220px at 4% -8%, rgba(147, 197, 253, 0.26), transparent 72%),
-    radial-gradient(24% 190px at 100% 6%, rgba(196, 181, 253, 0.2), transparent 74%),
-    radial-gradient(26% 240px at -8% 58%, rgba(167, 243, 208, 0.2), transparent 74%),
-    radial-gradient(30% 240px at 104% 64%, rgba(165, 243, 252, 0.18), transparent 74%),
-    radial-gradient(38% 280px at 40% 108%, rgba(254, 215, 170, 0.2), transparent 78%),
-    radial-gradient(22% 200px at 88% 100%, rgba(251, 207, 232, 0.18), transparent 74%);
+    radial-gradient(58% 460px at 2% -10%, rgba(129, 182, 253, 0.55), transparent 68%),
+    radial-gradient(46% 380px at 52% -14%, rgba(196, 181, 253, 0.5), transparent 70%),
+    radial-gradient(40% 420px at 102% -2%, rgba(134, 239, 232, 0.4), transparent 70%),
+    radial-gradient(44% 460px at -10% 48%, rgba(167, 243, 208, 0.44), transparent 70%),
+    radial-gradient(40% 420px at 106% 58%, rgba(165, 243, 252, 0.42), transparent 70%),
+    radial-gradient(58% 480px at 34% 108%, rgba(253, 186, 116, 0.4), transparent 74%),
+    radial-gradient(44% 400px at 88% 104%, rgba(249, 168, 212, 0.38), transparent 72%);
   background-repeat: no-repeat;
   background-attachment: fixed;
 }
 
-/* 内容区顶部压一层白雾，让标题区干净（参考图的 header 是纯白）。 */
+/* 纸面肌理：一层极淡的斜向光，让大片色晕之间不显脏。 */
+:root[data-theme="mist"] body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 42%),
+    linear-gradient(340deg, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 38%);
+  z-index: 0;
+}
+
+/* 内容区不再压白雾：让色晕透出来，卡片自己用纸面感承托。 */
 :root[data-theme="mist"] .main {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.72) 0,
-    rgba(255, 255, 255, 0.22) 120px,
-    rgba(255, 255, 255, 0) 260px
-  );
+  position: relative;
+  z-index: 1;
+  background: none;
 }
 
 :root[data-theme="mist"] ::selection {
@@ -156,7 +168,10 @@
 
 /* ---------- Shell ---------- */
 :root[data-theme="mist"] .sidebar {
-  background: linear-gradient(180deg, #ffffff 0%, #fbfcff 58%, #f6f9ff 100%);
+  background:
+    radial-gradient(120% 260px at 0% 100%, rgba(196, 181, 253, 0.22), transparent 72%),
+    radial-gradient(100% 220px at 100% 0%, rgba(147, 197, 253, 0.18), transparent 70%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(251, 252, 255, 0.92) 60%, rgba(249, 247, 253, 0.94) 100%);
   border-right: 1px solid var(--border-subtle);
 }
 
@@ -253,8 +268,35 @@
 
 :root[data-theme="mist"] .pagehead__title {
   color: var(--text-1);
-  font-weight: 700;
-  letter-spacing: -0.022em;
+  font-family:
+    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
+    "Noto Serif CJK SC", serif;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/* 标题背后一团湿画色晕（不参与布局，仅装饰）。 */
+:root[data-theme="mist"] .pagehead {
+  position: relative;
+}
+
+:root[data-theme="mist"] .pagehead::before {
+  content: "";
+  position: absolute;
+  top: -26px;
+  left: -18px;
+  width: 320px;
+  height: 130px;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    rgba(147, 197, 253, 0.22),
+    rgba(196, 181, 253, 0.16) 62%,
+    transparent 100%
+  );
+  filter: blur(6px);
+  pointer-events: none;
+  z-index: -1;
 }
 
 :root[data-theme="mist"] .pagehead__sub {
@@ -270,17 +312,23 @@
 
 :root[data-theme="mist"] .card__title {
   color: var(--text-1);
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-family:
+    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
+    "Noto Serif CJK SC", serif;
+  font-weight: 600;
+  letter-spacing: 0;
 }
 
-/* ---------- Cards ---------- */
+/* ---------- Cards: paper sheets ---------- */
 :root[data-theme="mist"] .card,
 :root[data-theme="mist"] .kpi {
-  background: #fff;
-  border: 1px solid var(--border-subtle);
+  background:
+    linear-gradient(168deg, rgba(255, 255, 255, 0.99) 0%, rgba(253, 253, 255, 0.955) 62%, rgba(250, 251, 255, 0.94) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
   border-radius: var(--r-card);
   box-shadow: var(--card-shadow);
+  outline: 1px solid rgba(226, 228, 242, 0.85);
+  outline-offset: -1px;
 }
 
 :root[data-theme="mist"] .card {
@@ -291,10 +339,27 @@
 }
 
 :root[data-theme="mist"] .card:hover {
-  border-color: #dfe7f4;
+  border-color: rgba(255, 255, 255, 0.9);
   box-shadow:
-    0 1px 2px rgba(16, 24, 40, 0.06),
-    0 18px 36px -22px rgba(16, 24, 40, 0.28);
+    0 1px 1px rgba(30, 27, 75, 0.05),
+    0 26px 50px -30px rgba(76, 29, 149, 0.45),
+    0 10px 24px -20px rgba(59, 108, 246, 0.35);
+}
+
+:root[data-theme="mist"] .card__title {
+  position: relative;
+  padding-bottom: 6px;
+}
+
+:root[data-theme="mist"] .card__title::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 34px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #93b4fd, #c4b5fd 60%, transparent 100%);
 }
 
 :root[data-theme="mist"] .card__head {
@@ -311,6 +376,124 @@
   transition:
     transform 200ms var(--ease-out),
     box-shadow 200ms var(--ease-out);
+}
+
+:root[data-theme="mist"] .kpi::after {
+  content: "";
+  position: absolute;
+  top: -55%;
+  right: -38%;
+  width: 200px;
+  height: 200px;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    rgba(147, 197, 253, 0.22),
+    rgba(147, 197, 253, 0.1) 60%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+:root[data-theme="mist"] .kpi--running {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(96, 165, 250, 0.16) 128%);
+  border-color: rgba(96, 165, 250, 0.26);
+}
+
+:root[data-theme="mist"] .kpi--running::after {
+  background: radial-gradient(closest-side, rgba(96, 165, 250, 0.22), transparent 100%);
+}
+:root[data-theme="mist"] .kpi--await {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(251, 191, 36, 0.16) 128%);
+  border-color: rgba(251, 191, 36, 0.26);
+}
+
+:root[data-theme="mist"] .kpi--await::after {
+  background: radial-gradient(closest-side, rgba(251, 191, 36, 0.2), transparent 100%);
+}
+:root[data-theme="mist"] .kpi--ok {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(52, 211, 153, 0.16) 128%);
+  border-color: rgba(52, 211, 153, 0.26);
+}
+
+:root[data-theme="mist"] .kpi--ok::after {
+  background: radial-gradient(closest-side, rgba(52, 211, 153, 0.2), transparent 100%);
+}
+:root[data-theme="mist"] .kpi--fail {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(251, 113, 133, 0.15) 128%);
+  border-color: rgba(251, 113, 133, 0.26);
+}
+
+:root[data-theme="mist"] .kpi--fail::after {
+  background: radial-gradient(closest-side, rgba(251, 113, 133, 0.19), transparent 100%);
+}
+:root[data-theme="mist"] .kpi--cancel {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(148, 163, 184, 0.15) 128%);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+
+:root[data-theme="mist"] .kpi--cancel::after {
+  background: radial-gradient(closest-side, rgba(148, 163, 184, 0.2), transparent 100%);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 1) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(96, 165, 250, 0.14) 130%);
+  border-color: rgba(96, 165, 250, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 1)::after {
+  background: radial-gradient(closest-side, rgba(147, 197, 253, 0.22), transparent 100%);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 2) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(196, 181, 253, 0.14) 130%);
+  border-color: rgba(196, 181, 253, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 2)::after {
+  background: radial-gradient(closest-side, rgba(196, 181, 253, 0.22), transparent 100%);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 3) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(103, 232, 249, 0.14) 130%);
+  border-color: rgba(103, 232, 249, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 3)::after {
+  background: radial-gradient(closest-side, rgba(103, 232, 249, 0.2), transparent 100%);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 4) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(110, 231, 183, 0.14) 130%);
+  border-color: rgba(110, 231, 183, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 4)::after {
+  background: radial-gradient(closest-side, rgba(110, 231, 183, 0.2), transparent 100%);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 5) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(253, 211, 77, 0.14) 130%);
+  border-color: rgba(253, 211, 77, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 5)::after {
+  background: radial-gradient(closest-side, rgba(253, 211, 77, 0.19), transparent 100%);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n) {
+  background:
+    linear-gradient(162deg, rgba(255, 255, 255, 0.99) 0%, rgba(249, 168, 212, 0.14) 130%);
+  border-color: rgba(249, 168, 212, 0.26);
+}
+
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n)::after {
+  background: radial-gradient(closest-side, rgba(249, 168, 212, 0.2), transparent 100%);
 }
 
 :root[data-theme="mist"] .kpi::before {
@@ -358,7 +541,7 @@
 }
 
 :root[data-theme="mist"] .kpi__foot {
-  color: var(--text-4);
+  color: var(--text-3);
 }
 
 /* Tone variants: bar + icon chip take the status hue. */
@@ -603,8 +786,12 @@
   transition: background 140ms var(--ease-out);
 }
 
+:root[data-theme="mist"] .table tbody tr:nth-child(even) {
+  background: rgba(59, 108, 246, 0.022);
+}
+
 :root[data-theme="mist"] .table tbody tr:hover {
-  background: #f5f8ff;
+  background: rgba(59, 108, 246, 0.075);
 }
 
 :root[data-theme="mist"] .table tbody tr:last-child td {

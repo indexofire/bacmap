@@ -5,10 +5,11 @@ The Vue console ships four built-in themes:
 - **INK** — dark instrument panel (default)
 - **PAPER** — calm light document surface
 - **CONCRETE** — Swiss/brutalist gray template
-- **MIST** — colourful light theme: white cards on a pastel watercolour wash, with a
-  saturated blue→violet accent, per-status hues (blue / amber / emerald / rose / slate),
-  a six-hue categorical chart palette and tone-coloured KPI bars (reference:
-  `frontend/theme.webp`)
+- **MIST** — watercolour light theme: paper-white cards with a corner wash of colour on
+  a lavender-tinted page (blue / lavender / mint / peach / rose blooms), serif display
+  titles, a saturated blue→violet accent, per-status hues (blue / amber / emerald / rose /
+  slate), a six-hue categorical chart palette, gradient chart fills and rounded donut
+  sectors (reference: `frontend/theme.webp`)
 
 Switch them in **Settings → Theme**. The choice is stored in `localStorage`
 (`bacmap-theme`) and mirrored to the `bacmap-theme` cookie so standalone HTML

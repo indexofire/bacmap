@@ -3,6 +3,8 @@ import { useTheme } from '../composables/useTheme'
 
 export interface ThemeChartColors {
   accent: string
+  /** Light end of the accent ramp, used for gradient bar fills. */
+  accentSoft: string
   text: string
   muted: string
   axis: string
@@ -34,6 +36,7 @@ export function useThemeColors() {
       style.getPropertyValue(name).trim() || fallback
     return {
       accent: read('--accent', '#5e6ad2'),
+      accentSoft: read('--chart-accent-soft', read('--accent', '#5e6ad2')),
       text: read('--text-2', '#d0d6e0'),
       muted: read('--text-3', '#8a8f98'),
       axis: read('--chart-axis', read('--border', 'rgba(255,255,255,.08)')),
