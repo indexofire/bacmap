@@ -5,7 +5,10 @@ The Vue console ships four built-in themes:
 - **INK** — dark instrument panel (default)
 - **PAPER** — calm light document surface
 - **CONCRETE** — Swiss/brutalist gray template
-- **MIST** — pastel watercolor light theme (soft blue, lavender, mint and peach washes)
+- **MIST** — colourful light theme: white cards on a pastel watercolour wash, with a
+  saturated blue→violet accent, per-status hues (blue / amber / emerald / rose / slate),
+  a six-hue categorical chart palette and tone-coloured KPI bars (reference:
+  `frontend/theme.webp`)
 
 Switch them in **Settings → Theme**. The choice is stored in `localStorage`
 (`bacmap-theme`) and mirrored to the `bacmap-theme` cookie so standalone HTML
@@ -18,6 +21,14 @@ Add `frontend/src/styles/themes/<id>.css`, register the metadata in
 the base token set in `tokens.css`; light, gray and mist are theme files. Charts read
 the standard CSS tokens, so a built-in theme only needs CSS and registry metadata.
 Rebuild the console with `pixi run -e web web-build`.
+
+Chart colours come from the theme, not from JavaScript: `lib/themeColors.ts` reads
+`--accent`, the six `--st-*-dot` status tokens, and (optionally) the categorical
+palette `--chart-1` … `--chart-7`. MIST defines the full palette, which is what makes
+its per-status donut segments, the multi-hue distribution bars and the coloured
+species-tab counters possible; a theme that omits them simply falls back to `--accent`.
+Theme CSS must not reference external assets (`@import`, `url(http…)`, webfonts) —
+the console is offline-first (ADR-16), and a contract test enforces it.
 
 ## Third-party themes
 

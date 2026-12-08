@@ -727,7 +727,11 @@ watch([statusItems, trend, colors], () => {
                   <template v-else>{{ group.total }} 类</template>
                 </span>
               </div>
-              <div v-if="group.rows.length" class="distribution">
+              <div
+                v-if="group.rows.length"
+                class="distribution"
+                :class="`distribution--${group.key}`"
+              >
                 <div v-for="row in group.rows" :key="`${group.key}-${row.name}`" class="distribution__row">
                   <span class="distribution__name" :title="row.displayName">{{ row.displayName }}</span>
                   <span class="distribution__track">

@@ -1145,21 +1145,21 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     --warn: #7a4a00;
   }}
   :root[data-report-theme="mist"] {{
-    --bg: #f6f8f9;
-    --panel: #eef3f6;
+    --bg: #f3f5f9;
+    --panel: #ffffff;
     --surface: #ffffff;
-    --text-1: #22303c;
-    --text-2: #3b4b58;
-    --text-3: #5d6d7a;
-    --text-4: #66747f;
-    --accent: #45719c;
-    --link: #2f6493;
-    --border: #dbe3ea;
-    --border-subtle: #eaeff4;
-    --code-bg: #f0f4f7;
-    --ok: #3f6b4c;
-    --fail: #8f3a2c;
-    --warn: #7a5a1e;
+    --text-1: #0d1526;
+    --text-2: #31405a;
+    --text-3: #64748b;
+    --text-4: #8b97ab;
+    --accent: #3b6cf6;
+    --link: #2563eb;
+    --border: #e2e8f4;
+    --border-subtle: #eaeff7;
+    --code-bg: #f1f5fc;
+    --ok: #047857;
+    --fail: #b91c1c;
+    --warn: #b45309;
   }}
   * {{ box-sizing: border-box; }}
   html {{ color-scheme: dark; }}
@@ -1306,10 +1306,73 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     background-size: 48px 48px;
   }}
   html[data-report-theme="mist"] body {{
+    background-color: #f3f5f9;
     background-image:
-      radial-gradient(52% 280px at 16% 0, rgba(181, 210, 245, 0.34), transparent 70%),
-      radial-gradient(40% 220px at 84% 2%, rgba(245, 211, 175, 0.22), transparent 70%),
-      radial-gradient(56% 320px at 52% 100%, rgba(182, 227, 190, 0.12), transparent 70%);
+      radial-gradient(34% 220px at 4% -8%, rgba(147, 197, 253, 0.26), transparent 72%),
+      radial-gradient(24% 190px at 100% 6%, rgba(196, 181, 253, 0.2), transparent 74%),
+      radial-gradient(26% 240px at -8% 58%, rgba(167, 243, 208, 0.2), transparent 74%),
+      radial-gradient(30% 240px at 104% 64%, rgba(165, 243, 252, 0.18), transparent 74%),
+      radial-gradient(38% 280px at 40% 108%, rgba(254, 215, 170, 0.2), transparent 78%);
+    background-repeat: no-repeat;
+    background-attachment: fixed;
+  }}
+  /* MIST 报告页与新版控制台同源：白卡片、大圆角、彩色数据条与标签。 */
+  html[data-report-theme="mist"] .card {{
+    border-radius: 18px;
+    border-color: #eaeff7;
+    box-shadow:
+      0 1px 2px rgba(16, 24, 40, 0.05),
+      0 12px 28px -20px rgba(16, 24, 40, 0.22);
+  }}
+  html[data-report-theme="mist"] th {{
+    background: #f7f9fc;
+    color: #64748b;
+    font-size: 11px;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+  }}
+  html[data-report-theme="mist"] .bar-track {{ background: #eef2fa; }}
+  html[data-report-theme="mist"] .bar-fill {{
+    background: linear-gradient(90deg, #93b4fd, #3b6cf6);
+  }}
+  html[data-report-theme="mist"] .badge,
+  html[data-report-theme="mist"] .cgmlst-verdict-badge {{
+    border-radius: 999px;
+    font-weight: 600;
+  }}
+  html[data-report-theme="mist"] .pagehead {{ border-top: 0; padding-top: 6px; }}
+  /* 统计条：每一项顶部一条色带（蓝/紫/青/绿），数值保持深色以保可读性。 */
+  html[data-report-theme="mist"] .stat-strip {{
+    border-radius: 16px;
+    border-color: #eaeff7;
+    box-shadow: 0 12px 28px -22px rgba(16, 24, 40, 0.28);
+  }}
+  html[data-report-theme="mist"] .stat-strip__item {{
+    border-top: 3px solid #3b6cf6;
+    padding-top: 12px;
+  }}
+  html[data-report-theme="mist"] .stat-strip__item:nth-child(2) {{ border-top-color: #8b5cf6; }}
+  html[data-report-theme="mist"] .stat-strip__item:nth-child(3) {{ border-top-color: #06b6d4; }}
+  html[data-report-theme="mist"] .stat-strip__item:nth-child(4) {{ border-top-color: #10b981; }}
+  /* 卡片标题左侧色条，与统计条呼应。 */
+  html[data-report-theme="mist"] .card h2 {{
+    border-bottom: 0;
+    padding-left: 12px;
+    position: relative;
+  }}
+  html[data-report-theme="mist"] .card h2::before {{
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 2px;
+    bottom: 8px;
+    width: 3px;
+    border-radius: 3px;
+    background: linear-gradient(180deg, #93b4fd, #3b6cf6);
+  }}
+  html[data-report-theme="mist"] .chart-card {{
+    border-radius: 12px;
+    border-color: #eaeff7;
   }}
   html[data-report-theme="gray"] .pagehead {{ border-top: 4px solid #111; padding-top: 18px; }}
   html[data-report-theme="gray"] h1 {{

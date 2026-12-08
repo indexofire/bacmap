@@ -33,7 +33,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 2623 passed. Deleting tests
+7. **The test baseline must not regress**: currently 2625 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -174,7 +174,9 @@ the commands are, and where the boundaries lie.
    sync) added 11 tests, baseline 2586 → 2597; host-aware resource governor and
    installer database profiles added 10 tests, baseline 2597 → 2607; sortable columns across
    every console list (shared `useTableSort`/`SortableTh`/`sortRows` plus `sort`/`order` on seven
-   list endpoints, missing values always last) added 16 tests, baseline 2607 → 2623;
+   list endpoints, missing values always last) added 16 tests, baseline 2607 → 2623; the MIST
+   theme rewrite (colourful palette, `--chart-*` tokens, no external assets) added 2 contract
+   tests, baseline 2623 → 2625;
    legitimate adjustments caused by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)

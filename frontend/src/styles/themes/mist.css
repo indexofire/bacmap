@@ -1,93 +1,140 @@
-/* Mist / pastel watercolor: paper white, hairline rules and soft washes of
-   sky blue, lavender, mint and peach. Light scheme. */
+/* Mist / colourful light: white cards floating on a pastel watercolour wash,
+   with saturated blue / violet / cyan / emerald / amber / rose accents.
+   Reference: frontend/theme.webp (modern product dashboard, vivid data colours).
+
+   Design rules for this theme
+   - surfaces are white, page is a tinted wash, borders are hairline and low
+     contrast so colour (not line) carries the structure;
+   - colour is used functionally: a hue per status, per KPI tone and per chart
+     series, never as decoration on text;
+   - radii are large (14–20px) and shadows are tinted blue rather than black;
+   - text stays dark slate so coloured chips and bars remain legible. */
 :root[data-theme="mist"] {
   color-scheme: light;
-  --bg: #f6f8f9;
-  --panel: #fdfefe;
+
+  --bg: #f3f5f9;
+  --panel: #ffffff;
   --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-hover: #eef3f7;
-  --surface-inset: #fbfcfd;
-  --surface-soft: rgba(45, 72, 94, 0.025);
-  --surface-faint: #eef2f6;
-  --surface-track: #e4ebf0;
-  --surface-sheen: rgba(45, 72, 94, 0.05);
+  --surface-hover: #f4f7fd;
+  --surface-inset: #f7f9fd;
+  --surface-soft: rgba(59, 108, 246, 0.05);
+  --surface-faint: #f1f5fb;
+  --surface-track: #e6ecf8;
+  --surface-sheen: rgba(59, 108, 246, 0.08);
 
-  --text-1: #22303c;
-  --text-2: #3b4b58;
-  --text-3: #5d6d7a;
-  --text-4: #66747f;
+  --text-1: #0d1526;
+  --text-2: #31405a;
+  --text-3: #64748b;
+  --text-4: #8b97ab;
 
-  --accent: #45719c;
-  --accent-hover: #375f87;
-  --accent-soft: rgba(181, 210, 245, 0.32);
-  --accent-line: rgba(69, 113, 156, 0.36);
-  --link: #2f6493;
+  --accent: #3b6cf6;
+  --accent-hover: #2c58e0;
+  --accent-soft: rgba(59, 108, 246, 0.1);
+  --accent-line: rgba(59, 108, 246, 0.32);
+  --link: #2563eb;
 
-  --border: #dbe3ea;
-  --border-subtle: #eaeff4;
-  --border-strong: #c2cedb;
-  --control-border-hover: #adbccd;
+  /* Secondary hues: used by charts, tone bars and decorative accents. */
+  --accent-violet: #8b5cf6;
+  --accent-cyan: #06b6d4;
+  --accent-emerald: #10b981;
+  --accent-amber: #f59e0b;
+  --accent-rose: #f43f5e;
+  --accent-pink: #ec4899;
 
-  --topbar-bg: rgba(251, 252, 253, 0.9);
-  --body-glow: rgba(181, 210, 245, 0.3);
-  --code-bg: #f0f4f7;
-  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%235d6d7a%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
-  --scrim: rgba(34, 48, 60, 0.42);
-  --spinner-track: #dbe3ea;
+  /* Categorical chart palette (read by lib/themeColors.ts). */
+  --chart-1: #3b6cf6;
+  --chart-2: #8b5cf6;
+  --chart-3: #06b6d4;
+  --chart-4: #10b981;
+  --chart-5: #f59e0b;
+  --chart-6: #ec4899;
+  --chart-7: #f43f5e;
 
-  --st-pending-dot: #9aa3b0;
-  --st-pending-text: #5d6675;
-  --st-pending-bg: #eff1f4;
-  --st-pending-line: #d8dce3;
-  --st-running-dot: #5b8fc4;
-  --st-running-text: #2f5f8f;
-  --st-running-bg: #eaf2fa;
-  --st-running-line: #c3d8ec;
-  --st-await-dot: #d3a45e;
-  --st-await-text: #7a5a1e;
-  --st-await-bg: #fbf4e6;
-  --st-await-line: #ecd6ab;
-  --st-ok-dot: #6fa87c;
-  --st-ok-text: #3f6b4c;
-  --st-ok-bg: #edf6ee;
-  --st-ok-line: #c6e0cb;
-  --st-fail-dot: #cc7a6d;
-  --st-fail-text: #8f3a2c;
-  --st-fail-bg: #fbeeeb;
-  --st-fail-line: #ecd0c8;
-  --st-cancel-dot: #a6a8c0;
-  --st-cancel-text: #5d5f75;
-  --st-cancel-bg: #f1f0f6;
-  --st-cancel-line: #dad9e5;
+  --border: #e2e8f4;
+  --border-subtle: #eaeff7;
+  --border-strong: #cbd6e8;
+  --control-border-hover: #aebfd8;
 
-  --shadow-pop: 0 24px 60px rgba(49, 71, 90, 0.18);
-  --chart-axis: var(--border);
-  --chart-split: var(--border-subtle);
-  --chart-tooltip-bg: var(--surface);
-  --chart-tooltip-border: var(--border);
+  --topbar-bg: rgba(255, 255, 255, 0.82);
+  --body-glow: rgba(59, 108, 246, 0.18);
+  --code-bg: #f1f5fc;
+  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%2364748b%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  --scrim: rgba(15, 23, 42, 0.4);
+  --spinner-track: #e2e8f4;
+
+  /* Status hues: saturated dots, tinted fills, AA-contrast text. */
+  --st-pending-dot: #94a3b8;
+  --st-pending-text: #475569;
+  --st-pending-bg: #f1f5f9;
+  --st-pending-line: #dde5ef;
+  --st-running-dot: #2f7bf6;
+  --st-running-text: #1d4ed8;
+  --st-running-bg: #eaf2ff;
+  --st-running-line: #c7ddff;
+  --st-await-dot: #f59e0b;
+  --st-await-text: #b45309;
+  --st-await-bg: #fff7e6;
+  --st-await-line: #ffe1a8;
+  --st-ok-dot: #10b981;
+  --st-ok-text: #047857;
+  --st-ok-bg: #e8fbf3;
+  --st-ok-line: #b7f0d8;
+  --st-fail-dot: #ef4444;
+  --st-fail-text: #b91c1c;
+  --st-fail-bg: #fdeeee;
+  --st-fail-line: #fbd0d0;
+  --st-cancel-dot: #94a3b8;
+  --st-cancel-text: #475569;
+  --st-cancel-bg: #f2f5fa;
+  --st-cancel-line: #dbe3ee;
+
+  --shadow-pop: 0 28px 64px -20px rgba(15, 23, 42, 0.28);
+  --chart-axis: #e2e8f4;
+  --chart-split: #eef2f9;
+  --chart-tooltip-bg: #ffffff;
+  --chart-tooltip-border: #e2e8f4;
   --card-shadow:
-    0 1px 2px rgba(49, 71, 90, 0.05),
-    0 10px 28px rgba(49, 71, 90, 0.05);
-  --topbar-shadow: 0 1px 0 rgba(49, 71, 90, 0.03);
+    0 1px 2px rgba(16, 24, 40, 0.05),
+    0 12px 28px -20px rgba(16, 24, 40, 0.22);
+  --topbar-shadow: 0 1px 0 rgba(226, 232, 244, 0.9);
   --chat-panel-shadow:
     -1px 0 0 var(--border),
-    -18px 0 40px rgba(49, 71, 90, 0.1);
-  --r-card: 14px;
-  --r-lg: 18px;
+    -20px 0 48px -24px rgba(59, 108, 246, 0.4);
+  --r-card: 20px;
+  --r-lg: 24px;
+  --r-ctl: 10px;
 }
 
-/* ---------- Paper wash ---------- */
+/* ---------- Watercolour page wash ----------
+   只在视口边缘留色，内容区保持接近白——卡片（纯白）才是视觉主体，
+   参考图里页面本身几乎无色，颜色全部来自数据与控件。 */
 :root[data-theme="mist"] body {
+  background-color: #f3f5f9;
   background-image:
-    radial-gradient(52% 280px at 16% 0, rgba(181, 210, 245, 0.34), transparent 70%),
-    radial-gradient(40% 220px at 84% 2%, rgba(245, 211, 175, 0.22), transparent 70%),
-    radial-gradient(56% 320px at 52% 100%, rgba(182, 227, 190, 0.12), transparent 70%);
+    radial-gradient(34% 220px at 4% -8%, rgba(147, 197, 253, 0.26), transparent 72%),
+    radial-gradient(24% 190px at 100% 6%, rgba(196, 181, 253, 0.2), transparent 74%),
+    radial-gradient(26% 240px at -8% 58%, rgba(167, 243, 208, 0.2), transparent 74%),
+    radial-gradient(30% 240px at 104% 64%, rgba(165, 243, 252, 0.18), transparent 74%),
+    radial-gradient(38% 280px at 40% 108%, rgba(254, 215, 170, 0.2), transparent 78%),
+    radial-gradient(22% 200px at 88% 100%, rgba(251, 207, 232, 0.18), transparent 74%);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+}
+
+/* 内容区顶部压一层白雾，让标题区干净（参考图的 header 是纯白）。 */
+:root[data-theme="mist"] .main {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.72) 0,
+    rgba(255, 255, 255, 0.22) 120px,
+    rgba(255, 255, 255, 0) 260px
+  );
 }
 
 :root[data-theme="mist"] ::selection {
-  background: rgba(181, 210, 245, 0.55);
-  color: #22303c;
+  background: rgba(59, 108, 246, 0.22);
+  color: var(--text-1);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -109,125 +156,632 @@
 
 /* ---------- Shell ---------- */
 :root[data-theme="mist"] .sidebar {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.92),
-    rgba(246, 248, 249, 0.86)
-  );
-  border-right-color: var(--border);
+  background: linear-gradient(180deg, #ffffff 0%, #fbfcff 58%, #f6f9ff 100%);
+  border-right: 1px solid var(--border-subtle);
 }
 
 :root[data-theme="mist"] .sidebar__brand {
-  border-bottom-color: var(--border);
+  border-bottom-color: var(--border-subtle);
 }
 
 :root[data-theme="mist"] .brand-mark {
   border-color: transparent;
-  border-radius: 9px;
-  background: linear-gradient(135deg, #7fa6cf, #45719c);
+  border-radius: 10px;
+  background: linear-gradient(135deg, #4f7bf7 0%, #7c5cf8 55%, #a855f7 100%);
+  box-shadow: 0 6px 16px -8px rgba(79, 123, 247, 0.85);
 }
 
-:root[data-theme="mist"] .nav-link.router-link-active {
-  background: linear-gradient(
-    90deg,
-    rgba(181, 210, 245, 0.42),
-    rgba(181, 210, 245, 0.14)
-  );
-  box-shadow: inset 2px 0 0 var(--accent);
+:root[data-theme="mist"] .brand-word {
+  color: var(--text-1);
+  font-weight: 650;
+  letter-spacing: -0.015em;
 }
 
-:root[data-theme="mist"] .nav-link.router-link-active .icon {
+:root[data-theme="mist"] .nav-group__label {
+  color: var(--text-4);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="mist"] .nav-link {
+  border-radius: 11px;
+  color: var(--text-2);
+}
+
+:root[data-theme="mist"] .nav-link:hover {
+  background: rgba(59, 108, 246, 0.07);
+  color: var(--text-1);
+}
+
+:root[data-theme="mist"] .nav-link .icon {
+  color: #7b8aa3;
+}
+
+:root[data-theme="mist"] .nav-link:hover .icon {
   color: var(--accent);
 }
 
+:root[data-theme="mist"] .nav-link.router-link-active {
+  background: linear-gradient(120deg, #3b6cf6 0%, #6d5cf6 62%, #8b5cf6 100%);
+  color: #fff;
+  box-shadow: 0 10px 22px -14px rgba(59, 108, 246, 0.95);
+}
+
+:root[data-theme="mist"] .nav-link.router-link-active .icon,
+:root[data-theme="mist"] .nav-link.router-link-active .nav-link__count {
+  color: #fff;
+}
+
+:root[data-theme="mist"] .nav-link.router-link-active:hover {
+  background: linear-gradient(120deg, #3462ea 0%, #6252ee 62%, #7f4ef0 100%);
+}
+
 :root[data-theme="mist"] .sidebar__foot {
-  border-top-color: var(--border);
+  border-top-color: var(--border-subtle);
+}
+
+:root[data-theme="mist"] .side-action {
+  border-radius: 11px;
+}
+
+:root[data-theme="mist"] .side-action:hover {
+  background: rgba(59, 108, 246, 0.07);
+}
+
+:root[data-theme="mist"] .locality .icon {
+  color: var(--accent-emerald);
 }
 
 :root[data-theme="mist"] .topbar {
+  background: var(--topbar-bg);
   border-bottom-color: var(--border-subtle);
+  box-shadow: var(--topbar-shadow);
+  backdrop-filter: blur(12px) saturate(140%);
 }
 
-/* ---------- Page head: a bookplate rule with a serif title ---------- */
+:root[data-theme="mist"] .crumbs {
+  color: var(--text-3);
+}
+
+/* ---------- Page head ---------- */
 :root[data-theme="mist"] .pagehead {
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
+  padding-top: 16px;
+  border-top: 0;
 }
 
 :root[data-theme="mist"] .pagehead__title {
-  font-family:
-    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
-    "Noto Serif CJK SC", serif;
+  color: var(--text-1);
+  font-weight: 700;
+  letter-spacing: -0.022em;
+}
+
+:root[data-theme="mist"] .pagehead__sub {
+  color: var(--text-3);
+}
+
+:root[data-theme="mist"] .eyebrow {
+  color: var(--accent);
   font-weight: 600;
-  letter-spacing: 0;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
 }
 
 :root[data-theme="mist"] .card__title {
-  font-family:
-    "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti SC",
-    "Noto Serif CJK SC", serif;
-  font-weight: 600;
+  color: var(--text-1);
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
-/* ---------- Cards / KPI ---------- */
+/* ---------- Cards ---------- */
 :root[data-theme="mist"] .card,
 :root[data-theme="mist"] .kpi {
-  background: linear-gradient(180deg, #ffffff, #fdfefe);
+  background: #fff;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
 }
 
 :root[data-theme="mist"] .card {
   transition:
-    box-shadow 180ms var(--ease-out),
-    border-color 180ms var(--ease-out);
+    box-shadow 200ms var(--ease-out),
+    border-color 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
 :root[data-theme="mist"] .card:hover {
-  border-color: var(--border-strong);
+  border-color: #dfe7f4;
   box-shadow:
-    0 1px 2px rgba(49, 71, 90, 0.06),
-    0 14px 34px rgba(49, 71, 90, 0.08);
+    0 1px 2px rgba(16, 24, 40, 0.06),
+    0 18px 36px -22px rgba(16, 24, 40, 0.28);
+}
+
+:root[data-theme="mist"] .card__head {
+  border-bottom-color: var(--border-subtle);
+}
+
+:root[data-theme="mist"] .card__body + .card__body {
+  border-top-color: var(--border-subtle);
+}
+
+/* ---------- KPI: tone bar + tinted icon chip ---------- */
+:root[data-theme="mist"] .kpi {
+  padding: 18px 20px 16px 24px;
+  transition:
+    transform 200ms var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+:root[data-theme="mist"] .kpi::before {
+  content: "";
+  position: absolute;
+  top: 16px;
+  bottom: 16px;
+  left: 0;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(180deg, #93b4fd, #3b6cf6);
+}
+
+:root[data-theme="mist"] .kpi--link:hover,
+:root[data-theme="mist"] .kpi:hover {
+  transform: translateY(-2px);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 26px 46px -26px rgba(59, 108, 246, 0.55);
+}
+
+:root[data-theme="mist"] .kpi__label {
+  color: var(--text-3);
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+:root[data-theme="mist"] .kpi__label .icon {
+  width: 24px;
+  height: 24px;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] .kpi__value {
+  margin-top: 10px;
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: 30px;
+  font-weight: 680;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+}
+
+:root[data-theme="mist"] .kpi__foot {
+  color: var(--text-4);
+}
+
+/* Tone variants: bar + icon chip take the status hue. */
+:root[data-theme="mist"] .kpi--running::before {
+  background: linear-gradient(180deg, #93c5fd, #2f7bf6);
+}
+:root[data-theme="mist"] .kpi--running .kpi__label .icon {
+  background: #eaf2ff;
+  color: #2f7bf6;
+}
+:root[data-theme="mist"] .kpi--await::before {
+  background: linear-gradient(180deg, #fcd34d, #f59e0b);
+}
+:root[data-theme="mist"] .kpi--await .kpi__label .icon {
+  background: #fff7e6;
+  color: #d97706;
+}
+:root[data-theme="mist"] .kpi--ok::before {
+  background: linear-gradient(180deg, #6ee7b7, #10b981);
+}
+:root[data-theme="mist"] .kpi--ok .kpi__label .icon {
+  background: #e8fbf3;
+  color: #059669;
+}
+:root[data-theme="mist"] .kpi--fail::before {
+  background: linear-gradient(180deg, #fca5a5, #ef4444);
+}
+:root[data-theme="mist"] .kpi--fail .kpi__label .icon {
+  background: #fdeeee;
+  color: #dc2626;
+}
+:root[data-theme="mist"] .kpi--cancel::before {
+  background: linear-gradient(180deg, #cbd5e1, #94a3b8);
+}
+:root[data-theme="mist"] .kpi--cancel .kpi__label .icon {
+  background: #f2f5fa;
+  color: #64748b;
+}
+:root[data-theme="mist"] .kpi--alert .kpi__value {
+  color: #b91c1c;
+}
+
+/* DB overview tiles get one hue each, cycling through the palette. */
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 1)::before {
+  background: linear-gradient(180deg, #93b4fd, #3b6cf6);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 1) .kpi__label .icon {
+  background: rgba(59, 108, 246, 0.12);
+  color: #3b6cf6;
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 2)::before {
+  background: linear-gradient(180deg, #c4b5fd, #8b5cf6);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 2) .kpi__label .icon {
+  background: rgba(139, 92, 246, 0.12);
+  color: #7c3aed;
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 3)::before {
+  background: linear-gradient(180deg, #67e8f9, #06b6d4);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 3) .kpi__label .icon {
+  background: rgba(6, 182, 212, 0.12);
+  color: #0891b2;
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 4)::before {
+  background: linear-gradient(180deg, #6ee7b7, #10b981);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 4) .kpi__label .icon {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 5)::before {
+  background: linear-gradient(180deg, #fcd34d, #f59e0b);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n + 5) .kpi__label .icon {
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n)::before {
+  background: linear-gradient(180deg, #f9a8d4, #ec4899);
+}
+:root[data-theme="mist"] .kpi-grid--db .kpi:nth-child(6n) .kpi__label .icon {
+  background: rgba(236, 72, 153, 0.12);
+  color: #db2777;
 }
 
 /* ---------- Controls ---------- */
-:root[data-theme="mist"] .btn,
-:root[data-theme="mist"] .chip {
-  border-radius: 999px;
+:root[data-theme="mist"] .btn {
+  border-radius: 10px;
+  border-color: var(--border);
+  background: #fff;
+  color: var(--text-1);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition:
+    background 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    transform 160ms var(--ease-out);
+}
+
+:root[data-theme="mist"] .btn:hover {
+  border-color: var(--border-strong);
+  background: #fbfcff;
+}
+
+:root[data-theme="mist"] .btn--ghost {
+  background: transparent;
+  box-shadow: none;
+}
+
+:root[data-theme="mist"] .btn--ghost:hover {
+  background: rgba(59, 108, 246, 0.08);
+  border-color: var(--accent-line);
+  color: var(--accent);
 }
 
 :root[data-theme="mist"] .btn--primary {
-  background: linear-gradient(135deg, #5b86b8, #45719c);
-  box-shadow: 0 1px 2px rgba(49, 71, 90, 0.18);
+  border-color: transparent;
+  background: linear-gradient(135deg, #4f7bf7 0%, #3b5cf0 60%, #6d5cf6 100%);
+  color: #fff;
+  box-shadow: 0 12px 24px -14px rgba(59, 108, 246, 0.95);
 }
 
 :root[data-theme="mist"] .btn--primary:hover {
-  background: linear-gradient(135deg, #4f7cae, #375f87);
+  background: linear-gradient(135deg, #4372f2 0%, #3151e6 60%, #6249f0 100%);
+  box-shadow: 0 16px 30px -14px rgba(59, 108, 246, 1);
+}
+
+:root[data-theme="mist"] .btn--danger {
+  background: #fff;
+  border-color: var(--st-fail-line);
+  color: var(--st-fail-text);
+}
+
+:root[data-theme="mist"] .btn--danger:hover {
+  background: var(--st-fail-bg);
+}
+
+:root[data-theme="mist"] .icon-btn {
+  border-radius: 10px;
+}
+
+:root[data-theme="mist"] .icon-btn:hover {
+  background: rgba(59, 108, 246, 0.08);
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] .chip {
+  border-radius: 999px;
+  border-color: var(--border);
+  background: #fff;
+  color: var(--text-2);
+}
+
+:root[data-theme="mist"] .chip:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
 }
 
 :root[data-theme="mist"] .chip.is-active {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--text-1);
+  border-color: transparent;
+  background: linear-gradient(120deg, #3b6cf6, #6d5cf6);
+  color: #fff;
+  box-shadow: 0 10px 20px -14px rgba(59, 108, 246, 0.9);
+}
+
+:root[data-theme="mist"] .chip.is-active .chip__count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+:root[data-theme="mist"] .chip__count {
+  background: var(--surface-faint);
+  color: var(--text-3);
 }
 
 :root[data-theme="mist"] .input,
 :root[data-theme="mist"] .select,
 :root[data-theme="mist"] .textarea {
   border-radius: 10px;
+  border-color: var(--border);
+  background: #fff;
+}
+
+:root[data-theme="mist"] .input:hover,
+:root[data-theme="mist"] .select:hover,
+:root[data-theme="mist"] .textarea:hover {
+  border-color: var(--control-border-hover);
 }
 
 :root[data-theme="mist"] .input:focus,
 :root[data-theme="mist"] .select:focus,
 :root[data-theme="mist"] .textarea:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(181, 210, 245, 0.42);
-  background: var(--surface);
+  background: #fff;
+  box-shadow: 0 0 0 4px rgba(59, 108, 246, 0.14);
+}
+
+:root[data-theme="mist"] .search-mini {
+  border-radius: 12px;
+  border-color: var(--border);
+  background: #fff;
+}
+
+:root[data-theme="mist"] .search-mini:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px rgba(59, 108, 246, 0.14);
+}
+
+:root[data-theme="mist"] .filters {
+  border-bottom-color: var(--border-subtle);
+}
+
+:root[data-theme="mist"] .filters__sort select {
+  border-color: var(--border);
+  background: #fff;
+  color: var(--text-2);
 }
 
 /* ---------- Tables ---------- */
+:root[data-theme="mist"] .table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
 :root[data-theme="mist"] .table th {
-  letter-spacing: 0.08em;
+  background: #f7f9fc;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+:root[data-theme="mist"] .table td {
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-2);
+}
+
+:root[data-theme="mist"] .table tbody tr {
+  transition: background 140ms var(--ease-out);
 }
 
 :root[data-theme="mist"] .table tbody tr:hover {
-  background: rgba(181, 210, 245, 0.14);
+  background: #f5f8ff;
+}
+
+:root[data-theme="mist"] .table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+:root[data-theme="mist"] .table a,
+:root[data-theme="mist"] .link-cell {
+  color: var(--link);
+  font-weight: 550;
+}
+
+:root[data-theme="mist"] .table a:hover,
+:root[data-theme="mist"] .link-cell:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+:root[data-theme="mist"] .th-sort {
+  color: var(--text-3);
+}
+
+:root[data-theme="mist"] .th-sort:hover {
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] .th-sort.is-active {
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] .th-sort__arrow {
+  color: var(--accent);
+}
+
+/* ---------- Status badges & tags ---------- */
+:root[data-theme="mist"] .badge {
+  border-radius: 999px;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+}
+
+:root[data-theme="mist"] .badge__dot {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.55);
+}
+
+/* ---------- Lists (plans, imports, research) ---------- */
+:root[data-theme="mist"] .planlist__row {
+  border-radius: 14px;
+  border-color: var(--border-subtle);
+  background: #fff;
+}
+
+:root[data-theme="mist"] .planlist__row:hover {
+  border-color: var(--accent-line);
+  box-shadow: 0 16px 32px -24px rgba(59, 108, 246, 0.6);
+}
+
+:root[data-theme="mist"] .planlist__row--pending {
+  border-left: 3px solid var(--accent-amber);
+  background: linear-gradient(90deg, rgba(255, 247, 230, 0.85), #fff 42%);
+}
+
+/* ---------- Panels, drawers, dialogs ---------- */
+:root[data-theme="mist"] .drawer,
+:root[data-theme="mist"] .modal {
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-pop);
+}
+
+:root[data-theme="mist"] .toast {
+  border-radius: 12px;
+  border-color: var(--border-subtle);
+  box-shadow: 0 18px 36px -22px rgba(15, 23, 42, 0.4);
+}
+
+:root[data-theme="mist"] .skeleton {
+  background: linear-gradient(90deg, #eef2f9 25%, #f7f9fd 37%, #eef2f9 63%);
+  background-size: 400% 100%;
+}
+
+/* Pager 复用 .btn；这里只统一圆角与间距。 */
+:root[data-theme="mist"] .pager__controls {
+  gap: 6px;
+}
+
+/* ---------- Dashboard distributions: one hue per metric group ---------- */
+:root[data-theme="mist"] .distribution--mlst .distribution__bar {
+  background: linear-gradient(90deg, #93b4fd, #3b6cf6);
+}
+
+:root[data-theme="mist"] .distribution--serotypes .distribution__bar {
+  background: linear-gradient(90deg, #c4b5fd, #8b5cf6);
+}
+
+:root[data-theme="mist"] .distribution--amr .distribution__bar {
+  background: linear-gradient(90deg, #fcd34d, #f59e0b);
+}
+
+:root[data-theme="mist"] .distribution--virulence .distribution__bar {
+  background: linear-gradient(90deg, #fda4af, #f43f5e);
+}
+
+:root[data-theme="mist"] .distribution__track {
+  background: #eef2fa;
+}
+
+:root[data-theme="mist"] .distribution__count {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Species tabs: the count chip takes a hue per position, the active tab a
+   blue underline + tinted background (reference: tabs with coloured counts). */
+:root[data-theme="mist"] .species-tab {
+  border-radius: 10px 10px 0 0;
+}
+
+:root[data-theme="mist"] .species-tab:hover {
+  background: rgba(59, 108, 246, 0.06);
+}
+
+:root[data-theme="mist"] .species-tab.is-active {
+  background: rgba(59, 108, 246, 0.08);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+:root[data-theme="mist"] .species-tab__count {
+  background: rgba(59, 108, 246, 0.12);
+  color: #2c58e0;
+}
+
+:root[data-theme="mist"] .species-tab:nth-child(6n + 2) .species-tab__count {
+  background: rgba(139, 92, 246, 0.14);
+  color: #7c3aed;
+}
+
+:root[data-theme="mist"] .species-tab:nth-child(6n + 3) .species-tab__count {
+  background: rgba(6, 182, 212, 0.14);
+  color: #0891b2;
+}
+
+:root[data-theme="mist"] .species-tab:nth-child(6n + 4) .species-tab__count {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+:root[data-theme="mist"] .species-tab:nth-child(6n + 5) .species-tab__count {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+:root[data-theme="mist"] .species-tab:nth-child(6n) .species-tab__count {
+  background: rgba(236, 72, 153, 0.14);
+  color: #db2777;
+}
+
+/* ---------- Charts: soft gradient fills ---------- */
+:root[data-theme="mist"] .chart {
+  border-radius: 14px;
+}
+
+:root[data-theme="mist"] .chart-legend i {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.75);
+}
+
+/* ---------- Misc ---------- */
+:root[data-theme="mist"] code,
+:root[data-theme="mist"] pre {
+  border-radius: 8px;
+}
+
+:root[data-theme="mist"] .empty .icon {
+  color: var(--accent);
+}
+
+:root[data-theme="mist"] hr {
+  border-color: var(--border-subtle);
 }

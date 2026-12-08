@@ -39,13 +39,13 @@ export const BUILTIN_THEMES: readonly ThemeInfo[] = [
   {
     id: 'mist',
     name: 'MIST',
-    description: '雾面水彩',
+    description: '多彩水彩',
     author: 'bacmap',
     version: '1.0.0',
     colorScheme: 'light',
     order: 3,
     swatch:
-      'linear-gradient(135deg, #b5d2f5 0%, #e4dffa 35%, #b6e3be 70%, #f5d3af 100%)',
+      'linear-gradient(135deg, #3b6cf6 0%, #8b5cf6 34%, #06b6d4 62%, #10b981 82%, #f59e0b 100%)',
     builtin: true,
   },
 ]

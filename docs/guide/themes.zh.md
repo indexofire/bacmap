@@ -5,7 +5,9 @@ Vue 控制台内置四套主题：
 - **INK** —— 暗色仪器台（默认）
 - **PAPER** —— 浅色文档风格
 - **CONCRETE** —— 瑞士/粗野主义灰色模板
-- **MIST** —— 雾面水彩浅色主题（柔和的蓝、薰衣草、薄荷与蜜桃色晕染）
+- **MIST** —— 多彩浅色主题：白卡片浮在柔和的水彩色晕上，主色为蓝→紫渐变，状态各有专属色相
+  （蓝 / 琥珀 / 翠绿 / 玫瑰 / 石板灰），图表用六色分类调色板，KPI 卡片带色条与彩色图标底
+  （参考图：`frontend/theme.webp`）
 
 在 **设置 → 主题** 中切换。选择存入 `localStorage`（`bacmap-theme`），并同步到
 `bacmap-theme` cookie，独立 HTML 报告也会跟随同一主题。
@@ -16,6 +18,12 @@ Vue 控制台内置四套主题：
 `frontend/src/themes.ts` 注册元数据，并在 `frontend/src/main.ts` import 该 CSS。
 dark 使用 `tokens.css` 的基础 token，light/gray/mist 是主题文件。图表读取标准 CSS token，
 因此内置主题只需要 CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台。
+
+图表配色来自主题而非 JavaScript：`lib/themeColors.ts` 读取 `--accent`、六个状态色
+`--st-*-dot`，以及可选的分类调色板 `--chart-1` … `--chart-7`。MIST 定义了完整调色板，
+它的状态环、多色分布条与彩色物种计数标签都依赖这些 token；未定义的主题自动回落到
+`--accent`。主题 CSS 不得引用外部资源（`@import`、`url(http…)`、webfont）——控制台是
+离线优先的（ADR-16），并有契约测试把关。
 
 ## 第三方主题
 
