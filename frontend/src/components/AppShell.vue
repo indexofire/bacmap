@@ -317,11 +317,6 @@ async function logout() {
           <Icon name="user" :size="14" />
           <span>本机模式</span>
         </div>
-
-        <div class="locality" title="数据不出本地网络 · ADR-16">
-          <Icon name="shield" :size="14" />
-          <span>数据不出本地网络</span>
-        </div>
       </div>
     </aside>
 

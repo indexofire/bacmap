@@ -2105,10 +2105,6 @@ code {
   border-color: transparent;
 }
 
-.shell--rail .sidebar__rail-toggle svg {
-  transform: rotate(180deg);
-}
-
 @media (max-width: 900px) {
   .sidebar__rail-toggle {
     display: none;
