@@ -41,12 +41,18 @@ function measure() {
   if (!narrow.value) moreOpen.value = false
 }
 
-onMounted(() => {
+onMounted(async () => {
   if (typeof ResizeObserver !== 'undefined' && root.value) {
     resizeObserver = new ResizeObserver(measure)
     resizeObserver.observe(root.value)
   }
   measure()
+  // 抽屉关闭时本组件被卸载，重新打开会重新挂载：直接定位到最新消息，
+  // 而不是停在会话最前面（会话没有变化时增量 watcher 不会触发）。
+  await nextTick()
+  const el = feed.value
+  if (el) el.scrollTop = el.scrollHeight
+  pinnedBottom.value = true
 })
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()

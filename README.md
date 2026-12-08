@@ -52,7 +52,7 @@ fallback and operations surface.
   can propose, humans confirm plans and sign releases.
 - **Immutable evidence** — run-scoped results, `runs.sqlite` records, manifests with hashes/tool
   versions/seeds, and versioned GOM objects.
-- **MCP-only agent access** — 20 read/compute registry tools plus plan/task/record tools, filtered by a fixed
+- **MCP-only agent access** — 21 read/compute registry tools plus plan/task/record tools, filtered by a fixed
   `cloud` (default) or `local-trusted` data-class profile. Optional gaxis upstream exposes
   `bacmap_chart_*` figure tools when configured. No built-in chat (ADR-21).
 - **Interfaces** — Vue 3 console at `/console/` (built-in dark/light/gray/mist themes plus admin-installed third-party themes, charts, approvals, Ctrl/⌘K command palette),

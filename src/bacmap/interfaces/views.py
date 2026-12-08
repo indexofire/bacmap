@@ -138,8 +138,12 @@ def endpoint_status(engine: Any) -> str:
     import httpx
 
     from bacmap.agent.llm.endpoints import load_llm_config
+    from bacmap.config import config_path
 
-    cfg = load_llm_config(Path(engine.home) / "config.toml")
+    try:
+        cfg = load_llm_config(config_path(Path(engine.home)))
+    except Exception as exc:  # 配置损坏/非法不应让 doctor/TUI 崩溃
+        return f"LLM 配置不可读（{type(exc).__name__}）：{config_path(Path(engine.home))}"
     endpoint = cfg.resolve("intent_classifier")
     if endpoint is None:
         enabled = [e for e in cfg.endpoints.values() if e.enabled]

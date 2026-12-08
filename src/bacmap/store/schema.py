@@ -187,3 +187,39 @@ def ensure_data_schema(db_path: Path | str) -> None:
 
 def ensure_knowledge_schema(db_path: Path) -> None:
     migrate(db_path, knowledge_migrations())
+
+
+def read_schema_snapshot(db_path: Path | str) -> dict[str, list[str]]:
+    """Read-only ``table -> columns`` snapshot of a SQLite file (no row data).
+
+    Shared by the mine sandbox context and the ``bio_describe_schema`` tool so
+    an agent can inspect structure before writing SQL.
+    """
+    import sqlite3
+
+    path = Path(db_path)
+    snapshot: dict[str, list[str]] = {}
+    if not path.is_file():
+        return snapshot
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return snapshot
+    try:
+        tables = [
+            str(row[0])
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        for table in tables:
+            snapshot[table] = [
+                str(row[0])
+                for row in con.execute("SELECT name FROM pragma_table_info(?)", (table,))
+            ]
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return snapshot

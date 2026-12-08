@@ -40,6 +40,24 @@
 - 文档：`docs/guide/interfaces`（双语）补「列表排序」小节，`docs/reference/api`（双语）补
   `sort`/`order` 与缺失值语义。测试基线 2607 → **2623**（新增 16 个排序契约/接口测试）。
 
+### 智能体与工具
+
+- 新增只读工具 **`bio_describe_schema`**（D0）：返回 `gom.sqlite` 的表/列结构与结果目录
+  布局，供智能体在写只读 SQL 或 mine 脚本前先看结构；默认 `cloud` Profile（D1）也可用。
+  工具注册表 27 → **28** 项，文档与测试同步。
+- **mine 自动修复（有界）**：`MineParams` 新增 `max_repairs`（0–5，默认 0，关闭时行为不变）。
+  脚本在沙箱失败后，引擎把错误、当前脚本与 schema 快照交给已配置的 LLM 生成完整修正脚本并
+  重跑；每次尝试的脚本、诊断与 stderr 写入工作区 `repairs/attempt-N.*`，最终产物仍需 mining
+  门与人工签字。修复载荷以 `input_data_class` 为上限交给 `LlmGateway`，云端 D1 下 D2+ 内容
+  会 fail-closed。
+- mine 的 `context.json` 增加 GOM 表/列快照；`miner` 说明书与共享操作规程要求先看
+  schema/真实取值再写脚本，禁止硬编码样本清单或按固定下标切分 ID（不同部署编号规则不同）。
+- `bacmap doctor` 的 LLM 行改用统一的 `config_path()`（此前写死 `$BACMAP_HOME/config.toml`，
+  读不到 XDG 配置而回退到内置 `strata` 端点），并在配置不可读时降级为一行提示而不是抛错。
+- 控制台对话抽屉关闭后重新打开时，消息区自动滚动到最新一条（组件重新挂载时定位到底部）。
+- 测试：新增 4 个测试（schema 工具、修复提示词/清洗/留痕），并隔离测试的 XDG 配置，
+  避免开发者本机 `~/.config/bacmap/config.toml` 泄漏进测试。
+
 ### 物种鉴定
 
 - GTDB-Tk 结果默认启用 NCBI 翻译：`species.smk` 会查找

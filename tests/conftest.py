@@ -12,6 +12,12 @@ def _web_allowed_testserver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BACMAP_WEB_ALLOWED_HOSTS", "testserver")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """隔离 XDG 回落：开发者真实机上的 ~/.config/bacmap/config.toml 不得泄漏进测试。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
 @pytest.fixture
 def tmp_db_path(tmp_path: Path) -> Path:
     return tmp_path / "test_gom.sqlite"

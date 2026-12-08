@@ -297,3 +297,29 @@ class TestAddLabResult:
             )
         )
         assert "required" in r["error"]
+
+
+# ---------------------------------------------------------------------------
+# describe_schema
+# ---------------------------------------------------------------------------
+
+
+class TestDescribeSchema:
+    def test_lists_gom_tables_and_columns(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        gom = tmp_path / "gom.sqlite"
+        con = sqlite3.connect(gom)
+        con.execute(
+            "CREATE TABLE strain_genotype_index (strain_id TEXT PRIMARY KEY, serotype TEXT)"
+        )
+        con.execute("CREATE TABLE strain_amr_genes (strain_id TEXT, gene_name TEXT)")
+        con.commit()
+        con.close()
+        monkeypatch.setattr(tools_services, "_GOM_DB", gom)
+
+        out = _parse(tools.describe_schema({}))
+
+        assert out["gom_sqlite"]["strain_genotype_index"] == ["strain_id", "serotype"]
+        assert out["gom_sqlite"]["strain_amr_genes"] == ["strain_id", "gene_name"]
+        assert "results_layout" in out

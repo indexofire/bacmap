@@ -1,8 +1,8 @@
 """Service-backed tool handlers.
 
 Covers bio_query_metadata, bio_add_metadata, bio_query_lab_results,
-bio_add_lab_result, bio_snp_tree, bio_search_samples, bio_cgmlst,
-bio_compare_runs. These talk to the SQLite GOM/runs databases and baseline
+bio_add_lab_result, bio_snp_tree, bio_search_samples, bio_describe_schema,
+bio_cgmlst, bio_compare_runs. These talk to the SQLite GOM/runs databases and baseline
 store (lazy imports). All handlers return JSON strings. Errors are {"error": "..."}.
 """
 
@@ -511,6 +511,28 @@ def _parse_limit(args: dict[str, Any], default: int = 50) -> int:
         return max(0, int(args.get("limit", default)))
     except (TypeError, ValueError):
         return default
+
+
+@tool_handler
+def describe_schema(args: dict[str, Any], **kwargs: Any) -> str:
+    """Describe the GOM SQLite schema and results layout (schema only, no rows)."""
+    from bacmap.store.schema import read_schema_snapshot
+
+    return json.dumps(
+        {
+            "gom_sqlite": read_schema_snapshot(_GOM_DB),
+            "results_layout": (
+                "results/runs/<task_id>/<sample>/... holds one analysis run; "
+                "results/<sample> is a flat alias to the latest run"
+            ),
+            "notes": [
+                "strain_genotype_index.strain_id is the opaque sample key",
+                "order by analysis_date instead of parsing ID prefixes",
+                "strain_amr_genes.database separates card/vfdb/plasmid sources",
+            ],
+        },
+        ensure_ascii=False,
+    )
 
 
 @tool_handler

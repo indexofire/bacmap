@@ -1,10 +1,11 @@
 """ToolSpec 注册表（ADR-04：唯一事实来源）。
 
-由 hermes-bacmap 的 29 项 legacy 表迁移而来，现存 27 项。
+由 hermes-bacmap 的 29 项 legacy 表迁移而来，现存 28 项。
 v1.4.5 去 bio_vpa_serotype（typing→gspec）；v1.4.7 去
 bio_validate_taxonomy / bio_species_compare / bio_db_setup / bio_db_status（物种鉴定→gside）；
 新增 bio_compare_runs（ADR-18 运行比较工具）、bio_inspect_dataset（沙箱数据集登记查看）、
-bio_list_reference_genomes（参考基因组清单/供给状态）。
+bio_list_reference_genomes（参考基因组清单/供给状态）、bio_describe_schema
+（结果库表/列结构，供挖掘脚本先看 schema 再写 SQL）。
 
 trust_layer / effect / output_data_class 为首版判定（ADR-04 冻结字段，
 取值可经评审修订；字段本身不可删改）。D 级依据 ADR-16。
@@ -39,6 +40,7 @@ _TOOL_REGISTRY: list[HandlerEntry] = [
     ("bio_snp_tree", schemas.SNP_TREE, services.snp_tree),
     ("bio_cgmlst", schemas.CGLST_TRACEBACK, services.cgmlst_traceback),
     ("bio_search_samples", schemas.SEARCH_SAMPLES, services.search_samples),
+    ("bio_describe_schema", schemas.DESCRIBE_SCHEMA, services.describe_schema),
     ("bio_review_flags", schemas.REVIEW_FLAGS, services.review_flags),
     ("bio_inspect_dataset", schemas.INSPECT_DATASET, services.inspect_dataset),
     (
@@ -82,6 +84,8 @@ _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     "bio_snp_tree": (TrustLayer.L1, Effect.COMPUTE, DataClass.D2, False),
     "bio_cgmlst": (TrustLayer.L1, Effect.COMPUTE, DataClass.D2, False),
     "bio_search_samples": (TrustLayer.L3, Effect.READ, DataClass.D2, False),
+    # 只返回表/列结构，不含任何行数据 → D0，可在 D1 云端 Profile 使用。
+    "bio_describe_schema": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
     "bio_review_flags": (TrustLayer.L1, Effect.READ, DataClass.D2, False),
     "bio_inspect_dataset": (TrustLayer.L1, Effect.READ, DataClass.D3, False),
     "bio_list_reference_genomes": (TrustLayer.L1, Effect.READ, DataClass.D0, False),

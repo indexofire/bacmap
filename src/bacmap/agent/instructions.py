@@ -35,6 +35,8 @@ def external_operating_rules(
         "用 bacmap_task_result 汇总；结论必须引用样本/task/run 标识。"
         "3) 不要用 Harness 自己的 shell/文件工具运行 snakemake/gside/gspec/gmlst，"
         "也不要读取原始序列；用户应提供绝对路径或样本 ID，由 bacmap 在本地执行。"
+        "mine 脚本必须从 context.json（gom_db/results_dir/schema）读取数据，"
+        "禁止硬编码样本清单或按固定下标切分 ID；先用 schema 与真实取值核对。"
         "4) 只读/计算工具可直接调用；角色说明书见 bacmap_role_<role> prompts 与 "
         "skill://bacmap/<role>/SKILL.md resources。"
         f"{permission}"

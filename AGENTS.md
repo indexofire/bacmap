@@ -33,7 +33,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 2625 passed. Deleting tests
+7. **The test baseline must not regress**: currently 2629 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -227,7 +227,7 @@ errors — the code is not broken, the environment is wrong.
 |---|---|---|
 | `core/` | Domain models, table definitions | Bottom layer, depends on nothing above it |
 | `store/` | GOM/knowledge-base persistence | Depends only on core |
-| `tools/` | Tool registry + 27 bio_* tools | Depends only on core/store |
+| `tools/` | Tool registry + 28 bio_* tools | Depends only on core/store |
 | `workflow/` | Snakemake rules (12 .smk) and scripts | External tools incl. pending_gspec placeholders; species identification entirely delegated to gside |
 | `tasks/` | DBOS task engine, gates, feature store | The only module importing dbos (ADR-02); six task types (analyze/curate/mine/write/record/research, ADR-23) |
 | `agent/` | Intent classification, LLM gateway, in-task agents (interpretation), sandbox, arbitration | Only `agent.llm` imports pydantic-ai |

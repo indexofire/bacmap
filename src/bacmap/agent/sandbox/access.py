@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from bacmap.store.datasets import Dataset
+from bacmap.store.schema import read_schema_snapshot
 
 _CONTAINER_BACKENDS = {"apptainer", "podman"}
 
@@ -52,6 +53,10 @@ def build_access(
             ctx["gom_db"] = str(gom_db)
         for ds in datasets:
             ctx["datasets"][ds.dataset_id] = ds.resolved_path
+    schema = read_schema_snapshot(gom_db)
+    if schema:
+        # 脚本先查 schema/真实取值，再决定查询与分列，避免把样本 ID 格式等假设写死。
+        ctx["schema"] = {"gom.sqlite": schema}
     return mounts, ctx
 
 

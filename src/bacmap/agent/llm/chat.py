@@ -657,6 +657,10 @@ class BuiltinChatBackend:
             "你运行在 bacmap Web 控制台的对话面板中，而不是外部 MCP 客户端。"
             "计划确认由用户在控制台里点击计划卡片的确认按钮完成（或 CLI）；"
             "你**绝不能**声称自己已确认计划，也不能要求用户跳过确认。"
+            "提交 mine 计划后：用 bacmap_get_plan 查看是否已确认，确认后用 "
+            "bacmap_task_status 轮询到终态（succeeded/failed/awaiting_approval/"
+            "cancelled）；失败时读取 message 中的错误，分析原因并给出修正后的脚本"
+            "（新计划），不要原样重复提交。"
             "回答时引用具体的样本/run/task 标识；用户角色为 "
             f"{ctx.actor.role}，严格遵守当前数据级别上限，不要输出超出权限的数据。"
         )

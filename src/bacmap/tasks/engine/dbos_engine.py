@@ -1191,8 +1191,9 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
         "artifacts": _mine_artifacts(workspace),
         "workspace": str(workspace),
         "datasets": [d.dataset_id for d in datasets],
-        # 失败时把脚本 stderr 带回任务 message（便于在 TUI/Web 直接看到原因）。
-        "stderr": (getattr(result, "stderr", "") or "").strip()[-500:],
+        # 失败时把脚本 stderr 带回任务 message（便于在 TUI/Web 直接看到原因）；
+        # 保留 4k 供自动修复使用，展示时再截断。
+        "stderr": (getattr(result, "stderr", "") or "").strip()[-4000:],
     }
 
 
@@ -1240,12 +1241,87 @@ def _step_mining_gate(artifacts: list[dict[str, Any]], signed_by: str | None) ->
     return result.model_dump(mode="json")
 
 
+@DBOS.step()
+def _step_mine_repair(
+    params: dict[str, Any], result: dict[str, Any], attempt: int
+) -> dict[str, Any]:
+    """脚本失败后用 LLM 修复一次：返回新脚本并留痕到工作区 repairs/。
+
+    data_class 取 mine 的 ``input_data_class``（保守上界），由 LlmGateway 按
+    ``[llm.data_policy]`` 复核；云端 D1 下 D2+ 会 fail-closed，不会外发。
+    """
+    from bacmap.agent.llm.endpoints import load_llm_config
+    from bacmap.agent.llm.gateway import LlmGateway
+    from bacmap.config import config_path
+    from bacmap.tasks.engine.mine_repair import (
+        MineRepairOutput,
+        build_repair_prompt,
+        clean_script,
+        record_repair,
+    )
+    from bacmap.tools.spec import DataClass
+
+    home = Path(params["home"])
+    workspace = home / "workspaces" / params["task_id"]
+    try:
+        cfg = load_llm_config(config_path(home))
+    except Exception as exc:
+        return {"ok": False, "reason": f"LLM 配置不可读：{type(exc).__name__}"}
+    purpose = "chat" if cfg.resolve("chat") is not None else "interpretation"
+    if cfg.resolve(purpose) is None:
+        return {"ok": False, "reason": "未配置可用的 LLM 端点"}
+    schema: dict[str, Any] = {}
+    context_file = workspace / "context.json"
+    if context_file.is_file():
+        try:
+            schema = json.loads(context_file.read_text(encoding="utf-8")).get("schema", {})
+        except (OSError, ValueError):
+            schema = {}
+    prompt = build_repair_prompt(
+        objective=str(params.get("objective", "")),
+        script=str(params.get("script", "")),
+        stderr=str(result.get("stderr", "")),
+        schema=schema,
+    )
+    try:
+        data_class = DataClass[params.get("input_data_class", "D3")]
+    except KeyError:
+        data_class = DataClass.D3
+    try:
+        out = cast(
+            MineRepairOutput,
+            LlmGateway(cfg).structured(
+                purpose, prompt, MineRepairOutput, data_class=data_class
+            ),
+        )
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    script = clean_script(out.script)
+    if not script:
+        return {"ok": False, "reason": "LLM 返回了空脚本"}
+    record_repair(
+        workspace,
+        attempt=attempt,
+        script=script,
+        diagnosis=out.diagnosis,
+        stderr=str(result.get("stderr", "")),
+    )
+    return {"ok": True, "script": script, "diagnosis": out.diagnosis}
+
+
 @DBOS.workflow()
 def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
-    """沙箱运行 → 产物清单 → 挖掘门校验（未签字必 REJECT）→ AWAITING_APPROVAL。
+    """沙箱运行 →（可选 LLM 修复重跑）→ 产物清单 → 挖掘门 → AWAITING_APPROVAL。
 
+    修复次数由计划参数 ``max_repairs``（0-5，默认 0）控制；每次修复的脚本、
+    诊断和错误都留痕在工作区 ``repairs/``，最终产物仍须人工签字。
     approve() 时带 signed_by 重过挖掘门（V11⑤：未签字产物不得进入报告）。
     """
+    try:
+        max_repairs = max(0, min(int(params.get("max_repairs", 0) or 0), 5))
+    except (TypeError, ValueError):
+        max_repairs = 0
+    repairs: list[dict[str, Any]] = []
     try:
         result = _step_mine_run(params)
     except Exception as exc:
@@ -1256,13 +1332,38 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
             "message": f"沙箱准备失败：{type(exc).__name__}: {exc}",
             "gates": {},
         }
+    while result["returncode"] != 0 and len(repairs) < max_repairs:
+        attempt = len(repairs) + 1
+        try:
+            repair = _step_mine_repair(params, result, attempt)
+        except Exception as exc:
+            logger.exception("mine repair step failed")
+            repair = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+        repairs.append(
+            {k: repair.get(k) for k in ("ok", "reason", "diagnosis") if k in repair}
+        )
+        if not repair.get("ok"):
+            break
+        params = {**params, "script": repair["script"]}
+        try:
+            result = _step_mine_run(params)
+        except Exception as exc:
+            logger.exception("mine sandbox preparation failed after repair")
+            result = {
+                "returncode": 1,
+                "stderr": f"沙箱准备失败：{type(exc).__name__}: {exc}",
+                "artifacts": [],
+                "workspace": str(Path(params["home"]) / "workspaces" / params["task_id"]),
+            }
     if result["returncode"] != 0:
         detail = (result.get("stderr") or "").strip() or "无 stderr 输出"
+        tried = f"（已自动修复 {len(repairs)} 次）" if repairs else ""
         return {
             "status": "FAILED",
             "sandbox_returncode": result["returncode"],
-            "message": f"沙箱脚本退出码 {result['returncode']}：{detail[-500:]}",
+            "message": f"沙箱脚本退出码 {result['returncode']}{tried}：{detail[-500:]}",
             "gates": {},
+            "repairs": repairs,
         }
     gate = _step_mining_gate(result["artifacts"], None)
     _step_gate_audit(params["home"], params["task_id"], gate)
@@ -1271,6 +1372,7 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         "gates": gate,
         "artifacts": result["artifacts"],
         "workspace": result["workspace"],
+        "repairs": repairs,
     }
 
 

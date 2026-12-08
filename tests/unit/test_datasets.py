@@ -205,6 +205,8 @@ class TestBuildAccess:
         assert mounts[str(results)] == "/data/results"
         assert mounts[str(gom)] == "/data/gom.sqlite"
         assert ctx["datasets"][ds.dataset_id] == ds.mount_guest
+        # mine 脚本拿到 GOM 表/列快照，先看 schema 再写查询。
+        assert "datasets" in ctx["schema"]["gom.sqlite"]
         assert set(allowed_roots(results_dir=results, gom_db=gom, datasets=[ds])) >= {
             results,
             gom,

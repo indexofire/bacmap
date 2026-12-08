@@ -1,11 +1,11 @@
 # bacmap 工具参考
 
 
-`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 27 个已注册工具；它们当前都处于 0.1.0 版本。
+`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 28 个已注册工具；它们当前都处于 0.1.0 版本。
 
-每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 20 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes` 与 `bio_diagnose`；计划/任务/能力工具另行注册），而 `local-trusted`（管理员显式选择加入）暴露全部 20 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
+每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 21 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes`、`bio_diagnose` 与 `bio_describe_schema`；计划/任务/能力工具另行注册），而 `local-trusted`（管理员显式选择加入）暴露全部 21 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
 
-信任层标记调用层拥有多少自主权：L1 是固定流水线，只能调用，不能改写；L2 是在沙箱中受控探索，并有人工复核；L3 是门之后的自由对话。27 个工具分为 10 个读、10 个计算与 7 个写。七个写工具是 `bio_analyze_pathogen`、`bio_generate_report`、`bio_add_lab_result`、`bio_add_metadata`、`bio_align`、`bio_samtools` 与 `bio_variant`。后三者向调用方指定的输出路径落盘，并把原样 `extra_args` 拼进比对器/samtools/bcftools 命令行，因此归为写工具，不经 MCP 暴露，也不进入内置对话的工具面（v1.10.62）。
+信任层标记调用层拥有多少自主权：L1 是固定流水线，只能调用，不能改写；L2 是在沙箱中受控探索，并有人工复核；L3 是门之后的自由对话。28 个工具分为 11 个读、10 个计算与 7 个写。七个写工具是 `bio_analyze_pathogen`、`bio_generate_report`、`bio_add_lab_result`、`bio_add_metadata`、`bio_align`、`bio_samtools` 与 `bio_variant`。后三者向调用方指定的输出路径落盘，并把原样 `extra_args` 拼进比对器/samtools/bcftools 命令行，因此归为写工具，不经 MCP 暴露，也不进入内置对话的工具面（v1.10.62）。
 
 ## 调用工具
 
@@ -40,6 +40,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 | bio_analyze_pathogen | write | 对样本运行完整的病原菌分析流水线 |
 | bio_blast | compute | 针对 NCBI 或本地目标文件运行 BLAST 搜索 |
 | bio_cgmlst | compute | 将样本的 cgMLST 谱型对照本地参考库进行追溯 |
+| bio_describe_schema | read | 返回结果库的表/列结构，供编写查询前参考 |
 | bio_diagnose | read | 从 Snakemake 日志或 stderr 诊断流水线故障 |
 | bio_fastq_qc | compute | 对 FASTQ 文件做质量控制，输出紧凑的 JSON 报告 |
 | bio_gene_scan | compute | 扫描 contig 中的 AMR、毒力、血清型或质粒基因 |
@@ -155,6 +156,16 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 - `sample_id` *（必填）*：`string`。要比较其两次运行的样本/菌株 ID。
 - `run_a` *（必填）*：`string`。第一个 `run_id`（来自 `analysis_runs` 表）。
 - `run_b` *（必填）*：`string`。第二个 `run_id`。
+
+### bio_describe_schema
+
+版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+
+返回本地 GOM SQLite 的表/列结构与结果目录布局。只返回结构、不含行数据，因此分级为 `D0`，在包括默认 cloud Profile（D1）在内的所有 MCP Profile 中都可用。适合在编写 mine 脚本的只读 SQL 之前调用，或当智能体需要知道有哪些列时使用。
+
+**参数**
+
+无。
 
 ### bio_diagnose
 

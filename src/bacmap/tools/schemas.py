@@ -656,6 +656,18 @@ SEARCH_SAMPLES = {
 }
 
 
+DESCRIBE_SCHEMA = {
+    "name": "bio_describe_schema",
+    "description": (
+        "Describe the local result database schema: tables and columns of "
+        "gom.sqlite plus the results directory layout. Use before writing "
+        "read-only SQL for data exploration or a mine script. Returns schema "
+        "only, never row data."
+    ),
+    "parameters": {"type": "object", "properties": {}},
+}
+
+
 DIAGNOSE = {
     "name": "bio_diagnose",
     "description": (

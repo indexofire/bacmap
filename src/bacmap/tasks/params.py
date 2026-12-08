@@ -144,6 +144,9 @@ class MineParams(BaseModel):
     input_paths: list[str] = Field(default_factory=list, description="只读挂载的输入（绝对路径）")
     sandbox_image: str = Field(default="docker://python:3.12-slim", min_length=1, max_length=200)
     input_data_class: Literal["D2", "D3", "D4"] = "D3"
+    # 失败后由 LLM 修复并重跑的次数（0=关闭）。每次修复的脚本与错误留痕在
+    # 工作区 repairs/；最终产物仍过 mining 门与人工签字。
+    max_repairs: int = Field(default=0, ge=0, le=5)
 
     @field_validator("input_paths")
     @classmethod

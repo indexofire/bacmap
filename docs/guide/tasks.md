@@ -171,6 +171,7 @@ Parameters (those available in a plan):
 | `input_paths` | no | absolute files/directories to register and mount read-only |
 | `sandbox_image` | no | default `docker://python:3.12-slim` |
 | `input_data_class` | no | `D2`, `D3` (default) or `D4` |
+| `max_repairs` | no | 0–5 (default 0): bounded LLM repair-and-rerun attempts after a failed script |
 
 The script reads `context.json` from its workspace:
 
@@ -202,6 +203,17 @@ pathlib.Path("summary.json").write_text(json.dumps(out, indent=2))
 
 Files created in the workspace (except `analysis.py` and `context.json`) become artefacts. They pass
 the mining gate only after a human signs; unsigned artefacts never enter a report.
+
+`context.json` also carries a read-only `schema` snapshot of `gom.sqlite` (tables and columns) so a
+script inspects the structure before writing SQL instead of hard-coding ids or column guesses.
+
+With `max_repairs` > 0, a failed sandbox script is handed back to the configured LLM for a bounded
+repair loop: the model returns a full corrected script, the engine re-runs it, and each attempt's
+script, diagnosis and stderr are written to the workspace `repairs/attempt-N.*`. Repair content is
+checked against `[llm.data_policy]` using the task's `input_data_class` as the ceiling, so a cloud
+endpoint at D1 refuses D2+ repair content. Repairs never bypass the mining gate: final artefacts
+still need a human signature, and the task record keeps every attempt (failed tasks are evidence,
+not garbage).
 
 ## 6. `write`
 

@@ -76,7 +76,7 @@ bacmap start mcp --profile local-trusted  # 要求 [mcp] allow_local_trusted = t
 {"task_type":"analyze","fasta_dir":"/abs/dir","species":"VPA"}
 {"task_type":"analyze","fastq_dir":"/abs/dir","species":"SAL"}
 {"task_type":"curate","scope":{"pathogen":"Salmonella"}}
-{"task_type":"mine","objective":"...","script":"...","input_paths":["/abs/data"],"input_data_class":"D3","sandbox_image":"docker://python:3.12-slim"}
+{"task_type":"mine","objective":"...","script":"...","input_paths":["/abs/data"],"input_data_class":"D3","sandbox_image":"docker://python:3.12-slim","max_repairs":2}
 {"task_type":"write","objective":"...","draft":"...","known_citations":[]}
 ```
 
