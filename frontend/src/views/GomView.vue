@@ -4,11 +4,25 @@ import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
 import type { GomObject } from '../types'
 import { fmtTime, shortId } from '../lib/format'
 
 const router = useRouter()
+type SortKey =
+  | 'object_id'
+  | 'object_type'
+  | 'version'
+  | 'strain_id'
+  | 'created_at'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-gom-sort',
+  'created_at',
+  'desc',
+)
+
 const objects = ref<GomObject[]>([])
 const allTypes = ref<string[]>([])
 const type = ref('')
@@ -28,7 +42,13 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const page = await api.gomPage(type.value.trim(), offset.value, limit.value)
+    const page = await api.gomPage(
+      type.value.trim(),
+      offset.value,
+      limit.value,
+      sort.value,
+      order.value,
+    )
     objects.value = page.items
     total.value = page.total
     if (!type.value.trim()) {
@@ -53,6 +73,11 @@ function changeLimit(value: number) {
   offset.value = 0
   void load()
 }
+
+watch([sort, order], () => {
+  offset.value = 0
+  void load()
+})
 
 onMounted(() => void load())
 watch(type, () => {
@@ -94,12 +119,12 @@ watch(type, () => {
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">object_id</th>
-              <th scope="col">类型</th>
-              <th scope="col">版本</th>
-              <th scope="col">菌株</th>
+              <SortableTh label="object_id" field="object_id" :active="sort" :order="order" hint="GOM 对象编号" @sort="changeSort('object_id')" />
+              <SortableTh label="类型" field="object_type" :active="sort" :order="order" @sort="changeSort('object_type')" />
+              <SortableTh label="版本" field="version" :active="sort" :order="order" @sort="changeSort('version')" />
+              <SortableTh label="菌株" field="strain_id" :active="sort" :order="order" hint="对象关联的菌株" @sort="changeSort('strain_id')" />
               <th scope="col">载荷键</th>
-              <th scope="col">时间</th>
+              <SortableTh label="时间" field="created_at" :active="sort" :order="order" @sort="changeSort('created_at')" />
             </tr>
           </thead>
           <tbody>

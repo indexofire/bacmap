@@ -376,20 +376,42 @@ def mark_ingested(run_id: str, db_path: Path) -> None:
         )
 
 
+# 列表排序白名单（字段名 → SQL 列）；不在白名单里的值回落到 started_at。
+RUN_SORT_FIELDS = {
+    "run_id": "run_id",
+    "task_id": "task_id",
+    "workflow": "workflow",
+    "started_at": "started_at",
+    "finished_at": "finished_at",
+    "baseline_version": "baseline_version",
+}
+
+
 def list_runs(
-    db_path: Path, limit: int = 50, *, offset: int = 0
+    db_path: Path,
+    limit: int = 50,
+    *,
+    offset: int = 0,
+    sort: str = "started_at",
+    order: str = "desc",
 ) -> list[dict[str, Any]]:
-    """最近运行记录（证据可见性，v1.7.1）：按开始时间倒序的摘要行。"""
+    """运行记录摘要行（默认按开始时间倒序；``sort``/``order`` 可换列）。"""
+    from bacmap.store.ordering import order_clause
+
     migrate(Path(db_path), RUNS_MIGRATIONS)
+    clause = order_clause(
+        RUN_SORT_FIELDS, sort, order, tiebreak="run_id", default="started_at"
+    )
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    # 排序列只来自白名单常量（RUN_SORT_FIELDS），值一律 ? 绑定。
+    sql = (
+        "SELECT run_id, task_id, strain_ids, workflow, workflow_commit, started_at,"  # noqa: S608
+        " finished_at, baseline_version FROM analysis_runs"
+        f"{clause} LIMIT ? OFFSET ?"
+    )
     try:
-        rows = conn.execute(
-            "SELECT run_id, task_id, strain_ids, workflow, workflow_commit, started_at,"
-            " finished_at, baseline_version FROM analysis_runs"
-            " ORDER BY started_at DESC LIMIT ? OFFSET ?",
-            (max(1, min(limit, 500)), max(0, offset)),
-        ).fetchall()
+        rows = conn.execute(sql, (max(1, min(limit, 500)), max(0, offset))).fetchall()
     finally:
         conn.close()
     out: list[dict[str, Any]] = []

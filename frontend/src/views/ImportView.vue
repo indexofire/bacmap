@@ -1,12 +1,27 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
 import type { AuthStatus, ImportJob, MappingAdvice } from '../types'
 import { fmtBytes, shortId } from '../lib/format'
+
+type SortKey =
+  | 'filename'
+  | 'status'
+  | 'created_by'
+  | 'created_at'
+  | 'updated_at'
+  | 'reviewed_at'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-imports-sort',
+  'created_at',
+  'desc',
+)
 
 const jobs = ref<ImportJob[]>([])
 const loading = ref(true)
@@ -82,7 +97,14 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const page = await api.listImports(offset.value, limit.value, filter.value)
+    const page = await api.listImports(
+      offset.value,
+      limit.value,
+      filter.value,
+      '',
+      sort.value,
+      order.value,
+    )
     jobs.value = page.items
     total.value = page.total
   } catch (err) {
@@ -213,6 +235,11 @@ function kindLabel(job: ImportJob): string {
   return job.kind === 'edit' ? '修改提案' : '文件导入'
 }
 
+watch([sort, order], () => {
+  offset.value = 0
+  void load()
+})
+
 onMounted(async () => {
   try {
     auth.value = await api.authStatus()
@@ -339,11 +366,11 @@ onMounted(async () => {
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">类型 / 文件</th>
-              <th scope="col">状态</th>
+              <SortableTh label="类型 / 文件" field="filename" :active="sort" :order="order" hint="上传文件名" @sort="changeSort('filename')" />
+              <SortableTh label="状态" field="status" :active="sort" :order="order" @sort="changeSort('status')" />
               <th scope="col">内容</th>
-              <th scope="col">提交人</th>
-              <th scope="col">审核人</th>
+              <SortableTh label="提交人" field="created_by" :active="sort" :order="order" @sort="changeSort('created_by')" />
+              <SortableTh label="审核人" field="reviewed_at" :active="sort" :order="order" hint="按审核时间排序" @sort="changeSort('reviewed_at')" />
               <th scope="col">操作</th>
             </tr>
           </thead>

@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
 import type { RunRow } from '../types'
 import { fmtTime, runDuration, shortId } from '../lib/format'
 
@@ -17,6 +19,12 @@ const notice = ref('')
 const purging = ref('')
 const offset = ref(0)
 const limit = ref(50)
+type SortKey = 'run_id' | 'workflow' | 'task_id' | 'started_at' | 'finished_at'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-runs-sort',
+  'started_at',
+  'desc',
+)
 const total = ref(0)
 
 function strainText(ids: string[] | undefined): string {
@@ -41,7 +49,7 @@ async function load(initial = false) {
   else refreshing.value = true
   error.value = ''
   try {
-    const page = await api.runsPage(offset.value, limit.value)
+    const page = await api.runsPage(offset.value, limit.value, sort.value, order.value)
     runs.value = page.items
     total.value = page.total
   } catch (err) {
@@ -89,6 +97,11 @@ function changeLimit(value: number) {
   void load()
 }
 
+watch([sort, order], () => {
+  offset.value = 0
+  void load()
+})
+
 onMounted(() => void load(true))
 </script>
 
@@ -125,12 +138,12 @@ onMounted(() => void load(true))
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">运行 ID</th>
-              <th scope="col">工作流</th>
+              <SortableTh label="运行 ID" field="run_id" :active="sort" :order="order" hint="运行编号" @sort="changeSort('run_id')" />
+              <SortableTh label="工作流" field="workflow" :active="sort" :order="order" hint="工作流名称与提交" @sort="changeSort('workflow')" />
               <th scope="col">样本</th>
-              <th scope="col">任务</th>
-              <th scope="col">开始时间</th>
-              <th scope="col">耗时</th>
+              <SortableTh label="任务" field="task_id" :active="sort" :order="order" hint="提交该运行的任务" @sort="changeSort('task_id')" />
+              <SortableTh label="开始时间" field="started_at" :active="sort" :order="order" @sort="changeSort('started_at')" />
+              <SortableTh label="耗时" field="finished_at" :active="sort" :order="order" hint="按结束时间排序（未结束的排最后）" @sort="changeSort('finished_at')" />
               <th scope="col">操作</th>
             </tr>
           </thead>

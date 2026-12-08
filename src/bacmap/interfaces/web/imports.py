@@ -225,6 +225,8 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         offset: int = 0,
         status: str = "",
         kind: str = "",
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> dict[str, Any]:
         principal = require_permission(request, Permission.IMPORT_SUBMIT)
         with _job_service(engine) as svc:
@@ -234,6 +236,8 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 created_by=_scope_creator(principal, actor(request, "web")),
                 status=status.strip(),
                 kind=kind.strip(),
+                sort=sort,
+                order=order,
             )
             total = svc.count(
                 created_by=_scope_creator(principal, actor(request, "web")),

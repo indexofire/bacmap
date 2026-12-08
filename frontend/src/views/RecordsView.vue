@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import MetadataFieldsEditor from '../components/MetadataFieldsEditor.vue'
 import { api } from '../api'
 import type { TaskRow } from '../types'
 import { fmtTime, shortId } from '../lib/format'
 import { validateMetadataValue } from '../lib/metadata'
 import { useToast } from '../composables/useToast'
+import { useTableSort } from '../composables/useTableSort'
 
 const toast = useToast()
 const router = useRouter()
@@ -21,6 +23,13 @@ const tabs = [
 ] as const
 
 const active = ref<(typeof tabs)[number]['key']>('metadata')
+type SortKey = 'task_id' | 'state' | 'created_at' | 'updated_at'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-records-sort',
+  'created_at',
+  'desc',
+)
+
 const tasks = ref<TaskRow[]>([])
 const loading = ref(true)
 const busy = ref(false)
@@ -56,7 +65,7 @@ async function loadSchema() {
 async function load() {
   loading.value = true
   try {
-    const page = await api.recordPage(offset.value, limit.value)
+    const page = await api.recordPage(offset.value, limit.value, sort.value, order.value)
     tasks.value = page.items
     total.value = page.total
   } catch (err) {
@@ -127,6 +136,11 @@ async function submit() {
     busy.value = false
   }
 }
+
+watch([sort, order], () => {
+  offset.value = 0
+  void load()
+})
 
 onMounted(() => {
   void loadSchema()
@@ -265,9 +279,9 @@ onMounted(() => {
           <table class="table">
             <thead>
               <tr>
-                <th scope="col">任务</th>
-                <th scope="col">状态</th>
-                <th scope="col">创建时间</th>
+                <SortableTh label="任务" field="task_id" :active="sort" :order="order" hint="记录任务编号" @sort="changeSort('task_id')" />
+                <SortableTh label="状态" field="state" :active="sort" :order="order" @sort="changeSort('state')" />
+                <SortableTh label="创建时间" field="created_at" :active="sort" :order="order" @sort="changeSort('created_at')" />
               </tr>
             </thead>
             <tbody>

@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS import_jobs (
 )
 """
 
+# 列表排序白名单（字段名 → SQL 列）；未知字段回落到 created_at。
+IMPORT_SORT_FIELDS = {
+    "job_id": "job_id",
+    "filename": "filename",
+    "status": "status",
+    "created_by": "created_by",
+    "created_at": "created_at",
+    "updated_at": "updated_at",
+    "reviewed_at": "reviewed_at",
+}
+
 IMPORT_JOB_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_import_jobs_status"
     " ON import_jobs(status, created_at)",
@@ -169,6 +180,8 @@ class ImportJobService:
         created_by: str | None = None,
         status: str = "",
         kind: str = "",
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> Sequence[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -182,9 +195,15 @@ class ImportJobService:
             clauses.append("kind = ?")
             params.append(kind)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        from bacmap.store.ordering import order_clause
+
+        clause = order_clause(
+            IMPORT_SORT_FIELDS, sort, order, tiebreak="job_id", default="created_at"
+        )
         rows = self._conn.execute(
             "SELECT * FROM import_jobs" + where  # noqa: S608 — 片段由本模块常量拼装
-            + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            + clause
+            + " LIMIT ? OFFSET ?",
             (*params, max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
         return [self._payload(row) for row in rows]

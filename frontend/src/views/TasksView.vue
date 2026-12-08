@@ -6,8 +6,11 @@ import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
+import { sortRows } from '../lib/sortRows'
 import type { TaskRow, TaskState } from '../types'
 import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
@@ -95,9 +98,36 @@ const filtered = computed(() => {
   })
 })
 
-const paged = computed(() => filtered.value.slice(offset.value, offset.value + limit.value))
+type SortKey =
+  | 'task_id'
+  | 'task_type'
+  | 'state'
+  | 'current_step'
+  | 'submitted_by'
+  | 'created_at'
+  | 'updated_at'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-tasks-sort',
+  'created_at',
+  'desc',
+)
+
+const ordered = computed(() =>
+  sortRows(
+    filtered.value as unknown as Record<string, unknown>[],
+    sort.value,
+    order.value,
+    'task_id',
+  ) as unknown as TaskRow[],
+)
+
+const paged = computed(() => ordered.value.slice(offset.value, offset.value + limit.value))
 
 watch([stateFilter, typeFilter, query, range], () => {
+  offset.value = 0
+})
+
+watch([sort, order], () => {
   offset.value = 0
 })
 
@@ -247,12 +277,12 @@ onMounted(() => {
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">任务 ID</th>
-              <th scope="col">类型</th>
-              <th scope="col">状态</th>
-              <th scope="col">当前步骤</th>
-              <th scope="col">提交人</th>
-              <th scope="col">创建时间</th>
+              <SortableTh label="任务 ID" field="task_id" :active="sort" :order="order" @sort="changeSort('task_id')" />
+              <SortableTh label="类型" field="task_type" :active="sort" :order="order" @sort="changeSort('task_type')" />
+              <SortableTh label="状态" field="state" :active="sort" :order="order" @sort="changeSort('state')" />
+              <SortableTh label="当前步骤" field="current_step" :active="sort" :order="order" @sort="changeSort('current_step')" />
+              <SortableTh label="提交人" field="submitted_by" :active="sort" :order="order" @sort="changeSort('submitted_by')" />
+              <SortableTh label="创建时间" field="created_at" :active="sort" :order="order" @sort="changeSort('created_at')" />
             </tr>
           </thead>
           <tbody>

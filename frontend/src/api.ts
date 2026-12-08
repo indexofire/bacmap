@@ -178,8 +178,20 @@ export const api = {
       json({}),
     ),
 
-  listImports: (offset = 0, limit = 50, status = '', kind = '') => {
-    const q = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  listImports: (
+    offset = 0,
+    limit = 50,
+    status = '',
+    kind = '',
+    sort = 'created_at',
+    order: 'asc' | 'desc' = 'desc',
+  ) => {
+    const q = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+      sort,
+      order,
+    })
     if (status) q.set('status', status)
     if (kind) q.set('kind', kind)
     return request<Page<ImportJob>>(`/imports?${q.toString()}`)
@@ -370,15 +382,28 @@ export const api = {
 
   listTasks: (limit = 200) =>
     request<{ items: TaskRow[] }>(`/tasks?limit=${limit}`).then((r) => r.items),
-  taskPage: (offset = 0, limit = 50, taskType = '') => {
-    const q = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  taskPage: (
+    offset = 0,
+    limit = 50,
+    taskType = '',
+    sort = 'created_at',
+    order: 'asc' | 'desc' = 'desc',
+  ) => {
+    const q = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+      sort,
+      order,
+    })
     if (taskType) q.set('task_type', taskType)
     return request<Page<TaskRow>>(`/tasks?${q.toString()}`)
   },
   recordSchema: () =>
     request<{ metadata: string[]; lab_result: string[] }>('/records/schema'),
-  recordPage: (offset = 0, limit = 50) =>
-    request<Page<TaskRow>>(`/records?offset=${offset}&limit=${limit}`),
+  recordPage: (offset = 0, limit = 50, sort = 'created_at', order: 'asc' | 'desc' = 'desc') =>
+    request<Page<TaskRow>>(
+      `/records?offset=${offset}&limit=${limit}&sort=${encodeURIComponent(sort)}&order=${order}`,
+    ),
   getTask: (id: string) => request<TaskRow>(`/tasks/${encodeURIComponent(id)}`),
   submitTask: (body: {
     task_type: string
@@ -421,8 +446,10 @@ export const api = {
 
   listRuns: (limit = 100) =>
     request<{ items: RunRow[] }>(`/runs?limit=${limit}`).then((r) => r.items),
-  runsPage: (offset = 0, limit = 50) =>
-    request<Page<RunRow>>(`/runs?offset=${offset}&limit=${limit}`),
+  runsPage: (offset = 0, limit = 50, sort = 'started_at', order: 'asc' | 'desc' = 'desc') =>
+    request<Page<RunRow>>(
+      `/runs?offset=${offset}&limit=${limit}&sort=${encodeURIComponent(sort)}&order=${order}`,
+    ),
   getRun: (id: string) => request<RunRow>(`/runs/${encodeURIComponent(id)}`),
   purgeRun: (id: string, dryRun = false) =>
     request<RunPurgeResult>(
@@ -520,10 +547,18 @@ export const api = {
 
   listSpecimens: (limit = 200) =>
     request<{ items: SpecimenRow[] }>(`/specimens?limit=${limit}`).then((r) => r.items),
-  specimensPage: (offset = 0, limit = 50, q = '') => {
+  specimensPage: (
+    offset = 0,
+    limit = 50,
+    q = '',
+    sort = 'specimen_id',
+    order: 'asc' | 'desc' = 'asc',
+  ) => {
     const params = new URLSearchParams({
       offset: String(offset),
       limit: String(limit),
+      sort,
+      order,
     })
     if (q) params.set('q', q)
     return request<Page<SpecimenRow>>(`/specimens?${params.toString()}`)
@@ -571,10 +606,18 @@ export const api = {
     }>(`/specimens/${encodeURIComponent(id)}/delete`, json({ force })),
   listIsolates: (limit = 500) =>
     request<{ items: IsolateRow[] }>(`/isolates?limit=${limit}`).then((r) => r.items),
-  isolatesPage: (offset = 0, limit = 50, q = '') => {
+  isolatesPage: (
+    offset = 0,
+    limit = 50,
+    q = '',
+    sort = 'isolate_id',
+    order: 'asc' | 'desc' = 'asc',
+  ) => {
     const params = new URLSearchParams({
       offset: String(offset),
       limit: String(limit),
+      sort,
+      order,
     })
     if (q) params.set('q', q)
     return request<Page<IsolateRow>>(`/isolates?${params.toString()}`)
@@ -591,8 +634,19 @@ export const api = {
     if (type) q.set('type', type)
     return request<{ items: GomObject[] }>(`/gom/objects?${q.toString()}`).then((r) => r.items)
   },
-  gomPage: (type: string, offset = 0, limit = 50) => {
-    const q = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  gomPage: (
+    type: string,
+    offset = 0,
+    limit = 50,
+    sort = 'created_at',
+    order: 'asc' | 'desc' = 'desc',
+  ) => {
+    const q = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+      sort,
+      order,
+    })
     if (type) q.set('type', type)
     return request<Page<GomObject>>(`/gom/objects?${q.toString()}`)
   },

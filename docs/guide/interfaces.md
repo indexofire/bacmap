@@ -21,6 +21,15 @@ theme id, and direct report URLs fall back to the `bacmap-theme` cookie set by t
 Administrators can install global third-party themes from **Settings**; see
 [Console Themes](themes.md) for the package format and CSS contract.
 
+**Sortable lists**: every list view in the console (species, specimens, isolates, sequencing
+data, imports, runs, records, GOM, tasks, plans, users) sorts by clicking a column header —
+clicking again flips the direction. The choice is remembered per page in `localStorage`
+(`bacmap-<page>-sort`). Ordering follows one rule everywhere: numbers compare numerically,
+text compares locale-aware, and **rows with a missing value always sort last**, in both
+directions. Paginated endpoints sort server-side (`sort`/`order` query parameters, see the
+[JSON API reference](../reference/api.md)); fully loaded lists sort in the browser. Times in
+the **Plans** view are chosen from the toolbar selector instead of a header.
+
 **Console login**: the default is a single deployment token (`BACMAP_WEB_TOKEN` +
 `BACMAP_WEB_AUTH=cookie`, stored in `$BACMAP_HOME/web.env`, 0600). For a shared workstation set
 `BACMAP_WEB_AUTH=accounts`, create the first administrator locally with

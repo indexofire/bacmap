@@ -1,0 +1,44 @@
+import type { SortOrder } from '../composables/useTableSort'
+
+/**
+ * 内存排序（全量加载的列表用）：与服务端 `order_clause` /
+ * `sort_dicts` 语义一致——数字按数值、文本按本地化比较，
+ * **缺失值（null/undefined/''/NaN）恒排最后**，不随方向翻转。
+ *
+ * 返回新数组，不修改入参。
+ */
+export function sortRows<T extends Record<string, unknown>>(
+  rows: T[],
+  key: string,
+  order: SortOrder,
+  tiebreak?: keyof T,
+): T[] {
+  const missing = (value: unknown): boolean =>
+    value === null ||
+    value === undefined ||
+    value === '' ||
+    (typeof value === 'number' && Number.isNaN(value))
+
+  const present: T[] = []
+  const absent: T[] = []
+  for (const row of rows) (missing(row[key]) ? absent : present).push(row)
+
+  const direction = order === 'desc' ? -1 : 1
+  present.sort((a, b) => {
+    const left = a[key]
+    const right = b[key]
+    if (typeof left === 'number' && typeof right === 'number') {
+      return (left - right) * direction
+    }
+    return String(left).localeCompare(String(right), 'zh-Hans-CN', { numeric: true }) * direction
+  })
+
+  if (tiebreak) {
+    absent.sort((a, b) =>
+      String(a[tiebreak] ?? '').localeCompare(String(b[tiebreak] ?? ''), 'zh-Hans-CN', {
+        numeric: true,
+      }),
+    )
+  }
+  return [...present, ...absent]
+}

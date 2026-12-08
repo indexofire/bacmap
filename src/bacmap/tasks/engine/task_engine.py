@@ -35,6 +35,17 @@ from bacmap.tasks.spec import (
 )
 from bacmap.tools.spec import DataClass
 
+# 任务列表排序白名单（字段名 → 列）；未知字段回落到 created_at。
+TASK_SORT_FIELDS: dict[str, str] = {
+    "task_id": "task_id",
+    "task_type": "task_type",
+    "state": "state",
+    "submitted_by": "submitted_by",
+    "created_at": "created_at",
+    "updated_at": "updated_at",
+    "current_step": "current_step",
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -671,6 +682,8 @@ class DbosTaskEngine:
         offset: int = 0,
         task_type: str = "",
         submitted_by: str | None = None,
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> list[dict[str, Any]]:
         """最近任务列表（Web 列表页消费）。读取前先对账 running 的终态。"""
         self._reconcile_running()
@@ -687,9 +700,14 @@ class DbosTaskEngine:
             "SELECT task_id, task_type, state, submitted_by, created_at, updated_at,"
             " current_step, message FROM tasks"
         )
+        from bacmap.store.ordering import order_clause
+
+        clause = order_clause(
+            TASK_SORT_FIELDS, sort, order, tiebreak="task_id", default="created_at"
+        )
         with self._conn() as conn:
             rows = conn.execute(
-                base + where + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                base + where + clause + " LIMIT ? OFFSET ?",
                 (*params, max(1, min(limit, 500)), max(0, offset)),
             ).fetchall()
             out: list[dict[str, Any]] = []

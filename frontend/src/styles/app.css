@@ -840,6 +840,29 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
+/* 列表工具条里的排序控件（计划等非表格列表）：推到右侧，与筛选 chips 对齐。 */
+.filters__spacer {
+  flex: 1 1 auto;
+}
+
+.filters__sort {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.filters__sort select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: var(--fs-xs);
+}
+
 .chip {
   height: 28px;
   padding: 0 10px;

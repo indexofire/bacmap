@@ -5,6 +5,7 @@ import Icon from '../components/Icon.vue'
 import PlanBadge from '../components/PlanBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { api } from '../api'
+import { sortRows } from '../lib/sortRows'
 import type { PlanRecord, PlanTask } from '../types'
 import { fmtRelative, fmtTime, shortId } from '../lib/format'
 import { planIntent } from '../lib/plans'
@@ -31,11 +32,49 @@ const counts = computed(() => ({
   pending: plans.value.filter((p) => p.state === 'awaiting_confirmation').length,
 }))
 
+type PlanSortKey = 'created_at' | 'updated_at' | 'state' | 'intent'
+const PLAN_SORT_STORAGE = 'bacmap-plans-sort'
+const planSort = ref<PlanSortKey>('created_at')
+const planOrder = ref<'asc' | 'desc'>('desc')
+try {
+  const raw = localStorage.getItem(PLAN_SORT_STORAGE)
+  if (raw) {
+    const [key, value] = raw.split(':')
+    if (key) planSort.value = key as PlanSortKey
+    planOrder.value = value === 'asc' ? 'asc' : 'desc'
+  }
+} catch {
+  // 无痕模式：不记忆
+}
+
+const PLAN_SORTS: { key: PlanSortKey; label: string }[] = [
+  { key: 'created_at', label: '创建时间' },
+  { key: 'updated_at', label: '更新时间' },
+  { key: 'state', label: '状态' },
+  { key: 'intent', label: '意图' },
+]
+
+function changePlanSort() {
+  try {
+    localStorage.setItem(PLAN_SORT_STORAGE, `${planSort.value}:${planOrder.value}`)
+  } catch {
+    // 同上
+  }
+}
+
 const filtered = computed(() => {
-  const sorted = plans.value.slice().sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
-  if (filter.value === 'pending') return sorted.filter((p) => p.state === 'awaiting_confirmation')
-  if (filter.value === 'done') return sorted.filter((p) => p.state !== 'awaiting_confirmation')
-  return sorted
+  const rows =
+    filter.value === 'pending'
+      ? plans.value.filter((p) => p.state === 'awaiting_confirmation')
+      : filter.value === 'done'
+        ? plans.value.filter((p) => p.state !== 'awaiting_confirmation')
+        : plans.value
+  return sortRows(
+    rows as unknown as Record<string, unknown>[],
+    planSort.value,
+    planOrder.value,
+    'plan_id',
+  ) as unknown as PlanRecord[]
 })
 
 function goRow(event: Event, path: string) {
@@ -109,6 +148,23 @@ onMounted(() => void load(true))
         >
           已处理
         </button>
+        <span class="filters__spacer" />
+        <label class="filters__sort">
+          排序
+          <select v-model="planSort" class="input input--sm" @change="changePlanSort">
+            <option v-for="option in PLAN_SORTS" :key="option.key" :value="option.key">
+              {{ option.label }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
+            :title="planOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
+            @click="planOrder = planOrder === 'desc' ? 'asc' : 'desc'; changePlanSort()"
+          >
+            {{ planOrder === 'desc' ? '↓ 降序' : '↑ 升序' }}
+          </button>
+        </label>
       </div>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 200px" /></div>

@@ -155,7 +155,12 @@ def endpoint_status(engine: Any) -> str:
 
 
 def list_runs(
-    home: Path | str, limit: int = 50, offset: int = 0
+    home: Path | str,
+    limit: int = 50,
+    offset: int = 0,
+    *,
+    sort: str = "started_at",
+    order: str = "desc",
 ) -> list[dict[str, Any]]:
     """运行记录列表（ADR-18 证据链的只读入口）。"""
     from bacmap.store import runs as runs_store
@@ -163,7 +168,7 @@ def list_runs(
     db = Path(home) / "runs.sqlite"
     if not db.is_file():
         return []
-    return runs_store.list_runs(db, limit, offset=offset)
+    return runs_store.list_runs(db, limit, offset=offset, sort=sort, order=order)
 
 
 def count_runs(home: Path | str) -> int:
@@ -200,8 +205,26 @@ def compare_run_records(home: Path | str, run_a: str, run_b: str) -> dict[str, A
     return runs_store.compare_runs(a, b)
 
 
+# GOM 列表排序白名单（字段名 → 展示键；仅用于内存排序）。
+GOM_SORT_FIELDS = {
+    "object_id": "object_id",
+    "object_type": "object_type",
+    "version": "version",
+    "organism": "organism",
+    "strain_id": "strain_id",
+    "created_at": "created_at",
+    "created_by": "created_by",
+}
+
+
 def list_gom_objects(
-    home: Path | str, object_type: str | None = None, limit: int = 100, offset: int = 0
+    home: Path | str,
+    object_type: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    *,
+    sort: str = "created_at",
+    order: str = "desc",
 ) -> list[dict[str, Any]]:
     """GOM 最新版本对象（只读摘要：类型/版本/菌株/时间 + 载荷键名）。"""
     from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
@@ -236,9 +259,13 @@ def list_gom_objects(
                 )
     finally:
         svc.close()
-    out.sort(key=lambda o: str(o["created_at"]), reverse=True)
+    from bacmap.store.ordering import sort_dicts
+
+    ordered = sort_dicts(
+        out, GOM_SORT_FIELDS, sort, order, tiebreak="object_id", default="created_at"
+    )
     start = max(0, offset)
-    return out[start : start + max(1, min(limit, 500))]
+    return ordered[start : start + max(1, min(limit, 500))]
 
 
 def count_gom_objects(home: Path | str, object_type: str | None = None) -> int:
@@ -518,6 +545,33 @@ def _libraries_by_isolate(home: Path | str) -> dict[str, list[dict[str, str]]]:
     return grouped
 
 
+# 列表排序白名单：物种/结果数/最近分析来自结果索引，只能在 enrich 之后排序，
+# 因此样本/菌株列表取全量（上限 SORT_FETCH_CAP）→ enrich → 排序 → 切片。
+SORT_FETCH_CAP = 20_000
+
+SPECIMEN_SORT_FIELDS = {
+    "specimen_id": "specimen_id",
+    "species": "species",
+    "n_isolates": "n_isolates",
+    "n_results": "n_results",
+    "last_analysis": "last_analysis",
+    "origin": "origin",
+    "note": "note",
+}
+
+ISOLATE_SORT_FIELDS = {
+    "isolate_id": "isolate_id",
+    "specimen_id": "specimen_id",
+    "species": "species",
+    "st": "sts",
+    "serotype": "serotypes",
+    "n_libraries": "n_libraries",
+    "n_results": "n_results",
+    "last_analysis": "last_analysis",
+    "passage": "passage",
+}
+
+
 def specimen_rows(
     home: Path | str,
     limit: int = 200,
@@ -525,19 +579,24 @@ def specimen_rows(
     *,
     query: str = "",
     owner_user_id: str | None = None,
+    sort: str = "specimen_id",
+    order: str = "asc",
 ) -> list[dict[str, Any]]:
     """样本列表（菌株数 + 结果索引中的物种/最近分析）；库缺失返回 []。"""
     db = _identity_db(home)
     if not db.is_file():
         return []
+    from bacmap.store.ordering import sort_dicts
     from bacmap.store.specimens import SpecimenService
 
     with SpecimenService(db) as svc:
-        rows = svc.list(
-            limit, offset, query=query, owner_user_id=owner_user_id
-        )
+        rows = svc.list(SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id)
     _enrich_specimens(home, rows)
-    return rows
+    ordered = sort_dicts(
+        rows, SPECIMEN_SORT_FIELDS, sort, order, tiebreak="specimen_id", default="specimen_id"
+    )
+    start = max(0, offset)
+    return ordered[start : start + max(1, limit)]
 
 
 def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
@@ -568,22 +627,29 @@ def isolate_rows(
     *,
     query: str = "",
     owner_user_id: str | None = None,
+    sort: str = "isolate_id",
+    order: str = "asc",
 ) -> list[dict[str, Any]]:
     """菌株列表（测序数据数量 + 结果索引中的物种/型别/最近分析）。"""
     db = _identity_db(home)
     if not db.is_file():
         return []
     from bacmap.store.isolates import IsolateService
+    from bacmap.store.ordering import sort_dicts
 
     libraries = _libraries_by_isolate(home)
     with IsolateService(db) as svc:
         rows = svc.list(
-            limit=limit, offset=offset, query=query, owner_user_id=owner_user_id
+            limit=SORT_FETCH_CAP, offset=0, query=query, owner_user_id=owner_user_id
         )
     for row in rows:
         row["n_libraries"] = len(libraries.get(str(row.get("isolate_id")), []))
     _enrich_isolates(home, rows)
-    return rows
+    ordered = sort_dicts(
+        rows, ISOLATE_SORT_FIELDS, sort, order, tiebreak="isolate_id", default="isolate_id"
+    )
+    start = max(0, offset)
+    return ordered[start : start + max(1, limit)]
 
 
 def _enrich_isolates(home: Path | str, rows: list[dict[str, Any]]) -> None:

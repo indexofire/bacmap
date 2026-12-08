@@ -61,6 +61,8 @@ Origin: http://127.0.0.1:8800
 |---|---|---|
 List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}`; `/samples` keeps cursor mode for compatibility while the console uses offset.
 
+**Sorting.** The list endpoints `/samples`, `/specimens`, `/isolates`, `/tasks`, `/records`, `/runs`, `/gom/objects` and `/imports` also accept `sort=<field>&order=asc|desc`. Fields are whitelisted per endpoint (see the tables below); an unknown field falls back to that endpoint's default column instead of failing. Ordering is stable (ties break on the primary key) and **missing values always sort last**, in both directions — nothing is silently pushed to the top. Unnoticeable-in-UI details: `/specimens` and `/isolates` sort on the enriched columns too (`species`, `n_results`, `last_analysis`, `n_libraries`), which is why those two endpoints enrich the full filtered set before slicing the page.
+
 | GET | `/api/v1/capabilities` | API version, bacmap version, plannable types, features |
 | GET | `/api/v1/auth/status` | auth mode, login state and operator fingerprint (public) |
 | POST | `/api/v1/auth/login` | single-token: token → cookie; accounts: username/password → server-side session (public) |
@@ -96,7 +98,7 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | POST | `/api/v1/plans/{id}/reject` | reject |
 | GET | `/api/v1/events?after=&limit=&task_id=&plan_id=` | event poll (`last_seq` page cursor + `max_seq` for SSE start) |
 | GET | `/api/v1/events/stream?after=&timeout=` | SSE stream (resumes from `Last-Event-ID`) |
-| GET | `/api/v1/runs?limit=` | run records |
+| GET | `/api/v1/runs?limit=&sort=&order=` | run records (`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`) |
 | GET | `/api/v1/runs/{id}` | run detail + gvixb views |
 | GET | `/api/v1/runs/{id}/compare?other=` | provenance comparison |
 | POST | `/api/v1/runs/{id}/purge` | delete a run's physical artifacts (record/GOM kept; 409 for active or latest runs) |

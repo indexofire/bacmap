@@ -4,7 +4,10 @@ import { RouterLink } from 'vue-router'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import SpeciesName from '../components/SpeciesName.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
+import { sortRows } from '../lib/sortRows'
 import type { SpeciesSummary } from '../types'
 
 const items = ref<SpeciesSummary[]>([])
@@ -13,10 +16,21 @@ const error = ref('')
 const query = ref('')
 const indexed = ref(false)
 
+type SortKey =
+  | 'species'
+  | 'n_samples'
+  | 'n_specimens'
+  | 'n_isolates'
+  | 'last_analysis'
+  | 'n_with_metrics'
+const { sort, order, changeSort } = useTableSort<SortKey>('bacmap-species-sort', 'n_samples', 'desc')
+
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
-  if (!q) return items.value
-  return items.value.filter((item) => item.species.toLowerCase().includes(q))
+  const rows = q
+    ? items.value.filter((item) => item.species.toLowerCase().includes(q))
+    : items.value
+  return sortRows(rows as unknown as Record<string, unknown>[], sort.value, order.value, 'species') as unknown as SpeciesSummary[]
 })
 
 async function load() {
@@ -83,12 +97,12 @@ onMounted(() => void load())
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">物种</th>
-              <th scope="col">基因组</th>
-              <th scope="col">样本</th>
-              <th scope="col">菌株</th>
-              <th scope="col">最近分析</th>
-              <th scope="col">指标完整</th>
+              <SortableTh label="物种" field="species" :active="sort" :order="order" @sort="changeSort('species')" />
+              <SortableTh label="基因组" field="n_samples" :active="sort" :order="order" hint="该物种的测序数据条数" @sort="changeSort('n_samples')" />
+              <SortableTh label="样本" field="n_specimens" :active="sort" :order="order" hint="该物种的样本数" @sort="changeSort('n_specimens')" />
+              <SortableTh label="菌株" field="n_isolates" :active="sort" :order="order" hint="该物种的菌株数" @sort="changeSort('n_isolates')" />
+              <SortableTh label="最近分析" field="last_analysis" :active="sort" :order="order" @sort="changeSort('last_analysis')" />
+              <SortableTh label="指标完整" field="n_with_metrics" :active="sort" :order="order" hint="已回填组装指标的基因组数" @sort="changeSort('n_with_metrics')" />
             </tr>
           </thead>
           <tbody>

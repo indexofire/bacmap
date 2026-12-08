@@ -2,10 +2,24 @@
 import { computed, onMounted, ref } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
+import { sortRows } from '../lib/sortRows'
 import type { UserRow } from '../types'
 
+type SortKey = 'username' | 'role' | 'disabled' | 'created_at' | 'updated_at'
+const { sort, order, changeSort } = useTableSort<SortKey>('bacmap-users-sort', 'created_at')
 const rows = ref<UserRow[]>([])
+
+const orderedRows = computed(() =>
+  sortRows(
+    rows.value as unknown as Record<string, unknown>[],
+    sort.value,
+    order.value,
+    'user_id',
+  ) as unknown as UserRow[],
+)
 const authMode = ref('')
 
 const AUTH_MODE_LABELS: Record<string, string> = {
@@ -220,15 +234,15 @@ onMounted(() => void load())
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">用户</th>
-              <th scope="col">角色</th>
-              <th scope="col">状态</th>
-              <th scope="col">创建时间</th>
+              <SortableTh label="用户" field="username" :active="sort" :order="order" hint="登录名" @sort="changeSort('username')" />
+              <SortableTh label="角色" field="role" :active="sort" :order="order" @sort="changeSort('role')" />
+              <SortableTh label="状态" field="disabled" :active="sort" :order="order" hint="启用 / 停用" @sort="changeSort('disabled')" />
+              <SortableTh label="创建时间" field="created_at" :active="sort" :order="order" @sort="changeSort('created_at')" />
               <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in rows" :key="row.user_id">
+            <tr v-for="row in orderedRows" :key="row.user_id">
               <td data-label="用户">
                 <strong>{{ row.username }}</strong>
                 <span v-if="row.display_name" class="muted"> · {{ row.display_name }}</span>

@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### 控制台
+
+- **所有列表页支持按字段排序**（此前只有测序数据页）：物种、样本、菌株、湿实验导入、运行记录、
+  数据记录、GOM、任务、计划、用户管理都能点表头排序，再点一次切换升降序，选择按页面记在
+  `localStorage`。统一规则：数字按数值、文本按本地化比较、**缺失值恒排最后**（升序降序都不把
+  空值顶到前面），同值按主键稳定排序（翻页不重复/不漏行）。
+- 服务端：`/specimens`、`/isolates`、`/tasks`、`/records`、`/runs`、`/gom/objects`、`/imports`
+  新增 `sort`/`order` 参数，字段走各接口白名单（未知字段回落默认列而非报错）；实现了
+  `store/ordering.py`（SQL `order_clause` + 内存 `sort_dicts`，语义一致）。样本/菌株的排序字段
+  含 enrich 出来的物种/结果数/最近分析，故先取全量过滤集 → enrich → 排序 → 切页。
+- 前端：新增 `composables/useTableSort`（状态+记忆）、`components/SortableTh.vue`（表头）、
+  `lib/sortRows`（内存排序），各视图接入；计划页是卡片列表，排序放在工具条下拉框。
+- 文档：`docs/guide/interfaces`（双语）补「列表排序」小节，`docs/reference/api`（双语）补
+  `sort`/`order` 与缺失值语义。测试基线 2607 → **2623**（新增 16 个排序契约/接口测试）。
+
 ### 物种鉴定
 
 - GTDB-Tk 结果默认启用 NCBI 翻译：`species.smk` 会查找

@@ -5,11 +5,26 @@ import Icon from '../components/Icon.vue'
 import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
+import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
 import type { AuthStatus, IsolateRow } from '../types'
 
 const router = useRouter()
+type SortKey =
+  | 'isolate_id'
+  | 'specimen_id'
+  | 'species'
+  | 'st'
+  | 'serotype'
+  | 'n_libraries'
+  | 'n_results'
+  | 'last_analysis'
+const { sort, order, changeSort } = useTableSort<SortKey>(
+  'bacmap-isolates-sort',
+  'isolate_id',
+)
 const rows = ref<IsolateRow[]>([])
 const loading = ref(true)
 const error = ref('')
@@ -47,7 +62,13 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const page = await api.isolatesPage(offset.value, limit.value, query.value.trim())
+    const page = await api.isolatesPage(
+      offset.value,
+      limit.value,
+      query.value.trim(),
+      sort.value,
+      order.value,
+    )
     rows.value = page.items
     total.value = page.total
   } catch (err) {
@@ -56,6 +77,11 @@ async function load() {
     loading.value = false
   }
 }
+
+watch([sort, order], () => {
+  offset.value = 0
+  void load()
+})
 
 watch(query, () => {
   if (timer) clearTimeout(timer)
@@ -278,14 +304,14 @@ onBeforeUnmount(() => {
         <table class="table">
           <thead>
             <tr>
-              <th scope="col">菌株</th>
-              <th scope="col">样本</th>
-              <th v-if="showCol('species')" scope="col">物种</th>
-              <th v-if="showCol('st')" scope="col">ST</th>
-              <th v-if="showCol('serotype')" scope="col">血清型</th>
-              <th scope="col">测序数据</th>
-              <th scope="col">结果数</th>
-              <th v-if="showCol('last')" scope="col">最近分析</th>
+              <SortableTh label="菌株" field="isolate_id" :active="sort" :order="order" hint="菌株编号" @sort="changeSort('isolate_id')" />
+              <SortableTh label="样本" field="specimen_id" :active="sort" :order="order" hint="所属样本编号" @sort="changeSort('specimen_id')" />
+              <SortableTh v-if="showCol('species')" label="物种" field="species" :active="sort" :order="order" hint="结果索引中的物种" @sort="changeSort('species')" />
+              <SortableTh v-if="showCol('st')" label="ST" field="st" :active="sort" :order="order" hint="MLST 序列型" @sort="changeSort('st')" />
+              <SortableTh v-if="showCol('serotype')" label="血清型" field="serotype" :active="sort" :order="order" hint="血清型判定" @sort="changeSort('serotype')" />
+              <SortableTh label="测序数据" field="n_libraries" :active="sort" :order="order" hint="关联的测序数据条数" @sort="changeSort('n_libraries')" />
+              <SortableTh label="结果数" field="n_results" :active="sort" :order="order" hint="结果索引中的分析结果数" @sort="changeSort('n_results')" />
+              <SortableTh v-if="showCol('last')" label="最近分析" field="last_analysis" :active="sort" :order="order" hint="最近一次分析完成时间" @sort="changeSort('last_analysis')" />
             </tr>
           </thead>
           <tbody>

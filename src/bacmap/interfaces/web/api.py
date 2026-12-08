@@ -998,13 +998,21 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
 
     @router.get("/records")
     def list_records(
-        request: Request, limit: int = 50, offset: int = 0
+        request: Request,
+        limit: int = 50,
+        offset: int = 0,
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> dict[str, Any]:
         """记录任务列表（数据记录页分页；任务层只读视图）。"""
         require_permission(request, Permission.RECORD_WRITE)
         return {
             "items": engine.list_tasks(
-                _limit(limit, 500), offset=offset, task_type="record"
+                _limit(limit, 500),
+                offset=offset,
+                task_type="record",
+                sort=sort,
+                order=order,
             ),
             "total": engine.count_tasks(task_type="record"),
             "offset": max(0, offset),
@@ -1205,13 +1213,24 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
 
     @router.get("/specimens")
     def specimens(
-        request: Request, limit: int = 200, offset: int = 0, q: str = ""
+        request: Request,
+        limit: int = 200,
+        offset: int = 0,
+        q: str = "",
+        sort: str = "specimen_id",
+        order: str = "asc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
         return {
             "items": specimen_rows(
-                engine.home, _limit(limit, 500), offset, query=q, owner_user_id=owner
+                engine.home,
+                _limit(limit, 500),
+                offset,
+                query=q,
+                owner_user_id=owner,
+                sort=sort,
+                order=order,
             ),
             "total": count_specimens(engine.home, query=q, owner_user_id=owner),
             "offset": max(0, offset),
@@ -1234,13 +1253,24 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
 
     @router.get("/isolates")
     def isolates(
-        request: Request, limit: int = 500, offset: int = 0, q: str = ""
+        request: Request,
+        limit: int = 500,
+        offset: int = 0,
+        q: str = "",
+        sort: str = "isolate_id",
+        order: str = "asc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
         return {
             "items": isolate_rows(
-                engine.home, _limit(limit, 2000), offset, query=q, owner_user_id=owner
+                engine.home,
+                _limit(limit, 2000),
+                offset,
+                query=q,
+                owner_user_id=owner,
+                sort=sort,
+                order=order,
             ),
             "total": count_isolates(engine.home, query=q, owner_user_id=owner),
             "offset": max(0, offset),
@@ -1382,10 +1412,16 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     """运行记录与 GOM 的只读接口（v1.7.1，ADR-18/13）。"""
 
     @router.get("/runs")
-    def runs(request: Request, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    def runs(
+        request: Request,
+        limit: int = 20,
+        offset: int = 0,
+        sort: str = "started_at",
+        order: str = "desc",
+    ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ_ALL)
         return {
-            "items": list_runs(engine.home, _limit(limit), offset),
+            "items": list_runs(engine.home, _limit(limit), offset=offset, sort=sort, order=order),
             "total": count_runs(engine.home),
             "offset": max(0, offset),
             "limit": _limit(limit),
@@ -1433,11 +1469,13 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         type: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ_ALL)
         return {
             "items": list_gom_objects(
-                engine.home, type, _limit(limit, 500), offset
+                engine.home, type, _limit(limit, 500), offset, sort=sort, order=order
             ),
             "total": count_gom_objects(engine.home, type),
             "offset": max(0, offset),

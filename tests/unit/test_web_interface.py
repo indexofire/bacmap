@@ -259,6 +259,44 @@ class TestWebAuth:
         assert c.get("/").status_code == 200
 
 
+
+class TestListSorting:
+    """列表接口都接受 sort/order；未知字段回落到默认列而不是 500。"""
+
+    def _get(self, client, path: str, **params):
+        c, _ = client
+        r = c.get(path, params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def test_specimens_and_isolates_accept_every_sort_field(self, client):
+        for path, fields in (
+            ("/api/v1/specimens", ("specimen_id", "species", "n_isolates", "last_analysis")),
+            ("/api/v1/isolates", ("isolate_id", "species", "n_libraries", "last_analysis")),
+        ):
+            for field in fields:
+                for order in ("asc", "desc"):
+                    body = self._get(client, path, sort=field, order=order)
+                    assert "items" in body and "total" in body
+            # 未知字段：回落默认列，不报错
+            assert "items" in self._get(client, path, sort="; DROP TABLE isolates")
+
+    def test_runs_records_gom_and_imports_accept_sort(self, client):
+        for path, fields in (
+            ("/api/v1/runs", ("run_id", "started_at", "finished_at")),
+            ("/api/v1/records", ("task_id", "state", "created_at")),
+            ("/api/v1/gom/objects", ("object_id", "created_at", "object_type")),
+            ("/api/v1/imports", ("filename", "status", "created_at")),
+        ):
+            for field in fields:
+                body = self._get(client, path, sort=field, order="asc")
+                assert isinstance(body["items"], list)
+            assert isinstance(self._get(client, path, sort="nope")["items"], list)
+
+    def test_tasks_page_supports_sort(self, client):
+        body = self._get(client, "/api/v1/tasks", sort="state", order="desc")
+        assert isinstance(body["items"], list)
+
 class TestAssistantRemoved:
     """v1.6（ADR-21）：Web 内置助手页移除；旧 Jinja 入口不再渲染。"""
 

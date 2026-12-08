@@ -62,6 +62,8 @@ Origin: http://127.0.0.1:8800
 |---|---|---|
 所有列表接口接受 `offset`/`limit`（`/search/identity` 使用 specimen/isolate 各自的 offset），返回 `{items, total, offset, limit}`；`/samples` 保留 cursor 模式兼容，控制台使用 offset。`/tasks` 支持 `task_type`，`/gom/objects` 支持 `type`。
 
+**排序**：`/samples`、`/specimens`、`/isolates`、`/tasks`、`/records`、`/runs`、`/gom/objects`、`/imports` 另接受 `sort=<字段>&order=asc|desc`。可选字段按接口白名单（见下表）；未知字段回落到该接口的默认列，不会报错。排序稳定（同值按主键升序），且**缺失值恒排最后**，升序降序都一样——不会把没有数据的行顶到最前面。注意：`/specimens` 与 `/isolates` 的排序字段包含 enrich 出来的列（`species`、`n_results`、`last_analysis`、`n_libraries`），因此这两个接口先取全量过滤结果、enrich、排序，再切页。
+
 | GET | `/api/v1/capabilities` | API 版本、bacmap 版本、可计划类型、特性 |
 | GET | `/api/v1/auth/status` | 鉴权模式、登录状态与操作员指纹（公开） |
 | POST | `/api/v1/auth/login` | 单令牌：部署令牌换 cookie；accounts：用户名/密码；personal：访问密钥换服务端会话（公开） |
@@ -123,7 +125,7 @@ Origin: http://127.0.0.1:8800
 | POST | `/api/v1/plans/{id}/reject` | 拒绝 |
 | GET | `/api/v1/events?after=&limit=&task_id=&plan_id=` | 事件轮询（`last_seq` 分页游标 + `max_seq` SSE 起点） |
 | GET | `/api/v1/events/stream?after=&timeout=` | SSE 流（从 `Last-Event-ID` 续传） |
-| GET | `/api/v1/runs?limit=` | 运行记录 |
+| GET | `/api/v1/runs?limit=&sort=&order=` | 运行记录（`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`） |
 | GET | `/api/v1/runs/{id}` | 运行详情 + gvixb 视图 |
 | GET | `/api/v1/runs/{id}/compare?other=` | 来源比较 |
 | POST | `/api/v1/runs/{id}/purge` | 清理运行的物理产物（保留记录/GOM；运行中或最新 run 返回 409） |

@@ -18,6 +18,13 @@ Helvetica 大标题、等宽数据与分屏海报式首页），MIST 为雾面�
 直接打开报告 URL 时回退到控制台写入的 `bacmap-theme` cookie。管理员可在**设置**中安装全局
 第三方主题；包格式与 CSS 约束见[控制台主题](themes.zh.md)。
 
+**列表排序**：控制台里每个列表页（物种、样本、菌株、测序数据、湿实验导入、运行记录、数据记录、
+GOM、任务、计划、用户）都可以点表头排序，再点一次切换升降序；选择按页面记在 `localStorage`
+（`bacmap-<页面>-sort`）。排序规则全站一致：数字按数值、文本按本地化比较，**缺失值恒排最后**，
+升序降序都一样。分页接口在服务端排序（`sort`/`order` 查询参数，见
+[JSON API 参考](../reference/api.zh.md)），一次性加载的列表在浏览器内排序；**计划**页是卡片
+列表，排序在工具条的下拉框里选。
+
 **控制台登录**：默认是单部署令牌（`BACMAP_WEB_TOKEN` + `BACMAP_WEB_AUTH=cookie`，写入
 `$BACMAP_HOME/web.env`，0600）。多人共用工作站时设置 `BACMAP_WEB_AUTH=accounts`，先在本机
 执行 `bacmap user create <name> --role admin` 创建管理员，再用用户名/密码登录 `/console/login`。
