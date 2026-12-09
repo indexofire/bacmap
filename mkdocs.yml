@@ -1,7 +1,7 @@
 site_name: bacmap
 site_description: Local pathogen genome analysis system (architecture-frozen v1.9.3)
 site_author: indexofire
-site_url: https://indexofire.github.io/bacmap/
+site_url: https://bacmap.dev/
 
 repo_name: indexofire/bacmap
 repo_url: https://github.com/indexofire/bacmap
