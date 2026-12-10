@@ -6,6 +6,7 @@ import LongId from '../components/LongId.vue'
 import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
 import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 
 interface ToolVersionRow {
   name: string
@@ -20,6 +21,7 @@ interface RefDatabaseRow {
 
 const route = useRoute()
 const id = String(route.params.id)
+const breadcrumbs = useBreadcrumbs()
 
 const run = ref<RunRow | null>(null)
 const otherRuns = ref<RunRow[]>([])
@@ -201,7 +203,13 @@ async function purgeArtifacts() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: '运行记录', to: '/runs' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 </script>
 
 <template>

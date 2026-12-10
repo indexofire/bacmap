@@ -5,7 +5,8 @@ import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { ResearchArtifact, ResearchLedgerEntry, ResearchSessionView } from '../types'
-import { appUrl, fmtBytes, fmtTime, jsonText } from '../lib/format'
+import { appUrl, fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
+import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 
 const ARTIFACT_LABELS: Record<string, string> = {
   figure: '图',
@@ -26,6 +27,7 @@ type ArtifactWithSize = ResearchArtifact & { size?: number | string; size_bytes?
 
 const route = useRoute()
 const id = String(route.params.id)
+const breadcrumbs = useBreadcrumbs()
 const view = ref<ResearchSessionView | null>(null)
 const ledger = ref<ResearchLedgerEntry[]>([])
 const loading = ref(true)
@@ -140,6 +142,18 @@ async function load() {
     ])
     view.value = sessionView
     ledger.value = ledgerItems
+    const current = sessionView.session
+    const crumbs: Crumb[] = [{ label: '研究', to: '/research' }]
+    if (current?.study_id) {
+      crumbs.push({
+        label: shortId(current.study_id, 18),
+        to: `/research/studies/${encodeURIComponent(current.study_id)}`,
+      })
+    }
+    crumbs.push({
+      label: current ? `${current.gene} × ${current.test_name}` : shortId(id, 18),
+    })
+    breadcrumbs.set(crumbs)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载研究会话失败'
   } finally {
@@ -147,7 +161,13 @@ async function load() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: '研究', to: '/research' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 </script>
 
 <template>

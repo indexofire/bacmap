@@ -8,6 +8,7 @@ import KeyValueEditor from '../components/KeyValueEditor.vue'
 import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import type {
   AuthStatus,
   LabResultRow,
@@ -18,6 +19,7 @@ import type {
 
 const route = useRoute()
 const router = useRouter()
+const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 
 const data = ref<SpecimenDetail | null>(null)
@@ -269,6 +271,10 @@ async function remove(force: boolean) {
 }
 
 onMounted(async () => {
+  breadcrumbs.set([
+    { label: '样本', to: '/specimens' },
+    { label: id },
+  ])
   try {
     auth.value = await api.authStatus()
   } catch {

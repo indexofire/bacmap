@@ -5,9 +5,11 @@ import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import type { ResearchClaim, ResearchCohort, ResearchPlan, ResearchStudy } from '../types'
 import { fmtTime, jsonText, shortId } from '../lib/format'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
 const id = String(route.params.id)
+const breadcrumbs = useBreadcrumbs()
 const study = ref<ResearchStudy | null>(null)
 const cohorts = ref<ResearchCohort[]>([])
 const plans = ref<ResearchPlan[]>([])
@@ -36,7 +38,13 @@ async function load() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: '研究', to: '/research' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 </script>
 
 <template>
@@ -49,7 +57,9 @@ onMounted(() => void load())
             返回研究
           </RouterLink>
         </div>
-        <h1 class="pagehead__title">研究</h1>
+        <h1 class="pagehead__title">
+          {{ study ? shortId(study.study_id, 18) : 'Study' }}
+        </h1>
         <p class="pagehead__sub">研究问题、队列、分析计划与断言的只读视图。</p>
       </div>
       <div class="pagehead__actions">
@@ -118,7 +128,11 @@ onMounted(() => void load())
                 <thead><tr><th>plan</th><th>status</th></tr></thead>
                 <tbody>
                   <tr v-for="p in plans" :key="p.plan_id">
-                    <td class="mono">{{ shortId(p.plan_id) }}</td>
+                    <td class="mono">
+                      <RouterLink class="link-cell" :to="`/plans/${encodeURIComponent(p.plan_id)}`">
+                        {{ shortId(p.plan_id) }}
+                      </RouterLink>
+                    </td>
                     <td><code>{{ p.status }}</code></td>
                   </tr>
                 </tbody>

@@ -8,6 +8,7 @@ import TaskProgressSteps from '../components/TaskProgressSteps.vue'
 import { api } from '../api'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useTheme } from '../composables/useTheme'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import type { AssemblyContigStats, GvixbLink, RunRow, SampleDetail } from '../types'
 import SpeciesName from '../components/SpeciesName.vue'
 import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
@@ -16,6 +17,7 @@ const MAX_GENE_CHIPS = 24
 
 const route = useRoute()
 const id = String(route.params.id)
+const breadcrumbs = useBreadcrumbs()
 const taskEvents = useTaskEvents()
 const data = ref<SampleDetail | null>(null)
 const latestRun = ref<RunRow | null>(null)
@@ -183,6 +185,10 @@ function openReport() {
 }
 
 onMounted(() => {
+  breadcrumbs.set([
+    { label: '测序数据', to: '/samples' },
+    { label: id },
+  ])
   void load()
   void taskEvents.ensureStream()
   void taskEvents.backfillSample(id)
@@ -196,7 +202,7 @@ onMounted(() => {
         <div class="inline-actions" style="margin-bottom: 8px">
           <RouterLink to="/samples" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
-            返回样本
+            返回测序数据
           </RouterLink>
         </div>
         <h1 class="pagehead__title inline-actions">

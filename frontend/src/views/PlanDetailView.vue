@@ -9,9 +9,11 @@ import type { PlanRecord, TaskEvent } from '../types'
 import { fmtTime, jsonText, shortId } from '../lib/format'
 import { planIntent } from '../lib/plans'
 import { useToast } from '../composables/useToast'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
 const toast = useToast()
+const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 const version = route.query.version ? Number(route.query.version) : undefined
 
@@ -248,6 +250,10 @@ async function rejectPlan() {
 }
 
 onMounted(async () => {
+  breadcrumbs.set([
+    { label: '计划', to: '/plans' },
+    { label: shortId(id, 18) },
+  ])
   try {
     const status = await api.authStatus()
     confirmer.value = status.username || status.operator || ''

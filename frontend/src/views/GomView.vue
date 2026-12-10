@@ -141,7 +141,7 @@ watch(type, () => {
               <SortableTh label="对象 ID" field="object_id" :active="sort" :order="order" hint="GOM 对象编号（悬停显示完整值）" @sort="changeSort('object_id')" />
               <SortableTh label="类型" field="object_type" :active="sort" :order="order" @sort="changeSort('object_type')" />
               <SortableTh label="版本" field="version" :active="sort" :order="order" @sort="changeSort('version')" />
-              <SortableTh label="菌株" field="strain_id" :active="sort" :order="order" hint="对象关联的菌株" @sort="changeSort('strain_id')" />
+              <SortableTh label="测序数据" field="strain_id" :active="sort" :order="order" hint="对象关联的测序数据" @sort="changeSort('strain_id')" />
               <th scope="col">载荷键</th>
               <SortableTh label="时间" field="created_at" :active="sort" :order="order" @sort="changeSort('created_at')" />
             </tr>
@@ -171,7 +171,7 @@ watch(type, () => {
                 </span>
               </td>
               <td data-label="版本"><span class="mono">v{{ obj.version }}</span></td>
-              <td data-label="菌株">{{ obj.strain_id || '—' }}</td>
+              <td data-label="测序数据">{{ obj.strain_id || '—' }}</td>
               <td data-label="载荷键">
                 <span
                   v-if="(obj.payload_keys ?? []).length"

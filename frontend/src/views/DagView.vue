@@ -7,10 +7,12 @@ import StatusBadge from '../components/StatusBadge.vue'
 import { ApiError, api } from '../api'
 import type { DagArtifactRow, DagNodeRow, DagView } from '../types'
 import { fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const toast = useToast()
+const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 
 const view = ref<DagView | null>(null)
@@ -163,7 +165,14 @@ const previewJson = computed(() => {
   return jsonText(preview.value.value)
 })
 
-onMounted(() => load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: '研究', to: '/research' },
+    { label: '研究 DAG' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 onBeforeUnmount(() => {
   if (timer) window.clearTimeout(timer)
 })

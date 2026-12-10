@@ -24,6 +24,11 @@ const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 
 const data = ref<IsolateDetail | null>(null)
+const species = computed(() => String(data.value?.isolate?.species ?? ''))
+const backTo = computed(() =>
+  species.value ? `/isolates/species/${encodeURIComponent(species.value)}` : '/isolates',
+)
+const backLabel = computed(() => (species.value ? '返回物种' : '返回菌株'))
 const loading = ref(true)
 const error = ref('')
 const deleting = ref(false)
@@ -75,12 +80,11 @@ async function load() {
   error.value = ''
   try {
     data.value = await api.getIsolate(id)
-    const species = String(data.value?.isolate?.species ?? '')
     const crumbs: Crumb[] = [{ label: '菌株', to: '/isolates' }]
-    if (species) {
+    if (species.value) {
       crumbs.push({
-        label: displaySpecies(species),
-        to: `/isolates/species/${encodeURIComponent(species)}`,
+        label: displaySpecies(species.value),
+        to: `/isolates/species/${encodeURIComponent(species.value)}`,
       })
     }
     crumbs.push({ label: id })
@@ -257,7 +261,7 @@ async function remove() {
   error.value = ''
   try {
     await api.deleteIsolate(id)
-    await router.push('/isolates')
+    await router.push(backTo.value)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '删除菌株失败'
   } finally {
@@ -280,9 +284,9 @@ onMounted(async () => {
     <div class="pagehead">
       <div>
         <div class="inline-actions" style="margin-bottom: 8px">
-          <RouterLink to="/isolates" class="btn btn--ghost btn--sm">
+          <RouterLink :to="backTo" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
-            返回菌株
+            {{ backLabel }}
           </RouterLink>
         </div>
         <h1 class="pagehead__title inline-actions">

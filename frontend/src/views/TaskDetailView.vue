@@ -12,10 +12,12 @@ import { failureReason } from '../lib/tasks'
 import { usePolling } from '../composables/usePolling'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useToast } from '../composables/useToast'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
 const toast = useToast()
 const taskEvents = useTaskEvents()
+const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 
 const task = ref<TaskRow | null>(null)
@@ -409,7 +411,13 @@ async function resumeTask() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: '任务', to: '/tasks' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 </script>
 
 <template>

@@ -16,8 +16,11 @@ export function activeCrumbs(path: string): Crumb[] {
 
 export function useBreadcrumbs() {
   const route = useRoute()
+  // 捕获组件挂载时的路径：异步加载在页面切换后才返回时，旧页面的 crumb
+  // 不会覆盖新页面（AppShell 只渲染与当前 path 完全匹配的 trail）。
+  const path = route.path
   function set(crumbs: Crumb[]) {
-    state.value = { path: route.path, crumbs }
+    state.value = { path, crumbs }
   }
   return { set }
 }

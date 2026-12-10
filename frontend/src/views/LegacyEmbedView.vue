@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import { appUrl } from '../lib/format'
+import { appUrl, shortId } from '../lib/format'
 import { useTheme } from '../composables/useTheme'
+import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 
 /**
  * 旧版 Jinja 工具页的控制台内嵌载体（v1.10.20）。
@@ -17,6 +18,7 @@ import { useTheme } from '../composables/useTheme'
  */
 const route = useRoute()
 const { resolved: resolvedTheme } = useTheme()
+const breadcrumbs = useBreadcrumbs()
 
 const title = computed(() => (route.meta.title as string) ?? '')
 const hint = computed(() => (route.meta.hint as string) ?? '')
@@ -29,6 +31,22 @@ const frameSrc = computed(() => {
   }
   return appUrl(path)
 })
+
+function setCrumbs() {
+  const crumbs: Crumb[] = [{ label: '研究', to: '/research' }]
+  const studyId = String(route.params.id ?? '')
+  if (studyId) {
+    crumbs.push({
+      label: shortId(studyId, 18),
+      to: `/research/studies/${encodeURIComponent(studyId)}`,
+    })
+  }
+  crumbs.push({ label: title.value })
+  breadcrumbs.set(crumbs)
+}
+
+onMounted(setCrumbs)
+watch(title, setCrumbs)
 </script>
 
 <template>

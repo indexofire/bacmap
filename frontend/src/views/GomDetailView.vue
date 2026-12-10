@@ -5,11 +5,13 @@ import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { GomObject, GvixbLink } from '../types'
-import { fmtTime, jsonText } from '../lib/format'
+import { fmtTime, jsonText, shortId } from '../lib/format'
 import { objectTypeMeta, payloadKeyMeta } from '../lib/gomPayload'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
 const id = String(route.params.id)
+const breadcrumbs = useBreadcrumbs()
 const version = route.query.version ? Number(route.query.version) : undefined
 const object = ref<GomObject | null>(null)
 const loading = ref(true)
@@ -268,7 +270,13 @@ async function load() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  breadcrumbs.set([
+    { label: 'GOM', to: '/gom' },
+    { label: shortId(id, 18) },
+  ])
+  void load()
+})
 </script>
 
 <template>
@@ -397,7 +405,7 @@ onMounted(() => void load())
                   <dd><code>{{ object.object_type }}</code></dd>
                 </div>
                 <div class="statuslist__row">
-                  <dt>菌株</dt>
+                  <dt>测序数据</dt>
                   <dd>
                     <RouterLink v-if="strainId" class="link-cell" :to="`/samples/${encodeURIComponent(strainId)}`">
                       {{ strainId }}
