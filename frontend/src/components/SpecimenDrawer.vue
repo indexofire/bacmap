@@ -25,7 +25,7 @@ const error = ref('')
 const message = ref('')
 const firstField = ref<HTMLInputElement>()
 
-const createForm = ref({ specimen_id: '', origin: '', note: '' })
+const createForm = ref({ specimen_id: '', origin: '', note: '', sample_type: '' })
 const assignForm = ref({ specimen_id: '', datasets: '' })
 const isolateQuery = ref('')
 const selected = ref<string[]>([])
@@ -59,7 +59,7 @@ function reset() {
   busy.value = false
   error.value = ''
   message.value = ''
-  createForm.value = { specimen_id: '', origin: '', note: '' }
+  createForm.value = { specimen_id: '', origin: '', note: '', sample_type: '' }
   assignForm.value = { specimen_id: '', datasets: '' }
   isolateQuery.value = ''
   selected.value = []
@@ -100,6 +100,12 @@ async function create() {
     if (props.canWrite) {
       const result = await api.createSpecimen(payload)
       requireSucceeded(await waitForTask(result.task_id))
+      // 类型是样本元数据（自由字段），创建后再写入，避免扩展 record 契约。
+      const sampleType = createForm.value.sample_type.trim()
+      if (sampleType) {
+        const meta = await api.saveSpecimenMetadata(specimenId, { sample_type: sampleType }, false)
+        requireSucceeded(await waitForTask(meta.task_id))
+      }
       message.value = `样本 ${specimenId} 已创建`
     } else if (props.canPropose) {
       await api.proposeWetlab({
@@ -112,7 +118,7 @@ async function create() {
     } else {
       throw new Error('当前角色无提交权限')
     }
-    createForm.value = { specimen_id: '', origin: '', note: '' }
+    createForm.value = { specimen_id: '', origin: '', note: '', sample_type: '' }
     emit('done')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '创建样本失败'
@@ -235,6 +241,19 @@ async function assign() {
                 v-model="createForm.origin"
                 class="input"
                 placeholder="hospital / food / environment…"
+                autocomplete="off"
+              />
+            </div>
+            <div class="field">
+              <label class="field__label" for="new-specimen-type">
+                类型
+                <span class="field__optional">可选：粪便 / 咽拭子 / 血清…</span>
+              </label>
+              <input
+                id="new-specimen-type"
+                v-model="createForm.sample_type"
+                class="input"
+                placeholder="stool / throat swab / serum…"
                 autocomplete="off"
               />
             </div>

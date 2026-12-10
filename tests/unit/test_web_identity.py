@@ -33,6 +33,10 @@ def _home(tmp_path: Path) -> Path:
     with IsolateService(db) as isolates:
         isolates.ensure("ISO-1", specimen_id="A03-SN-001")
         isolates.ensure("ISO-2")
+    from bacmap.store.specimen_metadata import SpecimenMetadataService
+
+    with SpecimenMetadataService(db) as metadata:
+        metadata.upsert("A03-SN-001", {"sample_type": "stool"})
     return home
 
 
@@ -43,6 +47,7 @@ def test_specimens_and_isolates_lists_and_details(tmp_path):
         items = client.get("/api/v1/specimens").json()["items"]
         assert items[0]["specimen_id"] == "A03-SN-001"
         assert items[0]["n_isolates"] == 1
+        assert items[0]["sample_type"] == "stool"
 
         detail = client.get("/api/v1/specimens/A03-SN-001").json()
         isolate = detail["isolates"][0]

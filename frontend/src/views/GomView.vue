@@ -8,7 +8,8 @@ import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import type { GomObject } from '../types'
-import { fmtTime, shortId } from '../lib/format'
+import { fmtTime } from '../lib/format'
+import { objectTypeMeta, payloadKeyMeta } from '../lib/gomPayload'
 
 const router = useRouter()
 type SortKey =
@@ -31,6 +32,24 @@ const error = ref('')
 const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
+
+// 长 ID 只显示首尾，完整值放在 title（悬停可见）与详情页的复制按钮里。
+function idHead(value: string): string {
+  return value.length > 20 ? value.slice(0, 10) : value
+}
+function idTail(value: string): string {
+  return value.length > 20 ? value.slice(-6) : ''
+}
+const MAX_KEYS = 4
+function visibleKeys(keys: string[] | undefined): string[] {
+  return (keys ?? []).slice(0, MAX_KEYS)
+}
+function hiddenKeys(keys: string[] | undefined): string[] {
+  return (keys ?? []).slice(MAX_KEYS)
+}
+function keysTitle(keys: string[] | undefined): string {
+  return (keys ?? []).map((key) => `${key} · ${payloadKeyMeta(key).label}`).join('\n')
+}
 
 function goRow(event: Event, path: string) {
   const target = event.target
@@ -119,7 +138,7 @@ watch(type, () => {
         <table class="table">
           <thead>
             <tr>
-              <SortableTh label="object_id" field="object_id" :active="sort" :order="order" hint="GOM 对象编号" @sort="changeSort('object_id')" />
+              <SortableTh label="对象 ID" field="object_id" :active="sort" :order="order" hint="GOM 对象编号（悬停显示完整值）" @sort="changeSort('object_id')" />
               <SortableTh label="类型" field="object_type" :active="sort" :order="order" @sort="changeSort('object_type')" />
               <SortableTh label="版本" field="version" :active="sort" :order="order" @sort="changeSort('version')" />
               <SortableTh label="菌株" field="strain_id" :active="sort" :order="order" hint="对象关联的菌株" @sort="changeSort('strain_id')" />
@@ -136,16 +155,43 @@ watch(type, () => {
               @click="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
               @keydown.enter="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
             >
-              <td data-label="object_id">
-                <RouterLink class="link-cell" :to="`/gom/${obj.object_id}?version=${obj.version}`">
-                  {{ shortId(obj.object_id, 18) }}
+              <td data-label="对象 ID">
+                <RouterLink
+                  class="gom-id"
+                  :to="`/gom/${obj.object_id}?version=${obj.version}`"
+                  :title="obj.object_id"
+                >
+                  {{ idHead(obj.object_id) }}<template v-if="idTail(obj.object_id)"><span class="gom-id__gap">…</span>{{ idTail(obj.object_id) }}</template>
                 </RouterLink>
               </td>
-              <td data-label="类型"><code>{{ obj.object_type }}</code></td>
+              <td data-label="类型">
+                <span class="gom-type" :title="obj.object_type">
+                  <Icon :name="objectTypeMeta(obj.object_type).icon" :size="12" />
+                  {{ objectTypeMeta(obj.object_type).label }}
+                </span>
+              </td>
               <td data-label="版本"><span class="mono">v{{ obj.version }}</span></td>
               <td data-label="菌株">{{ obj.strain_id || '—' }}</td>
               <td data-label="载荷键">
-                <span class="mono muted text-2xs">{{ (obj.payload_keys ?? []).join(', ') }}</span>
+                <span
+                  v-if="(obj.payload_keys ?? []).length"
+                  class="key-chips"
+                  :title="keysTitle(obj.payload_keys)"
+                >
+                  <span
+                    v-for="key in visibleKeys(obj.payload_keys)"
+                    :key="key"
+                    class="key-chip"
+                    :title="`${key} · ${payloadKeyMeta(key).label}`"
+                  >
+                    <Icon :name="payloadKeyMeta(key).icon" :size="11" />
+                    {{ payloadKeyMeta(key).label }}
+                  </span>
+                  <span v-if="hiddenKeys(obj.payload_keys).length" class="key-chip key-chip--more">
+                    +{{ hiddenKeys(obj.payload_keys).length }}
+                  </span>
+                </span>
+                <span v-else class="muted">—</span>
               </td>
               <td data-label="时间"><span class="mono muted">{{ fmtTime(obj.created_at) }}</span></td>
             </tr>
@@ -170,3 +216,65 @@ watch(type, () => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.gom-id {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+.gom-id:hover {
+  border-color: var(--accent-line);
+  color: var(--text-1);
+}
+
+.gom-id__gap {
+  padding: 0 2px;
+  color: var(--text-4);
+}
+
+.gom-type {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-faint);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+.key-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+.key-chip--more {
+  border-style: dashed;
+  color: var(--text-4);
+}
+</style>

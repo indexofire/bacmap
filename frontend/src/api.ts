@@ -612,6 +612,7 @@ export const api = {
     q = '',
     sort = 'isolate_id',
     order: 'asc' | 'desc' = 'asc',
+    species = '',
   ) => {
     const params = new URLSearchParams({
       offset: String(offset),
@@ -620,6 +621,7 @@ export const api = {
       order,
     })
     if (q) params.set('q', q)
+    if (species) params.set('species', species)
     return request<Page<IsolateRow>>(`/isolates?${params.toString()}`)
   },
   getIsolate: (id: string) => request<IsolateDetail>(`/isolates/${encodeURIComponent(id)}`),

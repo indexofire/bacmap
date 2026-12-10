@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
@@ -16,6 +15,7 @@ const router = useRouter()
 type SortKey =
   | 'specimen_id'
   | 'species'
+  | 'sample_type'
   | 'n_isolates'
   | 'n_results'
   | 'last_analysis'
@@ -110,13 +110,13 @@ function formatDate(value?: string): string {
   return Number.isNaN(date.getTime()) ? value.slice(0, 10) : date.toLocaleDateString('zh-CN')
 }
 
-// 本页全空的文本列自动隐藏（会话级）：物种/最近分析/备注。
+// 本页全空的文本列自动隐藏（会话级）：类型/最近分析/备注。
 const forcedShow = ref(false)
 
 const emptyColumnLabels = computed(() => {
   if (!rows.value.length) return [] as string[]
   const checks: Array<{ label: string; empty: boolean }> = [
-    { label: '物种', empty: rows.value.every((row) => !row.species) },
+    { label: '类型', empty: rows.value.every((row) => !row.sample_type) },
     { label: '最近分析', empty: rows.value.every((row) => !row.last_analysis) },
     { label: '备注', empty: rows.value.every((row) => !row.note) },
   ]
@@ -126,7 +126,7 @@ const emptyColumnLabels = computed(() => {
 const hiddenKeys = computed(() => {
   if (forcedShow.value || !rows.value.length) return new Set<string>()
   const out = new Set<string>()
-  if (rows.value.every((row) => !row.species)) out.add('species')
+  if (rows.value.every((row) => !row.sample_type)) out.add('sample_type')
   if (rows.value.every((row) => !row.last_analysis)) out.add('last')
   if (rows.value.every((row) => !row.note)) out.add('note')
   return out
@@ -155,10 +155,15 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="pagehead__title">样本</h1>
         <p class="pagehead__sub">
-          送检样本（specimen）；一份样本可分离出多个菌株，分析结果按菌株/测序数据归属。
+          送检样本（specimen）：样本来源与类型属于样本本身；一份样本可分离出多个菌株（也可暂时没有菌株），
+          分析结果按菌株/测序数据归属。
         </p>
       </div>
       <div class="pagehead__actions">
+        <RouterLink to="/imports" class="btn btn--ghost">
+          <Icon name="arrow-up-right" />
+          导入样本信息
+        </RouterLink>
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" />
           刷新
@@ -206,13 +211,13 @@ onBeforeUnmount(() => {
                 @sort="changeSort('specimen_id')"
               />
               <SortableTh
-                v-if="showCol('species')"
-                label="物种"
-                field="species"
+                v-if="showCol('sample_type')"
+                label="类型"
+                field="sample_type"
                 :active="sort"
                 :order="order"
-                hint="结果索引中的物种"
-                @sort="changeSort('species')"
+                hint="样本类型（粪便、咽拭子、血清…），来自样本元数据"
+                @sort="changeSort('sample_type')"
               />
               <SortableTh
                 label="菌株数"
@@ -240,7 +245,7 @@ onBeforeUnmount(() => {
                 @sort="changeSort('last_analysis')"
               />
               <SortableTh
-                label="来源"
+                label="样本来源"
                 field="origin"
                 :active="sort"
                 :order="order"
@@ -270,11 +275,11 @@ onBeforeUnmount(() => {
                   {{ row.specimen_id }}
                 </RouterLink>
               </td>
-              <td v-if="showCol('species')" data-label="物种"><SpeciesName :value="row.species" /></td>
+              <td v-if="showCol('sample_type')" data-label="类型">{{ row.sample_type || '—' }}</td>
               <td data-label="菌株数"><span class="mono">{{ row.n_isolates ?? 0 }}</span></td>
               <td data-label="结果数"><span class="mono">{{ row.n_results ?? 0 }}</span></td>
               <td v-if="showCol('last')" data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
-              <td data-label="来源">{{ row.origin || '—' }}</td>
+              <td data-label="样本来源">{{ row.origin || '—' }}</td>
               <td v-if="showCol('note')" data-label="备注" class="muted">{{ row.note || '—' }}</td>
             </tr>
           </tbody>

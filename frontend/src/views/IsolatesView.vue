@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -8,10 +8,15 @@ import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
+import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { displaySpecies } from '../lib/format'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
 import type { AuthStatus, IsolateRow } from '../types'
 
 const router = useRouter()
+const route = useRoute()
+const breadcrumbs = useBreadcrumbs()
+const species = computed(() => String(route.params.species ?? ''))
 type SortKey =
   | 'isolate_id'
   | 'specimen_id'
@@ -68,6 +73,7 @@ async function load() {
       query.value.trim(),
       sort.value,
       order.value,
+      species.value,
     )
     rows.value = page.items
     total.value = page.total
@@ -90,6 +96,21 @@ watch(query, () => {
     void load()
   }, 250)
 })
+
+// 同一路由切换物种时组件复用：重置分页并刷新。
+watch(species, () => {
+  offset.value = 0
+  query.value = ''
+  setCrumbs()
+  void load()
+})
+
+function setCrumbs() {
+  breadcrumbs.set([
+    { label: '菌株', to: '/isolates' },
+    { label: species.value ? displaySpecies(species.value) : '全部菌株' },
+  ])
+}
 
 function changePage(value: number) {
   offset.value = value
@@ -171,7 +192,7 @@ const hiddenKeys = computed(() => {
   if (forcedShow.value) return new Set<string>()
   const out = new Set<string>()
   if (!rows.value.length) return out
-  if (rows.value.every((row) => !row.species)) out.add('species')
+  if (species.value || rows.value.every((row) => !row.species)) out.add('species')
   if (rows.value.every((row) => !row.sts?.length)) out.add('st')
   if (rows.value.every((row) => !row.serotypes?.length)) out.add('serotype')
   if (rows.value.every((row) => !row.last_analysis)) out.add('last')
@@ -189,6 +210,7 @@ function formatDate(value?: string): string {
 }
 
 onMounted(async () => {
+  setCrumbs()
   try {
     auth.value = await api.authStatus()
   } catch {
@@ -205,8 +227,23 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
-        <h1 class="pagehead__title">菌株</h1>
-        <p class="pagehead__sub">菌株（isolate）实体、所属样本与结果摘要；点击编号查看详情。</p>
+        <div v-if="species" class="inline-actions" style="margin-bottom: 8px">
+          <RouterLink to="/isolates" class="btn btn--ghost btn--sm">
+            <Icon name="arrow-left" />
+            全部物种
+          </RouterLink>
+        </div>
+        <h1 class="pagehead__title inline-actions">
+          <SpeciesName v-if="species" :value="species" />
+          <span v-else>菌株</span>
+        </h1>
+        <p class="pagehead__sub">
+          {{
+            species
+              ? '该物种下的菌株；点击编号查看详情。'
+              : '菌株（isolate）实体、所属样本与结果摘要；点击编号查看详情。'
+          }}
+        </p>
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
@@ -351,7 +388,7 @@ onBeforeUnmount(() => {
 
       <EmptyState
         v-else-if="!query"
-        title="还没有菌株"
+        :title="species ? '该物种下还没有菌株' : '还没有菌株'"
         hint="登记分析数据或导入样本关联后，菌株会出现在这里。"
       />
       <EmptyState v-else title="没有匹配的菌株" hint="调整关键词或筛选条件。" />

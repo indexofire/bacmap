@@ -316,6 +316,7 @@ export interface SpecimenRow {
   n_isolates?: number
   owner_user_id?: string | null
   species?: string
+  sample_type?: string
   n_results?: number
   last_analysis?: string
   [key: string]: unknown

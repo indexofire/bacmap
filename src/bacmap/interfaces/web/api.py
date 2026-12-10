@@ -1257,6 +1257,7 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         limit: int = 500,
         offset: int = 0,
         q: str = "",
+        species: str = "",
         sort: str = "isolate_id",
         order: str = "asc",
     ) -> dict[str, Any]:
@@ -1269,10 +1270,13 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 offset,
                 query=q,
                 owner_user_id=owner,
+                species=species,
                 sort=sort,
                 order=order,
             ),
-            "total": count_isolates(engine.home, query=q, owner_user_id=owner),
+            "total": count_isolates(
+                engine.home, query=q, owner_user_id=owner, species=species
+            ),
             "offset": max(0, offset),
             "limit": _limit(limit, 2000),
         }

@@ -427,7 +427,7 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-if="row.prelim" class="muted"> · 初步</span>
               </td>
-              <td data-label="物种">
+              <td v-if="showCol('species')" data-label="物种">
                 <SpeciesName :value="row.verdict" />
               </td>
               <td v-if="showCol('genome_size')" data-label="基因组大小">

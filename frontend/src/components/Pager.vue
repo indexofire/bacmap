@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import Icon from './Icon.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -41,9 +40,8 @@ function changeLimit(event: Event) {
       共 <strong class="mono">{{ total }}</strong> 条
     </span>
     <div class="pager__controls">
-      <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page <= 1" title="第一页" @click="go(1)">
-        <Icon name="arrow-left" />
-        <Icon name="arrow-left" />
+      <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page <= 1" @click="go(1)">
+        第一页
       </button>
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page <= 1" @click="go(page - 1)">
         上一页
@@ -51,9 +49,8 @@ function changeLimit(event: Event) {
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page >= pages" @click="go(page + 1)">
         下一页
       </button>
-      <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page >= pages" title="最后一页" @click="go(pages)">
-        <Icon name="arrow-right" />
-        <Icon name="arrow-right" />
+      <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page >= pages" @click="go(pages)">
+        最后一页
       </button>
       <select class="select pager__size" :value="limit" aria-label="每页条数" :disabled="disabled" @change="changeLimit">
         <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} 条/页</option>

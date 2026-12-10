@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3 as _sqlite3
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -561,6 +562,7 @@ SPECIMEN_SORT_FIELDS = {
     "last_analysis": "last_analysis",
     "origin": "origin",
     "note": "note",
+    "sample_type": "sample_type",
 }
 
 ISOLATE_SORT_FIELDS = {
@@ -607,6 +609,37 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
     ids = [str(row.get("specimen_id")) for row in rows if row.get("specimen_id")]
     if not ids:
         return
+    # 样本类型是 specimen_metadata 的自由字段（湿实验导入的“样本类型”也落在这里），
+    # 只读连接，不在列表读路径上跑迁移。
+    db = _identity_db(home)
+    for row in rows:
+        row.setdefault("sample_type", "")
+    if db.is_file():
+        try:
+            con = _sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            try:
+                marks = ",".join("?" for _ in ids)
+                found = dict(
+                    con.execute(
+                        "SELECT specimen_id, data_json FROM specimen_metadata"  # noqa: S608
+                        f" WHERE specimen_id IN ({marks})",
+                        ids,
+                    ).fetchall()
+                )
+            finally:
+                con.close()
+            for row in rows:
+                raw = found.get(str(row.get("specimen_id")))
+                try:
+                    data = json.loads(raw) if raw else {}
+                except ValueError:
+                    data = {}
+                if isinstance(data, dict):
+                    row["sample_type"] = str(
+                        data.get("sample_type") or data.get("样本类型") or ""
+                    )
+        except _sqlite3.Error:
+            pass
     gom_db = Path(home) / "gom.sqlite"
     if not gom_db.is_file():
         return
@@ -624,22 +657,18 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
         row["last_analysis"] = data.get("last_analysis", "")
 
 
-def isolate_rows(
+def _enriched_isolates(
     home: Path | str,
-    limit: int = 500,
-    offset: int = 0,
     *,
     query: str = "",
     owner_user_id: str | None = None,
-    sort: str = "isolate_id",
-    order: str = "asc",
+    species: str = "",
 ) -> list[dict[str, Any]]:
-    """菌株列表（测序数据数量 + 结果索引中的物种/型别/最近分析）。"""
+    """全量菌株 + 测序数据数 + 结果索引 enrich，可选按物种过滤（物种来自 enrich）。"""
     db = _identity_db(home)
     if not db.is_file():
         return []
     from bacmap.store.isolates import IsolateService
-    from bacmap.store.ordering import sort_dicts
 
     libraries = _libraries_by_isolate(home)
     with IsolateService(db) as svc:
@@ -649,6 +678,29 @@ def isolate_rows(
     for row in rows:
         row["n_libraries"] = len(libraries.get(str(row.get("isolate_id")), []))
     _enrich_isolates(home, rows)
+    wanted = species.strip().lower()
+    if wanted:
+        rows = [row for row in rows if str(row.get("species", "")).lower() == wanted]
+    return rows
+
+
+def isolate_rows(
+    home: Path | str,
+    limit: int = 500,
+    offset: int = 0,
+    *,
+    query: str = "",
+    owner_user_id: str | None = None,
+    species: str = "",
+    sort: str = "isolate_id",
+    order: str = "asc",
+) -> list[dict[str, Any]]:
+    """菌株列表（测序数据数量 + 结果索引中的物种/型别/最近分析）。"""
+    from bacmap.store.ordering import sort_dicts
+
+    rows = _enriched_isolates(
+        home, query=query, owner_user_id=owner_user_id, species=species
+    )
     ordered = sort_dicts(
         rows, ISOLATE_SORT_FIELDS, sort, order, tiebreak="isolate_id", default="isolate_id"
     )
@@ -692,8 +744,18 @@ def count_specimens(
 
 
 def count_isolates(
-    home: Path | str, *, query: str = "", owner_user_id: str | None = None
+    home: Path | str,
+    *,
+    query: str = "",
+    owner_user_id: str | None = None,
+    species: str = "",
 ) -> int:
+    if species.strip():
+        return len(
+            _enriched_isolates(
+                home, query=query, owner_user_id=owner_user_id, species=species
+            )
+        )
     from bacmap.store.isolates import IsolateService
 
     db = _identity_db(home)

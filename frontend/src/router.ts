@@ -44,12 +44,8 @@ const router = createRouter({
       component: () => import('./views/ChatView.vue'),
       meta: { title: 'AI 助手' },
     },
-    {
-      path: '/species',
-      name: 'species',
-      component: () => import('./views/SpeciesView.vue'),
-      meta: { title: '物种' },
-    },
+    // 物种视图已并入「菌株」页（物种卡片 → 菌株列表）；旧链接重定向。
+    { path: '/species', redirect: '/isolates' },
     {
       path: '/admin/users',
       name: 'admin-users',
@@ -71,6 +67,12 @@ const router = createRouter({
     {
       path: '/isolates',
       name: 'isolates',
+      component: () => import('./views/IsolatesSpeciesView.vue'),
+      meta: { title: '菌株' },
+    },
+    {
+      path: '/isolates/species/:species',
+      name: 'isolate-species',
       component: () => import('./views/IsolatesView.vue'),
       meta: { title: '菌株' },
     },
@@ -200,7 +202,7 @@ const router = createRouter({
       path: '/imports',
       name: 'imports',
       component: () => import('./views/ImportView.vue'),
-      meta: { title: '湿实验导入' },
+      meta: { title: '数据导入' },
     },
     {
       path: '/records',

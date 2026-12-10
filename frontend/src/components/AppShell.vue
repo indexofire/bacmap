@@ -13,6 +13,7 @@ import { appUrl } from '../lib/format'
 import type { AgentEmbedLink, AuthStatus } from '../types'
 import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
+import { activeCrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
 const menuOpen = ref(false)
@@ -71,6 +72,10 @@ const pendingApprovals = ref(0)
 let pendingTimer: ReturnType<typeof setInterval> | undefined
 
 const title = computed(() => (route.meta.title as string | undefined) ?? '控制台')
+const crumbs = computed(() => {
+  const extra = activeCrumbs(route.path)
+  return extra.length ? extra : [{ label: title.value }]
+})
 
 const agentEmbeds = ref<AgentEmbedLink[]>([])
 const auth = ref<AuthStatus | null>(null)
@@ -101,11 +106,11 @@ const groups = computed(() => {
     workbench.push({ to: '/chat', label: 'AI 助手', icon: 'message-square' })
   }
   const evidence: NavItem[] = [
-    { to: '/species', label: '物种', icon: 'dna' },
+
     { to: '/specimens', label: '样本', icon: 'test-tube' },
     { to: '/isolates', label: '菌株', icon: 'circle-dot' },
     { to: '/samples', label: '测序数据', icon: 'activity' },
-    { to: '/imports', label: '湿实验导入', icon: 'upload' },
+    { to: '/imports', label: '数据导入', icon: 'upload' },
   ]
   if (isManager.value) {
     evidence.push(
@@ -335,8 +340,11 @@ async function logout() {
 
         <nav class="crumbs" aria-label="面包屑">
           <RouterLink to="/" class="muted">控制台</RouterLink>
-          <Icon name="chevron-right" :size="12" />
-          <span class="crumbs__now">{{ title }}</span>
+          <template v-for="(crumb, index) in crumbs" :key="index">
+            <Icon name="chevron-right" :size="12" />
+            <RouterLink v-if="crumb.to" :to="crumb.to" class="muted">{{ crumb.label }}</RouterLink>
+            <span v-else class="crumbs__now">{{ crumb.label }}</span>
+          </template>
         </nav>
 
         <button

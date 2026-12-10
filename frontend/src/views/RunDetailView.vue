@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import CopyButton from '../components/CopyButton.vue'
+import LongId from '../components/LongId.vue'
 import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
 import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
@@ -214,9 +214,10 @@ onMounted(() => void load())
             返回运行记录
           </RouterLink>
         </div>
-        <h1 class="pagehead__title">
-          {{ run ? shortId(run.run_id, 16) : '运行详情' }}
-        </h1>
+        <h1 class="pagehead__title">运行详情</h1>
+        <div v-if="run" class="run-id-row">
+          <LongId :value="run.run_id" :head="12" :tail="8" label="运行 ID" />
+        </div>
         <p class="pagehead__sub">不可变证据：工具版本、参考库、配置与输入指纹。</p>
       </div>
       <div class="pagehead__actions">
@@ -248,14 +249,11 @@ onMounted(() => void load())
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <div>
-                <div class="detail-head" style="margin: 0">
-                  <code class="detail-id">{{ run.run_id }}</code>
-                  <CopyButton :value="run.run_id" label="运行 ID" />
-                </div>
-                <p class="card__hint" style="margin-top: 4px">
+              <div class="run-head">
+                <LongId :value="run.run_id" :head="14" :tail="8" label="运行 ID" />
+                <span class="run-head__hint" :title="`${run.workflow || '—'} · ${fmtTime(run.started_at)}`">
                   {{ run.workflow || '—' }} · {{ fmtTime(run.started_at) }}
-                </p>
+                </span>
               </div>
             </div>
             <div class="card__body">
@@ -496,3 +494,28 @@ onMounted(() => void load())
     </template>
   </div>
 </template>
+
+<style scoped>
+.run-id-row {
+  margin-top: 6px;
+}
+
+/* 胶囊 + 复制在左，工作流/时间在右：保持一行，避免撑高卡片头。 */
+.run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.run-head__hint {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

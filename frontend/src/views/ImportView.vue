@@ -31,6 +31,27 @@ const message = ref('')
 const file = ref<File | null>(null)
 const dragOver = ref(false)
 
+// 模板：带示例行的 CSV（UTF-8 BOM，Excel 直接可读）。用户按示例改编号即可。
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value
+}
+function csvHref(rows: string[][]): string {
+  const text = `\ufeff${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}`
+  return `data:text/csv;charset=utf-8,${encodeURIComponent(text)}`
+}
+const SPECIMEN_TEMPLATE = [
+  ['样本编号', '样本类型', '样本来源', '患者姓名', '患者年龄', '患者性别', '采集日期', '备注'],
+  ['A03-SN-001', '粪便', '病人', '张三', '45', '女', '2026-10-01', '示例行：改成真实样本编号'],
+  ['A03-SN-002', '血清', '健康人', '李四', '30', '男', '2026-10-02', '示例行：不需要可删除'],
+]
+const ISOLATE_TEMPLATE = [
+  ['菌株编号', '分离日期', '省份', '城市', '区县', '机构', '样本来源', '样本类型', '患者姓名', '患者年龄', '患者性别', '送检单位', '采集日期', '备注'],
+  ['26VPA0001', '2026-10-12', '广东', '深圳', '南山区', '市CDC', '病人', '粪便', '王五', '50', '男', '深圳市疾控中心', '2026-10-10', '示例行：改成真实菌株编号'],
+  ['26VPA0002', '2026-10-13', '广东', '广州', '天河区', '省CDC', '食品', '食品', '赵六', '', '', '广东省疾控中心', '2026-10-11', '示例行：不需要可删除'],
+]
+const specimenTemplateHref = csvHref(SPECIMEN_TEMPLATE)
+const isolateTemplateHref = csvHref(ISOLATE_TEMPLATE)
+
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 function acceptFile(next: File | null | undefined) {
@@ -254,12 +275,20 @@ onMounted(async () => {
   <div>
     <div class="pagehead">
       <div>
-        <h1 class="pagehead__title">湿实验导入</h1>
+        <h1 class="pagehead__title">数据导入</h1>
         <p class="pagehead__sub">
           上传 XLSX/CSV/TSV 生成导入提案；用户只能看自己的提案，analyst/admin 审核后才会写入。
         </p>
       </div>
       <div class="pagehead__actions">
+        <a class="btn btn--ghost" :href="specimenTemplateHref" download="specimen_import_template.csv">
+          <Icon name="download" />
+          样本模板
+        </a>
+        <a class="btn btn--ghost" :href="isolateTemplateHref" download="isolate_import_template.csv">
+          <Icon name="download" />
+          菌株模板
+        </a>
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" />
           刷新

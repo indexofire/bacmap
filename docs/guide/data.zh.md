@@ -183,7 +183,7 @@ bacmap record import wetlab.xlsx --dry-run
 bacmap record import wetlab.xlsx
 ```
 
-控制台 **湿实验导入** 页也支持上传：`user` 上传后生成 `pending_review` 提案，
+控制台 **数据导入** 页也支持上传：`user` 上传后生成 `pending_review` 提案，
 `analyst`/`admin` 审核通过才提交 record 任务；提交人不能审核自己的提案
 （admin 可显式强制）。上传文件只在本机 `imports/<job_id>/` 保存。
 

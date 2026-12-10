@@ -55,6 +55,12 @@ const canEdit = computed(() => canWrite.value || canPropose.value)
 const specimen = computed(() => data.value?.specimen ?? null)
 const isolates = computed(() => data.value?.isolates ?? [])
 const hasIsolates = computed(() => isolates.value.length > 0)
+const sampleType = computed(() => {
+  const meta = data.value?.metadata
+  if (!meta || typeof meta !== 'object') return ''
+  const record = meta as Record<string, unknown>
+  return String(record.sample_type ?? record['样本类型'] ?? '')
+})
 
 function libraryMeta(lib: LibraryRow): string {
   const meta = lib.metadata
@@ -327,7 +333,8 @@ onMounted(async () => {
             <div class="card__body">
               <dl class="statuslist">
                 <div class="statuslist__row"><dt>样本编号</dt><dd class="mono">{{ specimen.specimen_id }}</dd></div>
-                <div class="statuslist__row"><dt>来源</dt><dd>{{ specimen.origin || '—' }}</dd></div>
+                <div class="statuslist__row"><dt>样本来源</dt><dd>{{ specimen.origin || '—' }}</dd></div>
+                <div class="statuslist__row"><dt>类型</dt><dd>{{ sampleType || '—' }}</dd></div>
                 <div class="statuslist__row"><dt>菌株数</dt><dd class="mono">{{ isolates.length }}</dd></div>
                 <div v-if="specimen.note" class="statuslist__row"><dt>备注</dt><dd class="muted">{{ specimen.note }}</dd></div>
               </dl>

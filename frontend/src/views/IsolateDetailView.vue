@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import KeyValueEditor from '../components/KeyValueEditor.vue'
 import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { displaySpecies } from '../lib/format'
 import { METADATA_FIELDS, metadataLabel } from '../lib/metadata'
 import type {
   AuthStatus,
@@ -18,6 +20,7 @@ import type {
 
 const route = useRoute()
 const router = useRouter()
+const breadcrumbs = useBreadcrumbs()
 const id = String(route.params.id)
 
 const data = ref<IsolateDetail | null>(null)
@@ -72,6 +75,16 @@ async function load() {
   error.value = ''
   try {
     data.value = await api.getIsolate(id)
+    const species = String(data.value?.isolate?.species ?? '')
+    const crumbs: Crumb[] = [{ label: '菌株', to: '/isolates' }]
+    if (species) {
+      crumbs.push({
+        label: displaySpecies(species),
+        to: `/isolates/species/${encodeURIComponent(species)}`,
+      })
+    }
+    crumbs.push({ label: id })
+    breadcrumbs.set(crumbs)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载菌株详情失败'
   } finally {
