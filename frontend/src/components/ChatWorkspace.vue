@@ -29,6 +29,8 @@ const attachments = ref<ChatAttachmentUpload[]>([])
 const attachInput = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+let creatingSession = false
+let uploadGeneration = 0
 // 抽屉被拖窄（或窄屏）时，会话/后端两个下拉挤不下：收进「…」弹层
 const root = ref<HTMLElement | null>(null)
 const narrow = ref(false)
@@ -123,6 +125,21 @@ watch(
 
 watch(
   () => chat.activeSessionId.value,
+  (nextId, previousId) => {
+    // 首次上传/发送时 ensureSession 会从「新对话」创建会话；这不是用户切换会话，
+    // 保留输入与附件。其余会话变化（侧栏切换/新对话）清空组件本地草稿。
+    if (!(creatingSession && !previousId && nextId)) {
+      input.value = ''
+      attachments.value = []
+      uploadGeneration += 1
+      uploading.value = false
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => chat.activeSessionId.value,
   async () => {
     await nextTick()
     const el = feed.value
@@ -131,9 +148,19 @@ watch(
   },
 )
 
+async function ensureComposerSession(): Promise<string | null> {
+  if (chat.activeSessionId.value) return chat.activeSessionId.value
+  creatingSession = true
+  try {
+    return await chat.ensureSession()
+  } finally {
+    creatingSession = false
+  }
+}
+
 function submit() {
   const text = input.value
-  if ((!text.trim() && !attachments.value.length) || chat.streaming.value) return
+  if ((!text.trim() && !attachments.value.length) || chat.streaming.value || uploading.value) return
   const files = attachments.value
   input.value = ''
   attachments.value = []
@@ -159,15 +186,20 @@ async function onAttachment(event: Event) {
   }
   uploading.value = true
   chat.error.value = ''
+  const generation = uploadGeneration
   try {
-    const sessionId = await chat.ensureSession()
-    if (!sessionId) return
+    const sessionId = await ensureComposerSession()
+    if (!sessionId || generation !== uploadGeneration) return
+    if (chat.activeSessionId.value !== sessionId) return
     const uploaded = await api.uploadChatAttachment(sessionId, file)
+    if (generation !== uploadGeneration || chat.activeSessionId.value !== sessionId) return
     attachments.value.push(uploaded)
   } catch (err) {
-    chat.error.value = err instanceof Error ? err.message : '附件上传失败'
+    if (generation === uploadGeneration) {
+      chat.error.value = err instanceof Error ? err.message : '附件上传失败'
+    }
   } finally {
-    uploading.value = false
+    if (generation === uploadGeneration) uploading.value = false
   }
 }
 

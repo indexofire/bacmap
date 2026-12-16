@@ -204,9 +204,22 @@ class TestCgmlstTracebackRegistration:
         # v1.4.5 去 vpa_serotype；v1.4.7 去 validate_taxonomy/species_compare/db_setup/db_status
         # v1.4.12 加 bio_inspect_dataset（沙箱数据集登记查看）
         # 加 bio_describe_schema（D0 schema 快照，2026-12）
-        assert len(_TOOL_REGISTRY) == 28
+        # v1.10.91 去 bio_add_metadata/bio_add_lab_result（无可达的单一写入口）
+        assert len(_TOOL_REGISTRY) == 26
 
     def test_schema_has_required_sample_id(self):
         schema = next(s for n, s, _ in _TOOL_REGISTRY if n == "bio_cgmlst")
         assert schema["parameters"]["required"] == ["sample_id"]
         assert "sample_id" in schema["parameters"]["properties"]
+
+    def test_traversal_sample_id_is_rejected(self, monkeypatch):
+        called: list[str] = []
+
+        def _load(sample_id: str):
+            called.append(sample_id)
+            return {}
+
+        monkeypatch.setattr(tools_services, "_load_cgmlst_profile_payload", _load)
+        r = _parse(tools.cgmlst_traceback({"sample_id": "../../etc/passwd"}))
+        assert "invalid sample_id" in r["error"]
+        assert called == []

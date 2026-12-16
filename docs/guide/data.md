@@ -192,7 +192,7 @@ bacmap record import wetlab.xlsx
 ```
 
 The console **Wet-lab import** page also accepts uploads: a `user` creates a
-`pending_review` proposal, and an `analyst`/`admin` must approve it before a record
+`pending_review` proposal, and an `analyst`/`researcher`/`admin` must approve it before a record
 task is submitted. Submitters cannot approve their own proposal (an admin may force
 self-approval). Uploaded files stay locally under `imports/<job_id>/`.
 
@@ -202,7 +202,7 @@ cannot self-approve; approval rechecks that the target did not change meanwhile,
 targets are claimed for the submitter after approval. Use `bacmap imports list|prune` to
 review or expire local upload/proposal artifacts.
 
-Specimen and isolate detail pages now manage wet-lab data directly (analyst/admin only;
+Specimen and isolate detail pages now manage wet-lab data directly (analyst/researcher/admin only;
 writes still go through `record` tasks): edit or clear specimen/isolate fields, edit or
 delete library metadata, add/update/delete isolate or specimen lab results, and link
 isolates/datasets to a specimen. Saving waits for the record task and refreshes the page;

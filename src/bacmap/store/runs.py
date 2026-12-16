@@ -435,15 +435,20 @@ _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 def _task_state(home: Path, task_id: str) -> str | None:
     db = home / "tasks.sqlite"
-    if not db.is_file():
+    if not db.exists():
         return None
     try:
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as exc:
+        # "没有任务行" 与 "任务库读不出来" 必须区分：后者不能当作 inactive
+        # 放行删除正在运行的产物（fail closed）。
+        raise ValueError(
+            f"cannot read task state for {task_id} from {db}: {exc};"
+            " refusing to purge artifacts"
+        ) from exc
     return str(row[0]) if row else None
 
 
@@ -479,6 +484,59 @@ def _purged_at(db_path: Path, run_id: str) -> str | None:
             (run_id,),
         ).fetchone()
     return str(row[0]) if row else None
+
+
+def _purge_quarantined(
+    *,
+    home: Path,
+    run_dir: Path,
+    db_path: Path,
+    run_id: str,
+    task_id: str,
+    actor: str,
+    files: int,
+    size: int,
+    note: str,
+) -> None:
+    """原子移出可见路径 → 复核别名 → 先写审计 → 再删物理文件。"""
+    quarantine = run_dir.with_name(f".{run_dir.name}.purging-{uuid4().hex}")
+    run_dir.rename(quarantine)
+    restored = False
+    try:
+        late_links = _latest_alias_names(home, run_dir)
+        if late_links:
+            quarantine.rename(run_dir)
+            restored = True
+            preview = ", ".join(late_links[:5])
+            if len(late_links) > 5:
+                preview += f", … (+{len(late_links) - 5} more)"
+            raise ValueError(
+                f"run is the latest result for {len(late_links)} sample(s)"
+                f" ({preview}); run a newer analysis before purging artifacts"
+            )
+        # 审计记录先于物理删除落库：审计写入失败时产物原样恢复、绝无无记录删除。
+        migrate(db_path, RUNS_MIGRATIONS)
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO run_artifact_purges"
+                " (purge_id, run_id, task_id, purged_at, actor, files, bytes, note)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    uuid4().hex,
+                    run_id,
+                    task_id,
+                    datetime.now(UTC).isoformat(),
+                    actor,
+                    files,
+                    size,
+                    note,
+                ),
+            )
+        shutil.rmtree(quarantine)
+    except BaseException:
+        if not restored and quarantine.exists() and not run_dir.exists():
+            quarantine.rename(run_dir)
+        raise
 
 
 def purge_run_artifacts(
@@ -564,24 +622,17 @@ def purge_run_artifacts(
     if dry_run:
         return result
 
-    shutil.rmtree(run_dir)
-    migrate(db_path, RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute(
-            "INSERT INTO run_artifact_purges"
-            " (purge_id, run_id, task_id, purged_at, actor, files, bytes, note)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (
-                uuid4().hex,
-                run_id,
-                task_id,
-                datetime.now(UTC).isoformat(),
-                actor,
-                files,
-                size,
-                note,
-            ),
-        )
+    _purge_quarantined(
+        home=home,
+        run_dir=run_dir,
+        db_path=db_path,
+        run_id=run_id,
+        task_id=task_id,
+        actor=actor,
+        files=files,
+        size=size,
+        note=note,
+    )
     result["purged"] = True
     return result
 
@@ -596,6 +647,25 @@ def read_run(run_id: str, db_path: Path) -> AnalysisRun | None:
         ).fetchone()
     if row is None:
         return None
+    return _row_to_run(row)
+
+
+def read_run_by_task(task_id: str, db_path: Path) -> AnalysisRun | None:
+    """按 task_id 读回运行记录（研究热点增量匹配用；一次任务通常一条）。"""
+    if not task_id or not Path(db_path).is_file():
+        return None
+    migrate(Path(db_path), RUNS_MIGRATIONS)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM analysis_runs WHERE task_id = ?"
+            " ORDER BY started_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    return _row_to_run(row) if row is not None else None
+
+
+def _row_to_run(row: sqlite3.Row) -> AnalysisRun:
     return AnalysisRun(
         run_id=row["run_id"],
         task_id=row["task_id"],

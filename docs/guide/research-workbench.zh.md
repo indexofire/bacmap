@@ -81,6 +81,7 @@ blockers；`ready=true` 仍需人工评审。
 
 运行 `bacmap start web` 后打开 **研究 / Research**。Web 是主要的结果查看界面：
 
+0. 右侧「新建研究项目」填写研究问题、病原范围与数据级别，创建 Study；创建后进入项目页（也可用 `bacmap research study create`）；
 1. 从下拉框选择 run（没有 run 时才手填 `run_id`）；
 2. 填基因/表型、选择治理 Profile，可选关联 Study/Cohort/Plan，并填写研究说明；
 3. session 页显示 2×2 表、诊断、标准图与自定义图、`FigureSpec`、自定义图 provenance
@@ -104,6 +105,264 @@ blockers；`ready=true` 仍需人工评审。
 
 自然语言研究指令由外部 agent 经 MCP 处理（Pi/Hermes/DSH）；agent 可读取研究对象并提议
 下一步，写入目前仍在 Web/CLI/API。Web 保持为人工审核与结果查看界面。
+
+### 研究项目与会话的关系
+
+- **Study（研究项目）**：研究问题与治理边界（病原范围、数据级别、状态）；一个项目可以有
+  0 个或多个会话、队列、计划和断言。
+- **Cohort（队列）**：锁定参与研究的 run/样本集合，必须冻结后才能建计划。
+- **AnalysisPlan（分析计划）**：绑定冻结队列与分析规格，冻结后带确定性哈希。
+- **Research session（研究会话）**：一个具体的执行草案——从某个 run、基因与表型生成
+  2×2 统计、图、报告和论文骨架；创建时选择「关联 Study」即可归入项目。
+- **Claim（断言）**：研究结论，需证据等级与人工审核。
+
+因此：创建 Study 后**不是必须立刻创建会话**；如果只是先登记研究问题，可以保持空项目。
+要做具体的 AMR 关联分析时，再从研究页「新建研究会话」选择 run/基因/表型并关联该项目。
+若目标是发表级流程，建议按 Study → Cohort（冻结）→ Plan（冻结）→ Session → Experiment →
+Claim → publication-readiness 的顺序推进。
+
+## 通用关联会话
+
+研究页「新建研究会话」有两种模式：
+
+- **快速单基因**：保留 P1 的单 run × 单基因 × 单表型快照；
+- **通用关联**：选择 Cohort（成员可跨多个 run），填写一个或多个暴露变量与结局表型，
+  生成多组 2×2 结果并做 Benjamini–Hochberg 校正。
+
+暴露变量支持：
+
+| kind | 含义 | 示例 |
+|---|---|---|
+| `gene` | AMR/毒力基因存在性 | `blaKPC-33` |
+| `plasmid` | PlasmidFinder 复制子存在性 | `IncF` |
+| `serotype` | 菌株索引中的血清型 | `O3:K6` |
+| `mlst_st` | MLST ST | `ST11` |
+| `species` | 物种 | `Klebsiella_pneumoniae` |
+| `metadata` | 湿实验元数据字段的取值 | `sample_source=clinical` |
+
+结局目前是 `lab_results` 中的二分类药敏检测；一个会话可以填多个检测。CLI 示例：
+
+```bash
+bacmap research create \
+  --analysis-type association \
+  --cohort <cohort_id> \
+  --spec '{
+    "cohort_id":"<cohort_id>",
+    "exposures":[{"kind":"gene","name":"blaKPC-33"},
+                 {"kind":"metadata","name":"sample_source","value":"clinical"}],
+    "outcomes":[{"test_name":"meropenem"},{"test_name":"ciprofloxacin"}],
+    "multiple_testing":"bh"
+  }'
+```
+
+通用会话的产物是 `report.md` 与 `manuscript.md`，结果表在会话页直接展示；不再强制生成
+单基因标准图。当前仍不做谱系/混杂校正，这类多变量分析应使用研究页的高级 stats/advstats
+或后续的 DAG 算子。
+
+## 研究待办中心（v1.10.90）
+
+`/console/research/worklist` 汇总研究者的待办：
+
+- proposed/supported Claim（待证据审核）；
+- draft AnalysisPlan（待编辑/冻结）；
+- 有未读命中的热点（按用户）；
+- 待审核的导入提案；
+- 等待审批的任务。
+
+`GET /api/v1/research/worklist` 返回同样的数据与计数；按登录主体过滤，只列出其可处理的项。
+
+## 研究热点与查询器（v1.10.75）
+
+研究热点是一个持续关注的研究问题，下面挂 1–N 个**查询器**。`researcher`（与 `admin`）
+可以创建热点、执行挖掘；`analyst` 可以查看研究数据，但不能创建热点或把命中提升为 Study。
+
+- Web：`/console/research/hotspots`（研究页也有「研究热点」标签）。
+- 查询器是**受控 DSL**：字段来自固定 registry（物种/ST/血清型、耐药基因、质粒、
+  湿实验元数据、化验结果、组装指标）；AI 只把自然语言翻译成 DSL，不生成 SQL、
+  不执行任意代码。
+- 创建查询器时对历史数据做一次回填。之后 Web 守护进程监听 `task.state` 的
+  `succeeded` 事件：`analyze`/`reanalyze` 只重新求值该 run 内的菌株，`record`
+  重新求值受影响的菌株/样本。命中按“查询器版本 + 菌株 + run”去重，并以未读数提示。
+  未读状态**按用户隔离**（`research_match_reads`）；API 返回的 `seen_at` 是当前用户的
+  阅读时间，旧版全局 `seen_at` 视为已读。一个 researcher 标记已读不会影响另一个人的未读数。
+
+```json
+{
+  "all": [
+    {"field": "amr_gene", "op": "contains_any", "value": ["blaNDM", "blaKPC"]},
+    {"field": "province", "op": "in", "value": ["广东", "广西"]},
+    {"field": "collection_date", "op": "gte", "value": "2025-01-01"},
+    {"field": "lab_interpretation", "op": "eq", "value": "R"}
+  ]
+}
+```
+
+`contains_any` / `contains_all` / `contains_none` 对基因/质粒列表做子串匹配；
+文本/日期/数字支持 `eq`、`ne`、`in`、`gte`、`lte`、`contains`。`all` 内为 AND，
+`any` 内为 OR，两组之间再取 AND。
+
+「提升为 Study」会用当前命中集创建 Study + Cohort，并生成一份**分析计划草案**：
+队列自动冻结，暴露变量取富集靠前的耐药基因，结局取命中集中同时有 R/S 的化验项目；
+请先复核/编辑再冻结；Study 页可直接编辑草案 JSON，冻结后不可变。`create_plan=false`
+（CLI `--no-plan`）可跳过计划草案。API：
+
+```
+GET/POST /api/v1/research/hotspots
+GET      /api/v1/research/hotspots/fields
+POST     /api/v1/research/hotspots/preview
+POST     /api/v1/research/hotspots/translate
+GET      /api/v1/research/hotspots/{id}
+POST     /api/v1/research/hotspots/{id}/queryers
+POST     /api/v1/research/hotspots/{id}/scan
+POST     /api/v1/research/hotspots/{id}/promote
+POST     /api/v1/research/queryers/{id}/scan
+```
+
+第一版只做确定性本地求值：不允许任意 SQL、脚本或自动生成 Claim；
+文献检索与基因多态性工作流留到后续版本。
+
+### 挖掘概览（v1.10.76）
+
+`GET /api/v1/research/hotspots/{id}/mining`（以及 `bacmap research hotspot mining`）把当前
+命中集整理为描述性概览：
+
+- 物种、MLST ST、省份、样本来源、采集月份分布；
+- 化验项目的 R/S/I 计数（用于生成计划草案的二分类结局）；
+- 命中集 vs 背景集（`all` 全库或 `same_species` 同物种）的耐药基因频率；
+- 对至少命中 `min_matches` 次的基因给出 OR、95% CI、Fisher p、BH q 与相对背景的 lift；
+- 命中集内共现的基因对（描述性，不做组合显著性）；
+- 背景为空、索引缺失或背景被截断时给出警告。
+
+```bash
+bacmap research hotspot create --title "碳青霉烯耐药" --question "是否出现新的 NDM/KPC 组合？"
+bacmap research queryer add <hotspot_id> --name "NDM" \
+  --dsl '{"all":[{"field":"amr_gene","op":"contains_any","value":["blaNDM"]}]}'
+bacmap research hotspot mining <hotspot_id> --background same_species --json
+bacmap research hotspot promote <hotspot_id>
+```
+
+输出只是筛选性概览：不创建 Claim、不改变证据等级、不建立因果；候选应在独立数据上确认。
+
+### 研究热点报告（v1.10.77）
+
+热点可以把当前命中集生成可复现的 Markdown 报告：
+
+```bash
+bacmap research hotspot report <hotspot_id> --background same_species --out hotspot.md
+bacmap research hotspot reports <hotspot_id>
+```
+
+`POST /api/v1/research/hotspots/{id}/report` 渲染报告，写入
+`$BACMAP_HOME/research/hotspots/<hotspot_id>/reports/<report_id>.md`（0600），并在
+`research_hotspot_reports` 记录 SHA256、背景模式、查询器过滤与生成者。
+`GET /api/v1/research/hotspots/{id}/report.md` 返回最新报告（也可指定 `report_id`）。
+
+报告包含热点元数据、查询器范围、方法、基因富集、分布、时间趋势、共现基因对、
+最多 500 条命中菌株以及限制/警告；刻意不写入患者姓名、电话等身份字段。它是筛选性
+产物，不是论文、不是临床结论，也不替代人工复核。
+
+### 从报告创建 Claim 草案（v1.10.81）
+
+研究者可以把热点报告转成 **Claim 草案**（绝不自动成立）：
+
+- Claim 的证据记录 report_id + SHA256，并写入 `SUPPORTED_BY` / `DERIVED_FROM` 证据边；
+- 进入 Study 的 `proposed` 队列，等待人工审核；
+- 表述、Claim 类型（observation/association/…）与证据等级（默认 E0）可编辑；
+  没有报告时会自动生成。
+
+```bash
+bacmap research hotspot claim <hotspot_id> --study <study_id> \
+  --wording "观察到 NDM 富集" --level E1
+```
+
+Claim 审核门不变：必须由人 support/challenge/reject/approve。
+
+### 本地文献库与引用锁定（v1.10.86）
+
+Claim 引用由本地文献库支撑（只存元数据，不抓取全文）：
+
+```bash
+bacmap research reference add --title "NDM 监测" --doi 10.1000/x   --authors "Zhang et al." --journal "JCM" --year 2025
+bacmap research reference ls --q NDM
+bacmap research reference link <claim_id> <reference_id> --role supporting
+bacmap research reference for-claim <claim_id>
+```
+
+- 文献按 DOI/PMID 去重。
+- Claim 引用角色：`supporting/contrasting/method/background`。
+- Claim 进入 `approved_for_export` 后引用**锁定**（增删返回 409）。
+- Claim 证据导出与投稿包只列已登记文献。
+- Claim 证据页可检索/登记/绑定/解绑文献，并显示锁定状态。
+
+文献可格式化为 Vancouver/APA 文本，或导出 BibTeX/RIS/Markdown：
+
+```bash
+bacmap research reference export --claim <claim_id> --format bibtex --out refs.bib
+bacmap research reference export --format ris --q NDM
+```
+
+Claim 证据导出会为已绑定文献增加 Vancouver 引用列表；控制台 Claim 证据页可直接导出。
+BibTeX key 是确定性的（作者+年份+标题词），重复 key 依次加 `a`、`b` 后缀。
+
+### 文献库页面与 BibTeX/RIS 导入（v1.10.88）
+
+`/console/research/references` 是独立本地文献库页面（检索、手工登记、批量导入、导出）。
+BibTeX/RIS 在本地解析（不联网），按 DOI/PMID 去重，上限 2 MB / 1000 条；缺标题条目记入
+错误但不阻断其余条目。
+
+可选在线元数据查询**默认关闭**。设置 `BACMAP_LITERATURE_ONLINE=1` 后才允许向
+Crossref / NCBI E-utilities / Europe PMC 查询 DOI/PMID。出网载荷只有标识符（D0/D1），
+不发送菌株、样本、化验或患者数据；标识符在写 URL 前严格校验，上游失败返回 `502`。
+控制台通过 `/api/v1/capabilities` 的 `literature_online` 标志禁用/启用该表单；未开启时显示开启提示。
+
+
+```bash
+bacmap research reference import refs.bib --format bibtex
+bacmap research reference import refs.ris --format ris
+```
+
+
+
+
+### 从研究会话创建 Claim 草案（v1.10.82）
+
+关联到 Study 的会话也可以生成 Claim 草案，包含通用多暴露会话（不再只支持 P1 单基因
+路径）。证据记录 session_id、run_ids、分析类型与完整关联结果；Claim 进入同一
+`proposed` 队列。
+
+```bash
+bacmap research claim from-session <session_id> --wording "NDM 与美罗培南耐药相关"
+```
+
+Study 页的 Claim 证据列会链接回产生它的热点报告、研究会话或运行记录。
+
+### Claim 证据审核页（v1.10.83）
+
+在 Study 页点击 Claim ID 会打开独立证据页：
+
+- 报告证据：report id/SHA256/背景模式、KPI、Top 基因富集与下载链接；
+- 会话证据：会话链接、数据范围与关联结果表；
+- 证据边（`SUPPORTED_BY`、`DERIVED_FROM` 等）与 Claim 账本；
+- 人工审核表单（support/challenge/reject/approve + 意见）。
+
+```bash
+bacmap research claim show <claim_id> [--json]
+```
+
+证据页可导出 Markdown 快照（`claim export`），包含 Claim、报告证据、会话结果表、
+证据边与账本。导出文件写入 `$BACMAP_HOME/research/claims/<claim_id>/exports/`（0600），
+记录 SHA256 与历史，便于归档或作为投稿附件。
+
+```bash
+bacmap research claim export <claim_id> --out claim-evidence.md
+bacmap research claim exports <claim_id>
+```
+
+
+
+
+
+
 
 ## 5. JSON API
 
@@ -166,9 +425,12 @@ GOM/化验库复现。P2 核心对象（Study → Cohort → AnalysisPlan → Cl
 - `GET /api/v1/research/benchmarks/osf-cohort`（L2 队列/表型摘要）
 - `GET /api/v1/research/benchmarks/verify?dataset=...`（SHA-256 + 行数校验）
 
-Cohort 必须先冻结才能建计划；计划带确定性哈希；Claim 记录类型、证据等级与审核状态。
-Claim 审核有最低等级/措辞门（association E2、transmission E3+时间/流调、causal E3+设计、
-mechanism E4+功能证据）。Web `/research/studies/{id}` 页面列出该研究的 cohort/plan/claim。
+Cohort 必须先冻结才能建计划，且必须属于同一 Study；计划带确定性哈希。会话继承所关联
+Study 的 `data_class`（含旧版单基因路径），并拒绝来自其他 Study 的 cohort/plan 关联。
+Claim 记录类型、证据等级与审核状态；Claim 审核有最低等级/措辞门（association E2、
+transmission E3+时间/流调、causal E3+设计、mechanism E4+功能证据）；`rejected` 与
+`approved_for_export` 是终态，不能再次转换。Web `/research/studies/{id}` 页面列出该研究的
+cohort/plan/claim。
 
 统计层同时提供：
 
@@ -201,6 +463,8 @@ mechanism E4+功能证据）。Web `/research/studies/{id}` 页面列出该研�
 | L2 | OSF n78q3 暴发 + colistin | 表型缺失、队列构成、阴性结果处理 |
 
 用 `bacmap research benchmark amr|bvbrc|osf|verify-bvbrc|verify-osf` 或 API 运行。
+快照 manifest 必须只列出数据集目录内的文件并为每个文件提供有效 SHA-256；缺失哈希、
+越界路径、大小/行数不匹配都会使校验失败。
 L1 刻意保留 CTX-M 作为**负相关/混杂示例**：crude OR 小于 1 不能被改写成保护机制。
 L2 报告 37.6% 的 colistin 表型覆盖率，并保留原研究的 GWAS 阴性结果。
 
@@ -455,7 +719,7 @@ bacmap research stats logistic --data cohort.csv --outcome resistant \
 ```
 
 实现为确定性 IRLS（不依赖 scipy）：系数、OR、Wald 95% CI、双侧 p 值与诊断（事件数、
-收敛、分离告警）。缺失/非法行会被丢弃并计数。
+收敛、分离告警）。缺失/非法行、非有限预测值或非 0/1 结局（如 `0.5`）会被丢弃并计数。
 
 MCP（仅 local-trusted，D3）：`bacmap_research_logistic`。
 
@@ -483,8 +747,11 @@ podman --cgroup-manager=cgroupfs build -t bacmap-stats:r45 docker/stats/r45
 ```
 
 方法与 R 引擎：`mixed_logistic`（lme4 glmer）、`iptw`（WeightIt+survey）、
-`matching`（MatchIt 1:1 nearest）、`survival_km`（survfit+survdiff）、
-`cox`（coxph+cox.zph）。
+`matching`（MatchIt 1:1 nearest；必须提供结局列）、`survival_km`（survfit+survdiff）、
+`cox`（coxph+cox.zph）。`alpha` 决定渲染脚本的 CI 水平（`qnorm(1-alpha/2)` /
+`confint(level=1-alpha)`）；`n_used` 是实际入模样本量（模型观测数、匹配行数或 Cox `fit$n`），
+`events` 仍单独报告。确定性验证器/NLI 事实提取也会读取所有 AMR/毒力/质粒面板库与归一后的
+dict MLST 结果。
 
 ### 研究会话任务（ADR-23：research 计划类型）
 
@@ -547,10 +814,15 @@ bacmap research package <study_id> --out ./submission --json
   missing 与 evidence ID；
 - `artifacts/<session_id>/...`——会话图片、报告、论文草案，带 SHA-256 复制；
 - `supplementary/analyses.json` + `analyses.tsv`——持久化分析结果及 hash；manifest 同时
-  包含 `analyses` 摘要列表。
+  包含 `analyses` 摘要列表；
+- `supplementary/claim-evidence/<claim_id>.md` + `supplementary/claims.json`——当前 Claim
+  证据快照（报告/会话、证据边、账本）及 SHA-256；每次构建投稿包都会重新取快照，
+  因此包内反映构建时已审核的证据。
 
 清单只是草案，不是发表批准。叙述性条目（摘要、讨论、局限性、外推性、资助/利益冲突）在
-人工完成前保持 `missing`。门通过是必要条件，不是充分条件。
+人工完成前保持 `missing`。门通过是必要条件，不是充分条件。投稿包仅限 D0–D2：为 D3/D4
+Study（或 session）构建或下载投稿包会被拒绝；只会复制解析路径位于 `$BACMAP_HOME/research`
+内的产物。旧版 GET 投稿包页面在临时目录构建，不再删除版本化投稿包历史。
 
 MCP（D2，只读）：`bacmap_research_reporting_checklist`。
 

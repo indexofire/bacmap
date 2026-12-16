@@ -8,7 +8,8 @@ import SortableTh from '../components/SortableTh.vue'
 import SpecimenDrawer from '../components/SpecimenDrawer.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
-import type { AuthStatus, IsolateRow, SpecimenRow } from '../types'
+import { useAuth } from '../composables/useAuth'
+import type { IsolateRow, SpecimenRow } from '../types'
 
 const router = useRouter()
 
@@ -34,19 +35,15 @@ const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
 const drawerOpen = ref(false)
-const auth = ref<AuthStatus | null>(null)
 let timer: ReturnType<typeof setTimeout> | undefined
 
-const canWrite = computed(() => {
-  const value = auth.value
-  if (!value || !value.enabled) return true
-  if (value.mode === 'accounts' || value.mode === 'personal') {
-    return value.role === 'admin' || value.role === 'analyst'
-  }
-  return true
-})
+const { auth, hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('record.write'))
 const canPropose = computed(
-  () => auth.value?.mode === 'accounts' && auth.value.role === 'user',
+  () =>
+    auth.value?.mode === 'accounts' &&
+    auth.value.role === 'user' &&
+    hasPermission('import.submit'),
 )
 const canEdit = computed(() => canWrite.value || canPropose.value)
 
@@ -136,14 +133,7 @@ function showCol(key: string): boolean {
   return !hiddenKeys.value.has(key)
 }
 
-onMounted(async () => {
-  try {
-    auth.value = await api.authStatus()
-  } catch {
-    // 旧服务端没有 auth/status 时按可信部署处理。
-  }
-  await load()
-})
+onMounted(() => void load())
 onBeforeUnmount(() => {
   if (timer) clearTimeout(timer)
 })

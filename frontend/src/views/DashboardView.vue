@@ -11,9 +11,11 @@ import SpeciesName from '../components/SpeciesName.vue'
 import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeLabel } from '../lib/format'
 import { mountChart } from '../lib/echarts'
 import { useThemeColors } from '../lib/themeColors'
+import { useAuth } from '../composables/useAuth'
 
 const colors = useThemeColors()
 const router = useRouter()
+const { isManager } = useAuth()
 
 const tasks = ref<TaskRow[]>([])
 const overview = ref<Overview | null>(null)
@@ -433,20 +435,23 @@ async function load() {
   error.value = ''
   try {
     // 任务与数据库统计独立加载：统计接口不可用时，任务区仍然可用。
+    const canReadManagerData = isManager.value
     const [taskRes, overviewRes, statsRes] = await Promise.allSettled([
       api.listTasks(200),
-      api.overview(),
-      api.stats(),
+      canReadManagerData ? api.overview() : Promise.resolve(null),
+      canReadManagerData ? api.stats() : Promise.resolve(null),
     ])
     const failures: string[] = []
     if (taskRes.status === 'fulfilled') tasks.value = taskRes.value
     else failures.push('任务列表加载失败')
-    if (overviewRes.status === 'fulfilled') overview.value = overviewRes.value
-    else if (!(overviewRes.reason instanceof ApiError && overviewRes.reason.status === 403)) {
+    if (overviewRes.status === 'fulfilled') {
+      if (overviewRes.value) overview.value = overviewRes.value
+    } else if (!(overviewRes.reason instanceof ApiError && overviewRes.reason.status === 403)) {
       failures.push('系统概览不可用')
     }
-    if (statsRes.status === 'fulfilled') stats.value = statsRes.value
-    else if (!(statsRes.reason instanceof ApiError && statsRes.reason.status === 403)) {
+    if (statsRes.status === 'fulfilled') {
+      if (statsRes.value) stats.value = statsRes.value
+    } else if (!(statsRes.reason instanceof ApiError && statsRes.reason.status === 403)) {
       failures.push('数据库统计不可用（如服务刚升级，请重启 bacmap web）')
     }
     if (failures.length) error.value = failures.join('；')
@@ -580,7 +585,7 @@ watch([statusItems, trend, colors], () => {
     </template>
 
     <template v-else>
-      <section class="section">
+      <section v-if="isManager" class="section">
         <div class="section__head">
           <h2 class="section__title">数据库概览</h2>
           <span class="section__hint">GOM · 菌株索引 · 研究 · 知识库</span>
@@ -713,7 +718,7 @@ watch([statusItems, trend, colors], () => {
         </section>
       </div>
 
-      <section class="section">
+      <section v-if="isManager" class="section">
         <div class="section__head">
           <h2 id="species-panel-title" class="section__title">物种与型别分布</h2>
           <span class="section__hint">按已入库菌株分层；已登记未分析的样本不进入型别统计</span>
@@ -778,7 +783,7 @@ watch([statusItems, trend, colors], () => {
         </section>
       </section>
 
-      <section class="card card--pad">
+      <section v-if="isManager" class="card card--pad">
         <div class="card__head" style="padding: 0; border: 0; margin-bottom: 12px">
           <h2 class="card__title">系统状态</h2>
           <RouterLink to="/overview" class="btn btn--ghost btn--sm">概览</RouterLink>

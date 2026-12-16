@@ -53,7 +53,8 @@ class TestCandidateScoring:
         )
         assert out["n_tested"] == 5
         assert out["n_candidates"] == 2
-        assert out["stopped_reason"] == "max_candidates"
+        # max_tests has priority when both budgets trigger on the same scan.
+        assert out["stopped_reason"] == "max_tests"
 
     def test_small_n_is_excluded(self):
         out = explore_candidates(

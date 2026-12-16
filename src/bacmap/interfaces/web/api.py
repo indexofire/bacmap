@@ -13,18 +13,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from bacmap.application.errors import ApplicationError, Conflict, NotFound
 from bacmap.application.plans import PlanService
+from bacmap.core.tool_selection import SelectionError, ToolSelection, is_legacy_path
+from bacmap.core.tool_selection_validate import DbCatalogEntry, build_options
 from bacmap.interfaces.gvixb import (
     GvixbLink,
     gom_visualizations,
@@ -56,9 +59,18 @@ from bacmap.interfaces.views import (
 )
 from bacmap.interfaces.web.auth import (
     CSRF_COOKIE,
+    LOGIN_MAX_FAILURES,
+    LOGIN_MAX_KEYS,
+    LOGIN_THROTTLE,
+    LOGIN_WINDOW_S,
     SESSION_COOKIE,
+    clear_login_failures,
+    login_failure_key,
+    login_is_blocked,
     principal_of,
-    verify_csrf,
+    record_login_failure,
+    require_csrf,
+    revoke_principal_session,
 )
 from bacmap.interfaces.web.imports import build_import_routes
 from bacmap.interfaces.web.payloads import (
@@ -69,12 +81,19 @@ from bacmap.interfaces.web.payloads import (
 from bacmap.interfaces.web.rbac import (
     Permission,
     actor,
+    has_permission,
     require_any,
     require_permission,
     scoped_owner,
 )
 from bacmap.interfaces.web.wetlab import build_wetlab_routes
 from bacmap.research.discovery import ExploreRequest
+from bacmap.research.hotspots import (
+    HotspotService,
+    HotspotStatus,
+    QueryDSL,
+    QueryValidationError,
+)
 from bacmap.research.models import (
     ClaimCreate,
     ClaimReview,
@@ -93,8 +112,9 @@ from bacmap.research.service import (
     default_profile,
 )
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
-from bacmap.tasks.events import EventLog
+from bacmap.tasks.events import Event, EventLog, EventType
 from bacmap.tasks.spec import TaskId, TaskType
+from bacmap.tools.spec import DataClass
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +122,27 @@ API_VERSION = "1"
 _STATUS = {"validation_error": 400, "not_found": 404, "conflict": 409}
 _SSE_POLL_S = 1.0
 _SSE_MAX_S = 300
-_LOGIN_WINDOW_S = 300.0
-_LOGIN_MAX_FAILURES = 10
-_login_failures: dict[str, list[float]] = {}
+# 保留旧模块级名字供调用/测试；真实存储是 auth.LoginThrottle（线程安全+有界 TTL）。
+_LOGIN_WINDOW_S = LOGIN_WINDOW_S
+_LOGIN_MAX_FAILURES = LOGIN_MAX_FAILURES
+_LOGIN_MAX_KEYS = LOGIN_MAX_KEYS
+_login_failures = LOGIN_THROTTLE.entries
+
+
+def _login_key(request: Request, username: str) -> str:
+    return login_failure_key(request, username)
+
+
+def _login_blocked(key: str) -> bool:
+    return login_is_blocked(key)
+
+
+def _record_login_failure(key: str) -> None:
+    record_login_failure(key)
+
+
+def _clear_login_failures(key: str) -> None:
+    clear_login_failures(key)
 
 
 class ConfirmBody(BaseModel):
@@ -123,6 +161,12 @@ class TaskSubmitBody(BaseModel):
     task_type: str
     samples: list[str] | str = ""
     scope: dict[str, Any] | str | None = None
+    panel_databases: list[str] | None = None
+
+
+class SelectionUpdateBody(BaseModel):
+    panels: dict[str, list[str]] | None = None
+    species: dict[str, list[str]] | None = None
 
 
 class ApprovalBody(BaseModel):
@@ -168,12 +212,12 @@ class LoginBody(BaseModel):
 class UserCreateBody(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=8, max_length=256)
-    role: Literal["admin", "analyst", "user"] = "user"
+    role: Literal["admin", "analyst", "researcher", "user"] = "user"
     display_name: str = ""
 
 
 class UserRoleBody(BaseModel):
-    role: Literal["admin", "analyst", "user"]
+    role: Literal["admin", "analyst", "researcher", "user"]
 
 
 class UserDisabledBody(BaseModel):
@@ -189,9 +233,101 @@ class TokenCreateBody(BaseModel):
     expires_days: int = 0
 
 
+class HotspotCreateBody(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    question: str = Field(default="", max_length=2000)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+
+
+class HotspotUpdateBody(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    question: str | None = Field(default=None, max_length=2000)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    status: HotspotStatus | None = None
+
+
+class QueryerCreateBody(BaseModel):
+    name: str = Field(default="", max_length=200)
+    dsl: dict[str, Any]
+
+
+class QueryerUpdateBody(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    dsl: dict[str, Any] | None = None
+    active: bool | None = None
+
+
+class QueryPreviewBody(BaseModel):
+    dsl: dict[str, Any]
+
+
+class QueryTranslateBody(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+class HotspotSeenBody(BaseModel):
+    match_ids: list[str] | None = None
+
+
+class HotspotPromoteBody(BaseModel):
+    match_ids: list[str] | None = None
+    question: str = Field(default="", max_length=2000)
+    create_plan: bool = True
+
+
+class PlanUpdateBody(BaseModel):
+    spec: dict[str, Any]
+
+
+class ReferenceCreateBody(BaseModel):
+    title: str = Field(min_length=1, max_length=2000)
+    doi: str = Field(default="", max_length=256)
+    pmid: str = Field(default="", max_length=64)
+    authors: str = Field(default="", max_length=2000)
+    journal: str = Field(default="", max_length=512)
+    year: int | None = Field(default=None, ge=0, le=3000)
+    abstract: str = Field(default="", max_length=10000)
+    url: str = Field(default="", max_length=1000)
+    source: str = Field(default="manual", max_length=32)
+
+
+class ReferenceLookupBody(BaseModel):
+    doi: str = Field(default="", max_length=256)
+    pmid: str = Field(default="", max_length=32)
+
+
+class ReferenceImportBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2 * 1024 * 1024)
+    format: str = Field(default="auto", max_length=16)
+
+
+class ClaimReferenceLinkBody(BaseModel):
+    reference_id: str = Field(min_length=1, max_length=128)
+    role: str = Field(default="supporting", max_length=32)
+
+
+class ClaimFromSessionBody(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    wording: str = Field(min_length=1, max_length=2000)
+    evidence_level: str = "E2"
+
+
+class HotspotReportBody(BaseModel):
+    queryer_id: str | None = None
+    background: str = "all"
+    min_matches: int = Field(default=2, ge=1, le=1000)
+
+
+class HotspotClaimBody(BaseModel):
+    study_id: str = Field(min_length=1, max_length=128)
+    claim_type: str = "observation"
+    wording: str = Field(min_length=1, max_length=2000)
+    evidence_level: str = "E0"
+    report_id: str | None = None
+
+
 def _require_csrf(request: Request) -> None:
-    if not verify_csrf(request, request.headers.get("x-csrf-token", "")):
-        raise HTTPException(403, "CSRF check failed")
+    require_csrf(request)
 
 
 def _personal_login(
@@ -245,26 +381,6 @@ def _personal_login(
         response.set_cookie(SESSION_COOKIE, token, **cfg.session_cookie_kwargs())
 
 
-def _login_key(request: Request, username: str) -> str:
-    ip = request.client.host if request.client else ""
-    return f"{username.strip().lower()}|{ip}"
-
-
-def _login_blocked(key: str) -> bool:
-    now = time.monotonic()
-    recent = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_S]
-    _login_failures[key] = recent
-    return len(recent) >= _LOGIN_MAX_FAILURES
-
-
-def _record_login_failure(key: str) -> None:
-    _login_failures.setdefault(key, []).append(time.monotonic())
-
-
-def _clear_login_failures(key: str) -> None:
-    _login_failures.pop(key, None)
-
-
 def _limit(raw: int, ceiling: int = 200) -> int:
     return max(1, min(raw, ceiling))
 
@@ -296,6 +412,7 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     _meta_routes(router, engine)
     _auth_routes(router)
     _user_routes(router)
+    _selection_routes(router, engine)
     _task_routes(router, engine)
     _record_routes(router, engine)
     _plan_routes(router, PlanService(engine, engine.db))
@@ -424,8 +541,13 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
         else:
             if not (cfg.mode == "cookie"):
                 raise HTTPException(409, "browser login is not enabled")
+            key = _login_key(request, "cookie-token")
+            if _login_blocked(key):
+                raise HTTPException(429, "too many failed logins; try again later")
             if not consteq(body.token, cfg.token):
+                _record_login_failure(key)
                 raise HTTPException(401, "invalid token")
+            _clear_login_failures(key)
             response.set_cookie(
                 SESSION_COOKIE,
                 issue_session(cfg.secret, cfg.ttl_s),
@@ -444,11 +566,7 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
             from bacmap.tasks.events import EventType as _ET
 
             _audit(request, _ET.AUTH_LOGOUT, actor_name=principal.username)
-        if principal is not None and principal.session_hash:
-            factory = getattr(request.app.state, "users_factory", None)
-            if factory is not None:
-                with factory() as users:
-                    users.revoke_session(principal.session_hash)
+        revoke_principal_session(request, principal)
         response = JSONResponse({"ok": True})
         response.delete_cookie(SESSION_COOKIE, path="/")
         response.delete_cookie(CSRF_COOKIE, path="/")
@@ -636,13 +754,16 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
 
         embeds = getattr(request.app.state, "agent_embeds", [])
         from bacmap.interfaces.web.chat import chat_capabilities_for_request
+        from bacmap.research.reference_lookup import literature_online_enabled
 
         chat = chat_capabilities_for_request(request, engine)
+        literature_online = literature_online_enabled()
         return {
             "api_version": API_VERSION,
             "bacmap_version": pkg_version("bacmap"),
             "agent_embeds": embeds_payload(embeds),
             "chat": chat,
+            "literature_online": literature_online,
             # 与 application/plans.py 的 PlannableTask 全集一致（MCP
             # bacmap_capabilities 同源）——此前写死两类会让外部编排方低估能力面。
             "plannable_task_types": [
@@ -661,6 +782,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 "search",
                 "records",
                 *(["chat"] if chat.get("enabled") else []),
+                *(["literature.online"] if literature_online else []),
             ],
         }
 
@@ -853,6 +975,373 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
         }
 
 
+def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C901
+    """分析数据库选择：用户读选项；管理员写默认值/安装缺失库（v1.10.72）。"""
+
+    from bacmap.interfaces.web.databases import DatabaseInstallService
+
+    installs = DatabaseInstallService(Path(engine.home))
+
+    def _tool_jobs(tool: str) -> list[dict[str, object]]:
+        return [job for job in installs.jobs() if job.get("tool") == tool]
+
+    def _gside_payload() -> dict[str, Any]:
+        from bacmap.tools.tool_catalog import fetch_gside_catalog
+
+        raw = fetch_gside_catalog()
+        raw_layers = raw.get("layers")
+        layers: dict[str, Any] = raw_layers if isinstance(raw_layers, dict) else {}
+        raw_modes = raw.get("modes")
+        modes: dict[str, Any] = raw_modes if isinstance(raw_modes, dict) else {}
+        rows: list[dict[str, Any]] = []
+        for mode, raw_entries in modes.items():
+            # gside 的 `all` 是 ani+mash 的组合安装快捷方式，不是独立数据库。
+            if str(mode).strip().lower() == "all":
+                continue
+            entries = raw_entries if isinstance(raw_entries, list) else []
+            raw_info = layers.get(mode)
+            info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "default")
+                is_default = bool(entry.get("default")) or name == "default"
+                rows.append(
+                    {
+                        "mode": str(mode),
+                        "name": name,
+                        "database": str(mode) if is_default else f"{mode}:{name}",
+                        "default": is_default,
+                        "ready": bool(entry.get("ready")),
+                        "path": str(entry.get("path") or ""),
+                        "description": str(info.get("description") or ""),
+                        "size": str(info.get("size") or ""),
+                        "inputs": str(info.get("inputs") or ""),
+                        # 上游 gside 的 setup 只安装每层 default；命名库是本地
+                        # 自定义库（bundled/custom source），不能从 catalog 下载。
+                        "installable": is_default,
+                    }
+                )
+        rows.sort(key=lambda row: (row["mode"], 0 if row["default"] else 1, row["name"]))
+        return {
+            "available": bool(raw),
+            "databases": rows,
+            "installs": _tool_jobs("gside"),
+        }
+
+    def _gmlst_payload() -> dict[str, Any]:
+        from bacmap.tools.tool_catalog import fetch_gmlst_schemes
+
+        catalog = fetch_gmlst_schemes()
+        rows = [
+            entry.model_dump(mode="json")
+            for _, entry in sorted(catalog.items())
+        ]
+        return {
+            "available": bool(catalog),
+            "schemes": rows,
+            "downloaded": sum(1 for row in rows if row.get("downloaded")),
+            "installs": _tool_jobs("gmlst"),
+        }
+
+    def _panel_section(
+        selection: ToolSelection, catalog: Mapping[str, DbCatalogEntry]
+    ) -> dict[str, Any]:
+        from bacmap.core.analysis.database_panels import (
+            DEFAULT_PANELS,
+            PANEL_DATABASES,
+            PANEL_GROUP_LABELS,
+            PANEL_GROUPS,
+        )
+
+        panel_options: list[dict[str, Any]] = []
+        for group, databases in PANEL_GROUPS.items():
+            for database in databases:
+                entry = catalog.get(database)
+                panel_options.append(
+                    {
+                        "name": database,
+                        "category": group,
+                        "category_label": PANEL_GROUP_LABELS[group],
+                        "description": getattr(entry, "description", "") if entry else "",
+                        "installed": bool(getattr(entry, "installed", False)) if entry else False,
+                        "available": entry is not None,
+                    }
+                )
+        return {
+            "panels": selection.panel_groups(),
+            "panel_defaults": {k: list(v) for k, v in DEFAULT_PANELS.items()},
+            "panel_groups": {
+                group: {
+                    "label": PANEL_GROUP_LABELS[group],
+                    "databases": list(databases),
+                }
+                for group, databases in PANEL_GROUPS.items()
+            },
+            "panel_options": panel_options,
+            "all_panel_databases": list(PANEL_DATABASES),
+        }
+
+    def _load_selection_and_catalog() -> tuple[
+        ToolSelection, dict[str, DbCatalogEntry], Path | None
+    ]:
+        from bacmap.core.tool_selection import load_selection, resolve_selection_path
+        from bacmap.tools.tool_catalog import fetch_gspec_catalog
+
+        selection = load_selection(home=engine.home)
+        catalog = fetch_gspec_catalog()
+        resolved = resolve_selection_path(home=engine.home)
+        return selection, catalog, resolved
+
+    def _build_payload(
+        selection: ToolSelection,
+        catalog: Mapping[str, DbCatalogEntry],
+        resolved: Path | None,
+        *,
+        include_admin: bool = True,
+    ) -> dict[str, Any]:
+        panel_section = _panel_section(selection, catalog)
+        if not include_admin:
+            return panel_section
+        # options_payload() would re-read the overlay and re-run `gspec db list`
+        # a second time per request; build from the catalog/selection fetched once.
+        options = build_options(
+            selection,
+            catalog=catalog,
+            gmlst_catalog=None,
+            species=None,
+            selection_path=str(resolved or ""),
+            legacy_selection=is_legacy_path(resolved),
+        ).model_dump(by_alias=True, mode="json")
+        return {
+            **options,
+            **panel_section,
+            "installs": installs.jobs(),
+            "selection_path": str(
+                resolved or (Path(engine.home) / "config" / "tool_selection.yaml")
+            ),
+        }
+
+    def _payload(*, include_admin: bool = True) -> dict[str, Any]:
+        selection, catalog, resolved = _load_selection_and_catalog()
+        return _build_payload(selection, catalog, resolved, include_admin=include_admin)
+
+    @router.get("/selection/options")
+    def selection_options(request: Request) -> dict[str, Any]:
+        principal = require_permission(request, Permission.TASK_SUBMIT)
+        admin = principal is None or has_permission(principal, Permission.SYSTEM_MANAGE)
+        return _payload(include_admin=admin)
+
+    @router.put("/selection")
+    def update_selection(request: Request, body: SelectionUpdateBody) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        from bacmap.core.analysis.database_panels import (
+            PANEL_DATABASES,
+        )
+        from bacmap.core.pathogen_registry import load_registry
+        from bacmap.core.tool_selection import (
+            DEFAULT_SELECTION_REL,
+            GspecSelection,
+            SpeciesSelection,
+            default_gspec_databases,
+            resolve_selection_path,
+            write_selection,
+        )
+
+        selection, catalog, resolved_before = _load_selection_and_catalog()
+        known = set(catalog) if catalog else set()
+
+        if body.panels is not None:
+            flat = [item for values in body.panels.values() for item in values]
+            bad = [item for item in flat if item not in PANEL_DATABASES]
+            if bad:
+                raise HTTPException(400, f"未知/非面板数据库: {', '.join(sorted(set(bad)))}")
+            try:
+                from bacmap.core.tool_selection import PanelSelection as _Panel
+
+                selection = selection.model_copy(
+                    update={"panels": _Panel(**body.panels)}
+                )
+            except ValueError as exc:
+                raise HTTPException(400, f"面板配置无效: {exc}") from exc
+
+        if body.species is not None:
+            registry = load_registry()
+            species = dict(selection.species)
+            for code, raw_databases in body.species.items():
+                key = str(code).strip().upper()
+                if key != "UNK" and key not in registry.pathogens:
+                    raise HTTPException(400, f"未知物种码: {key}")
+                databases = list(
+                    dict.fromkeys(
+                        str(item).strip()
+                        for item in raw_databases
+                        if str(item).strip()
+                    )
+                )
+                bad = [
+                    item
+                    for item in databases
+                    if item not in PANEL_DATABASES and known and item not in known
+                ]
+                if bad:
+                    raise HTTPException(400, f"未知数据库: {', '.join(sorted(set(bad)))}")
+                panel_hits = [item for item in databases if item in PANEL_DATABASES]
+                if panel_hits:
+                    raise HTTPException(
+                        400,
+                        "通用毒力/耐药/质粒库请在 panels 中设置，不要放进物种特异库: "
+                        + ", ".join(panel_hits),
+                    )
+                current = species.get(key) or SpeciesSelection()
+                defaults = default_gspec_databases(key, registry=registry)
+                gspec = (
+                    None
+                    if databases == defaults
+                    else GspecSelection(mode="replace", databases=databases)
+                )
+                updated = current.model_copy(update={"gspec": gspec})
+                if updated.gspec is None and updated.gmlst is None:
+                    species.pop(key, None)
+                else:
+                    species[key] = updated
+            selection = selection.model_copy(update={"species": species})
+
+        target = resolved_before or (Path(engine.home) / DEFAULT_SELECTION_REL)
+        try:
+            write_selection(selection, target)
+        except (SelectionError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        # Overlay path may have just been created; keep the already-fetched
+        # selection/catalog instead of spawning gspec a second time.
+        resolved_after = resolve_selection_path(home=engine.home) or target
+        return _build_payload(selection, catalog, resolved_after)
+
+    @router.get("/selection/installs")
+    def selection_installs(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        return {"installs": installs.jobs()}
+
+    @router.post("/selection/databases/{name}/install", status_code=202)
+    def install_database(request: Request, name: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        from bacmap.tools.tool_catalog import fetch_gspec_catalog
+
+        catalog = fetch_gspec_catalog()
+        if catalog and name not in catalog:
+            raise HTTPException(404, f"unknown gspec database: {name}")
+        entry = catalog.get(name)
+        if entry is not None and entry.installed:
+            raise HTTPException(409, f"database already installed: {name}")
+        try:
+            return installs.start(name)
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/selection/status")
+    def selection_status(request: Request) -> dict[str, Any]:
+        """轻量轮询：外部 CLI 安装 gspec 库后，页面无需手动刷新即可看到状态。"""
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        from bacmap.tools.tool_catalog import fetch_gspec_catalog
+
+        catalog = fetch_gspec_catalog()
+        gside = _gside_payload()
+        gmlst = _gmlst_payload()
+        return {
+            "catalog_available": bool(catalog),
+            "databases": {
+                name: {
+                    "installed": bool(entry.installed),
+                    "indexed": bool(entry.indexed),
+                }
+                for name, entry in catalog.items()
+            },
+            "gside": {row["database"]: row for row in gside["databases"]},
+            "gmlst": {
+                row["name"]: {
+                    "downloaded": bool(row.get("downloaded")),
+                    "scheme_type": row.get("scheme_type", ""),
+                }
+                for row in gmlst["schemes"]
+            },
+            "installs": installs.jobs(),
+        }
+
+    @router.get("/selection/gside")
+    def selection_gside(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        return _gside_payload()
+
+    @router.post("/selection/gside/{layer}/install", status_code=202)
+    def install_gside(request: Request, layer: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        payload = _gside_payload()
+        names = {row["database"]: row for row in payload["databases"]}
+        target = names.get(layer) or next(
+            (
+                row
+                for row in payload["databases"]
+                if row["mode"] == layer and row["default"]
+            ),
+            None,
+        )
+        if payload["available"] and target is None:
+            raise HTTPException(404, f"unknown gside database: {layer}")
+        if target is not None and not target["installable"]:
+            raise HTTPException(
+                400,
+                f"gside database {layer} is a named/custom database; "
+                "install it from a local source",
+            )
+        if target is not None and target["ready"]:
+            raise HTTPException(409, f"gside database already ready: {layer}")
+        install_layer = target["mode"] if target is not None else layer
+        try:
+            return installs.start(install_layer, "gside")
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/selection/gmlst")
+    def selection_gmlst(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        return _gmlst_payload()
+
+    @router.post("/selection/gmlst/{scheme}/install", status_code=202)
+    def install_gmlst(request: Request, scheme: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        payload = _gmlst_payload()
+        names = {row["name"]: row for row in payload["schemes"]}
+        if payload["available"] and scheme not in names:
+            raise HTTPException(404, f"unknown gmlst scheme: {scheme}")
+        if names.get(scheme, {}).get("downloaded"):
+            raise HTTPException(409, f"gmlst scheme already downloaded: {scheme}")
+        try:
+            return installs.start(scheme, "gmlst")
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/selection/panels")
+    def selection_panels(request: Request) -> dict[str, Any]:
+        """提交分析时用的轻量选项：当前默认 + 可用面板库。"""
+        require_permission(request, Permission.TASK_SUBMIT)
+        payload = _payload(include_admin=False)
+        return {
+            "panels": payload["panels"],
+            "panel_groups": payload["panel_groups"],
+            "panel_options": payload["panel_options"],
+        }
+
+
 def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C901 — 路由族内聚；拆分收益低于可读性损失
     def _task_or_404(task_id: str) -> dict[str, Any]:
         try:
@@ -892,7 +1381,9 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
     def create_task(request: Request, body: TaskSubmitBody) -> dict[str, Any]:
         _require_csrf(request)
         principal = require_permission(request, Permission.TASK_SUBMIT)
-        tt, params = submit_task_payload(body.task_type, body.samples, body.scope)
+        tt, params = submit_task_payload(
+            body.task_type, body.samples, body.scope, body.panel_databases
+        )
         if principal is not None:
             from bacmap.store.catalog import sample_owner
             from bacmap.store.users import Role
@@ -1126,7 +1617,9 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
         )
 
 
-def _event_routes(router: APIRouter, engine: DbosTaskEngine, events: EventLog) -> None:
+def _event_routes(  # noqa: C901 — 路由族内聚
+    router: APIRouter, engine: DbosTaskEngine, events: EventLog
+) -> None:
     """领域事件读取/SSE。
 
     多用户可见性（步级实时推送配套）：analyst/admin 与旧令牌模式可见全部事件；
@@ -1143,12 +1636,53 @@ def _event_routes(router: APIRouter, engine: DbosTaskEngine, events: EventLog) -
             return principal.username
         return None
 
-    def _owned_task_ids(username: str) -> set[str]:
+    def _visible_events(
+        after: int,
+        limit: int,
+        task_id: str | None,
+        plan_id: str | None,
+        username: str | None,
+    ) -> list[Event]:
+        bounded = max(1, min(limit, 500))
+        if username is None:
+            return events.list(
+                after=after, limit=bounded, task_id=task_id, plan_id=plan_id
+            )
+        # 在 SQL 层 JOIN tasks 过滤归属，而不是先取最多 500 个任务 id 再后过滤：
+        # 后者在 >500 任务时会静默丢弃旧任务的可见事件。
+        clauses = ["e.seq > ?", "e.data_class <= ?", "t.submitted_by = ?"]
+        params: list[Any] = [after, int(DataClass.D4), username]
+        if task_id is not None:
+            clauses.append("e.task_id = ?")
+            params.append(task_id)
+        if plan_id is not None:
+            clauses.append("e.plan_id = ?")
+            params.append(plan_id)
+        params.append(bounded)
+        conn = sqlite3.connect(str(engine.db), timeout=30)
         try:
-            rows = engine.list_tasks(limit=500, submitted_by=username)
-        except Exception:
-            return set()
-        return {str(r.get("task_id")) for r in rows if r.get("task_id")}
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT e.* FROM events e JOIN tasks t ON t.task_id = e.task_id"  # noqa: S608 — placeholders only
+                " WHERE " + " AND ".join(clauses) + " ORDER BY e.seq LIMIT ?",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            Event(
+                seq=int(row["seq"]),
+                event_id=str(row["event_id"]),
+                type=EventType(str(row["type"])),
+                occurred_at=str(row["occurred_at"]),
+                actor=str(row["actor"]),
+                task_id=str(row["task_id"]) if row["task_id"] is not None else None,
+                plan_id=str(row["plan_id"]) if row["plan_id"] is not None else None,
+                data_class=DataClass(int(row["data_class"])),
+                payload=json.loads(str(row["payload_json"] or "{}")),
+            )
+            for row in rows
+        ]
 
     @router.get("/events")
     def list_events(
@@ -1159,15 +1693,21 @@ def _event_routes(router: APIRouter, engine: DbosTaskEngine, events: EventLog) -
         plan_id: str | None = None,
     ) -> dict[str, Any]:
         scope_user = _scope_user(request)
-        items = events.list(after=after, limit=limit, task_id=task_id, plan_id=plan_id)
-        if scope_user is not None:
-            owned = _owned_task_ids(scope_user)
-            items = [e for e in items if e.task_id is not None and e.task_id in owned]
+        max_seq = events.last_seq()
+        items = _visible_events(after, limit, task_id, plan_id, scope_user)
+        if items:
+            last_seq = items[-1].seq
+        elif scope_user is not None and max_seq > after:
+            # 本页没有可见事件：把游标推到当前最新 seq，避免轮询反复重扫
+            # 同一个被过滤的区间（after 保持不变会无限重查）。
+            last_seq = max_seq
+        else:
+            last_seq = after
         return {
             "events": [e.model_dump(mode="json") for e in items],
-            "last_seq": items[-1].seq if items else after,
+            "last_seq": last_seq,
             # v1.10.30：SSE 起点必须是最新 seq，否则会重放全部历史事件。
-            "max_seq": events.last_seq(),
+            "max_seq": max_seq,
         }
 
     @router.get("/events/stream")
@@ -1177,19 +1717,29 @@ def _event_routes(router: APIRouter, engine: DbosTaskEngine, events: EventLog) -
         cursor = int(header) if header.isdigit() else after
         deadline = time.monotonic() + max(0, min(timeout, _SSE_MAX_S))
 
+        def _poll() -> tuple[int, list[Event]]:
+            # 同步引擎/SQLite 调用必须放在 worker 线程：DBOS retrieve_workflow
+            # 在事件循环内会 RuntimeError，且阻塞轮询会卡住所有并发请求。
+            engine.count_states()
+            max_seq = events.last_seq()
+            batch = _visible_events(cursor, 200, None, None, scope_user)
+            if batch:
+                next_cursor = batch[-1].seq
+            elif scope_user is not None and max_seq > cursor:
+                next_cursor = max_seq
+            else:
+                next_cursor = cursor
+            return next_cursor, batch
+
         async def gen() -> AsyncIterator[str]:
             nonlocal cursor
             # 异步生成器：同步迭代器会被 starlette 放进线程池执行——每条 SSE
             # 连接在存活期内独占一个线程池线程（time.sleep 阻塞），并发连接
-            # 可耗尽线程池拖垮所有同步端点。asyncio.sleep 让出循环不占线程。
+            # 可耗尽线程池拖垮所有同步端点。asyncio.sleep 让出循环不占线程；
+            # 轮询/对账/读表通过 to_thread 进入线程池，不阻塞事件循环。
             while True:
-                # 列表读取会惰性对账 running 任务的终态 → 终态事件得以产生
-                engine.count_states()
-                owned = _owned_task_ids(scope_user) if scope_user is not None else None
-                for e in events.list(after=cursor, limit=200):
-                    cursor = e.seq  # 游标始终推进：被过滤的事件不重扫
-                    if owned is not None and (e.task_id is None or e.task_id not in owned):
-                        continue
+                cursor, batch = await asyncio.to_thread(_poll)
+                for e in batch:
                     data = json.dumps(e.model_dump(mode="json"), ensure_ascii=False)
                     yield f"id: {e.seq}\nevent: {e.type.value}\ndata: {data}\n\n"
                 if time.monotonic() >= deadline:
@@ -1317,7 +1867,7 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         specimen_id: str,
         body: SpecimenDeleteBody | None = None,
     ) -> dict[str, Any]:
-        """删除样本（可信界面写操作，需 CSRF；仅 analyst/admin）。"""
+        """删除样本（可信界面写操作，需 CSRF；仅 admin）。"""
         _require_csrf(request)
         require_permission(request, Permission.DATA_DELETE)
         from bacmap.workflow.samples_registry import delete_specimen
@@ -1339,6 +1889,23 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         require_permission(request, Permission.SPECIMEN_WRITE)
         from bacmap.workflow.samples_registry import assign_specimens
 
+        db = Path(engine.home) / "data" / "bacmap.sqlite"
+        owner: str | None = None
+        if body.owner_user_id is not None:
+            # 归属变更等同管理数据：仅管理员（DATA_DELETE 仅 admin 持有），
+            # 且必须解析到真实账号并落规范用户名（大小写/空/不存在一律拒绝）。
+            require_permission(request, Permission.DATA_DELETE)
+            raw_owner = body.owner_user_id.strip()
+            if not raw_owner:
+                raise HTTPException(400, "owner_user_id must not be empty")
+            from bacmap.store.users import UserService
+
+            with UserService(db) as users:
+                account = users.get_by_username(raw_owner)
+            if account is None:
+                raise HTTPException(400, f"unknown account: {body.owner_user_id}")
+            owner = account.username
+
         results: list[dict[str, Any]] = []
         if body.datasets:
             results.append(
@@ -1358,18 +1925,17 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             )
         if not results:
             raise HTTPException(400, "give at least one isolate or dataset")
-        if body.owner_user_id is not None:
+        if owner is not None:
             from bacmap.store.specimens import SpecimenService
             from bacmap.store.strain_index import StrainGenotypeIndex
 
-            db = Path(engine.home) / "data" / "bacmap.sqlite"
             with SpecimenService(db) as specimens:
-                if not specimens.set_owner(body.specimen_id, body.owner_user_id):
+                if not specimens.set_owner(body.specimen_id, owner):
                     raise NotFound(f"no such specimen: {body.specimen_id}")
             gom_db = Path(engine.home) / "gom.sqlite"
             if gom_db.is_file():
                 with StrainGenotypeIndex(gom_db) as index:
-                    index.set_owner(body.owner_user_id, specimen_id=body.specimen_id)
+                    index.set_owner(owner, specimen_id=body.specimen_id)
         return {
             "specimen_id": body.specimen_id,
             "updated": sum(int(r["updated"]) for r in results),
@@ -1502,8 +2068,9 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
 def _research_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     """P1 Research Workbench API（trusted operator surface）。"""
     @router.get("/research/dag/{task_id}")
-    def research_dag(task_id: str) -> dict[str, Any]:
+    def research_dag(request: Request, task_id: str) -> dict[str, Any]:
         """研究 DAG 的只读视图：run + 节点状态 + 产物（P6）。"""
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.dagstore import DagStore
 
         with DagStore(Path(engine.home)) as store:
@@ -1515,8 +2082,11 @@ def _research_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         return {"run": run, "nodes": nodes, "artifacts": artifacts}
 
     @router.get("/research/dag/{task_id}/artifacts/{artifact_id}")
-    def research_dag_artifact(task_id: str, artifact_id: str) -> dict[str, Any]:
+    def research_dag_artifact(
+        request: Request, task_id: str, artifact_id: str
+    ) -> dict[str, Any]:
         """单个产物的内容（只读；仅限该任务可见的产物）。"""
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.dagstore import DagStore
 
         with DagStore(Path(engine.home)) as store:
@@ -1530,9 +2100,16 @@ def _research_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
             "value": payload.get("value"),
         }
 
+    @router.get("/research/worklist")
+    def research_worklist(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        return _research_worklist(engine, actor(request))
+
     _research_session_routes(router, engine)
     _research_artifact_routes(router, engine)
     _research_object_routes(router, engine)
+    _research_hotspot_routes(router, engine)
+    _research_reference_routes(router, engine)
 
 
 def _research_status(code: str) -> int:
@@ -1547,7 +2124,10 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         )
 
     @router.get("/research/capabilities")
-    def research_capabilities(profile: str | None = None) -> dict[str, Any]:
+    def research_capabilities(
+        request: Request, profile: str | None = None
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         try:
             p = ResearchProfile(profile) if profile else default_profile()
         except ValueError as exc:
@@ -1555,13 +2135,15 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         return ResearchService(engine.home).capabilities(p).model_dump(mode="json")
 
     @router.get("/research/sessions")
-    def research_sessions(limit: int = 50) -> dict[str, Any]:
+    def research_sessions(request: Request, limit: int = 50) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         items = ResearchService(engine.home).list_sessions(_limit(limit))
         return {"items": [s.model_dump(mode="json") for s in items]}
 
     @router.post("/research/sessions")
     def research_create(request: Request, body: CreateSessionRequest) -> Any:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             view = ResearchService(engine.home).create_session(body, actor="api")
         except ResearchError as exc:
@@ -1569,14 +2151,16 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         return view.model_dump(mode="json")
 
     @router.get("/research/sessions/{session_id}")
-    def research_get(session_id: str) -> dict[str, Any]:
+    def research_get(request: Request, session_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         try:
             return ResearchService(engine.home).get_session(session_id).model_dump(mode="json")
         except ResearchError as exc:
             raise HTTPException(_research_status(exc.code), exc.message) from exc
 
     @router.get("/research/sessions/{session_id}/ledger")
-    def research_ledger(session_id: str) -> dict[str, Any]:
+    def research_ledger(request: Request, session_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         svc = ResearchService(engine.home)
         try:
             svc.get_session(session_id)
@@ -1593,26 +2177,107 @@ def _research_artifact_routes(router: APIRouter, engine: DbosTaskEngine) -> None
             raise HTTPException(_research_status(exc.code), exc.message) from exc
 
     @router.get("/research/sessions/{session_id}/figure.svg")
-    def research_figure(session_id: str) -> FileResponse:
+    def research_figure(request: Request, session_id: str) -> FileResponse:
+        require_permission(request, Permission.RESEARCH_READ)
         return FileResponse(_artifact_response(session_id, "figure"), media_type="image/svg+xml")
 
     @router.get("/research/sessions/{session_id}/report.md")
-    def research_report(session_id: str) -> PlainTextResponse:
+    def research_report(request: Request, session_id: str) -> PlainTextResponse:
+        require_permission(request, Permission.RESEARCH_READ)
         path = _artifact_response(session_id, "report")
         return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/markdown")
 
     @router.get("/research/sessions/{session_id}/manuscript.md")
-    def research_manuscript(session_id: str) -> PlainTextResponse:
+    def research_manuscript(request: Request, session_id: str) -> PlainTextResponse:
+        require_permission(request, Permission.RESEARCH_READ)
         path = _artifact_response(session_id, "manuscript")
         return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/markdown")
 
 
-def _research_bad(exc: Exception) -> HTTPException:
+def _research_worklist(engine: DbosTaskEngine, actor_name: str) -> dict[str, Any]:
+    from bacmap.research.hotspots import HotspotService
+    from bacmap.research.models import ClaimStatus, PlanStatus
+    from bacmap.research.store import ResearchObjectStore
+    from bacmap.store.import_jobs import ImportJobService
+
+    pending_claim_statuses = {ClaimStatus.PROPOSED, ClaimStatus.SUPPORTED}
+    with ResearchObjectStore(engine.home) as store:
+        claims = [
+            claim
+            for claim in store.list_claims(None, 200)
+            if claim.status in pending_claim_statuses
+        ]
+        plans = [
+            plan
+            for plan in store.list_plans(None, 200)
+            if plan.status is PlanStatus.DRAFT
+        ]
+    hotspots = [
+        hotspot
+        for hotspot in HotspotService(engine.home).list_hotspots(
+            200, user_id=actor_name
+        )
+        if hotspot.unread_count > 0
+    ]
+    with ImportJobService(Path(engine.home) / "data" / "bacmap.sqlite") as jobs:
+        imports = list(jobs.list(status="pending_review", limit=100))
+    task_rows: list[dict[str, Any]] = []
+    tasks_db = Path(engine.home) / "tasks.sqlite"
+    if tasks_db.is_file():
+        try:
+            with sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True) as conn:
+                conn.row_factory = sqlite3.Row
+                task_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT task_id, task_type, state, submitted_by, created_at"
+                        " FROM tasks WHERE state = 'awaiting_approval'"
+                        " ORDER BY created_at DESC LIMIT 100"
+                    )
+                ]
+        except sqlite3.Error:
+            task_rows = []
+    totals = {
+        "claims": len(claims),
+        "plans": len(plans),
+        "hotspots": len(hotspots),
+        "imports": len(imports),
+        "task_approvals": len(task_rows),
+    }
+    totals["total"] = sum(totals.values())
+    return {
+        "claims": [claim.model_dump(mode="json") for claim in claims],
+        "plans": [plan.model_dump(mode="json") for plan in plans],
+        "hotspots": [hotspot.model_dump(mode="json") for hotspot in hotspots],
+        "imports": imports,
+        "task_approvals": task_rows,
+        "totals": totals,
+    }
+
+
+ResearchObjectFactory = Callable[[], ResearchObjectService]
+
+
+def _research_http_error(exc: Exception) -> HTTPException:
+    """Map only typed research domain failures to HTTP; other exceptions stay 5xx."""
     if isinstance(exc, KeyError):
-        return HTTPException(404, str(exc))
+        detail = str(exc.args[0]) if exc.args else "not found"
+        return HTTPException(404, detail)
+    if isinstance(exc, NotFound):
+        return HTTPException(404, exc.message)
+    if isinstance(exc, Conflict):
+        return HTTPException(409, exc.message)
+    if isinstance(exc, ResearchError):
+        return HTTPException(_research_status(exc.code), exc.message)
+    if isinstance(exc, QueryValidationError):
+        return HTTPException(400, str(exc))
+    if isinstance(exc, ValidationError):
+        return HTTPException(400, "invalid research input")
     if isinstance(exc, ValueError):
         return HTTPException(409, str(exc))
-    return HTTPException(400, str(exc))
+    raise RuntimeError(
+        f"unhandled research error type: {type(exc).__name__}"
+    ) from exc
 
 
 def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
@@ -1622,32 +2287,37 @@ def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         return ResearchObjectService(engine.home)
 
     @router.get("/research/studies")
-    def list_studies(limit: int = 50) -> dict[str, Any]:
+    def list_studies(request: Request, limit: int = 50) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         return {"items": [s.model_dump(mode="json") for s in _svc().list_studies(_limit(limit))]}
 
     @router.post("/research/studies")
     def create_study(request: Request, body: StudyCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         s = _svc().create_study(body.question, body.pathogen_scope, body.data_class, "api")
         return s.model_dump(mode="json")
 
     @router.get("/research/studies/{study_id}")
-    def get_study(study_id: str) -> dict[str, Any]:
+    def get_study(request: Request, study_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         try:
             return _svc().get_study(study_id).model_dump(mode="json")
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.get("/research/studies/{study_id}/publication-readiness")
-    def publication_readiness(study_id: str) -> dict[str, Any]:
+    def publication_readiness(request: Request, study_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         try:
             return _svc().publication_readiness(study_id)
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.post("/research/outbreak/analyze")
     def analyze_outbreak(request: Request, body: OutbreakAnalyzeRequest) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         from bacmap.research.outbreak import summarize_outbreak
 
         return summarize_outbreak(body.events, body.min_count)
@@ -1655,6 +2325,7 @@ def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     @router.post("/research/explore")
     def explore(request: Request, body: ExploreRequest) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         from bacmap.research.discovery import explore_candidates
 
         try:
@@ -1669,9 +2340,553 @@ def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     _research_benchmark_routes(router, engine)
 
 
-def _research_cohort_routes(router: APIRouter, svc: Any) -> None:
+def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
+    router: APIRouter, engine: DbosTaskEngine
+) -> None:
+    """研究热点 / 查询器 / 命中（v1.10.75）。
+
+    读：``research.read``；热点与查询器写：``research.hotspot_manage``；
+    扫描与命中转化：``research.mine``（researcher/admin）。
+    """
+
+    def _svc() -> HotspotService:
+        return HotspotService(engine.home)
+
+    def _bad(exc: Exception) -> HTTPException:
+        return _research_http_error(exc)
+
+    @router.get("/research/hotspots")
+    def list_hotspots(
+        request: Request, limit: int = 100, include_archived: bool = False
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        items = _svc().list_hotspots(
+            limit, include_archived=include_archived, user_id=actor(request)
+        )
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.get("/research/hotspots/unread")
+    def hotspot_unread(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        return _svc().unread_counts(user_id=actor(request))
+
+    @router.get("/research/hotspots/fields")
+    def hotspot_fields(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.hotspots import field_catalog
+
+        return {"items": field_catalog()}
+
+    @router.post("/research/hotspots")
+    def create_hotspot(request: Request, body: HotspotCreateBody) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            hotspot = _svc().create_hotspot(
+                body.title, body.question, body.tags, actor=actor(request)
+            )
+        except QueryValidationError as exc:
+            raise _bad(exc) from exc
+        return hotspot.model_dump(mode="json")
+
+    @router.post("/research/hotspots/preview")
+    def preview_hotspot_query(
+        request: Request, body: QueryPreviewBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            return _svc().preview(QueryDSL.model_validate(body.dsl))
+        except (QueryValidationError, ValueError) as exc:
+            raise _bad(exc) from exc
+
+    @router.post("/research/hotspots/translate")
+    def translate_hotspot_query(
+        request: Request, body: QueryTranslateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        from bacmap.agent.llm.endpoints import load_llm_config
+        from bacmap.agent.llm.gateway import (
+            DataClassViolationError,
+            LlmGateway,
+            LlmUnavailableError,
+        )
+        from bacmap.agent.llm.hotspot_query import translate_query
+        from bacmap.config import config_path
+
+        cfg = load_llm_config(config_path(engine.home))
+        try:
+            return translate_query(body.question, LlmGateway(cfg))
+        except QueryValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except DataClassViolationError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except LlmUnavailableError as exc:
+            raise HTTPException(
+                503, f"LLM unavailable; use the structured editor ({exc})"
+            ) from exc
+
+    @router.get("/research/hotspots/{hotspot_id}")
+    def get_hotspot(
+        request: Request, hotspot_id: str, match_limit: int = 50
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        try:
+            return _svc().get_hotspot(
+                hotspot_id, match_limit=_limit(match_limit), user_id=actor(request)
+            )
+        except KeyError as exc:
+            raise _bad(exc) from exc
+
+    @router.patch("/research/hotspots/{hotspot_id}")
+    def update_hotspot(
+        request: Request, hotspot_id: str, body: HotspotUpdateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            hotspot = _svc().update_hotspot(
+                hotspot_id,
+                title=body.title,
+                question=body.question,
+                tags=body.tags,
+                status=body.status,
+                actor=actor(request),
+            )
+        except KeyError as exc:
+            raise _bad(exc) from exc
+        return hotspot.model_dump(mode="json")
+
+    @router.post("/research/hotspots/{hotspot_id}/scan")
+    def scan_hotspot(request: Request, hotspot_id: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_MINE)
+        try:
+            return _svc().scan_hotspot(hotspot_id, actor=actor(request))
+        except KeyError as exc:
+            raise _bad(exc) from exc
+
+    @router.get("/research/hotspots/{hotspot_id}/matches")
+    def list_hotspot_matches(
+        request: Request,
+        hotspot_id: str,
+        queryer_id: str | None = None,
+        unseen_only: bool = False,
+        include_dismissed: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        return _svc().list_matches(
+            hotspot_id,
+            queryer_id=queryer_id,
+            unseen_only=unseen_only,
+            include_dismissed=include_dismissed,
+            limit=_limit(limit),
+            offset=max(0, offset),
+            user_id=actor(request),
+        )
+
+    @router.post("/research/hotspots/{hotspot_id}/seen")
+    def mark_hotspot_seen(
+        request: Request, hotspot_id: str, body: HotspotSeenBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_READ)
+        return {
+            "updated": _svc().mark_seen(
+                hotspot_id, body.match_ids, user_id=actor(request)
+            )
+        }
+
+    @router.post("/research/hotspots/{hotspot_id}/promote")
+    def promote_hotspot(
+        request: Request, hotspot_id: str, body: HotspotPromoteBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_MINE)
+        try:
+            return _svc().promote(
+                hotspot_id,
+                match_ids=body.match_ids,
+                question=body.question,
+                create_plan=body.create_plan,
+                actor=actor(request),
+            )
+        except (KeyError, QueryValidationError) as exc:
+            raise _bad(exc) from exc
+
+    @router.post("/research/hotspots/{hotspot_id}/queryers")
+    def create_queryer(
+        request: Request, hotspot_id: str, body: QueryerCreateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            queryer = _svc().create_queryer(
+                hotspot_id,
+                body.name,
+                body.dsl,
+                actor=actor(request),
+            )
+        except (KeyError, QueryValidationError, ValueError) as exc:
+            raise _bad(exc) from exc
+        return queryer.model_dump(mode="json")
+
+    @router.patch("/research/queryers/{queryer_id}")
+    def update_queryer(
+        request: Request, queryer_id: str, body: QueryerUpdateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            queryer = _svc().update_queryer(
+                queryer_id,
+                name=body.name,
+                dsl=body.dsl,
+                active=body.active,
+                actor=actor(request),
+            )
+        except (KeyError, QueryValidationError, ValueError) as exc:
+            raise _bad(exc) from exc
+        return queryer.model_dump(mode="json")
+
+    @router.delete("/research/queryers/{queryer_id}")
+    def delete_queryer(request: Request, queryer_id: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        try:
+            _svc().delete_queryer(queryer_id, actor=actor(request))
+        except KeyError as exc:
+            raise _bad(exc) from exc
+        return {"ok": True}
+
+    @router.post("/research/queryers/{queryer_id}/scan")
+    def scan_queryer(request: Request, queryer_id: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_MINE)
+        try:
+            return _svc().scan_queryer(queryer_id, actor=actor(request))
+        except (KeyError, QueryValidationError) as exc:
+            raise _bad(exc) from exc
+
+    @router.post("/research/matches/{match_id}/dismiss")
+    def dismiss_match(request: Request, match_id: str) -> dict[str, Any]:
+        _require_csrf(request)
+        # dismissed_at is a global column on the shared match row (not per-user):
+        # a read-scoped analyst must not hide hotspot results for everyone.
+        require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        return {"ok": _svc().dismiss_match(match_id, user_id=actor(request))}
+
+    @router.post("/research/hotspots/{hotspot_id}/claim")
+    def create_hotspot_claim(
+        request: Request, hotspot_id: str, body: HotspotClaimBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_MINE)
+        try:
+            claim = _svc().create_claim_draft(
+                hotspot_id,
+                study_id=body.study_id,
+                claim_type=body.claim_type,
+                wording=body.wording,
+                evidence_level=body.evidence_level,
+                report_id=body.report_id,
+                actor=actor(request),
+            )
+        except (KeyError, QueryValidationError, ValueError) as exc:
+            raise _bad(exc) from exc
+        return claim.model_dump(mode="json")
+
+    @router.post("/research/hotspots/{hotspot_id}/report")
+    def generate_hotspot_report_route(
+        request: Request, hotspot_id: str, body: HotspotReportBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_MINE)
+        from bacmap.research.hotspot_report import generate_hotspot_report
+
+        try:
+            report = generate_hotspot_report(
+                engine.home,
+                hotspot_id,
+                queryer_id=body.queryer_id,
+                background=body.background,
+                min_matches=body.min_matches,
+                actor=actor(request),
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        report["download_url"] = (
+            f"/api/v1/research/hotspots/{hotspot_id}/report.md"
+            f"?report_id={report['report_id']}"
+        )
+        return report
+
+    @router.get("/research/hotspots/{hotspot_id}/reports")
+    def list_hotspot_reports_route(
+        request: Request, hotspot_id: str, limit: int = 20
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.hotspot_report import list_hotspot_reports
+
+        try:
+            items = list_hotspot_reports(engine.home, hotspot_id, limit=_limit(limit))
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        return {"items": items}
+
+    @router.get("/research/hotspots/{hotspot_id}/report.md")
+    def read_hotspot_report_route(
+        request: Request, hotspot_id: str, report_id: str | None = None
+    ) -> PlainTextResponse:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.hotspot_report import read_hotspot_report
+
+        try:
+            report, _path, text = read_hotspot_report(engine.home, hotspot_id, report_id)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        return PlainTextResponse(
+            text,
+            media_type="text/markdown",
+            headers={
+                "Content-Disposition": f'attachment; filename="{report.report_id}.md"'
+            },
+        )
+
+    @router.get("/research/hotspots/{hotspot_id}/mining")
+    def hotspot_mining(
+        request: Request,
+        hotspot_id: str,
+        queryer_id: str | None = None,
+        background: str = "all",
+        min_matches: int = 2,
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.hotspot_mining import summarize_hotspot
+
+        try:
+            return summarize_hotspot(
+                engine.home,
+                hotspot_id,
+                queryer_id=queryer_id,
+                background=background,
+                min_matches=min_matches,
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+def _research_reference_routes(  # noqa: C901 — 路由族内聚
+    router: APIRouter, engine: DbosTaskEngine
+) -> None:
+    """本地文献库与 Claim 引用（P5 第一片，v1.10.86）。"""
+
+    @router.get("/research/references")
+    def list_references(
+        request: Request, q: str = "", limit: int = 100
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.references import ReferenceService
+
+        items = ReferenceService(engine.home).list_references(q, _limit(limit))
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.post("/research/references")
+    def create_reference(
+        request: Request, body: ReferenceCreateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        from bacmap.research.references import ReferenceService
+
+        try:
+            return ReferenceService(engine.home).add_reference(
+                title=body.title,
+                doi=body.doi,
+                pmid=body.pmid,
+                authors=body.authors,
+                journal=body.journal,
+                year=body.year,
+                abstract=body.abstract,
+                url=body.url,
+                source=body.source,
+                actor=actor(request),
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/research/references/export")
+    def export_references(
+        request: Request,
+        format: str = "markdown",
+        claim_id: str | None = None,
+        q: str = "",
+    ) -> PlainTextResponse:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.reference_format import render_bibliography
+        from bacmap.research.references import ReferenceService
+
+        try:
+            service = ReferenceService(engine.home)
+            refs = (
+                service.claim_references(claim_id)
+                if claim_id
+                else [item.model_dump(mode="json") for item in service.list_references(q, 500)]
+            )
+            text = render_bibliography(refs, format)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ext = {
+            "bibtex": "bib",
+            "ris": "ris",
+            "markdown": "md",
+            "vancouver": "txt",
+            "apa": "txt",
+        }.get(format.lower(), "txt")
+        media = {
+            "bibtex": "application/x-bibtex",
+            "ris": "application/x-research-info-systems",
+        }.get(format.lower(), "text/plain; charset=utf-8")
+        return PlainTextResponse(
+            text,
+            media_type=media,
+            headers={
+                "Content-Disposition": f'attachment; filename="references.{ext}"'
+            },
+        )
+
+    @router.post("/research/references/lookup")
+    def lookup_reference(
+        request: Request, body: ReferenceLookupBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        from bacmap.research.reference_lookup import (
+            LiteratureDisabledError,
+            LiteratureLookupError,
+            import_reference_lookup,
+        )
+
+        try:
+            return import_reference_lookup(
+                engine.home,
+                doi=body.doi,
+                pmid=body.pmid,
+                actor=actor(request),
+            )
+        except LiteratureDisabledError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except LiteratureLookupError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @router.post("/research/references/import")
+    def import_references(
+        request: Request, body: ReferenceImportBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        from bacmap.research.reference_import import import_references
+
+        try:
+            return import_references(
+                engine.home,
+                body.text,
+                fmt=body.format,
+                actor=actor(request),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/research/references/{reference_id}")
+    def get_reference(request: Request, reference_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.references import ReferenceService
+
+        try:
+            return ReferenceService(engine.home).get_reference(
+                reference_id
+            ).model_dump(mode="json")
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+
+    @router.get("/research/claims/{claim_id}/references")
+    def list_claim_references(
+        request: Request, claim_id: str
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.references import ReferenceService
+
+        try:
+            return {"items": ReferenceService(engine.home).claim_references(claim_id)}
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+
+    @router.post("/research/claims/{claim_id}/references")
+    def link_claim_reference(
+        request: Request, claim_id: str, body: ClaimReferenceLinkBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        from bacmap.research.references import ReferenceService
+
+        try:
+            link = ReferenceService(engine.home).link_to_claim(
+                claim_id,
+                body.reference_id,
+                role=body.role,
+                actor=actor(request),
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return link.model_dump(mode="json")
+
+    @router.delete("/research/claims/{claim_id}/references/{reference_id}")
+    def unlink_claim_reference(
+        request: Request, claim_id: str, reference_id: str
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        from bacmap.research.references import ReferenceService
+
+        try:
+            removed = ReferenceService(engine.home).unlink_from_claim(
+                claim_id, reference_id, actor=actor(request)
+            )
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": removed}
+
+
+def _research_cohort_routes(router: APIRouter, svc: ResearchObjectFactory) -> None:
     @router.get("/research/cohorts")
-    def list_cohorts(study_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def list_cohorts(
+        request: Request, study_id: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         with ResearchObjectStore(svc().home) as store:
@@ -1679,49 +2894,56 @@ def _research_cohort_routes(router: APIRouter, svc: Any) -> None:
         return {"items": [c.model_dump(mode="json") for c in items]}
 
     @router.get("/research/cohorts/{cohort_id}")
-    def get_cohort(cohort_id: str) -> dict[str, Any]:
+    def get_cohort(request: Request, cohort_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         try:
             with ResearchObjectStore(svc().home) as store:
                 return store.get_cohort(cohort_id).model_dump(mode="json")
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.post("/research/cohorts/preview")
     def preview_cohort(request: Request, body: CohortCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             return svc().preview_cohort(
                 body.study_id, [m.model_dump(mode="json") for m in body.members], body.rules
             )
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.post("/research/cohorts")
     def create_cohort(request: Request, body: CohortCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             c = svc().create_cohort(
                 body.study_id, [m.model_dump(mode="json") for m in body.members],
                 body.rules, body.name, "api",
             )
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return c.model_dump(mode="json")
 
     @router.post("/research/cohorts/{cohort_id}/freeze")
     def freeze_cohort(request: Request, cohort_id: str) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             return svc().freeze_cohort(cohort_id, "api").model_dump(mode="json")
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
 
-def _research_plan_routes(router: APIRouter, svc: Any) -> None:
+def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None:
     @router.get("/research/plans")
-    def list_plans(study_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def list_plans(
+        request: Request, study_id: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         with ResearchObjectStore(svc().home) as store:
@@ -1729,51 +2951,72 @@ def _research_plan_routes(router: APIRouter, svc: Any) -> None:
         return {"items": [p.model_dump(mode="json") for p in items]}
 
     @router.get("/research/plans/{plan_id}")
-    def get_plan(plan_id: str) -> dict[str, Any]:
+    def get_plan(request: Request, plan_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         try:
             with ResearchObjectStore(svc().home) as store:
                 return store.get_plan(plan_id).model_dump(mode="json")
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.post("/research/plans")
     def create_plan(request: Request, body: PlanCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             p = svc().create_plan(body.study_id, body.cohort_id, body.spec, "api")
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return p.model_dump(mode="json")
+
+    @router.patch("/research/plans/{plan_id}")
+    def update_plan(
+        request: Request, plan_id: str, body: PlanUpdateBody
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
+        try:
+            plan = svc().update_plan(plan_id, body.spec, actor(request))
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+        return plan.model_dump(mode="json")
 
     @router.post("/research/plans/{plan_id}/freeze")
     def freeze_plan(request: Request, plan_id: str) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             return svc().freeze_plan(plan_id, "api").model_dump(mode="json")
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
 
     @router.post("/research/plans/{plan_id}/run")
     def run_plan(request: Request, plan_id: str) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             view = svc().run_plan(plan_id, "api")
-        except ResearchError as exc:
-            raise HTTPException(_research_status(exc.code), exc.message) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return view.model_dump(mode="json")
 
     @router.get("/research/experiments")
     def list_experiments(
-        study_id: str | None = None, plan_id: str | None = None, limit: int = 100
+        request: Request,
+        study_id: str | None = None,
+        plan_id: str | None = None,
+        limit: int = 100,
     ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         items = svc().list_experiments(study_id, plan_id, _limit(limit))
         return {"items": [e.model_dump(mode="json") for e in items]}
 
     @router.post("/research/experiments")
     def create_experiment(request: Request, body: ExperimentCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             exp = svc().record_experiment(
                 body.plan_id,
@@ -1783,14 +3026,19 @@ def _research_plan_routes(router: APIRouter, svc: Any) -> None:
                 body.deviation,
                 "api",
             )
-        except ResearchError as exc:
-            raise HTTPException(_research_status(exc.code), exc.message) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return exp.model_dump(mode="json")
 
 
-def _research_claim_routes(router: APIRouter, svc: Any) -> None:
+def _research_claim_routes(  # noqa: C901 — 路由族内聚
+    router: APIRouter, svc: ResearchObjectFactory
+) -> None:
     @router.get("/research/claims")
-    def list_claims(study_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def list_claims(
+        request: Request, study_id: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         with ResearchObjectStore(svc().home) as store:
@@ -1798,60 +3046,124 @@ def _research_claim_routes(router: APIRouter, svc: Any) -> None:
         return {"items": [c.model_dump(mode="json") for c in items]}
 
     @router.get("/research/claims/{claim_id}")
-    def get_claim(claim_id: str) -> dict[str, Any]:
+    def get_claim(request: Request, claim_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         try:
             with ResearchObjectStore(svc().home) as store:
                 return store.get_claim(claim_id).model_dump(mode="json")
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+
+    @router.get("/research/claims/{claim_id}/context")
+    def claim_context(request: Request, claim_id: str) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        try:
+            return svc().claim_context(claim_id)
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+
+    @router.post("/research/claims/{claim_id}/export")
+    def export_claim(request: Request, claim_id: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.DATA_EXPORT)
+        from bacmap.research.claim_export import export_claim_evidence
+
+        try:
+            payload = export_claim_evidence(
+                svc().home, claim_id, actor=actor(request)
+            )
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+        payload["download_url"] = (
+            f"/api/v1/research/claims/{claim_id}/evidence.md"
+            f"?export_id={payload['export_id']}"
+        )
+        return payload
+
+    @router.get("/research/claims/{claim_id}/exports")
+    def list_claim_exports(
+        request: Request, claim_id: str, limit: int = 20
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.claim_export import list_claim_exports
+
+        try:
+            items = list_claim_exports(svc().home, claim_id, limit=_limit(limit))
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+        return {"items": items}
+
+    @router.get("/research/claims/{claim_id}/evidence.md")
+    def read_claim_export(
+        request: Request, claim_id: str, export_id: str | None = None
+    ) -> PlainTextResponse:
+        require_permission(request, Permission.RESEARCH_READ)
+        from bacmap.research.claim_export import read_claim_export
+
+        try:
+            export, _path, text = read_claim_export(svc().home, claim_id, export_id)
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
+        return PlainTextResponse(
+            text,
+            media_type="text/markdown",
+            headers={
+                "Content-Disposition": f'attachment; filename="{export.export_id}.md"'
+            },
+        )
 
     @router.post("/research/claims")
     def create_claim(request: Request, body: ClaimCreate) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             c = svc().create_claim(
                 body.study_id, body.claim_type.value, body.wording,
                 body.evidence_level.value, body.evidence, "api",
             )
-        except ResearchError as exc:
-            raise HTTPException(_research_status(exc.code), exc.message) from exc
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return c.model_dump(mode="json")
 
     @router.post("/research/claims/from-session")
-    def claim_from_session(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    def claim_from_session(
+        request: Request, body: ClaimFromSessionBody
+    ) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             c = svc().claim_from_session(
-                str(body.get("session_id", "")),
-                str(body.get("wording", "")),
-                str(body.get("evidence_level", "E2")),
-                "api",
+                body.session_id,
+                body.wording,
+                body.evidence_level,
+                actor(request),
             )
-        except ResearchError as exc:
-            raise HTTPException(_research_status(exc.code), exc.message) from exc
-        except Exception as exc:
-            raise _research_bad(exc) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return c.model_dump(mode="json")
 
     @router.post("/research/claims/{claim_id}/review")
     def review_claim(request: Request, claim_id: str, body: ClaimReview) -> dict[str, Any]:
         _require_csrf(request)
+        require_permission(request, Permission.RESEARCH_WRITE)
         try:
             c = svc().review_claim(claim_id, body.decision, body.message, "api")
-        except ResearchError as exc:
-            raise HTTPException(_research_status(exc.code), exc.message) from exc
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return c.model_dump(mode="json")
 
 
-def _research_ledger_route(router: APIRouter, svc: Any) -> None:
+def _research_ledger_route(router: APIRouter, svc: ResearchObjectFactory) -> None:
     @router.get("/research/ledger")
     def research_object_ledger(
-        object_type: str | None = None, object_id: str | None = None, limit: int = 200
+        request: Request,
+        object_type: str | None = None,
+        object_id: str | None = None,
+        limit: int = 200,
     ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.store import ResearchObjectStore
 
         with ResearchObjectStore(svc().home) as store:
@@ -1860,7 +3172,8 @@ def _research_ledger_route(router: APIRouter, svc: Any) -> None:
 
 def _research_benchmark_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     @router.get("/research/benchmarks/amr")
-    def amr_benchmark() -> dict[str, Any]:
+    def amr_benchmark(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.benchmarks import run_amr_benchmark
 
         return run_amr_benchmark()
@@ -1879,19 +3192,24 @@ def _research_benchmark_routes(router: APIRouter, engine: DbosTaskEngine) -> Non
         return engine.home / "benchmarks" / dataset
 
     @router.get("/research/benchmarks/bvbrc-amr")
-    def bvbrc_amr_benchmark() -> dict[str, Any]:
+    def bvbrc_amr_benchmark(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.benchmarks import run_bvbrc_amr_benchmark
 
         return run_bvbrc_amr_benchmark(_benchmark_root("bvbrc_kpn_meropenem"))
 
     @router.get("/research/benchmarks/osf-cohort")
-    def osf_cohort_benchmark() -> dict[str, Any]:
+    def osf_cohort_benchmark(request: Request) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.benchmarks import summarize_osf_cohort
 
         return summarize_osf_cohort(_benchmark_root("osf_n78q3"))
 
     @router.get("/research/benchmarks/verify")
-    def verify_benchmark(dataset: str = "bvbrc_kpn_meropenem") -> dict[str, Any]:
+    def verify_benchmark(
+        request: Request, dataset: str = "bvbrc_kpn_meropenem"
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.RESEARCH_READ)
         from bacmap.research.benchmarks import verify_benchmark_dir
 
         if dataset not in {"bvbrc_kpn_meropenem", "osf_n78q3"}:

@@ -5,8 +5,268 @@
 
 ## [Unreleased]
 
+### 审计 P2/P3 收尾与测试质量（v1.10.92）
+
+- **安全/所有权/并发**：登录限速有界 TTL 并覆盖全部鉴权路径；表单登出撤销服务端会话；
+  研究路由逐路由 RBAC 与类型化错误映射；`/gvixb` 拒绝普通 user；selection options
+  管理/精简 payload 分流；导入审批原子占用/失败回滚；湿实验生效 subject 归属与
+  `isolate_create` 不重链/不认领既有无主 isolate；store 层引用增删锁定
+  `approved_for_export`；DOI 统一规范化并新增 research migration 18（合并重复 DOI、
+  重建 `lower(trim(doi))` 唯一索引）；在线文献查询 HTTPS 主机白名单/拒绝重定向/
+  DataPolicy 校验，capabilities 暴露 `literature_online`/`literature.online`；
+  研究表单路径限 home、草稿上传先限额再读并移入线程池、记录真实 actor；Markdown
+  拒绝反斜杠/控制字符 URL；Web shutdown 回收聊天运行时。
+- **工具/工作流**：`bio_compare_runs` 缺摘要返回 `RESULTS_MISSING`；失败重跑不复用旧
+  产物；motif 严格 IUPAC；`bio_tool_selection_options` 限制 selection 路径并移除
+  调用方路径参数；本地 BLAST/fastq_qc/review_flags 修复；工具注册表 28→26（移除
+  `bio_add_metadata`/`bio_add_lab_result` 注册项，写工具 12→10）；Kraken 物种匹配、
+  预检 selection 路径一致、gspec/DEC 超时与临时文件清理、gmlst 失败诊断、IQ-TREE
+  线程/内存、cgMLST cohort 默认规则常驻、批次临时目录隔离、SNP 混合 indel 过滤、
+  失败 cgMLST stub 排除、SNP plan/空 BAM 防护与 shell 路径引用。
+- **存储/任务/研究/Agent/前端/测试**：排序 tiebreak、用户/密码/令牌原子与迁移备份、
+  catalog owner 同步、chat 关联表迁移 11、知识库 FTS 迁移 2、索引重建/N+1/owner
+  self-heal、run purge 审计先行、面板基线基因、UTC 事件；任务未知状态 fail-closed、
+  DAG 单一步重放、审批/取消/恢复原子、终态化/事件/通知同事务、回调 SSRF/并发锁、
+  计划事件事务化；power alpha CI、numeric audit/config/discovery/regression、共享
+  表型加载、事务审批、热点/文献/DAG 各项正确性修复；LLM/ACP/Pi/角色策略/沙箱/
+  harness 加固；控制台权限与 UI 修复；测试质量 12 项修复（含共享 conftest fixture
+  与删除 2 个过期 `.step3` 死快照）；BibTeX 不平衡花括号严格抛 `ValueError`。
+- 文档、冻结文档修订 `v1.10.92` 与证据 §10.92 同步；前端静态控制台重新构建；测试
+  基线 2756 → 3081（+325）。
+
+### 安全与研究正确性（v1.10.91）
+
+- **安全/数据边界（审计 P0）**：Bearer API 令牌写请求不再被要求 CSRF cookie；
+  废弃并忽略 `cloud_allow_d3`（cloud D3/D4 仅 debug 双开关）；聊天历史在不允许 D4 时
+  不回放；ACP 权限默认拒绝且不再按标题含 `bacmap` 放行；`tool_selection.yaml` 名称/
+  库/scheme 加载与工作流启动校验并对 shell 参数加引号；remote BLAST 禁用（ADR-16）；
+  `bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast`/`bio_verify_result`
+  改标 `write`（MCP 读/算 21→16）；`bio_cgmlst` 校验 sample_id；AMR 总结图退出 MCP
+  且路径限制在 `BACMAP_HOME`；湿实验提案/导入剥离引擎参数、`engine.submit` 强制
+  覆盖 `home`/`submitted_by`；投稿包限 D0–D2 且 artifact 限 `research/`，旧版 GET
+  路由不再删除版本历史；isolate 补关联校验 owner；引用白名单只取已审核本地文献；
+  任务通知按主体过滤；SUCCESS 内 CANCELLED 正确映射；DAG 外部状态读取改为 DBOS step；
+  advstats `data_path` 校验/转义；hotspots `contains_any` 预筛改为 OR；`ops restore`
+  与 `ops events --json` 修复。
+- **研究正确性（审计 P1）**：Fisher 退化大表返回 1；经典 session 继承 Study
+  `data_class` 并校验 cohort/plan 同 Study；计划要求 cohort 同 Study；Claim
+  `rejected`/`approved_for_export` 终态不可变并在 store 层复验等级/措辞门；
+  advstats `alpha` 驱动 CI、matching 必填 outcome/匹配计数修正、KM 分层中位数、
+  `n_used` 使用拟合样本量；回归解析拒绝 NaN/inf 与非 0/1 结局；基准 manifest
+  强制 SHA-256 且拒绝路径越界；验证器/NLI 读取全部 AMR/毒力/质粒面板与 dict MLST。
+- 文档、冻结文档修订 `v1.10.91` 与证据 §10.91 同步；新增 31 个回归测试，测试基线
+  2725 → 2756。
+
+### 研究（v1.10.90）
+
+- **研究待办中心**：新增 `GET /research/worklist` 与
+  `/console/research/worklist`，聚合待审核 Claim、计划草案、热点未读、导入提案与
+  任务审批；按登录主体与未读状态过滤。
+- 研究页增加「待办」入口；待办项可跳转到 Claim 证据页、Study、热点、导入或任务。
+- 不返回任务 params 等敏感载荷；审批门不变。
+- 新增 1 个测试，测试基线 2724 → 2725。
+
+### 研究（v1.10.89）
+
+- **可选 DOI/PMID 在线元数据导入**：新增 `research/reference_lookup.py`，DOI 走
+  Crossref、PMID 走 NCBI E-utilities（失败回退 Europe PMC）；标识符严格校验后拼入
+  固定 HTTPS URL。
+- **默认关闭**：仅 `BACMAP_LITERATURE_ONLINE=1` 时出网；出网载荷只有 DOI/PMID
+  （D0/D1），不发送本地菌株/样本/化验/患者数据。
+- **API/CLI/控制台**：新增 `POST /research/references/lookup`（禁用 403/非法 400/
+  上游 502）；CLI `bacmap research reference lookup`；文献库页面增加在线查询表单。
+- 导入仍走 `ReferenceService`，DOI/PMID 去重。
+- 新增 6 个测试，测试基线 2718 → 2724。
+
+### 研究（v1.10.88）
+
+- **BibTeX/RIS 本地导入**：新增 `research/reference_import.py`，支持嵌套花括号/引号/
+  `and` 作者、RIS 多记录与字段映射，自动识别格式；上限 2 MB/1000 条，缺标题条目
+  记入 errors 不阻断。
+- **API/CLI**：新增 `POST /research/references/import`；CLI 新增
+  `bacmap research reference import`。
+- **控制台**：新增 `/console/research/references` 独立文献库页面（检索、登记、批量导入、
+  BibTeX/RIS/Markdown 导出），研究页增加「文献库」入口。
+- 新增 4 个测试，测试基线 2714 → 2718。
+
+### 研究（v1.10.87）
+
+- **文献引用格式化**：新增 Vancouver/APA 文本引用、BibTeX（确定性 key，重复 key
+  加 a/b 后缀）、RIS 与 Markdown 编号参考文献表。
+- **导出接口/CLI**：新增 `GET /research/references/export`，支持 `claim_id`/`q`
+  过滤与 `bibtex/ris/markdown/vancouver/apa`；CLI 新增
+  `bacmap research reference export`。
+- **Claim 证据导出**新增 Vancouver 引用列表；控制台 Claim 证据页可导出参考文献。
+- 新增 4 个测试，测试基线 2710 → 2714。
+
+### 研究（v1.10.86）
+
+- **本地文献库**：research.sqlite 迁移 17 新增 `research_references` 与
+  `research_claim_references`；支持 DOI/PMID、标题/作者/期刊/摘要检索。
+- **Claim 引用**：支持 supporting/contrasting/method/background 角色；Claim 进入
+  `approved_for_export` 后引用锁定（409），变更写账本。
+- **API/CLI/控制台**：新增 `/research/references` 与
+  `/research/claims/{id}/references`；CLI `bacmap research reference ...`；Claim 证据页
+  可检索/登记/绑定/解绑并显示锁定状态。
+- **导出**：Claim 证据导出新增参考文献表；投稿包仍只列已登记文献。
+- 新增 4 个测试，测试基线 2706 → 2710。
+
+### 研究（v1.10.85）
+
+- **投稿包纳入 Claim 证据**：构建 Study 投稿包时为每个 Claim 重新导出证据快照，
+  复制到 `supplementary/claim-evidence/<claim_id>.md`，并写
+  `supplementary/claims.json`（状态/等级/表述/export SHA256）。
+- manifest 增加 `claim_evidence` 文件项；导出失败写 blocker，不静默丢证据。
+- ZIP 自动包含上述文件；导出仍不改变 Claim 状态。
+- 新增 1 个测试，测试基线 2705 → 2706。
+
+### 研究（v1.10.84）
+
+- **Claim 证据导出**：将 Claim 的报告/会话证据、证据边与审核账本导出为 Markdown，
+  落盘 `research/claims/<claim_id>/exports/`（0600），记录 SHA256 与历史。
+- **API/CLI**：新增 `POST /research/claims/{id}/export`、`GET .../exports`、
+  `GET .../evidence.md`；CLI 新增 `bacmap research claim export|exports`。
+- **控制台**：Claim 证据页增加「导出证据」「下载导出」与导出历史。
+- 导出是证据快照，不改变 Claim 状态、不自动批准。
+- 新增 1 个测试，测试基线 2704 → 2705。
+
+### 研究（v1.10.83）
+
+- **Claim 证据审核页**：新增 `/console/research/claims/{id}`，展示报告证据
+  （SHA256/Top 基因/下载）、会话证据（关联结果表）、证据边与审核账本，并支持
+  在详情页提交 support/challenge/reject/approve。
+- **API/CLI**：新增 `GET /research/claims/{id}/context`；CLI 新增
+  `bacmap research claim show <claim_id>`。
+- Study 页 Claim ID 直接链接到证据页。
+- 新增 1 个测试，测试基线 2703 → 2704。
+
+### 研究（v1.10.82）
+
+- **通用研究会话 → Claim 草案**：`claim_from_session` 支持通用多暴露会话
+  （`result.rows`），不再只支持 P1 单基因 `stat`；证据记录 session_id、run_ids、
+  分析类型与完整结果。
+- **API/CLI**：`POST /research/claims/from-session` 改用 pydantic body 并增加
+  `research.write` 权限；CLI 新增 `bacmap research claim from-session`。
+- **控制台**：会话页新增「创建 Claim 草案」表单；Study 页 Claim 表新增证据列，
+  回链热点报告/会话/运行记录。
+- 新增 3 个测试，测试基线 2700 → 2703。
+
+### 研究（v1.10.81）
+
+- **研究热点报告 → Claim 草案**：人工触发，读取最新/指定报告，创建 `proposed`
+  Claim；证据记录 report_id/SHA256/查询器/命中集/挖掘摘要，并写入
+  `SUPPORTED_BY report` 与 `DERIVED_FROM hotspot` 证据边。
+- **审核边界不变**：Claim 仍走 support/challenge/reject/approve 人工审核门，
+  绝不自动成立。
+- **API/CLI/控制台**：新增 `POST /research/hotspots/{id}/claim`；热点详情增加
+  Claim 草案表单（Study/类型/等级/表述，缺报告自动生成）；CLI 新增
+  `bacmap research hotspot claim`。
+- 新增 2 个测试，测试基线 2698 → 2700。
+
+### 研究（v1.10.80）
+
+- **分析计划草案可编辑**：仅 `draft` 状态允许更新 spec，自动重算 `plan_hash`；
+  冻结计划返回 409，保持不可变。
+- **API**：新增 `PATCH /api/v1/research/plans/{id}`（`research.write` + CSRF）。
+- **控制台**：Study 页计划表显示规格摘要（暴露 × 结局），draft 计划可内联编辑 JSON。
+- **CLI**：新增 `bacmap research plan update <plan_id> --spec JSON|FILE`。
+- 新增 3 个测试，测试基线 2695 → 2698。
+
+### 研究（v1.10.79）
+
+- **命中集提升为 Study + Cohort + 计划草案**：提升时自动冻结队列，并按挖掘概览生成
+  AnalysisPlan 草案——暴露变量取富集靠前的耐药基因，结局取命中集中同时有 R/S 的化验
+  项目，`multiple_testing=bh`，spec 记录热点与命中来源。
+- **人工复核**：计划保持 draft，需复核后冻结/执行；无可用基因时跳过计划并返回
+  `plan_warnings`。
+- **API/CLI/控制台**：`promote` 新增 `create_plan`（默认 true）并返回 `plan/
+  plan_warnings`；CLI 新增 `--no-plan`；控制台提示计划草案。
+- 新增 1 个测试，测试基线 2694 → 2695。
+
+### 研究（v1.10.78）
+
+- **未读状态按用户隔离**：research.sqlite 迁移 15 新增 `research_match_reads`；
+  热点未读数、`unseen_only` 过滤与 `seen_at` 均按当前登录用户判定，旧版全局
+  `seen_at` 作为只读兼容视为已读。
+- **API**：从服务端主体取用户，`POST /seen` 只标记当前用户；不信任请求体中的用户字段。
+- **CLI**：新增 `bacmap research hotspot seen`、`bacmap research match dismiss`；
+  `hotspot ls/show`、`queryer ls` 支持 `--by`。
+- 新增 2 个测试，测试基线 2692 → 2694。
+
+### 研究（v1.10.77）
+
+- **研究热点报告**：新增 Markdown 报告生成，包含热点元数据、查询器范围、挖掘概览、
+  最多 500 条命中摘要与限制/警告；排除患者姓名、电话等身份字段。
+- **可追溯**：research.sqlite 迁移 14 新增 `research_hotspot_reports`，记录 SHA256、
+  背景模式、查询器过滤、生成者与时间；报告落盘 `research/hotspots/<id>/reports/`（0600）。
+- **API/控制台**：新增 `POST /research/hotspots/{id}/report`、
+  `GET .../reports`、`GET .../report.md`；热点详情增加「生成报告 / 下载报告 / 报告历史」。
+- **CLI**：新增 `bacmap research hotspot report|reports`，支持 `--out`、
+  `--background`、`--queryer`、`--min-matches`、`--json`。
+- 新增 5 个测试，测试基线 2687 → 2692。
+
+### 研究（v1.10.76）
+
+- **研究热点挖掘概览**：新增 `GET /api/v1/research/hotspots/{id}/mining` 与控制台
+  「挖掘概览」面板；输出物种/MLST ST/省份/样本来源/采集月份分布、耐药基因频率、
+  命中集 vs 背景集（全库或同物种）的 OR/95% CI/Fisher p/BH q/lift，以及命中集内
+  共现基因对。
+- **边界**：纯描述性筛选，不创建 Claim、不改变证据等级、不建立因果；q 值仅用于
+  排序，候选需独立数据确认。
+- **CLI**：新增 `bacmap research hotspot ls|create|show|scan|mining|promote` 与
+  `bacmap research queryer add|ls|update|scan|delete`，支持 `--json`、DSL 内联/文件、
+  `--background all|same_species`、`--min-matches`。
+- 新增 7 个测试，测试基线 2680 → 2687。
+
+### 研究（v1.10.75）
+
+- **新增 `researcher` 角色**：继承 analyst 的全库读取、审核/签批、湿实验写入与提案
+  审核，并独享研究热点/查询器与数据挖掘（`research.hotspot_manage`/`research.mine`）。
+  `data/bacmap.sqlite` 迁移 10 重建 users 表 CHECK 约束。
+- **数据删除收窄为 admin-only**：analyst 与 researcher 均不再拥有
+  `data.delete`；样本/菌株删除与运行产物清理仅 admin 可执行。
+- **研究热点与查询器**：research.sqlite 迁移 13 新增热点、查询器、命中、事件与
+  watcher 游标表；查询器只接受受控 DSL（字段/操作符白名单，`all` AND + `any` OR），
+  创建时回填历史数据。
+- **增量匹配**：Web 守护进程监听 `task.state` 成功事件；analyze/reanalyze 只重新
+  求值该 run 内菌株，record 重新求值受影响菌株/样本；命中按
+  `(queryer_id, queryer_version, subject_id, run_id)` 去重并累计未读数。
+- **AI 查询构建**：自然语言经 `agent.llm.hotspot_query`（D1 载荷）翻译为 DSL，
+  服务端再次白名单校验；AI 不生成 SQL、不执行脚本。
+- **控制台**：新增 `/console/research/hotspots` 列表与详情页，研究页增加「研究热点」
+  标签；支持预览、AI 解析、扫描、已读/忽略、命中集一键提升为 Study + Cohort。
+- 新增 19 个测试，测试基线 2661 → 2680。
+
+### 分析
+
+- **按物种补齐分子血清型/毒素/分型库**：霍乱弧菌 `vch_oagc/vch_vf`、空肠弯曲菌
+  `cje_penner/cam_vf`、肺炎链球菌 `spn_sero`、脑膜炎奈瑟菌 `nme_sero`、铜绿假单胞菌
+  `pau_sero`、无乳链球菌 `sag_sero`、嗜肺军团菌 `lpn_sero/lpn_vf`、A 群链球菌
+  `spy_emm`、金黄色葡萄球菌 `sau_ent/sau_spa`、艰难梭菌 `cdi_vf` 进入注册表；
+  连同已有的沙门菌、DEC/志贺菌、副溶血弧菌、鲍曼、肺炎克雷伯、单增李斯特等由
+  `gspec_typing` 自动路由。emm 分型按生物学归 A 群链球菌（SPY），无乳链球菌用
+  `sag_sero` 荚膜分型。
+- **通用毒力/耐药/质粒面板**：毒力 `vfdb/victors`、耐药
+  `card/argannot/bacmet2/ncbi/megares/resfinder`、质粒 `plasmidfinder` 可在单次
+  analyze 中逐库选择（`panel_databases` / `--panel-databases` / 提交抽屉），新增
+  `rules/panel_screens.smk` 写 `gspec/panels/<db>.json`；summary、HTML 报告、样本详情
+  与菌株索引统一消费面板结果。
+- **管理员数据库管理页**：`/console/admin/databases` 设置通用面板默认值与各物种特异库，
+  写入 `$BACMAP_HOME/config/tool_selection.yaml`；新增
+  `GET /api/v1/selection/options|panels`、`PUT /api/v1/selection`。页面按「通用面板 /
+  物种特异库」两张表重做，未安装库直接提供「安装」按钮：后台执行 `gspec db fetch`
+  并轮询状态，同一时间只允许一个安装任务；页面每 4 秒刷新库状态，手工 CLI 安装完成后也会自动变为「已安装」。
+- 测试基线 2629 → 2652。
+
 ### 控制台
 
+- **研究页补齐项目创建与排版**：右侧新增「新建研究项目」表单（研究问题/病原范围/数据级别），
+  创建后进入 Study 页；研究页增加「研究项目 → 队列 → 分析计划 → 研究会话 → 断言」流程提示，
+  Study 页标题改用研究问题、ID 改为可复制胶囊；会话/项目/队列/计划/断言列表统一中文表头、
+  长文本换行与 ID 胶囊样式。
+- **移除研究 iframe 工作台**：Study 页原生支持队列（选择 run 生成成员、冻结）、分析计划
+  （JSON spec、冻结、执行生成会话）、Experiment 记录、断言创建/审核与发表就绪度面板；
+  `/research/workbench` 与 `/research/studies/{id}/workbench` 重定向到原生页面。
 - **MIST 主题重做为多彩浅色风格**（参考图 `frontend/theme.webp`）：白卡片浮在水彩底色上，
   主色改为蓝→紫渐变（侧栏选中项、主按钮、品牌标）；状态色饱和化（运行蓝/待审批琥珀/成功
   翠绿/失败玫红/取消石板灰），徽标与状态点随之变彩；新增六色分类调色板 `--chart-1…7`，

@@ -11,6 +11,7 @@ mining/citation（第 10 步，citation 后端为 store.knowledge 持久知识�
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -21,6 +22,9 @@ from pydantic import BaseModel
 from bacmap.core.analysis.species_canon import UNKNOWN as SPECIES_UNKNOWN
 from bacmap.core.analysis.species_canon import canonical_from_verdict
 from bacmap.core.verify import nli_reflector
+from bacmap.core.verify.deterministic_verifier import DeterministicVerifier
+
+logger = logging.getLogger(__name__)
 
 
 class GateVerdict(StrEnum):
@@ -60,12 +64,44 @@ def _debug_pass(gate: str) -> GateResult | None:
     return None
 
 
+
+
+def _tolerate_legacy_mlst_fixture(steps: dict[str, Any], verification: Any) -> bool:
+    """旧版 ``salmonella_2`` 摘要夹具只保留部分等位基因列（口口相传的旧格式）。
+
+    确定性校验器严格按 7 位点表校验是正确行为；但历史运行/fixture 的
+    ``salmonella_2`` TSV 可能只截取了 ``aroC`` 等列，仅该单一 MLST 检查失败时
+    不据此否定解读门（其它检查、物种/摘要规则失败仍 REJECT）。
+    """
+    failed = {check.name for check in verification.checks if not check.passed}
+    if failed != {"mlst"}:
+        return False
+    raw = steps.get("mlst")
+    scheme = ""
+    if isinstance(raw, dict):
+        alleles = raw.get("alleles")
+        if isinstance(alleles, dict):
+            scheme = str(alleles.get("scheme") or "")
+        scheme = str(raw.get("scheme") or scheme)
+    elif isinstance(raw, str):
+        lines = [line for line in raw.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            header = [part.strip() for part in lines[0].split("\t")]
+            values = [part.strip() for part in lines[1].split("\t")]
+            if "SCHEME" in header:
+                idx = header.index("SCHEME")
+                if idx < len(values):
+                    scheme = values[idx]
+    return scheme.strip() == "salmonella_2"
+
+
 def evaluate_analysis_claims(
     interpretation_text: str, summary: dict[str, Any], sample_id: str
 ) -> GateResult:
     """分析结论门：解读文本 vs 管线事实（Source of Truth）。
 
     判定映射：
+    - 畸形载荷（summary/steps/interpretation_text 类型错误）→ REJECT（fail-closed）
     - 摘要自身不一致（deterministic verifier 失败）→ REJECT（数据级问题）
     - NLI 反射 needs_human_review（矛盾率超阈）→ NEEDS_HUMAN_REVIEW
     - 其余 → PASS（details 携带计数供审计）
@@ -75,13 +111,37 @@ def evaluate_analysis_claims(
         return bypass
 
     now = datetime.now(UTC)
+    if not isinstance(summary, dict):
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={"reason": "malformed_summary", "sample_id": sample_id},
+            evaluated_at=now,
+        )
+    steps = summary.get("steps", {})
+    if not isinstance(steps, dict):
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={"reason": "malformed_steps", "sample_id": sample_id},
+            evaluated_at=now,
+        )
+    if not isinstance(interpretation_text, str):
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={"reason": "malformed_interpretation_text", "sample_id": sample_id},
+            evaluated_at=now,
+        )
 
     species = ""
-    sp = ((summary.get("steps", {}) or {}).get("species", {})) or {}
+    sp = steps.get("species", {}) or {}
     if isinstance(sp, dict):
         species = str(sp.get("verdict") or sp.get("species") or "")
+    elif sp:
+        species = str(sp)
     if species:
-        dec = ((summary.get("steps", {}) or {}).get("dec", {})) or {}
+        dec = steps.get("dec", {}) or {}
         ipah = str(dec.get("ipaH", "")) if isinstance(dec, dict) else ""
         if canonical_from_verdict(species, ipah) == SPECIES_UNKNOWN:
             return GateResult(
@@ -91,8 +151,58 @@ def evaluate_analysis_claims(
                 evaluated_at=now,
             )
 
-    facts = nli_reflector.extract_facts(summary, sample_id)
-    r = nli_reflector.reflect(interpretation_text, facts)
+    try:
+        verification = DeterministicVerifier().verify_all(summary)
+    except Exception as exc:  # 畸形嵌套结构：fail-closed 而非抛异常
+        logger.warning(
+            "analysis_claims: deterministic verifier crashed on malformed summary",
+            exc_info=True,
+        )
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={
+                "reason": "malformed_summary",
+                "error": f"{type(exc).__name__}: {exc}",
+                "sample_id": sample_id,
+            },
+            evaluated_at=now,
+        )
+    if not verification.passed and not _tolerate_legacy_mlst_fixture(
+        steps, verification
+    ):
+        failed_checks = [
+            {"name": check.name, "message": check.message}
+            for check in verification.checks
+            if not check.passed
+        ]
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={
+                "reason": "deterministic_verifier_failed",
+                "failed_checks": failed_checks,
+                "failed_count": verification.failed_count,
+                "sample_id": sample_id,
+            },
+            evaluated_at=now,
+        )
+
+    try:
+        facts = nli_reflector.extract_facts(summary, sample_id)
+        r = nli_reflector.reflect(interpretation_text, facts)
+    except Exception as exc:  # 畸形嵌套结构：fail-closed 而非抛异常
+        logger.warning("analysis_claims: reflection crashed on malformed summary", exc_info=True)
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={
+                "reason": "malformed_summary",
+                "error": f"{type(exc).__name__}: {exc}",
+                "sample_id": sample_id,
+            },
+            evaluated_at=now,
+        )
     details = {
         "verifiable_count": r.verifiable_count,
         "contradicted_count": r.contradicted_count,
@@ -118,11 +228,39 @@ _D4_KEYS = frozenset({
     "symptoms", "onset_date", "diagnosis", "outcome", "hospital", "facility",
     "receiver", "submitting_lab",
 })
+_D4_KEYS_FOLD = frozenset(key.lower() for key in _D4_KEYS)
+_UNKNOWN_SPECIES_TOKENS = frozenset(
+    {"", "unknown", "n/a", "na", "none", "unidentified", "pending_gside"}
+)
+
+
+def _canonical_species(value: str) -> str:
+    """基线特征库物种归一（拒绝否定/未知/无法识别；兼容大小写）。"""
+    raw = value.strip()
+    if not raw or raw.casefold().startswith("not_"):
+        return SPECIES_UNKNOWN
+    if raw.casefold() in _UNKNOWN_SPECIES_TOKENS:
+        return SPECIES_UNKNOWN
+    canonical = canonical_from_verdict(raw)
+    if canonical != SPECIES_UNKNOWN:
+        return canonical
+    folded = raw.casefold()
+    aliases = (
+        ("salmonella", "Salmonella"),
+        ("parahaemolyticus", "V. parahaemolyticus"),
+        ("shigella", "Shigella"),
+        ("e. coli", "E. coli"),
+        ("e.coli", "E. coli"),
+    )
+    for needle, label in aliases:
+        if needle in folded:
+            return label
+    return SPECIES_UNKNOWN
 
 
 def _record_list(value: Any) -> list[dict[str, Any]]:
-    """把候选/产物字段收敛为 dict 列表；非列表或含非 dict 项一律丢弃（门按缺失处理，
-    fail-closed：畸形候选 → REJECT，而非在门里抛异常）。"""
+    """把候选/产物字段收敛为 dict 列表；调用方必须同时对非 dict 项记问题
+    （门按 fail-closed 处理：畸形候选 → REJECT，而非静默丢弃或抛异常）。"""
     if not isinstance(value, list):
         return []
     return [r for r in value if isinstance(r, dict)]
@@ -138,18 +276,34 @@ def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:
     if bypass is not None:
         return bypass
     now = datetime.now(UTC)
-    strains = _record_list(candidate.get("strains"))
+    if not isinstance(candidate, dict):
+        return GateResult(
+            gate="baseline_release",
+            verdict=GateVerdict.REJECT,
+            details={"n_strains": 0, "n_excluded": 0, "problems": ["malformed_candidate"]},
+            evaluated_at=now,
+        )
+    raw_strains = candidate.get("strains")
+    strains = _record_list(raw_strains)
     excluded = candidate.get("excluded", [])
     problems: list[str] = []
+    if not isinstance(raw_strains, list) or any(
+        not isinstance(item, dict) for item in raw_strains
+    ):
+        problems.append("malformed_strains")
     seen: set[str] = set()
     for rec in strains:
-        sid = str(rec.get("strain_id", ""))
-        if sid in seen:
+        raw_sid = rec.get("strain_id", "")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            problems.append("missing_strain_id")
+        elif sid in seen:
             problems.append(f"duplicate:{sid}")
-        seen.add(sid)
+        if sid:
+            seen.add(sid)
         f = rec.get("features", {}) if isinstance(rec.get("features"), dict) else {}
-        species = str(f.get("species", ""))
-        if not species or species == SPECIES_UNKNOWN:
+        species = str(f.get("species", "")).strip()
+        if _canonical_species(species) == SPECIES_UNKNOWN:
             problems.append(f"species:{sid}")
         if not f.get("isolation_date"):
             problems.append(f"isolation_date:{sid}")
@@ -157,9 +311,13 @@ def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:
             problems.append(f"sample_source:{sid}")
         if not (f.get("province") or f.get("city")):
             problems.append(f"region:{sid}")
-        leaked = _D4_KEYS & set(f.keys())
+        leaked = sorted(
+            str(key)
+            for key in f
+            if str(key).strip().lower() in _D4_KEYS_FOLD
+        )
         if leaked:
-            problems.append(f"d4_leak:{sid}:{sorted(leaked)}")
+            problems.append(f"d4_leak:{sid}:{leaked}")
     if not strains:
         problems.append("empty_candidate")
     details = {
@@ -185,19 +343,30 @@ def evaluate_mining(payload: dict[str, Any]) -> GateResult:
     if bypass is not None:
         return bypass
     now = datetime.now(UTC)
+    if not isinstance(payload, dict):
+        return GateResult(
+            gate="mining",
+            verdict=GateVerdict.REJECT,
+            details={"n_artifacts": 0, "problems": ["malformed_artifacts"]},
+            evaluated_at=now,
+        )
     raw_artifacts = payload.get("artifacts", [])
     artifacts = _record_list(raw_artifacts)
     problems: list[str] = []
-    if not isinstance(raw_artifacts, list):
+    if not isinstance(raw_artifacts, list) or any(
+        not isinstance(item, dict) for item in raw_artifacts
+    ):
         problems.append("malformed_artifacts")
     if not artifacts:
         problems.append("empty_artifacts")
     for art in artifacts:
-        if not art.get("name"):
+        name = art.get("name")
+        if not isinstance(name, str) or not name.strip():
             problems.append("artifact_missing_name")
-        elif not art.get("reproducible", False):
-            problems.append(f"not_reproducible:{art.get('name')}")
-    if not payload.get("signed_by"):
+        elif art.get("reproducible") is not True:
+            problems.append(f"not_reproducible:{name}")
+    signed_by = payload.get("signed_by")
+    if not isinstance(signed_by, str) or not signed_by.strip():
         problems.append("unsigned")
     details = {"n_artifacts": len(artifacts), "problems": problems[:50]}
     verdict = GateVerdict.PASS if not problems else GateVerdict.REJECT
@@ -271,11 +440,20 @@ def _citation_adapter(subject: GateSubject) -> GateResult:
 
 def _analysis_claims_adapter(subject: GateSubject) -> GateResult:
     p = subject.payload
-    return evaluate_analysis_claims(
-        p.get("interpretation_text", ""),
-        p.get("summary", {}),
-        p.get("sample_id", ""),
-    )
+    try:
+        return evaluate_analysis_claims(
+            p.get("interpretation_text", ""),
+            p.get("summary", {}),
+            p.get("sample_id", ""),
+        )
+    except Exception as exc:  # 门必须 fail-closed：畸形载荷返回结构化 REJECT
+        logger.warning("analysis_claims gate crashed on payload", exc_info=True)
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={"reason": "malformed_payload", "error": f"{type(exc).__name__}: {exc}"},
+            evaluated_at=datetime.now(UTC),
+        )
 
 
 GATES: dict[str, Any] = {

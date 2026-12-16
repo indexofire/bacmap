@@ -64,24 +64,29 @@ so there is nothing to rebuild.
 
 ## Roles
 
-| Permission | admin | analyst | user |
-|---|---|---|---|
-| Read all specimens/isolates/results | yes | yes | own only |
-| Submit analysis tasks | yes | yes | yes |
-| Create/confirm plans, approve tasks | yes | yes | no |
-| Record metadata/lab/knowledge | yes | yes | no |
-| Upload wet-lab import proposals | yes | yes | yes (own only, review required) |
-| Propose edits/deletes/creates/links | yes | yes | yes (own visible data, review required) |
-| Review proposals | yes | yes | no |
-| Delete specimens/isolates, purge runs | yes | yes | no |
-| Research, runs, GOM, system overview | yes | yes | no |
-| Manage users | yes | no | no |
-| Install/remove third-party console themes | yes | no | no |
+| Permission | admin | researcher | analyst | user |
+|---|---|---|---|---|
+| Read all specimens/isolates/results | yes | yes | yes | own only |
+| Submit analysis tasks | yes | yes | yes | yes |
+| Create/confirm plans, approve tasks | yes | yes | yes | no |
+| Record metadata/lab/knowledge | yes | yes | yes | no |
+| Upload wet-lab import proposals | yes | yes | yes | yes (own only, review required) |
+| Propose edits/deletes/creates/links | yes | yes | yes | yes (own visible data, review required) |
+| Review proposals | yes | yes | yes | no |
+| Delete specimens/isolates, purge runs | yes | no | no | no |
+| Research, runs, GOM, system overview | yes | yes | yes | no |
+| Create research hotspots/queryers and mine matches | yes | yes | no | no |
+| Manage users | yes | no | no | no |
+| Install/remove third-party console themes | yes | no | no | no |
+
+`researcher` combines the analyst review surface with exclusive research-hotspot and
+data-mining abilities. Data deletion is deliberately admin-only. Ordinary `user` accounts are
+also denied the `/gvixb` HTML/API visualization routes (they require `data.read_all`).
 
 After approval, unowned specimens/isolates are claimed for the submitter; existing owners
 are never overwritten. For a `user`, "own" means tasks/plans whose `submitted_by` is their username, plus
 specimens/isolates/results whose `owner_user_id` is theirs. Legacy unowned data is visible
-only to analyst/admin; an administrator can assign it with
+only to analyst/researcher/admin; an administrator can assign it with
 `bacmap specimen assign-owner <specimen> <username>`.
 
 ## Security
@@ -92,7 +97,9 @@ only to analyst/admin; an administrator can assign it with
   only a random token. Disabling a user or resetting a password revokes that user's sessions and API
 tokens immediately; a role change applies on the next request.
 - Login throttling: 10 failures per username + source IP in 5 minutes returns 429.
-- CSRF: the ADR-14 controls remain (`SameSite=Strict`, `Origin/Referer`, double-submit).
+- CSRF: the ADR-14 controls remain (`SameSite=Strict`, `Origin/Referer`, double-submit) for
+  cookie sessions. Bearer requests (`Authorization: Bearer` API token or deployment token)
+  carry no cookie and are exempt from the CSRF cookie check.
 - Approvals and plan confirmations use the server-side principal; the request-body
   `approver`/`confirmer` fields are only kept for the legacy single-token mode.
 - Audit: login/logout/user creation/role changes/disable are appended to the domain event
@@ -105,15 +112,16 @@ tokens immediately; a role change applies on the next request.
 
 ## Storage
 
-`data/bacmap.sqlite` migration 4:
+`data/bacmap.sqlite` migration 4 (role check extended in migration 10; migration 11 adds `api_tokens.token_id` and the normalized `chat_session_tasks` table):
 
 ```
 users(user_id, username UNIQUE COLLATE NOCASE, password_hash, role,
       display_name, disabled, created_at, updated_at)
 web_sessions(session_hash PK, user_id, created_at, expires_at,
              last_seen_at, client_ip, user_agent)
-api_tokens(token_hash PK, user_id, name, created_at, last_used_at,
-           expires_at, revoked_at)
+api_tokens(token_hash PK, token_id UNIQUE, user_id, name, created_at,
+           last_used_at, expires_at, revoked_at)
+chat_sessions / chat_messages / chat_session_tasks
 specimens.owner_user_id / isolates.owner_user_id
 ```
 
@@ -123,7 +131,7 @@ The last active administrator cannot be disabled or demoted.
 
 ```bash
 bacmap user list
-bacmap user create <username> --role admin|analyst|user
+bacmap user create <username> --role admin|researcher|analyst|user
 bacmap user set-role <username> admin
 bacmap user disable <username> [--enable]
 bacmap user passwd <username>

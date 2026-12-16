@@ -305,6 +305,10 @@ class TestMapWorkflowOutcome:
         assert state is TaskState.CANCELLED
         assert msg is None  # None → SQL COALESCE 保持库中原值
 
+    def test_success_with_cancelled_status_maps_cancelled(self):
+        state, _ = eng._map_workflow_outcome("SUCCESS", {"status": "CANCELLED"}, None)
+        assert state is TaskState.CANCELLED
+
     def test_error_uses_fallback_then_status_hint(self):
         state, msg = eng._map_workflow_outcome("ERROR", {}, None)
         assert (state, msg) == (TaskState.FAILED, "workflow ERROR")
@@ -615,11 +619,9 @@ class TestRunScopedReads:
             rd = run_results_dir(tmp_path, params["task_id"])
             rep = rd / "S1" / "report"
             rep.mkdir(parents=True)
-            (rep / "S1_summary.json").write_text(
-                json.dumps(
-                    {"sample": "S1", "steps": {"species": {"verdict": "Salmonella"}}}
-                )
-            )
+            summary = _sal_summary()
+            summary["sample"] = "S1"
+            (rep / "S1_summary.json").write_text(json.dumps(summary))
             return _Proc(0)
 
         monkeypatch.setattr(eng, "_run_snakemake", fake_run)

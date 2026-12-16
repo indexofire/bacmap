@@ -45,16 +45,21 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
   签字由人完成。
 - **不可变证据** — run 级结果、`runs.sqlite` 运行记录、含哈希/工具版本/种子的 manifest、版本化
   GOM 对象。
-- **仅 MCP 的智能体接入** — 21 个读/算注册表工具 + 计划/任务/记录工具，按固定的 `cloud`（默认）或
+- **仅 MCP 的智能体接入** — 16 个读/算注册表工具 + 计划/任务/记录工具，按固定的 `cloud`（默认）或
   `local-trusted` 数据分级 Profile 裁剪；配置 gaxis 上游后可额外获得 `bacmap_chart_*` 图表工具。
   可选 `[web.chat]` 原生控制台对话默认关闭（ADR-21 有限放宽，v1.10.58）。
 - **多种界面** — `/console/` 的 Vue 3 控制台（暗色/浅色/灰色/雾面水彩内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K 命令面板）、CLI、TUI、
   JSON API `/api/v1`、MCP（stdio / Streamable HTTP）。
 - **个人模式或本地账号** — `BACMAP_WEB_AUTH=personal` 用 `bacmap personal init` 生成的一次性
-  访问密钥登录，单用户拥有全部功能；`BACMAP_WEB_AUTH=accounts` 提供 admin/analyst/user 角色，
-  普通用户只能看到自己提交/归属的任务、计划与数据，修改/删除/新建同样走审核队列。
-  单令牌模式仍是默认。见
+  访问密钥登录，单用户拥有全部功能；`BACMAP_WEB_AUTH=accounts` 提供
+  admin/researcher/analyst/user 角色，普通用户只能看到自己提交/归属的任务、计划与数据，
+  researcher 额外拥有研究热点与数据挖掘能力，数据删除仅 admin 可执行；修改/删除/新建
+  同样走审核队列。单令牌模式仍是默认。见
   [多用户与角色](docs/concepts/accounts.zh.md)。
+- **研究热点** — 一个热点挂载 1–N 个受控 DSL 查询器；新分析完成后只重新求值受影响的
+  菌株，命中去重后追加并提示未读数，命中集可一键提升为 Study + Cohort。自然语言问题由
+  LLM 层翻译为 DSL，服务端再次校验；不执行任意 SQL。见
+  [研究热点](docs/guide/research-workbench.zh.md#研究热点与查询器v11075)。
 - **gvixb 集成** — 从控制台的样本、运行和 GOM 页面直接打开线性组装、Bakta/eggNOG 注释圈图、
   SNP 进化树及 gmlst 原始 MST；全部资源本地化，历史结果严格按运行读取。
 

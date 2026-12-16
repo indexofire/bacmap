@@ -30,7 +30,7 @@ const filtered = computed(() => {
   const rows = q
     ? items.value.filter((item) => item.species.toLowerCase().includes(q))
     : items.value
-  return sortRows(rows as unknown as Record<string, unknown>[], sort.value, order.value, 'species') as unknown as SpeciesSummary[]
+  return sortRows(rows, sort.value, order.value, 'species')
 })
 
 async function load() {

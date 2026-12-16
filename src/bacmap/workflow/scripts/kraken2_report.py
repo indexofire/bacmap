@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re as _re
 import sys
 from pathlib import Path
 from typing import Any
@@ -107,9 +108,59 @@ def build_result(report_text: str, bracken_text: str, declared_species: str) -> 
     }
 
 
+def _species_tokens(value: str) -> tuple[str, ...]:
+    """Lowercase word tokens; underscores/slashes become separators."""
+    return tuple(
+        part
+        for part in _re.findall(r"[0-9a-z\u4e00-\u9fff]+", value.lower())
+        if part
+    )
+
+
+def _declared_candidates(declared: str) -> set[tuple[str, ...]]:
+    """All tokenized names for the declared species (code/label/display name)."""
+    names: set[tuple[str, ...]] = set()
+    raw = _species_tokens(declared)
+    if raw:
+        names.add(raw)
+    from bacmap.core.pathogen_registry import load_registry, resolve_species
+
+    code = resolve_species(declared)
+    if code:
+        spec = load_registry().pathogens.get(code)
+        if spec is not None:
+            for value in (spec.display_name, *spec.gside_labels):
+                tokens = _species_tokens(value)
+                if tokens:
+                    names.add(tokens)
+    return names
+
+
+def _tokens_match_prefix(shorter: tuple[str, ...], longer: tuple[str, ...]) -> bool:
+    if not shorter or len(shorter) > len(longer):
+        return False
+    for index, (left, right) in enumerate(
+        zip(shorter, longer, strict=False)
+    ):
+        if index == 0:
+            # gside labels abbreviate the genus (V_parahaemolyticus vs
+            # Vibrio parahaemolyticus); accept a prefix on the genus token.
+            if not (left.startswith(right) or right.startswith(left)):
+                return False
+        elif left != right:
+            return False
+    return True
+
+
 def _matches_declared(name: str, declared: str) -> bool:
-    declared = declared.strip().lower()
-    return bool(declared) and declared in name.lower()
+    target_tokens = _species_tokens(name)
+    if not target_tokens:
+        return False
+    return any(
+        _tokens_match_prefix(candidate, target_tokens)
+        or _tokens_match_prefix(target_tokens, candidate)
+        for candidate in _declared_candidates(declared)
+    )
 
 
 def main() -> int:

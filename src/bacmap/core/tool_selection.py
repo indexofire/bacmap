@@ -29,9 +29,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from bacmap.config import BACMAP_HOME
+from bacmap.core.analysis.database_panels import (
+    DEFAULT_PANELS,
+    PANEL_GROUPS,
+    panel_databases,
+)
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
 from bacmap.core.species_codes import UNK
 
@@ -46,6 +51,9 @@ GmlstMode = Literal["mlst", "cgmlst", "wgmlst", "tgmlst"]
 
 _SAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CODE_RE = re.compile(r"^[A-Z]{3}$")
+# Database / gmlst scheme names are interpolated into workflow shell commands;
+# keep the same conservative character set as catalog validation.
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class SelectionError(Exception):
@@ -76,6 +84,41 @@ class SelectionDefaults(BaseModel):
         ):
             return {"gspec": {"mode": value["mode"]}}
         return value
+
+
+class PanelSelection(BaseModel):
+    """与物种无关的通用筛查面板（管理员默认值 / 用户单次覆盖）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    virulence: list[str] = Field(default_factory=lambda: list(DEFAULT_PANELS["virulence"]))
+    amr: list[str] = Field(default_factory=lambda: list(DEFAULT_PANELS["amr"]))
+    plasmid: list[str] = Field(default_factory=lambda: list(DEFAULT_PANELS["plasmid"]))
+
+    @field_validator("virulence", "amr", "plasmid")
+    @classmethod
+    def _clean_databases(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        group = str(info.field_name)
+        allowed = set(PANEL_GROUPS[group])
+        out: list[str] = []
+        for item in value:
+            name = str(item).strip()
+            if not name or name in out:
+                continue
+            if name not in allowed:
+                raise ValueError(
+                    f"{name!r} is not a {group} panel database; "
+                    f"allowed: {sorted(allowed)}"
+                )
+            out.append(name)
+        return out
+
+    def as_groups(self) -> dict[str, list[str]]:
+        return {
+            "virulence": list(self.virulence),
+            "amr": list(self.amr),
+            "plasmid": list(self.plasmid),
+        }
 
 
 class GspecSelection(BaseModel):
@@ -168,6 +211,7 @@ class ToolSelection(BaseModel):
         "bacmap.tool_selection/1", "bacmap.db_selection/1"
     ] = Field(default="bacmap.tool_selection/1", alias="schema")
     defaults: SelectionDefaults = Field(default_factory=SelectionDefaults)
+    panels: PanelSelection = Field(default_factory=PanelSelection)
     species: dict[str, SpeciesSelection] = Field(default_factory=dict)
     samples: dict[str, SampleSelection] = Field(default_factory=dict)
     meta: SelectionMeta = Field(default_factory=SelectionMeta)
@@ -199,23 +243,39 @@ class ToolSelection(BaseModel):
         sample: str | None = None,
         registry: PathogenRegistry | None = None,
     ) -> list[str]:
-        """Sample override → species override → registry default → ``[]``."""
-        if sample and sample in self.samples:
-            sample_gspec = self.samples[sample].gspec
-            if sample_gspec is not None:
-                return list(sample_gspec.databases)
+        """Sample override → species override → registry default → ``[]``.
 
+        Both species and sample overrides honor their ``mode`` (falling back to
+        ``defaults.gspec.mode``): ``extend`` merges with the effective list
+        below it, while ``replace`` swaps it out.
+        """
         key = code or UNK
         reg = registry or load_registry()
         defaults = _registry_gspec_defaults(reg, key)
         spec = self.species.get(key)
-        if spec is None or spec.gspec is None:
-            return defaults
+        effective = defaults
+        if spec is not None and spec.gspec is not None:
+            mode = spec.gspec.mode or self.defaults.gspec.mode
+            if mode == "replace":
+                effective = list(spec.gspec.databases)
+            else:
+                effective = _dedupe([*defaults, *spec.gspec.databases])
 
-        mode = spec.gspec.mode or self.defaults.gspec.mode
-        if mode == "replace":
-            return list(spec.gspec.databases)
-        return _dedupe([*defaults, *spec.gspec.databases])
+        if sample and sample in self.samples:
+            sample_gspec = self.samples[sample].gspec
+            if sample_gspec is not None:
+                sample_mode = sample_gspec.mode or self.defaults.gspec.mode
+                if sample_mode == "replace":
+                    return list(sample_gspec.databases)
+                return _dedupe([*effective, *sample_gspec.databases])
+        return effective
+
+    def effective_panel_databases(self) -> list[str]:
+        """管理员默认面板 → 固定顺序的数据库列表（空列表表示关闭该组）。"""
+        return panel_databases(self.panels.as_groups())
+
+    def panel_groups(self) -> dict[str, list[str]]:
+        return self.panels.as_groups()
 
     def effective_gmlst(
         self,
@@ -268,6 +328,23 @@ class ToolSelection(BaseModel):
             code, sample=sample, registry=registry
         )
 
+    def assert_safe(self) -> None:
+        """Reject unsafe selection keys/names before they reach workflow shells.
+
+        The overlay is user-editable YAML and its species/sample keys plus
+        database/scheme names are interpolated into Snakemake shell commands.
+        CLI ``validate`` reports issues for arbitrary in-memory models; runtime
+        loading/workflow startup calls this fail-closed check.
+        """
+        for code, species_entry in self.species.items():
+            if not validate_species_code(code):
+                raise SelectionError(f"invalid species code in tool selection: {code!r}")
+            _assert_entry_safe("species", code, species_entry)
+        for sample, sample_entry in self.samples.items():
+            if not validate_sample_id(sample):
+                raise SelectionError(f"invalid sample id in tool selection: {sample!r}")
+            _assert_entry_safe("sample", sample, sample_entry)
+
 
 # Old class name kept for call sites that have not migrated yet.
 DbSelection = ToolSelection
@@ -306,6 +383,27 @@ def default_gmlst_plan(
 ) -> GmlstPlan:
     """Registry default gmlst modes/schemes for a species code."""
     return _registry_gmlst_defaults(registry or load_registry(), code or UNK)
+
+
+def _assert_entry_safe(
+    kind: str, key: str, entry: SpeciesSelection | SampleSelection
+) -> None:
+    if entry.gspec is not None:
+        for database in entry.gspec.databases:
+            if not database or not _SAFE_NAME_RE.match(database):
+                raise SelectionError(
+                    f"unsafe database name {database!r} in tool selection {kind} {key!r}"
+                )
+    if entry.gmlst is not None:
+        for mode_key, scheme in entry.gmlst.schemes.items():
+            if not mode_key or not _SAFE_NAME_RE.match(str(mode_key)):
+                raise SelectionError(
+                    f"unsafe gmlst mode key {mode_key!r} in tool selection {kind} {key!r}"
+                )
+            if not scheme or not _SAFE_NAME_RE.match(scheme):
+                raise SelectionError(
+                    f"unsafe gmlst scheme {scheme!r} in tool selection {kind} {key!r}"
+                )
 
 
 def _registry_gspec_defaults(registry: PathogenRegistry, code: str) -> list[str]:
@@ -387,7 +485,11 @@ def load_selection_data(raw: Any, *, source: str = "<memory>") -> ToolSelection:
     if not isinstance(raw, dict):
         raise SelectionError(f"tool selection must be a mapping ({source})")
     try:
-        return ToolSelection.model_validate(raw)
+        selection = ToolSelection.model_validate(raw)
+        selection.assert_safe()
+        return selection
+    except SelectionError as exc:
+        raise SelectionError(f"invalid tool selection ({source}): {exc}") from exc
     except Exception as exc:  # pydantic ValidationError carries the field detail
         raise SelectionError(f"invalid tool selection ({source}): {exc}") from exc
 
@@ -402,6 +504,8 @@ def selection_to_yaml(selection: ToolSelection) -> str:
         defaults["gmlst"] = {"mode": selection.defaults.gmlst.mode}
     if defaults:
         payload["defaults"] = defaults
+    if selection.panels != PanelSelection():
+        payload["panels"] = selection.panels.as_groups()
     if selection.species:
         payload["species"] = {
             code: _entry_payload(selection.species[code])
@@ -442,6 +546,7 @@ def write_selection(
     selection: ToolSelection, path: str | Path, *, backup: bool = True
 ) -> Path:
     """Atomically write the overlay (``.bak`` keeps the previous document)."""
+    selection.assert_safe()
     target = Path(path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     if backup and target.is_file():

@@ -52,7 +52,8 @@ the upstream `scripts/preview/preview-dev.html`); the upstream preview-dev file 
 - parsing assembly FASTA, CARD/VFDB TSVs, Bakta GFF3, eggNOG TSVs, tree summaries and gmlst MST;
 - serving `/api/v1/gvixb/...`;
 - serving gvixb assets from `/static/gvixb/`;
-- Web authentication and CSP/security headers.
+- Web authentication and CSP/security headers. In accounts mode, `/gvixb/...` HTML pages and
+  `/api/v1/gvixb/...` endpoints require `data.read_all`; ordinary `user` accounts are denied.
 
 gvixb is not given direct access to `results/`, SQLite files or bacmap configuration.
 

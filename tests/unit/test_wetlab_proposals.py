@@ -226,6 +226,46 @@ def test_version_conflict_blocks_approval(proposal_home):
     assert "changed" in conflict.text
 
 
+def test_proposal_cannot_inject_engine_params(proposal_home):
+    _home, engine, client = proposal_home
+    _login(client, "alice", "alice-pass")
+    response = _propose(
+        client,
+        {
+            "kind": "specimen_metadata",
+            "specimen_id": "SP-A",
+            "data": {"province": "广东"},
+            "home": "/tmp/evil-home",
+            "submitted_by": "bob",
+            "task_id": "f" * 32,
+            "cores": 999,
+        },
+    )
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert "home" not in job.get("summary", {}).get("fields", [])
+    _login(client, "analyst", "analyst-pass")
+    approved = client.post(
+        f"/api/v1/imports/{job['job_id']}/approve",
+        headers=_csrf(client),
+        json={},
+    )
+    assert approved.status_code == 200, approved.text
+    import json
+    import sqlite3
+
+    with sqlite3.connect(str(engine.db)) as conn:
+        row = conn.execute(
+            "SELECT params_json, submitted_by FROM tasks WHERE task_id = ?",
+            (approved.json()["task_id"],),
+        ).fetchone()
+    assert row is not None
+    params = json.loads(row[0])
+    assert params["home"] == str(engine.home)
+    assert params["submitted_by"] == "web:analyst"
+    assert row[1] == "web:analyst"
+
+
 def test_user_upload_rejects_rows_for_another_users_specimen(proposal_home):
     _, _, client = proposal_home
     _login(client, "alice", "alice-pass")

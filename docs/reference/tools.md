@@ -1,11 +1,11 @@
 # bacmap Tool Reference
 
 
-The tool registry in `bacmap.tools.registry` is the single catalog of what bacmap can do. Each entry is a `ToolSpec` with a name, version, description, effect, and trust layer. One source of truth feeds the MCP server and the interfaces that call tool handlers. This page documents all 28 registered tools; all currently sit at version 0.1.0.
+The tool registry in `bacmap.tools.registry` is the single catalog of what bacmap can do. Each entry is a `ToolSpec` with a name, version, description, effect, and trust layer. One source of truth feeds the MCP server and the interfaces that call tool handlers. This page documents all 26 registered tools; all currently sit at version 0.1.0.
 
-Every tool carries an effect label. `read` tools query stored results. `compute` tools run analysis or wrap external binaries without writing persistent state. `write` tools change the GOM or the database, and they are never registered into MCP directly. The MCP server exposes the 21 read/compute tools plus the task tools `bacmap_submit_task`, `bacmap_task_status`, `bacmap_task_result` and `bacmap_task_cancel` (v1.5.2), the read-only database preflight `bacmap_database_status` (v1.10.38), the plan tools `bacmap_create_plan`, `bacmap_revise_plan` and `bacmap_get_plan`, `bacmap_record_data` (local-trusted only, v1.8.4) and `bacmap_confirm_plan_locally` (stdio dialog, v1.9.0). Tasks reach the engine only through task submission or a plan confirmed in the bacmap CLI/Web; there is no model-confirm tool. In read-only mode (`bacmap start mcp --read-only`), even the task tools stay unregistered. From v1.5 each MCP instance is also filtered by its **profile** (ADR-12/16): the default `cloud` profile only exposes read/compute tools whose output data class is at or below `cloud_max_data_class` (D1 by default, so only `bio_list_reference_genomes`, `bio_diagnose` and `bio_describe_schema`; the plan/task/capability tools are added separately), while `local-trusted` (an explicit administrator opt-in) exposes all 21 read/compute tools. See [Agents & plans](../guide/agent-plans.md).
+Every tool carries an effect label. `read` tools query stored results. `compute` tools run analysis or wrap external binaries without writing persistent state. `write` tools change the GOM or the database, and they are never registered into MCP directly. The MCP server exposes the 16 read/compute tools plus the task tools `bacmap_submit_task`, `bacmap_task_status`, `bacmap_task_result` and `bacmap_task_cancel` (v1.5.2), the read-only database preflight `bacmap_database_status` (v1.10.38), the plan tools `bacmap_create_plan`, `bacmap_revise_plan` and `bacmap_get_plan`, `bacmap_record_data` (local-trusted only, v1.8.4) and `bacmap_confirm_plan_locally` (stdio dialog, v1.9.0). Tasks reach the engine only through task submission or a plan confirmed in the bacmap CLI/Web; there is no model-confirm tool. In read-only mode (`bacmap start mcp --read-only`), even the task tools stay unregistered. From v1.5 each MCP instance is also filtered by its **profile** (ADR-12/16): the default `cloud` profile only exposes read/compute tools whose output data class is at or below `cloud_max_data_class` (D1 by default, so only `bio_list_reference_genomes`, `bio_diagnose` and `bio_describe_schema`; the plan/task/capability tools are added separately), while `local-trusted` (an explicit administrator opt-in) exposes all 16 read/compute tools. See [Agents & plans](../guide/agent-plans.md).
 
-Trust layers mark how much autonomy the calling layer has: L1 is the fixed pipeline, invoke only, no rewriting; L2 is controlled exploration in a sandbox with human review; L3 is free conversation behind gates. The 28 tools split into 11 read, 10 compute, and 7 write. The seven write tools are `bio_analyze_pathogen`, `bio_generate_report`, `bio_add_lab_result`, `bio_add_metadata`, `bio_align`, `bio_samtools`, and `bio_variant`. The last three write to a caller-chosen output path and pass raw `extra_args` to the aligner/samtools/bcftools command line, so they count as write tools and are not exposed over MCP or to the built-in chat agent (v1.10.62).
+Trust layers mark how much autonomy the calling layer has: L1 is the fixed pipeline, invoke only, no rewriting; L2 is controlled exploration in a sandbox with human review; L3 is free conversation behind gates. The 26 tools split into 11 read, 5 compute, and 10 write. The ten write tools are `bio_analyze_pathogen`, `bio_generate_report`, `bio_align`, `bio_samtools`, `bio_variant`, `bio_seq_ops`, `bio_fastq_qc`, `bio_seq_convert`, `bio_blast`, and `bio_verify_result`. Wet-lab metadata/lab-result writes go through the Web/CLI record paths and task layer; the retired `bio_add_metadata`/`bio_add_lab_result` registry entries are not exposed. The align/samtools/variant trio writes to a caller-chosen output path and passes raw `extra_args` to the aligner/samtools/bcftools command line; `bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast` accept an output/report path; and `bio_verify_result` writes NLI reflection events into GOM when given interpretation text. All are therefore effect=`write` and are not exposed over MCP or to the built-in chat agent.
 
 ## Calling a tool
 
@@ -34,15 +34,13 @@ exception type only; full details stay in logs.
 
 | Tool | Effect | Purpose |
 | --- | --- | --- |
-| bio_add_lab_result | write | Record a wet lab result (AST, serology, biochemical, PCR) for a sample |
-| bio_add_metadata | write | Add or update strain background and epidemiological metadata |
 | bio_align | write | Align reads to a reference genome (BWA-MEM, minimap2, STAR) |
 | bio_analyze_pathogen | write | Run the full pathogen analysis pipeline for a sample |
-| bio_blast | compute | Run a BLAST search against NCBI or a local subject file |
+| bio_blast | write | Run a local BLAST search against a subject file (remote disabled) |
 | bio_cgmlst | compute | Trace a sample's cgMLST profile against the local reference library |
 | bio_describe_schema | read | Describe the local result database schema (tables/columns) for query building |
 | bio_diagnose | read | Diagnose pipeline failures from Snakemake logs or stderr |
-| bio_fastq_qc | compute | Quality control for FASTQ files with a compact JSON report |
+| bio_fastq_qc | write | Quality control for FASTQ files with a compact JSON report |
 | bio_gene_scan | compute | Scan contigs for AMR, virulence, serotype, or plasmid genes |
 | bio_generate_report | write | Generate an HTML report with results and evidence chain |
 | bio_get_result | read | Retrieve the analysis summary for a completed sample |
@@ -54,42 +52,15 @@ exception type only; full details stay in logs.
 | bio_review_flags | read | List NLI Reflector audit events flagged for human review |
 | bio_samtools | write | Wrap common samtools operations on SAM/BAM/FASTA files |
 | bio_search_samples | read | Find strains by serotype, MLST ST, AMR gene, organism, or keyword |
-| bio_seq_convert | compute | Convert sequence files between formats |
-| bio_seq_ops | compute | Run sequence operations such as translation, ORF finding, and k-mer counting |
+| bio_seq_convert | write | Convert sequence files between formats |
+| bio_seq_ops | write | Run sequence operations such as translation, ORF finding, and k-mer counting |
 | bio_seq_stats | compute | Compute statistics for a sequence file |
 | bio_snp_tree | compute | Retrieve the cohort SNP tree and pairwise SNP distances |
 | bio_tool_selection_options | read | List per-species gspec databases and gmlst modes/schemes with the user overlay applied |
 | bio_variant | write | Call, filter, query, annotate, or build consensus from variants |
-| bio_verify_result | compute | Run deterministic verification on results, with optional NLI reflection |
+| bio_verify_result | write | Run deterministic verification on results, with optional NLI reflection |
 
 ## Tool details
-
-### bio_add_lab_result
-
-Version `v0.1.0` | Effect: `write` | Trust layer: `L3`
-
-Record a wet lab experiment result (AST, serology, biochemical, PCR) for a sample. Use this when the user wants to enter phenotypic data such as disk diffusion results, MIC values, or classical serotyping results.
-
-**Parameters**
-
-- `strain_id` *(required)*: `string`. Strain/sample identifier.
-- `category` *(required)*: `string`. Test category: `ast`, `serology`, `biochemical`, `pcr`.
-- `test_name` *(required)*: `string`. Test name (e.g. Ampicillin, O antigen, oxidase).
-- `result` *(required)*: `string`. Raw result value (e.g. 16, O4, positive).
-- `interpretation`: `string`. S, I, R, positive, negative.
-- `method`: `string`. Method used (broth_microdilution, disk_diffusion, antiserum).
-- `unit`: `string`. Unit (ug/mL, mm).
-
-### bio_add_metadata
-
-Version `v0.1.0` | Effect: `write` | Trust layer: `L3`
-
-Add or update strain background metadata (patient name, age, isolation date, province, outbreak ID, etc.). Creates a new record or updates an existing one. Use this when the user wants to record or modify epidemiological information for a sample.
-
-**Parameters**
-
-- `strain_id` *(required)*: `string`. Strain/sample identifier.
-- `data` *(required)*: `object`. Metadata fields to set. Core fields: `patient_name`, `patient_age`, `patient_gender`, `isolation_date`, `province`, `city`, `sample_source`, `outbreak_id`. Custom fields stored in extra JSON.
 
 ### bio_align
 
@@ -120,17 +91,17 @@ Run the full pathogen analysis pipeline (QC, assembly, species identification vi
 
 ### bio_blast
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L2`
+Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
 
-Run a BLAST search. Two modes: (1) 'remote' queries the NCBI BLAST API (requires internet, no local database needed); (2) 'local' runs a local makeblastdb+blastn/blastp pipeline against a user-provided subject file (requires the blast+ CLI installed). Use this for sequence identification and homology discovery.
+Run a local BLAST search against a user-provided subject FASTA file (makeblastdb+blastn/blastp; requires the blast+ CLI installed). Remote mode is disabled: sequence data (D3) must not leave the local network (ADR-16); `mode=remote` returns an error. Use this for sequence identification and homology discovery.
 
 **Parameters**
 
-- `mode` *(required)*: `string`, enum `remote|local`. 'remote' (NCBI) or 'local' (blast+ CLI).
+- `mode` *(required)*: `string`, enum `remote|local`. `local` (blast+ CLI); `remote` is disabled and returns an error.
 - `query` *(required)*: `string`. Query: raw sequence, or path to a FASTA file if query_is_file=true.
 - `query_is_file`: `boolean`. If true, 'query' is a file path.
 - `program`: `string`, enum `blastn|blastp|blastx|tblastn|tblastx`. BLAST program (default blastn).
-- `database`: `string`. Remote: NCBI DB name (nt, nr, refseq_rna, swissprot, etc.). Local: subject FASTA file path.
+- `database`: `string`. Subject FASTA file path for local mode.
 - `expect`: `number`. E-value threshold (default 10).
 - `max_hits`: `integer`. Maximum number of hits to report (default 10).
 - `output_file`: `string`. Optional: write tabular BLAST output here.
@@ -180,7 +151,7 @@ Diagnose pipeline failures by parsing Snakemake logs. Returns error type, root c
 
 ### bio_fastq_qc
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L2`
+Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
 
 Quality control for FASTQ files: per-base quality statistics, adapter contamination checks, duplication-rate estimate, and length distribution. Outputs a compact JSON report. For full graphical reports use FastQC via the shell, but this tool gives quick triage without external tools.
 
@@ -323,7 +294,7 @@ Search across all ingested sample results to find strains by serotype, MLST ST, 
 
 ### bio_seq_convert
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L2`
+Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
 
 Convert a sequence file between formats: FASTA, FASTQ, GenBank, EMBL, NEXUS, PhylIP, Stockholm, Clustal, GFF. Useful before running a tool that requires a specific input format.
 
@@ -335,7 +306,7 @@ Convert a sequence file between formats: FASTA, FASTQ, GenBank, EMBL, NEXUS, Phy
 
 ### bio_seq_ops
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L2`
+Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
 
 Perform sequence operations: reverse-complement, translate, GC-skew, motif search, ORF finding, restriction-site detection, k-mer counting. Operates on a sequence string or a record ID from a loaded file. Use this for ad-hoc sequence analysis without invoking alignment tools.
 
@@ -383,7 +354,6 @@ List the per-species reference data available to gspec and gmlst, with the user'
 - `tool`: `string`. `gspec | gmlst | all` (default `all`).
 - `species`: `string`. Optional species code/label to filter (e.g. `VPA` or `V_parahaemolyticus`); omit for all species.
 - `datadir`: `string`. Optional gspec datadir (defaults to `GSPEC_DATADIR`).
-- `selection_path`: `string`. Optional `tool_selection.yaml` path to inspect.
 - `include_remote_schemes`: `boolean`. Include gmlst schemes not downloaded yet (default `true`; set `false` to show only cached schemes).
 
 ### bio_variant
@@ -404,9 +374,9 @@ Call or manipulate variants. Operations: 'mpileup_call' (bcftools mpileup+call f
 
 ### bio_verify_result
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L1`
+Version `v0.1.0` | Effect: `write` | Trust layer: `L1`
 
-Run deterministic verification on results. Checks species, MLST, serotype, AMR. Flags critical resistance (CTX-M/NDM/KPC/mcr-1) for human review. Optionally pass interpretation_text (your own draft interpretation of the sample) to also run the Layer 3 NLI Reflector: claims in the text are checked against the sample's facts, and a high contradiction rate flags NEEDS_HUMAN_REVIEW. For understanding verification rules, read the MCP prompt bacmap_role_analyst.
+Run deterministic verification on results. Checks species, MLST, serotype, AMR. Flags critical resistance (CTX-M/NDM/KPC/mcr-1) for human review. Optionally pass interpretation_text (your own draft interpretation of the sample) to also run the Layer 3 NLI Reflector: claims in the text are checked against the sample's facts, and a high contradiction rate flags NEEDS_HUMAN_REVIEW. Providing interpretation_text persists the reflection into the GOM audit store, so the tool is classified as `write` and is not exposed over MCP. For understanding verification rules, read the MCP prompt bacmap_role_analyst.
 
 **Parameters**
 

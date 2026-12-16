@@ -19,6 +19,19 @@ logger = logging.getLogger(__name__)
 
 _dbos_ready = False
 _dbos_ready_lock = threading.Lock()
+# DBOS 系统库已知业务表（除 dbos_migrations 外）；出现任一但缺迁移表即半迁移。
+_DBOS_TABLES = frozenset(
+    {
+        "workflow_status",
+        "workflow_inputs",
+        "operation_outputs",
+        "workflow_events",
+        "notifications",
+        "streams",
+        "method_status",
+        "event_dispatch_kv",
+    }
+)
 
 
 def _system_db_inconsistent(db_path: Path) -> bool:
@@ -40,8 +53,10 @@ def _system_db_inconsistent(db_path: Path) -> bool:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            if "dbos_migrations" not in tables or "workflow_status" not in tables:
-                return False
+            if "dbos_migrations" not in tables:
+                # 业务表已存在但迁移表缺失 = 同一类半迁移签名（DBOS.launch 会因
+                # table already exists 永久失败）。无任何 DBOS 表的新库不算不一致。
+                return bool(tables & _DBOS_TABLES)
             recorded = conn.execute("SELECT COUNT(*) FROM dbos_migrations").fetchone()[0]
         finally:
             conn.close()
@@ -88,8 +103,8 @@ def init_dbos(db_path: Path) -> None:
                 quarantined,
             )
         _launch(db_path)
-        _dbos_ready = True
         # v1.10.22：跨版本中断恢复（收养旧版 PENDING 工作流 + 卡死任务对账）。
+        # 仅在恢复完成后置 ready：并发 init 等待者不会在恢复中途观察到 ready=True。
         try:
             from bacmap.tasks.engine.recovery import recover_interrupted
 
@@ -98,11 +113,13 @@ def init_dbos(db_path: Path) -> None:
                 logger.info("startup recovery: %s", result)
         except Exception:  # 恢复失败不阻断服务启动
             logger.warning("startup recovery failed", exc_info=True)
+        _dbos_ready = True
 
 
 def shutdown_dbos() -> None:
     global _dbos_ready
-    if not _dbos_ready:
-        return
-    DBOS.destroy()
-    _dbos_ready = False
+    with _dbos_ready_lock:
+        if not _dbos_ready:
+            return
+        DBOS.destroy()
+        _dbos_ready = False

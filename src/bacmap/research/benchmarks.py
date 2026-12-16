@@ -115,23 +115,64 @@ def verify_benchmark_dir(root: Path | str, manifest_path: Path | str | None = No
             "reason": f"manifest not found: {manifest}",
             "checks": [],
         }
-    data = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "dataset": root.name,
+            "available": True,
+            "ok": False,
+            "reason": f"invalid manifest: {exc}",
+            "checks": [],
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return {
+            "dataset": root.name,
+            "available": True,
+            "ok": False,
+            "reason": "manifest must contain a 'files' object",
+            "checks": [],
+        }
+    root_resolved = root.resolve()
     checks: list[dict] = []
-    for rel, spec in (data.get("files") or {}).items():
-        path = root / rel
-        exists = path.is_file()
-        entry = {"file": rel, "exists": exists, "ok": False}
-        if exists:
-            actual = sha256_file(path)
+    for rel, spec in data["files"].items():
+        rel_text = str(rel)
+        rel_path = Path(rel_text)
+        entry: dict[str, object] = {
+            "file": rel_text,
+            "exists": False,
+            "ok": False,
+        }
+        if not rel_text or rel_path.is_absolute() or ".." in rel_path.parts:
+            entry["error"] = "unsafe manifest path"
+            checks.append(entry)
+            continue
+        path = root / rel_path
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            entry["error"] = "path escapes benchmark root"
+            checks.append(entry)
+            continue
+        exists = resolved.is_file()
+        entry["exists"] = exists
+        if exists and isinstance(spec, dict):
+            actual = sha256_file(resolved)
+            expected = str(spec.get("sha256") or "").strip().lower()
             entry["sha256"] = actual
-            entry["sha256_ok"] = not spec.get("sha256") or actual == spec["sha256"]
+            entry["sha256_ok"] = bool(expected) and actual == expected
             if spec.get("min_rows") is not None:
-                rows = _count_rows(path)
+                try:
+                    min_rows = int(spec["min_rows"])
+                except (TypeError, ValueError):
+                    min_rows = -1
+                rows = _count_rows(resolved)
                 entry["rows"] = rows
-                entry["rows_ok"] = rows >= int(spec["min_rows"])
+                entry["rows_ok"] = min_rows >= 0 and rows >= min_rows
             else:
                 entry["rows_ok"] = True
             entry["ok"] = bool(entry["sha256_ok"] and entry["rows_ok"])
+        elif exists:
+            entry["error"] = "invalid file spec"
         checks.append(entry)
     return {
         "dataset": data.get("dataset", root.name),

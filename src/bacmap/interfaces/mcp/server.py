@@ -84,12 +84,18 @@ def exposed_specs(profile: ProfileSpec) -> list[Any]:
     ]
 
 
-def build_server(engine: Any = None, profile: ProfileSpec | None = None) -> MCPServer:
+def build_server(
+    engine: Any = None,
+    profile: ProfileSpec | None = None,
+    home: Path | None = None,
+) -> MCPServer:
     """构建 bacmap MCP server。
 
     engine 为 None 时不注册任务提交工具（纯只读模式）；
     传入 DbosTaskEngine 时暴露 bacmap_submit_task / bacmap_task_status。
     ``profile`` 决定工具带的数据级别上限与任务提交者身份（服务端决定）。
+    ``home`` 显式指定实例数据目录（``--read-only``/多实例时 skill:// 等资源按它解析，
+    缺省回退 ``engine.home``，再回退导入期 ``BACMAP_HOME``）。
     v1.10.24：profile 延迟取默认（原默认参数在 def 时绑定模块级常量，
     测试 monkeypatch DEFAULT_PROFILE 不生效——D4/D1 裁剪随环境漂移）。
     """
@@ -117,9 +123,13 @@ def build_server(engine: Any = None, profile: ProfileSpec | None = None) -> MCPS
 
     _register_capabilities(server, profile)
     _register_gaxis_upstream(server, profile)
-    _register_amr_figure(server, profile)
     _register_role_prompts(server)
-    _register_skill_resources(server, Path(engine.home) if engine is not None else None)
+    effective_home = (
+        Path(home)
+        if home is not None
+        else (Path(engine.home) if engine is not None else None)
+    )
+    _register_skill_resources(server, effective_home)
 
     return server
 
@@ -148,22 +158,6 @@ def _register_gaxis_upstream(server: MCPServer, profile: ProfileSpec) -> None:
         len(names),
         profile.max_data_class.name,
     )
-
-
-def _register_amr_figure(server: MCPServer, profile: ProfileSpec) -> None:
-    """One-call AMR figure tool: bacmap run -> exported table -> gaxis recipe."""
-    try:
-        from bacmap.interfaces.mcp.upstream.amr_figure import register
-    except ImportError as exc:
-        logger.info("gaxis amr figure skipped (%s)", exc)
-        return
-    try:
-        names = register(server, profile)
-    except Exception as exc:
-        logger.warning("gaxis amr figure not registered: %s", exc)
-        return
-    if names:
-        logger.info("gaxis amr figure: %s", ", ".join(names))
 
 
 def _register_role_prompts(server: MCPServer) -> None:
@@ -808,6 +802,29 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
 
         from bacmap.tasks import notifications
 
+        if task_id:
+            try:
+                task = engine.get_task(TaskId(task_id))
+            except KeyError:
+                return _err("not_found", f"no such task: {task_id}")
+            if not _owns_task(engine, task, profile.actor):
+                return _err(
+                    "forbidden", "only tasks submitted by this client can be read"
+                )
+        if plan_id:
+            from pathlib import Path
+
+            from bacmap.application.errors import NotFound
+            from bacmap.application.plans import PlanService
+
+            try:
+                plan = PlanService(engine, Path(engine.db)).get(plan_id)
+            except NotFound:
+                return _err("not_found", f"no such plan: {plan_id}")
+            if plan.created_by != profile.actor:
+                return _err(
+                    "forbidden", "only plans created by this client can be read"
+                )
         cursor = max(0, after)
         deadline = _time.monotonic() + max(0, min(wait_seconds, 30))
         items: list[dict[str, Any]] = []
@@ -817,6 +834,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
                 after=cursor,
                 task_id=task_id,
                 plan_id=plan_id,
+                owner_actor=profile.actor,
             )
             if items or _time.monotonic() >= deadline:
                 break

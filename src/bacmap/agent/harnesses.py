@@ -10,8 +10,11 @@ classes stay server-side (ADR-12/16/21).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -307,6 +310,62 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _manifest_owned_paths(manifest_path: Path) -> set[Path]:
+    """Paths recorded by an existing install manifest that still match their hash."""
+    if not manifest_path.is_file():
+        return set()
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+    owned: set[Path] = set()
+    for entry in raw.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        path = Path(str(entry.get("path") or ""))
+        expected = str(entry.get("sha256") or "")
+        if not path.is_file() or not expected:
+            continue
+        try:
+            actual = _sha256_file(path)
+        except OSError:
+            continue
+        if actual == expected:
+            owned.add(path.resolve())
+    return owned
+
+
+def _atomic_write_many(writes: list[tuple[Path, str]]) -> None:
+    """Stage every file first, then atomically replace targets."""
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for path, text in writes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+            )
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
+                os.chmod(tmp, mode)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+            staged.append((tmp, path))
+        for tmp, path in staged:
+            os.replace(tmp, path)
+    except BaseException:
+        for tmp, _path in staged:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        raise
+
+
 def _base_dir(scope: str, target: str | Path | None) -> Path:
     if target is not None and str(target).strip():
         return Path(target).expanduser().resolve()
@@ -336,19 +395,20 @@ def install(
     base = _base_dir(scope, target)
     rel = Path(spec.instructions[scope])
     dest = base / rel
+    manifest_path = base / MANIFEST_NAME
+    owned_paths = _manifest_owned_paths(manifest_path)
     content = instructions_markdown(spec, inline_roles=inline_roles)
-    if dest.exists():
+    if dest.exists() and not force:
         existing = dest.read_text(encoding="utf-8", errors="replace")
-        if GENERATED_MARKER not in existing and not force:
+        if GENERATED_MARKER not in existing:
             raise InstallError(
                 f"refusing to overwrite user file {dest}; pass --force to replace it"
             )
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(content, encoding="utf-8")
 
     files: list[InstalledFile] = [
         InstalledFile(path=str(dest), sha256=_sha256_text(content))
     ]
+    writes: list[tuple[Path, str]] = [(dest, content)]
     skills: list[str] = []
     if with_skills:
         # 2026-11 实测约定：有约定目录的 harness 直写（Hermes ~/.hermes/skills、
@@ -357,13 +417,19 @@ def install(
         skills_rel = Path(spec.skills.get(scope) or SKILLS_REL)
         for role in roledef.list_roles():
             skill_path = base / skills_rel / role / "SKILL.md"
-            skill_path.parent.mkdir(parents=True, exist_ok=True)
+            if skill_path.exists() and not force:
+                existing = skill_path.read_text(encoding="utf-8", errors="replace")
+                owned = skill_path.resolve() in owned_paths or GENERATED_MARKER in existing
+                if not owned:
+                    raise InstallError(
+                        f"refusing to overwrite user skill file {skill_path}; "
+                        "pass --force to replace it"
+                    )
             text = export_skill(role)
-            skill_path.write_text(text, encoding="utf-8")
+            writes.append((skill_path, text))
             files.append(InstalledFile(path=str(skill_path), sha256=_sha256_text(text)))
             skills.append(str(skill_path))
 
-    manifest_path = base / MANIFEST_NAME
     result = InstallResult(
         harness=spec.name,
         scope=scope,
@@ -378,8 +444,32 @@ def install(
     manifest = json.dumps(
         result.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
     )
-    manifest_path.write_text(manifest + "\n", encoding="utf-8")
+    writes.append((manifest_path, manifest + "\n"))
+    _atomic_write_many(writes)
     return result
+
+
+def _verify_installed_instructions(
+    raw: dict[str, object],
+    spec: HarnessSpec,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    instructions_path = Path(str(raw.get("instructions") or ""))
+    if not instructions_path.is_file():
+        return
+    inline = raw.get("inline_roles") or []
+    inline_roles = [str(role) for role in inline] if isinstance(inline, list) else []
+    try:
+        expected_text = instructions_markdown(spec, inline_roles=inline_roles)
+        actual_text = instructions_path.read_text(encoding="utf-8")
+    except (InstallError, OSError, ValueError) as exc:
+        errors.append(f"cannot verify instructions file {instructions_path}: {exc}")
+        return
+    if actual_text != expected_text:
+        warnings.append(
+            f"instructions differ from current bacmap content: {instructions_path}"
+        )
 
 
 def doctor(target: str | Path | None = None) -> DoctorResult:
@@ -436,15 +526,7 @@ def doctor(target: str | Path | None = None) -> DoctorResult:
         except InstallError:
             errors.append(f"unknown harness in manifest: {harness}")
         else:
-            instructions_path = Path(str(raw.get("instructions") or ""))
-            if instructions_path.is_file():
-                inline = raw.get("inline_roles") or []
-                inline_roles = [str(role) for role in inline] if isinstance(inline, list) else []
-                expected_text = instructions_markdown(spec, inline_roles=inline_roles)
-                if instructions_path.read_text(encoding="utf-8") != expected_text:
-                    warnings.append(
-                        f"instructions differ from current bacmap content: {instructions_path}"
-                    )
+            _verify_installed_instructions(raw, spec, errors, warnings)
     return DoctorResult(
         ok=not errors,
         base=str(base),

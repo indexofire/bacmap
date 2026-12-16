@@ -48,7 +48,7 @@ def _study_with_objects(home: Path):
     svc = ResearchObjectService(home)
     study = svc.create_study("Does gene X associate with resistance?", "KPN", 2, "t")
     cohort = svc.create_cohort(
-        study.study_id, [{"isolate_id": "I1", "run_id": "run-1"}], name="discovery", actor="t"
+        study.study_id, [{"isolate_id": "I1"}], name="discovery", actor="t"
     )
     svc.freeze_cohort(cohort.cohort_id, "t")
     plan = svc.create_plan(study.study_id, cohort.cohort_id, {"gene": "x"}, "t")
@@ -92,3 +92,50 @@ def test_submission_package_writes_manifest(tmp_path: Path):
 def test_checklist_unknown_study(tmp_path: Path):
     with pytest.raises(ValueError, match="no such study"):
         reporting.checklist_for_study(tmp_path, "nope")
+
+
+def test_submission_package_rejects_d3_study(tmp_path: Path):
+    study = ResearchObjectService(tmp_path).create_study("D3 study", "KPN", 3, "t")
+    out = tmp_path / "package"
+    with pytest.raises(ValueError, match="exceeds D2"):
+        reporting.build_submission_package(tmp_path, study.study_id, out)
+    assert not out.exists()
+
+
+def test_submission_package_ignores_artifacts_outside_research(tmp_path: Path):
+    from bacmap.research.models import (
+        Artifact,
+        ArtifactKind,
+        ResearchProfile,
+        SessionStatus,
+    )
+    from bacmap.research.service import ResearchObjectService
+    from bacmap.research.store import ResearchStore
+
+    study = ResearchObjectService(tmp_path).create_study("Artifact check", "KPN", 2, "t")
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("do-not-package", encoding="utf-8")
+    with ResearchStore(tmp_path) as store:
+        store.create_session(
+            session_id="rs-x",
+            run_id="run-1",
+            gene="g",
+            test_name="t",
+            profile=ResearchProfile.RESEARCH,
+            status=SessionStatus.COMPLETE_TEST,
+            data_class=2,
+            created_by="t",
+            study_id=study.study_id,
+        )
+        store.put_artifact(
+            Artifact(
+                session_id="rs-x",
+                kind=ArtifactKind.REPORT,
+                path=str(outside),
+                sha256="0" * 64,
+                created_at="2026-01-01T00:00:00+00:00",
+            )
+        )
+    package = reporting.build_submission_package(tmp_path, study.study_id, tmp_path / "out")
+    assert not any("outside-secret" in item.source for item in package.files)
+    assert not any("outside-secret" in item.path for item in package.files)

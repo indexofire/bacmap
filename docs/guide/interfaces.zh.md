@@ -49,7 +49,7 @@ pixi run -e web web-build
 | `/console/tasks/{id}` | 任务详情、事件时间线、审批卡、取消；右侧「概要」卡汇总状态/类型/耗时/提交人/计划/运行记录；失败任务顶部有「失败原因」警示卡（单行原因 + 可折叠的完整错误输出） |
 | `/console/plans`、`/console/plans/{id}` | 智能体提出的计划：列表按「类型 · 样本数」给出意图、理由两行摘要与「待确认」筛选；详情页确认只需勾选「我已核对参数与计划哈希」（服务端仍校验 plan_hash），拒绝走带必填理由的弹层 |
 | `/console/chat` | AI 助手完整页（会话列表 + 工作区）；任意页面右上角「AI 助手」打开同一工作区的侧栏：可拖动改宽 360–720px（记忆上次宽度）、`Esc` 关闭、窄屏为全屏 sheet、≥1740px 时推挤主内容否则浮层覆盖 |
-| `/console/specimens`, `/console/specimens/{id}` | 样本列表（首屏即列表）；右上「新建 / 关联」打开抽屉完成新建样本或把未关联菌株/测序数据挂到样本（含菌株搜索、全选、已选计数）；详情页可删除样本（默认仅空样本，或先解除菌株关联再删——菌株/数据保留） |
+| `/console/specimens`, `/console/specimens/{id}` | 样本列表（首屏即列表）；右上「新建 / 关联」打开抽屉完成新建样本或把未关联菌株/测序数据挂到样本（含菌株搜索、全选、已选计数）；详情页可删除样本（仅 admin；默认仅空样本，或先解除菌株关联再删——菌株/数据保留） |
 | `/console/isolates`, `/console/isolates/{id}` | 菌株实体、所属样本与测序数据 |
 | `/console/samples`、`/console/samples/{id}` | 测序数据（library）：列表展示物种、基因组大小、contigs 数量与 GC 含量；任意表头都可排序（排序/筛选/翻页全部在服务端完成）；本页全部为空的可选列会自动隐藏并提示，可一键恢复；详情页另有单库结果/注释、可视化组装质控（QUAST 指标、contig 长度/GC 分布、Nx 曲线）与内嵌完整报告的页签（可新标签打开/下载） |
 | `/console/runs`、`/console/runs/{id}` | 不可变运行记录与来源比较；列表/详情可清理物理产物（保留记录与 GOM；运行中或最新 run 拒绝） |
@@ -58,8 +58,15 @@ pixi run -e web web-build
 | `/console/research` | 研究会话与 Study/Cohort/Plan/Claim 总览 |
 | `/console/research/sessions/{id}` | 研究统计、图、产物与证据链 |
 | `/console/research/studies/{id}` | Study、Cohort、Plan、Claim（只读） |
+| `/console/research/worklist` | 研究待办（Claim/计划/热点/导入/任务） |
+| `/console/research/references` | 本地文献库、BibTeX/RIS 导入与导出 |
+| `/console/research/hotspots` | 研究热点与未读命中计数 |
+| `/console/research/claims/{id}` | Claim 证据（报告/会话、证据边、账本、审核） |
+| `/console/research/hotspots/{id}` | 查询器、预览、增量命中与提升为 Study |
 | `/console/overview` | 系统概览（版本、路径、数据策略、沙箱） |
 | `/console/search` | 统一检索：样本（背景信息）、菌株（湿实验元数据）与测序数据（分析结果） |
+| `/console/admin/databases` | 数据库管理（admin）：gspec（毒力/耐药/质粒面板 + 物种特异库）、gside（按具体数据库列出 default/命名库）与 gmlst（MLST/cgMLST 方案）三个页签；未安装项带「安装/下载」按钮（后台执行对应工具命令，页面每 4 秒轮询；手工 CLI 安装完成后也会自动更新）；保存写入 `$BACMAP_HOME/config/tool_selection.yaml` |
+| `/console/admin/users` | 用户管理（admin） |
 | `/research` | 高级研究工具（系统发育、logistic、对象写操作；Jinja） |
 | `/samples/{id}/report` | 独立报告页：自带固定目录导航与“返回控制台”；`?download=1` 改为附件，`?theme=<id>` 按内置或已安装主题渲染，缺省时跟随控制台主题 cookie（`?embed=1` 隐藏独立页的返回链接，供控制台页签内嵌） |
 | `/api/v1/*` | JSON API（见 [HTTP API 参考](../reference/api.zh.md)） |
@@ -68,7 +75,7 @@ pixi run -e web web-build
 
 列表页（测序数据、菌株、样本）会把当前页全部为空的可选列自动隐藏，并在表格上方给出一行提示与「显示」按钮；测序数据页的列勾选记忆在浏览器，菌株/样本页仅在本次会话内展开。
 
-控制台静态产物：`/console/assets/*` 带内容哈希，按 `immutable` 长缓存；SPA 壳（`/console/`、`index.html`、`theme-init.js`）按 `no-cache` 每次复验——升级后不会继续用旧壳引用已删除的 chunk。旧路径（`/tasks`、`/specimens`、`/isolates`、`/imports`、`/species`、`/chat`、`/admin/users` 等）307 重定向到 `/console/...`。
+控制台静态产物：`/console/assets/*` 带内容哈希，按 `immutable` 长缓存；SPA 壳（`/console/`、`index.html`、`theme-init.js`）按 `no-cache` 每次复验——升级后不会继续用旧壳引用已删除的 chunk。旧路径（`/tasks`、`/specimens`、`/isolates`、`/imports`、`/species`、`/chat`、`/admin/users`、`/admin/databases` 等）307 重定向到 `/console/...`。
 
 样本详情页有两个页签：**结果详情** 与 **完整报告**。报告页签用同源 iframe 内嵌同一份
 独立 HTML，并保留“新标签打开”“下载 HTML”入口。单独打开报告页时自带固定目录导航
@@ -332,7 +339,7 @@ export BACMAP_WEB_ALLOWED_HOSTS=192.168.1.20,bacmap.lab.example
 - `cookie`：设置 `BACMAP_WEB_AUTH=cookie`；在 `/login` 登录；会话 cookie 经过签名且为
   `HttpOnly`，每个改变状态的 POST 都需要 CSRF 令牌。在 TLS 之后请再加上
   `BACMAP_WEB_COOKIE_SECURE=1`。
-- `accounts`：设置 `BACMAP_WEB_AUTH=accounts`；本地账号 + 角色（admin/analyst/user）登录，
+- `accounts`：设置 `BACMAP_WEB_AUTH=accounts`；本地账号 + 角色（admin/researcher/analyst/user）登录，
   普通用户只能查看自己提交/归属的数据。首个管理员用 `bacmap user create` 创建。
 
 MCP 的 HTTP 传输是独立的：它始终要求 `BACMAP_MCP_TOKEN`（或 `--token-env`），相关内容见

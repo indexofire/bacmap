@@ -95,6 +95,21 @@ class TestAnalysisSpec:
                 predictors=["bad name!"],
             )
 
+    def test_data_path_injection_rejected(self):
+        for bad in (
+            '/input/x.csv"; system("id"); #',
+            '/input/x.csv\\"); system("id"); #',
+            "/input/x.csv\nsystem('id')",
+        ):
+            with pytest.raises(ValueError, match=r"unsafe|control|absolute"):
+                advstats.AnalysisSpec(
+                    method="cox",
+                    data_path=bad,
+                    time="t",
+                    event="e",
+                    predictors=["x"],
+                )
+
     def test_duplicate_columns_rejected(self):
         with pytest.raises(ValueError, match="duplicate"):
             advstats.AnalysisSpec(

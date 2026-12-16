@@ -23,7 +23,12 @@ import sqlite3
 from pathlib import Path
 from typing import Any, assert_never
 
-from bacmap.core.utils import parse_mlst
+from bacmap.core.utils import (
+    parse_mlst,
+    summary_amr_genes,
+    summary_plasmid_genes,
+    summary_virulence_genes,
+)
 
 from ..analysis.gene_identity import normalize_amr
 from ..analysis.species_canon import (
@@ -138,12 +143,6 @@ def _canonical_species(verdict: str, ipah: str) -> str:
     return canonical_from_verdict(verdict, ipah)
 
 
-def _gene_names(rows: object) -> tuple[str, ...]:
-    if not isinstance(rows, list):
-        return ()
-    return tuple(str(r.get("GENE", "")) for r in rows if isinstance(r, dict) and r.get("GENE"))
-
-
 def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
     """从 summary.json（steps 结构）提取 Source of Truth 事实。"""
     steps = summary.get("steps", {})
@@ -155,10 +154,13 @@ def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
     dec = steps.get("dec", {})
     ipah = str(dec.get("ipaH", "")) if isinstance(dec, dict) else ""
 
+    # ``steps.mlst`` has been a normalized dict since v1.10.26; older summaries
+    # may still carry JSON/TSV strings. parse_mlst accepts all three shapes.
     mlst_raw = steps.get("mlst", "")
     st = ""
-    if isinstance(mlst_raw, str) and mlst_raw:
-        st = str(parse_mlst(mlst_raw).get("st", ""))
+    if mlst_raw:
+        parsed = parse_mlst(mlst_raw)
+        st = str(parsed.get("st", ""))
         if st in ("N/A", "-"):
             st = ""
 
@@ -171,15 +173,16 @@ def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
 
     amr = steps.get("amr", {})
     pl = steps.get("plasmid", {})
+    vir = steps.get("virulence", {})
 
     return StrainFacts(
         sample_id=sample_id,
         species=_canonical_species(verdict, ipah),
         mlst_st=st,
         serotype=serotype,
-        amr_genes=_gene_names(amr.get("abricate_card") if isinstance(amr, dict) else None),
-        virulence_genes=_gene_names(amr.get("abricate_vfdb") if isinstance(amr, dict) else None),
-        plasmids=_gene_names(pl.get("plasmidfinder") if isinstance(pl, dict) else None),
+        amr_genes=tuple(summary_amr_genes(amr)),
+        virulence_genes=tuple(summary_virulence_genes(vir, amr)),
+        plasmids=tuple(summary_plasmid_genes(pl)),
     )
 
 

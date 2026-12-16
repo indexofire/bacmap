@@ -62,6 +62,10 @@ def _is_missing(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
+def _tiebreak_key(row: Mapping[str, Any], tiebreak: str) -> str:
+    return str(row.get(tiebreak) or "").casefold()
+
+
 def sort_dicts(
     rows: Iterable[dict[str, Any]],
     fields: Mapping[str, str],
@@ -79,6 +83,9 @@ def sort_dicts(
     items = list(rows)
     present = [row for row in items if not _is_missing(row.get(key))]
     missing = [row for row in items if _is_missing(row.get(key))]
+    # 先按 tiebreak 排好，再按值稳定排序：同值时保留 tiebreak 升序（降序也是），
+    # 与 order_clause 的 ", {tiebreak} ASC" 语义一致。
+    present.sort(key=lambda row: _tiebreak_key(row, tiebreak))
     present.sort(key=lambda row: _value_key(row.get(key)), reverse=order == "desc")
-    missing.sort(key=lambda row: str(row.get(tiebreak) or "").casefold())
+    missing.sort(key=lambda row: _tiebreak_key(row, tiebreak))
     return present + missing

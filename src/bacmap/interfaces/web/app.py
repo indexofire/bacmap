@@ -15,7 +15,7 @@ import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -27,11 +27,17 @@ from bacmap.interfaces._security import SecurityHeadersMiddleware, consteq
 from bacmap.interfaces.views import report_path
 from bacmap.interfaces.web.auth import (
     CSRF_COOKIE,
+    LOGIN_PATH,
     SESSION_COOKIE,
     HostAllowlistMiddleware,
     WebAuthConfig,
     WebAuthMiddleware,
+    clear_login_failures,
     issue_session,
+    login_failure_key,
+    login_is_blocked,
+    record_login_failure,
+    revoke_principal_session,
     safe_next,
     verify_csrf,
     web_allowed_hosts,
@@ -76,7 +82,7 @@ _TEMPLATES = _Templates(directory=str(Path(__file__).parent / "templates"))
 logger = logging.getLogger(__name__)
 
 # 报告模板版本标记：旧模板生成的 HTML 在首次访问时原地重渲染。
-_REPORT_MARKER = b'name="bacmap-report" content="12"'
+_REPORT_MARKER = b'name="bacmap-report" content="13"'
 
 # 内嵌模式（控制台 iframe）：隐藏报告自带的返回链接，避免 iframe 里再套控制台。
 _REPORT_EMBED_STYLE = (
@@ -160,9 +166,16 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
     """登录/登出（cookie 模式登录；bearer/未启用模式给说明页）。"""
 
     @app.get("/login", response_class=HTMLResponse)
-    def login_form(request: Request, next: str = "/") -> HTMLResponse:
+    def login_form(request: Request, next: str = "/") -> Response:
         # 始终渲染（不重定向）：cookie 模式给登录表单；bearer/未启用模式给说明页。
         # 旧实现在非 cookie 模式 303 回首页，与中间件"HTML→/login"形成死循环（v1.4.25 修复）。
+        # accounts/personal 使用 Vue 登录页（用户名密码 / 个人访问密钥），
+        # 表单令牌页不适用，统一指到 /console/login，避免第二个分歧登录实现。
+        if cfg.enabled and (cfg.accounts or cfg.personal):
+            target = safe_next(next)
+            return RedirectResponse(
+                f"{LOGIN_PATH}?next={quote(target, safe='/')}", status_code=303
+            )
         return _TEMPLATES.TemplateResponse(
             request,
             "login.html",
@@ -177,19 +190,29 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
     def login_submit(
         request: Request, token: str = Form(...), next: str = Form("/")
     ) -> Response:
+        if cfg.enabled and (cfg.accounts or cfg.personal):
+            target = safe_next(next)
+            return RedirectResponse(
+                f"{LOGIN_PATH}?next={quote(target, safe='/')}", status_code=303
+            )
         if not (cfg.enabled and cfg.mode == "cookie"):
             return RedirectResponse("/", status_code=303)
         host = request.headers.get("host", "")
         origin = request.headers.get("origin", "")
         if origin and urlparse(origin).netloc != host:
             raise HTTPException(403, "cross-origin login rejected")
+        key = login_failure_key(request, "cookie-token")
+        if login_is_blocked(key):
+            raise HTTPException(429, "too many failed logins; try again later")
         if not consteq(token, cfg.token):
+            record_login_failure(key)
             return _TEMPLATES.TemplateResponse(
                 request,
                 "login.html",
                 {"next": safe_next(next), "error": "令牌不正确"},
                 status_code=401,
             )
+        clear_login_failures(key)
         resp = RedirectResponse(safe_next(next), status_code=303)
         resp.set_cookie(
             SESSION_COOKIE, issue_session(cfg.secret, cfg.ttl_s), **cfg.session_cookie_kwargs()
@@ -204,6 +227,9 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
         # 登出也过 CSRF（bearer 模式放行）：跨站不得强制登出用户（骚扰面）。
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
+        # 账号/个人模式的 cookie 会话有服务端状态：表单登出同样必须撤销会话，
+        # 否则被登出的令牌在 TTL 内仍可重放（v1.10.x P1 审计）。
+        revoke_principal_session(request)
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE, path="/")
         resp.delete_cookie(CSRF_COOKIE, path="/")
@@ -515,6 +541,10 @@ def create_app(
     from bacmap.tasks.notifier import start as start_task_notifier
 
     start_task_notifier(engine.home)
+    # v1.10.75：分析/记录任务成功后，对研究热点查询器做增量匹配。
+    from bacmap.interfaces.web.hotspot_watch import start as start_hotspot_watcher
+
+    app.state.hotspot_watcher = start_hotspot_watcher(Path(engine.home))
     chat_cfg = app.state.chat_config
     if chat_cfg.enabled and chat_cfg.builtin.auto_interpret_milestones:
         # 里程碑自动解读：任务成功后对链接会话做一次后台简短解读（仅 builtin 后端，
@@ -601,4 +631,16 @@ def create_app(
     from bacmap.interfaces.web.api import build_api_routes
 
     build_api_routes(app, engine)
+
+    async def _shutdown_chat_runtime() -> None:
+        from bacmap.agent.chat.external import shutdown_chat_runtime
+
+        try:
+            await shutdown_chat_runtime(
+                getattr(app.state, "chat_auto_interpreter", None)
+            )
+        except Exception:
+            logger.warning("chat runtime shutdown failed", exc_info=True)
+
+    app.router.on_shutdown.append(_shutdown_chat_runtime)
     return app

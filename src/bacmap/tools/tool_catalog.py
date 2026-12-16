@@ -13,7 +13,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
+from bacmap import config as _config
 from bacmap.core.tool_selection import (
+    DEFAULT_SELECTION_REL,
+    LEGACY_SELECTION_REL,
     SelectionError,
     is_legacy_path,
     load_selection,
@@ -163,6 +168,37 @@ def options_payload(
     return document.model_dump(by_alias=True, mode="json")
 
 
+class ToolSelectionOptionsInput(BaseModel):
+    """Typed input for ``bio_tool_selection_options`` (no hidden ``home``)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    tool: str = "all"
+    species: str = ""
+    datadir: str = ""
+    selection_path: str = ""
+    include_remote_schemes: bool = True
+
+
+def _restrict_selection_path(raw: str) -> str:
+    """Allow only the BACMAP_HOME tool selection overlay locations for MCP."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    candidate = Path(text).expanduser().resolve()
+    root = Path(_config.BACMAP_HOME).expanduser().resolve()
+    allowed = {
+        (root / DEFAULT_SELECTION_REL).resolve(),
+        (root / LEGACY_SELECTION_REL).resolve(),
+    }
+    if candidate not in allowed:
+        raise SelectionError(
+            "selection_path is restricted to the BACMAP_HOME config "
+            "tool_selection.yaml/db_selection.yaml location"
+        )
+    return str(candidate)
+
+
 @tool_handler
 def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
     """Agent tool: list species defaults + live gspec/gmlst catalogs.
@@ -171,16 +207,45 @@ def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
     propose a ``tool_selection.yaml``; write it through the CLI or a task,
     never by inventing database/scheme names.
     """
+    params = ToolSelectionOptionsInput.model_validate(args)
+    try:
+        selection_path = _restrict_selection_path(params.selection_path)
+    except SelectionError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     payload = options_payload(
-        tool=str(args.get("tool") or "all"),
-        species=str(args.get("species") or ""),
-        datadir=str(args.get("datadir") or ""),
-        selection_path=str(args.get("selection_path") or ""),
-        home=str(args.get("home") or ""),
-        include_remote_schemes=bool(args.get("include_remote_schemes", True)),
+        tool=params.tool,
+        species=params.species,
+        datadir=params.datadir,
+        selection_path=selection_path,
+        include_remote_schemes=params.include_remote_schemes,
     )
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 # Backward-compatible handler name (not registered as a second MCP tool).
 gspec_db_options = tool_selection_options
+
+
+def fetch_gside_catalog(
+    *, gside: str | None = None, timeout: int = 60
+) -> dict[str, Any]:
+    """Fetch ``gside db list -f json`` (modes + layers + readiness)."""
+    executable = gside or shutil.which("gside")
+    if not executable:
+        return {}
+    try:
+        proc = subprocess.run(
+            [executable, "db", "list", "-f", "json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}

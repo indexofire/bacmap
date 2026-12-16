@@ -38,7 +38,7 @@ def test_research_object_lifecycle_via_cli(tmp_path: Path, monkeypatch, capsys):
 
     members = tmp_path / "members.json"
     members.write_text(
-        json.dumps([{"isolate_id": "I1", "run_id": "run-1"}]), encoding="utf-8"
+        json.dumps([{"isolate_id": "I1"}]), encoding="utf-8"
     )
     code, out, _ = _run(
         monkeypatch, capsys,
@@ -62,6 +62,17 @@ def test_research_object_lifecycle_via_cli(tmp_path: Path, monkeypatch, capsys):
     )
     assert code == 0
     plan_id = json.loads(out)["plan_id"]
+    updated_spec = json.dumps(
+        {"exposures": ["blaNDM"], "outcomes": ["meropenem"]}
+    )
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "plan", "update", plan_id, "--spec", updated_spec,
+         "--home", home, "--json"],
+    )
+    assert code == 0
+    assert json.loads(out)["spec"]["exposures"] == ["blaNDM"]
     _run(
         monkeypatch, capsys,
         ["research", "plan", "freeze", plan_id, "--home", home, "--json"],
@@ -438,3 +449,420 @@ def test_research_figure_template_cli(tmp_path: Path, monkeypatch, capsys):
     code, out, _ = _run(monkeypatch, capsys, ["research", "figure", "template"])
     assert code == 0
     assert "matplotlib" in out
+
+
+def test_hotspot_and_queryer_cli(
+    tmp_path: Path, monkeypatch, capsys, seed_research_home
+):
+    seed_research_home(
+        tmp_path,
+        strains=[
+            {
+                "strain_id": "S1",
+                "species": "Klebsiella pneumoniae",
+                "mlst_st": "ST11",
+                "amr_genes": [{"gene": "blaNDM-1"}],
+                "analysis_date": "2026-01-01",
+            }
+        ],
+    )
+    home = str(tmp_path)
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "hotspot",
+            "create",
+            "--title",
+            "碳青霉烯",
+            "--question",
+            "新组合？",
+            "--tags",
+            "AMR,KPN",
+            "--home",
+            home,
+            "--json",
+        ],
+    )
+    assert code == 0
+    hotspot_id = json.loads(out)["hotspot_id"]
+
+    dsl = json.dumps(
+        {"all": [{"field": "amr_gene", "op": "contains_any", "value": ["blaNDM"]}]}
+    )
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "queryer",
+            "add",
+            hotspot_id,
+            "--name",
+            "NDM",
+            "--dsl",
+            dsl,
+            "--home",
+            home,
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    queryer = json.loads(out)
+    assert queryer["match_count"] == 1
+    queryer_id = queryer["queryer_id"]
+
+    code, out, _ = _run(
+        monkeypatch, capsys, ["research", "queryer", "ls", hotspot_id, "--home", home, "--json"]
+    )
+    assert code == 0
+    assert [item["queryer_id"] for item in json.loads(out)] == [queryer_id]
+
+    code, out, _ = _run(
+        monkeypatch, capsys, ["research", "hotspot", "show", hotspot_id, "--home", home, "--json"]
+    )
+    assert code == 0
+    detail = json.loads(out)
+    assert detail["match_total"] == 1
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "hotspot",
+            "seen",
+            hotspot_id,
+            "--by",
+            "alice",
+            "--home",
+            home,
+            "--json",
+        ],
+    )
+    assert code == 0
+    assert json.loads(out)["updated"] == 1
+    _, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "hotspot", "show", hotspot_id, "--by", "alice", "--home", home, "--json"],
+    )
+    assert json.loads(out)["hotspot"]["unread_count"] == 0
+    _, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "hotspot", "show", hotspot_id, "--by", "bob", "--home", home, "--json"],
+    )
+    assert json.loads(out)["hotspot"]["unread_count"] == 1
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "hotspot", "mining", hotspot_id, "--home", home, "--json"],
+    )
+    assert code == 0
+    mining = json.loads(out)
+    assert mining["n_matches"] == 1
+    assert mining["genes"]["distribution"][0]["name"] == "blaNDM-1"
+
+    report_path = tmp_path / "report.md"
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "hotspot",
+            "report",
+            hotspot_id,
+            "--out",
+            str(report_path),
+            "--home",
+            home,
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    report = json.loads(out)
+    assert report["report_id"].startswith("hreport-")
+    assert report_path.is_file()
+    assert "研究热点报告" in report_path.read_text(encoding="utf-8")
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "hotspot", "reports", hotspot_id, "--home", home, "--json"],
+    )
+    assert code == 0
+    assert [item["report_id"] for item in json.loads(out)] == [report["report_id"]]
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "hotspot", "promote", hotspot_id, "--home", home, "--json"],
+    )
+    assert code == 0
+    promoted = json.loads(out)
+    assert promoted["study"]["study_id"]
+    assert promoted["cohort"]["cohort_id"]
+    assert promoted["plan"]["plan_id"]
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "hotspot",
+            "claim",
+            hotspot_id,
+            "--study",
+            promoted["study"]["study_id"],
+            "--wording",
+            "NDM enrichment observed",
+            "--home",
+            home,
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    claim = json.loads(out)
+    assert claim["status"] == "proposed"
+    assert claim["evidence"]["report_id"] == report["report_id"]
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "queryer", "update", queryer_id, "--inactive", "--home", home, "--json"],
+    )
+    assert code == 0
+    assert json.loads(out)["active"] is False
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "queryer", "delete", queryer_id, "--home", home, "--json"],
+    )
+    assert code == 0
+    assert json.loads(out)["ok"] is True
+
+
+def test_claim_from_session_cli(
+    tmp_path: Path, monkeypatch, capsys, association_session_home
+):
+    session_id = association_session_home.session_id
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "claim",
+            "from-session",
+            session_id,
+            "--wording",
+            "NDM associated with meropenem",
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    claim = json.loads(out)
+    assert claim["status"] == "proposed"
+    assert claim["evidence"]["session_id"] == session_id
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "claim", "show", claim["claim_id"], "--home", str(tmp_path), "--json"],
+    )
+    assert code == 0
+    context = json.loads(out)
+    assert context["claim"]["claim_id"] == claim["claim_id"]
+    assert context["session"]["session"]["session_id"] == session_id
+
+    export_path = tmp_path / "claim-evidence.md"
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "claim",
+            "export",
+            claim["claim_id"],
+            "--out",
+            str(export_path),
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    exported = json.loads(out)
+    assert export_path.is_file()
+    assert "# Claim 证据导出" in export_path.read_text(encoding="utf-8")
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "claim",
+            "exports",
+            claim["claim_id"],
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0
+    assert json.loads(out)[0]["export_id"] == exported["export_id"]
+
+
+def test_reference_cli(tmp_path: Path, monkeypatch, capsys):
+    from bacmap.research.service import ResearchObjectService
+
+    objects = ResearchObjectService(tmp_path)
+    study = objects.create_study("refs", actor="t")
+    claim = objects.create_claim(
+        study.study_id, "observation", "NDM observed", "E0", {}, "t"
+    )
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "add",
+            "--title",
+            "NDM surveillance",
+            "--doi",
+            "10.1000/cli",
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    reference = json.loads(out)
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "reference", "ls", "--q", "NDM", "--home", str(tmp_path), "--json"],
+    )
+    assert code == 0
+    assert json.loads(out)[0]["reference_id"] == reference["reference_id"]
+
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "link",
+            claim.claim_id,
+            reference["reference_id"],
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0
+    assert json.loads(out)["role"] == "supporting"
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "for-claim",
+            claim.claim_id,
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0
+    assert json.loads(out)[0]["reference_id"] == reference["reference_id"]
+
+    export_path = tmp_path / "references.bib"
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "export",
+            "--claim",
+            claim.claim_id,
+            "--format",
+            "bibtex",
+            "--out",
+            str(export_path),
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    assert export_path.is_file()
+    assert "@article{" in export_path.read_text(encoding="utf-8")
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        ["research", "reference", "export", "--format", "ris", "--home", str(tmp_path), "--json"],
+    )
+    assert code == 0
+    assert "TY  - JOUR" in json.loads(out)["text"]
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "import",
+            "--text",
+            "TY  - JOUR\nTI  - CLI import\nDO  - 10.1000/cli-import\nER  -\n",
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    assert json.loads(out)["imported"] == 1
+
+
+def test_reference_lookup_cli(tmp_path: Path, monkeypatch, capsys):
+    import bacmap.research.reference_lookup as lookup_mod
+
+    monkeypatch.setenv("BACMAP_LITERATURE_ONLINE", "1")
+
+    def fake_fetch(url: str, timeout: float):
+        return {
+            "message": {
+                "title": ["CLI lookup title"],
+                "author": [{"family": "Li", "given": "Ming"}],
+                "container-title": ["Lancet"],
+                "issued": {"date-parts": [[2024]]},
+                "DOI": "10.1000/cli-lookup",
+            }
+        }
+
+    monkeypatch.setattr(lookup_mod, "_http_json", fake_fetch)
+    code, out, _ = _run(
+        monkeypatch,
+        capsys,
+        [
+            "research",
+            "reference",
+            "lookup",
+            "--doi",
+            "10.1000/cli-lookup",
+            "--home",
+            str(tmp_path),
+            "--json",
+        ],
+    )
+    assert code == 0, out
+    payload = json.loads(out)
+    assert payload["title"] == "CLI lookup title"
+    assert payload["source"] == "crossref"

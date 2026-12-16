@@ -20,7 +20,9 @@ from typing import Any
 from bacmap.core.analysis.species_canon import UNKNOWN as SPECIES_UNKNOWN
 from bacmap.core.analysis.species_canon import canonical_from_verdict
 from bacmap.core.utils import parse_mlst
+from bacmap.store.catalog import identity_index
 from bacmap.store.migrations import Migration, migrate
+from bacmap.store.strain_index import extract_gene_hits, gene_database_category
 
 CANDIDATES_DDL = """
 CREATE TABLE IF NOT EXISTS baseline_candidates (
@@ -112,23 +114,36 @@ def strain_checks(summary: dict[str, Any], meta: dict[str, Any]) -> dict[str, bo
 
 
 def _isolate_map(home: Path) -> dict[str, str]:
-    """samples.tsv v3：dataset → isolate（表缺失/旧版时回落 dataset 自身）。"""
-    tsv = home / "workflows" / "bacmap" / "config" / "samples.tsv"
-    if not tsv.is_file():
-        return {}
-    lines = tsv.read_text(encoding="utf-8").splitlines()
-    if not lines:
-        return {}
-    header = lines[0].split("\t")
-    if "isolate" not in header:
-        return {}
-    idx, iso = header.index("sample"), header.index("isolate")
+    """samples.tsv：dataset → isolate（复用 catalog 解析；缺列/坏表回落自身）。"""
     out: dict[str, str] = {}
-    for ln in lines[1:]:
-        parts = ln.split("\t")
-        if len(parts) > max(idx, iso) and parts[idx]:
-            out[parts[idx]] = parts[iso] or parts[idx]
+    for sample, info in identity_index(home).items():
+        out[sample] = str(info.get("isolate_id") or sample)
     return out
+
+
+def _summary_gene_features(summary: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """与 StrainGenotypeIndex 共用同一套基因命中解析/数据库分类（含通用面板）。"""
+    steps = summary.get("steps", {}) or {}
+    hits: list[dict[str, Any]] = []
+    for key in ("amr", "virulence"):
+        section = steps.get(key)
+        if isinstance(section, dict):
+            hits.extend(extract_gene_hits(section))
+    amr_genes = sorted(
+        {
+            str(hit["gene"])
+            for hit in hits
+            if gene_database_category(str(hit.get("database", ""))) == "amr"
+        }
+    )
+    virulence_genes = sorted(
+        {
+            str(hit["gene"])
+            for hit in hits
+            if gene_database_category(str(hit.get("database", ""))) == "virulence"
+        }
+    )
+    return amr_genes, virulence_genes
 
 
 def build_candidate(
@@ -147,67 +162,74 @@ def build_candidate(
         if (data_dir / "bacmap.sqlite").is_file()
         else data_dir / "metadata.sqlite"
     )
-    meta_svc = StrainMetadataService(meta_path)
     isolate_of = _isolate_map(home)
 
     groups: dict[str, list[dict[str, Any]]] = {}
     excluded: list[dict[str, str]] = []
     # 样本 ID 任意（samples.tsv 与 MCP 白名单 [A-Za-z0-9._-]+ 均不限于 SAM-*）；
     # 与 bio_list_samples / Web 的 results 扫描口径一致（*/report/*_summary.json）。
-    for sdir in sorted((home / "results").glob("*/report/*_summary.json")):
-        strain_id = sdir.parent.parent.name
-        if sdir.name != f"{strain_id}_summary.json":
-            continue  # 报告目录里遗留的旧名 summary 不得被当成另一份数据集
-        isolate = isolate_of.get(strain_id, strain_id)
-        if scope.get("strains") and not (
-            strain_id in scope["strains"] or isolate in scope["strains"]
-        ):
-            continue
-        summary = json.loads(sdir.read_text(encoding="utf-8"))
-        meta_obj = meta_svc.get(isolate) or meta_svc.get(strain_id)
-        meta = meta_obj.to_dict() if meta_obj else {}
+    with StrainMetadataService(meta_path) as meta_svc:
+        for sdir in sorted((home / "results").glob("*/report/*_summary.json")):
+            strain_id = sdir.parent.parent.name
+            if sdir.name != f"{strain_id}_summary.json":
+                continue  # 报告目录里遗留的旧名 summary 不得被当成另一份数据集
+            isolate = isolate_of.get(strain_id, strain_id)
+            if scope.get("strains") and not (
+                strain_id in scope["strains"] or isolate in scope["strains"]
+            ):
+                continue
+            summary = json.loads(sdir.read_text(encoding="utf-8"))
+            meta_obj = meta_svc.get(isolate) or meta_svc.get(strain_id)
+            meta = meta_obj.to_dict() if meta_obj else {}
 
-        species = _summary_species(summary)
-        if scope.get("pathogen") and species and scope["pathogen"].lower() not in species.lower():
-            continue
+            species = _summary_species(summary)
+            if (
+                scope.get("pathogen")
+                and species
+                and scope["pathogen"].lower() not in species.lower()
+            ):
+                continue
 
-        checks = strain_checks(summary, meta)
-        if not all(checks.values()):
-            failed = [k for k, v in checks.items() if not v]
-            excluded.append({"strain_id": strain_id, "reason": ",".join(failed)})
-            continue
+            checks = strain_checks(summary, meta)
+            if not all(checks.values()):
+                failed = [k for k, v in checks.items() if not v]
+                excluded.append({"strain_id": strain_id, "reason": ",".join(failed)})
+                continue
 
-        features: dict[str, Any] = {
-            "species": canonical_from_verdict(
-                species,
-                str(((summary.get("steps", {}).get("dec", {})) or {}).get("ipaH", "")),
-            ),
-            "species_raw": species,
-            "serotype": _summary_serotype(summary),
-            "mlst_st": _summary_mlst_st(summary),
-            "amr_genes": _gene_names(
-                ((summary.get("steps", {}).get("amr", {})) or {}).get("abricate_card")
-            ),
-            "virulence_genes": _gene_names(
-                ((summary.get("steps", {}).get("amr", {})) or {}).get("abricate_vfdb")
-            ),
-            "plasmids": _gene_names(
-                ((summary.get("steps", {}).get("plasmid", {})) or {}).get("plasmidfinder")
-            ),
-        }
-        for f in FEATURE_METADATA_FIELDS:
-            if meta.get(f):
-                features[f] = meta[f]
-
-        groups.setdefault(isolate, []).append(
-            {
-                "strain_id": strain_id,
-                "isolate_id": isolate,
-                "summary_path": str(sdir.relative_to(home)),
-                "features": features,
-                "_mtime": sdir.stat().st_mtime,
+            amr_genes, virulence_genes = _summary_gene_features(summary)
+            features: dict[str, Any] = {
+                "species": canonical_from_verdict(
+                    species,
+                    str(
+                        ((summary.get("steps", {}).get("dec", {})) or {}).get(
+                            "ipaH", ""
+                        )
+                    ),
+                ),
+                "species_raw": species,
+                "serotype": _summary_serotype(summary),
+                "mlst_st": _summary_mlst_st(summary),
+                "amr_genes": amr_genes,
+                "virulence_genes": virulence_genes,
+                "plasmids": _gene_names(
+                    ((summary.get("steps", {}).get("plasmid", {})) or {}).get(
+                        "plasmidfinder"
+                    )
+                ),
             }
-        )
+            for f in FEATURE_METADATA_FIELDS:
+                if meta.get(f):
+                    features[f] = meta[f]
+
+            groups.setdefault(isolate, []).append(
+                {
+                    "strain_id": strain_id,
+                    "isolate_id": isolate,
+                    "summary_path": str(sdir.relative_to(home)),
+                    "features": features,
+                    "_mtime": sdir.stat().st_mtime,
+                }
+            )
 
     explicit = scope.get("representative_dataset") or {}
     strains: list[dict[str, Any]] = []

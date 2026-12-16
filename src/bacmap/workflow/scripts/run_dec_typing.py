@@ -17,6 +17,29 @@ import sys
 from pathlib import Path
 
 
+def _write_failure(out: Path, *, stage: str, db: str, error: str) -> int:
+    out.write_text(
+        json.dumps(
+            {"status": "failed", "stage": stage, "db": db, "error": error},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return 0
+
+
+def _run_error(exc: BaseException, timeout: int) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        captured = exc.stderr or exc.stdout or ""
+        if isinstance(captured, bytes):
+            captured = captured.decode("utf-8", errors="replace")
+        message = f"timeout after {timeout}s"
+        tail = str(captured).strip()[-500:]
+        return f"{message}: {tail}" if tail else message
+    return f"{type(exc).__name__}: {exc}"[-500:]
+
+
 def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> int:
     gspec = shutil.which("gspec")
     if gspec is None:
@@ -32,61 +55,43 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
 
     workdir.mkdir(parents=True, exist_ok=True)
     screen = workdir / f"{db}_screen.tsv"
-    screen_proc = subprocess.run(
-        [gspec, "screen", str(contigs), "--db", db, "-o", str(screen)],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        screen_proc = subprocess.run(
+            [gspec, "screen", str(contigs), "--db", db, "-o", str(screen)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return _write_failure(out, stage="screen", db=db, error=_run_error(exc, timeout))
     if screen_proc.returncode != 0 or not screen.is_file():
-        out.write_text(
-            json.dumps(
-                {
-                    "status": "failed",
-                    "stage": "screen",
-                    "db": db,
-                    "error": (screen_proc.stderr or "")[-500:],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        return _write_failure(
+            out,
+            stage="screen",
+            db=db,
+            error=(screen_proc.stderr or "")[-500:],
         )
-        return 0
 
-    typing_proc = subprocess.run(
-        [gspec, "typing", str(screen), "-f", "json"],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    if typing_proc.returncode != 0:
-        out.write_text(
-            json.dumps(
-                {
-                    "status": "failed",
-                    "stage": "typing",
-                    "db": db,
-                    "error": (typing_proc.stderr or "")[-500:],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+    try:
+        typing_proc = subprocess.run(
+            [gspec, "typing", str(screen), "-f", "json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
-        return 0
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return _write_failure(out, stage="typing", db=db, error=_run_error(exc, timeout))
+    if typing_proc.returncode != 0:
+        return _write_failure(
+            out,
+            stage="typing",
+            db=db,
+            error=(typing_proc.stderr or "")[-500:],
+        )
     try:
         payload = json.loads(typing_proc.stdout)
     except ValueError:
-        out.write_text(
-            json.dumps(
-                {"status": "failed", "stage": "typing", "db": db, "error": "non-JSON output"},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        return 0
+        return _write_failure(out, stage="typing", db=db, error="non-JSON output")
 
     if isinstance(payload, dict):
         payload["status"] = "ran"

@@ -55,20 +55,44 @@ def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _bool_value(section: dict[str, Any], key: str, default: bool, label: str) -> bool:
+    if key not in section:
+        return default
+    value = section[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a boolean")
+    return value
+
+
+def _str_value(section: dict[str, Any], key: str, default: str, label: str) -> str:
+    if key not in section:
+        return default
+    value = section[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    return value
+
+
 def parse_research_config(data: dict[str, Any]) -> ResearchConfig:
     research = _section(data, "research")
     env = _section(research, "env")
     approval = _section(research, "approval")
-    mirrors = env.get("mirrors") or []
+    mirrors = env.get("mirrors", [])
     if not isinstance(mirrors, list) or not all(isinstance(m, str) for m in mirrors):
         raise ValueError("research.env.mirrors must be a list of strings")
     return ResearchConfig(
         env=EnvBuildConfig(
-            allow_network=bool(env.get("allow_network", False)),
+            allow_network=_bool_value(
+                env, "allow_network", False, "research.env.allow_network"
+            ),
             mirrors=tuple(mirrors),
-            proxy=str(env.get("proxy") or ""),
+            proxy=_str_value(env, "proxy", "", "research.env.proxy"),
         ),
-        approval=ApprovalConfig(code_review=str(approval.get("code_review") or "always")),
+        approval=ApprovalConfig(
+            code_review=_str_value(
+                approval, "code_review", "always", "research.approval.code_review"
+            )
+        ),
     )
 
 

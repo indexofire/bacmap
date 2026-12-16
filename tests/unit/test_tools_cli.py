@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_PROJECT_ROOT / "src"))
@@ -45,66 +44,37 @@ class TestBlast:
         r = _parse(tools.blast({"query": "ACGT", "mode": "bogus"}))
         assert "Unknown mode" in r["error"]
 
-    # ---- remote mode ----
-    def test_remote_happy_path(self, monkeypatch, tmp_path):
-        hsp = SimpleNamespace(
-            expect=1e-50,
-            bits=200.0,
-            identities=90,
-            align_length=100,
-            query_start=5,
-        )
-        aln = SimpleNamespace(title="ref|NC_123| Salmonella invA", length=1000, hsps=[hsp])
-        rec = SimpleNamespace(alignments=[aln])
-
-        def fake_qblast(program, db, query_str, **kwargs):
-            assert program == "blastn"
-            assert db == "nt"
-            assert kwargs["hitlist_size"] == 10
-            return "FAKE_HANDLE"
+    # ---- remote mode is blocked: D3 sequence data never leaves the LAN ----
+    def test_remote_happy_path_is_blocked(self, monkeypatch):
+        def fake_qblast(*a, **k):
+            raise AssertionError("NCBI BLAST must not be called for remote mode")
 
         monkeypatch.setattr("Bio.Blast.NCBIWWW.qblast", fake_qblast)
-        monkeypatch.setattr("Bio.Blast.NCBIXML.parse", lambda handle: iter([rec]))
-
         r = _parse(tools.blast({"query": "ACGTACGT", "mode": "remote"}))
-        assert r["mode"] == "remote"
-        assert r["program"] == "blastn"
-        assert r["database"] == "nt"
-        assert r["hit_count"] == 1
-        h = r["hits"][0]
-        assert h["identity_pct"] == 90.0
-        assert h["bit_score"] == 200.0
-        assert h["query_start"] == 5
+        assert "disabled" in r["error"] and "ADR-16" in r["error"]
 
-    def test_remote_with_output_file(self, monkeypatch, tmp_path):
-        hsp = SimpleNamespace(expect=1e-5, bits=99.0, identities=10, align_length=20, query_start=1)
-        aln = SimpleNamespace(title="some hit", length=50, hsps=[hsp])
-        rec = SimpleNamespace(alignments=[aln])
-
-        monkeypatch.setattr("Bio.Blast.NCBIWWW.qblast", lambda *a, **k: "h")
-        monkeypatch.setattr("Bio.Blast.NCBIXML.parse", lambda h: iter([rec]))
-
+    def test_remote_with_output_file_blocked(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            "Bio.Blast.NCBIWWW.qblast",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call NCBI")),
+        )
         out = tmp_path / "blast.tsv"
         r = _parse(tools.blast({"query": "ACGT", "mode": "remote", "output_file": str(out)}))
-        assert r["hit_count"] == 1
-        assert out.exists()
-        text = out.read_text()
-        assert "query" in text and "some hit" in text
+        assert "disabled" in r["error"]
+        assert not out.exists()
 
-    def test_remote_query_is_file(self, monkeypatch, tmp_path):
+    def test_remote_query_is_file_blocked(self, monkeypatch, tmp_path):
         qfile = _write(tmp_path, "q.fa", ">myquery\nACGT\n")
-        monkeypatch.setattr("Bio.Blast.NCBIWWW.qblast", lambda *a, **k: "h")
-        monkeypatch.setattr("Bio.Blast.NCBIXML.parse", lambda h: iter([]))
+        monkeypatch.setattr(
+            "Bio.Blast.NCBIWWW.qblast",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call NCBI")),
+        )
         r = _parse(tools.blast({"query": qfile, "mode": "remote", "query_is_file": True}))
-        assert r["hit_count"] == 0
+        assert "disabled" in r["error"]
 
-    def test_remote_ncbi_failure(self, monkeypatch):
-        def boom(*a, **k):
-            raise RuntimeError("network down")
-
-        monkeypatch.setattr("Bio.Blast.NCBIWWW.qblast", boom)
+    def test_remote_offers_local_alternative(self):
         r = _parse(tools.blast({"query": "ACGT", "mode": "remote"}))
-        assert "NCBI BLAST failed" in r["error"]
+        assert "mode='local'" in r["error"]
 
     # ---- local mode ----
     def test_local_missing_database(self):
@@ -138,7 +108,7 @@ class TestBlast:
         )
 
         def fake_run_cmd(cmd, timeout=3600):
-            if "makeblastdb" in cmd:
+            if Path(str(cmd[0])).name == "makeblastdb":
                 return {"returncode": 0, "stdout": "", "stderr": ""}
             return {"returncode": 0, "stdout": canned_outfmt6, "stderr": ""}
 
@@ -180,7 +150,7 @@ class TestBlast:
         monkeypatch.setattr(tools_cli, "_which_or_error", lambda cmd: f"/usr/bin/{cmd}")
 
         def fake(cmd, timeout=3600):
-            if "makeblastdb" in cmd:
+            if Path(str(cmd[0])).name == "makeblastdb":
                 return {"returncode": 0, "stdout": "", "stderr": ""}
             return {"returncode": 1, "stdout": "", "stderr": "blastn error"}
 
@@ -195,7 +165,7 @@ class TestBlast:
         outfmt = "query\tsubj1\t100.0\t50\t0\t0\t1\t50\t1\t50\t1e-50\t100.0\n"
 
         def fake(cmd, timeout=3600):
-            if "makeblastdb" in cmd:
+            if Path(str(cmd[0])).name == "makeblastdb":
                 return {"returncode": 0, "stdout": "", "stderr": ""}
             return {"returncode": 0, "stdout": outfmt, "stderr": ""}
 

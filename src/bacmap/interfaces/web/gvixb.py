@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from bacmap.interfaces import gvixb as service
+from bacmap.interfaces.web.rbac import Permission, require_permission
 from bacmap.interfaces.web.static import STATIC_DIR
 
 
@@ -163,6 +164,7 @@ def build_gvixb_routes(
 
     @app.get("/gvixb/samples/{sample_id}/genome", response_class=HTMLResponse)
     def latest_genome(request: Request, sample_id: str) -> HTMLResponse:
+        require_permission(request, Permission.DATA_READ_ALL)
         link = _call(lambda: service.latest_genome_link(engine, sample_id))
         if link is None:
             raise HTTPException(404, "该样本没有可查看的组装结果")
@@ -173,6 +175,7 @@ def build_gvixb_routes(
 
     @app.get("/gvixb/runs/{run_id}/genome/{sample_id}", response_class=HTMLResponse)
     def run_genome(request: Request, run_id: str, sample_id: str) -> HTMLResponse:
+        require_permission(request, Permission.DATA_READ_ALL)
         url = f"/gvixb/runs/{run_id}/genome/{sample_id}"
         link = _run_link(engine, run_id, url)
         return render(
@@ -183,6 +186,7 @@ def build_gvixb_routes(
 
     @app.get("/gvixb/runs/{run_id}/annotation/{sample_id}", response_class=HTMLResponse)
     def run_annotation(request: Request, run_id: str, sample_id: str) -> HTMLResponse:
+        require_permission(request, Permission.DATA_READ_ALL)
         url = f"/gvixb/runs/{run_id}/annotation/{sample_id}"
         link = _run_link(engine, run_id, url)
         return render(
@@ -193,6 +197,7 @@ def build_gvixb_routes(
 
     @app.get("/gvixb/samples/{sample_id}/annotation", response_class=HTMLResponse)
     def latest_annotation(request: Request, sample_id: str) -> HTMLResponse:
+        require_permission(request, Permission.DATA_READ_ALL)
         link = _call(lambda: service.latest_annotation_link(engine, sample_id))
         if link is None:
             raise HTTPException(404, "该样本没有 Bakta 注释结果")
@@ -205,6 +210,7 @@ def build_gvixb_routes(
     def run_tree(
         request: Request, run_id: str, cohort: str, group: str
     ) -> Response:
+        require_permission(request, Permission.DATA_READ_ALL)
         resolved = _run_tree_link(engine, run_id, cohort, group)
         if isinstance(resolved, RedirectResponse):
             return resolved
@@ -217,6 +223,7 @@ def build_gvixb_routes(
 
     @app.get("/gvixb/runs/{run_id}/mst/{group}", response_class=HTMLResponse)
     def run_mst(request: Request, run_id: str, group: str) -> HTMLResponse:
+        require_permission(request, Permission.DATA_READ_ALL)
         url = f"/gvixb/runs/{run_id}/mst/{group}"
         link = _run_link(engine, run_id, url)
         return render(
@@ -230,35 +237,48 @@ def build_gvixb_routes(
 
 def _build_gvixb_api_routes(app: FastAPI, engine: Any) -> None:
     @app.get("/api/v1/gvixb/runs/{run_id}/manifest", response_model=service.GvixbManifest)
-    def manifest(run_id: str) -> service.GvixbManifest:
+    def manifest(request: Request, run_id: str) -> service.GvixbManifest:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.run_manifest(engine, run_id))
 
     @app.get(
         "/api/v1/gvixb/runs/{run_id}/genome/{sample_id}",
         response_model=service.AssemblyPayload,
     )
-    def run_genome_data(run_id: str, sample_id: str) -> service.AssemblyPayload:
+    def run_genome_data(
+        request: Request, run_id: str, sample_id: str
+    ) -> service.AssemblyPayload:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.assembly_payload(engine, run_id, sample_id))
 
     @app.get(
         "/api/v1/gvixb/runs/{run_id}/annotated-genome/{sample_id}",
         response_model=service.AnnotatedGenomePayload,
     )
-    def run_annotated_genome_data(run_id: str, sample_id: str) -> service.AnnotatedGenomePayload:
+    def run_annotated_genome_data(
+        request: Request, run_id: str, sample_id: str
+    ) -> service.AnnotatedGenomePayload:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.annotated_genome_payload(engine, run_id, sample_id))
 
     @app.get(
         "/api/v1/gvixb/samples/{sample_id}/genome",
         response_model=service.AssemblyPayload,
     )
-    def latest_genome_data(sample_id: str) -> service.AssemblyPayload:
+    def latest_genome_data(
+        request: Request, sample_id: str
+    ) -> service.AssemblyPayload:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.latest_assembly_payload(engine, sample_id))
 
     @app.get(
         "/api/v1/gvixb/samples/{sample_id}/annotated-genome",
         response_model=service.AnnotatedGenomePayload,
     )
-    def latest_annotated_genome_data(sample_id: str) -> service.AnnotatedGenomePayload:
+    def latest_annotated_genome_data(
+        request: Request, sample_id: str
+    ) -> service.AnnotatedGenomePayload:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.latest_annotated_genome_payload(engine, sample_id))
 
     @app.get(
@@ -266,12 +286,18 @@ def _build_gvixb_api_routes(app: FastAPI, engine: Any) -> None:
         response_model=service.TreePayloadV2,
         response_model_exclude_none=True,
     )
-    def run_tree_data(run_id: str, cohort: str, group: str) -> service.TreePayloadV2:
+    def run_tree_data(
+        request: Request, run_id: str, cohort: str, group: str
+    ) -> service.TreePayloadV2:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.tree_payload(engine, run_id, cohort, group))
 
     @app.get(
         "/api/v1/gvixb/runs/{run_id}/mst/{group}",
         response_model=service.MstPayload,
     )
-    def run_mst_data(run_id: str, group: str) -> service.MstPayload:
+    def run_mst_data(
+        request: Request, run_id: str, group: str
+    ) -> service.MstPayload:
+        require_permission(request, Permission.DATA_READ_ALL)
         return _call(lambda: service.mst_payload(engine, run_id, group))

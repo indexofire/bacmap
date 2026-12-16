@@ -47,6 +47,27 @@ def _stopped(home: Path, task_id: str) -> bool:
     return _now_state(home, task_id) in {"paused", "cancelled", "failed"}
 
 
+def _completed_nodes(home: Path, task_id: str) -> list[str]:
+    store = DagStore(home)
+    try:
+        return sorted(store.completed_nodes(task_id))
+    finally:
+        store.close()
+
+
+@DBOS.step()
+def _step_dag_stopped(home_s: str, task_id: str, marker: str) -> bool:
+    """兼容保留的 DBOS 步骤包装；run_dag 整体在单个步骤内执行，不调用它。"""
+    _ = marker
+    return _stopped(Path(home_s), task_id)
+
+
+@DBOS.step()
+def _step_dag_completed(home_s: str, task_id: str) -> list[str]:
+    """兼容保留的 DBOS 步骤包装（见上方说明）。"""
+    return _completed_nodes(Path(home_s), task_id)
+
+
 def _has_code_approval(home: Path, task_id: str) -> bool:
     """任务是否已有一次 ``decision=approve``（代码签字）。"""
     db = Path(home) / "tasks.sqlite"
@@ -61,6 +82,11 @@ def _has_code_approval(home: Path, task_id: str) -> bool:
     except sqlite3.Error:  # pragma: no cover - 读取失败按未签字处理
         return False
     return bool(row)
+
+
+@DBOS.step()
+def _step_dag_code_approval(home_s: str, task_id: str) -> bool:
+    return _has_code_approval(Path(home_s), task_id)
 
 
 def _first_code_node(dag: ResearchDag) -> str | None:
@@ -180,8 +206,8 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:
         store.close()
 
 
-@DBOS.step()
 def _step_dag_operator(payload: dict[str, Any]) -> dict[str, Any]:
+    """节点执行入口（run_dag 由单个 DBOS 步骤包裹，重放稳定性由 DagStore 幂等保证）。"""
     return execute_node(payload)
 
 
@@ -279,12 +305,11 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
     store = DagStore(home)
     try:
         store.ensure_run(task_id, dag.plan_hash(), dag.data_class)
-        completed = store.completed_nodes(task_id)
+        completed = set(_completed_nodes(home, task_id))
         from bacmap.research.config import load_research_config
 
-        if (
-            load_research_config(home).approval.code_review == "always"
-            and not _has_code_approval(home, task_id)
+        if load_research_config(home).approval.code_review == "always" and not (
+            _has_code_approval(home, task_id)
         ):
             code_node = _first_code_node(dag)
             if code_node:

@@ -9,8 +9,8 @@ import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useAuth } from '../composables/useAuth'
 import type {
-  AuthStatus,
   LabResultRow,
   LibraryRow,
   SpecimenDetail,
@@ -26,7 +26,6 @@ const data = ref<SpecimenDetail | null>(null)
 const loading = ref(true)
 const error = ref('')
 const deleting = ref(false)
-const auth = ref<AuthStatus | null>(null)
 const editingMeta = ref(false)
 const metadataDraft = ref<Record<string, unknown>>({})
 const savingMeta = ref(false)
@@ -40,18 +39,15 @@ const assignDatasets = ref('')
 const assigning = ref(false)
 const notice = ref('')
 
-const canWrite = computed(() => {
-  const value = auth.value
-  if (!value || !value.enabled) return true
-  if (value.mode === 'accounts' || value.mode === 'personal') {
-    return value.role === 'admin' || value.role === 'analyst'
-  }
-  // bearer / cookie 单令牌部署：部署令牌即操作员。
-  return true
-})
+const { auth, hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('record.write'))
 const canPropose = computed(
-  () => auth.value?.mode === 'accounts' && auth.value.role === 'user',
+  () =>
+    auth.value?.mode === 'accounts' &&
+    auth.value.role === 'user' &&
+    hasPermission('import.submit'),
 )
+const isAdmin = computed(() => hasPermission('data.delete'))
 const canEdit = computed(() => canWrite.value || canPropose.value)
 
 const specimen = computed(() => data.value?.specimen ?? null)
@@ -275,11 +271,6 @@ onMounted(async () => {
     { label: '样本', to: '/specimens' },
     { label: id },
   ])
-  try {
-    auth.value = await api.authStatus()
-  } catch {
-    // 旧服务端没有 auth/status 时按可信部署处理。
-  }
   await load()
 })
 </script>
@@ -306,7 +297,7 @@ onMounted(async () => {
           刷新
         </button>
         <button
-          v-if="specimen && !loading && canWrite"
+          v-if="specimen && !loading && isAdmin"
           class="btn btn--danger"
           type="button"
           :disabled="deleting"

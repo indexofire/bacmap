@@ -59,14 +59,21 @@ Console routes:
 | `/console/specimens`, `/console/specimens/{id}` | specimens, their isolates and libraries; an inline form links unassigned isolates/datasets to a specimen; the detail page can delete a specimen (empty by default, or unlink its isolates first — isolates/data are kept) |
 | `/console/isolates`, `/console/isolates/{id}` | isolate entities, specimen link and libraries; the detail page can delete an empty isolate (linked data blocks deletion) |
 | `/console/samples`, `/console/samples/{id}` | libraries (sequencing data): the list shows species, genome size, contig count and GC per library; every column header sorts (sorting/filtering/paging are all server-side); optional columns that are empty across the current page are auto-hidden with a one-line note and a one-click restore; the detail page adds per-library results/annotation, a visual assembly-QC panel (QUAST KPIs, contig length/GC distributions, Nx curve) and a “full report” tab that embeds the report, with new-tab/download shortcuts |
-| `/console/runs`, `/console/runs/{id}` | immutable run records and source comparison; list/detail can purge physical artifacts (record and GOM are kept; latest/active runs are refused) |
+| `/console/runs`, `/console/runs/{id}` | immutable run records and source comparison; list/detail can purge physical artifacts (admin only; record and GOM are kept; latest/active runs are refused) |
 | `/console/records` | metadata, lab result, knowledge import/approval forms; metadata is a field-by-field editor (Chinese-labelled dropdown + quick-add chips) — dates must be YYYY-MM-DD, age an integer 0–150, phone digits and `+ - ( )` only, with inline errors blocking submit |
 | `/console/gom`, `/console/gom/{id}` | GOM objects, immutable versions and payload |
 | `/console/research` | research sessions and Study/Cohort/Plan/Claim overview |
 | `/console/research/sessions/{id}` | research statistics, figure, artifacts and ledger |
 | `/console/research/studies/{id}` | Study, cohorts, plans and claims (read-only) |
+| `/console/research/worklist` | research worklist (claims/plans/hotspots/imports/tasks) |
+| `/console/research/references` | local reference library, BibTeX/RIS import and export |
+| `/console/research/hotspots` | research hotspots and unread match counts |
+| `/console/research/claims/{id}` | Claim evidence (report/session, edges, ledger, review) |
+| `/console/research/hotspots/{id}` | queryers, preview, incremental matches and promote-to-Study |
 | `/console/overview` | system overview (versions, paths, policy, sandbox) |
 | `/console/search` | unified search: specimens (background), isolates (wet-lab metadata) and libraries (analysis results) |
+| `/console/admin/databases` | database management (admin): three tabs — gspec (generic virulence/AMR/plasmid panels and species-specific databases), gside (concrete default/named databases) and gmlst (MLST/cgMLST schemes); uninstalled items have Install/Download buttons (background tool command, page polls every 4s, manual CLI installs also update); saves to `$BACMAP_HOME/config/tool_selection.yaml` |
+| `/console/admin/users` | user management (admin) |
 | `/research` | advanced research tooling (phylogenetics, logistic, object writes; Jinja) |
 | `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=<id>` for a built-in or installed report theme (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
 | `/api/v1/*` | JSON API (see [HTTP API reference](../reference/api.md)) |
@@ -82,7 +89,7 @@ the current page, with a one-line note above the table and a 「显示」 button
 the library column choice persists in the browser, while isolate/specimen expansion is
 session-only.
 
-Console static assets: `/console/assets/*` are content-hashed and cached as `immutable`; the SPA shell (`/console/`, `index.html`, `theme-init.js`) revalidates on every load (`no-cache`), so an upgrade never serves an old shell pointing at deleted chunks. Legacy paths (`/tasks`, `/specimens`, `/isolates`, `/imports`, `/species`, `/chat`, `/admin/users`, …) 307-redirect to `/console/...`.
+Console static assets: `/console/assets/*` are content-hashed and cached as `immutable`; the SPA shell (`/console/`, `index.html`, `theme-init.js`) revalidates on every load (`no-cache`), so an upgrade never serves an old shell pointing at deleted chunks. Legacy paths (`/tasks`, `/specimens`, `/isolates`, `/imports`, `/species`, `/chat`, `/admin/users`, `/admin/databases`, …) 307-redirect to `/console/...`.
 
 The sample detail page has two tabs: **details** and **full report**. The report tab embeds the
 same standalone HTML in a same-origin iframe; “open in new tab” and “download HTML” remain
@@ -365,7 +372,7 @@ Three auth modes:
 - `cookie`: set `BACMAP_WEB_AUTH=cookie`; log in at `/login`; the session cookie is signed and
   `HttpOnly`, and every state-changing POST needs a CSRF token. Add
   `BACMAP_WEB_COOKIE_SECURE=1` behind TLS.
-- `accounts`: set `BACMAP_WEB_AUTH=accounts`; local accounts with admin/analyst/user roles.
+- `accounts`: set `BACMAP_WEB_AUTH=accounts`; local accounts with admin/researcher/analyst/user roles.
   A `user` only sees data it submitted or owns. Create the first administrator with
   `bacmap user create`.
 

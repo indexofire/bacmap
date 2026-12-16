@@ -17,6 +17,7 @@ import logging
 import os
 import secrets
 import socket
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,6 +36,9 @@ SESSION_COOKIE = "bacmap_session"
 CSRF_COOKIE = "bacmap_csrf"
 SESSION_TTL_S = 12 * 3600
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+LOGIN_WINDOW_S = 300.0
+LOGIN_MAX_FAILURES = 10
+LOGIN_MAX_KEYS = 4096
 
 # 控制台登录页（Vue SPA 路由）：未登录的浏览器导航 303 到这里；登录/状态接口
 # 必须免鉴权，否则登录页自身拿不到状态（v1.10.28）。
@@ -74,7 +78,7 @@ class Principal:
 
     @property
     def can_manage_data(self) -> bool:
-        return self.role in (Role.ADMIN, Role.ANALYST)
+        return self.role in (Role.ADMIN, Role.ANALYST, Role.RESEARCHER)
 
 
 def principal_of(request: Request) -> Principal | None:
@@ -93,6 +97,117 @@ def user_to_principal(user: User, *, auth_method: str = "session",
         auth_method=auth_method,
         session_hash=session_hash,
     )
+
+
+def revoke_principal_session(
+    request: Request, principal: Principal | None = None
+) -> None:
+    """撤销当前主体的服务端会话（账号/个人模式的 cookie 会话）。
+
+    cookie 模式是无状态签名会话，没有 ``session_hash``/会话表，直接跳过。
+    """
+    principal = principal if principal is not None else principal_of(request)
+    if principal is None or not principal.session_hash:
+        return
+    factory = getattr(request.app.state, "users_factory", None)
+    if factory is None:
+        return
+    with factory() as users:
+        users.revoke_session(principal.session_hash)
+
+
+class LoginThrottle:
+    """Thread-safe, bounded TTL login-failure counter.
+
+    Failures expire after ``window_s``; pruning scans all keys so a flood of
+    random usernames cannot grow memory without bound. ``max_keys`` is a hard
+    cap on tracked keys.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_s: float = LOGIN_WINDOW_S,
+        max_failures: int = LOGIN_MAX_FAILURES,
+        max_keys: int = LOGIN_MAX_KEYS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, list[float]] = {}
+        self._window_s = window_s
+        self._max_failures = max_failures
+        self._max_keys = max_keys
+        self._last_prune = 0.0
+
+    @property
+    def entries(self) -> dict[str, list[float]]:
+        return self._entries
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._window_s
+        stale = [
+            key
+            for key, stamps in self._entries.items()
+            if not any(stamp > cutoff for stamp in stamps)
+        ]
+        for key in stale:
+            self._entries.pop(key, None)
+        self._last_prune = now
+
+    def blocked(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_prune >= 1.0 or len(self._entries) >= self._max_keys:
+                self._prune_locked(now)
+            recent = [
+                stamp
+                for stamp in self._entries.get(key, [])
+                if now - stamp < self._window_s
+            ]
+            if recent:
+                self._entries[key] = recent
+            else:
+                self._entries.pop(key, None)
+            return len(recent) >= self._max_failures
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._entries) >= self._max_keys:
+                self._prune_locked(now)
+                if len(self._entries) >= self._max_keys:
+                    oldest = next(iter(self._entries), None)
+                    if oldest is not None:
+                        self._entries.pop(oldest, None)
+            self._entries.setdefault(key, []).append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._last_prune = 0.0
+
+
+LOGIN_THROTTLE = LoginThrottle()
+
+
+def login_failure_key(request: Request, username: str) -> str:
+    ip = request.client.host if request.client else ""
+    return f"{username.strip().lower()}|{ip}"
+
+
+def login_is_blocked(key: str) -> bool:
+    return LOGIN_THROTTLE.blocked(key)
+
+
+def record_login_failure(key: str) -> None:
+    LOGIN_THROTTLE.record_failure(key)
+
+
+def clear_login_failures(key: str) -> None:
+    LOGIN_THROTTLE.clear(key)
 
 # 回环绑定（文档化的免鉴权单机形态；ADR-16 默认只绑本机）
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
@@ -308,6 +423,7 @@ _USER_DENIED_PREFIXES = (
     "/api/v1/stats",
     "/api/v1/records",
     "/api/v1/users",
+    "/gvixb",
     "/research",
     "/legacy",
 )
@@ -578,6 +694,11 @@ def verify_csrf(request: Request, form_csrf: str) -> bool:
         return not _cross_site_browser_request(request)
     if cfg.mode not in ("cookie", "accounts", "personal"):
         return True
+    # Bearer 令牌（账号 API token 或部署级令牌）不依赖 cookie，不受 CSRF
+    # 同步令牌约束；cookie 会话请求仍必须校验 CSRF。
+    principal = principal_of(request)
+    if principal is not None and principal.auth_method in ("api_token", "legacy_admin"):
+        return True
     host = request.headers.get("host", "")
     origin = request.headers.get("origin", "")
     referer = request.headers.get("referer", "")
@@ -586,6 +707,14 @@ def verify_csrf(request: Request, form_csrf: str) -> bool:
         return False
     cookie = request.cookies.get(CSRF_COOKIE, "")
     return bool(cookie) and consteq(cookie, form_csrf or "")
+
+
+def require_csrf(request: Request) -> None:
+    """Reject state-changing requests without a valid CSRF token (ADR-14)."""
+    from fastapi import HTTPException
+
+    if not verify_csrf(request, request.headers.get("x-csrf-token", "")):
+        raise HTTPException(403, "CSRF check failed")
 
 
 def safe_next(target: str, default: str = "/") -> str:

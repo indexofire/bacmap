@@ -69,11 +69,11 @@ rule assembly_flye:
         # 空串表示不传 --genome-size（flye 2.9+ 自动估计）
         genome_size_arg = f"--genome-size {FLYE_GENOMESIZE}" if FLYE_GENOMESIZE else "",
     shell:
-        "mkdir -p {params.outdir} && "
-        "flye {params.platform_flag} {input.reads} "
-        "--out-dir {params.outdir} --threads {threads} "
+        "mkdir -p {params.outdir:q} && "
+        "flye {params.platform_flag} {input.reads:q} "
+        "--out-dir {params.outdir:q} --threads {threads} "
         "--min-overlap {params.minlen} {params.genome_size_arg} && "
-        "cp {params.outdir}/assembly.fasta {output.contigs}"
+        "cp {params.outdir:q}/assembly.fasta {output.contigs:q}"
 
 
 def _flye_platform_flag(sample: str) -> str:
@@ -104,10 +104,10 @@ rule assembly_unicycler:
         outdir = str(WORKDIR) + "/{sample}/assembly/unicycler",
         mode = UNICYCLER_MODE,
     shell:
-        "mkdir -p {params.outdir} && "
-        "unicycler -1 {input.r1} -2 {input.r2} -l {input.long} "
-        "-o {params.outdir} -t {threads} --mode {params.mode} && "
-        "cp {params.outdir}/assembly.fasta {output.contigs}"
+        "mkdir -p {params.outdir:q} && "
+        "unicycler -1 {input.r1:q} -2 {input.r2:q} -l {input.long:q} "
+        "-o {params.outdir:q} -t {threads} --mode {params.mode:q} && "
+        "cp {params.outdir:q}/assembly.fasta {output.contigs:q}"
 
 
 rule assembly_trycycler:
@@ -133,21 +133,21 @@ rule assembly_trycycler:
         min_identity = TRYCYCLER_MIN_IDENTITY,
     shell:
         "set -euo pipefail && "
-        "mkdir -p {params.outdir}/clusters && "
-        "trycycler cluster --assemblies {input.contigs_list} --reads {input.reads} "
-        "--out_dir {params.outdir}/clusters --threads {threads} && "
-        "for c in {params.outdir}/clusters/cluster_*; do "
-        "trycycler reconcile --reads {input.reads} --cluster_dir \"$c\" "
+        "mkdir -p {params.outdir:q}/clusters && "
+        "trycycler cluster --assemblies {input.contigs_list:q} --reads {input.reads:q} "
+        "--out_dir {params.outdir:q}/clusters --threads {threads} && "
+        "for c in {params.outdir:q}/clusters/cluster_*; do "
+        "trycycler reconcile --reads {input.reads:q} --cluster_dir \"$c\" "
         "--min_identity {params.min_identity} --threads {threads} && "
         "trycycler msa --cluster_dir \"$c\" --threads {threads}; "
         "done && "
-        "trycycler partition --reads {input.reads} "
-        "--cluster_dirs {params.outdir}/clusters/cluster_* --threads {threads} && "
-        "for c in {params.outdir}/clusters/cluster_*; do "
+        "trycycler partition --reads {input.reads:q} "
+        "--cluster_dirs {params.outdir:q}/clusters/cluster_* --threads {threads} && "
+        "for c in {params.outdir:q}/clusters/cluster_*; do "
         "trycycler consensus --cluster_dir \"$c\" --threads {threads}; "
         "done && "
-        "cat {params.outdir}/clusters/cluster_*/7_final_consensus.fasta "
-        "> {output.contigs}"
+        "cat {params.outdir:q}/clusters/cluster_*/7_final_consensus.fasta "
+        "> {output.contigs:q}"
 
 
 def _trycycler_inputs(wc):

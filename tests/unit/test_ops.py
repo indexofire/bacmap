@@ -112,6 +112,17 @@ class TestEventPrune:
         assert json.loads(capsys.readouterr().out)["pruned"] == 1
         assert log.list() == []
 
+    def test_ops_group_restore_and_events_json(self, home, tmp_path, capsys):
+        out = tmp_path / "b.zip"
+        cli.main(["backup", "--home", str(home), "--out", str(out)])
+        target = tmp_path / "restored-ops"
+        cli.main(["ops", "restore", "--from", str(out), "--home", str(target)])
+        assert (target / "config.toml").is_file()
+        capsys.readouterr()
+        cli.main(["ops", "events", "--home", str(home), "--days", "0", "--json"])
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["pruned"] >= 0 and payload["days"] == 0
+
 
 class TestResultsMigrate:
     def test_dry_run_and_migrate(self, tmp_path, capsys, monkeypatch):

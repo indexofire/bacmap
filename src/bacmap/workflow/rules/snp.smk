@@ -4,11 +4,15 @@ import sys
 # Per-species-group: Salmonella / E.coli+Shigella / V.parahaemolyticus
 # Each group uses its own reference genome and produces independent tree
 
-import os as _os
-from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species  # noqa: E402
+from bacmap.core.pathogen_registry import (  # noqa: E402
+    get_workflow_tables,
+    load_registry,
+    resolve_species,
+)
 
 _PIXI = str(__import__("pathlib").Path(sys.executable).resolve().parent)
 _WD = str(WORKDIR)
+_REGISTRY = load_registry()
 
 # ──────────────────────────────────────────────────────────────
 # Species → reference genome mapping (E.coli + Shigella share K-12
@@ -22,16 +26,35 @@ _SPECIES_GROUPS = get_workflow_tables().snp_groups
 # 不参与群组（rule all 形态下避免缺输入断 DAG；引擎按样本目标本就不含群组）。
 _GROUP_SAMPLES = {}
 for _grp, _info in _SPECIES_GROUPS.items():
-    _samps = [
-        s
-        for s in SAMPLES
-        if resolve_species(SAMPLES_DF.loc[s, "species"]) in _info["species"]
-        and s in READS_SAMPLES
-    ]
+    _samps = []
+    for _sample in SAMPLES:
+        if _sample not in READS_SAMPLES:
+            continue
+        _code = resolve_species(SAMPLES_DF.loc[_sample, "species"])
+        if _code not in _info["species"]:
+            continue
+        _spec = _REGISTRY.pathogens.get(_code or "")
+        if _spec is None or not _spec.wants("snp"):
+            # Registry plan.snp=false (e.g. CPE has no SNP reference) must not
+            # activate a SNP cohort even when >=2 reads samples are present.
+            continue
+        _samps.append(_sample)
     if len(_samps) >= 2:
         _GROUP_SAMPLES[_grp] = _samps
 
 _ACTIVE_GROUPS = list(_GROUP_SAMPLES.keys())
+
+
+def _joint_bams(wc):
+    """BAM inputs for an active reads-based SNP group; reject empty groups."""
+    _samples = _GROUP_SAMPLES.get(wc.group, [])
+    if not _samples:
+        raise ValueError(
+            f"SNP cohort group {wc.group!r} has no active reads samples "
+            "(requires >=2 reads samples with plan.snp enabled; FASTA-only "
+            "groups cannot run joint variant calling)"
+        )
+    return expand(_WD + "/{sample}/snp/snps.bam", sample=_samples)
 
 # Reverse: sample_id → group (for snp_calling reference lookup)
 _SAMPLE_GROUP = {}
@@ -56,12 +79,12 @@ rule snp_calling:
     threads: _thread_cap(8)
     resources: mem_mb=_mem_mb("snp_mb")
     shell:
-        "mkdir -p {params.outdir} && "
+        "mkdir -p {params.outdir:q} && "
         "set -o pipefail && "
-        "export PATH={params.pixi}:$PATH && "
-        "bwa mem -t {threads} -Y -M {params.ref} {input.r1} {input.r2} | "
-        "samtools sort -@ 2 -o {output.bam} && "
-        "samtools index {output.bam}"
+        "export PATH={params.pixi:q}:$PATH && "
+        "bwa mem -t {threads} -Y -M {params.ref:q} {input.r1:q} {input.r2:q} | "
+        "samtools sort -@ 2 -o {output.bam:q} && "
+        "samtools index {output.bam:q}"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -69,40 +92,26 @@ rule snp_calling:
 # ──────────────────────────────────────────────────────────────
 rule joint_variant_calling:
     input:
-        bams = lambda wc: expand(
-            _WD + "/{sample}/snp/snps.bam",
-            sample=_GROUP_SAMPLES.get(wc.group, [])
-        )
+        bams = _joint_bams
     output:
         vcfgz = _WD + "/snp/{group}/joint.vcf.gz"
     params:
         ref = lambda wc: _SPECIES_GROUPS[wc.group]["ref"],
-        samples = lambda wc: _GROUP_SAMPLES.get(wc.group, []),
+        samples = lambda wc: list(_GROUP_SAMPLES.get(wc.group, [])),
         group = lambda wc: wc.group
     threads: _thread_cap(8)
     resources: mem_mb=_mem_mb("snp_mb")
     run:
-        import subprocess
-        grp = params.group
-        out_dir = _WD + "/snp/" + grp
-        _os.makedirs(out_dir, exist_ok=True)
-        bam_list = " ".join(_WD + "/" + s + "/snp/snps.bam" for s in params.samples)
-        rename_tsv = out_dir + "/joint.vcf.gz.rename.tsv"
-        with open(rename_tsv, "w") as fh:
-            for s in params.samples:
-                fh.write(_WD + "/" + s + "/snp/snps.bam\t" + s + "\n")
-        vcfgz = _WD + "/snp/" + grp + "/joint.vcf.gz"
-        cmd = (
-            "set -o pipefail && "
-            "export PATH=" + _PIXI + ":$PATH && "
-            "bcftools mpileup -f " + params.ref + " -q 20 -Q 20 --max-depth 200 "
-            + bam_list + " | "
-            "bcftools call -mv --ploidy 1 | "
-            "bcftools reheader -s " + rename_tsv + " | "
-            "bcftools view -Oz -o " + vcfgz + " && "
-            "bcftools index " + vcfgz
+        from bacmap.workflow.snp_pipeline import run_joint_variant_calling
+
+        run_joint_variant_calling(
+            ref=str(params.ref),
+            samples=list(params.samples),
+            bams=[str(bam) for bam in input.bams],
+            out_dir=_WD + "/snp/" + str(params.group),
+            vcfgz=str(output.vcfgz),
+            pixi_bin=_PIXI,
         )
-        subprocess.run(cmd, shell=True, check=True, executable="/bin/bash")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -117,8 +126,8 @@ rule snp_matrix:
         script = str(PROJECT_ROOT / "workflows/bacmap/scripts/generate_snp_matrix.py"),
         python = sys.executable
     shell:
-        "mkdir -p $(dirname {output.fasta}) && "
-        "{params.python} {params.script} {input.vcfgz} {output.fasta}"
+        "mkdir -p $(dirname {output.fasta:q}) && "
+        "{params.python:q} {params.script:q} {input.vcfgz:q} {output.fasta:q}"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -135,13 +144,15 @@ rule phylo_tree:
         pixi = _PIXI,
         prefix = "core_{group}",
         boot_flags = lambda wc: "-bb 1000 -alrt 1000" if len(_GROUP_SAMPLES.get(wc.group, [])) >= 4 else ""
+    threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("iqtree_mb")
     shell:
-        "export PATH={params.pixi}:$PATH && "
-        "cd {params.group_outdir} && "
+        "export PATH={params.pixi:q}:$PATH && "
+        "cd {params.group_outdir:q} && "
         "iqtree -s core_snps.fasta -m GTR -seed {config[iqtree_seed]} {params.boot_flags} "
-        "-nt AUTO -pre {params.prefix} && "
-        "cp {params.prefix}.treefile {output.tree} && "
-        "cp {params.prefix}.iqtree {output.report}"
+        "-nt {threads} -pre {params.prefix:q} && "
+        "cp {params.prefix:q}.treefile {output.tree:q} && "
+        "cp {params.prefix:q}.iqtree {output.report:q}"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -159,5 +170,6 @@ rule snp_summary:
         group = "{group}",
         organism = lambda wc: _SPECIES_GROUPS[wc.group]["organism"]
     shell:
-        "{params.python} {params.script} {input.tree} {input.fasta} {output.summary} "
-        "--group {params.group} --organism \"{params.organism}\""
+        "{params.python:q} {params.script:q} {input.tree:q} {input.fasta:q} "
+        "{output.summary:q} --group {params.group:q} "
+        "--organism {params.organism:q}"

@@ -53,7 +53,8 @@ def _repo_from_install_meta(home: Path) -> Path | None:
 
 def _repo_from_source_layout() -> Path | None:
     # 可编辑安装：bacmap.__file__ = <repo>/src/bacmap/interfaces/cli/update_cmd.py
-    candidate = Path(__file__).resolve().parents[3]
+    # parents[0]=cli, [1]=interfaces, [2]=bacmap, [3]=src, [4]=<repo>
+    candidate = Path(__file__).resolve().parents[4]
     return candidate if _looks_like_checkout(candidate) else None
 
 

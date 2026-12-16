@@ -1,7 +1,6 @@
 import { nextTick } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
-import { api } from './api'
-import type { AuthStatus } from './types'
+import { hasFullAccess, refreshAuth } from './composables/useAuth'
 
 const routerBase = window.__BACMAP_ROUTER_BASE__ || '/console/'
 
@@ -53,6 +52,12 @@ const router = createRouter({
       meta: { title: '用户管理', roles: ['admin'] },
     },
     {
+      path: '/admin/databases',
+      name: 'admin-databases',
+      component: () => import('./views/AdminDatabasesView.vue'),
+      meta: { title: '数据库管理', roles: ['admin'] },
+    },
+    {
       path: '/specimens',
       name: 'specimens',
       component: () => import('./views/SpecimensView.vue'),
@@ -98,31 +103,45 @@ const router = createRouter({
       path: '/gom',
       name: 'gom',
       component: () => import('./views/GomView.vue'),
-      meta: { title: 'GOM', roles: ['admin', 'analyst'] },
+      meta: { title: 'GOM', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/gom/:id',
       name: 'gom-detail',
       component: () => import('./views/GomDetailView.vue'),
-      meta: { title: 'GOM 对象', roles: ['admin', 'analyst'] },
+      meta: { title: 'GOM 对象', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/research',
       name: 'research',
       component: () => import('./views/ResearchView.vue'),
-      meta: { title: '研究', roles: ['admin', 'analyst'] },
+      meta: { title: '研究', roles: ['admin', 'analyst', 'researcher'] },
+    },
+    // 旧版「高级研究工作台」iframe 已移除；对象管理并入 Study 页。
+    { path: '/research/workbench', redirect: '/research' },
+    {
+      path: '/research/worklist',
+      name: 'research-worklist',
+      component: () => import('./views/ResearchWorklistView.vue'),
+      meta: { title: '待办中心', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
-      // v1.10.20：旧 Jinja 研究工具纳入控制台外壳（嵌入而非跳出）。
-      path: '/research/workbench',
-      name: 'research-workbench',
-      component: () => import('./views/LegacyEmbedView.vue'),
-      meta: {
-        title: '高级研究工作台',
-        roles: ['admin', 'analyst'],
-        hint: 'Study / Cohort / Claim 表单工作流（队列冻结、断言评审等）',
-        legacyPath: '/research',
-      },
+      path: '/research/references',
+      name: 'research-references',
+      component: () => import('./views/ResearchReferencesView.vue'),
+      meta: { title: '文献库', roles: ['admin', 'analyst', 'researcher'] },
+    },
+    {
+      path: '/research/hotspots',
+      name: 'research-hotspots',
+      component: () => import('./views/ResearchHotspotsView.vue'),
+      meta: { title: '研究热点', roles: ['admin', 'analyst', 'researcher'] },
+    },
+    {
+      path: '/research/hotspots/:id',
+      name: 'research-hotspot',
+      component: () => import('./views/ResearchHotspotView.vue'),
+      meta: { title: '研究热点', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/research/phylo',
@@ -130,7 +149,7 @@ const router = createRouter({
       component: () => import('./views/LegacyEmbedView.vue'),
       meta: {
         title: '系统发育（BEAST 规格）',
-        roles: ['admin', 'analyst'],
+        roles: ['admin', 'analyst', 'researcher'],
         hint: 'alignment / 日期 / 分区 → BEAST XML 与验证',
         legacyPath: '/research/phylo',
       },
@@ -141,7 +160,7 @@ const router = createRouter({
       component: () => import('./views/LegacyEmbedView.vue'),
       meta: {
         title: 'Logistic 关联分析',
-        roles: ['admin', 'analyst'],
+        roles: ['admin', 'analyst', 'researcher'],
         hint: 'P1 薄链路：本地 logistic（OR / CI / p 值）',
         legacyPath: '/research/stats',
       },
@@ -152,51 +171,51 @@ const router = createRouter({
       component: () => import('./views/LegacyEmbedView.vue'),
       meta: {
         title: 'Study 打包',
-        roles: ['admin', 'analyst'],
+        roles: ['admin', 'analyst', 'researcher'],
         hint: '投稿包裹构建与下载',
         legacyPath: '/research/studies/:id/package',
       },
     },
+    // 旧版 Study 操作台 iframe 已移除；队列/计划/断言/Experiment 均在 Study 页管理。
     {
       path: '/research/studies/:id/workbench',
-      name: 'research-study-workbench',
-      component: () => import('./views/LegacyEmbedView.vue'),
-      meta: {
-        title: 'Study 操作台',
-        roles: ['admin', 'analyst'],
-        hint: '队列 / 计划 / 断言 / 实验表单（服务端渲染工具）',
-        legacyPath: '/research/studies/:id',
-      },
+      redirect: (to) => ({ name: 'research-study', params: { id: to.params.id } }),
     },
     {
       path: '/research/dag/:id',
       name: 'research-dag',
       component: () => import('./views/DagView.vue'),
-      meta: { title: '研究 DAG', roles: ['admin', 'analyst'] },
+      meta: { title: '研究 DAG', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/research/sessions/:id',
       name: 'research-session',
       component: () => import('./views/ResearchSessionView.vue'),
-      meta: { title: '研究会话', roles: ['admin', 'analyst'] },
+      meta: { title: '研究会话', roles: ['admin', 'analyst', 'researcher'] },
+    },
+    {
+      path: '/research/claims/:id',
+      name: 'research-claim',
+      component: () => import('./views/ResearchClaimView.vue'),
+      meta: { title: 'Claim 证据', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/research/studies/:id',
       name: 'research-study',
       component: () => import('./views/ResearchStudyView.vue'),
-      meta: { title: 'Study', roles: ['admin', 'analyst'] },
+      meta: { title: 'Study', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/runs',
       name: 'runs',
       component: () => import('./views/RunsView.vue'),
-      meta: { title: '运行记录', roles: ['admin', 'analyst'] },
+      meta: { title: '运行记录', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/runs/:id',
       name: 'run-detail',
       component: () => import('./views/RunDetailView.vue'),
-      meta: { title: '运行详情', roles: ['admin', 'analyst'] },
+      meta: { title: '运行详情', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/imports',
@@ -208,13 +227,13 @@ const router = createRouter({
       path: '/records',
       name: 'records',
       component: () => import('./views/RecordsView.vue'),
-      meta: { title: '数据记录', roles: ['admin', 'analyst'] },
+      meta: { title: '数据记录', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/overview',
       name: 'overview',
       component: () => import('./views/OverviewView.vue'),
-      meta: { title: '系统概览', roles: ['admin', 'analyst'] },
+      meta: { title: '系统概览', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/search',
@@ -226,7 +245,7 @@ const router = createRouter({
       path: '/agent/:idx',
       name: 'agent-embed',
       component: () => import('./views/AgentEmbedView.vue'),
-      meta: { title: '智能体对话', roles: ['admin', 'analyst'] },
+      meta: { title: '智能体对话', roles: ['admin', 'analyst', 'researcher'] },
     },
     {
       path: '/login',
@@ -244,30 +263,22 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-let authPromise: Promise<AuthStatus | null> | null = null
-
-function loadAuthOnce(): Promise<AuthStatus | null> {
-  if (!authPromise) {
-    authPromise = api.authStatus().catch(() => null)
-  }
-  return authPromise
-}
-
 router.beforeEach(async (to) => {
+  // 登录页是裸页面：由 LoginView 自行刷新状态，避免重复请求。
+  if (to.meta.bare === true) return true
+  // 每次导航刷新共享鉴权状态：视图挂载前权限已就绪，角色变更也无需整页刷新。
+  const status = await refreshAuth()
   const roles = to.meta.roles as string[] | undefined
   if (!roles?.length) return true
-  const status = await loadAuthOnce()
-  // 旧服务端没有 /auth/status：不拦截（与 v1.4 行为一致）。
+  // 旧服务端没有 /auth/status：不拦截（与 v1.4 行为一致），视图按只读处理。
   if (!status) return true
-  // 鉴权未启用 = 单机本地模式（回环 + 无 token），本地用户即全权操作员。
-  // 此前把 enabled=false 也判成“未登录”并重定向 /login，导致「运行记录 / GOM /
-  // 数据记录 / 系统概览 / 研究」在默认部署下永远进不去（login 页又提示
-  // “可直接进入”，形成死循环）。
-  if (status.enabled === false) return true
+  // 鉴权未启用 = 单机本地模式；legacy cookie/bearer 单令牌 = 部署令牌即操作员。
+  // 两者都具备完整权限；accounts/personal 模式必须由显式角色匹配路由。
+  if (hasFullAccess(status)) return true
   if (!status.authenticated) {
     return { path: '/login', query: { next: `/console${to.fullPath}` } }
   }
-  if (status.role && !roles.includes(status.role)) {
+  if (!status.role || !roles.includes(status.role)) {
     return { path: '/' }
   }
   return true

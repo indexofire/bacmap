@@ -15,10 +15,10 @@ _COMMON = {
     "contig_stats",
     "species_id",
     "mlst",
-    "vfdb",
-    "card",
     "amrfinderplus",
-    "plasmidfinder",
+    "panel_vfdb",
+    "panel_card",
+    "panel_plasmidfinder",
     "gspec_typing",
     "annotation",
 }

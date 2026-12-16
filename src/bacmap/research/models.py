@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ResearchProfile(StrEnum):
@@ -36,6 +36,9 @@ class AnalysisSession(BaseModel):
     run_id: str
     gene: str
     test_name: str
+    analysis_type: str = "association"
+    spec: dict[str, Any] = Field(default_factory=dict)
+    run_ids: list[str] = Field(default_factory=list)
     profile: ResearchProfile
     status: SessionStatus
     data_class: int
@@ -62,6 +65,28 @@ class StatResult(BaseModel):
     created_at: str = ""
 
 
+class AssociationRow(BaseModel):
+    exposure: str
+    exposure_kind: str = "gene"
+    outcome: str
+    table: dict[str, int] = Field(default_factory=dict)
+    odds_ratio: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    p_value: float | None = None
+    q_value: float | None = None
+    n: int = 0
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class AssociationResult(BaseModel):
+    analysis_type: str = "association"
+    scope: dict[str, Any] = Field(default_factory=dict)
+    spec: dict[str, Any] = Field(default_factory=dict)
+    rows: list[AssociationRow] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class Artifact(BaseModel):
     session_id: str
     kind: ArtifactKind
@@ -78,19 +103,35 @@ class ResearchCapabilities(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    run_id: str = Field(min_length=1, max_length=128)
-    gene: str = Field(min_length=1, max_length=128)
-    test_name: str = Field(min_length=1, max_length=128)
+    # P1 兼容字段：单 run / 单基因 / 单表型
+    run_id: str = Field(default="", max_length=128)
+    gene: str = Field(default="", max_length=128)
+    test_name: str = Field(default="", max_length=128)
+    # 通用关联：多 run/Cohort + 多暴露/多结局
+    analysis_type: str = "association"
+    spec: dict[str, Any] = Field(default_factory=dict)
+    run_ids: list[str] = Field(default_factory=list)
     profile: ResearchProfile | None = None
     study_id: str = ""
     cohort_id: str = ""
     plan_id: str = ""
     note: str = Field(default="", max_length=2000)
 
+    @model_validator(mode="after")
+    def _needs_inputs(self) -> CreateSessionRequest:
+        if self.spec:
+            return self
+        if not (self.run_id.strip() and self.gene.strip() and self.test_name.strip()):
+            raise ValueError(
+                "session needs either spec (generic analysis) or run_id/gene/test_name"
+            )
+        return self
+
 
 class SessionView(BaseModel):
     session: AnalysisSession
     stat: StatResult | None = None
+    result: AssociationResult | None = None
     artifacts: list[Artifact] = Field(default_factory=list)
 
 
@@ -227,6 +268,40 @@ class ExperimentCreate(BaseModel):
     run_ids: list[str] = Field(default_factory=list)
     outcome: dict[str, Any] = Field(default_factory=dict)
     deviation: str = Field(default="", max_length=2000)
+
+
+class Reference(BaseModel):
+    reference_id: str
+    doi: str = ""
+    pmid: str = ""
+    title: str
+    authors: str = ""
+    journal: str = ""
+    year: int | None = None
+    abstract: str = ""
+    url: str = ""
+    source: str = "manual"
+    created_by: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ClaimReferenceLink(BaseModel):
+    claim_id: str
+    reference_id: str
+    role: str = "supporting"
+    added_by: str = ""
+    added_at: str = ""
+
+
+class ClaimExport(BaseModel):
+    export_id: str
+    claim_id: str
+    sha256: str
+    path: str
+    format: str = "markdown"
+    created_by: str = ""
+    created_at: str = ""
 
 
 class EvidenceEdge(BaseModel):

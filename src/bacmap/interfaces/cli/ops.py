@@ -326,7 +326,10 @@ def _verify_dbs(target: Path) -> None:
 
 
 def restore(args: argparse.Namespace) -> None:
-    src = Path(args.from_zip)
+    source = getattr(args, "src", None) or getattr(args, "from_zip", None)
+    if not source:
+        raise SystemExit(T("restore requires --from", "restore 需要 --from"))
+    src = Path(source)
     target = Path(args.home)
     if not src.is_file():
         raise SystemExit(T(f"backup file not found: {src}", f"备份文件不存在：{src}"))
@@ -454,11 +457,23 @@ def results_reindex(args: argparse.Namespace) -> None:
                 contigs = contigs_raw if isinstance(contigs_raw, int) else None
                 gc_pct = float(gc_raw) if isinstance(gc_raw, (int, float)) else None
                 n_card = sum(
-                    1 for g in genes if str(g.get("database", "")).lower()
-                    in ("card", "ncbi", "amrfinderplus")
+                    1
+                    for g in genes
+                    if str(g.get("database", "")).lower()
+                    in {
+                        "card",
+                        "argannot",
+                        "bacmet2",
+                        "ncbi",
+                        "megares",
+                        "resfinder",
+                        "amrfinderplus",
+                    }
                 )
                 n_vfdb = sum(
-                    1 for g in genes if str(g.get("database", "")).lower() == "vfdb"
+                    1
+                    for g in genes
+                    if str(g.get("database", "")).lower() in {"vfdb", "victors"}
                 )
                 n_plasmid = len(genotype["plasmid_types"])
                 specimen_id = identity["specimen_id"]
@@ -572,7 +587,9 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
 
     o_restore = ops_sub.add_parser("restore", help=T("restore from zip", "从 zip 恢复"))
     add_home(o_restore)
-    o_restore.add_argument("--from", dest="src", required=True, help=T("backup zip", "备份 zip"))
+    o_restore.add_argument(
+        "--from", dest="from_zip", required=True, help=T("backup zip", "备份 zip")
+    )
     o_restore.add_argument("--force", action="store_true")
     o_restore.set_defaults(func=restore)
 
@@ -587,6 +604,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "events", help=T("prune event logs", "清理事件日志"),
     )
     add_home(o_events)
+    add_json(o_events)
     o_events.add_argument("--days", type=int, default=90)
     o_events.set_defaults(func=events_prune)
 

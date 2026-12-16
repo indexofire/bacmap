@@ -119,12 +119,78 @@ const decText = computed(() => {
   if (ipaHText.value) parts.push(`ipaH：${ipaHText.value}`)
   return parts.join(' · ')
 })
+const TYPING_LABELS: Record<string, string> = {
+  sen_sero: '沙门菌血清型',
+  shi_sero: '志贺菌血清型',
+  eco_dec: 'DEC 致病型',
+  ecoh: '大肠 O/H 血清型',
+  vpa_ok: '副溶血弧菌 O/K 血清型',
+  vpa_vf: '副溶血弧菌毒力',
+  vpa_pai: '副溶血弧菌毒力岛',
+  vch_oagc: '霍乱弧菌 O 抗原',
+  vch_vf: '霍乱弧菌毒力',
+  cje_penner: '弯曲菌 Penner 血清型',
+  cam_vf: '弯曲菌毒力',
+  lmo_sero: '李斯特菌血清群',
+  kpsc_k: '肺炎克雷伯菌 K 位点',
+  kpsc_o: '肺炎克雷伯菌 O 位点',
+  ab_k: '鲍曼不动杆菌 K 位点',
+  ab_o: '鲍曼不动杆菌 O 位点',
+  pau_sero: '铜绿假单胞菌 O 血清群',
+  spn_sero: '肺炎链球菌荚膜血清型',
+  nme_sero: '脑膜炎奈瑟菌血清群',
+  sag_sero: '无乳链球菌荚膜血清型',
+  spy_emm: 'A 群链球菌 emm 分型',
+  sau_spa: '金黄色葡萄球菌 spa 分型',
+  sau_ent: '金黄色葡萄球菌肠毒素',
+  lpn_sero: '嗜肺军团菌血清群',
+  lpn_vf: '嗜肺军团菌毒力',
+  cdi_vf: '艰难梭菌毒素',
+}
+
+interface TypingPanelRow {
+  name: string
+  label: string
+  status: string
+  phenotype: string
+  genes: string[]
+  loci: number
+}
+
+const typingPanels = computed<TypingPanelRow[]>(() => {
+  const typing = data.value?.steps?.gspec_typing
+  if (!typing || typeof typing !== 'object') return []
+  const databases = (typing as Record<string, unknown>).databases
+  if (!databases || typeof databases !== 'object') return []
+  const rows: TypingPanelRow[] = []
+  for (const [name, raw] of Object.entries(databases as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object') continue
+    const entry = raw as Record<string, unknown>
+    const schemes = entry.schemes && typeof entry.schemes === 'object'
+      ? Object.values(entry.schemes as Record<string, unknown>).map(String).filter(Boolean)
+      : []
+    const genes = Array.isArray(entry.genes) ? entry.genes.map(String).filter(Boolean) : []
+    const fallbackGene = name === 'sau_spa' ? genes[0] : ''
+    const phenotype = String(entry.phenotype ?? schemes[0] ?? fallbackGene ?? '')
+    rows.push({
+      name,
+      label: TYPING_LABELS[name] ?? name,
+      status: String(entry.status ?? ''),
+      phenotype,
+      genes,
+      loci: Number(entry.loci_count ?? 0),
+    })
+  }
+  return rows.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+})
+
 const geneGroups = computed(() => {
   const row = digest.value
   if (!row) return []
   return [
     { key: 'card', label: '耐药基因 · CARD', genes: row.card_genes },
     { key: 'vfdb', label: '毒力基因 · VFDB', genes: row.vfdb_genes },
+    { key: 'victors', label: '毒力基因 · Victors', genes: row.victors_genes ?? [] },
     { key: 'plasmid', label: '质粒 · PlasmidFinder', genes: row.plasmids },
   ]
 })
@@ -307,7 +373,13 @@ onMounted(() => {
               <div v-if="serogroupText" class="statuslist__row"><dt>血清群</dt><dd>{{ serogroupText }}</dd></div>
               <div v-if="decText" class="statuslist__row"><dt>DEC 判定</dt><dd>{{ decText }}</dd></div>
               <div class="statuslist__row"><dt>耐药基因（CARD）</dt><dd class="mono">{{ digest.n_card }}</dd></div>
-              <div class="statuslist__row"><dt>毒力基因（VFDB）</dt><dd class="mono">{{ digest.n_vfdb }}</dd></div>
+              <div v-if="digest.n_amr && digest.n_amr !== digest.n_card" class="statuslist__row">
+                <dt>耐药基因（全部面板）</dt><dd class="mono">{{ digest.n_amr }}</dd>
+              </div>
+              <div class="statuslist__row">
+                <dt>毒力基因（VFDB + Victors）</dt>
+                <dd class="mono">{{ digest.n_virulence ?? digest.n_vfdb }}</dd>
+              </div>
               <div class="statuslist__row"><dt>质粒（PlasmidFinder）</dt><dd class="mono">{{ digest.n_plasmid }}</dd></div>
               <div v-if="runsLoaded" class="statuslist__row">
                 <dt>最近运行</dt>
@@ -347,6 +419,23 @@ onMounted(() => {
                   >
                     {{ view.label.replace('使用 gvixb ', '') }}
                   </a>
+                </dd>
+              </div>
+            </dl>
+          </section>
+
+          <section v-if="typingPanels.length" class="card card--pad">
+            <h2 class="card__title" style="margin-bottom: 14px">分型与毒素</h2>
+            <dl class="statuslist summary-list">
+              <div v-for="row in typingPanels" :key="row.name" class="statuslist__row">
+                <dt>{{ row.label }} <span class="mono muted">{{ row.name }}</span></dt>
+                <dd>
+                  <span v-if="row.phenotype">{{ row.phenotype }}</span>
+                  <span v-else-if="row.loci">检出 {{ row.loci }} 个位点</span>
+                  <span v-else-if="row.genes.length" class="mono">
+                    {{ row.genes.slice(0, 8).join(', ') }}{{ row.genes.length > 8 ? '…' : '' }}
+                  </span>
+                  <span v-else class="muted">{{ row.status || '无结果' }}</span>
                 </dd>
               </div>
             </dl>

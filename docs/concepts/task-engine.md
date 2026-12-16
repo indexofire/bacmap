@@ -123,7 +123,7 @@ Triggered by `write`:
 - compare against approved knowledge identifiers (normalised);
 - unknown citations → `reject` (the task fails and cannot be approved).
 
-`known_citations=[]` loads the approved knowledge base automatically.
+The citation whitelist is always loaded from the approved knowledge base; caller-supplied `known_citations` is deprecated and ignored.
 
 Gate results are persisted as GOM `gate.<name>` events on the analysis object or a task object, and
 are visible through `bacmap gom show`, the Web, and `bacmap_task_result` (counts only under the

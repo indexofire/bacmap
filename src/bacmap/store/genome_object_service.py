@@ -669,21 +669,15 @@ class GenomeObjectService:
         return artifact
 
     def list_file_artifacts(self, object_id: str, version: int | None = None) -> list[FileArtifact]:
-        if version is not None:
+        if version is None:
+            version = self.get_latest_version(object_id)
+        else:
             self.read(object_id, version)
-        else:
-            self.get_latest_version(object_id)
 
-        if version is not None:
-            rows = self._conn.execute(
-                "SELECT * FROM file_artifacts WHERE object_id = ? AND version = ?",
-                (object_id, version),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM file_artifacts WHERE object_id = ?",
-                (object_id,),
-            ).fetchall()
+        rows = self._conn.execute(
+            "SELECT * FROM file_artifacts WHERE object_id = ? AND version = ?",
+            (object_id, version),
+        ).fetchall()
         return [
             FileArtifact(
                 artifact_id=r["artifact_id"],
@@ -738,7 +732,11 @@ class GenomeObjectService:
         self.get_latest_version(object_id)  # 对象不存在 → GOMNotFoundError 透传
 
         if since is not None:
-            since_naive = since.replace(tzinfo=None) if since.tzinfo else since
+            since_naive = (
+                since.astimezone(UTC).replace(tzinfo=None)
+                if since.tzinfo is not None
+                else since
+            )
             rows = self._conn.execute(
                 "SELECT * FROM events WHERE object_id = ? AND timestamp > ? ORDER BY timestamp ASC",
                 (object_id, since_naive.isoformat()),

@@ -22,6 +22,10 @@ _ITALIC = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
 
 def _safe_url(raw: str) -> str | None:
     url = html.unescape(raw.strip())
+    # 反斜杠会被浏览器在特殊 scheme/相对 URL 中归一化成 "/"（"/\\evil.com"
+    # 等价于 "//evil.com" 的协议相对外链）；ASCII 控制字符可污染 URL 解析。
+    if any(ch == "\\" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
     if url.startswith(("http://", "https://", "mailto:", "#")):
         return html.escape(url, quote=True)
     # "/" 允许站内相对链接，但 "//evil.com" 是协议相对外链（违反零外联）

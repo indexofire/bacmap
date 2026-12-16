@@ -11,6 +11,8 @@ tools:                            # 白名单（read/compute 才可直调）
   - bio_search_samples
   - bio_snp_tree
   - bio_cgmlst
+  - bio_verify_result
+  - bio_list_reference_genomes
 fs_scope:
   read: ["${GOM_EXPORT}"]
   write: []

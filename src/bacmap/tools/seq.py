@@ -251,10 +251,22 @@ def _seq_motif_search(args: dict[str, Any]) -> str:
     seq, err = _get_sequence(args)
     if err:
         return json.dumps({"error": err})
-    motif = args.get("motif", "").upper()
+    motif = str(args.get("motif", "")).strip().upper()
     if not motif:
         return json.dumps({"error": "Provide 'motif' (IUPAC pattern)."})
-    regex = "".join(_IUPAC.get(c, c) for c in motif)
+    # 只接受 IUPAC 字母：未知字符若透传进正则会被当作元字符（如 '+'/'('），
+    # 导致误匹配/非法模式/回溯爆炸；此处 fail-closed 拒绝。
+    invalid = sorted({c for c in motif if c not in _IUPAC})
+    if invalid:
+        return json.dumps(
+            {
+                "error": (
+                    f"Invalid IUPAC motif character(s): {''.join(invalid)!r}; "
+                    "allowed: A,C,G,T,U,R,Y,S,W,K,M,B,D,H,V,N"
+                )
+            }
+        )
+    regex = "".join(_IUPAC[c] for c in motif)
     matches = [(m.start(), m.end()) for m in re.finditer(regex, seq)]
     return json.dumps(
         {
@@ -393,11 +405,12 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
     report: dict[str, Any] = {"files": [], "summary": {}}
     all_lens: list[int] = []
     all_q: list[float] = []
+    analyzed_paths: list[str] = []
 
     for fp in files:
-        path = _resolve_path(fp)
+        path = _resolve_path(str(fp))
         if not os.path.isfile(path):
-            report["files"].append({"file": fp, "error": "not found"})
+            report["files"].append({"file": path, "error": "not found"})
             continue
         try:
             from Bio import SeqIO
@@ -416,7 +429,7 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
                 n += 1
 
             file_report = {
-                "file": fp,
+                "file": path,
                 "reads_sampled": n,
                 "length_min": min(lengths) if lengths else 0,
                 "length_max": max(lengths) if lengths else 0,
@@ -434,14 +447,16 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
                 file_report["duplication_rate"] = round(1 - unique / len(ids), 4)
 
             report["files"].append(file_report)
+            analyzed_paths.append(path)
         except Exception as e:
-            report["files"].append({"file": fp, "error": str(e)})
+            report["files"].append({"file": path, "error": str(e)})
 
-    # Adapter check
-    adapter_file = args.get("adapter_file")
-    if adapter_file and os.path.isfile(adapter_file) and all_lens:
+    # Adapter check (all resolved FASTQ paths, not just the first raw argument)
+    adapter_arg = args.get("adapter_file")
+    adapter_path = _resolve_path(str(adapter_arg)) if adapter_arg else ""
+    if adapter_path and os.path.isfile(adapter_path) and analyzed_paths and all_lens:
         try:
-            report["adapter_contamination"] = _check_adapters(files[0], adapter_file)
+            report["adapter_contamination"] = _check_adapters(analyzed_paths, adapter_path)
         except Exception as e:
             report["adapter_error"] = str(e)
 
@@ -453,27 +468,33 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
         report["summary"]["total_reads_sampled"] = len(all_lens)
         report["summary"]["length_distribution"] = _histogram(all_lens, 20)
 
-    md_path = args.get("report_file")
-    if md_path:
-        _write_fastq_md(md_path, report)
+    md_arg = args.get("report_file")
+    if md_arg:
+        _write_fastq_md(_resolve_path(str(md_arg)), report)
 
     return json.dumps(report, indent=2)
 
 
-def _check_adapters(fastq_path: str, adapter_fasta: str) -> dict[str, Any]:
+def _check_adapters(
+    fastq_paths: str | Sequence[str], adapter_fasta: str
+) -> dict[str, Any]:
     from Bio import SeqIO
 
+    paths = [fastq_paths] if isinstance(fastq_paths, str) else list(fastq_paths)
     adapters = [str(r.seq) for r in SeqIO.parse(adapter_fasta, "fasta")]
     counts = {a[:20]: 0 for a in adapters}
     total = 0
-    for rec in SeqIO.parse(fastq_path, "fastq"):
+    for fastq_path in paths:
+        for rec in SeqIO.parse(fastq_path, "fastq"):
+            if total >= 50000:
+                break
+            seq = str(rec.seq)
+            for a in adapters:
+                if a[:20] in seq:
+                    counts[a[:20]] += 1
+            total += 1
         if total >= 50000:
             break
-        seq = str(rec.seq)
-        for a in adapters:
-            if a[:20] in seq:
-                counts[a[:20]] += 1
-        total += 1
     return {
         "total_checked": total,
         "adapters": counts,

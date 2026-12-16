@@ -10,8 +10,8 @@ import { api } from '../api'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
 import { displaySpecies } from '../lib/format'
 import { METADATA_FIELDS, metadataLabel } from '../lib/metadata'
+import { useAuth } from '../composables/useAuth'
 import type {
-  AuthStatus,
   IsolateDetail,
   LabResultRow,
   LibraryRow,
@@ -32,7 +32,6 @@ const backLabel = computed(() => (species.value ? '返回物种' : '返回菌株
 const loading = ref(true)
 const error = ref('')
 const deleting = ref(false)
-const auth = ref<AuthStatus | null>(null)
 const editingMeta = ref(false)
 const metadataDraft = ref<Record<string, unknown>>({})
 const savingMeta = ref(false)
@@ -43,18 +42,15 @@ const libraryDraft = ref<Record<string, unknown>>({})
 const savingLibrary = ref(false)
 const notice = ref('')
 
-const canWrite = computed(() => {
-  const value = auth.value
-  if (!value || !value.enabled) return true
-  if (value.mode === 'accounts' || value.mode === 'personal') {
-    return value.role === 'admin' || value.role === 'analyst'
-  }
-  // bearer / cookie 单令牌部署：部署令牌即操作员。
-  return true
-})
+const { auth, hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('record.write'))
 const canPropose = computed(
-  () => auth.value?.mode === 'accounts' && auth.value.role === 'user',
+  () =>
+    auth.value?.mode === 'accounts' &&
+    auth.value.role === 'user' &&
+    hasPermission('import.submit'),
 )
+const isAdmin = computed(() => hasPermission('data.delete'))
 const canEdit = computed(() => canWrite.value || canPropose.value)
 
 const isolate = computed(() => data.value?.isolate ?? null)
@@ -270,11 +266,6 @@ async function remove() {
 }
 
 onMounted(async () => {
-  try {
-    auth.value = await api.authStatus()
-  } catch {
-    // 旧服务端没有 auth/status 时按可信部署处理。
-  }
   await load()
 })
 </script>
@@ -301,7 +292,7 @@ onMounted(async () => {
           刷新
         </button>
         <button
-          v-if="isolate && canWrite"
+          v-if="isolate && isAdmin"
           class="btn btn--danger"
           type="button"
           :disabled="deleting"

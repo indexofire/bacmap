@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from bacmap.agent.llm.endpoints import LlmConfig
-from bacmap.agent.llm.gateway import DataClassViolationError, LlmUnavailableError
+from bacmap.agent.llm.gateway import (
+    DataClassViolationError,
+    LlmUnavailableError,
+    StructuredGateway,
+)
 from bacmap.tasks.records import (
     BatchRecord,
     LabResultRecord,
@@ -33,7 +37,7 @@ from bacmap.tasks.records import (
 from bacmap.tools.spec import DataClass
 
 MAX_SAMPLE_ROWS = 3
-MAX_PROMPT_SAMPLES = 60
+MAX_PROMPT_CHARS = 12_000
 
 # 目标字段目录：用于提示模型，不用于本地强制（写入仍由 record 模型校验）。
 _LAYER_FIELDS: dict[str, list[str]] = {
@@ -120,19 +124,6 @@ _LAYER_FIELDS: dict[str, list[str]] = {
         "notes",
     ],
 }
-
-
-class StructuredGateway(Protocol):
-    """advisor 依赖的最小网关面（真实 ``LlmGateway`` 结构兼容，便于测试）。"""
-
-    def structured(
-        self,
-        purpose: str,
-        prompt: str,
-        output_type: type[BaseModel],
-        data_class: DataClass = DataClass.D0,
-        role: str | None = None,
-    ) -> BaseModel: ...
 
 
 class ColumnSuggestion(BaseModel):
@@ -266,6 +257,79 @@ def _layer_payload(
     return payload
 
 
+def _trim_layer_payload(data: dict[str, Any], keep: int) -> tuple[dict[str, Any], int]:
+    """Keep at most ``keep`` columns from one layer; return (payload, omitted)."""
+    columns = list(data.get("columns") or [])
+    kept = columns[:keep]
+    omitted = len(columns) - len(kept)
+    if omitted <= 0:
+        return data, 0
+    kept_set = set(kept)
+    trimmed: dict[str, Any] = {
+        "rows": data.get("rows", 0),
+        "columns": kept,
+        "known": [c for c in data.get("known", []) if c in kept_set],
+        "per_column": {
+            column: data.get("per_column", {}).get(column, {}) for column in kept
+        },
+    }
+    if "samples" in data:
+        trimmed["samples"] = {
+            column: data.get("samples", {}).get(column, []) for column in kept
+        }
+    return trimmed, omitted
+
+
+def _bounded_payload(payload: dict[str, Any], keep: int) -> dict[str, Any]:
+    layers = payload.get("layers", {})
+    out_layers: dict[str, Any] = {}
+    omitted_by_layer: dict[str, int] = {}
+    for layer, data in layers.items():
+        trimmed, omitted = _trim_layer_payload(data, keep)
+        out_layers[layer] = trimmed
+        if omitted:
+            omitted_by_layer[layer] = omitted
+    if not omitted_by_layer:
+        return payload
+    bounded = dict(payload)
+    bounded["layers"] = out_layers
+    bounded["truncated"] = True
+    bounded["omitted_columns"] = omitted_by_layer
+    return bounded
+
+
+def _serialize_mapping_payload(
+    payload: dict[str, Any], *, max_chars: int = MAX_PROMPT_CHARS
+) -> str:
+    """Serialize bounded valid JSON; never slice mid-object/mid-string."""
+    full = json.dumps(payload, ensure_ascii=False, indent=1)
+    if len(full) <= max_chars:
+        return full
+    layers = payload.get("layers", {})
+    max_columns = max(
+        (len(data.get("columns") or []) for data in layers.values()), default=0
+    )
+    low, high = 0, max_columns
+    best_text = ""
+    while low <= high:
+        keep = (low + high) // 2
+        candidate = _bounded_payload(payload, keep)
+        text = json.dumps(candidate, ensure_ascii=False, indent=1)
+        if len(text) <= max_chars:
+            best_text = text
+            low = keep + 1
+        else:
+            high = keep - 1
+    if best_text:
+        return best_text
+    # Even zero columns did not fit under indent=1; compact valid JSON with a
+    # truncation marker rather than emitting a broken prefix.
+    fallback = dict(payload)
+    fallback["truncated"] = True
+    fallback["layers"] = _bounded_payload(payload, 0)["layers"]
+    return json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
     layers = _layer_rows(record)
     target_catalog = {
@@ -276,6 +340,7 @@ def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
     payload: dict[str, Any] = {
         "scope": "raw-sample-values" if include_values else "schema-and-aggregates",
         "target_fields": target_catalog,
+        "truncated": False,
         "layers": {
             layer: _layer_payload(layer, rows, include_values=include_values)
             for layer, rows in layers.items()
@@ -287,6 +352,7 @@ def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
         if include_values
         else "未附带任何原始值，只有列名与聚合统计（D1）；不要臆测具体值。"
     )
+    payload_text = _serialize_mapping_payload(payload)
     return f"""你是湿实验表格字段映射顾问。请检查下列已解析的导入批次，指出哪些列
 应映射到目标字段、哪些应保留为自定义扩展列（extra）、哪些建议忽略。
 
@@ -300,7 +366,7 @@ def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
 - {sample_note}
 
 批次（JSON）：
-{json.dumps(payload, ensure_ascii=False, indent=1)[:12000]}
+{payload_text}
 """
 
 

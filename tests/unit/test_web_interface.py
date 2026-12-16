@@ -567,7 +567,7 @@ class TestSampleReportDelivery:
         def fake_generate(args: dict[str, object]) -> str:
             calls.append(args)
             html.write_text(
-                '<html><head><meta name="bacmap-report" content="12"></head>'
+                '<html><head><meta name="bacmap-report" content="13"></head>'
                 "<body>new theme</body></html>",
                 encoding="utf-8",
             )
@@ -594,3 +594,132 @@ class TestSampleReportDelivery:
         r = c.get("/samples/SAM-001", follow_redirects=False)
         assert r.status_code == 307
         assert r.headers["location"] == "/console/samples/SAM-001"
+
+
+class TestWebSelection:
+    """v1.10.72：管理员数据库默认值 API。"""
+
+    def test_options_and_update(self, client):
+        c, home = client
+        c.get("/api/v1/auth/status")
+        r = c.get("/api/v1/selection/options")
+        assert r.status_code == 200
+        payload = r.json()
+        assert payload["panels"]["amr"] == ["card"]
+        assert payload["panel_groups"]["virulence"]["databases"] == ["vfdb", "victors"]
+        assert any(row["name"] == "resfinder" for row in payload["panel_options"])
+
+        headers = {"origin": "http://testserver"}
+        csrf = c.cookies.get("bacmap_csrf")
+        if csrf:
+            headers["x-csrf-token"] = csrf
+        r = c.put(
+            "/api/v1/selection",
+            json={
+                "panels": {
+                    "virulence": ["vfdb", "victors"],
+                    "amr": ["argannot", "resfinder"],
+                    "plasmid": ["plasmidfinder"],
+                },
+                "species": {"SAL": ["sen_sero"]},
+            },
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["panels"]["amr"] == ["argannot", "resfinder"]
+        selection_file = home / "config" / "tool_selection.yaml"
+        assert selection_file.is_file()
+        text = selection_file.read_text(encoding="utf-8")
+        assert "panels:" in text
+        assert "argannot" in text
+
+    def test_unknown_panel_rejected(self, client):
+        c, _ = client
+        c.get("/api/v1/auth/status")
+        headers = {"origin": "http://testserver"}
+        csrf = c.cookies.get("bacmap_csrf")
+        if csrf:
+            headers["x-csrf-token"] = csrf
+        r = c.put(
+            "/api/v1/selection",
+            json={"panels": {"amr": ["sen_sero"]}},
+            headers=headers,
+        )
+        assert r.status_code == 400
+
+    def test_gside_catalog_hides_all_convenience_group(self, client, monkeypatch):
+        monkeypatch.setattr(
+            "bacmap.tools.tool_catalog.fetch_gside_catalog",
+            lambda **_: {
+                "layers": {
+                    "all": {"description": "ani + mash", "size": "~310MB"},
+                    "ani": {"description": "ANI panel", "size": "~130MB"},
+                },
+                "modes": {
+                    "all": [{"name": "default", "default": True, "ready": False}],
+                    "ani": [{"name": "default", "default": True, "ready": True}],
+                    "marker": [
+                        {"name": "default", "default": True, "ready": True},
+                        {"name": "cpin", "default": False, "ready": True},
+                    ],
+                },
+            },
+        )
+        c, _ = client
+        body = c.get("/api/v1/selection/gside").json()
+        databases = [row["database"] for row in body["databases"]]
+        assert "all" not in databases
+        assert databases == ["ani", "marker", "marker:cpin"]
+
+    def test_gside_and_gmlst_catalog_endpoints(self, client):
+        c, _ = client
+        gside = c.get("/api/v1/selection/gside")
+        assert gside.status_code == 200
+        assert "databases" in gside.json()
+        gmlst = c.get("/api/v1/selection/gmlst")
+        assert gmlst.status_code == 200
+        assert "schemes" in gmlst.json()
+
+    def test_status_endpoint_reflects_catalog(self, client):
+        c, _ = client
+        r = c.get("/api/v1/selection/status")
+        assert r.status_code == 200
+        payload = r.json()
+        assert "databases" in payload
+        assert "installs" in payload
+        assert isinstance(payload["catalog_available"], bool)
+
+    def test_install_endpoint_starts_job(self, client, monkeypatch):
+        from types import SimpleNamespace
+
+        from bacmap.interfaces.web.databases import DatabaseInstallService
+
+        monkeypatch.setattr(
+            "bacmap.tools.tool_catalog.fetch_gspec_catalog",
+            lambda **_: {"resfinder": SimpleNamespace(installed=False)},
+        )
+        monkeypatch.setattr(
+            DatabaseInstallService,
+            "start",
+            lambda self, name: {
+                "name": name,
+                "state": "queued",
+                "started_at": "",
+                "finished_at": "",
+                "message": "",
+                "returncode": None,
+                "output": "",
+            },
+        )
+        c, _ = client
+        headers = {"origin": "http://testserver"}
+        csrf = c.cookies.get("bacmap_csrf")
+        if csrf:
+            headers["x-csrf-token"] = csrf
+        r = c.post(
+            "/api/v1/selection/databases/resfinder/install",
+            headers=headers,
+        )
+        assert r.status_code == 202, r.text
+        assert r.json()["state"] == "queued"

@@ -97,13 +97,15 @@ def explore_candidates(
         raise ValueError("only screening data may be used to propose candidates")
     budget = budget or ExploreBudget()
     tested: list[dict] = []
-    for index, case in enumerate(cases):
-        if index >= budget.max_tests:
-            break
+    stopped_by_max_tests = False
+    for case in cases:
         exposure = str(case.get("exposure", "")).strip()
         outcome = str(case.get("outcome", "")).strip()
         if not exposure or not outcome:
             continue
+        if len(tested) >= budget.max_tests:
+            stopped_by_max_tests = True
+            break
         stat = associate_counts(*_table(case))
         tested.append(
             {
@@ -141,7 +143,12 @@ def explore_candidates(
             )
         )
     candidates.sort(key=lambda c: (-c.score, c.candidate_id))
-    stopped = "max_candidates" if len(candidates) > budget.max_candidates else "exhausted"
+    if stopped_by_max_tests:
+        stopped = "max_tests"
+    elif len(candidates) > budget.max_candidates:
+        stopped = "max_candidates"
+    else:
+        stopped = "exhausted"
     candidates = candidates[: budget.max_candidates]
     return {
         "study_id": study_id,

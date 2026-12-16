@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -24,10 +25,12 @@ from bacmap.research.figures import (
     spec_sha256,
     write_spec,
 )
+from bacmap.research.generic import analyze_association
 from bacmap.research.models import (
     AnalysisSession,
     Artifact,
     ArtifactKind,
+    AssociationResult,
     CreateSessionRequest,
     FigureDraft,
     FigureDraftStatus,
@@ -43,11 +46,18 @@ from bacmap.research.render import (
     render_association_svg,
     render_flow_svg,
     render_forest_svg,
+    render_generic_manuscript_markdown,
+    render_generic_report_markdown,
     render_manuscript_markdown,
     render_report_markdown,
 )
 from bacmap.research.stats import analyze_amr_association
-from bacmap.research.store import ResearchObjectStore, ResearchStore
+from bacmap.research.store import (
+    ResearchObjectStore,
+    ResearchStore,
+    compute_plan_hash,
+    research_transaction,
+)
 from bacmap.store import runs
 from bacmap.tools.spec import DataClass
 
@@ -63,8 +73,17 @@ def default_profile() -> ResearchProfile:
 class ResearchService:
     """P1 薄链路服务；对象写入 research.sqlite，产物写入 research/<session_id>/。"""
 
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
+        self._conn = conn
+
+    def _store(self) -> ResearchStore:
+        return ResearchStore(self.home, conn=self._conn)
+
+    def _objects(self) -> ResearchObjectStore:
+        return ResearchObjectStore(self.home, conn=self._conn)
 
     def capabilities(self, profile: ResearchProfile | None = None) -> ResearchCapabilities:
         p = profile or default_profile()
@@ -73,10 +92,64 @@ class ResearchService:
             statuses=[s.value for s in SessionStatus],
             artifacts=[k.value for k in ArtifactKind],
             description=(
-                "P1 Research Workbench: deterministic AMR association from an existing run. "
+                "Research Workbench: deterministic 2×2 association from an existing run, "
+                "or generic multi-exposure/multi-outcome association over a cohort or run set. "
                 "open-test marks output TEST/UNVERIFIED; research/publication require review."
             ),
         )
+
+    def _resolve_session_data_class(self, request: CreateSessionRequest) -> int:
+        """Validate Study/Cohort/Plan binding and derive the session data class.
+
+        Legacy P1 sessions hardcoded D2 even when linked to a D3/D4 Study; now
+        the Study's declared data class is inherited and mismatched links are
+        rejected instead of writing dangling evidence edges.
+        """
+        with self._objects() as objects:
+            if not request.study_id:
+                if request.cohort_id and request.plan_id:
+                    try:
+                        plan = objects.get_plan(request.plan_id)
+                    except KeyError as exc:
+                        raise ResearchError("not_found", str(exc)) from exc
+                    if plan.cohort_id != request.cohort_id:
+                        raise ResearchError(
+                            "validation_error",
+                            f"plan {request.plan_id} references cohort {plan.cohort_id}, "
+                            f"not {request.cohort_id}",
+                        )
+                return int(DataClass.D2)
+            try:
+                study = objects.get_study(request.study_id)
+            except KeyError as exc:
+                raise ResearchError("not_found", str(exc)) from exc
+            if request.cohort_id:
+                try:
+                    cohort = objects.get_cohort(request.cohort_id)
+                except KeyError as exc:
+                    raise ResearchError("not_found", str(exc)) from exc
+                if cohort.study_id != study.study_id:
+                    raise ResearchError(
+                        "validation_error",
+                        f"cohort {request.cohort_id} does not belong to study {study.study_id}",
+                    )
+            if request.plan_id:
+                try:
+                    plan = objects.get_plan(request.plan_id)
+                except KeyError as exc:
+                    raise ResearchError("not_found", str(exc)) from exc
+                if plan.study_id != study.study_id:
+                    raise ResearchError(
+                        "validation_error",
+                        f"plan {request.plan_id} does not belong to study {study.study_id}",
+                    )
+                if request.cohort_id and plan.cohort_id != request.cohort_id:
+                    raise ResearchError(
+                        "validation_error",
+                        f"plan {request.plan_id} references cohort {plan.cohort_id}, "
+                        f"not {request.cohort_id}",
+                    )
+            return int(study.data_class)
 
     def create_session(
         self,
@@ -86,11 +159,14 @@ class ResearchService:
         profile: ResearchProfile | None = None,
     ) -> SessionView:
         p = profile or request.profile or default_profile()
+        if request.spec or request.analysis_type not in ("", "association"):
+            return self._create_generic_session(request, actor=actor, profile=p)
         run_id = request.run_id.strip()
         gene = request.gene.strip()
         test_name = request.test_name.strip()
         if not run_id or not gene or not test_name:
             raise ResearchError("validation_error", "run_id, gene and test_name are required")
+        data_class = self._resolve_session_data_class(request)
 
         stat = analyze_amr_association(self.home, run_id, gene, test_name)
         session_id = f"rs-{uuid4().hex[:12]}"
@@ -116,7 +192,7 @@ class ResearchService:
                     test_name=test_name,
                     profile=p,
                     status=status,
-                    data_class=int(DataClass.D2),
+                    data_class=data_class,
                     created_by=actor,
                     created_at=stat.created_at,
                     updated_at=stat.created_at,
@@ -132,7 +208,7 @@ class ResearchService:
         manuscript_path = outdir / "manuscript.md"
         spec_path = outdir / "figure_spec.json"
 
-        with ResearchStore(self.home) as store:
+        with self._store() as store:
             session = store.create_session(
                 session_id=session_id,
                 run_id=run_id,
@@ -140,7 +216,7 @@ class ResearchService:
                 test_name=test_name,
                 profile=p,
                 status=status,
-                data_class=int(DataClass.D2),
+                data_class=data_class,
                 created_by=actor,
                 label=label,
                 study_id=request.study_id,
@@ -184,7 +260,7 @@ class ResearchService:
                 },
             )
             if request.study_id:
-                with ResearchObjectStore(self.home) as objects:
+                with self._objects() as objects:
                     objects.ensure_edge(
                         "session", session_id, "PART_OF", "study",
                         request.study_id, "research session belongs to study", actor,
@@ -205,15 +281,152 @@ class ResearchService:
                 artifacts=store.list_artifacts(session_id),
             )
 
+    def _create_generic_session(
+        self,
+        request: CreateSessionRequest,
+        *,
+        actor: str,
+        profile: ResearchProfile,
+    ) -> SessionView:
+        """多 run/Cohort × 多暴露/多结局的通用关联会话。"""
+        spec = dict(request.spec)
+        spec.setdefault("analysis_type", request.analysis_type or "association")
+        if request.cohort_id:
+            spec_cohort = str(spec.get("cohort_id") or "").strip()
+            if spec_cohort and spec_cohort != request.cohort_id:
+                raise ResearchError(
+                    "validation_error",
+                    f"spec cohort {spec_cohort} does not match request cohort "
+                    f"{request.cohort_id}",
+                )
+            spec.setdefault("cohort_id", request.cohort_id)
+        if request.run_ids:
+            spec.setdefault("run_ids", list(request.run_ids))
+        result = analyze_association(self.home, spec, request, conn=self._conn)
+        session_id = f"rs-{uuid4().hex[:12]}"
+        created_at = datetime.now(UTC).isoformat()
+        run_ids = [str(item) for item in result.scope.get("run_ids", [])]
+        if not run_ids:
+            run_ids = [str(item) for item in request.run_ids if str(item)]
+        if not run_ids and request.run_id:
+            run_ids = [request.run_id]
+        exposures = [row.exposure for row in result.rows]
+        outcomes = [row.outcome for row in result.rows]
+        gene = exposures[0] if exposures else "通用关联"
+        test_name = outcomes[0] if outcomes else "多表型"
+        data_class = self._resolve_session_data_class(request)
+        status = (
+            SessionStatus.COMPLETE_TEST
+            if profile is ResearchProfile.OPEN_TEST
+            else SessionStatus.REVIEW_REQUIRED
+        )
+        label = "TEST/UNVERIFIED" if status is SessionStatus.COMPLETE_TEST else "REVIEW REQUIRED"
+        outdir = self.home / "research" / session_id
+        outdir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "analysis_type": spec.get("analysis_type", "association"),
+            "spec": spec,
+            "run_ids": run_ids,
+            "result": result.model_dump(mode="json"),
+            "note": request.note,
+            "p1": False,
+        }
+        with self._store() as store:
+            session = store.create_session(
+                session_id=session_id,
+                run_id=run_ids[0] if run_ids else "",
+                gene=gene[:128],
+                test_name=test_name[:128],
+                profile=profile,
+                status=status,
+                data_class=data_class,
+                created_by=actor,
+                label=label,
+                study_id=request.study_id,
+                cohort_id=request.cohort_id,
+                plan_id=request.plan_id,
+                payload=payload,
+            )
+            report_path = outdir / "report.md"
+            manuscript_path = outdir / "manuscript.md"
+            report_path.write_text(
+                render_generic_report_markdown(session, result), encoding="utf-8"
+            )
+            manuscript_path.write_text(
+                render_generic_manuscript_markdown(session, result), encoding="utf-8"
+            )
+            for kind, path in (
+                (ArtifactKind.REPORT, report_path),
+                (ArtifactKind.MANUSCRIPT, manuscript_path),
+            ):
+                store.put_artifact(
+                    Artifact(
+                        session_id=session_id,
+                        kind=kind,
+                        path=str(path),
+                        sha256=_sha256(path),
+                        created_at=created_at,
+                    )
+                )
+            store.ledger(
+                session_id,
+                "session.created",
+                actor,
+                {
+                    "analysis_type": spec.get("analysis_type", "association"),
+                    "spec": spec,
+                    "run_ids": run_ids,
+                    "profile": profile.value,
+                    "study_id": request.study_id,
+                    "cohort_id": request.cohort_id,
+                    "plan_id": request.plan_id,
+                },
+            )
+            if request.study_id:
+                with self._objects() as objects:
+                    objects.ensure_edge(
+                        "session", session_id, "PART_OF", "study",
+                        request.study_id, "generic research session belongs to study", actor,
+                    )
+                    if request.cohort_id:
+                        objects.ensure_edge(
+                            "session", session_id, "USES_COHORT", "cohort",
+                            request.cohort_id, "session uses cohort", actor,
+                        )
+                    if request.plan_id:
+                        objects.ensure_edge(
+                            "session", session_id, "GENERATED_BY", "plan",
+                            request.plan_id, "session executes analysis plan", actor,
+                        )
+                    for run_id in run_ids:
+                        objects.ensure_edge(
+                            "session", session_id, "USES_RUN", "run",
+                            run_id, "generic research session input run", actor,
+                        )
+            return SessionView(
+                session=session,
+                stat=None,
+                result=result,
+                artifacts=store.list_artifacts(session_id),
+            )
+
     def get_session(self, session_id: str) -> SessionView:
         with ResearchStore(self.home) as store:
             try:
                 session = store.get_session(session_id)
             except KeyError as exc:
                 raise ResearchError("not_found", f"no such research session: {session_id}") from exc
+            result = None
+            raw_result = session.payload.get("result")
+            if isinstance(raw_result, dict):
+                try:
+                    result = AssociationResult.model_validate(raw_result)
+                except ValueError:
+                    result = None
             return SessionView(
                 session=session,
                 stat=store.get_stat(session_id),
+                result=result,
                 artifacts=store.list_artifacts(session_id),
             )
 
@@ -301,8 +514,13 @@ class ResearchService:
             raise ResearchError("validation_error", str(exc)) from exc
         outdir = self.home / "research" / session_id
         outdir.mkdir(parents=True, exist_ok=True)
+        token = f"{artifact.output_sha256[:8]}-{uuid4().hex[:8]}"
         src = Path(artifact.output)
-        dest = src if src.is_relative_to(outdir) else outdir / f"figure_custom{src.suffix.lower()}"
+        dest = (
+            src
+            if src.is_relative_to(outdir)
+            else outdir / f"figure_custom_{token}{src.suffix.lower()}"
+        )
         if src != dest:
             shutil.copy2(src, dest)
         updates: dict[str, str] = {"output": str(dest)}
@@ -311,13 +529,13 @@ class ResearchService:
             code_dest = (
                 code_src
                 if code_src.is_relative_to(outdir)
-                else outdir / f"figure_custom{code_src.suffix.lower()}"
+                else outdir / f"figure_custom_{token}_code{code_src.suffix.lower()}"
             )
             if code_src != code_dest:
                 shutil.copy2(code_src, code_dest)
             updates["code_path"] = str(code_dest)
         artifact = artifact.model_copy(update=updates)
-        manifest_path = outdir / "figure_custom.manifest.json"
+        manifest_path = outdir / f"figure_custom_{token}.manifest.json"
         manifest = json.dumps(
             artifact.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
         )
@@ -581,40 +799,41 @@ def _sha256(path: Path) -> str:
 class ResearchObjectService:
     """P2 研究语义对象：Study/Cohort/AnalysisPlan/Claim/EvidenceEdge。"""
 
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
+        self._conn = conn
+
+    def _object_store(self) -> ResearchObjectStore:
+        return ResearchObjectStore(self.home, conn=self._conn)
 
     def create_study(
         self, question: str, pathogen_scope: str = "", data_class: int = 2,
         actor: str = "cli",
     ):
-        from bacmap.research.store import ResearchObjectStore
-
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             study = store.create_study(question, pathogen_scope, data_class, actor)
             store._ledger("study", study.study_id, "study.created", actor, {})
             return study
 
     def list_studies(self, limit: int = 50):
-        from bacmap.research.store import ResearchObjectStore
-
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             return store.list_studies(limit)
 
     def get_study(self, study_id: str):
-        from bacmap.research.store import ResearchObjectStore
-
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             return store.get_study(study_id)
 
     def create_cohort(
         self, study_id: str, members: list[dict], rules: dict | None = None,
         name: str = "", actor: str = "cli",
     ):
-        from bacmap.research.store import ResearchObjectStore
-
-        with ResearchObjectStore(self.home) as store:
-            cohort = store.create_cohort(study_id, name, rules or {}, members, actor)
+        with self._object_store() as store:
+            try:
+                cohort = store.create_cohort(study_id, name, rules or {}, members, actor)
+            except ValueError as exc:
+                raise ResearchError("validation_error", str(exc)) from exc
             store.ensure_edge(
                 "cohort", cohort.cohort_id, "COHORT_OF", "study", study_id,
                 "cohort belongs to study", actor,
@@ -627,10 +846,9 @@ class ResearchObjectService:
     ) -> dict:
         """Cohort 预检：重复成员、缺失 run、孤立数据集；不写库。"""
         from bacmap.research.models import CohortMember
-        from bacmap.research.store import ResearchObjectStore
         from bacmap.store import runs
 
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             store.get_study(study_id)
         parsed = [CohortMember(**m) for m in members]
         seen_iso: set[str] = set()
@@ -660,17 +878,19 @@ class ResearchObjectService:
         }
 
     def freeze_cohort(self, cohort_id: str, actor: str = "cli"):
-        from bacmap.research.store import ResearchObjectStore
-
-        with ResearchObjectStore(self.home) as store:
-            return store.freeze_cohort(cohort_id, actor)
+        with self._object_store() as store:
+            try:
+                return store.freeze_cohort(cohort_id, actor)
+            except ValueError as exc:
+                if "already frozen" in str(exc):
+                    raise
+                raise ResearchError("validation_error", str(exc)) from exc
 
     def create_plan(
         self, study_id: str, cohort_id: str, spec: dict, actor: str = "cli"
     ):
-        from bacmap.research.store import ResearchObjectStore
 
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             plan = store.create_plan(study_id, cohort_id, spec, actor)
             store.ensure_edge(
                 "plan", plan.plan_id, "PLAN_OF", "study", study_id,
@@ -683,10 +903,14 @@ class ResearchObjectService:
             store._ledger("plan", plan.plan_id, "plan.created", actor, {})
             return plan
 
-    def freeze_plan(self, plan_id: str, actor: str = "cli"):
-        from bacmap.research.store import ResearchObjectStore
+    def update_plan(self, plan_id: str, spec: dict, actor: str = "cli"):
 
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
+            return store.update_plan(plan_id, spec, actor)
+
+    def freeze_plan(self, plan_id: str, actor: str = "cli"):
+
+        with self._object_store() as store:
             return store.freeze_plan(plan_id, actor)
 
     def create_claim(
@@ -694,14 +918,13 @@ class ResearchObjectService:
         evidence_level: str = "E0", evidence: dict | None = None, actor: str = "cli",
     ):
         from bacmap.research.models import ClaimType, EvidenceLevel
-        from bacmap.research.store import ResearchObjectStore
 
         try:
             ct = ClaimType(claim_type)
             el = EvidenceLevel(evidence_level)
         except ValueError as exc:
             raise ResearchError("validation_error", str(exc)) from exc
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             claim = store.create_claim(study_id, ct, wording, el, evidence or {}, actor)
             store.ensure_edge(
                 "claim", claim.claim_id, "CLAIM_OF", "study", study_id,
@@ -731,33 +954,97 @@ class ResearchObjectService:
             raise ResearchError(
                 "validation_error", "research session is not linked to a study"
             )
-        if view.stat is None:
-            raise ResearchError("validation_error", "session has no stat result")
+        if (
+            view.session.status is SessionStatus.COMPLETE_TEST
+            or view.session.profile is ResearchProfile.OPEN_TEST
+        ):
+            raise ResearchError(
+                "validation_error",
+                "cannot create a claim from an open-test/TEST/UNVERIFIED session; "
+                "require a reviewed research session",
+            )
         try:
             level = EvidenceLevel(evidence_level)
         except ValueError as exc:
             raise ResearchError("validation_error", str(exc)) from exc
+        if view.stat is not None:
+            evidence = {
+                "session_id": session_id,
+                "run_id": view.session.run_id,
+                "stat": view.stat.model_dump(mode="json"),
+            }
+        elif view.result is not None and view.result.rows:
+            evidence = {
+                "session_id": session_id,
+                "run_ids": list(view.session.run_ids),
+                "analysis_type": view.session.analysis_type,
+                "result": view.result.model_dump(mode="json"),
+            }
+        else:
+            raise ResearchError(
+                "validation_error", "session has no stat or generic association result"
+            )
         return self.create_claim(
             view.session.study_id,
             "association",
             wording,
             level.value,
-            {
-                "session_id": session_id,
-                "run_id": view.session.run_id,
-                "stat": view.stat.model_dump(mode="json"),
-            },
+            evidence,
             actor,
         )
+
+    def claim_context(self, claim_id: str) -> dict:
+        """Claim + evidence edges + ledger + linked report/session payloads."""
+
+        with self._object_store() as store:
+            claim = store.get_claim(claim_id)
+            edges = store.list_edges_for_id(claim_id)
+            ledger = store.list_ledger("claim", claim_id, limit=50)
+        evidence = claim.evidence or {}
+        report_payload = None
+        hotspot_id = str(evidence.get("hotspot_id") or "")
+        report_id = str(evidence.get("report_id") or "")
+        if hotspot_id and report_id:
+            try:
+                from bacmap.research.hotspot_report import read_hotspot_report
+
+                report, _path, _text = read_hotspot_report(
+                    self.home, hotspot_id, report_id
+                )
+                report_payload = report.model_dump(mode="json")
+                report_payload["download_url"] = (
+                    f"/api/v1/research/hotspots/{hotspot_id}/report.md"
+                    f"?report_id={report_id}"
+                )
+            except KeyError:
+                report_payload = None
+        session_payload = None
+        session_id = str(evidence.get("session_id") or "")
+        if session_id:
+            try:
+                session_payload = ResearchService(self.home).get_session(
+                    session_id
+                ).model_dump(mode="json")
+            except ResearchError:
+                session_payload = None
+        from bacmap.research.references import ReferenceService
+
+        return {
+            "claim": claim.model_dump(mode="json"),
+            "edges": [edge.model_dump(mode="json") for edge in edges],
+            "ledger": ledger,
+            "report": report_payload,
+            "session": session_payload,
+            "references": ReferenceService(self.home).claim_references(claim_id),
+        }
 
     def review_claim(
         self, claim_id: str, decision: str, message: str = "", actor: str = "cli"
     ):
         from bacmap.research.claims import validate_claim
-        from bacmap.research.store import ResearchObjectStore
 
         try:
-            with ResearchObjectStore(self.home) as store:
+            with self._object_store() as store:
                 validate_claim(store.get_claim(claim_id), decision)
                 return store.review_claim(claim_id, decision, message, actor)
         except KeyError as exc:
@@ -777,7 +1064,6 @@ class ResearchObjectService:
     ):
         """记录一次实际执行：成功/失败/阴性/偏离，并绑定冻结计划哈希。"""
         from bacmap.research.models import ExperimentStatus
-        from bacmap.research.store import ResearchObjectStore
 
         try:
             exp_status = ExperimentStatus(status)
@@ -785,7 +1071,7 @@ class ResearchObjectService:
             raise ResearchError("validation_error", str(exc)) from exc
         if exp_status is ExperimentStatus.DEVIATED and not deviation.strip():
             raise ResearchError("validation_error", "deviated experiment requires a deviation note")
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             try:
                 plan = store.get_plan(plan_id)
             except KeyError as exc:
@@ -825,9 +1111,8 @@ class ResearchObjectService:
     def list_experiments(
         self, study_id: str | None = None, plan_id: str | None = None, limit: int = 100
     ):
-        from bacmap.research.store import ResearchObjectStore
 
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             return store.list_experiments(study_id, plan_id, limit)
 
     def publication_readiness(self, study_id: str) -> dict:
@@ -837,31 +1122,65 @@ class ResearchObjectService:
 
     def run_plan(self, plan_id: str, actor: str = "cli", profile: ResearchProfile | None = None):
         """执行已冻结计划：P1 AMR recipe 绑定到 Study/Cohort/Plan。"""
-        from bacmap.research.store import ResearchObjectStore
 
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             try:
                 plan = store.get_plan(plan_id)
+                cohort = store.get_cohort(plan.cohort_id)
             except KeyError as exc:
                 raise ResearchError("not_found", str(exc)) from exc
             if plan.status.value != "frozen":
                 raise ResearchError("conflict", f"plan {plan_id} is not frozen")
-            spec = plan.spec
-            missing = [k for k in ("run_id", "gene", "test_name") if not spec.get(k)]
-            if missing:
+            if cohort.status.value != "frozen":
                 raise ResearchError(
-                    "validation_error",
-                    f"P1 AMR recipe needs spec fields {missing}",
+                    "conflict", f"cohort {plan.cohort_id} is not frozen"
                 )
-            view = ResearchService(self.home).create_session(
-                CreateSessionRequest(
+            expected_hash = compute_plan_hash(
+                plan.study_id, plan.cohort_id, cohort.snapshot_hash, plan.spec
+            )
+            if expected_hash != plan.plan_hash:
+                raise ResearchError(
+                    "conflict",
+                    f"plan {plan_id} hash does not match the frozen cohort snapshot",
+                )
+            spec = plan.spec
+            generic = bool(spec.get("exposures")) or spec.get("analysis_type") not in (
+                None,
+                "",
+                "association",
+            )
+            if generic:
+                spec_cohort = str(spec.get("cohort_id") or "").strip()
+                if spec_cohort and spec_cohort != plan.cohort_id:
+                    raise ResearchError(
+                        "validation_error",
+                        f"plan spec cohort {spec_cohort} does not match plan cohort "
+                        f"{plan.cohort_id}",
+                    )
+                request = CreateSessionRequest(
+                    analysis_type=str(spec.get("analysis_type") or "association"),
+                    spec=spec,
+                    study_id=plan.study_id,
+                    cohort_id=plan.cohort_id,
+                    plan_id=plan.plan_id,
+                )
+            else:
+                missing = [k for k in ("run_id", "gene", "test_name") if not spec.get(k)]
+                if missing:
+                    raise ResearchError(
+                        "validation_error",
+                        f"P1 AMR recipe needs spec fields {missing}",
+                    )
+                request = CreateSessionRequest(
                     run_id=str(spec["run_id"]),
                     gene=str(spec["gene"]),
                     test_name=str(spec["test_name"]),
                     study_id=plan.study_id,
                     cohort_id=plan.cohort_id,
                     plan_id=plan.plan_id,
-                ),
+                )
+            view = ResearchService(self.home).create_session(
+                request,
                 actor=actor,
                 profile=profile or ResearchProfile.RESEARCH,
             )
@@ -883,8 +1202,14 @@ class ResearchObjectService:
 class ResearchRequestService:
     """Agent-proposed research requests; humans approve them in the Web console."""
 
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
+        self._conn = conn
+
+    def _object_store(self) -> ResearchObjectStore:
+        return ResearchObjectStore(self.home, conn=self._conn)
 
     def propose_request(
         self,
@@ -916,17 +1241,17 @@ class ResearchRequestService:
             proposed_by=actor,
             created_at=datetime.now(UTC).isoformat(),
         )
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             return store.create_request(request)
 
     def list_requests(
         self, status: str | None = None, limit: int = 100
     ) -> list[ResearchRequest]:
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             return store.list_requests(status=status, limit=limit)
 
     def get_request(self, request_id: str) -> ResearchRequest:
-        with ResearchObjectStore(self.home) as store:
+        with self._object_store() as store:
             try:
                 return store.get_request(request_id)
             except KeyError as exc:
@@ -941,84 +1266,141 @@ class ResearchRequestService:
         actor: str = "web",
         note: str = "",
     ) -> ResearchRequest:
-        request = self.get_request(request_id)
-        if request.status is not ResearchRequestStatus.PROPOSED:
-            raise ResearchError(
-                "conflict", f"request {request_id} is already {request.status.value}"
-            )
-        effective_members = list(members) if members is not None else list(request.members)
-        if not effective_members and request.run_ids:
-            effective_members = self._members_from_runs(request.run_ids)
-        effective_spec = dict(plan_spec) if plan_spec is not None else dict(request.plan_spec)
-        if not effective_spec and request.gene and request.test_name and request.run_ids:
-            effective_spec = {
-                "run_id": request.run_ids[0],
-                "gene": request.gene,
-                "test_name": request.test_name,
-            }
-        if effective_spec and not effective_members:
-            raise ResearchError("validation_error", "an analysis plan requires cohort members")
-        if request.analysis in {"association", "logistic"} and not (
-            request.gene and request.test_name
-        ):
-            raise ResearchError(
-                "validation_error",
-                f"{request.analysis} request requires gene and test_name",
-            )
+        created_dirs: list[Path] = []
+        try:
+            with research_transaction(self.home) as conn:
+                store = ResearchObjectStore(self.home, conn=conn)
+                try:
+                    request = store.get_request(request_id)
+                except KeyError as exc:
+                    raise ResearchError("not_found", str(exc)) from exc
+                if request.status is not ResearchRequestStatus.PROPOSED:
+                    raise ResearchError(
+                        "conflict",
+                        f"request {request_id} is already {request.status.value}",
+                    )
+                effective_members = (
+                    list(members) if members is not None else list(request.members)
+                )
+                if not effective_members and request.run_ids:
+                    effective_members = self._members_from_runs(request.run_ids)
+                effective_spec = (
+                    dict(plan_spec)
+                    if plan_spec is not None
+                    else dict(request.plan_spec)
+                )
+                if (
+                    not effective_spec
+                    and request.gene
+                    and request.test_name
+                    and request.run_ids
+                ):
+                    effective_spec = {
+                        "run_id": request.run_ids[0],
+                        "gene": request.gene,
+                        "test_name": request.test_name,
+                    }
+                if effective_spec and not effective_members:
+                    raise ResearchError(
+                        "validation_error", "an analysis plan requires cohort members"
+                    )
+                generic = bool(effective_spec.get("exposures")) or effective_spec.get(
+                    "analysis_type"
+                ) not in (None, "", "association")
+                if (
+                    request.analysis in {"association", "logistic"}
+                    and not generic
+                    and not (request.gene and request.test_name)
+                ):
+                    raise ResearchError(
+                        "validation_error",
+                        f"{request.analysis} request requires gene and test_name",
+                    )
 
-        objects = ResearchObjectService(self.home)
-        study = objects.create_study(
-            request.question, request.pathogen_scope, request.data_class, actor
-        )
-        cohort_id = ""
-        if effective_members:
-            cohort = objects.create_cohort(
-                study.study_id, effective_members, name="discovery", actor=actor
-            )
-            objects.freeze_cohort(cohort.cohort_id, actor)
-            cohort_id = cohort.cohort_id
-        plan_id = ""
-        if effective_spec:
-            plan = objects.create_plan(study.study_id, cohort_id, effective_spec, actor)
-            objects.freeze_plan(plan.plan_id, actor)
-            plan_id = plan.plan_id
-        session_id = ""
-        if request.gene and request.test_name and request.run_ids:
-            view = ResearchService(self.home).create_session(
-                CreateSessionRequest(
-                    run_id=request.run_ids[0],
-                    gene=request.gene,
-                    test_name=request.test_name,
-                    profile=ResearchProfile.RESEARCH,
+                objects = ResearchObjectService(self.home, conn=conn)
+                study = objects.create_study(
+                    request.question, request.pathogen_scope, request.data_class, actor
+                )
+                cohort_id = ""
+                if effective_members:
+                    cohort = objects.create_cohort(
+                        study.study_id,
+                        effective_members,
+                        name="discovery",
+                        actor=actor,
+                    )
+                    objects.freeze_cohort(cohort.cohort_id, actor)
+                    cohort_id = cohort.cohort_id
+                plan_id = ""
+                if effective_spec:
+                    plan = objects.create_plan(
+                        study.study_id, cohort_id, effective_spec, actor
+                    )
+                    objects.freeze_plan(plan.plan_id, actor)
+                    plan_id = plan.plan_id
+                session_id = ""
+                service = ResearchService(self.home, conn=conn)
+                if generic and effective_spec:
+                    view = service.create_session(
+                        CreateSessionRequest(
+                            analysis_type=str(
+                                effective_spec.get("analysis_type") or "association"
+                            ),
+                            spec=effective_spec,
+                            profile=ResearchProfile.RESEARCH,
+                            study_id=study.study_id,
+                            cohort_id=cohort_id,
+                            plan_id=plan_id,
+                            note=request.note,
+                        ),
+                        actor=actor,
+                    )
+                    session_id = view.session.session_id
+                    created_dirs.append(self.home / "research" / session_id)
+                elif request.gene and request.test_name and request.run_ids:
+                    view = service.create_session(
+                        CreateSessionRequest(
+                            run_id=request.run_ids[0],
+                            gene=request.gene,
+                            test_name=request.test_name,
+                            profile=ResearchProfile.RESEARCH,
+                            study_id=study.study_id,
+                            cohort_id=cohort_id,
+                            plan_id=plan_id,
+                            note=request.note,
+                        ),
+                        actor=actor,
+                    )
+                    session_id = view.session.session_id
+                    created_dirs.append(self.home / "research" / session_id)
+                return store.review_request(
+                    request_id,
+                    status=ResearchRequestStatus.APPROVED,
+                    actor=actor,
+                    note=note,
                     study_id=study.study_id,
                     cohort_id=cohort_id,
                     plan_id=plan_id,
-                    note=request.note,
-                ),
-                actor=actor,
-            )
-            session_id = view.session.session_id
-        with ResearchObjectStore(self.home) as store:
-            return store.review_request(
-                request_id,
-                status=ResearchRequestStatus.APPROVED,
-                actor=actor,
-                note=note,
-                study_id=study.study_id,
-                cohort_id=cohort_id,
-                plan_id=plan_id,
-                session_id=session_id,
-            )
+                    session_id=session_id,
+                )
+        except BaseException:
+            for created_dir in created_dirs:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            raise
 
     def reject_request(
         self, request_id: str, *, actor: str = "web", note: str = ""
     ) -> ResearchRequest:
-        request = self.get_request(request_id)
-        if request.status is not ResearchRequestStatus.PROPOSED:
-            raise ResearchError(
-                "conflict", f"request {request_id} is already {request.status.value}"
-            )
-        with ResearchObjectStore(self.home) as store:
+        with research_transaction(self.home) as conn:
+            store = ResearchObjectStore(self.home, conn=conn)
+            try:
+                request = store.get_request(request_id)
+            except KeyError as exc:
+                raise ResearchError("not_found", str(exc)) from exc
+            if request.status is not ResearchRequestStatus.PROPOSED:
+                raise ResearchError(
+                    "conflict", f"request {request_id} is already {request.status.value}"
+                )
             return store.review_request(
                 request_id,
                 status=ResearchRequestStatus.REJECTED,
@@ -1029,13 +1411,11 @@ class ResearchRequestService:
     def _members_from_runs(self, run_ids: list[str]) -> list[dict]:
         from bacmap.store import runs as runs_store
 
-        rows = runs_store.list_runs(self.home / "runs.sqlite", 500)
-        by_id = {str(row.get("run_id") or ""): row for row in rows}
         members: list[dict] = []
         for run_id in run_ids:
-            row = by_id.get(run_id)
-            if row is None:
+            run = runs_store.read_run(run_id, self.home / "runs.sqlite")
+            if run is None:
                 raise ResearchError("not_found", f"no such run: {run_id}")
-            for strain_id in row.get("strain_ids") or []:
+            for strain_id in run.strain_ids:
                 members.append({"isolate_id": str(strain_id), "run_id": run_id})
         return members

@@ -36,9 +36,7 @@
 # 数据一旦发出不可撤回；MCP `cloud` Profile 的 D4 同样受双开关控制，`local-trusted` 不受影响。
 # [llm.data_policy]
 # cloud_max_data_class = "D1"
-# 显式单用户/受控开发例外：允许 cloud D3（不含 D4）。默认 false；
-# 一旦为 true，序列/比对级数据会发送到 cloud 模型。
-# cloud_allow_d3 = true
+# 旧字段 cloud_allow_d3 已废弃并被忽略（cloud D3/D4 仅 debug 双开关允许）。
 # AI 总上限（默认 D4）：所有 purpose 的实际级别取 min(本上限, 端点位置, 角色上限)。
 # 组织模式可收紧到 D2/D1；导入映射顾问在收紧后自动只发 schema/聚合统计。
 # ai_max_data_class = "D2"

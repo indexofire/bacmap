@@ -66,9 +66,9 @@ rule assembly_qc_quast:
         outdir = str(WORKDIR) + "/{sample}/assembly/quast",
         min_contig = int(_QUAST_CFG.get("min_contig", 500)),
     shell:
-        "rm -rf {params.outdir} && mkdir -p {params.outdir} && "
-        "quast.py -t {threads} -o {params.outdir} --no-html --silent "
-        "--min-contig {params.min_contig} {input.contigs}"
+        "rm -rf {params.outdir:q} && mkdir -p {params.outdir:q} && "
+        "quast.py -t {threads} -o {params.outdir:q} --no-html --silent "
+        "--min-contig {params.min_contig} {input.contigs:q}"
 
 
 rule assembly_contig_stats:
@@ -83,7 +83,7 @@ rule assembly_contig_stats:
         stats = str(WORKDIR) + "/{sample}/assembly/contig_stats.tsv"
     threads: 1
     shell:
-        "seqkit fx2tab -n -l -g -H {input.contigs} > {output.stats}"
+        "seqkit fx2tab -n -l -g -H {input.contigs:q} > {output.stats:q}"
 
 
 if _ANN_ENABLED:
@@ -107,15 +107,15 @@ if _ANN_ENABLED:
             skip_plot = BAKTA_SKIP_PLOT,
         shell:
             "set -euo pipefail; "
-            "DB=\"{params.db}\"; "
+            "DB={params.db:q}; "
             "if [ ! -d \"$DB\" ]; then "
-            "echo \"Bakta database not found: $DB\" >&2; "
+            "printf 'Bakta database not found: %s\\n' \"$DB\" >&2; "
             "echo \"Run scripts/setup_annotation_dbs.py or set BACMAP_BAKTA_DB\" >&2; "
             "exit 2; fi; "
-            "mkdir -p {params.outdir} && "
-            "bakta --db \"$DB\" --output {params.outdir} --prefix {wildcards.sample} "
+            "mkdir -p {params.outdir:q} && "
+            "bakta --db \"$DB\" --output {params.outdir:q} --prefix {wildcards.sample:q} "
             "--threads {threads} --min-contig-length {params.min_contig_length} "
-            "{params.skip_plot} --force {input.contigs}"
+            "{params.skip_plot} --force {input.contigs:q}"
 
     rule eggnog_annotate:
         """eggNOG-mapper 对 Bakta 蛋白做 COG/GO/KEGG/CAZy/Pfam 功能分类。"""
@@ -135,15 +135,15 @@ if _ANN_ENABLED:
             usemem = EGGNOG_USEMEM,
         shell:
             "set -euo pipefail; "
-            "DATA=\"{params.data_dir}\"; "
+            "DATA={params.data_dir:q}; "
             "if [ ! -f \"$DATA/eggnog.db\" ] || [ ! -f \"$DATA/eggnog_proteins.dmnd\" ]; then "
-            "echo \"eggNOG-mapper database not found in: $DATA\" >&2; "
+            "printf 'eggNOG-mapper database not found in: %s\\n' \"$DATA\" >&2; "
             "echo \"Run scripts/setup_annotation_dbs.py or set BACMAP_EGGNOG_DATA_DIR\" >&2; "
             "exit 2; fi; "
-            "mkdir -p {params.outdir} && "
-            "emapper.py -i {input.faa} -o {wildcards.sample} "
-            "--output_dir {params.outdir} --data_dir \"$DATA\" --cpu {threads} "
-            "-m {params.mode} {params.tax_scope} {params.sensmode} {params.iterate} "
+            "mkdir -p {params.outdir:q} && "
+            "emapper.py -i {input.faa:q} -o {wildcards.sample:q} "
+            "--output_dir {params.outdir:q} --data_dir \"$DATA\" --cpu {threads} "
+            "-m {params.mode:q} {params.tax_scope} {params.sensmode} {params.iterate} "
             "{params.usemem} --override"
 
     rule genome_annotation:

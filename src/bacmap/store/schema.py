@@ -157,6 +157,59 @@ def data_migrations() -> tuple[Migration, ...]:
             "chat milestone auto-interpretation dedupe",
             (CHAT_AUTO_INTERPRET_DDL,),
         ),
+        Migration(
+            10,
+            "accounts: researcher role (users table rebuild)",
+            (
+                """CREATE TABLE users_v10 (
+                    user_id      TEXT PRIMARY KEY,
+                    username     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    role         TEXT NOT NULL CHECK (
+                        role IN ('admin','analyst','researcher','user')
+                    ),
+                    display_name TEXT NOT NULL DEFAULT '',
+                    disabled     INTEGER NOT NULL DEFAULT 0,
+                    created_at   TEXT NOT NULL,
+                    updated_at   TEXT NOT NULL
+                )""",
+                "INSERT INTO users_v10 (user_id, username, password_hash, role,"
+                " display_name, disabled, created_at, updated_at)"
+                " SELECT user_id, username, password_hash, role, display_name, disabled,"
+                " created_at, updated_at FROM users",
+                "DROP TABLE users",
+                "ALTER TABLE users_v10 RENAME TO users",
+            ),
+        ),
+        Migration(
+            11,
+            "chat session task links table; api token unique ids",
+            (
+                """CREATE TABLE IF NOT EXISTS chat_session_tasks (
+                    session_id TEXT NOT NULL
+                        REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+                    task_id    TEXT NOT NULL,
+                    PRIMARY KEY (session_id, task_id)
+                )""",
+                "CREATE INDEX IF NOT EXISTS idx_chat_session_tasks_task"
+                " ON chat_session_tasks(task_id)",
+                # 把旧 linked_tasks JSON 列迁到规范化的关联表（坏 JSON 视为空）。
+                """INSERT OR IGNORE INTO chat_session_tasks (session_id, task_id)
+                   SELECT s.session_id, CAST(j.value AS TEXT)
+                   FROM chat_sessions AS s
+                   JOIN json_each(CASE
+                       WHEN json_valid(s.linked_tasks)
+                        AND json_type(s.linked_tasks) = 'array'
+                       THEN s.linked_tasks ELSE '[]' END) AS j
+                   WHERE typeof(j.value) = 'text'
+                     AND CAST(j.value AS TEXT) != ''""",
+                "ALTER TABLE api_tokens ADD COLUMN token_id TEXT NOT NULL DEFAULT ''",
+                # 旧令牌沿用完整 hash 作为稳定唯一 id（截断前缀会碰撞/误撤销）。
+                "UPDATE api_tokens SET token_id = token_hash WHERE token_id = ''",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_token_id"
+                " ON api_tokens(token_id)",
+            ),
+        ),
     )
 
 
@@ -164,7 +217,16 @@ def knowledge_migrations() -> tuple[Migration, ...]:
     """data/knowledge.sqlite 的清单（触发器是单条语句，经 execute 逐条执行）。"""
     from bacmap.store.knowledge import DDL_STATEMENTS
 
-    return (Migration(1, "baseline: knowledge entries + fts", DDL_STATEMENTS),)
+    return (
+        Migration(1, "baseline: knowledge entries + fts", DDL_STATEMENTS),
+        # 遗留库（version 0 且已有 entries、但无/陈旧 FTS）纳管后必须重建索引，
+        # 否则条目在库里但全文检索永远为空。
+        Migration(
+            2,
+            "knowledge fts rebuild for legacy entries",
+            ("INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",),
+        ),
+    )
 
 
 def pending_migrations(
@@ -174,9 +236,15 @@ def pending_migrations(
     path = Path(db_path)
     if not path.is_file():
         return []
-    from bacmap.store.migrations import schema_version
+    from bacmap.store.migrations import MigrationError, schema_version
 
     current = schema_version(path)
+    latest = len(migrations)
+    if current > latest:
+        raise MigrationError(
+            f"{path.name} schema version {current} is newer than this bacmap "
+            f"(knows up to {latest}); refusing to downgrade"
+        )
     return [m for m in migrations if m.version > current]
 
 

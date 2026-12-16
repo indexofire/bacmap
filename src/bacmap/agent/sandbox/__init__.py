@@ -9,10 +9,14 @@ Docker 刻意不在链内（root 守护进程权限面，安装指南 §6）。
 
 from __future__ import annotations
 
+import contextlib
 import getpass
+import hashlib
 import logging
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -20,6 +24,23 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_DIGEST_IMAGE_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+_BARE_LOCAL_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# Built-in bacmap images are expected to be pre-pulled locally (docs: image must be
+# present locally); administrators can extend the allowlist via env when needed.
+_DEFAULT_ALLOWED_SANDBOX_IMAGES = frozenset(
+    {
+        "docker://python:3.12-slim",
+        "docker://bacmap-stats:r45",
+        "docker://bacmap-figures:r4",
+        "docker://bacmap-figures:py312",
+        "bacmap-stats:r45",
+        "bacmap-figures:r4",
+        "bacmap-figures:py312",
+        "docker://alpine:3",
+    }
+)
 
 
 class SandboxUnavailableError(RuntimeError):
@@ -32,6 +53,32 @@ class SandboxResult:
     stdout: str
     stderr: str
     backend: str
+    timed_out: bool = False
+
+
+def allowed_sandbox_images() -> frozenset[str]:
+    extra = {
+        item.strip()
+        for item in os.environ.get("BACMAP_ALLOWED_SANDBOX_IMAGES", "").split(",")
+        if item.strip()
+    }
+    return _DEFAULT_ALLOWED_SANDBOX_IMAGES | extra
+
+
+def validate_sandbox_image(image: str) -> str:
+    """Reject unallowlisted remote mutable references (network pulls at runtime)."""
+    value = image.strip() if isinstance(image, str) else ""
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"invalid sandbox image reference: {image!r}")
+    if value in allowed_sandbox_images() or _DIGEST_IMAGE_RE.search(value):
+        return value
+    if value.startswith(("/", "./", "../")) and Path(value).expanduser().is_file():
+        return value
+    if _BARE_LOCAL_IMAGE_RE.fullmatch(value):
+        return value
+    raise ValueError(
+        f"sandbox image must be local, digest-pinned, or allowlisted: {value!r}"
+    )
 
 
 @dataclass
@@ -48,6 +95,7 @@ class SandboxSpec:
     def validate(self) -> None:
         if not self.image or not self.command:
             raise ValueError("SandboxSpec 需要 image 与 command")
+        validate_sandbox_image(self.image)
         if not self.workspace.is_dir():
             raise ValueError(f"workspace 不存在: {self.workspace}")
         if self.readonly_mounts:
@@ -78,6 +126,9 @@ class ContainerRunner:
     def build_cmd(self, spec: SandboxSpec) -> list[str]:  # pragma: no cover - 接口
         raise NotImplementedError
 
+    def cleanup_command(self, spec: SandboxSpec) -> list[str] | None:
+        return None
+
 
 class ApptainerRunner(ContainerRunner):
     """Apptainer 后端（生信/HPC 标准，SIF 镜像离线分发）。"""
@@ -94,19 +145,48 @@ class ApptainerRunner(ContainerRunner):
         return cmd
 
 
+def _podman_container_name(spec: SandboxSpec) -> str:
+    digest = hashlib.sha256(str(Path(spec.workspace).resolve()).encode()).hexdigest()[:12]
+    return f"bacmap-sbx-{digest}"
+
+
 class PodmanRunner(ContainerRunner):
     """rootless Podman 回退后端。"""
 
     backend_name = "podman"
 
     def build_cmd(self, spec: SandboxSpec) -> list[str]:
-        cmd = ["podman", "run", "--rm", "--network=none"]
+        cmd = [
+            "podman",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--name",
+            _podman_container_name(spec),
+        ]
         cmd += ["-w", "/workspace"]
         cmd += ["-v", f"{spec.workspace}:/workspace:Z"]
         for host, guest in spec.readonly_mounts.items():
             cmd += ["-v", f"{host}:{guest}:ro,Z"]
         cmd += [_normalize_image(spec.image), *spec.command]
         return cmd
+
+    def cleanup_command(self, spec: SandboxSpec) -> list[str] | None:
+        return ["podman", "rm", "-f", _podman_container_name(spec)]
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
 
 
 def _run(
@@ -115,22 +195,36 @@ def _run(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> SandboxResult:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            out, err = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
         return SandboxResult(
             returncode=-1,
-            stdout=out,
+            stdout=out or "",
             stderr=f"[sandbox] timeout after {timeout}s",
             backend="direct",
+            timed_out=True,
         )
     return SandboxResult(
         returncode=proc.returncode,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
+        stdout=out or "",
+        stderr=err or "",
         backend="direct",
     )
 
@@ -201,27 +295,79 @@ class SandboxExecutor:
             # account even when the caller's environment has a stale value.
             env["USER"] = user
             env["LOGNAME"] = user
-        result = _run(host_cmd, self.timeout, env=env)
+        try:
+            result = _run(host_cmd, self.timeout, env=env)
+        except BaseException:
+            _cleanup_container(runner, spec, env=env)
+            raise
         if (
             runner.backend_name == "podman"
-            and result.returncode != 0
-            and _podman_cgroup_fallback_needed(result.stderr)
+            and result.returncode == 125
+            and _podman_cgroup_fallback_needed(result.stderr, result.returncode)
         ):
-            result = _run(_podman_cgroup_fallback(host_cmd), self.timeout, env=env)
+            try:
+                result = _run(_podman_cgroup_fallback(host_cmd), self.timeout, env=env)
+            except BaseException:
+                _cleanup_container(runner, spec, env=env)
+                raise
+        if result.timed_out or (
+            result.returncode == -1 and "timeout" in (result.stderr or "").lower()
+        ):
+            _cleanup_container(runner, spec, env=env)
         return SandboxResult(
             returncode=result.returncode,
             stdout=result.stdout,
             stderr=result.stderr,
             backend=runner.backend_name,
+            timed_out=result.timed_out,
         )
 
 
-def _podman_cgroup_fallback_needed(stderr: str) -> bool:
-    """Rootless Podman without a working systemd session fails cgroup setup."""
-    text = stderr.lower()
-    return "cgroup" in text and (
-        "interactive authentication" in text or "systemd" in text
-    )
+def _cleanup_container(
+    runner: ContainerRunner, spec: SandboxSpec, *, env: dict[str, str] | None = None
+) -> None:
+    cleanup = runner.cleanup_command(spec)
+    if not cleanup:
+        return
+    try:
+        subprocess.run(
+            cleanup,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("sandbox container cleanup failed: %s", exc)
+
+
+_CGROUP_ERROR_PREFIX = re.compile(
+    r"^(?:error:\s*)?(?:unable to apply cgroup configuration|"
+    r"error creating cgroup|failed to apply cgroup configuration)",
+    re.IGNORECASE,
+)
+
+
+def _podman_cgroup_fallback_needed(stderr: str, returncode: int | None = None) -> bool:
+    """Rootless Podman without a working systemd session fails cgroup setup.
+
+    Only podman's own infrastructure failure (exit 125, anchored setup error)
+    qualifies; script-produced stderr containing the words cgroup/systemd must
+    never cause the command to be re-executed.
+    """
+    if returncode is not None and returncode != 125:
+        return False
+    for line in stderr.lower().splitlines():
+        stripped = line.strip()
+        if not _CGROUP_ERROR_PREFIX.match(stripped):
+            continue
+        if any(
+            token in stripped
+            for token in ("interactive authentication", "systemd", "cgroup")
+        ):
+            return True
+    return False
 
 
 def _podman_cgroup_fallback(cmd: list[str]) -> list[str]:

@@ -82,6 +82,14 @@ class TaskRowLike(Protocol):
     def __getitem__(self, key: str) -> Any: ...
 
 
+def _row_value(row: TaskRowLike, key: str) -> Any:
+    """兼容缺失列的旧 fixture/dict 行（sqlite3.Row 对未知列抛 IndexError）。"""
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
 def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
     """任务行 → 可序列化进度块（API/MCP/通知共用）。"""
     state = str(row["state"])
@@ -92,6 +100,16 @@ def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
     elapsed = max(0, int((now - created).total_seconds())) if created else 0
 
     if state in _TERMINAL:
+        # 终态耗时冻结：以结束时间（updated_at）为准；缺失/非法时退回 created_at，
+        # 绝不继续随当前时间增长（旧实现 Terminal 任务 elapsed 永久单调增长）。
+        updated_raw = _row_value(row, "updated_at")
+        finished = _parse(str(updated_raw)) if updated_raw is not None else None
+        if created is not None and finished is not None and finished >= created:
+            elapsed = max(0, int((finished - created).total_seconds()))
+        elif created is not None:
+            elapsed = 0
+        else:
+            elapsed = 0
         return {
             "stage": step,
             "progress_pct": 100,

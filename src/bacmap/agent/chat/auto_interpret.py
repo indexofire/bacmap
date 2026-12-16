@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
 import sqlite3
 import threading
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,6 +33,16 @@ if TYPE_CHECKING:
     from bacmap.agent.chat.service import ChatOrchestrator
 
 log = logging.getLogger(__name__)
+
+_ACTIVE_INTERPRETERS: weakref.WeakSet[AutoInterpreter] = weakref.WeakSet()
+
+
+def _stop_active_interpreters() -> None:
+    for interpreter in list(_ACTIVE_INTERPRETERS):
+        interpreter.stop()
+
+
+atexit.register(_stop_active_interpreters)
 
 MILESTONE_SUCCEEDED = "succeeded"
 
@@ -69,7 +81,7 @@ def actor_for_owner(db_path: Path, owner_user_id: str) -> ChatActor | None:
         return None
     if user is None or user.disabled:
         return None
-    privileged = user.role in (Role.ADMIN, Role.ANALYST)
+    privileged = user.role in (Role.ADMIN, Role.ANALYST, Role.RESEARCHER)
     return ChatActor(
         user_id=user.user_id,
         username=user.username,
@@ -144,10 +156,12 @@ class AutoInterpreter:
         self._thread = threading.Thread(
             target=self._run_loop, name="chat-auto-interpret", daemon=True,
         )
+        _ACTIVE_INTERPRETERS.add(self)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        _ACTIVE_INTERPRETERS.discard(self)
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -155,20 +169,30 @@ class AutoInterpreter:
 
     def _run_loop(self) -> None:
         # 启动时把游标推到最新：只解读服务启动后新完成的任务，历史任务不补账。
+        # 事件库暂缺/未建表时 cursor 保持 None，等它可用再取当前最大 seq（绝不从 0 补账）。
         cursor = self._latest_seq()
         while not self._stop.wait(self._poll):
+            if cursor is None:
+                cursor = self._latest_seq()
+                continue
             try:
                 cursor = self._scan_once(cursor)
             except Exception:
                 log.exception("auto-interpret scan failed")
 
-    def _latest_seq(self) -> int:
+    def _latest_seq(self) -> int | None:
+        if not self._events_db.is_file():
+            log.debug("auto-interpret: events db not ready: %s", self._events_db)
+            return None
         try:
             with sqlite3.connect(self._events_db, timeout=30) as conn:
                 row = conn.execute("SELECT MAX(seq) FROM events").fetchone()
             return int(row[0] or 0) if row else 0
-        except Exception:
-            return 0
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            log.warning(
+                "auto-interpret: events db not ready (%s): %s", self._events_db, exc
+            )
+            return None
 
     def _scan_once(self, cursor: int) -> int:
         if not self._db.is_file() or not self._events_db.is_file():

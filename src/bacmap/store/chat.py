@@ -94,17 +94,23 @@ class ChatMessage(BaseModel):
     created_at: str
 
 
-def _session_from(row: sqlite3.Row) -> ChatSession:
-    try:
-        linked = json.loads(str(row["linked_tasks"] or "[]"))
-    except (TypeError, ValueError):
-        linked = []
+def _session_from(
+    row: sqlite3.Row, linked_tasks: list[str] | None = None
+) -> ChatSession:
+    if linked_tasks is None:
+        try:
+            linked = json.loads(str(row["linked_tasks"] or "[]"))
+        except (TypeError, ValueError):
+            linked = []
+        linked_tasks = (
+            [str(t) for t in linked] if isinstance(linked, list) else []
+        )
     return ChatSession(
         session_id=str(row["session_id"]),
         owner_user_id=str(row["owner_user_id"]),
         title=str(row["title"] or ""),
         backend_id=str(row["backend_id"] or "builtin"),
-        linked_tasks=[str(t) for t in linked] if isinstance(linked, list) else [],
+        linked_tasks=linked_tasks,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
@@ -137,10 +143,13 @@ class ChatStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30)
+        self._conn = sqlite3.connect(
+            str(self.db_path), timeout=30, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 30000")
+        self._conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         self._conn.close()
@@ -150,6 +159,27 @@ class ChatStore:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    def _tasks_for_sessions(self, session_ids: list[str]) -> dict[str, list[str]]:
+        if not session_ids:
+            return {}
+        marks = ",".join("?" for _ in session_ids)
+        rows = self._conn.execute(
+            f"SELECT session_id, task_id FROM chat_session_tasks"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
+            f" WHERE session_id IN ({marks}) ORDER BY rowid",
+            tuple(session_ids),
+        ).fetchall()
+        grouped: dict[str, list[str]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["session_id"]), []).append(str(row["task_id"]))
+        return grouped
+
+    def _sessions_from_rows(self, rows: list[sqlite3.Row]) -> list[ChatSession]:
+        grouped = self._tasks_for_sessions([str(r["session_id"]) for r in rows])
+        return [
+            _session_from(r, grouped.get(str(r["session_id"]), []))
+            for r in rows
+        ]
 
     # ---- 会话 ---------------------------------------------------------------
 
@@ -182,14 +212,17 @@ class ChatStore:
             " ORDER BY updated_at DESC LIMIT ? OFFSET ?",
             (owner_user_id, max(1, min(limit, 500)), max(0, offset)),
         ).fetchall()
-        return [_session_from(r) for r in rows]
+        return self._sessions_from_rows(rows)
 
     def get_session(self, session_id: str, owner_user_id: str) -> ChatSession | None:
         row = self._conn.execute(
             "SELECT * FROM chat_sessions WHERE session_id = ? AND owner_user_id = ?",
             (session_id, owner_user_id),
         ).fetchone()
-        return _session_from(row) if row else None
+        if row is None:
+            return None
+        tasks = self._tasks_for_sessions([session_id]).get(session_id, [])
+        return _session_from(row, tasks)
 
     def update_session(
         self,
@@ -199,8 +232,6 @@ class ChatStore:
         title: str | None = None,
         backend_id: str | None = None,
     ) -> ChatSession | None:
-        if self.get_session(session_id, owner_user_id) is None:
-            return None
         updates: list[str] = []
         params: list[Any] = []
         if title is not None:
@@ -214,34 +245,61 @@ class ChatStore:
         updates.append("updated_at = ?")
         params.append(_now())
         params.extend((session_id, owner_user_id))
-        self._conn.execute(
+        cur = self._conn.execute(
             "UPDATE chat_sessions SET " + ", ".join(updates)  # noqa: S608 — 列名由本模块常量拼装，值参数化
             + " WHERE session_id = ? AND owner_user_id = ?",
             params,
         )
-        self._conn.commit()
+        if cur.rowcount == 0:
+            return None
         return self.get_session(session_id, owner_user_id)
 
     def link_task(self, session_id: str, owner_user_id: str, task_id: str) -> None:
-        session = self.get_session(session_id, owner_user_id)
-        if session is None:
-            raise KeyError(session_id)
-        if task_id not in session.linked_tasks:
-            session.linked_tasks.append(task_id)
-        self._conn.execute(
-            "UPDATE chat_sessions SET linked_tasks = ?, updated_at = ?"
-            " WHERE session_id = ? AND owner_user_id = ?",
-            (json.dumps(session.linked_tasks), _now(), session_id, owner_user_id),
-        )
-        self._conn.commit()
+        now = _now()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM chat_sessions WHERE session_id = ? AND owner_user_id = ?",
+                (session_id, owner_user_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(session_id)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO chat_session_tasks (session_id, task_id)"
+                " VALUES (?, ?)",
+                (session_id, task_id),
+            )
+            tasks = [
+                str(r["task_id"])
+                for r in self._conn.execute(
+                    "SELECT task_id FROM chat_session_tasks WHERE session_id = ?"
+                    " ORDER BY rowid",
+                    (session_id,),
+                ).fetchall()
+            ]
+            # 仍同步旧 JSON 列（兼容旧读者/降级）；写入在 IMMEDIATE 事务内串行化，
+            # 不再有读-改-写丢失更新。
+            self._conn.execute(
+                "UPDATE chat_sessions SET linked_tasks = ?, updated_at = ?"
+                " WHERE session_id = ? AND owner_user_id = ?",
+                (json.dumps(tasks), now, session_id, owner_user_id),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def sessions_for_task(self, task_id: str) -> list[ChatSession]:
         """跨用户查找链接了某任务的会话（里程碑自动解读用；调用方按 owner 自行授权）。"""
+        if not task_id:
+            return []
         rows = self._conn.execute(
-            "SELECT * FROM chat_sessions WHERE linked_tasks LIKE ?",
-            (f'%"{task_id}"%',),
+            "SELECT s.* FROM chat_sessions s"
+            " INNER JOIN chat_session_tasks t ON t.session_id = s.session_id"
+            " WHERE t.task_id = ? ORDER BY s.updated_at DESC",
+            (task_id,),
         ).fetchall()
-        return [_session_from(row) for row in rows]
+        return self._sessions_from_rows(rows)
 
     def has_auto_interpretation(self, session_id: str, task_id: str, milestone: str) -> bool:
         row = self._conn.execute(
@@ -260,12 +318,24 @@ class ChatStore:
         self._conn.commit()
 
     def delete_session(self, session_id: str, owner_user_id: str) -> bool:
-        if self.get_session(session_id, owner_user_id) is None:
-            return False
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            owned = self._conn.execute(
+                "SELECT 1 FROM chat_sessions WHERE session_id = ? AND owner_user_id = ?",
+                (session_id, owner_user_id),
+            ).fetchone()
+            if owned is None:
+                self._conn.execute("ROLLBACK")
+                return False
             self._conn.execute(
                 "DELETE FROM chat_messages WHERE session_id = ?", (session_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM chat_auto_interpretations WHERE session_id = ?",
+                (session_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM chat_session_tasks WHERE session_id = ?", (session_id,)
             )
             self._conn.execute(
                 "DELETE FROM chat_sessions WHERE session_id = ? AND owner_user_id = ?",
@@ -291,13 +361,17 @@ class ChatStore:
         cards: list[dict[str, Any]] | None = None,
         backend_id: str = "",
     ) -> ChatMessage:
-        session = self.get_session(session_id, owner_user_id)
-        if session is None:
-            raise KeyError(session_id)
         now = _now()
         message_id = "cm_" + secrets.token_hex(8)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            owned = self._conn.execute(
+                "SELECT title FROM chat_sessions"
+                " WHERE session_id = ? AND owner_user_id = ?",
+                (session_id, owner_user_id),
+            ).fetchone()
+            if owned is None:
+                raise KeyError(session_id)
             self._conn.execute(
                 "INSERT INTO chat_messages"
                 " (message_id, session_id, role, content, thinking, tool_calls,"
@@ -316,14 +390,16 @@ class ChatStore:
             )
             title_sql = ""
             params: list[Any] = []
-            if not session.title and role == "user" and content.strip():
+            if not str(owned["title"] or "") and role == "user" and content.strip():
                 title_sql = ", title = ?"
                 params.append(content.strip()[:_TITLE_LEN])
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE chat_sessions SET updated_at = ?" + title_sql  # noqa: S608 — 列名由本模块常量拼装，值参数化
-                + " WHERE session_id = ?",
-                (now, *params, session_id),
+                + " WHERE session_id = ? AND owner_user_id = ?",
+                (now, *params, session_id, owner_user_id),
             )
+            if cur.rowcount == 0:
+                raise KeyError(session_id)
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -347,9 +423,11 @@ class ChatStore:
         if self.get_session(session_id, owner_user_id) is None:
             raise KeyError(session_id)
         rows = self._conn.execute(
-            "SELECT * FROM chat_messages WHERE session_id = ?"
-            " ORDER BY created_at DESC, message_id DESC LIMIT ?",
-            (session_id, max(1, min(limit, 2000))),
+            "SELECT m.* FROM chat_messages m"
+            " INNER JOIN chat_sessions s ON s.session_id = m.session_id"
+            " WHERE m.session_id = ? AND s.owner_user_id = ?"
+            " ORDER BY m.created_at DESC, m.message_id DESC LIMIT ?",
+            (session_id, owner_user_id, max(1, min(limit, 2000))),
         ).fetchall()
         return [_message_from(r) for r in reversed(rows)]
 
@@ -359,8 +437,10 @@ class ChatStore:
         if self.get_session(session_id, owner_user_id) is None:
             raise KeyError(session_id)
         rows = self._conn.execute(
-            "SELECT * FROM chat_messages WHERE session_id = ?"
-            " ORDER BY created_at ASC, message_id ASC LIMIT ?",
-            (session_id, max(1, min(limit, 2000))),
+            "SELECT m.* FROM chat_messages m"
+            " INNER JOIN chat_sessions s ON s.session_id = m.session_id"
+            " WHERE m.session_id = ? AND s.owner_user_id = ?"
+            " ORDER BY m.created_at ASC, m.message_id ASC LIMIT ?",
+            (session_id, owner_user_id, max(1, min(limit, 2000))),
         ).fetchall()
         return [_message_from(r) for r in rows]

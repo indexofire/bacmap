@@ -13,11 +13,13 @@ import { usePolling } from '../composables/usePolling'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useAuth } from '../composables/useAuth'
 
 const route = useRoute()
 const toast = useToast()
 const taskEvents = useTaskEvents()
 const breadcrumbs = useBreadcrumbs()
+const { hasPermission } = useAuth()
 const id = String(route.params.id)
 
 const task = ref<TaskRow | null>(null)
@@ -33,6 +35,7 @@ const comment = ref('')
 const submitting = ref(false)
 const actionError = ref('')
 
+const canApprove = computed(() => hasPermission('task.approve'))
 const terminal = ['succeeded', 'failed', 'cancelled']
 const sampleGates = computed(() => parseSampleGates(task.value?.message))
 const singleGate = computed(
@@ -335,6 +338,10 @@ usePolling(() => load(true), 2000, () => active.value)
 
 async function approve() {
   if (!task.value) return
+  if (!canApprove.value) {
+    actionError.value = '当前账号无权审批该任务'
+    return
+  }
   if (!approver.value.trim() || !signature.value.trim()) {
     actionError.value = '审批人和签名不能为空'
     return
@@ -744,53 +751,58 @@ onMounted(() => {
           </section>
 
           <section v-if="task.state === 'awaiting_approval'" class="card card--pad" style="border-top: 2px solid var(--st-await-dot)">
-            <h2 class="card__title">审批签名</h2>
-            <p class="card__hint" style="margin: 4px 0 16px">
-              该任务已到达审批门；签名提交后才会继续发布或终止。
+            <h2 class="card__title">{{ canApprove ? '审批签名' : '等待审批' }}</h2>
+            <template v-if="canApprove">
+              <p class="card__hint" style="margin: 4px 0 16px">
+                该任务已到达审批门；签名提交后才会继续发布或终止。
+              </p>
+              <form class="form" @submit.prevent="approve">
+                <div class="field">
+                  <label class="field__label" for="approver">审批人</label>
+                  <input id="approver" v-model="approver" class="input" required autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label class="field__label" for="decision">决定</label>
+                  <select id="decision" v-model="decision" class="select" required>
+                    <option value="" disabled>请选择决定</option>
+                    <option value="approve">通过并发布</option>
+                    <option value="reject">拒绝</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="signature">
+                    签名
+                    <span class="field__optional">口令 / 凭证</span>
+                  </label>
+                  <input
+                    id="signature"
+                    v-model="signature"
+                    class="input"
+                    type="password"
+                    required
+                    autocomplete="off"
+                  />
+                </div>
+                <div class="field">
+                  <label class="field__label" for="comment">
+                    备注
+                    <span class="field__optional">可选</span>
+                  </label>
+                  <input id="comment" v-model="comment" class="input" autocomplete="off" />
+                </div>
+                <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
+                <div class="form__actions">
+                  <button class="btn btn--primary" type="submit" :disabled="submitting">
+                    <span v-if="submitting" class="spinner" />
+                    <Icon v-else name="check" />
+                    提交审批
+                  </button>
+                </div>
+              </form>
+            </template>
+            <p v-else class="card__hint" style="margin: 4px 0 0">
+              当前账号无权审批该任务（需要 task.approve 权限）；请等待分析员、研究员或管理员处理。
             </p>
-            <form class="form" @submit.prevent="approve">
-              <div class="field">
-                <label class="field__label" for="approver">审批人</label>
-                <input id="approver" v-model="approver" class="input" required autocomplete="off" />
-              </div>
-              <div class="field">
-                <label class="field__label" for="decision">决定</label>
-                <select id="decision" v-model="decision" class="select" required>
-                  <option value="" disabled>请选择决定</option>
-                  <option value="approve">通过并发布</option>
-                  <option value="reject">拒绝</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field__label" for="signature">
-                  签名
-                  <span class="field__optional">口令 / 凭证</span>
-                </label>
-                <input
-                  id="signature"
-                  v-model="signature"
-                  class="input"
-                  type="password"
-                  required
-                  autocomplete="off"
-                />
-              </div>
-              <div class="field">
-                <label class="field__label" for="comment">
-                  备注
-                  <span class="field__optional">可选</span>
-                </label>
-                <input id="comment" v-model="comment" class="input" autocomplete="off" />
-              </div>
-              <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
-              <div class="form__actions">
-                <button class="btn btn--primary" type="submit" :disabled="submitting">
-                  <span v-if="submitting" class="spinner" />
-                  <Icon v-else name="check" />
-                  提交审批
-                </button>
-              </div>
-            </form>
           </section>
 
           <section v-else-if="active" class="card card--pad">

@@ -1,15 +1,22 @@
 """角色三文件加载（ADR-10：principles + SKILL.md + role.yaml）。
 
-权限由 role.yaml 决定并交代码强制；principles 与 SKILL.md 只是对模型的指导。
+权限由 role.yaml 定义：allowed_locations / max_data_class / min_model_tier 由
+LlmGateway 强制；tools / task_types / fs_scope / network 通过 RoleDef 的
+ensure_* / resolve_fs_scope 策略方法在调用点强制（越权拒绝）。
+principles 与 SKILL.md 只是对模型的指导。
 build_system_prompt() 供 LlmGateway 以 role= 注入 system instructions（ADR-08/10）。
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+
+from bacmap.tasks.spec import TaskType
 
 _AGENT_DIR = Path(__file__).parent
 _PRINCIPLES_PATH = _AGENT_DIR / "principles.md"
@@ -19,12 +26,19 @@ _ROLES_DIR = _AGENT_DIR / "roles"
 # 角色清单的封闭取值（ADR-09 档位 / ADR-16 数据级别 / ADR-06 任务类型 / 端点位置）。
 _TIERS = frozenset({"T0", "T1", "T2"})
 _DATA_CLASSES = frozenset({"D0", "D1", "D2", "D3", "D4"})
-_TASK_TYPES = frozenset({"analyze", "curate", "mine", "write"})
+_TASK_TYPES = frozenset(t.value for t in TaskType)
 _LOCATIONS = frozenset({"local", "lan", "cloud"})
+_SAFE_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+_PLACEHOLDER_RE = re.compile(r"^\$\{([A-Z][A-Z0-9_]*)\}$")
 
 
 class RoleDef(BaseModel):
-    """role.yaml 的代码化形态（冻结设计 §4.4 角色清单）。"""
+    """role.yaml 的代码化形态（冻结设计 §4.4 角色清单）。
+
+    网关强制 allowed_locations / max_data_class / min_model_tier；工具白名单、
+    任务类型、文件范围与网络通过本模型的 ``ensure_*`` / ``resolve_fs_scope``
+    策略方法在调用点强制（越权抛 PermissionError/ValueError）。
+    """
 
     name: str
     task_types: list[str]
@@ -66,6 +80,78 @@ class RoleDef(BaseModel):
             raise ValueError(f"allowed_locations must be within {sorted(_LOCATIONS)}, got {bad!r}")
         return v
 
+    @field_validator("fs_scope")
+    @classmethod
+    def _valid_fs_scope(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        bad = [mode for mode in v if mode not in {"read", "write"}]
+        if bad:
+            raise ValueError(f"fs_scope modes must be 'read'/'write', got {bad!r}")
+        return v
+
+    def allows_tool(self, tool_name: str) -> bool:
+        return bool(tool_name) and tool_name in self.tools
+
+    def ensure_tool_allowed(self, tool_name: str) -> None:
+        if not self.allows_tool(tool_name):
+            raise PermissionError(
+                f"role {self.name!r} does not allow tool {tool_name!r}"
+            )
+
+    def allows_task_type(self, task_type: str) -> bool:
+        return bool(task_type) and task_type in self.task_types
+
+    def ensure_task_type_allowed(self, task_type: str) -> None:
+        if not self.allows_task_type(task_type):
+            raise PermissionError(
+                f"role {self.name!r} does not allow task type {task_type!r}"
+            )
+
+    def ensure_network_allowed(self, *, requested: bool = True) -> None:
+        if requested and not self.network:
+            raise PermissionError(f"role {self.name!r} forbids network access")
+
+    def resolve_fs_scope(
+        self, placeholders: Mapping[str, Path | str]
+    ) -> dict[str, tuple[Path, ...]]:
+        """Resolve role fs_scope entries (``${GOM_EXPORT}`` etc.) to absolute paths."""
+        resolved: dict[str, tuple[Path, ...]] = {}
+        for mode, entries in self.fs_scope.items():
+            paths: list[Path] = []
+            for entry in entries:
+                match = _PLACEHOLDER_RE.fullmatch(entry)
+                if match is not None:
+                    name = match.group(1)
+                    if name not in placeholders:
+                        raise ValueError(
+                            f"unresolved fs_scope placeholder {entry!r} for role {self.name!r}"
+                        )
+                    candidate = Path(placeholders[name]).expanduser()
+                else:
+                    candidate = Path(entry).expanduser()
+                if not candidate.is_absolute():
+                    raise ValueError(
+                        f"fs_scope path must be absolute for role {self.name!r}: {entry!r}"
+                    )
+                paths.append(candidate.resolve())
+            resolved[mode] = tuple(paths)
+        return resolved
+
+    def ensure_fs_scope_path(
+        self,
+        mode: str,
+        path: Path | str,
+        placeholders: Mapping[str, Path | str],
+    ) -> Path:
+        if mode not in {"read", "write"}:
+            raise ValueError(f"invalid fs_scope mode: {mode!r}")
+        roots = self.resolve_fs_scope(placeholders).get(mode, ())
+        resolved = Path(path).expanduser().resolve()
+        if not any(resolved == root or root in resolved.parents for root in roots):
+            raise PermissionError(
+                f"role {self.name!r} forbids {mode} outside fs_scope: {path}"
+            )
+        return resolved
+
 
 def load_principles() -> str:
     if not _PRINCIPLES_PATH.is_file():
@@ -73,8 +159,36 @@ def load_principles() -> str:
     return _PRINCIPLES_PATH.read_text(encoding="utf-8")
 
 
+def _check_role_name(role: str) -> str:
+    """Reject traversal/absolute/unknown role names before touching the filesystem."""
+    if not isinstance(role, str) or not _SAFE_ROLE_RE.fullmatch(role):
+        raise ValueError(f"invalid role name: {role!r}")
+    return role
+
+
+def _split_skill_frontmatter(text: str) -> tuple[dict[str, object], str]:
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    for index in range(1, len(lines)):
+        if lines[index].strip() != "---":
+            continue
+        raw = "".join(lines[1:index])
+        meta = yaml.safe_load(raw) if raw.strip() else {}
+        if meta is None:
+            meta = {}
+        if not isinstance(meta, dict):
+            raise ValueError("SKILL.md frontmatter must be a mapping")
+        body = "".join(lines[index + 1 :]).lstrip("\n")
+        return meta, body
+    return {}, text
+
+
 def skill_markdown(role: str) -> str:
     """SKILL.md 原文（含 frontmatter；agentskills.io 格式，供 MCP skill:// 资源分发）。"""
+    _check_role_name(role)
+    if role not in list_roles():
+        raise FileNotFoundError(f"SKILL.md not found for role {role!r}")
     path = _SKILLS_DIR / role / "SKILL.md"
     if not path.is_file():
         raise FileNotFoundError(f"SKILL.md not found for role {role!r}: {path}")
@@ -84,26 +198,50 @@ def skill_markdown(role: str) -> str:
 def load_skill(role: str) -> str:
     """SKILL.md 正文（剥掉 YAML frontmatter）。"""
     text = skill_markdown(role)
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) == 3:
-            return parts[2].lstrip("\n")
-    return text
+    _meta, body = _split_skill_frontmatter(text)
+    return body
 
 
 def load_role_def(role: str) -> RoleDef:
+    _check_role_name(role)
+    if role not in list_roles():
+        raise FileNotFoundError(f"role manifest not found for unknown role {role!r}")
     path = _ROLES_DIR / f"{role}.role.yaml"
     if not path.is_file():
         raise FileNotFoundError(f"role manifest not found: {path}")
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"invalid role manifest (not a mapping): {path}")
-    return RoleDef.model_validate(raw)
+    rd = RoleDef.model_validate(raw)
+    if rd.name != role:
+        raise ValueError(
+            f"role manifest name mismatch: requested {role!r}, manifest has {rd.name!r}"
+        )
+    return rd
 
 
 def list_roles() -> list[str]:
     """skills/ 下已交付说明书全部角色名。"""
     return sorted(p.parent.name for p in _SKILLS_DIR.glob("*/SKILL.md"))
+
+
+def check_tool_allowed(role: str, tool_name: str) -> None:
+    """Role policy enforcement helper for internal tool dispatch."""
+    load_role_def(role).ensure_tool_allowed(tool_name)
+
+
+def check_task_type_allowed(role: str, task_type: str) -> None:
+    load_role_def(role).ensure_task_type_allowed(task_type)
+
+
+def check_network_allowed(role: str, *, requested: bool = True) -> None:
+    load_role_def(role).ensure_network_allowed(requested=requested)
+
+
+def resolve_fs_scope(
+    role: str, placeholders: Mapping[str, Path | str]
+) -> dict[str, tuple[Path, ...]]:
+    return load_role_def(role).resolve_fs_scope(placeholders)
 
 
 def build_system_prompt(role: str, *, audience: str = "internal") -> str:
@@ -139,17 +277,3 @@ def build_system_prompt(role: str, *, audience: str = "internal") -> str:
         f"{boundary}\n"
         f"## 角色说明书\n\n{load_skill(role)}\n"
     )
-
-
-def role_description(role: str) -> str:
-    """SKILL.md frontmatter 的一行描述（用于安装清单/导出）。"""
-    text = skill_markdown(role)
-    if not text.startswith("---"):
-        return ""
-    parts = text.split("---", 2)
-    if len(parts) != 3:
-        return ""
-    meta = yaml.safe_load(parts[1])
-    if not isinstance(meta, dict):
-        return ""
-    return str(meta.get("description") or "").strip()

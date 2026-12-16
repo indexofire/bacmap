@@ -37,8 +37,14 @@ GC_BINS: list[tuple[float, float, str]] = [
 ]
 
 
-def summarize(contigs: list[tuple[str, int, float | None]]) -> dict[str, Any]:
-    """[(name, length, gc_pct)] → Nx 曲线、长度/GC 直方图与汇总指标。"""
+def summarize(
+    contigs: list[tuple[str, int, float | None]],
+    source: str = "seqkit fx2tab",
+) -> dict[str, Any]:
+    """[(name, length, gc_pct)] → Nx 曲线、长度/GC 直方图与汇总指标。
+
+    ``source`` records provenance (seqkit TSV vs. legacy FASTA fallback).
+    """
     rows = [(name, length, gc) for name, length, gc in contigs if length > 0]
     if not rows:
         return {}
@@ -85,7 +91,7 @@ def summarize(contigs: list[tuple[str, int, float | None]]) -> dict[str, Any]:
 
     top = sorted(rows, key=lambda item: item[1], reverse=True)[:8]
     return {
-        "source": "seqkit fx2tab",
+        "source": source,
         "count": len(rows),
         "total_length": total,
         "largest": lengths[0],
@@ -166,7 +172,7 @@ def from_fasta(path: Path | str) -> dict[str, Any]:
     if name and length:
         gc_pct = 100.0 * gc_bases / atgc if atgc else None
         contigs.append((name, length, gc_pct))
-    return summarize(contigs)
+    return summarize(contigs, source="fasta fallback")
 
 
 def quast_metrics(text: str) -> dict[str, str]:

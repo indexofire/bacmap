@@ -69,12 +69,8 @@ const filtered = computed(() => {
       : filter.value === 'done'
         ? plans.value.filter((p) => p.state !== 'awaiting_confirmation')
         : plans.value
-  return sortRows(
-    rows as unknown as Record<string, unknown>[],
-    planSort.value,
-    planOrder.value,
-    'plan_id',
-  ) as unknown as PlanRecord[]
+  const sortable = rows.map((plan) => ({ ...plan, intent: planIntent(plan) }))
+  return sortRows(sortable, planSort.value, planOrder.value, 'plan_id')
 })
 
 function goRow(event: Event, path: string) {

@@ -7,6 +7,7 @@ import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
 import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useAuth } from '../composables/useAuth'
 
 interface ToolVersionRow {
   name: string
@@ -35,6 +36,8 @@ const purging = ref(false)
 const purgeNotice = ref('')
 const error = ref('')
 const compareError = ref('')
+const { hasPermission } = useAuth()
+const isAdmin = computed(() => hasPermission('data.delete'))
 
 const sectionLabels: Record<string, string> = {
   resolved_config: '解析后配置',
@@ -203,12 +206,12 @@ async function purgeArtifacts() {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   breadcrumbs.set([
     { label: '运行记录', to: '/runs' },
     { label: shortId(id, 18) },
   ])
-  void load()
+  await load()
 })
 </script>
 
@@ -230,6 +233,7 @@ onMounted(() => {
       </div>
       <div class="pagehead__actions">
         <button
+          v-if="isAdmin"
           class="btn btn--danger"
           type="button"
           :disabled="purging || loading || !run"

@@ -64,7 +64,10 @@ def fit_logistic(
     y = np.asarray(outcomes, dtype=float)
     if not np.isin(y, [0.0, 1.0]).all():
         raise ValueError("outcomes must be 0/1")
-    X = np.column_stack([np.ones(len(rows)), np.asarray(rows, dtype=float)])
+    features = np.asarray(rows, dtype=float)
+    if not np.isfinite(features).all():
+        raise ValueError("rows must contain only finite numbers")
+    X = np.column_stack([np.ones(len(rows)), features])
     names = ["intercept", *feature_names]
     if X.shape[0] <= X.shape[1]:
         raise ValueError("not enough rows for the number of parameters")
@@ -142,15 +145,20 @@ def load_table(
         for record in reader:
             try:
                 values = [float(record[name]) for name in predictors]
-                target = int(float(record[outcome]))
-            except (TypeError, ValueError):
+                target_raw = float(record[outcome])
+            except (TypeError, ValueError, OverflowError):
                 dropped += 1
                 continue
-            if target not in {0, 1}:
+            # Reject NaN/inf and non-binary outcomes (e.g. 0.5) instead of
+            # silently truncating int(0.5) to 0 or poisoning IRLS with NaN.
+            if not all(math.isfinite(value) for value in values):
+                dropped += 1
+                continue
+            if not math.isfinite(target_raw) or target_raw not in {0.0, 1.0}:
                 dropped += 1
                 continue
             rows.append(values)
-            outcomes.append(target)
+            outcomes.append(int(target_raw))
     if not rows:
         raise ValueError("no complete rows after dropping missing/invalid values")
     return rows, outcomes, dropped

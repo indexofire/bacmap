@@ -64,7 +64,8 @@ def _parse_fasta_lines(lines: Any, source: Path) -> dict[str, str]:
         if not line:
             continue
         if line.startswith(">"):
-            name = line[1:].split()[0]
+            parts = line[1:].split()
+            name = parts[0] if parts else ""
             if not name:
                 raise PhyloError("empty FASTA header")
             if name in records:

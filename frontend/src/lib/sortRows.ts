@@ -7,11 +7,11 @@ import type { SortOrder } from '../composables/useTableSort'
  *
  * 返回新数组，不修改入参。
  */
-export function sortRows<T extends Record<string, unknown>>(
+export function sortRows<T extends object>(
   rows: T[],
-  key: string,
+  key: keyof T & string,
   order: SortOrder,
-  tiebreak?: keyof T,
+  tiebreak?: keyof T & string,
 ): T[] {
   const missing = (value: unknown): boolean =>
     value === null ||
@@ -23,22 +23,22 @@ export function sortRows<T extends Record<string, unknown>>(
   const absent: T[] = []
   for (const row of rows) (missing(row[key]) ? absent : present).push(row)
 
-  const direction = order === 'desc' ? -1 : 1
-  present.sort((a, b) => {
-    const left = a[key]
-    const right = b[key]
-    if (typeof left === 'number' && typeof right === 'number') {
-      return (left - right) * direction
-    }
-    return String(left).localeCompare(String(right), 'zh-Hans-CN', { numeric: true }) * direction
-  })
+  const compareValue = (left: unknown, right: unknown): number =>
+    typeof left === 'number' && typeof right === 'number'
+      ? left - right
+      : String(left).localeCompare(String(right), 'zh-Hans-CN', { numeric: true })
 
-  if (tiebreak) {
-    absent.sort((a, b) =>
-      String(a[tiebreak] ?? '').localeCompare(String(b[tiebreak] ?? ''), 'zh-Hans-CN', {
-        numeric: true,
-      }),
-    )
+  const direction = order === 'desc' ? -1 : 1
+  const compareTiebreak = (a: T, b: T): number => {
+    if (!tiebreak) return 0
+    return String(a[tiebreak] ?? '').localeCompare(String(b[tiebreak] ?? ''), 'zh-Hans-CN', {
+      numeric: true,
+    })
   }
+  // 与服务端 order_clause/sort_dicts 一致：同值按主键升序，缺失键行同样稳定排序。
+  present.sort(
+    (a, b) => compareValue(a[key], b[key]) * direction || compareTiebreak(a, b),
+  )
+  absent.sort(compareTiebreak)
   return [...present, ...absent]
 }

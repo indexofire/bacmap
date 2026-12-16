@@ -16,6 +16,12 @@ from bacmap.store.specimens import SpecimenService
 @pytest.fixture
 def db(tmp_path: Path) -> Path:
     path = tmp_path / "data" / "bacmap.sqlite"
+    tsv = tmp_path / "workflows" / "bacmap" / "config" / "samples.tsv"
+    tsv.parent.mkdir(parents=True)
+    tsv.write_text(
+        "sample\tisolate\tspecimen\nLIB-1\tISO-1\tSP-1\n",
+        encoding="utf-8",
+    )
     with SpecimenService(path) as specimens:
         specimens.ensure("SP-1")
     with IsolateService(path) as isolates:

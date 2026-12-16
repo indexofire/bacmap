@@ -195,12 +195,10 @@ class TestRoleEnforcement:
             )
 
     def test_role_load_failure_degrades_to_unavailable(self, monkeypatch):
-        import bacmap.agent.llm.gateway as gw_mod
-
         def _boom(role):
             raise FileNotFoundError(f"no such role {role}")
 
-        monkeypatch.setattr(gw_mod, "_build_role_instructions", _boom)
+        monkeypatch.setattr("bacmap.agent.roledef.load_role_def", _boom)
         gw = _gateway(lambda ep, ot, _i=None: _FakeAgent())
         from bacmap.agent.llm.gateway import LlmUnavailableError
 

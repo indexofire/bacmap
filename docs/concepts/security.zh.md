@@ -81,9 +81,10 @@ MCP elicitation 与 harness 工具审批由客户端/模型作答。因此 bacma
 - `bearer` 模式：`Authorization: Bearer <BACMAP_WEB_TOKEN>`；浏览器无法设置该头，
   因此请使用 SSH 隧道或 cookie 模式。
 - `cookie` 模式：`/login` 签发带签名的 `HttpOnly`、`SameSite=Strict` 会话 cookie；
-  每个改变状态的 POST 都需要 CSRF 令牌与同源 Origin/Referer。
+  cookie 会话下每个改变状态的 POST 都需要 CSRF 令牌与同源 Origin/Referer；
+  Bearer 令牌 API 请求不携带 cookie，免做 CSRF cookie 校验。
 - `accounts` 模式（v1.10.49）：用户名 + scrypt 密码登录；服务端 `web_sessions` 存
-  SHA-256 哈希，cookie 只含随机令牌；admin/analyst/user 三档权限由服务端强制，
+  SHA-256 哈希，cookie 只含随机令牌；admin/researcher/analyst/user 四档权限由服务端强制，
   普通用户只能读自己提交/归属的数据。登录失败按“用户名 + 来源 IP”限速。
   账号、角色与初始管理员命令见 [多用户与角色](accounts.zh.md)。
 - `BACMAP_WEB_COOKIE_SECURE=1` 在 TLS 之后加上 `Secure`。
@@ -117,10 +118,10 @@ MCP elicitation 与 harness 工具审批由客户端/模型作答。因此 bacma
 | 伪造请求写入元数据 | record 任务 + 任务层；MCP 仅在 local-trusted 下可用 D4 |
 | 恶意 mine 脚本逃逸 | 无网络容器、只读挂载、不挂载主机 |
 | 恶意/超大湿实验上传 | 20 MB/类型白名单；本地解析且不执行宏；文件 0600；pending_review 人审后才写；需 CSRF/权限 |
-| Web 湿实验编辑越权 | 仅 `record.write`（analyst/admin）；强制 CSRF；写入仍只提交 `record` 任务；普通 `user` 只读/上传提案 |
+| Web 湿实验编辑越权 | 仅 `record.write`（analyst/researcher/admin）；强制 CSRF；写入仍只提交 `record` 任务；普通 `user` 只读/上传提案 |
 | AI 映射建议泄露原始数据 | 顾问只读不写；云端点仅 schema/聚合（D1）；原始样例仅 local/lan 且 `ai_max_data_class >= D4`；网关复核总上限/位置/角色，失败即退回 D1 或拒绝 |
 | Web 令牌泄露给 harness | Web/MCP 令牌分离；文档与启动提示；操作员界面不面向智能体 |
-| 共享工作站用户越权 | accounts 模式：服务端 RBAC + owner 过滤；管理视图仅 analyst/admin |
+| 共享工作站用户越权 | accounts 模式：服务端 RBAC + owner 过滤；管理视图仅 analyst/researcher/admin |
 | 会话窃取 / CSRF | 带签名的 HttpOnly cookie、SameSite=Strict、CSRF 令牌 + 来源检查 |
 | 经样本 ID 的路径穿越 | `^[A-Za-z0-9._-]+$`，拒绝 `.`/`..`，在每个接口处校验 |
 | 数据库篡改 | 只追加的运行记录/清单；GOM 不可变；清单中记录哈希 |

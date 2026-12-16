@@ -79,35 +79,8 @@ METADATA_FIELDS = [
     "cluster_note",
 ]
 
-_CORE_COLUMNS = [
-    "strain_id",
-    "sample_id",
-    "submitting_lab",
-    "submit_date",
-    "receiver",
-    "patient_id",
-    "patient_name",
-    "patient_age",
-    "patient_gender",
-    "patient_phone",
-    "isolation_date",
-    "province",
-    "city",
-    "district",
-    "facility",
-    "sample_source",
-    "sample_type",
-    "food_category",
-    "food_name",
-    "collection_date",
-    "symptoms",
-    "onset_date",
-    "diagnosis",
-    "outcome",
-    "hospital",
-    "outbreak_id",
-    "cluster_note",
-]
+# 保持单一定义源：核心写入列 = strain_id + METADATA_FIELDS（顺序不影响 SQL 绑定）。
+_CORE_COLUMNS = ["strain_id", *METADATA_FIELDS]
 
 
 @dataclass
@@ -146,8 +119,6 @@ class StrainMeta:
     def to_dict(self) -> dict[str, Any]:
         d = {k: v for k, v in self.__dict__.items() if v != "" and v is not None}
         d["strain_id"] = self.strain_id
-        if self.sample_id:
-            d["sample_id"] = self.sample_id
         return d
 
 
@@ -172,7 +143,14 @@ class StrainMetadataService:
     def _row_to_meta(self, row: sqlite3.Row) -> StrainMeta:
         d = dict(row)
         extra_str = d.pop("extra", None)
-        extra = json.loads(extra_str) if extra_str else {}
+        extra: dict[str, Any] = {}
+        if extra_str:
+            try:
+                parsed = json.loads(str(extra_str))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                extra = parsed
         return StrainMeta(
             strain_id=d.get("strain_id", ""),
             sample_id=d.get("sample_id", "") or "",
@@ -311,8 +289,11 @@ class StrainMetadataService:
 
         if extra:
             for k, v in extra.items():
+                if not isinstance(k, str) or not k or "\x00" in k:
+                    raise ValueError(f"invalid extra search key: {k!r}")
+                escaped = k.replace("\\", "\\\\").replace('"', '\\"')
                 conditions.append("json_extract(extra, ?) = ?")
-                params.append(f"$.{k}")
+                params.append(f'$."{escaped}"')
                 params.append(v)
 
         where = " WHERE " + " AND ".join(conditions) if conditions else ""

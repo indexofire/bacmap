@@ -10,7 +10,7 @@
 | `analyze` | 对数据集运行固定的 Snakemake 管线 | `samples`、`fasta_dir`、`fastq_dir` 之一 | `succeeded`；若分析结论门标记了某段文本，则为 `awaiting_approval` |
 | `curate` | 构建本地流行病学基线候选 | 可选的 `scope` | `awaiting_approval`（发布门 + 签名） |
 | `mine` | 在无网络的沙箱中运行用户/智能体的 Python 脚本 | `objective`、`script`，可选 `input_paths` | `awaiting_approval`（挖掘门 + 签名） |
-| `write` | 用本地知识库对稿件/报告草稿做门控校验 | `objective`、`draft`、`known_citations` | `awaiting_approval`；遇到未知引用则为 `failed` |
+| `write` | 用本地知识库对稿件/报告草稿做门控校验 | `objective`、`draft`（`known_citations` 已废弃并被忽略） | `awaiting_approval`；遇到未知引用则为 `failed` |
 | `record` | 元数据、化验结果、知识库导入/审批 | `kind` + 各字段 | `succeeded` / `failed` |
 
 **封闭路径**：`analyze` 与 `curate` 运行固定的 DAG/算法。**开放路径**：`mine` 与 `write`
@@ -47,9 +47,46 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fastq_dir` | 三者之一 | 成对 `*_R1/_R2`（或 `*_1/_2`）reads 的绝对目录 |
 | `species` | 仅与目录同用 | 代码或名称；FASTA 省略时用 gside 自动识别；FASTQ 默认 `UNK` |
 | `resource_profile` | 否 | `auto`（默认）/`low`/`balanced`/`max`；引擎按实时 CPU 负载与可用内存限制核数和线程 |
+| `panel_databases` | 否 | 毒力/耐药/质粒筛查库列表；省略时用管理员默认值，空列表表示本次关闭全部通用面板 |
 | `interpretation_text` | 否 | 仅内部/引擎层使用：由分析结论门校验的可选文本；不是 CLI/计划字段，也不会自动生成 |
 
 只允许一种输入形态。`samples` 与目录互斥；`species` 不能与 `samples` 组合使用。
+
+### 筛查数据库
+
+通用面板（所有物种可用）分三组，管理员可在控制台 **系统 → 数据库管理** 设置默认值；
+单次分析可临时勾选或改选：
+
+| 组 | 可选库 |
+|---|---|
+| 毒力基因 | `vfdb`、`victors` |
+| 耐药基因 | `card`、`argannot`、`bacmet2`、`ncbi`、`megares`、`resfinder` |
+| 质粒 | `plasmidfinder` |
+
+```bash
+# 本次只跑 VFDB + Victors + ResFinder（不跑 CARD/PlasmidFinder）
+bacmap task submit --type analyze --samples SAM-TYP-001 \
+  --panel-databases vfdb,victors,resfinder
+```
+
+物种特异的分子血清型、毒素与分型库由注册表按物种自动路由（例如沙门菌
+`sen_sero`、致泻性大肠 `eco_dec/ecoh`、志贺菌 `shi_sero`、副溶血弧菌
+`vpa_ok/vpa_vf/vpa_pai`、霍乱弧菌 `vch_oagc/vch_vf`、空肠弯曲菌
+`cje_penner/cam_vf`、鲍曼 `ab_k/ab_o`、肺炎克雷伯 `kpsc_k/kpsc_o`、单增李斯特
+`lmo_sero`、肺炎链球菌 `spn_sero`、脑膜炎奈瑟菌 `nme_sero`、铜绿假单胞菌
+`pau_sero`、无乳链球菌 `sag_sero`、嗜肺军团菌 `lpn_sero/lpn_vf`、A 群链球菌
+`spy_emm`、金黄色葡萄球菌 `sau_ent/sau_spa`、艰难梭菌 `cdi_vf`）。这些库不下载
+就不会硬跑：预检会列出缺失库和 `gspec db fetch -d <库>` 安装命令，绝不隐式下载。
+
+> 管理员可在控制台「系统 → 数据库管理」直接点击未安装库的「安装」按钮（后台执行
+> `gspec db fetch`）；CLI 等非 Web 场景仍按预检提示手动执行。
+>
+> 注：弯曲菌毒力库在 gspec 目录中的实际名称是 `cam_vf`（需求中的 `cje_vf` 面板）；
+> 上游没有同名 `cje_vf` 库。
+>
+> 注：`spy_emm` 是化脓性链球菌（A 群链球菌，SPY）的 emm 分型库；无乳链球菌
+> （B 群，SAG）使用荚膜血清分型 `sag_sero`。若要做 B 群 emm 检测，需要上游提供
+> SAG 专用参考库，bacmap 不会把 SPY 库挪用到 SAG。
 
 ### 示例
 
@@ -206,7 +243,7 @@ pathlib.Path("summary.json").write_text(json.dumps(out, indent=2))
 |---|---|---|
 | `objective` | 是 | 1–500 个字符 |
 | `draft` | 是 | 全文，≤40,000 个字符；计入计划哈希 |
-| `known_citations` | 否 | 要接受的标识符；**空列表**表示“使用已审核知识库”。非空列表会**替换**知识库集合，因此随计划一并审阅 |
+| `known_citations` | 否 | **已废弃并被忽略**：引用白名单始终由服务端从本地知识库已审核条目加载，调用方不能自填标识符绕过引用门 |
 
 ```json
 {

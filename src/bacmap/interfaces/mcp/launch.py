@@ -51,7 +51,7 @@ def serve(
         raise SystemExit(str(exc)) from exc
 
     engine = None if read_only else engine_factory(home)
-    server = build_server(engine, profile)
+    server = build_server(engine, profile, home=Path(home))
 
     if transport == "stdio":
         server.run(transport="stdio")

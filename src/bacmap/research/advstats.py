@@ -15,7 +15,7 @@ WeightIt+survey（IPTW）、jsonlite（输出）。输出统一 schema
      "diagnostics": {...}}
 
 边界（如实）：列名/数据合法性在容器内由 R 报错并原样回传（bacmap 不猜数据）；
-匹配/IPTW 的诊断（SMD、重叠）由 R 包输出，本模块只归一不判定。
+匹配输出加权前后最大 |SMD|，IPTW 输出 WeightIt 拟合摘要与权重诊断，本模块只归一不判定。
 """
 
 from __future__ import annotations
@@ -38,10 +38,52 @@ _METHOD_TITLES: dict[str, str] = {
 }
 
 _IDENTIFIER_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")
+_R_RESERVED = frozenset(
+    {
+        "if",
+        "else",
+        "repeat",
+        "while",
+        "function",
+        "for",
+        "next",
+        "break",
+        "TRUE",
+        "FALSE",
+        "NULL",
+        "Inf",
+        "NaN",
+        "NA",
+        "NA_integer_",
+        "NA_real_",
+        "NA_complex_",
+        "NA_character_",
+        "in",
+        "...",
+    }
+)
 
 
 def _valid_identifier(name: str) -> bool:
-    return bool(name) and set(name) <= _IDENTIFIER_CHARS and not name[0].isdigit()
+    if not name or name in _R_RESERVED or not set(name) <= _IDENTIFIER_CHARS:
+        return False
+    if name[0] == "_":
+        return False
+    if name[0] == "." and (len(name) == 1 or name[1].isdigit()):
+        return False
+    return not (name.startswith("..") and all(ch == "." or ch.isdigit() for ch in name))
+
+
+def _r_string(value: str) -> str:
+    """Encode a Python string as an R double-quoted literal (defense in depth)."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
 
 
 class AnalysisSpec(BaseModel):
@@ -63,6 +105,17 @@ class AnalysisSpec(BaseModel):
     time: str = Field(default="", description="生存时间列（survival_km/cox）")
     event: str = Field(default="", description="事件指示列（survival_km/cox）")
     alpha: float = Field(default=0.05, gt=0, lt=0.5)
+
+    @field_validator("data_path")
+    @classmethod
+    def _safe_data_path(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("data_path must be absolute (sandbox guest path)")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("data_path contains control characters")
+        if '"' in value or "\\" in value:
+            raise ValueError("data_path contains unsafe quote/backslash characters")
+        return value
 
     @field_validator("predictors", "confounders")
     @classmethod
@@ -97,6 +150,7 @@ class AnalysisSpec(BaseModel):
             ),
             "matching": (
                 ("treatment", self.treatment),
+                ("outcome", self.outcome),
                 ("confounders", ",".join(self.confounders)),
             ),
             "survival_km": (("time", self.time), ("event", self.event)),
@@ -113,7 +167,7 @@ class AnalysisSpec(BaseModel):
 def _data_frame_snippet(spec: AnalysisSpec) -> str:
     delimiter = r"\t" if spec.data_path.lower().endswith((".tsv", ".tab")) else ","
     return (
-        f'df <- read.delim("{spec.data_path}", sep="{delimiter}", '
+        f"df <- read.delim({_r_string(spec.data_path)}, sep=\"{delimiter}\", "
         "stringsAsFactors=FALSE, check.names=FALSE)\n"
         'writeLines(sprintf("rows %d", nrow(df)), stderr())\n'
     )
@@ -125,6 +179,8 @@ _HEADER = """# Rendered deterministically by bacmap (bacmap.research.advstats).
 suppressPackageStartupMessages({{
   library(jsonlite)
 }})
+alpha <- {alpha}
+z_alpha <- qnorm(1 - alpha / 2)
 fail <- function(msg) {{ writeLines(msg, stderr()); quit(save="no", status=1) }}
 emit <- function(payload) {{
   payload$method <- "{method}"
@@ -139,7 +195,11 @@ def render_r_script(spec: AnalysisSpec) -> str:
     if not spec.data_path.startswith("/"):
         raise ValueError("data_path must be absolute (sandbox guest path)")
     parts: list[str] = [
-        _HEADER.format(method=spec.method, schema=ADVSTATS_RESULT_SCHEMA),
+        _HEADER.format(
+            method=spec.method,
+            schema=ADVSTATS_RESULT_SCHEMA,
+            alpha=repr(float(spec.alpha)),
+        ),
         _data_frame_snippet(spec),
     ]
     parts.append(_METHOD_SCRIPTS[spec.method](spec))
@@ -161,11 +221,11 @@ nms <- rownames(co)
 estimates <- lapply(seq_len(nrow(co)), function(i) list(
   name=nms[i], log_odds=unname(co[i,1]), se=unname(co[i,2]),
   odds_ratio=exp(unname(co[i,1])),
-  ci_low=exp(unname(co[i,1]) - 1.96*unname(co[i,2])),
-  ci_high=exp(unname(co[i,1]) + 1.96*unname(co[i,2])),
+  ci_low=exp(unname(co[i,1]) - z_alpha*unname(co[i,2])),
+  ci_high=exp(unname(co[i,1]) + z_alpha*unname(co[i,2])),
   p_value=unname(co[i, ncol(co)]))))
 vc <- as.data.frame(VarCorr(fit))
-emit(list(ok=TRUE, n=nrow(df), estimates=estimates,
+emit(list(ok=TRUE, n=nrow(df), n_used=nobs(fit), estimates=estimates,
           diagnostics=list(random_group="{spec.group}",
                            random_variance=unname(vc$vcov[1]),
                            groups=nlevels(as.factor(df${spec.group})))))
@@ -185,15 +245,15 @@ co <- summary(fit)$coefficients
 tr <- rownames(co)[2]
 ests <- list(list(
   name=tr, odds_ratio=exp(unname(co[2,1])),
-  ci_low=exp(unname(co[2,1]) - 1.96*unname(co[2,2])),
-  ci_high=exp(unname(co[2,1]) + 1.96*unname(co[2,2])),
+  ci_low=exp(unname(co[2,1]) - z_alpha*unname(co[2,2])),
+  ci_high=exp(unname(co[2,1]) + z_alpha*unname(co[2,2])),
   p_value=unname(co[2, ncol(co)])))
-psd <- w1$weights * (df${spec.treatment}*2 - 1)
-bal <- weightit({spec.treatment} ~ {conf}, data=df, method="ps", estimand="ATE")
-emit(list(ok=TRUE, n=nrow(df), estimates=ests,
+balance_summary <- paste(capture.output(summary(w1)), collapse="\\n")
+emit(list(ok=TRUE, n=nrow(df), n_used=sum(!is.na(w1$weights)), estimates=ests,
           diagnostics=list(estimand="ATE", method="ps",
                            effective_n=sum(w1$weights)^2/sum(w1$weights^2),
-                           max_weight=max(w1$weights))))
+                           max_weight=max(w1$weights),
+                           balance_summary=balance_summary)))
 """
 
 
@@ -201,6 +261,7 @@ def _matching(spec: AnalysisSpec) -> str:
     conf = " + ".join(spec.confounders)
     return f"""
 if (!all(df${spec.treatment} %in% c(0,1))) fail("treatment column must be 0/1")
+if (!all(df${spec.outcome} %in% c(0,1))) fail("outcome column must be 0/1")
 suppressPackageStartupMessages({{ library(MatchIt) }})
 m <- matchit({spec.treatment} ~ {conf}, data=df, method="nearest", ratio=1)
 md <- match.data(m)
@@ -215,12 +276,13 @@ smd_before <- pick(s$sum.all)
 smd_after <- pick(s$sum.matched)
 ests <- list(list(
   name=rownames(co)[2], odds_ratio=exp(unname(co[2,1])),
-  ci_low=exp(unname(co[2,1]) - 1.96*unname(co[2,2])),
-  ci_high=exp(unname(co[2,1]) + 1.96*unname(co[2,2])),
+  ci_low=exp(unname(co[2,1]) - z_alpha*unname(co[2,2])),
+  ci_high=exp(unname(co[2,1]) + z_alpha*unname(co[2,2])),
   p_value=unname(co[2, ncol(co)])))
 emit(list(ok=TRUE, n=nrow(df), n_used=nrow(md), estimates=ests,
           diagnostics=list(method="nearest 1:1",
-                           matched_control=sum(df${spec.treatment}==1),
+                           matched_treated=sum(md${spec.treatment}==1),
+                           matched_control=sum(md${spec.treatment}==0),
                            max_abs_smd_before=max(abs(smd_before)),
                            max_abs_smd_after=max(abs(smd_after)))))
 """
@@ -229,20 +291,29 @@ emit(list(ok=TRUE, n=nrow(df), n_used=nrow(md), estimates=ests,
 def _survival_km(spec: AnalysisSpec) -> str:
     group = spec.treatment or spec.group
     header = (
-        "sf_survmedian <- function(sf) { m <- summary(sf)$table; "
-        "as.numeric(m[rownames(m) == 'median', 'median'])[1] }\n"
+        "sf_survmedian <- function(sf) {\n"
+        "  m <- summary(sf)$table\n"
+        "  if (is.null(dim(m))) {\n"
+        "    val <- if ('median' %in% names(m)) as.numeric(unname(m['median'])) else NA_real_\n"
+        "    return(as.list(setNames(val, 'all')))\n"
+        "  }\n"
+        "  vals <- as.numeric(m[, 'median'])\n"
+        "  rn <- rownames(m)\n"
+        "  if (is.null(rn) || all(rn == '')) rn <- rep('all', length(vals))\n"
+        "  as.list(setNames(vals, rn))\n"
+        "}\n"
         "suppressPackageStartupMessages({ library(survival) })\n"
     )
     if not group:
         return header + f"""
 sf <- survfit(Surv({spec.time}, {spec.event}) ~ 1, data=df)
-emit(list(ok=TRUE, n=nrow(df), estimates=list(),
+emit(list(ok=TRUE, n=nrow(df), n_used=nrow(df), estimates=list(),
           diagnostics=list(median=sf_survmedian(sf))))
 """
     return header + f"""
 sf <- survfit(Surv({spec.time}, {spec.event}) ~ {group}, data=df)
 sd <- survdiff(Surv({spec.time}, {spec.event}) ~ {group}, data=df)
-emit(list(ok=TRUE, n=nrow(df),
+emit(list(ok=TRUE, n=nrow(df), n_used=nrow(df),
           estimates=list(list(name="log_rank_{group}",
                               chi_square=unname(sd$chisq), df=length(sd$n)-1,
                               p_value=unname(pchisq(sd$chisq, length(sd$n)-1,
@@ -261,12 +332,13 @@ if (is.null(fit$coefficients)) fail("no events or singular model")
 ph <- cox.zph(fit)
 co <- summary(fit)$coefficients
 nms <- rownames(co)
+ci <- confint(fit, level = 1 - alpha)
 ests <- lapply(seq_len(nrow(co)), function(i) list(
   name=nms[i], hazard_ratio=exp(unname(co[i,1])),
-  ci_low=exp(confint(fit))[i,1], ci_high=exp(confint(fit))[i,2],
+  ci_low=exp(ci[i,1]), ci_high=exp(ci[i,2]),
   p_value=unname(co[i, ncol(co)])))
 emit(list(ok=TRUE, n=nrow(df),
-          n_used=fit$nevent,
+          n_used=fit$n,
           estimates=ests,
           diagnostics=list(events=fit$nevent,
                            ph_global_p=if (is.null(ph$table)) NA
@@ -290,13 +362,14 @@ def method_title(method: str) -> str:
 def summarize(payload: dict[str, Any]) -> dict[str, Any]:
     """容器 result.json → 规范化研究结论（不判定、不补造字段）。"""
     method = str(payload.get("method", ""))
+    n_used = payload.get("n_used")
     out: dict[str, Any] = {
         "schema": ADVSTATS_RESULT_SCHEMA,
         "method": method,
         "title": method_title(method),
         "ok": bool(payload.get("ok")),
         "n": payload.get("n"),
-        "n_used": payload.get("n_used", payload.get("n")),
+        "n_used": n_used if n_used is not None else payload.get("n"),
         "estimates": payload.get("estimates", []) or [],
         "diagnostics": payload.get("diagnostics", {}) or {},
     }

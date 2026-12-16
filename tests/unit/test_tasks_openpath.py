@@ -170,7 +170,14 @@ class TestWriteWorkflow:
             time.sleep(0.2)
         return e.status(tid)
 
-    def test_write_valid_citation_awaits_then_approves(self, engine):
+    def test_write_valid_citation_awaits_then_approves(self, engine, tmp_path: Path):
+        from bacmap.store.knowledge import KnowledgeStore
+
+        ks = KnowledgeStore(tmp_path / "data" / "knowledge.sqlite")
+        entry = ks.import_candidate(
+            {"title": "CTX-M outbreak", "identifier": "PMID:12345678"}, imported_by="librarian"
+        )
+        ks.approve(entry, approver="reviewer")
         tid = engine.submit(
             TaskType.WRITE,
             {"draft": "检出 blaCTX-M-15 [12345678]。", "known_citations": ["12345678"]},
@@ -212,7 +219,24 @@ class TestWriteWorkflow:
         assert st.state == TaskState.FAILED
         assert "99999999" in (st.message or "") or "99999999" in str(st.message)
 
-    def test_write_reject_approval(self, engine):
+    def test_forged_known_citations_cannot_bypass_knowledge_base(self, engine):
+        tid = engine.submit(
+            TaskType.WRITE,
+            {"draft": "见 [12345678]。", "known_citations": ["12345678"]},
+            "writer",
+        )
+        st = self._wait(engine, tid)
+        assert st.state == TaskState.FAILED
+        assert "12345678" in (st.message or "")
+
+    def test_write_reject_approval(self, engine, tmp_path: Path):
+        from bacmap.store.knowledge import KnowledgeStore
+
+        ks = KnowledgeStore(tmp_path / "data" / "knowledge.sqlite")
+        entry = ks.import_candidate(
+            {"title": "CTX-M outbreak", "identifier": "PMID:12345678"}, imported_by="librarian"
+        )
+        ks.approve(entry, approver="reviewer")
         tid = engine.submit(
             TaskType.WRITE,
             {"draft": "正常引用 [12345678]。", "known_citations": ["12345678"]},

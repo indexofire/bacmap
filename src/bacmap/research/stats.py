@@ -60,41 +60,96 @@ def _gene_present(
         conn.close()
 
 
-def _phenotypes(
-    home: Path, strain_ids: list[str], test_name: str, diagnostics: list[str]
-) -> dict[str, bool]:
+def _lab_result_status(interpretation: object, result: object) -> tuple[bool | None, str]:
+    interp = str(interpretation or "").strip().lower()
+    if interp.startswith("r") or interp in {"resistant", "耐药"}:
+        return True, ""
+    if interp.startswith("s") or interp in {"susceptible", "敏感"}:
+        return False, ""
+    if interp.startswith("i") or interp in {"intermediate", "中介"}:
+        return None, "intermediate phenotype skipped"
+    return None, f"no usable interpretation (result={result!r})"
+
+
+def load_lab_phenotypes(
+    home: Path,
+    test_name: str,
+    identifier_groups: list[list[str]],
+) -> tuple[list[bool | None], list[str]]:
+    """Shared lab-result loader for stats.py and generic.py.
+
+    Precedence rule: rows are ordered deterministically newest-first
+    (``created_at DESC, rowid DESC``).  The first row matching any identifier
+    of a subject group resolves that group; if its interpretation is
+    intermediate/unknown the group resolves to ``None`` (unknown) and never
+    falls back to an older row.  A missing database/table resolves every group
+    to unknown with a diagnostic.
+    """
     conn = _open_ro(home / "data" / "bacmap.sqlite")
     if conn is None:
-        diagnostics.append("data/bacmap.sqlite missing; phenotype treated as unknown")
-        return {}
+        return (
+            [None for _ in identifier_groups],
+            ["data/bacmap.sqlite missing; phenotype treated as unknown"],
+        )
     try:
         cols = _table_columns(conn, "lab_results")
         if not cols:
-            diagnostics.append("lab_results table missing; phenotype treated as unknown")
-            return {}
+            return (
+                [None for _ in identifier_groups],
+                ["lab_results table missing; phenotype treated as unknown"],
+            )
+        subject_expr = "subject_id" if "subject_id" in cols else "'' AS subject_id"
         rows = conn.execute(
-            "SELECT strain_id, interpretation, result FROM lab_results"
-            " WHERE lower(test_name) = lower(?) ORDER BY created_at DESC",
+            f"SELECT strain_id, {subject_expr}, interpretation, result"  # noqa: S608
+            " FROM lab_results WHERE lower(test_name) = lower(?)"
+            " ORDER BY created_at DESC, rowid DESC",
             (test_name,),
         ).fetchall()
-        wanted = set(strain_ids)
-        out: dict[str, bool] = {}
-        for r in rows:
-            sid = str(r["strain_id"])
-            if sid not in wanted or sid in out:
-                continue
-            interp = str(r["interpretation"] or "").strip().lower()
-            if interp.startswith("r") or interp in {"resistant", "耐药"}:
-                out[sid] = True
-            elif interp.startswith("s") or interp in {"susceptible", "敏感"}:
-                out[sid] = False
-            elif interp.startswith("i") or interp in {"intermediate", "中介"}:
-                diagnostics.append(f"{sid}: intermediate phenotype skipped")
-            else:
-                diagnostics.append(f"{sid}: no usable interpretation (result={r['result']!r})")
-        return out
     finally:
         conn.close()
+    id_to_groups: dict[str, list[int]] = {}
+    for index, identifiers in enumerate(identifier_groups):
+        for ident in identifiers:
+            if ident:
+                id_to_groups.setdefault(ident, []).append(index)
+    statuses: list[bool | None] = [None for _ in identifier_groups]
+    resolved = [False for _ in identifier_groups]
+    diagnostics: list[str] = []
+    for row in rows:
+        hits: set[int] = set()
+        for key in ("strain_id", "subject_id"):
+            ident = str(row[key] or "")
+            if ident:
+                hits.update(id_to_groups.get(ident, ()))
+        if not hits:
+            continue
+        status, reason = _lab_result_status(row["interpretation"], row["result"])
+        for index in hits:
+            if resolved[index]:
+                continue
+            resolved[index] = True
+            statuses[index] = status
+            if status is None and reason:
+                label = next(
+                    (ident for ident in identifier_groups[index] if ident),
+                    str(row["strain_id"] or ""),
+                )
+                diagnostics.append(f"{label}: {reason}")
+    return statuses, diagnostics
+
+
+def _phenotypes(
+    home: Path, strain_ids: list[str], test_name: str, diagnostics: list[str]
+) -> dict[str, bool]:
+    statuses, messages = load_lab_phenotypes(
+        home, test_name, [[strain_id] for strain_id in strain_ids]
+    )
+    diagnostics.extend(messages)
+    return {
+        strain_id: status
+        for strain_id, status in zip(strain_ids, statuses, strict=True)
+        if status is not None
+    }
 
 
 def _fisher_two_sided(a: int, b: int, c: int, d: int) -> float | None:
@@ -103,14 +158,20 @@ def _fisher_two_sided(a: int, b: int, c: int, d: int) -> float | None:
         return None
     row1 = a + b
     col1 = a + c
+    # Degenerate 2x2 margins (all outcomes identical or one exposure row/column
+    # empty) have no evidence of association: Fisher two-sided p = 1.0.  The
+    # large-n normal approximation used to return None here, which made
+    # p-values disappear for degenerate tables above 2000 rows.
+    if row1 == 0 or row1 == n or col1 == 0 or col1 == n:
+        return 1.0
     if n > 2000:
         # 大样本用两比例 z 近似，避免巨大的组合数；MVP 数据通常很小。
-        p1 = a / row1 if row1 else 0.0
-        p2 = c / (c + d) if (c + d) else 0.0
+        p1 = a / row1
+        p2 = c / (c + d)
         pooled = col1 / n
         se = math.sqrt(pooled * (1 - pooled) * (1 / row1 + 1 / (c + d))) if 0 < pooled < 1 else 0
         if se == 0:
-            return None
+            return 1.0
         z = abs(p1 - p2) / se
         return math.erfc(z / math.sqrt(2))
     denom = math.comb(n, col1)
@@ -180,12 +241,14 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
     """
     diagnostics: list[str] = []
     clean: list[tuple[float, float, float, float]] = []
+    observed_n = 0
     for a, b, c, d in strata:
         if min(a, b, c, d) < 0:
             raise ValueError("stratum counts must be non-negative")
         if a + b + c + d == 0:
             diagnostics.append("empty stratum skipped")
             continue
+        observed_n += a + b + c + d
         if 0 in (a, b, c, d):
             diagnostics.append("zero cell in stratum: 0.5 correction applied")
             clean.append((a + 0.5, b + 0.5, c + 0.5, d + 0.5))
@@ -206,10 +269,8 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
     observed = 0.0
     expected = 0.0
     hypergeometric_var = 0.0
-    total_n = 0.0
     for aa, bb, cc, dd in clean:
         n = aa + bb + cc + dd
-        total_n += n
         r = aa * dd / n
         s = bb * cc / n
         rs.append(r)
@@ -250,7 +311,7 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
         "ci_high": ci_high,
         "p_value": p_value,
         "n_strata": len(clean),
-        "n": int(total_n),
+        "n": int(observed_n),
         "diagnostics": diagnostics,
     }
 

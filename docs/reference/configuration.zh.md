@@ -50,13 +50,14 @@ export BACMAP_CONFIG="$PWD/config.toml"
 | `BACMAP_NOTIFY_ALLOWED_HOSTS` | — | 额外允许的回调主机（loopback 始终允许） |
 | `BACMAP_MCP_TOKEN` | — | MCP HTTP 的 bearer token |
 | `BACMAP_WEB_TOKEN` | — | Web/API 的 bearer token |
-| `BACMAP_WEB_AUTH` | `bearer` | `bearer`、`cookie`、`personal`（访问密钥）或 `accounts`（本地账号 + admin/analyst/user 角色） |
+| `BACMAP_WEB_AUTH` | `bearer` | `bearer`、`cookie`、`personal`（访问密钥）或 `accounts`（本地账号 + admin/researcher/analyst/user 角色） |
 | `BACMAP_WEB_SECRET` | 由 token 派生 | 旧 cookie 模式的 HMAC 密钥（accounts 模式使用服务端随机会话） |
 | `BACMAP_WEB_COOKIE_SECURE` | 关 | `1` 给 cookie 加上 `Secure` |
 | `BACMAP_WEB_ALLOWED_HOSTS` | — | Web 控制台额外接受的 `Host` 名（逗号分隔；反向代理/局域网域名）；回环名与绑定地址始终放行；`*` 仅在启用 Web 鉴权时关闭校验 |
 | `BACMAP_LANG` | — | CLI 显示语言覆盖（`en`/`zh`）；优先于 `[ui].language` |
 | `BACMAP_TOOL_SELECTION` | — | 显式 `tool_selection.yaml` 覆盖层路径（§13） |
 | `BACMAP_DB_SELECTION` | — | 旧版 gspec-only 覆盖层路径（加载时翻译为 `tool_selection.yaml`） |
+| `BACMAP_LITERATURE_ONLINE` | 关 | 可选 DOI/PMID 元数据查询（Crossref/PubMed/Europe PMC）；出网仅标识符（D0/D1）；默认关闭 |
 | `BACMAP_RESEARCH_PROFILE` | `research` | Research Workbench 默认治理 Profile（`open-test`/`research`/`publication`） |
 | `BACMAP_DEBUG` | 关 | **仅开发**：显式覆盖 `[debug].enabled`；`1` 开启，`0` 关闭。关闭 Web 鉴权/CSRF、计划确认、任务审批、门、MCP Profile 限制、Research Claim/发表门与沙箱回退。默认仍阻止 D3/D4→cloud；仅与 `BACMAP_DEBUG_ALLOW_CLOUD_D4=1` 同开时才允许 cloud 配置到 D4。 |
 | `BACMAP_DEBUG_ALLOW_CLOUD_D4` | 关 | **危险调试开关**：仅在 `BACMAP_DEBUG` 开启时生效；同时允许 `agent.llm` 与 MCP `cloud` Profile 的 D4；`local-trusted` 不受影响。默认关闭，仅环境变量（不写入 config.toml）。数据发出后不可撤回。 |

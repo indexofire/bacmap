@@ -214,11 +214,17 @@ def _eggnog_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _attach_eggnog(features: list[dict[str, Any]], rows: list[dict[str, Any]]) -> None:
     by_query = {row.get("query", ""): row for row in rows if row.get("query")}
     for feature in features:
-        keys = {
-            feature.get("locus_tag", ""),
-            feature.get("gene", ""),
-            feature.get("locus_tag", "").split("_")[0],
-        }
+        # Ordered priority: exact locus tag first, then gene symbol. Never use
+        # a truncated prefix (it can attach an unrelated eggNOG row) and never
+        # iterate an unordered set (hash randomization made this nondeterministic).
+        keys: list[str] = []
+        for field in ("locus_tag", "gene"):
+            raw = feature.get(field, "")
+            if not isinstance(raw, str):
+                continue
+            key = raw.strip()
+            if key and key not in keys:
+                keys.append(key)
         match = next((by_query[key] for key in keys if key in by_query), None)
         if match is None:
             continue

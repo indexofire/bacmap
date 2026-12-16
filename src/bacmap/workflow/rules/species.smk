@@ -55,7 +55,7 @@ rule species_identify:
         ),
         ncbi = _NCBI_ARG
     shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "{params.python} {params.py_script} "
-        "--contigs {input.contigs} --out {output.result} --mode {params.mode} "
-        "--mode-max {params.mode_max} {params.escalation} {params.db} {params.ncbi}"
+        "mkdir -p $(dirname {output.result:q}) && "
+        "{params.python:q} {params.py_script:q} "
+        "--contigs {input.contigs:q} --out {output.result:q} --mode {params.mode:q} "
+        "--mode-max {params.mode_max:q} {params.escalation} {params.db} {params.ncbi}"

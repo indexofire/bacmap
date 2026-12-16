@@ -49,7 +49,10 @@ from pathlib import Path
 from typing import Any
 
 # 由 DEC 专用步骤承担的库（避免重复执行）：eco_dec 走 run_dec_typing.py。
-_HANDLED_ELSEWHERE = frozenset({"eco_dec"})
+from bacmap.core.analysis.database_panels import PANEL_DATABASES
+
+# eco_dec 走 DEC 专用步骤；通用毒力/耐药/质粒面板走 panel_screens.smk。
+_HANDLED_ELSEWHERE = frozenset({"eco_dec", *PANEL_DATABASES})
 
 _NO_SCHEME_CODES = frozenset({"TYPING_NO_SCHEME"})
 
@@ -291,6 +294,18 @@ def _cluster_result(document: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_error(exc: BaseException, timeout: int) -> str:
+    """Render a subprocess timeout/OSError into a bounded diagnostic string."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        captured = exc.stderr or exc.stdout or ""
+        if isinstance(captured, bytes):
+            captured = captured.decode("utf-8", errors="replace")
+        message = f"timeout after {timeout}s"
+        tail = str(captured).strip()[-500:]
+        return f"{message}: {tail}" if tail else message
+    return f"{type(exc).__name__}: {exc}"[-500:]
+
+
 def _screen_and_type(
     gspec: str,
     contigs: Path,
@@ -308,12 +323,16 @@ def _screen_and_type(
 
     if kind == "cluster":
         screen_json = workdir / f"{db}_screen.json"
-        sp = subprocess.run(
-            [*common, "--format", "json", "-o", str(screen_json)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        try:
+            sp = subprocess.run(
+                [*common, "--format", "json", "-o", str(screen_json)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {"kind": "cluster", "status": "failed", "stage": "screen",
+                    "error": _run_error(exc, timeout)}
         if sp.returncode != 0 or not screen_json.is_file():
             code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
             if code == "DATABASE_NOT_FOUND":
@@ -336,12 +355,16 @@ def _screen_and_type(
     # （FILE/%IDENTITY/%COVERAGE），故从 JSON 派生 TSV 到临时文件喂给它，
     # 用完即删——结果目录不再残留机器难读的 TSV 中间产物。
     screen_json = workdir / f"{db}_screen.json"
-    sp = subprocess.run(
-        [*common, "--format", "json", "-o", str(screen_json)],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        sp = subprocess.run(
+            [*common, "--format", "json", "-o", str(screen_json)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"kind": "gene", "status": "failed", "stage": "screen",
+                "error": _run_error(exc, timeout)}
     if sp.returncode != 0 or not screen_json.is_file():
         code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
         if code == "DATABASE_NOT_FOUND":
@@ -356,64 +379,70 @@ def _screen_and_type(
     typing_cmd = [gspec, "typing", str(screen), "--format", "json"]
     if datadir:
         typing_cmd += ["--datadir", datadir]
-    tp = subprocess.run(
-        typing_cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    screen.unlink(missing_ok=True)  # 派生表格用完即删（结果目录只留 JSON）
-    payload: dict[str, Any] = {}
-    if tp.stdout.strip():
+    try:
         try:
-            raw = json.loads(tp.stdout)
-        except ValueError:
-            raw = None
-        if isinstance(raw, dict):
-            payload = raw
-    # gspec 0.5.4 的 `typing` 在无 scheme 时把 error JSON 放到 stderr（stdout 为空、
-    # 退出码非 0）——必须先识别错误码再判失败，否则 TYPING_NO_SCHEME 会被误记成 failed。
-    if payload.get("schema") == "gspec.error/1":
-        err: tuple[str, str] | None = (
-            str(payload.get("code", "")),
-            str(payload.get("message", "")),
-        )
-    else:
-        err = _gspec_error(tp.stderr)
-    if err is not None:
-        code, message = err
-        if code in _NO_SCHEME_CODES:
-            status = "no_scheme"
-        elif code == "DATABASE_NOT_FOUND":
-            status = "unavailable"
+            tp = subprocess.run(
+                typing_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {"kind": "gene", "status": "failed", "stage": "typing",
+                    "error": _run_error(exc, timeout)}
+        payload: dict[str, Any] = {}
+        if tp.stdout.strip():
+            try:
+                raw = json.loads(tp.stdout)
+            except ValueError:
+                raw = None
+            if isinstance(raw, dict):
+                payload = raw
+        # gspec 0.5.4 的 `typing` 在无 scheme 时把 error JSON 放到 stderr（stdout 为空、
+        # 退出码非 0）——必须先识别错误码再判失败，否则 TYPING_NO_SCHEME 会被误记成 failed。
+        if payload.get("schema") == "gspec.error/1":
+            err: tuple[str, str] | None = (
+                str(payload.get("code", "")),
+                str(payload.get("message", "")),
+            )
         else:
-            status = "failed"
-        out: dict[str, Any] = {"kind": "gene", "status": status, "error": message or code}
-        if status == "failed":
-            out["stage"] = "typing"
-        if status == "no_scheme":
-            # 库可筛查（screen 已成功）、仅无表型 scheme —— 基因命中仍然有效
-            # （如 vpa_vf 的 tdh/trh/tlh 存在性判定只依赖 screen）。
-            out["genes"] = _screen_tsv_genes(screen_json)
-        return out
-    if tp.returncode != 0:
-        return {"kind": "gene", "status": "failed", "stage": "typing",
-                "error": (tp.stderr or "")[-500:]}
-    if not payload:
-        return {"kind": "gene", "status": "failed", "stage": "typing",
-                "error": "non-JSON output"}
-    schemes = _phenotypes(payload)
-    if not schemes:
-        return {"kind": "gene", "status": "failed", "stage": "typing",
-                "error": "no phenotypes in typing result"}
-    return {
-        "kind": "gene",
-        "status": "ran",
-        "schemes": schemes,
-        "confidence": _first_confidence(payload),
-        "genes": _first_genes(payload),
-        "raw": payload,
-    }
+            err = _gspec_error(tp.stderr)
+        if err is not None:
+            code, message = err
+            if code in _NO_SCHEME_CODES:
+                status = "no_scheme"
+            elif code == "DATABASE_NOT_FOUND":
+                status = "unavailable"
+            else:
+                status = "failed"
+            out: dict[str, Any] = {"kind": "gene", "status": status, "error": message or code}
+            if status == "failed":
+                out["stage"] = "typing"
+            if status == "no_scheme":
+                # 库可筛查（screen 已成功）、仅无表型 scheme —— 基因命中仍然有效
+                # （如 vpa_vf 的 tdh/trh/tlh 存在性判定只依赖 screen）。
+                out["genes"] = _screen_tsv_genes(screen_json)
+            return out
+        if tp.returncode != 0:
+            return {"kind": "gene", "status": "failed", "stage": "typing",
+                    "error": (tp.stderr or "")[-500:]}
+        if not payload:
+            return {"kind": "gene", "status": "failed", "stage": "typing",
+                    "error": "non-JSON output"}
+        schemes = _phenotypes(payload)
+        if not schemes:
+            return {"kind": "gene", "status": "failed", "stage": "typing",
+                    "error": "no phenotypes in typing result"}
+        return {
+            "kind": "gene",
+            "status": "ran",
+            "schemes": schemes,
+            "confidence": _first_confidence(payload),
+            "genes": _first_genes(payload),
+            "raw": payload,
+        }
+    finally:
+        screen.unlink(missing_ok=True)  # 派生表格用完即删（结果目录只留 JSON）
 
 
 def run(

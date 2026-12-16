@@ -19,6 +19,7 @@ def _run(
     gspec_typing: dict | None = None,
     annotation: dict | None = None,
     vfdb_genes: list[str] | None = None,
+    panels: dict[str, list[str]] | None = None,
     sistr: dict | None = None,
     contig_stats: list[tuple[str, int, float]] | None = None,
 ) -> dict:
@@ -70,6 +71,27 @@ def _run(
     if sistr is not None:
         sistr_path = str(tmp_path / "sistr.json")
         Path(sistr_path).write_text(json.dumps(sistr), encoding="utf-8")
+    panel_attrs: dict[str, str] = {}
+    for db, genes in (panels or {}).items():
+        panel_path = tmp_path / f"panel_{db}.json"
+        panel_path.write_text(
+            json.dumps(
+                {
+                    "schema": "gspec.screen/1",
+                    "files": [
+                        {
+                            "file": str(tmp_path / "S1.fasta"),
+                            "hits": [
+                                {"gene": g, "database": db, "product": g}
+                                for g in genes
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        panel_attrs[f"panel_{db}"] = str(panel_path)
     attrs = {
         "qc_json": missing,
         "assembly_stats": missing,
@@ -85,6 +107,7 @@ def _run(
         "gspec_typing": gspec_path,
         "annotation": str(ann_path),
         "species_id": str(sid),
+        **panel_attrs,
     }
     for key in omit or ():
         attrs.pop(key, None)
@@ -326,3 +349,16 @@ def test_annotation_summary_included(tmp_path):
     assert step["bakta"]["rrna"] == 3
     assert step["eggnog"]["cog_category_counts"] == {"J": 10}
     assert [g["gene"] for g in step["top_genes"]] == ["gyrA", "S1_0003"]
+
+
+def test_panel_databases_feed_amr_and_panels(tmp_path):
+    summary = _run(
+        tmp_path,
+        {"species": "Salmonella"},
+        panels={"resfinder": ["blaCTX-M-15"], "victors": ["vgrG"]},
+    )
+    panels = summary["steps"]["panels"]["databases"]
+    assert panels["resfinder"]["count"] == 1
+    assert panels["victors"]["hits"][0]["GENE"] == "vgrG"
+    assert summary["steps"]["amr"]["databases"]["resfinder"][0]["GENE"] == "blaCTX-M-15"
+    assert summary["steps"]["amr"]["victors"][0]["GENE"] == "vgrG"

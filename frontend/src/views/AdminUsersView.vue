@@ -6,6 +6,7 @@ import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { sortRows } from '../lib/sortRows'
+import { useAuth } from '../composables/useAuth'
 import type { UserRow } from '../types'
 
 type SortKey = 'username' | 'role' | 'disabled' | 'created_at' | 'updated_at'
@@ -13,14 +14,10 @@ const { sort, order, changeSort } = useTableSort<SortKey>('bacmap-users-sort', '
 const rows = ref<UserRow[]>([])
 
 const orderedRows = computed(() =>
-  sortRows(
-    rows.value as unknown as Record<string, unknown>[],
-    sort.value,
-    order.value,
-    'user_id',
-  ) as unknown as UserRow[],
+  sortRows(rows.value, sort.value, order.value, 'user_id'),
 )
-const authMode = ref('')
+const { auth } = useAuth()
+const authMode = computed(() => auth.value?.mode ?? '')
 
 const AUTH_MODE_LABELS: Record<string, string> = {
   disabled: '未启用（本机免登录）',
@@ -47,11 +44,6 @@ const newToken = ref('')
 async function load() {
   loading.value = true
   error.value = ''
-  try {
-    authMode.value = (await api.authStatus()).mode
-  } catch {
-    authMode.value = ''
-  }
   try {
     rows.value = await api.listUsers()
   } catch (err) {
@@ -210,6 +202,7 @@ onMounted(() => void load())
             <select id="new-role" v-model="role" class="input">
               <option value="user">user（提交/查看自己）</option>
               <option value="analyst">analyst（分析/确认/审核）</option>
+              <option value="researcher">researcher（审核 + 研究热点/挖掘）</option>
               <option value="admin">admin（全部）</option>
             </select>
           </div>
@@ -256,6 +249,7 @@ onMounted(() => void load())
                 >
                   <option value="user">user</option>
                   <option value="analyst">analyst</option>
+                  <option value="researcher">researcher</option>
                   <option value="admin">admin</option>
                 </select>
               </td>
@@ -282,7 +276,7 @@ onMounted(() => void load())
           </tbody>
         </table>
       </div>
-      <EmptyState v-else title="还没有用户" hint="用上方表单创建，或在本机执行 bacmap user create <用户名> --role admin；角色决定权限（admin / analyst / user）。" icon="shield" />
+      <EmptyState v-else title="还没有用户" hint="用上方表单创建，或在本机执行 bacmap user create <用户名> --role admin；角色决定权限（admin / researcher / analyst / user）。" icon="shield" />
     </section>
 
     <section v-if="selected" class="card card--pad" style="margin-top: 16px">

@@ -8,10 +8,11 @@ import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
+import { useAuth } from '../composables/useAuth'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { displaySpecies } from '../lib/format'
 import { requireSucceeded, waitForTask } from '../lib/tasks'
-import type { AuthStatus, IsolateRow } from '../types'
+import type { IsolateRow } from '../types'
 
 const router = useRouter()
 const route = useRoute()
@@ -37,7 +38,6 @@ const query = ref('')
 const offset = ref(0)
 const limit = ref(50)
 const total = ref(0)
-const auth = ref<AuthStatus | null>(null)
 const newIsolate = ref({
   isolate_id: '',
   specimen_id: '',
@@ -123,16 +123,13 @@ function changeLimit(value: number) {
   void load()
 }
 
-const canWrite = computed(() => {
-  const value = auth.value
-  if (!value || !value.enabled) return true
-  if (value.mode === 'accounts' || value.mode === 'personal') {
-    return value.role === 'admin' || value.role === 'analyst'
-  }
-  return true
-})
+const { auth, hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('record.write'))
 const canPropose = computed(
-  () => auth.value?.mode === 'accounts' && auth.value.role === 'user',
+  () =>
+    auth.value?.mode === 'accounts' &&
+    auth.value.role === 'user' &&
+    hasPermission('import.submit'),
 )
 const canEdit = computed(() => canWrite.value || canPropose.value)
 
@@ -209,14 +206,9 @@ function formatDate(value?: string): string {
   return Number.isNaN(date.getTime()) ? value.slice(0, 10) : date.toLocaleDateString('zh-CN')
 }
 
-onMounted(async () => {
+onMounted(() => {
   setCrumbs()
-  try {
-    auth.value = await api.authStatus()
-  } catch {
-    // 旧服务端没有 auth/status 时按可信部署处理。
-  }
-  await load()
+  void load()
 })
 onBeforeUnmount(() => {
   if (timer) clearTimeout(timer)

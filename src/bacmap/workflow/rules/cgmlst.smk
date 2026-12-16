@@ -8,13 +8,17 @@ import sys
 # cgMLST schemes come from TOOL_SELECTION.effective_gmlst (registry default
 # plus the user's tool_selection.yaml overlay).  Classical-MLST schemes in
 # typing_amr.smk are a different mode (mlst vs cgmlst/wgmlst).
-# cgMLST cohort rules are added in todo 11 (gated by config.cgmlst.run_cgmlst_cohort).
+# cgMLST cohort rules are always defined; config.cgmlst.run_cgmlst_cohort gates
+# whether the default `rule all` includes cohort summaries (explicit
+# `run_analysis.py --cgmlst-cohort` targets still work with default config).
 
 from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species  # noqa: E402
 
 _TABLES = get_workflow_tables()
 
-GMLST_BIN = "gmlst"
+_CGMLST_TYPING_SCRIPT = str(
+    PROJECT_ROOT / "workflows/bacmap/scripts/run_gmlst_typing.py"
+)
 
 
 def _cgmlst_scheme(sample):
@@ -40,8 +44,6 @@ def _cgmlst_scheme(sample):
 # samples parallelized via --max-workers with 1 alignment thread each),
 # then a cheap split rule restores the per-sample cgmlst.tsv interface.
 # ─────────────────────────────────────────────────────────────────
-import os as _os
-
 _CGMLST_SAMPLE_SCHEME: dict[str, str] = {
     _sample: _cgmlst_scheme(_sample) for _sample in SAMPLES
 }
@@ -57,8 +59,6 @@ _CGMLST_MAX_WORKERS = int(_CGMLST_CFG.get("batch_max_workers", 8))
 # cost (candidates are ranked by the representative prefilter).
 _CGMLST_CANDIDATE_CAP = int(_CGMLST_CFG.get("candidate_max_alleles", 100))
 
-_CGMLST_BATCH_TMP = str(WORKDIR) + "/cgmlst/.tmp"
-
 
 rule typing_cgmlst_batch:
     """Run gmlst once for every sample sharing a cgMLST/wgMLST scheme."""
@@ -70,6 +70,8 @@ rule typing_cgmlst_batch:
     output:
         combined=str(WORKDIR) + "/cgmlst/.batch/{scheme}/cgmlst_combined.json",
     params:
+        py_script=_CGMLST_TYPING_SCRIPT,
+        python=sys.executable,
         sample_list=lambda wc: " ".join(
             _CGMLST_SCHEME_SAMPLES.get(wc.scheme, [])
         ),
@@ -78,51 +80,11 @@ rule typing_cgmlst_batch:
     resources: mem_mb=_mem_mb("cgmlst_mb")
     wildcard_constraints:
         scheme="[^/]+"
-    run:
-        # v1.10.26：结果统一为 JSON（gmlst-typing-v1 envelope）；失败时写同构
-        # 占位 JSON（status=FAILED），由拆分规则还原为逐样本文件。
-        import json as _json
-        import os as _os
-        import subprocess as _subprocess
-
-        _os.makedirs(_os.path.dirname(str(output.combined)), exist_ok=True)
-        _os.makedirs(_CGMLST_BATCH_TMP, exist_ok=True)
-        _env = dict(_os.environ)
-        _env["GMLST_TMPDIR"] = _CGMLST_BATCH_TMP
-        if params.candidate_cap > 0:
-            _env["GMLST_CGMLST_CANDIDATE_MAX_ALLELES"] = str(params.candidate_cap)
-        _samples = list(params.sample_list.split())
-        _cmd = [
-            GMLST_BIN, "typing", "cgmlst", "-s", str(wildcards.scheme),
-            "--format", "json", "-t", "1", "--max-workers", str(threads),
-            "-o", str(output.combined),
-        ] + [str(_p) for _p in input]
-        try:
-            _ok = (
-                _subprocess.run(
-                    _cmd, env=_env, check=False,
-                    stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL,
-                ).returncode
-                == 0
-            )
-        except OSError:
-            _ok = False
-        if not _ok:
-            _data = [
-                {
-                    "sample_id": _s,
-                    "scheme": str(wildcards.scheme),
-                    "st": None,
-                    "status": "FAILED",
-                }
-                for _s in _samples
-            ]
-            output.combined.write_text(
-                _json.dumps(
-                    {"schema_version": "gmlst-typing-v1", "data": _data}
-                ),
-                encoding="utf-8",
-            )
+    shell:
+        "{params.python:q} {params.py_script:q} --mode cgmlst_batch "
+        "--output {output.combined:q} --scheme {wildcards.scheme:q} "
+        "--samples {params.sample_list:q} --max-workers {threads} "
+        "--candidate-cap {params.candidate_cap} {input.contigs:q}"
 
 
 def _cgmlst_combined_input(wc):
@@ -152,26 +114,28 @@ rule typing_cgmlst:
         _scheme = _CGMLST_SAMPLE_SCHEME.get(str(wildcards.sample), "")
         _os.makedirs(_os.path.dirname(str(output)), exist_ok=True)
 
-        def _stub(status: str, scheme: str) -> dict:
-            return {
-                "schema_version": "gmlst-typing-v1",
-                "data": [
-                    {
-                        "sample_id": str(wildcards.sample),
-                        "scheme": scheme,
-                        "st": None,
-                        "status": status,
-                    }
-                ],
+        def _stub(status: str, scheme: str, stage: str = "", error: str = "") -> dict:
+            row = {
+                "sample_id": str(wildcards.sample),
+                "scheme": scheme,
+                "st": None,
+                "status": status,
             }
+            if stage:
+                row["stage"] = stage
+            if error:
+                row["error"] = error
+            return {"schema_version": "gmlst-typing-v1", "data": [row]}
 
         if not _scheme:
             payload = _stub("NO_SCHEME", "-")
         else:
+            combined: dict = {}
+            parse_error = ""
             try:
                 combined = _json.loads(open(str(input[0]), encoding="utf-8").read())
-            except (OSError, ValueError):
-                combined = {}
+            except (OSError, ValueError) as exc:
+                parse_error = f"{type(exc).__name__}: {exc}"
             _rows = [
                 _row
                 for _row in (combined.get("data") or [])
@@ -186,24 +150,32 @@ rule typing_cgmlst:
                     "data": _rows,
                 }
                 if _rows
-                else _stub("FAILED", _scheme)
+                else _stub(
+                    "FAILED",
+                    _scheme,
+                    stage="typing",
+                    error=parse_error or f"no result row for sample in {input[0]}",
+                )
             )
         with open(str(output), "w", encoding="utf-8") as _fh:
             _json.dump(payload, _fh, ensure_ascii=False)
 
 
 # ─────────────────────────────────────────────────────────────────
-# Cohort rules (todo 11) — opt-in via config.cgmlst.run_cgmlst_cohort.
+# Cohort rules (todo 11) — default `rule all` stays opt-in via
+# config.cgmlst.run_cgmlst_cohort.  Rules are defined unconditionally so
+# explicit cohort targets (e.g. run_analysis.py --cgmlst-cohort) work even
+# with the shipped default config.
 # Mirrors the snp.smk cohort structure (per-species-group profiles -> matrix
 # -> tree -> summary) but for cgMLST allele distances. Outputs land under
 # results/cgmlst/{group}/. The SNP cohort (snp.smk) is untouched; groups
 # derive from pathogens.yaml (same source as snp.smk, no cross-import).
 # ─────────────────────────────────────────────────────────────────
-import os as _cgmlst_os
 
 # Species grouping keyed on the cgMLST scheme rather than a reference
 # genome; scheme from the registry's cgmlst_species_groups().
 _CGMLST_SPECIES_GROUPS = _TABLES.cgmlst_species_groups
+
 
 # Derive per-group sample lists. A group needs >=2 samples to justify joint
 # analysis — mirrors the snp.smk:32-39 _GROUP_SAMPLES guard (single-sample
@@ -215,7 +187,9 @@ def _group_effective_scheme(samples: list[str]) -> str:
         _plan = TOOL_SELECTION.effective_gmlst(
             resolve_species(SAMPLES_DF.loc[_sample, "species"]), sample=_sample
         )
-        schemes.add(_plan.schemes.get("cgmlst") or _plan.schemes.get("wgmlst") or "")
+        schemes.add(
+            _plan.schemes.get("cgmlst") or _plan.schemes.get("wgmlst") or ""
+        )
     return schemes.pop() if len(schemes) == 1 else ""
 
 
@@ -223,7 +197,9 @@ _CGMLST_GROUP_SAMPLES: dict[str, list[str]] = {}
 _CGMLST_GROUP_SCHEMES: dict[str, str] = {}
 for _grp, _info in _CGMLST_SPECIES_GROUPS.items():
     _samps = [
-        s for s in SAMPLES if resolve_species(SAMPLES_DF.loc[s, "species"]) in _info["species"]
+        s
+        for s in SAMPLES
+        if resolve_species(SAMPLES_DF.loc[s, "species"]) in _info["species"]
     ]
     if len(_samps) < 2:
         continue
@@ -235,10 +211,10 @@ for _grp, _info in _CGMLST_SPECIES_GROUPS.items():
     _CGMLST_GROUP_SAMPLES[_grp] = _samps
     _CGMLST_GROUP_SCHEMES[_grp] = _scheme
 
-# Cohort is opt-in. With the flag off (default) _CGMLST_ACTIVE_GROUPS is empty
-# AND the rule definitions below are skipped, so cohort targets are absent
-# from the DAG entirely (snakemake --rule cgmlst_summary reports the rule as
-# unknown). When the flag is on, active groups feed rule all (see Snakefile).
+# Cohort activation for `rule all` is opt-in. With the flag off (default)
+# _CGMLST_ACTIVE_GROUPS is empty, so cohort targets are absent from rule all;
+# the rules below remain defined for explicit target requests. When the flag
+# is on, active groups feed rule all (see Snakefile).
 _RUN_CGMLST_COHORT = bool(
     config.get("cgmlst", {}).get("run_cgmlst_cohort", False)
 )
@@ -247,127 +223,127 @@ _CGMLST_ACTIVE_GROUPS = (
 )
 
 
-if _RUN_CGMLST_COHORT:
+# ───────────────────────────────────────────────────────────
+# Per-group merged allele profiles (derived intermediate).
+# Authoritative per-sample results are JSON (typing/cgmlst.json);
+# `gmlst visual matrix/mst` still take a profile TSV, so this rule
+# derives a merged TSV for the external visualizer. Failed/NO_SCHEME
+# stubs are excluded and recorded in the sidecar meta JSON; non-exact
+# calls are written as "-" (missing) — they carry no distance information.
+# ───────────────────────────────────────────────────────────
+rule cgmlst_cohort_profiles:
+    input:
+        lambda wc: expand(
+            str(WORKDIR) + "/{sample}/typing/cgmlst.json",
+            sample=_CGMLST_GROUP_SAMPLES.get(wc.group, []),
+        )
+    output:
+        profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv",
+        meta=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.meta.json",
+    params:
+        samples=lambda wc: _CGMLST_GROUP_SAMPLES.get(wc.group, []),
+        scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
+        group="{group}"
+    run:
+        import json as _json
+        import sys as _sys
+        from pathlib import Path as _Path
+        from bacmap.workflow.cgmlst_profiles import build_cgmlst_profiles
 
-    # ───────────────────────────────────────────────────────────
-    # Per-group merged allele profiles (derived intermediate).
-    # Authoritative per-sample results are JSON (typing/cgmlst.json);
-    # `gmlst visual matrix/mst` still take a profile TSV, so this rule
-    # derives a merged TSV for the external visualizer. Non-exact calls
-    # are written as "-" (missing) — they carry no distance information.
-    # ───────────────────────────────────────────────────────────
-    rule cgmlst_cohort_profiles:
-        input:
-            lambda wc: expand(
-                str(WORKDIR) + "/{sample}/typing/cgmlst.json",
-                sample=_CGMLST_GROUP_SAMPLES.get(wc.group, []),
+        _samples = list(params.samples)
+        _entries = [
+            (str(_sample), _Path(str(_path)))
+            for _sample, _path in zip(_samples, input, strict=True)
+        ]
+        _tsv, _meta = build_cgmlst_profiles(_entries)
+        _out_profiles = _Path(str(output.profiles))
+        _out_profiles.parent.mkdir(parents=True, exist_ok=True)
+        _out_profiles.write_text(_tsv, encoding="utf-8")
+        _Path(str(output.meta)).write_text(
+            _json.dumps(_meta, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if _meta["n_failed_samples"]:
+            _failed_ids = ", ".join(
+                f"{item['sample_id']}({item['status']})"
+                for item in _meta["failed_samples"]
             )
-        output:
-            str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
-        params:
-            samples=lambda wc: _CGMLST_GROUP_SAMPLES.get(wc.group, []),
-            scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
-            group="{group}"
-        run:
-            from bacmap.core.utils import parse_cgmlst_profiles
-
-            _cgmlst_os.makedirs(
-                _cgmlst_os.path.dirname(str(output)), exist_ok=True
+            print(
+                f"WARNING: cgMLST cohort group {params.group} excluded "
+                f"{_meta['n_failed_samples']} failed sample(s): {_failed_ids}",
+                file=_sys.stderr,
             )
-            profiles = []
-            for _path in input:
-                try:
-                    profiles.extend(
-                        parse_cgmlst_profiles(open(str(_path)).read())
-                    )
-                except (OSError, ValueError):
-                    continue
-            loci = list(profiles[0].alleles) if profiles else []
-            with open(str(output), "w") as _fh:
-                _fh.write("\t".join(["File", "Scheme", "ST", *loci]) + "\n")
-                for _p in profiles:
-                    _cells = [
-                        str(_p.alleles.get(_locus))
-                        if isinstance(_p.alleles.get(_locus), int)
-                        else "-"
-                        for _locus in loci
-                    ]
-                    _fh.write(
-                        "\t".join(
-                            [
-                                _p.sample_id or "",
-                                _p.scheme,
-                                _p.st_raw or "-",
-                                *_cells,
-                            ]
-                        )
-                        + "\n"
-                    )
 
-    # ───────────────────────────────────────────────────────────
-    # Per-group Hamming distance matrix (JSON)
-    # ───────────────────────────────────────────────────────────
-    rule cgmlst_distance_matrix:
-        input:
-            profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
-        output:
-            matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json"
-        shell:
-            "mkdir -p $(dirname {output.matrix}) && "
-            "gmlst visual matrix --input {input.profiles} "
-            "--output {output.matrix} --format json"
 
-    # ───────────────────────────────────────────────────────────
-    # Per-group tree (Newick) from the distance matrix. Default method is
-    # "mst" (GrapeTree-style minimum spanning tree via scipy); "nj" available
-    # via the --method param if a neighbour-joining layout is preferred.
-    # ───────────────────────────────────────────────────────────
-    rule cgmlst_mst:
-        input:
-            profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
-        output:
-            tree=str(WORKDIR) + "/cgmlst/{group}/core.treefile",
-            payload=str(WORKDIR) + "/cgmlst/{group}/mst_payload.json"
-        params:
-            newick_script=str(
-                PROJECT_ROOT
-                / "workflows/bacmap/scripts/mst_to_newick.py"
-            ),
-            python=sys.executable
-        shell:
-            "mkdir -p $(dirname {output.tree}) && "
-            "gmlst visual mst --input {input.profiles} "
-            "--aggregate-profiles "
-            "--output {output.payload} --format json && "
-            "{params.python} {params.newick_script} {output.payload} {output.tree}"
+# ───────────────────────────────────────────────────────────
+# Per-group Hamming distance matrix (JSON)
+# ───────────────────────────────────────────────────────────
+rule cgmlst_distance_matrix:
+    input:
+        profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
+    output:
+        matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json"
+    shell:
+        "mkdir -p $(dirname {output.matrix:q}) && "
+        "gmlst visual matrix --input {input.profiles:q} "
+        "--output {output.matrix:q} --format json"
 
-    # ───────────────────────────────────────────────────────────
-    # Per-group cgMLST summary JSON (mirrors snp.smk snp_summary rule).
-    # Bundles tree + allele distances + scheme/loci stats + the group's
-    # configured thresholds into the single artifact consumed by the cohort
-    # ingest (todo 13) and the cohort report (todo 14).
-    # ───────────────────────────────────────────────────────────
-    rule cgmlst_summary:
-        input:
-            tree=str(WORKDIR) + "/cgmlst/{group}/core.treefile",
-            matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json",
-            profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
-        output:
-            summary=str(WORKDIR) + "/cgmlst/{group}/cgmlst_summary.json"
-        params:
-            script=str(
-                PROJECT_ROOT
-                / "workflows/bacmap/scripts/generate_cgmlst_summary.py"
-            ),
-            python=sys.executable,
-            group="{group}",
-            organism=lambda wc: _CGMLST_SPECIES_GROUPS[wc.group]["organism"],
-            scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
-            config_file=str(
-                PROJECT_ROOT / "workflows/bacmap/config/config.yaml"
-            )
-        shell:
-            "{params.python} {params.script} "
-            "{input.tree} {input.matrix} {input.profiles} {output.summary} "
-            "--group {params.group} --organism \"{params.organism}\" "
-            "--scheme {params.scheme} --config-file {params.config_file}"
+
+# ───────────────────────────────────────────────────────────
+# Per-group tree (Newick) from the distance matrix. Default method is
+# "mst" (GrapeTree-style minimum spanning tree via scipy); "nj" available
+# via the --method param if a neighbour-joining layout is preferred.
+# ───────────────────────────────────────────────────────────
+rule cgmlst_mst:
+    input:
+        profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
+    output:
+        tree=str(WORKDIR) + "/cgmlst/{group}/core.treefile",
+        payload=str(WORKDIR) + "/cgmlst/{group}/mst_payload.json"
+    params:
+        newick_script=str(
+            PROJECT_ROOT
+            / "workflows/bacmap/scripts/mst_to_newick.py"
+        ),
+        python=sys.executable
+    shell:
+        "mkdir -p $(dirname {output.tree:q}) && "
+        "gmlst visual mst --input {input.profiles:q} "
+        "--aggregate-profiles "
+        "--output {output.payload:q} --format json && "
+        "{params.python:q} {params.newick_script:q} "
+        "{output.payload:q} {output.tree:q}"
+
+
+# ───────────────────────────────────────────────────────────
+# Per-group cgMLST summary JSON (mirrors snp.smk snp_summary rule).
+# Bundles tree + allele distances + scheme/loci stats + the group's
+# configured thresholds into the single artifact consumed by the cohort
+# ingest (todo 13) and the cohort report (todo 14).
+# ───────────────────────────────────────────────────────────
+rule cgmlst_summary:
+    input:
+        tree=str(WORKDIR) + "/cgmlst/{group}/core.treefile",
+        matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json",
+        profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv",
+        meta=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.meta.json",
+    output:
+        summary=str(WORKDIR) + "/cgmlst/{group}/cgmlst_summary.json"
+    params:
+        script=str(
+            PROJECT_ROOT
+            / "workflows/bacmap/scripts/generate_cgmlst_summary.py"
+        ),
+        python=sys.executable,
+        group="{group}",
+        organism=lambda wc: _CGMLST_SPECIES_GROUPS[wc.group]["organism"],
+        scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
+        config_file=str(
+            PROJECT_ROOT / "workflows/bacmap/config/config.yaml"
+        )
+    shell:
+        "{params.python:q} {params.script:q} "
+        "{input.tree:q} {input.matrix:q} {input.profiles:q} "
+        "{output.summary:q} --group {params.group:q} "
+        "--organism {params.organism:q} --scheme {params.scheme:q} "
+        "--config-file {params.config_file:q} --profiles-meta {input.meta:q}"

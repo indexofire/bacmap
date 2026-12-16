@@ -6,26 +6,46 @@ then ask gaxis for a recipe render. No AMR tool is re-run and no analysis is dup
 
 from __future__ import annotations
 
-import asyncio
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from gaxis.client import GaxisClient
 from gaxis.models.recipe import RenderFigureRecipeRequest
-from mcp.server.mcpserver import MCPServer
 
 from bacmap.config import BACMAP_HOME
-from bacmap.interfaces.mcp.profiles import ProfileSpec
-from bacmap.interfaces.mcp.upstream.gaxis import _local_or_private
-from bacmap.tools.spec import DataClass
 
-RANK = {"D1": 1, "D2": 2, "D3": 3, "D4": 4}
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _resolve_run_dir(home: Path, run_id: str) -> Path:
+    """Resolve a run directory strictly under ``<home>/results/runs``."""
+    if not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    runs_root = (home / "results" / "runs").resolve()
+    run_dir = (runs_root / run_id).resolve()
+    if run_dir.parent != runs_root or not run_dir.is_dir():
+        raise FileNotFoundError(f"bacmap run not found: {run_id}")
+    return run_dir
+
+
+def _resolve_under(home: Path, raw: str, *, label: str, must_exist: bool = False) -> Path:
+    """Confine a caller-provided path to the BACMAP_HOME tree."""
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    root = home.resolve()
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise ValueError(f"{label} must be inside BACMAP_HOME")
+    if must_exist and not resolved.is_file():
+        raise FileNotFoundError(f"{label} not found: {raw}")
+    return resolved
 
 
 def _find_tree(run_dir: Path) -> Path | None:
@@ -139,10 +159,9 @@ def _convert_tree(tree: Path, out_dir: Path, metadata: Path | None = None) -> Pa
     return matches[-1]
 
 
-def _export_run(run_id: str, out_dir: Path) -> Path:
-    run_dir = Path(BACMAP_HOME) / "results" / "runs" / run_id
-    if not run_dir.is_dir():
-        raise FileNotFoundError(f"bacmap run not found: {run_dir}")
+def _export_run(run_id: str, out_dir: Path, *, home: Path | None = None) -> Path:
+    root = Path(home).resolve() if home is not None else Path(BACMAP_HOME).resolve()
+    run_dir = _resolve_run_dir(root, run_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     rows: list[tuple[str, str, str]] = []
     for sample_dir in sorted(run_dir.iterdir()):
@@ -168,22 +187,37 @@ def _export_run(run_id: str, out_dir: Path) -> Path:
     return path
 
 
-async def _render(args: dict[str, Any]) -> str:
+async def _render(args: dict[str, Any], home: Path | None = None) -> str:
     token = os.environ.get("BACMAP_GAXIS_TOKEN", "") or os.environ.get("GAXIS_MCP_TOKEN", "")
     url = os.environ.get("BACMAP_GAXIS_URL", "")
     if not token or not url:
         return json.dumps({"error": "BACMAP_GAXIS_URL/TOKEN not configured"})
     run_id = str(args.get("run_id") or "")
-    out_dir = Path(args.get("out_dir") or (Path(BACMAP_HOME) / "results" / "figures" / run_id))
+    root = Path(home).resolve() if home is not None else Path(BACMAP_HOME).resolve()
     try:
-        data_path = _export_run(run_id, out_dir / "export")
+        if args.get("out_dir"):
+            out_dir = _resolve_under(
+                root, str(args["out_dir"]), label="out_dir"
+            )
+        else:
+            out_dir = root / "results" / "figures" / run_id
+        tree_edges = args.get("tree_edges_path")
+        if tree_edges is not None:
+            tree_edges = str(
+                _resolve_under(
+                    root,
+                    str(tree_edges),
+                    label="tree_edges_path",
+                    must_exist=True,
+                )
+            )
+        data_path = _export_run(run_id, out_dir / "export", home=root)
     except (OSError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
-    tree_edges = args.get("tree_edges_path")
     recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
     inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
     if tree_edges is None:
-        run_dir = Path(BACMAP_HOME) / "results" / "runs" / run_id
+        run_dir = _resolve_run_dir(root, run_id)
         tree = _find_tree(run_dir)
         if tree is not None:
             metadata = _export_metadata(run_dir, out_dir / "tree")
@@ -225,45 +259,3 @@ async def _render(args: dict[str, Any]) -> str:
             "out_dir": str(out_dir),
         }
     )
-
-
-def register(server: MCPServer, profile: ProfileSpec) -> list[str]:
-    """Register ``bacmap_chart_amr_summary`` when the profile allows D3 data."""
-    if RANK[profile.max_data_class.name] < RANK[DataClass.D3.name]:
-        return []
-    url = os.environ.get("BACMAP_GAXIS_URL", "")
-    if not url:
-        return []
-    if not _local_or_private(urlparse(url).hostname or ""):
-        return []
-
-    @server.tool(
-        name="bacmap_chart_amr_summary",
-        description=(
-            "[gaxis/D3] Export AMR calls from a bacmap results run and render the gaxis "
-            "AMR summary (network + prevalence, or + tree when tree_edges_path is given). "
-            "tree_annotation: auto|source|st|species|none for the auto-detected cgMLST tree."
-        ),
-    )
-    def bacmap_chart_amr_summary(
-        run_id: str,
-        min_prevalence: float = 0.3,
-        min_support: int = 2,
-        tree_edges_path: str | None = None,
-        tree_annotation: str = "auto",
-        out_dir: str | None = None,
-    ) -> str:
-        return asyncio.run(
-            _render(
-                {
-                    "run_id": run_id,
-                    "min_prevalence": min_prevalence,
-                    "min_support": min_support,
-                    "tree_edges_path": tree_edges_path,
-                    "tree_annotation": tree_annotation,
-                    "out_dir": out_dir,
-                }
-            )
-        )
-
-    return ["bacmap_chart_amr_summary"]

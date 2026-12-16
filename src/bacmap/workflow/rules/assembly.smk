@@ -40,9 +40,9 @@ rule assembly_shovill:
         ram = SHOVILL_RAM,
         depth = SHOVILL_DEPTH
     shell:
-        "mkdir -p {params.outdir} && "
-        "shovill --R1 {input.r1} --R2 {input.r2} "
-        "--outdir {params.outdir} --force "
+        "mkdir -p {params.outdir:q} && "
+        "shovill --R1 {input.r1:q} --R2 {input.r2:q} "
+        "--outdir {params.outdir:q} --force "
         "--minlen {params.minlen} --ram {params.ram} --depth {params.depth} "
         "--cpus {threads}"
 
@@ -54,7 +54,7 @@ rule contigs_finalize:
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
     shell:
-        "mkdir -p $(dirname {output.contigs}) && cp {input.src} {output.contigs}"
+        "mkdir -p $(dirname {output.contigs:q}) && cp {input.src:q} {output.contigs:q}"
 
 
 rule assembly_stats:
@@ -63,4 +63,4 @@ rule assembly_stats:
     output:
         stats = str(WORKDIR) + "/{sample}/assembly/assembly_stats.tsv"
     shell:
-        "seqkit stats -T {input.contigs} > {output.stats}"
+        "seqkit stats -T {input.contigs:q} > {output.stats:q}"

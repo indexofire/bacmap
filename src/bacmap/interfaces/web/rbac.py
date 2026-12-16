@@ -29,7 +29,10 @@ class Permission(StrEnum):
     DATA_DELETE = "data.delete"
     RESEARCH_READ = "research.read"
     RESEARCH_WRITE = "research.write"
+    RESEARCH_HOTSPOT_MANAGE = "research.hotspot_manage"  # 研究热点/查询器（researcher/admin）
+    RESEARCH_MINE = "research.mine"  # 数据挖掘与命中转化（researcher/admin）
     SYSTEM_READ = "system.read"
+    SYSTEM_MANAGE = "system.manage"  # 分析数据库/工具选择等系统配置
     USER_MANAGE = "user.manage"
     THEME_MANAGE = "theme.manage"
 
@@ -49,9 +52,28 @@ _ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.IMPORT_SUBMIT,
             Permission.IMPORT_REVIEW,
             Permission.SPECIMEN_WRITE,
-            Permission.DATA_DELETE,
             Permission.RESEARCH_READ,
             Permission.RESEARCH_WRITE,
+            Permission.SYSTEM_READ,
+        }
+    ),
+    Role.RESEARCHER: frozenset(
+        {
+            Permission.DATA_READ,
+            Permission.DATA_READ_ALL,
+            Permission.DATA_EXPORT,
+            Permission.TASK_SUBMIT,
+            Permission.TASK_CONTROL,
+            Permission.TASK_APPROVE,
+            Permission.PLAN_CONFIRM,
+            Permission.RECORD_WRITE,
+            Permission.IMPORT_SUBMIT,
+            Permission.IMPORT_REVIEW,
+            Permission.SPECIMEN_WRITE,
+            Permission.RESEARCH_READ,
+            Permission.RESEARCH_WRITE,
+            Permission.RESEARCH_HOTSPOT_MANAGE,
+            Permission.RESEARCH_MINE,
             Permission.SYSTEM_READ,
         }
     ),
@@ -111,7 +133,9 @@ def scoped_owner(request: Request) -> str | None:
 
 def can_manage(request: Request) -> bool:
     principal = principal_of(request)
-    return bool(principal and principal.role in (Role.ADMIN, Role.ANALYST))
+    return bool(
+        principal and principal.role in (Role.ADMIN, Role.ANALYST, Role.RESEARCHER)
+    )
 
 
 def actor(request: Request, fallback: str = "web") -> str:
@@ -134,7 +158,7 @@ def can_access_owner(request: Request, owner_user_id: str | None) -> bool:
     principal = principal_of(request)
     if principal is None:
         return True  # 旧令牌模式
-    if principal.role in (Role.ADMIN, Role.ANALYST):
+    if principal.role in (Role.ADMIN, Role.ANALYST, Role.RESEARCHER):
         return True
     return bool(owner_user_id) and owner_user_id == principal.username
 

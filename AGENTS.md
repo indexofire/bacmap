@@ -33,7 +33,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 2629 passed. Deleting tests
+7. **The test baseline must not regress**: currently 3081 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -176,8 +176,46 @@ the commands are, and where the boundaries lie.
    every console list (shared `useTableSort`/`SortableTh`/`sortRows` plus `sort`/`order` on seven
    list endpoints, missing values always last) added 16 tests, baseline 2607 → 2623; the MIST
    theme rewrite (colourful palette, `--chart-*` tokens, no external assets) added 2 contract
-   tests, baseline 2623 → 2625;
-   legitimate adjustments caused by feature removal must be documented in the
+   tests, baseline 2623 → 2625; v1.10.72 species serotyping/toxin databases, configurable
+   virulence/AMR/plasmid panels, the admin database page and background gspec
+   install jobs added 21 tests, baseline 2625 → 2652; v1.10.73 generic research
+   sessions (multi-run/cohort, multi-exposure/outcome, BH) added 5 tests, baseline
+   2652 → 2657; v1.10.73 run usability filtering (task_state/usable + picker)
+   added 1 test, baseline 2657 → 2658; v1.10.74 gside/gmlst database management
+   (status + background install/download) added 3 tests, baseline 2658 → 2661;
+   v1.10.75 researcher role (users migration 10), admin-only data deletion and
+   research hotspots/queryers with incremental matching added 19 tests, baseline
+   2661 → 2680; v1.10.76 hotspot mining overview (distributions/gene enrichment/
+   temporal trend) and hotspot/queryer CLI added 7 tests, baseline 2680 → 2687;
+   v1.10.77 hotspot reports (Markdown + SHA256 + history + API/CLI/UI) added 5
+   tests, baseline 2687 → 2692; v1.10.78 per-user hotspot unread state added 2
+   tests, baseline 2692 → 2694; v1.10.79 hotspot promotion to Study + Cohort
+   + draft AnalysisPlan added 1 test, baseline 2694 → 2695; v1.10.80 draft
+   AnalysisPlan editing (update API/CLI/Study page, frozen immutable) added 3
+   tests, baseline 2695 → 2698; v1.10.81 hotspot report → Claim draft (human-
+   triggered evidence chain) added 2 tests, baseline 2698 → 2700; v1.10.82
+   generic session → Claim draft + evidence backlinks added 3 tests, baseline
+   2700 → 2703; v1.10.83 Claim evidence review page (context API/UI/CLI) added 1
+   test, baseline 2703 → 2704; v1.10.84 Claim evidence export (Markdown/SHA256/
+   history/API/CLI) added 1 test, baseline 2704 → 2705; v1.10.85 submission
+   packages include Claim evidence exports added 1 test, baseline 2705 → 2706;
+   v1.10.86 local literature registry + Claim citation lock added 4 tests,
+   baseline 2706 → 2710; v1.10.87 reference formatting + BibTeX/RIS/Markdown
+   export added 4 tests, baseline 2710 → 2714; v1.10.88 BibTeX/RIS local import
+   + standalone reference library page added 4 tests, baseline 2714 → 2718;
+   v1.10.89 optional DOI/PMID online metadata import (off by default, identifiers
+   only) added 6 tests, baseline 2718 → 2724; v1.10.90 research worklist added 1
+   test, baseline 2724 → 2725; v1.10.91 audit P0/P1 security and research
+   correctness fixes (CSRF bearer exemption, ADR-16 cloud D3/history/remote BLAST,
+   write-effect corrections MCP read/compute 21→16, engine-param stripping,
+   package D0–D2/artifact confinement, citation whitelist, notification owner
+   filter, DAG replay steps, research state machine/statistics fixes) added 31
+   regression tests, baseline 2725 → 2756; v1.10.92 audit P2/P3 and test-quality
+   close-out batch (tool registry 28→26, tool/workflow/store/task/research/DAG/
+   agent/web/frontend hardening, migrations data 11/knowledge 2/research 18,
+   test-quality fixture/assertion fixes and removal of two stale tracked `.step3`
+   snapshots) added 325 tests, baseline 2756 → 3081; legitimate adjustments caused
+   by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)
 8. **The dev/ directory is not committed**: development research material

@@ -9,6 +9,23 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def _propagate_index_owner(
+    root: Path, owner: str, *, specimen_id: str = "", isolate_id: str = ""
+) -> None:
+    """Mirror data-DB ownership into strain_genotype_index when it exists."""
+    gom_db = root / "gom.sqlite"
+    if not gom_db.is_file():
+        return
+    from bacmap.store.strain_index import StrainGenotypeIndex
+
+    with StrainGenotypeIndex(gom_db) as index:
+        index.set_owner(
+            owner,
+            specimen_id=specimen_id or None,
+            isolate_id=isolate_id or None,
+        )
+
+
 def _claim_specimen(home: Path, specimen_id: str, owner: str) -> bool:
     from bacmap.store.specimens import SpecimenService
 
@@ -24,7 +41,10 @@ def _claim_specimen(home: Path, specimen_id: str, owner: str) -> bool:
             for child in children
         ):
             return False
-        return store.set_owner(specimen_id, owner)
+        claimed = store.set_owner(specimen_id, owner)
+    if claimed:
+        _propagate_index_owner(home, owner, specimen_id=specimen_id)
+    return claimed
 
 
 def _claim_isolate(home: Path, isolate_id: str, owner: str) -> bool:
@@ -34,7 +54,10 @@ def _claim_isolate(home: Path, isolate_id: str, owner: str) -> bool:
         row = store.get(isolate_id)
         if row is None or str(row.get("owner_user_id") or ""):
             return False
-        return store.set_owner(isolate_id, owner)
+        claimed = store.set_owner(isolate_id, owner)
+    if claimed:
+        _propagate_index_owner(home, owner, isolate_id=isolate_id)
+    return claimed
 
 
 def claim_owner(

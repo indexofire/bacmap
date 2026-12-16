@@ -59,9 +59,12 @@ const ENTITY_ROUTES: Array<[RegExp, string]> = [
   [/^\/plans\/([^/?#]+)/, 'plan'],
   [/^\/research\/studies\/([^/?#]+)/, 'study'],
   [/^\/research\/sessions\/([^/?#]+)/, 'research_session'],
+  [/^\/research\/hotspots\/([^/?#]+)/, 'research_hotspot'],
+  [/^\/research\/claims\/([^/?#]+)/, 'research_claim'],
+  [/^\/research\/references(?:\/|$)/, 'research_reference'],
 ]
 
-function pageContextFromRoute(
+export function pageContextFromRoute(
   route: Pick<RouteLocationNormalizedLoaded, 'fullPath' | 'path' | 'meta'>,
 ): ChatPageContext | null {
   const path = route.path
@@ -71,7 +74,7 @@ function pageContextFromRoute(
       return {
         route: route.fullPath,
         entity_type: entityType,
-        entity_id: decodeURIComponent(match[1]),
+        entity_id: match[1] ? decodeURIComponent(match[1]) : '',
         title: String(route.meta.title ?? ''),
       }
     }

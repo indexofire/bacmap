@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
 import { useToast } from '../composables/useToast'
+import type { PanelOption } from '../types'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: []; created: [id: string] }>()
@@ -12,6 +13,11 @@ const samples = ref('')
 const scope = ref('')
 const busy = ref(false)
 const error = ref('')
+const panelGroups = ref<Record<string, { label: string; databases: string[] }>>({})
+const panelOptions = ref<PanelOption[]>([])
+const selectedPanels = ref<string[]>([])
+const panelsLoading = ref(false)
+const panelsLoaded = ref(false)
 const firstField = ref<HTMLSelectElement>()
 const toast = useToast()
 let previousFocus: HTMLElement | null = null
@@ -25,6 +31,8 @@ watch(
       samples.value = ''
       scope.value = ''
       error.value = ''
+      panelsLoaded.value = false
+      await loadPanels()
       await nextTick()
       firstField.value?.focus()
     } else {
@@ -32,6 +40,37 @@ watch(
     }
   },
 )
+
+async function loadPanels() {
+  panelsLoading.value = true
+  try {
+    const data = await api.selectionPanels()
+    panelGroups.value = data.panel_groups
+    panelOptions.value = data.panel_options
+    selectedPanels.value = Object.values(data.panels).flat()
+    panelsLoaded.value = true
+  } catch {
+    // 旧服务端没有选择接口：沿用管理员默认值（空选择）。
+    panelGroups.value = {}
+    panelOptions.value = []
+    selectedPanels.value = []
+  } finally {
+    panelsLoading.value = false
+  }
+}
+
+function panelOption(name: string): PanelOption | undefined {
+  return panelOptions.value.find((item) => item.name === name)
+}
+
+function togglePanel(name: string, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked
+  if (checked && !selectedPanels.value.includes(name)) {
+    selectedPanels.value = [...selectedPanels.value, name]
+  } else if (!checked) {
+    selectedPanels.value = selectedPanels.value.filter((item) => item !== name)
+  }
+}
 
 function onKey(event: KeyboardEvent) {
   if (event.key === 'Escape' && props.open && !busy.value) emit('close')
@@ -44,11 +83,18 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    const task = await api.submitTask({
+    const payload: {
+      task_type: string
+      samples: string
+      scope: string
+      panel_databases?: string[]
+    } = {
       task_type: taskType.value,
       samples: samples.value,
       scope: scope.value,
-    })
+    }
+    if (panelsLoaded.value) payload.panel_databases = selectedPanels.value
+    const task = await api.submitTask(payload)
     toast.ok(`任务已提交：${task.task_id.slice(0, 12)}…`)
     emit('created', task.task_id)
   } catch (err) {
@@ -102,6 +148,42 @@ async function submit() {
             <p class="field__hint">样本必须已在 samples.tsv 登记；目录直入请使用 CLI/MCP。</p>
           </div>
 
+          <div v-if="taskType === 'analyze'" class="field">
+            <label class="field__label">
+              筛查数据库
+              <span class="field__optional">毒力 / 耐药 / 质粒，可多选</span>
+            </label>
+            <p v-if="panelsLoading" class="field__hint">正在读取数据库目录…</p>
+            <div v-else-if="Object.keys(panelGroups).length" class="panel-picker">
+              <div v-for="(group, key) in panelGroups" :key="key" class="panel-picker__group">
+                <span class="panel-picker__label">{{ group.label }}</span>
+                <label
+                  v-for="name in group.databases"
+                  :key="name"
+                  class="panel-picker__item"
+                  :title="panelOption(name)?.description || name"
+                >
+                  <input
+                    type="checkbox"
+                    :value="name"
+                    :checked="selectedPanels.includes(name)"
+                    @change="togglePanel(name, $event)"
+                  />
+                  <span class="mono">{{ name }}</span>
+                  <span v-if="panelOption(name)?.installed === false" class="panel-picker__warn">
+                    未安装
+                  </span>
+                </label>
+              </div>
+            </div>
+            <p v-else class="field__hint">
+              服务端没有返回数据库选项，将使用管理员默认值。
+            </p>
+            <p class="field__hint">
+              默认值由管理员在「数据库管理」中设置；这里的选择只影响本次任务。
+            </p>
+          </div>
+
           <div v-if="taskType === 'curate'" class="field">
             <label class="field__label" for="task-scope">
               scope
@@ -135,3 +217,38 @@ async function submit() {
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.panel-picker {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-control);
+  background: var(--surface-inset);
+}
+.panel-picker__group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.panel-picker__label {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  min-width: 74px;
+}
+.panel-picker__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.panel-picker__warn {
+  color: var(--st-fail, #c0392b);
+  font-size: var(--fs-2xs);
+}
+</style>

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,49 @@ _CGMLST_SCHEME_CODE: dict[str, str] = {
     "ecoli_2": "ECO",
     "vparahaemolyticus_3": "VPA",
 }
+
+
+def _latest_analysis_payloads(
+    db_path: Path,
+    *,
+    strain_id: str | None = None,
+    strain_like: str | None = None,
+) -> list[tuple[str, int, dict[str, Any]]]:
+    """Latest version per ANALYSIS object (newest first), filtered in SQL.
+
+    Avoids loading/paginating every analysis object into Python for targeted
+    tool lookups (SNP cohort / cgMLST profile / run summary).
+    """
+    from bacmap.store.genome_object_service import ensure_gom_schema
+
+    ensure_gom_schema(db_path)
+    clauses = ["g.object_type = 'analysis'"]
+    params: list[Any] = []
+    if strain_id is not None:
+        clauses.append("g.strain_id = ?")
+        params.append(strain_id)
+    if strain_like is not None:
+        clauses.append("g.strain_id LIKE ?")
+        params.append(strain_like)
+    sql = (
+        "SELECT g.object_id, g.version, g.payload_json FROM genome_objects g "  # noqa: S608
+        f"WHERE {' AND '.join(clauses)} "
+        "AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2 "
+        "WHERE g2.object_id = g.object_id) "
+        "ORDER BY g.created_at DESC"
+    )
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+    out: list[tuple[str, int, dict[str, Any]]] = []
+    for object_id, version, payload_json in rows:
+        payload = json.loads(payload_json)
+        if not isinstance(payload, dict):
+            continue
+        clean = {
+            str(k): v for k, v in payload.items() if not str(k).startswith("__gom_")
+        }
+        out.append((str(object_id), int(version), clean))
+    return out
 
 
 @tool_handler
@@ -188,32 +233,23 @@ def snp_tree(args: dict[str, Any], **kwargs: Any) -> str:
     db_path = _GOM_DB
     if db_path.exists():
         try:
-            from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
-
-            with GenomeObjectService(db_path) as gos:
-                cohort_objs = [
-                    o
-                    for o in gos.list_by_type(ObjectType.ANALYSIS)
-                    if o.strain_id
-                    and o.strain_id.startswith("cohort:")
-                    and o.strain_id.endswith("-snp")
-                ]
-                if cohort_objs:
-                    # list_by_type 已按 created_at DESC：首个即最新（此前 max(version)
-                    # 跨 object_id 比较无意义，只是碰巧与排序结果一致）。
-                    latest = cohort_objs[0]
-                    defaults: dict[str, Any] = {
-                        "analysis_type": None, "samples": [], "n_samples": 0,
-                        "n_snp_sites": 0, "missing_rate": 0,
-                        "tree_newick": "", "pairwise_distances": {},
-                    }
-                    result: dict[str, Any] = {
-                        k: latest.payload.get(k, d) for k, d in defaults.items()
-                    }
-                    result["source"] = "gom"
-                    result["object_id"] = latest.object_id
-                    result["version"] = latest.version
-                    return json.dumps(result, ensure_ascii=False)
+            cohort_rows = _latest_analysis_payloads(db_path, strain_like="cohort:%-snp")
+            if cohort_rows:
+                # 已按 created_at DESC 排序：首个即最新（此前 max(version)
+                # 跨 object_id 比较无意义，只是碰巧与排序结果一致）。
+                object_id, version, payload = cohort_rows[0]
+                defaults: dict[str, Any] = {
+                    "analysis_type": None, "samples": [], "n_samples": 0,
+                    "n_snp_sites": 0, "missing_rate": 0,
+                    "tree_newick": "", "pairwise_distances": {},
+                }
+                result: dict[str, Any] = {
+                    k: payload.get(k, d) for k, d in defaults.items()
+                }
+                result["source"] = "gom"
+                result["object_id"] = object_id
+                result["version"] = version
+                return json.dumps(result, ensure_ascii=False)
         except Exception:
             logger.exception("GOM SNP lookup failed, falling back to disk")
 
@@ -243,6 +279,8 @@ def cgmlst_traceback(args: dict[str, Any], **kwargs: Any) -> str:
     sample_id = args.get("sample_id", "")
     if not sample_id:
         return json.dumps({"error": "sample_id is required"})
+    if not _validate_sample_id(str(sample_id)):
+        return json.dumps({"error": f"invalid sample_id: {sample_id!r}"})
 
     profile_payload = _load_cgmlst_profile_payload(sample_id)
     if profile_payload is None:
@@ -279,25 +317,16 @@ def cgmlst_traceback(args: dict[str, Any], **kwargs: Any) -> str:
 
 
 def _load_cgmlst_profile_payload(sample_id: str) -> dict[str, Any] | None:
+    if not _validate_sample_id(str(sample_id)):
+        return None
     db_path = _GOM_DB
     if db_path.exists():
         try:
-            from bacmap.store.genome_object_service import (
-                GenomeObjectService,
-                ObjectType,
-            )
-
-            with GenomeObjectService(db_path) as gos:
-                objs = [
-                    o
-                    for o in gos.list_by_type(ObjectType.ANALYSIS)
-                    if o.strain_id == sample_id
-                    and o.payload.get("analysis_type") == "cgmlst_profile"
-                ]
-                if objs:
+            for _object_id, _version, payload in _latest_analysis_payloads(
+                db_path, strain_id=str(sample_id)
+            ):
+                if payload.get("analysis_type") == "cgmlst_profile":
                     # 同 snp_tree：排序已保证首个为最新。
-                    latest = objs[0]
-                    payload = dict(latest.payload)
                     payload["_from_gom"] = True
                     return payload
         except Exception:
@@ -575,24 +604,46 @@ def review_flags(args: dict[str, Any], **kwargs: Any) -> str:
             {"events": [], "note": f"GOM DB not found at {db_path}"}, ensure_ascii=False
         )
 
-    from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
-
     limit = _parse_limit(args)
-    events = []
-    with GenomeObjectService(db_path) as gos:
-        for obj in gos.list_by_type(ObjectType.ANALYSIS):
-            for ev in gos.list_events(obj.object_id):
-                if ev.event_type == "nli_reflected":
-                    events.append(
-                        {
-                            # payload 先展开，timestamp/object_id 保持权威不被覆盖
-                            **ev.event_payload,
-                            "timestamp": ev.timestamp.isoformat(),
-                            "object_id": obj.object_id,
-                        }
-                    )
-    events.sort(key=lambda e: e["timestamp"], reverse=True)
-    return json.dumps({"events": events[:limit], "total": len(events)}, ensure_ascii=False)
+    try:
+        from bacmap.store.genome_object_service import ensure_gom_schema
+
+        ensure_gom_schema(db_path)
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            rows = conn.execute(
+                "SELECT object_id, event_payload, timestamp FROM events "
+                "WHERE event_type = ? ORDER BY timestamp DESC LIMIT ?",
+                ("nli_reflected", limit),
+            ).fetchall()
+            total_row = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = ?",
+                ("nli_reflected",),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        logger.exception("review_flags query failed")
+        return json.dumps(
+            {"error": f"failed to read nli_reflected events: {exc}"}, ensure_ascii=False
+        )
+
+    events: list[dict[str, Any]] = []
+    for object_id, payload_text, timestamp in rows:
+        try:
+            payload = json.loads(payload_text)
+        except ValueError:
+            logger.warning("review_flags: skipping malformed event payload for %s", object_id)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        events.append(
+            {
+                # payload 先展开，timestamp/object_id 保持权威不被覆盖
+                **payload,
+                "timestamp": timestamp,
+                "object_id": object_id,
+            }
+        )
+    total = int(total_row[0]) if total_row else 0
+    return json.dumps({"events": events, "total": total}, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -758,18 +809,14 @@ def _diff_mapping(a: Any, b: Any, prefix: str = "") -> list[dict[str, Any]]:
 
 def _gom_summary_for_run(sample_id: str, run_id: str) -> dict[str, Any] | None:
     """从 GOM 取某样本某次运行的 summary（ANALYSIS 对象 payload:{summary,run_id}）。"""
-    from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
-
     if not _GOM_DB.is_file():
         return None
-    with GenomeObjectService(_GOM_DB) as gos:
-        for obj in gos.list_by_type(ObjectType.ANALYSIS, limit=1000):
-            if obj.strain_id != sample_id:
-                continue
-            payload = obj.payload or {}
-            if payload.get("run_id") == run_id:
-                summary = payload.get("summary")
-                return summary if isinstance(summary, dict) else None
+    for _object_id, _version, payload in _latest_analysis_payloads(
+        _GOM_DB, strain_id=sample_id
+    ):
+        if payload.get("run_id") == run_id:
+            summary = payload.get("summary")
+            return summary if isinstance(summary, dict) else None
     return None
 
 
@@ -801,15 +848,19 @@ def compare_runs(args: dict[str, Any], **kwargs: Any) -> str:
     provenance = runs_store.compare_runs(rec_a, rec_b)
     summary_a = _gom_summary_for_run(sample_id, run_a)
     summary_b = _gom_summary_for_run(sample_id, run_b)
-    result_diffs = _diff_mapping(summary_a or {}, summary_b or {})
-    same_results = not result_diffs
-
-    if provenance["same_provenance"] and same_results:
-        verdict = "IDENTICAL"
-    elif provenance["same_provenance"]:
-        verdict = "NOT_REPRODUCIBLE"
+    if summary_a is None or summary_b is None:
+        # 任一侧结果摘要缺失都无法据此判定“结果一致”；两个空 dict 的零差异
+        # 不能让缺结果的运行被误报为 IDENTICAL。
+        result_diffs: list[dict[str, Any]] = []
+        verdict = "RESULTS_MISSING"
     else:
-        verdict = "DIFF_ATTRIBUTED"
+        result_diffs = _diff_mapping(summary_a, summary_b)
+        if provenance["same_provenance"] and not result_diffs:
+            verdict = "IDENTICAL"
+        elif provenance["same_provenance"]:
+            verdict = "NOT_REPRODUCIBLE"
+        else:
+            verdict = "DIFF_ATTRIBUTED"
 
     return json.dumps(
         {

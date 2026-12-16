@@ -44,7 +44,7 @@ class LlmEndpoint(BaseModel):
     # 文档编写的 config.toml——修复为可解析；默认值对齐 §4.5 示例）。
     supports_tools_with_schema: bool = False
     constrained_decoding: bool = False
-    request_timeout_s: int = 300
+    request_timeout_s: int = Field(default=300, gt=0)
     admin_url: str | None = None  # Strata /load、/unload 管理端点（ADR-17）
     # 额外 HTTP 头（如 opencode-go 的路由头 ``x-opencode-session``）。空表时
     # 走最朴素的 OpenAIProvider，不构造自定义 client。
@@ -63,8 +63,8 @@ class LlmResources(BaseModel):
 
 class DataPolicy(BaseModel):
     cloud_max_data_class: DataClass = DataClass.D1
-    # 显式单用户/受控开发例外：允许 cloud D3（不含 D4）。
-    # 这不是默认值；配置它意味着序列/比对级数据会离开本机。
+    # 已废弃：为兼容旧 config.toml 保留字段，但不再能放行 D3。ADR-16 规定
+    # cloud D3/D4 仅在 debug 双开关下允许（cloud_allow_d3 被忽略）。
     cloud_allow_d3: bool = False
     # AI 总上限（v1.10.54）：任何 purpose 的载荷都不得超过；组织模式可用
     # ``[llm.data_policy] ai_max_data_class = "D2"`` 收紧。实际生效级别
@@ -73,25 +73,24 @@ class DataPolicy(BaseModel):
 
     @model_validator(mode="after")
     def _guard_cloud_limit(self) -> DataPolicy:
-        """ADR-16：cloud 默认最多 D2；D3 需显式 ``cloud_allow_d3``，D4 仅调试双开关。"""
+        """ADR-16：cloud 默认最多 D2；D3/D4 仅调试双开关（cloud_allow_d3 已废弃）。"""
         v = self.cloud_max_data_class
         if v <= DataClass.D2:
             return self
         from bacmap.config import debug_allow_cloud_d4
 
-        debug_ok = debug_allow_cloud_d4()
-        if v == DataClass.D3 and (self.cloud_allow_d3 or debug_ok):
-            return self
-        if v == DataClass.D4 and debug_ok:
-            return self
-        detail = (
-            "D3 需要 cloud_allow_d3=true 或 BACMAP_DEBUG=1 + "
-            "BACMAP_DEBUG_ALLOW_CLOUD_D4=1；D4 仅允许后者"
-        )
-        raise ValueError(f"cloud_max_data_class={v.name} 被拒绝：{detail}")
+        if not debug_allow_cloud_d4():
+            raise ValueError(
+                f"cloud_max_data_class={v.name} 被拒绝：cloud D3/D4 仅允许在 "
+                "BACMAP_DEBUG=1（或 [debug].enabled=true）且 "
+                "BACMAP_DEBUG_ALLOW_CLOUD_D4=1 时配置"
+            )
+        return self
 
 
 class LlmConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     endpoints: dict[str, LlmEndpoint] = Field(default_factory=dict)
     routing: dict[str, str] = Field(default_factory=dict)
     policy: DataPolicy = DataPolicy()
@@ -119,6 +118,38 @@ class LlmConfig(BaseModel):
             )
             return ep
         return None
+
+
+def resolve_effective_ceiling(
+    endpoint: LlmEndpoint,
+    policy: DataPolicy,
+    role: str | None = None,
+) -> DataClass:
+    """ADR-16/ADR-10 effective data-class ceiling for an endpoint.
+
+    Actual ceiling = min(AI global max, location policy, role max_data_class).
+    Cloud D3/D4 is fail-closed unless both debug switches are enabled at call
+    time; a policy object loaded earlier while debug was on is capped at D2.
+    """
+    ceiling = policy.ai_max_data_class
+    if endpoint.location == "cloud":
+        from bacmap.config import debug_allow_cloud_d4
+
+        cloud_cap = (
+            policy.cloud_max_data_class
+            if debug_allow_cloud_d4()
+            else min(policy.cloud_max_data_class, DataClass.D2)
+        )
+        ceiling = min(ceiling, cloud_cap)
+    if role:
+        from bacmap.config import debug_mode
+
+        if not debug_mode():
+            from bacmap.agent import roledef
+
+            rd = roledef.load_role_def(role)
+            ceiling = min(ceiling, DataClass[rd.max_data_class])
+    return ceiling
 
 
 def resolve_api_key(endpoint: LlmEndpoint) -> str:
@@ -200,6 +231,7 @@ def default_config() -> LlmConfig:
             "intent_classifier": "strata",
             "interpretation": "strata",
             "import_mapping": "strata",
+            "hotspot_query": "strata",
         },
     )
 
@@ -216,31 +248,47 @@ def _policy_from(raw: dict[str, Any]) -> DataPolicy:
     )
 
 
+class _LlmFileSection(BaseModel):
+    """Validated shape of the ``[llm]`` table (unknown keys fail-closed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoints: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    routing: dict[str, str] = Field(default_factory=dict)
+    data_policy: dict[str, Any] = Field(default_factory=dict)
+    resources: dict[str, Any] = Field(default_factory=dict)
+
+
 def load_llm_config(config_path: Path) -> LlmConfig:
     """从 config.toml 解析 [llm.*]；文件不存在或缺 [llm] 段时返回默认。"""
     if not config_path.is_file():
         return default_config()
     data: dict[str, Any] = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    llm = data.get("llm")
-    if not isinstance(llm, dict):
+    llm_raw = data.get("llm")
+    if not isinstance(llm_raw, dict):
         return default_config()
+    llm = _LlmFileSection.model_validate(llm_raw)
 
-    resources_raw = llm.get("resources", {})
-    resources = LlmResources(**resources_raw) if isinstance(resources_raw, dict) else LlmResources()
+    resources = LlmResources.model_validate(llm.resources)
+    policy = _policy_from(llm.data_policy)
 
-    if not llm.get("endpoints"):
+    if not llm.endpoints:
         # 无端点段时端点/路由取默认，但 resources 与 data_policy 独立生效
         # （ADR-17 / ADR-16；此前 policy 被默认 D1 静默覆盖）。
-        policy_raw = llm.get("data_policy", {})
-        policy = _policy_from(policy_raw if isinstance(policy_raw, dict) else {})
         return default_config().model_copy(update={"resources": resources, "policy": policy})
 
     endpoints: dict[str, LlmEndpoint] = {}
-    for name, raw in llm["endpoints"].items():
-        if isinstance(raw, dict):
-            endpoints[name] = LlmEndpoint(name=name, **raw)
+    for name, raw in llm.endpoints.items():
+        if "name" in raw:
+            raise ValueError(
+                f"[llm.endpoints.{name}] must not define 'name'; "
+                "the table key is the endpoint name"
+            )
+        endpoints[name] = LlmEndpoint.model_validate({**raw, "name": name})
 
-    routing = dict(llm.get("routing", {}))
-    policy_raw = llm.get("data_policy", {})
-    policy = _policy_from(policy_raw if isinstance(policy_raw, dict) else {})
-    return LlmConfig(endpoints=endpoints, routing=routing, policy=policy, resources=resources)
+    return LlmConfig(
+        endpoints=endpoints,
+        routing=dict(llm.routing),
+        policy=policy,
+        resources=resources,
+    )

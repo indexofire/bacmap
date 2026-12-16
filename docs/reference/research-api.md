@@ -4,6 +4,17 @@ All routes are under `/api/v1/research` and use the same authentication as the W
 Research content is **D2** (single-strain AMR/phenotype) and is only available to profiles that
 allow D2.
 
+## Worklist
+
+```http
+GET /api/v1/research/worklist
+```
+
+Returns `{claims, plans, hotspots, imports, task_approvals, totals}`: proposed/supported
+Claims, draft plans, hotspots with unread matches (per user), pending import proposals and
+tasks awaiting approval. Requires `research.read`; each section is filtered to items the
+principal can act on.
+
 ## Capabilities
 
 ```http
@@ -75,6 +86,39 @@ Response (abridged):
 }
 ```
 
+## Generic association sessions (multi-run / multi-exposure / multi-outcome)
+
+`POST /api/v1/research/sessions` also accepts a generic `spec`:
+
+```json
+{
+  "analysis_type": "association",
+  "cohort_id": "cohort-...",
+  "study_id": "study-...",
+  "profile": "research",
+  "spec": {
+    "cohort_id": "cohort-...",
+    "exposures": [
+      {"kind": "gene", "name": "blaKPC-33"},
+      {"kind": "metadata", "name": "sample_source", "value": "clinical"},
+      {"kind": "serotype", "name": "serotype", "value": "O3:K6"}
+    ],
+    "outcomes": [{"test_name": "meropenem"}, {"test_name": "ciprofloxacin"}],
+    "multiple_testing": "bh"
+  }
+}
+```
+
+- Data scope: `cohort_id` (recommended; members may span runs) or `run_ids` / `run_id`.
+- Exposure kinds: `gene`, `plasmid`, `serotype`, `mlst_st`, `species`, `metadata`.
+- Metadata/categorical exposures require `value`; gene/plasmid exposures use presence.
+- Outcomes are binary susceptibility test names from `lab_results`.
+- `multiple_testing`: `bh` (default) or `none`.
+
+The response adds `result.rows`, one row per exposure × outcome (OR/CI, p, BH q, n);
+`stat` remains for legacy single-gene sessions. Generic sessions produce `report.md` and
+`manuscript.md`.
+
 ## Artifacts
 
 ```http
@@ -85,6 +129,154 @@ GET /api/v1/research/sessions/{session_id}/manuscript.md
 
 `figure.svg` is `image/svg+xml`; reports are `text/markdown`. The three artifacts are immutable for a
 given session; a new analysis creates a new session.
+
+## Research hotspots and queryers
+
+Reads require `research.read`; hotspot/queryer writes require `research.hotspot_manage`;
+scanning and promotion require `research.mine`. In accounts mode these permissions belong
+to `researcher` and `admin`; `analyst` can read but cannot create or mine.
+
+```http
+GET /api/v1/research/hotspots?limit=100&include_archived=false
+POST /api/v1/research/hotspots
+```
+
+```json
+{"title": "Carbapenem resistance", "question": "New NDM/KPC combinations?", "tags": ["AMR"]}
+```
+
+```http
+GET /api/v1/research/hotspots/fields
+```
+
+Returns the controlled field registry (`key`, `label`, `kind`, `ops`, `source`). Clients
+must not invent fields; the server rejects unknown fields/operators with `400`.
+
+```http
+POST /api/v1/research/hotspots/preview
+```
+
+```json
+{"dsl": {"all": [{"field": "amr_gene", "op": "contains_any", "value": ["blaNDM"]}]}}
+```
+
+Returns `{count, scanned, fields, items, warnings}` without writing anything.
+
+```http
+POST /api/v1/research/hotspots/translate
+```
+
+```json
+{"question": "Find K. pneumoniae from Guangdong with NDM or KPC and meropenem resistance"}
+```
+
+The LLM only produces the DSL; the response is `{dsl, explanation, warnings}` and the DSL
+still passes server-side validation. If no LLM endpoint is available the route returns
+`503` and the client should fall back to the structured editor.
+
+```http
+GET    /api/v1/research/hotspots/{hotspot_id}
+PATCH  /api/v1/research/hotspots/{hotspot_id}
+POST   /api/v1/research/hotspots/{hotspot_id}/queryers
+PATCH  /api/v1/research/queryers/{queryer_id}
+DELETE /api/v1/research/queryers/{queryer_id}
+POST   /api/v1/research/queryers/{queryer_id}/scan
+POST   /api/v1/research/hotspots/{hotspot_id}/scan
+GET    /api/v1/research/hotspots/{hotspot_id}/matches?unseen_only=true
+POST   /api/v1/research/hotspots/{hotspot_id}/seen
+POST   /api/v1/research/matches/{match_id}/dismiss
+POST   /api/v1/research/hotspots/{hotspot_id}/promote
+GET    /api/v1/research/hotspots/unread
+```
+
+Unread/seen state is per user: `seen_at` in match responses is the requesting user's read
+time, `unseen_only=true` filters by that user, and legacy global `seen_at` values count as
+read. `POST /seen` marks the requesting user's matches; it does not affect other users.
+
+Promotion (`POST /research/hotspots/{id}/promote`) accepts
+`{match_ids?, question?, create_plan: true}`. It creates a Study + Cohort and, when
+`create_plan` is true and at least one AMR gene is available, freezes the cohort and creates
+a draft AnalysisPlan whose exposures are the top enriched genes and whose outcomes are lab
+tests with both R and S in the match set. The response includes `plan` and `plan_warnings`;
+the plan is not frozen and must be reviewed before running. `PATCH /research/plans/{id}`
+updates a draft plan spec (recomputes `plan_hash`); frozen plans return `409`.
+
+Creating a queryer performs a historical backfill. The Web daemon then re-evaluates only
+the strains affected by each successful `analyze`/`reanalyze`/`record` task; matches are
+deduplicated by `(queryer_id, queryer_version, subject_id, run_id)`. Promotion creates a
+Study + Cohort from the current match set.
+
+```http
+GET /api/v1/research/hotspots/{hotspot_id}/mining?background=all|same_species&min_matches=2
+```
+
+Returns a descriptive mining summary for the current match set:
+
+```json
+{
+  "n_matches": 12,
+  "n_unique_strains": 12,
+  "n_background": 480,
+  "genes": {
+    "distribution": [{"name": "blaNDM-5", "count": 9, "pct": 75.0}],
+    "enrichment": [{
+      "gene": "blaNDM-5", "in_matches": 9, "match_pct": 75.0,
+      "in_background": 4, "background_pct": 0.8,
+      "odds_ratio": 361.0, "ci_low": 42.0, "ci_high": 3100.0,
+      "p_value": 1e-9, "q_value": 2e-8, "lift": 93.75
+    }]
+  },
+  "gene_pairs": [{"genes": ["blaKPC-2", "blaNDM-5"], "count": 4, "pct": 33.3}],
+  "species": [], "mlst_st": [], "province": [], "sample_source": [], "temporal": [],
+  "warnings": [],
+  "guard": "Descriptive screening only..."
+}
+```
+
+`background=all` compares against all indexed strains not in the match set;
+`background=same_species` keeps only the species present in the match set. q-values are
+Benjamini–Hochberg across tested genes and are for ranking only; the endpoint never writes
+Claims or changes evidence levels.
+
+```http
+POST /api/v1/research/hotspots/{hotspot_id}/report
+```
+
+```json
+{"queryer_id": null, "background": "same_species", "min_matches": 2}
+```
+
+Renders a Markdown report, writes it under
+`$BACMAP_HOME/research/hotspots/<hotspot_id>/reports/<report_id>.md` (0600), records the
+SHA256 and returns `{report_id, sha256, path, summary, download_url, ...}`. Requires
+`research.mine` (researcher/admin) and CSRF.
+
+```http
+GET /api/v1/research/hotspots/{hotspot_id}/reports?limit=20
+GET /api/v1/research/hotspots/{hotspot_id}/report.md[?report_id=...]
+```
+
+Lists report history or returns the latest/specific Markdown (attachment). Reads require
+`research.read`. Reports exclude patient identity fields and are descriptive screening
+artifacts, not Claims.
+
+```http
+POST /api/v1/research/hotspots/{hotspot_id}/claim
+```
+
+```json
+{"study_id": "study-...", "claim_type": "observation",
+ "wording": "NDM enrichment observed", "evidence_level": "E1",
+ "report_id": "hreport-..."}
+```
+
+Creates a **proposed** Claim in the Study, with the report id + SHA256 in `evidence` and
+`SUPPORTED_BY`/`DERIVED_FROM` edges. Requires `research.mine` (researcher/admin) + CSRF.
+If `report_id` is omitted the latest report is used; no report → `404`. The claim still
+goes through the normal human review gate and is never auto-approved.
+
+
+
 
 ## Errors
 
@@ -298,6 +490,74 @@ POST /api/v1/research/explore
 
 Ranks screening candidates only. `role` other than `screening` is rejected; candidates are
 proposals and never create Claims or change evidence levels.
+
+## References and Claim citations
+
+```http
+GET    /api/v1/research/references?q=NDM&limit=100
+POST   /api/v1/research/references
+POST   /api/v1/research/references/lookup
+POST   /api/v1/research/references/import
+GET    /api/v1/research/references/export?format=bibtex|ris|markdown|vancouver|apa&claim_id=...
+GET    /api/v1/research/references/{reference_id}
+GET    /api/v1/research/claims/{claim_id}/references
+POST   /api/v1/research/claims/{claim_id}/references
+DELETE /api/v1/research/claims/{claim_id}/references/{reference_id}
+```
+
+Reference metadata: `title` (required), `doi`, `pmid`, `authors`, `journal`, `year`,
+`abstract`, `url`, `source`. DOI/PMID are deduplicated; `POST` returns
+`{reference_id, ..., deduplicated}`. Claim links accept
+`{"reference_id": "...", "role": "supporting|contrasting|method|background"}`. Writes need
+`research.write` + CSRF; reads need `research.read`. Once the Claim is
+`approved_for_export`, link/unlink returns `409` (citation lock).
+
+`GET /research/references/export` returns an attachment in `bibtex`, `ris`, `markdown`,
+`vancouver` or `apa` format; pass `claim_id` to export only that Claim's linked references,
+or `q` to export search results. Invalid formats return `400`.
+
+`POST /research/references/import` accepts `{"text": "...", "format": "auto|bibtex|ris"}`
+(2 MB / 1000 entries max) and returns `{parsed, imported, deduplicated, errors, references}`.
+Parsing is local; DOI/PMID dedup reuses existing records. Requires `research.write` + CSRF.
+
+`POST /research/references/lookup` accepts `{"doi": "..."} or {"pmid": "..."}` and imports
+metadata from Crossref / NCBI E-utilities / Europe PMC. It is disabled by default; set
+`BACMAP_LITERATURE_ONLINE=1` to enable; `GET /api/v1/capabilities` reports the flag as
+`literature_online` (and lists `literature.online` in `features`) so the console can keep the
+lookup form disabled. Only the identifier leaves the host (D0/D1); disabled
+→ `403`, invalid identifier → `400`, upstream failure → `502`, duplicate → `deduplicated: true`.
+
+## Claim from session
+
+```http
+GET  /api/v1/research/claims/{claim_id}/context
+POST /api/v1/research/claims/from-session
+```
+
+```json
+{"session_id": "rs-...", "wording": "NDM associated with meropenem", "evidence_level": "E2"}
+```
+
+Creates a `proposed` association Claim for a session linked to a Study. Both the P1
+single-gene path (`stat`) and generic multi-exposure sessions (`result.rows`) are supported;
+the evidence records `session_id`, run ids, analysis type and the result payload. Requires
+`research.write` + CSRF; the normal human review gate still applies.
+
+```http
+POST /api/v1/research/claims/{claim_id}/export
+GET  /api/v1/research/claims/{claim_id}/exports
+GET  /api/v1/research/claims/{claim_id}/evidence.md[?export_id=...]
+```
+
+`POST` writes a Markdown evidence snapshot under
+`$BACMAP_HOME/research/claims/<claim_id>/exports/<export_id>.md` (0600), records SHA256 and
+returns `{export_id, sha256, path, download_url}`. It requires `data.export` + CSRF. The
+`GET` routes list history or return the latest/specific Markdown (attachment) with
+`research.read`.
+
+`GET /research/claims/{id}/context` (requires `research.read`) returns the claim plus its
+evidence edges, ledger, linked hotspot report (id/SHA256/summary/download URL) and/or session
+(with `result.rows`) for the review page.
 
 ## Research DAG (P6)
 

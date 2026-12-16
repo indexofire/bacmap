@@ -20,7 +20,7 @@ class ChatActor(BaseModel):
 
     user_id: str
     username: str
-    role: str  # "admin" | "analyst" | "user"
+    role: str  # "admin" | "researcher" | "analyst" | "user"
     can_read_all: bool
     can_confirm_plans: bool
     is_admin: bool
@@ -45,6 +45,8 @@ class BackendInfo(BaseModel):
 
 
 class ChatAttachment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     attachment_id: str
     filename: str
     path: str

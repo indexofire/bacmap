@@ -54,14 +54,15 @@ def _plan_task_kill(
 ) -> tuple[set[int], set[int]]:
     """解析 ``ps -eo pid,ppid,pgid,cmd`` 输出，返回 ``(进程组, 定点PID)``。
 
-    只匹配命令行同时含 ``runs/<task_id>`` 与 ``snakemake`` 的行。独立进程组
-    （WorkflowRunner ``start_new_session``）→ killpg 整组终止；与调用方同组的
-    老版本遗留进程 → 退化为该 PID + 进程后代的定点杀，绝不按进程名全局匹配
-    （并发 analyze 任务与终端手跑的同名生信进程不能误伤）。
+    匹配命令行携带本任务专属标记 ``runs/<task_id>``（Snakemake 管线及其
+    子进程）或 ``workspaces/<task_id>``（mine/advstats/DAG 沙箱容器）的行。
+    独立进程组（WorkflowRunner ``start_new_session``）→ killpg 整组终止；与
+    调用方同组的老版本遗留进程 → 退化为该 PID + 进程后代的定点杀，绝不按
+    进程名全局匹配（并发 analyze 任务与终端手跑的同名生信进程不能误伤）。
     """
-    marker = f"runs/{task_id}"
+    markers = (f"runs/{task_id}", f"workspaces/{task_id}")
     procs: dict[int, int] = {}          # pid -> ppid
-    targets: list[tuple[int, int]] = []  # (pid, pgid) of matching snakemake
+    targets: list[tuple[int, int]] = []  # (pid, pgid) of matching processes
     for line in ps_out.splitlines():
         parts = line.strip().split(None, 3)
         if len(parts) < 4:
@@ -71,7 +72,7 @@ def _plan_task_kill(
         except ValueError:
             continue
         procs[pid] = ppid
-        if marker in parts[3] and "snakemake" in parts[3]:
+        if any(marker in parts[3] for marker in markers):
             targets.append((pid, pgid))
     kill_pgids: set[int] = set()
     kill_pids: set[int] = set()
@@ -92,30 +93,70 @@ def _plan_task_kill(
     return kill_pgids, kill_pids
 
 
+def _ps_snapshot() -> str:
+    import subprocess as _sp
+
+    try:
+        return _sp.run(
+            ["ps", "-eo", "pid,ppid,pgid,cmd"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, _sp.TimeoutExpired):
+        return ""
+
+
+def _proc_cwd_task_pids(task_id: str) -> set[int]:
+    """命令行不含路径但 cwd 落在该任务 run/workspace 的进程（如直通 python）。"""
+    import os
+
+    proc = Path("/proc")
+    if not task_id or not proc.is_dir():
+        return set()
+    markers = (f"/runs/{task_id}", f"/workspaces/{task_id}")
+    own = os.getpid()
+    found: set[int] = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own:
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if any(marker in cwd for marker in markers):
+            found.add(pid)
+    return found
+
+
+def _task_process_targets(task_id: str) -> tuple[set[int], set[int]]:
+    """该任务当前仍存活的生信/沙箱进程 ``(进程组, 定点PID)``。"""
+    import os
+
+    if not task_id:
+        return set(), set()
+    kill_pgids, kill_pids = _plan_task_kill(
+        _ps_snapshot(), task_id, os.getpid(), os.getpgid(0)
+    )
+    kill_pids |= _proc_cwd_task_pids(task_id)
+    return kill_pgids, kill_pids
+
+
 def _kill_task_pipeline_processes(task_id: str) -> int:
-    """杀掉该任务关联的生信进程树（v1.10.24：cancel 即时终止 CPU 占用）。
+    """杀掉该任务关联的生信/沙箱进程树（v1.10.24：cancel 即时终止 CPU 占用）。
 
     DBOS 的 cancel 是协作式的——只标记工作流状态，不会终止正在执行的
     subprocess。不杀的话 diamond 会持续吃满 CPU 直到自然结束（实测
-    取消后 >10 分钟仍在跑）。按 run 目录路径匹配 snakemake 命令行后对
+    取消后 >10 分钟仍在跑）。按 run 目录 / workspace 路径匹配命令行后对
     **其进程组**发信号：TERM 宽限（让 snakemake 转发终止并解锁）→
     KILL 兜底；选组与退化策略见 :func:`_plan_task_kill`。
     """
     import os
     import signal
-    import subprocess as _sp
     import time
 
-    try:
-        out = _sp.run(
-            ["ps", "-eo", "pid,ppid,pgid,cmd"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout
-    except (OSError, _sp.TimeoutExpired):
-        return 0
-    kill_pgids, kill_pids = _plan_task_kill(
-        out, task_id, os.getpid(), os.getpgid(0)
-    )
+    kill_pgids, kill_pids = _task_process_targets(task_id)
     terminated = 0
     for pgid in sorted(kill_pgids):
         try:
@@ -179,6 +220,22 @@ class DbosTaskEngine:
         finally:
             conn.close()
 
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """BEGIN IMMEDIATE 写事务：原子 claim/状态迁移 + 事件/通知同事务提交。"""
+        conn = sqlite3.connect(self.db, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
     def submit(
         self,
         task_type: TaskType,
@@ -194,10 +251,12 @@ class DbosTaskEngine:
             raise NotImplementedError(f"unsupported task type: {task_type}")
         p = params.model_dump() if isinstance(params, BaseModel) else dict(params)
         callback_url = str(p.pop("callback_url", "") or "")
-        p.setdefault("home", str(self.home))
+        # 引擎参数由服务端唯一确定：调用方载荷中的 home/submitted_by 必须
+        # 被覆盖而不是 setdefault（否则提案/导入可伪造成员身份或改写入根目录）。
+        p["home"] = str(self.home)
         # cores 不在此处给默认值（v1.10.19）：显式传入才生效，
         # 缺省由引擎读部署 config.yaml 的 threads（多核机器不再被写死的 8 截断）。
-        p.setdefault("submitted_by", submitted_by)
+        p["submitted_by"] = submitted_by
 
         if task_type == TaskType.RECORD:
             # 记录类参数在提交入口即校验（记录类型判别 + 字段白名单）。
@@ -242,7 +301,10 @@ class DbosTaskEngine:
 
         # 先落任务行（可见性）：workflow_id 用确定性的 SetWorkflowID(task_id)，
         # 因此可在启动前就写死映射；启动失败回滚为 FAILED，不留孤儿工作流。
-        with self._conn() as conn:
+        # 任务行 + submitted 事件 + outbox 通知同事务提交：崩溃不会留下无事件的任务。
+        from bacmap.tasks import notifications
+
+        with self._tx() as conn:
             inserted = conn.execute(
                 "INSERT OR IGNORE INTO tasks (task_id, task_type, state, params_json,"
                 " submitted_by, created_at, updated_at, workflow_id, current_step)"
@@ -259,27 +321,27 @@ class DbosTaskEngine:
                     task_type.value,
                 ),
             ).rowcount
+            if inserted:
+                self.events.append_on(
+                    conn,
+                    EventType.TASK_SUBMITTED,
+                    task_id=new_id,
+                    actor=submitted_by,
+                    payload={"task_type": task_type.value},
+                )
+                notifications.append_on(
+                    conn,
+                    new_id,
+                    "submitted",
+                    state=TaskState.RUNNING.value,
+                    step=task_type.value,
+                    progress_pct=0,
+                    payload={"task_type": task_type.value},
+                )
         if not inserted:
             # 显式 ID 已存在：幂等返回，不重复启动工作流（uuid4 碰撞不在考虑范围）。
             logger.info("submit: task %s already exists; idempotent return", new_id)
             return TaskId(new_id)
-        self.events.append(
-            EventType.TASK_SUBMITTED,
-            task_id=new_id,
-            actor=submitted_by,
-            payload={"task_type": task_type.value},
-        )
-        from bacmap.tasks import notifications
-
-        notifications.append(
-            self.home,
-            new_id,
-            "submitted",
-            state=TaskState.RUNNING.value,
-            step=task_type.value,
-            progress_pct=0,
-            payload={"task_type": task_type.value},
-        )
         if callback_url:
             try:
                 notifications.register_watch(
@@ -291,7 +353,12 @@ class DbosTaskEngine:
             with SetWorkflowID(new_id):
                 DBOS.start_workflow(workflows[task_type], p)
         except Exception:
-            self._update_state(TaskId(new_id), TaskState.FAILED, "workflow start failed")
+            self._update_state(
+                TaskId(new_id),
+                TaskState.FAILED,
+                "workflow start failed",
+                from_states=(TaskState.RUNNING.value,),
+            )
             raise
         return TaskId(new_id)
 
@@ -353,7 +420,7 @@ class DbosTaskEngine:
 
         with self._conn() as conn:
             fresh = conn.execute(
-                "SELECT state, current_step, task_type, created_at FROM tasks"
+                "SELECT state, current_step, task_type, created_at, updated_at FROM tasks"
                 " WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
@@ -447,43 +514,86 @@ class DbosTaskEngine:
             raise ValueError(f"task id prefix {prefix!r} matches {len(rows)} tasks: {shown}")
         return TaskId(str(rows[0]["task_id"]))
 
-    def _transition_from_running(
-        self, task_id: TaskId, new_state: str, message: str | None
-    ) -> bool:
-        """条件状态更新：仅当当前为 running 才写入（防与 approve() 的写竞态把终态降级）。"""
-        now = datetime.now(UTC).isoformat()
-        with self._conn() as conn:
-            cur = conn.execute(
-                "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
-                " WHERE task_id = ? AND state = ?",
-                (new_state, message, now, task_id, "running"),
-            )
-            changed = cur.rowcount > 0
-        if changed:
-            self._emit_state(task_id, new_state, message)
-        return changed
-
-    def _emit_state(self, task_id: TaskId, state: str, message: str | None) -> None:
-        # 消息可能含样本 ID 等单株信息：按 D2 标注，供对外接口按级别过滤。
-        self.events.append(
+    def _emit_state_on(
+        self,
+        conn: sqlite3.Connection,
+        task_id: TaskId | str,
+        state: str,
+        message: str | None,
+        *,
+        actor: str = "engine",
+        idempotency_key: str | None = None,
+    ) -> None:
+        """状态事件 + 终态通知写入调用方事务（不执行任何网络 I/O）。"""
+        tid = str(task_id)
+        self.events.append_on(
+            conn,
             EventType.TASK_STATE,
-            task_id=task_id,
-            actor="engine",
+            task_id=tid,
+            actor=actor,
             payload={"state": state, "message": message or ""},
             data_class=DataClass.D2,
+            idempotency_key=idempotency_key,
         )
         if state in {"succeeded", "failed", "cancelled"}:
             from bacmap.tasks import notifications
 
-            notifications.append(
-                self.home,
-                str(task_id),
+            notifications.append_on(
+                conn,
+                tid,
                 "finished",
                 state=state,
                 progress_pct=100,
             )
-            # 终态同步投递（不依赖 Web 的 notifier 线程）；失败只记录在 watch。
-            notifications.deliver_task(self.home, str(task_id))
+
+    def _transition(
+        self,
+        task_id: TaskId,
+        new_state: TaskState,
+        message: str | None = None,
+        *,
+        from_states: tuple[str, ...] | None = None,
+        actor: str = "engine",
+    ) -> bool:
+        """条件状态迁移与事件/通知同事务提交；返回是否实际发生迁移。"""
+        now = datetime.now(UTC).isoformat()
+        with self._tx() as conn:
+            if from_states is None:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = ?, updated_at = ?,"
+                    " message = COALESCE(?, message) WHERE task_id = ?",
+                    (new_state.value, now, message, task_id),
+                )
+            else:
+                marks = ",".join("?" for _ in from_states)
+                sql = (
+                    "UPDATE tasks SET state = ?, updated_at = ?,"  # noqa: S608 — marks 仅固定占位符
+                    " message = COALESCE(?, message) WHERE task_id = ?"
+                    f" AND state IN ({marks})"
+                )
+                cur = conn.execute(
+                    sql,
+                    (new_state.value, now, message, task_id, *from_states),
+                )
+            changed = cur.rowcount > 0
+            if changed:
+                self._emit_state_on(conn, task_id, new_state.value, message, actor=actor)
+        return changed
+
+    def _transition_from_running(
+        self, task_id: TaskId, new_state: str, message: str | None
+    ) -> bool:
+        """条件状态更新：仅当当前为 running 才写入（防与 approve() 的写竞态把终态降级）。"""
+        return self._transition(
+            task_id,
+            TaskState(new_state),
+            message,
+            from_states=(TaskState.RUNNING.value,),
+        )
+
+    def _emit_state(self, task_id: TaskId, state: str, message: str | None) -> None:
+        with self._tx() as conn:
+            self._emit_state_on(conn, task_id, state, message)
 
     def cancel(self, task_id: TaskId) -> None:
         with self._conn() as conn:
@@ -492,23 +602,45 @@ class DbosTaskEngine:
             ).fetchone()
         if row is None:
             raise KeyError(f"no such task: {task_id}")
-        # 终态任务不得被"取消"改写（否则会篡改已完成/已失败的历史状态）。
-        if row["state"] in (
+        terminal = (
             TaskState.SUCCEEDED.value,
             TaskState.FAILED.value,
             TaskState.CANCELLED.value,
-        ):
+        )
+        # 终态任务不得被"取消"改写（否则会篡改已完成/已失败的历史状态）。
+        if row["state"] in terminal:
             raise ValueError(
                 f"task {task_id} is already {row['state']!r}; "
                 "only non-terminal tasks can be cancelled"
             )
+        changed = self._transition(
+            task_id,
+            TaskState.CANCELLED,
+            None,
+            from_states=(
+                TaskState.PENDING.value,
+                TaskState.RUNNING.value,
+                TaskState.AWAITING_APPROVAL.value,
+                TaskState.PAUSED.value,
+            ),
+        )
+        if not changed:
+            # running→终态完成恰在查询与更新之间：不要覆盖终态，按当前状态报冲突。
+            with self._conn() as conn:
+                current = conn.execute(
+                    "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            current_state = str(current["state"]) if current is not None else "missing"
+            raise ValueError(
+                f"task {task_id} is already {current_state!r}; "
+                "only non-terminal tasks can be cancelled"
+            )
         if row["workflow_id"]:
-            DBOS.cancel_workflow(row["workflow_id"])
-        self._update_state(task_id, TaskState.CANCELLED)
-        # v1.10.24：杀掉该任务遗留的生信进程树（snakemake 及其子进程
-        # diamond/bakta/emapper 等）。DBOS 的 cancel 是协作式的——只标记
-        # 工作流状态，不会终止正在执行的 subprocess。不杀的话 diamond
-        # 会持续吃满 CPU 直到自然结束（实测取消后 >10 分钟仍在跑）。
+            try:
+                DBOS.cancel_workflow(row["workflow_id"])
+            except Exception:
+                logger.warning("cancel: cancel_workflow %s failed", task_id, exc_info=True)
+        # v1.10.24：杀掉该任务遗留的生信/沙箱进程树。
         _kill_task_pipeline_processes(str(task_id))
 
     def pause(self, task_id: TaskId) -> None:
@@ -532,13 +664,29 @@ class DbosTaskEngine:
                 DBOS.cancel_workflow(row["workflow_id"])
             except Exception:  # 工作流可能已终态：以任务行为准
                 logger.warning("pause: cancel_workflow %s failed", task_id, exc_info=True)
-        self._update_state(task_id, TaskState.PAUSED, "paused by user")
+        changed = self._transition(
+            task_id,
+            TaskState.PAUSED,
+            "paused by user",
+            from_states=(TaskState.RUNNING.value, TaskState.PENDING.value),
+        )
+        if not changed:
+            with self._conn() as conn:
+                current = conn.execute(
+                    "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            current_state = str(current["state"]) if current is not None else "missing"
+            raise ValueError(
+                f"task {task_id} state changed to {current_state!r}; cannot pause"
+            )
 
     def resume(self, task_id: TaskId) -> None:
-        """恢复 paused/failed(interrupted) 任务（v1.10.22）。
+        """恢复 paused/failed/cancelled 任务（v1.10.22）。
 
         清掉旧工作流行后以**同一 task_id** 重建工作流：snakemake
         ``--rerun-incomplete`` 在同一 run 目录续跑，已完成规则不重算。
+        若该任务旧的管线/沙箱进程仍存活（pause 不强杀管线），拒绝重启，
+        避免同 run 目录并发写（LockException/产物交错）。
         """
         with self._conn() as conn:
             row = conn.execute(
@@ -556,18 +704,19 @@ class DbosTaskEngine:
                 f"task {task_id} state is {row['state']!r}; "
                 "only paused/failed/cancelled tasks can resume"
             )
+        pgids, pids = _task_process_targets(str(task_id))
+        if pgids or pids:
+            raise ValueError(
+                f"task {task_id} still has pipeline processes running "
+                f"({len(pgids)} process group(s), {len(pids)} process(es)); "
+                "wait for them to finish or cancel the task before resuming"
+            )
         task_type = TaskType(row["task_type"])
         params = json.loads(row["params_json"])
         params.setdefault("home", str(self.home))
         params["task_id"] = str(task_id)
         params["resumed"] = True
         self._restart_workflow(task_id, task_type, params, actor="resume")
-        self.events.append(
-            EventType.TASK_SUBMITTED,
-            task_id=str(task_id),
-            actor="resume",
-            payload={"task_type": row["task_type"], "resumed": True},
-        )
 
     def _restart_workflow(
         self, task_id: TaskId, task_type: TaskType, params: dict[str, Any], *, actor: str
@@ -583,19 +732,63 @@ class DbosTaskEngine:
             _DBOS.delete_workflow(str(task_id))
         except Exception:
             logger.warning("restart: delete_workflow %s failed", task_id, exc_info=True)
-        with self._conn() as conn:
-            conn.execute(
-                "UPDATE tasks SET state = ?, message = '', current_step = ?, "
-                "updated_at = ? WHERE task_id = ?",
-                (
-                    TaskState.RUNNING.value,
-                    task_type.value,
-                    datetime.now(UTC).isoformat(),
-                    str(task_id),
-                ),
+        expected = (
+            (TaskState.AWAITING_APPROVAL.value,)
+            if actor == "approval"
+            else (
+                TaskState.PAUSED.value,
+                TaskState.FAILED.value,
+                TaskState.CANCELLED.value,
             )
-        with SetWorkflowID(str(task_id)):
-            _DBOS.start_workflow(workflow, params)
+        )
+        marks = ",".join("?" for _ in expected)
+        sql = (
+            "UPDATE tasks SET state = ?, message = '', current_step = ?,"  # noqa: S608 — marks 仅固定占位符
+            f" updated_at = ? WHERE task_id = ? AND state IN ({marks})"
+        )
+        with self._tx() as conn:
+            changed = (
+                conn.execute(
+                    sql,
+                    (
+                        TaskState.RUNNING.value,
+                        task_type.value,
+                        datetime.now(UTC).isoformat(),
+                        str(task_id),
+                        *expected,
+                    ),
+                ).rowcount
+                > 0
+            )
+            if changed and actor == "resume":
+                self.events.append_on(
+                    conn,
+                    EventType.TASK_SUBMITTED,
+                    task_id=str(task_id),
+                    actor="resume",
+                    payload={"task_type": task_type.value, "resumed": True},
+                )
+        if not changed:
+            with self._conn() as conn:
+                current = conn.execute(
+                    "SELECT state FROM tasks WHERE task_id = ?", (str(task_id),)
+                ).fetchone()
+            current_state = str(current["state"]) if current is not None else "missing"
+            raise ValueError(
+                f"task {task_id} state changed to {current_state!r}; cannot restart"
+            )
+        try:
+            with SetWorkflowID(str(task_id)):
+                _DBOS.start_workflow(workflow, params)
+        except Exception as exc:
+            logger.exception("restart: start_workflow %s failed", task_id)
+            self._transition(
+                task_id,
+                TaskState.FAILED,
+                f"workflow start failed: {type(exc).__name__}: {exc}"[:500],
+                from_states=(TaskState.RUNNING.value,),
+            )
+            raise
 
     def restart_for_approval(self, task_id: TaskId) -> None:
         """代码审核通过后重启 DAG 工作流（AWAITING_APPROVAL → RUNNING）。"""
@@ -621,40 +814,121 @@ class DbosTaskEngine:
 
     def approve(self, task_id: TaskId, approval: Approval) -> None:
         now = datetime.now(UTC).isoformat()
-        with self._conn() as conn:
+        decision = str(getattr(approval.decision, "value", approval.decision))
+        restart_after: tuple[TaskType, dict[str, Any]] | None = None
+        finalizer_error: Exception | None = None
+        with self._tx() as conn:
             row = conn.execute(
-                "SELECT state, task_type, workflow_id FROM tasks WHERE task_id = ?", (task_id,)
+                "SELECT state, task_type, params_json FROM tasks WHERE task_id = ?",
+                (task_id,),
             ).fetchone()
-        if row is None:
-            raise KeyError(f"no such task: {task_id}")
-        if row["state"] != TaskState.AWAITING_APPROVAL.value:
-            raise ValueError(
-                f"task {task_id} state is {row['state']!r}; "
-                "only awaiting_approval tasks can be approved"
+            if row is None:
+                raise KeyError(f"no such task: {task_id}")
+            if row["state"] != TaskState.AWAITING_APPROVAL.value:
+                raise ValueError(
+                    f"task {task_id} state is {row['state']!r}; "
+                    "only awaiting_approval tasks can be approved"
+                )
+            task_type = str(row["task_type"])
+            try:
+                loaded = json.loads(row["params_json"] or "{}")
+                params: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+            except ValueError:
+                params = {}
+            is_research_dag = (
+                task_type == TaskType.RESEARCH.value
+                and str(params.get("analysis") or "") == "dag"
             )
-        decision = getattr(approval.decision, "value", approval.decision)
-        with self._conn() as conn:
+            # 原子 claim：BEGIN IMMEDIATE 串行化并发 approve；审批记录与任务
+            # 状态迁移同事务提交，后续 finalizer 失败/崩溃不留下可重复审批的
+            # awaiting 状态或重复审批行。
             conn.execute(
                 "INSERT INTO approvals (task_id, approver, decision, signature, comment, at)"
                 " VALUES (?,?,?,?,?,?)",
                 (task_id, approval.approver, decision, approval.signature, approval.comment, now),
             )
-        self.events.append(
-            EventType.TASK_APPROVAL,
-            task_id=task_id,
-            actor=approval.approver,
-            payload={"decision": str(decision)},
-        )
-        if decision != "approve":
-            self._update_state(task_id, TaskState.FAILED, f"rejected by {approval.approver}")
-            return
-        finalizer = _APPROVE_FINALIZERS.get(row["task_type"])
-        new_state, message = (
-            finalizer(self.home, task_id, approval)
-            if finalizer is not None
-            else (TaskState.SUCCEEDED, f"approved by {approval.approver}")
-        )
-        self._update_state(task_id, new_state, message)
+            self.events.append_on(
+                conn,
+                EventType.TASK_APPROVAL,
+                task_id=str(task_id),
+                actor=approval.approver,
+                payload={"decision": decision},
+            )
+            if decision != "approve":
+                message = f"rejected by {approval.approver}"
+                conn.execute(
+                    "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
+                    " WHERE task_id = ?",
+                    (TaskState.FAILED.value, message, now, task_id),
+                )
+                self._emit_state_on(conn, task_id, TaskState.FAILED.value, message)
+            elif is_research_dag:
+                message = f"code approved by {approval.approver}"
+                conn.execute(
+                    "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
+                    " WHERE task_id = ?",
+                    (TaskState.RUNNING.value, message, now, task_id),
+                )
+                self._emit_state_on(conn, task_id, TaskState.RUNNING.value, message)
+                restart_params = dict(params)
+                restart_params.setdefault("home", str(self.home))
+                restart_params["task_id"] = str(task_id)
+                restart_params["resumed"] = True
+                restart_after = (TaskType(task_type), restart_params)
+                try:
+                    DBOS.delete_workflow(str(task_id))
+                except Exception:
+                    logger.warning(
+                        "approve: delete_workflow %s failed", task_id, exc_info=True
+                    )
+            else:
+                finalizer = _APPROVE_FINALIZERS.get(task_type)
+                if finalizer is not None and task_type == TaskType.RESEARCH.value:
+                    # 非 DAG research 审批无副作用（不再开 tasks.sqlite 连接）。
+                    new_state, message = (
+                        TaskState.SUCCEEDED,
+                        f"approved by {approval.approver}",
+                    )
+                elif finalizer is not None:
+                    try:
+                        new_state, message = finalizer(self.home, str(task_id), approval)
+                    except Exception as exc:
+                        logger.exception("approval finalizer failed for %s", task_id)
+                        new_state = TaskState.FAILED
+                        message = (
+                            f"approval finalizer failed: {type(exc).__name__}: {exc}"
+                        )[:500]
+                        finalizer_error = exc
+                else:
+                    new_state, message = (
+                        TaskState.SUCCEEDED,
+                        f"approved by {approval.approver}",
+                    )
+                conn.execute(
+                    "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
+                    " WHERE task_id = ?",
+                    (new_state.value, message, now, task_id),
+                )
+                self._emit_state_on(conn, task_id, new_state.value, message)
+        if restart_after is not None:
+            task_type_enum, restart_params = restart_after
+            workflow = self._workflows().get(task_type_enum)
+            if workflow is None:
+                raise ValueError(f"task type {task_type_enum.value!r} cannot be restarted")
+            try:
+                with SetWorkflowID(str(task_id)):
+                    DBOS.start_workflow(workflow, restart_params)
+            except Exception as exc:
+                logger.exception("approve: start_workflow %s failed", task_id)
+                self._transition(
+                    task_id,
+                    TaskState.FAILED,
+                    f"workflow start failed: {type(exc).__name__}: {exc}"[:500],
+                    from_states=(TaskState.RUNNING.value,),
+                )
+                raise
+        if finalizer_error is not None:
+            raise finalizer_error
 
     def _reconcile_running(self) -> None:
         """把仍在 running 的任务按工作流实际终态落库（列表/概览读取时惰性对账）。
@@ -754,12 +1028,27 @@ class DbosTaskEngine:
             rows = conn.execute("SELECT state, COUNT(*) AS n FROM tasks GROUP BY state").fetchall()
         return {str(r["state"]): int(r["n"]) for r in rows}
 
-    def _update_state(self, task_id: TaskId, state: TaskState, message: str | None = None) -> None:
+    def _update_state(
+        self,
+        task_id: TaskId,
+        state: TaskState,
+        message: str | None = None,
+        *,
+        from_states: tuple[str, ...] | None = None,
+    ) -> bool:
+        if from_states is not None:
+            return self._transition(task_id, state, message, from_states=from_states)
         now = datetime.now(UTC).isoformat()
-        with self._conn() as conn:
-            conn.execute(
-                "UPDATE tasks SET state = ?, updated_at = ?, message = COALESCE(?, message)"
-                " WHERE task_id = ?",
-                (state.value, now, message, task_id),
+        with self._tx() as conn:
+            changed = (
+                conn.execute(
+                    "UPDATE tasks SET state = ?, updated_at = ?,"
+                    " message = COALESCE(?, message) WHERE task_id = ? AND state != ?"
+                    " AND (state NOT IN ('succeeded', 'failed', 'cancelled') OR state = ?)",
+                    (state.value, now, message, task_id, state.value, state.value),
+                ).rowcount
+                > 0
             )
-        self._emit_state(task_id, state.value, message)
+            if changed:
+                self._emit_state_on(conn, task_id, state.value, message)
+        return changed

@@ -186,10 +186,12 @@ P1 output is `TEST/UNVERIFIED` (open-test) or `REVIEW REQUIRED`.
 
 ### 3.6 `bio_*` tools
 
-The 27 registry tools are documented in [Tool registry](tools.md). Under `cloud`, only tools within
-the data ceiling are registered; under `local-trusted`, all read/compute tools are available. Four
-`write` tools (`bio_analyze_pathogen`, `bio_generate_report`, `bio_add_metadata`,
-`bio_add_lab_result`) are never exposed directly; use tasks/plans/records.
+The 26 registry tools are documented in [Tool registry](tools.md). Under `cloud`, only tools within
+the data ceiling are registered; under `local-trusted`, all 16 read/compute tools are available.
+The 10 `write` tools (including `bio_analyze_pathogen`, `bio_generate_report`, the output-writing
+`bio_align`/`bio_samtools`/`bio_variant`/`bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast`,
+and `bio_verify_result`) are never exposed directly; use tasks/plans/records. The AMR-summary
+figure tool that writes exported tables/figures is likewise chat-only, not an MCP tool.
 
 ### 3.7 Optional gaxis chart tools
 

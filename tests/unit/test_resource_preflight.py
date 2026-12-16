@@ -26,7 +26,13 @@ def _populate(home: Path) -> tuple[Path, Path]:
     amr.mkdir(parents=True)
     (amr / "AMR_CDS.fa").write_text(">x\nACGT\n")
     gspec = home / "gspec"
-    for name in ("vfdb", "card", "plasmidfinder"):
+    from bacmap.core.analysis.database_panels import PANEL_DATABASES
+    from bacmap.core.pathogen_registry import get_workflow_tables
+
+    names = set(PANEL_DATABASES)
+    for screens in get_workflow_tables().gspec_screens.values():
+        names.update(screens)
+    for name in names:
         (gspec / name).mkdir(parents=True)
         (gspec / name / "records.jsonl").write_text("")
     gmlst = home / "gmlst"
@@ -177,7 +183,13 @@ def _resources(home: Path) -> tuple[Path, Path]:
     amr.mkdir(parents=True)
     (amr / "AMR_CDS.fa").write_text(">x\nACGT\n")
     gspec = home / "gspec"
-    for name in ("vfdb", "card", "plasmidfinder"):
+    from bacmap.core.analysis.database_panels import PANEL_DATABASES
+    from bacmap.core.pathogen_registry import get_workflow_tables
+
+    names = set(PANEL_DATABASES)
+    for screens in get_workflow_tables().gspec_screens.values():
+        names.update(screens)
+    for name in names:
         (gspec / name).mkdir(parents=True)
         (gspec / name / "records.jsonl").write_text("")
     gmlst = home / "gmlst"

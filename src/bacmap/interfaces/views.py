@@ -93,6 +93,8 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
     amr = steps.get("amr", {}) or {}
     card = amr.get("abricate_card", []) if isinstance(amr, dict) else []
     vfdb = amr.get("abricate_vfdb", []) if isinstance(amr, dict) else []
+    victors = amr.get("victors", []) if isinstance(amr, dict) else []
+    amr_panels = amr.get("databases", {}) if isinstance(amr, dict) else {}
     plasmid_steps = steps.get("plasmid", {}) or {}
     plasmid = plasmid_steps.get("plasmidfinder", []) if isinstance(plasmid_steps, dict) else []
     dec = steps.get("dec", {}) if isinstance(steps.get("dec", {}), dict) else {}
@@ -106,6 +108,22 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
 
     card_genes = _genes(card)
     vfdb_genes = _genes(vfdb)
+    victors_genes = _genes(victors)
+    virulence_genes = sorted(set(vfdb_genes) | set(victors_genes))
+    amr_counts = {
+        str(name): len(rows)
+        for name, rows in (amr_panels.items() if isinstance(amr_panels, dict) else [])
+        if isinstance(rows, list)
+    }
+    amr_genes = sorted(
+        {
+            str(hit.get("GENE", ""))
+            for rows in (amr_panels.values() if isinstance(amr_panels, dict) else [])
+            if isinstance(rows, list)
+            for hit in rows
+            if isinstance(hit, dict) and hit.get("GENE")
+        }
+    )
     # v1.10.41：列表展示基因组大小 / contigs / GC（与报告同一数据源）。
     metrics = summary_metrics(steps if isinstance(steps, dict) else {})
     return {
@@ -116,12 +134,20 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
         "serovar": serovar,
         "n_card": len(card) if isinstance(card, list) else 0,
         "n_vfdb": len(vfdb) if isinstance(vfdb, list) else 0,
+        "n_victors": len(victors) if isinstance(victors, list) else 0,
+        "n_virulence": len(virulence_genes),
+        "amr_counts": amr_counts,
+        "amr_genes": amr_genes,
+        "n_amr": sum(amr_counts.values()),
+        "n_amr_panels": len(amr_counts),
         "n_plasmid": len(plasmid) if isinstance(plasmid, list) else 0,
         "ipaH": dec.get("ipaH", "N/A"),
         "pathotype": dec.get("pathotype", "N/A"),
         "prelim": summary.get("_prelim", False),
         "card_genes": card_genes,
         "vfdb_genes": vfdb_genes,
+        "victors_genes": victors_genes,
+        "virulence_genes": virulence_genes,
         "plasmids": sorted(
             {str(p.get("GENE", "")) for p in plasmid if isinstance(p, dict) and p.get("GENE")}
         )
@@ -167,13 +193,50 @@ def list_runs(
     sort: str = "started_at",
     order: str = "desc",
 ) -> list[dict[str, Any]]:
-    """运行记录列表（ADR-18 证据链的只读入口）。"""
+    """运行记录列表（ADR-18 证据链的只读入口）。
+
+    v1.10.73：附带所属任务的 ``task_state`` 与 ``usable``。运行记录本身是
+    证据账本，失败/取消的运行也会保留供审计与重分析；但研究关联默认只能
+    选择已完成且满足结果可用性的 run（前端过滤，API 仍如实返回全部记录）。
+    """
     from bacmap.store import runs as runs_store
 
     db = Path(home) / "runs.sqlite"
     if not db.is_file():
         return []
-    return runs_store.list_runs(db, limit, offset=offset, sort=sort, order=order)
+    rows = runs_store.list_runs(db, limit, offset=offset, sort=sort, order=order)
+    task_states = _task_states(home, [str(row.get("task_id", "")) for row in rows])
+    for row in rows:
+        state = task_states.get(str(row.get("task_id", "")), "")
+        row["task_state"] = state or "unknown"
+        row["usable"] = (
+            state == "succeeded"
+            and bool(row.get("finished_at"))
+        ) or (not state and bool(row.get("finished_at")))
+    return rows
+
+
+def _task_states(home: Path | str, task_ids: list[str]) -> dict[str, str]:
+    """批量读取 tasks.sqlite 的任务状态（缺失/旧库时返回空映射）。"""
+    ids = sorted({task_id for task_id in task_ids if task_id})
+    db = Path(home) / "tasks.sqlite"
+    if not ids or not db.is_file():
+        return {}
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT task_id, state FROM tasks WHERE task_id IN ({placeholders})",  # noqa: S608
+                ids,
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return {str(row[0]): str(row[1]) for row in rows}
 
 
 def count_runs(home: Path | str) -> int:
@@ -368,29 +431,48 @@ def load_summaries(engine: DbosTaskEngine) -> list[dict[str, Any]]:
     return out
 
 
+def _summary_candidates(results: Path) -> list[tuple[str, Path | None, Path | None]]:
+    """样本目录 → (sample, final summary, prelim summary)，按 sample 排序。
+
+    只认同名 summary；final 优先、prelim 仅作流式回退（与 load_summaries 一致）。
+    """
+    finals: dict[str, Path] = {}
+    prelims: dict[str, Path] = {}
+    for p in results.glob("*/report/*_summary.json"):
+        sid = p.parent.parent.name
+        if p.name == f"{sid}_summary.json":
+            finals[sid] = p
+    for p in results.glob("*/report/*_summary.prelim.json"):
+        sid = p.parent.parent.name
+        if p.name == f"{sid}_summary.prelim.json":
+            prelims[sid] = p
+    return [
+        (sid, finals.get(sid), prelims.get(sid)) for sid in sorted(set(finals) | set(prelims))
+    ]
+
+
 def sample_page(
     home: Path, cursor: str | None, limit: int
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """按样本 ID 排序的游标分页：只列目录项，仅解析本页 summary（v1.5.2）。"""
+    """按样本 ID 排序的游标分页：只列目录项，仅解析本页 summary（v1.5.2）。
+
+    v1.10.24 流式兼容：没有最终 summary 时回退 prelim（与 load_summaries 一致）。
+    """
     results = Path(home) / "results"
-    # 只收与样本目录同名的 summary（与 report_path 口径一致）
-    paths = sorted(
-        (
-            p
-            for p in results.glob("*/report/*_summary.json")
-            if p.name == f"{p.parent.parent.name}_summary.json"
-        ),
-        key=lambda p: p.parent.parent.name,
-    )
+    candidates = _summary_candidates(results)
     if cursor:
-        paths = [p for p in paths if p.parent.parent.name > cursor]
+        candidates = [c for c in candidates if c[0] > cursor]
     page: list[dict[str, Any]] = []
     has_more = False
-    for sj in paths:
+    for _sid, final_path, prelim_path in candidates:
         if len(page) == limit:
             has_more = True
             break
-        data = _read_summary(sj)
+        data = _read_summary(final_path) if final_path is not None else None
+        if data is None and prelim_path is not None:
+            data = _read_summary(prelim_path)
+            if data is not None:
+                data.setdefault("_prelim", True)
         if data is not None:
             page.append(sample_digest(data))
     next_cursor = str(page[-1]["sample_id"]) if page and has_more else None
@@ -398,13 +480,9 @@ def sample_page(
 
 
 def count_samples(home: Path | str) -> int:
-    """样本 summary 数量（分页 total；不解析内容）。"""
+    """样本 summary 数量（分页 total；不解析内容，final/prelim 去重）。"""
     results = Path(home) / "results"
-    return sum(
-        1
-        for p in results.glob("*/report/*_summary.json")
-        if p.name == f"{p.parent.parent.name}_summary.json"
-    )
+    return len(_summary_candidates(results))
 
 
 SAMPLE_SORT_FIELDS = ("sample_id", "genome_size", "contigs", "gc_pct")
@@ -510,7 +588,11 @@ def search_rows(
                 str(r.get("pathotype", "")),
                 str(r.get("ipaH", "")),
                 *r.get("card_genes", []),
+                *r.get("amr_genes", []),
                 *r.get("vfdb_genes", []),
+                *r.get("victors_genes", []),
+                *r.get("virulence_genes", []),
+                *r.get("plasmids", []),
             ]
         ).lower()
         if terms and not all(t in hay for t in terms):
@@ -519,12 +601,25 @@ def search_rows(
             continue
         if st_u and str(r.get("st", "")).upper() != st_u:
             continue
-        if gene_l and gene_l not in [
-            g.lower() for g in (*r.get("card_genes", []), *r.get("vfdb_genes", []))
-        ]:
+        if gene_l and gene_l not in _sample_gene_names(r):
             continue
         hits.append(r)
     return hits
+
+
+def _sample_gene_names(row: dict[str, Any]) -> set[str]:
+    """展示行里的全部基因名（CARD/通用 AMR 面板/VFDB/Victors），小写去重。"""
+    return {
+        str(g).lower()
+        for key in (
+            "card_genes",
+            "amr_genes",
+            "vfdb_genes",
+            "victors_genes",
+            "virulence_genes",
+        )
+        for g in (row.get(key) or [])
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -578,6 +673,10 @@ ISOLATE_SORT_FIELDS = {
 }
 
 
+_SPECIMEN_ENRICH_SORTS = frozenset({"species", "n_results", "last_analysis", "sample_type"})
+_ISOLATE_ENRICH_SORTS = frozenset({"species", "st", "serotype", "n_results", "last_analysis"})
+
+
 def specimen_rows(
     home: Path | str,
     limit: int = 200,
@@ -588,21 +687,37 @@ def specimen_rows(
     sort: str = "specimen_id",
     order: str = "asc",
 ) -> list[dict[str, Any]]:
-    """样本列表（菌株数 + 结果索引中的物种/最近分析）；库缺失返回 []。"""
+    """样本列表（菌株数 + 结果索引中的物种/最近分析）；库缺失返回 []。
+
+    过滤/分页尽量下推 SQLite：默认 ``specimen_id ASC`` 只取当前页并 enrich 本页；
+    按 enrich 字段排序时才拉取（上限 ``SORT_FETCH_CAP``）并 enrich 全量。
+    """
     db = _identity_db(home)
     if not db.is_file():
         return []
     from bacmap.store.ordering import sort_dicts
     from bacmap.store.specimens import SpecimenService
 
-    with SpecimenService(db) as svc:
-        rows = svc.list(SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id)
-    _enrich_specimens(home, rows)
-    ordered = sort_dicts(
-        rows, SPECIMEN_SORT_FIELDS, sort, order, tiebreak="specimen_id", default="specimen_id"
-    )
+    key = sort if sort in SPECIMEN_SORT_FIELDS else "specimen_id"
+    descending = order == "desc"
+    limit_n = max(1, limit)
     start = max(0, offset)
-    return ordered[start : start + max(1, limit)]
+    with SpecimenService(db) as svc:
+        if key == "specimen_id" and not descending:
+            rows = svc.list(limit_n, start, query=query, owner_user_id=owner_user_id)
+            _enrich_specimens(home, rows)
+            return rows
+        rows = svc.list(SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id)
+    needs_enrich = key in _SPECIMEN_ENRICH_SORTS
+    if needs_enrich:
+        _enrich_specimens(home, rows)
+    ordered = sort_dicts(
+        rows, SPECIMEN_SORT_FIELDS, key, order, tiebreak="specimen_id", default="specimen_id"
+    )
+    page = ordered[start : start + limit_n]
+    if not needs_enrich:
+        _enrich_specimens(home, page)
+    return page
 
 
 def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
@@ -657,6 +772,15 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
         row["last_analysis"] = data.get("last_analysis", "")
 
 
+def _attach_library_counts(home: Path | str, rows: list[dict[str, Any]]) -> None:
+    """给菌株行补测序数据数量（仅对传入行读取 catalog 映射）。"""
+    if not rows:
+        return
+    libraries = _libraries_by_isolate(home)
+    for row in rows:
+        row["n_libraries"] = len(libraries.get(str(row.get("isolate_id")), []))
+
+
 def _enriched_isolates(
     home: Path | str,
     *,
@@ -670,13 +794,11 @@ def _enriched_isolates(
         return []
     from bacmap.store.isolates import IsolateService
 
-    libraries = _libraries_by_isolate(home)
     with IsolateService(db) as svc:
         rows = svc.list(
             limit=SORT_FETCH_CAP, offset=0, query=query, owner_user_id=owner_user_id
         )
-    for row in rows:
-        row["n_libraries"] = len(libraries.get(str(row.get("isolate_id")), []))
+    _attach_library_counts(home, rows)
     _enrich_isolates(home, rows)
     wanted = species.strip().lower()
     if wanted:
@@ -695,17 +817,62 @@ def isolate_rows(
     sort: str = "isolate_id",
     order: str = "asc",
 ) -> list[dict[str, Any]]:
-    """菌株列表（测序数据数量 + 结果索引中的物种/型别/最近分析）。"""
+    """菌株列表（测序数据数量 + 结果索引中的物种/型别/最近分析）。
+
+    默认 ``isolate_id ASC`` 且无物种过滤时只取当前页并 enrich 本页；其余组合按
+    排序字段决定是否需要全量 enrich，避免 20k 全表 enrich 后再切片。
+    """
+    from bacmap.store.isolates import IsolateService
     from bacmap.store.ordering import sort_dicts
 
-    rows = _enriched_isolates(
-        home, query=query, owner_user_id=owner_user_id, species=species
-    )
-    ordered = sort_dicts(
-        rows, ISOLATE_SORT_FIELDS, sort, order, tiebreak="isolate_id", default="isolate_id"
-    )
+    db = _identity_db(home)
+    if not db.is_file():
+        return []
+    key = sort if sort in ISOLATE_SORT_FIELDS else "isolate_id"
+    descending = order == "desc"
+    limit_n = max(1, limit)
     start = max(0, offset)
-    return ordered[start : start + max(1, limit)]
+    wanted_species = species.strip().lower()
+    with IsolateService(db) as svc:
+        if key == "isolate_id" and not descending and not wanted_species:
+            page = svc.list(
+                limit_n, start, query=query, owner_user_id=owner_user_id
+            )
+            _attach_library_counts(home, page)
+            _enrich_isolates(home, page)
+            return page
+        rows = svc.list(
+            SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id
+        )
+    needs_enrich = bool(wanted_species) or key in _ISOLATE_ENRICH_SORTS
+    if needs_enrich:
+        _enrich_isolates(home, rows)
+        if wanted_species:
+            rows = [
+                row for row in rows if str(row.get("species", "")).lower() == wanted_species
+            ]
+        if key == "n_libraries":
+            _attach_library_counts(home, rows)
+        ordered = sort_dicts(
+            rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+        )
+        page = ordered[start : start + limit_n]
+        if key != "n_libraries":
+            _attach_library_counts(home, page)
+        return page
+    if key == "n_libraries":
+        _attach_library_counts(home, rows)
+        ordered = sort_dicts(
+            rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+        )
+        return ordered[start : start + limit_n]
+    ordered = sort_dicts(
+        rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+    )
+    page = ordered[start : start + limit_n]
+    _attach_library_counts(home, page)
+    _enrich_isolates(home, page)
+    return page
 
 
 def _enrich_isolates(home: Path | str, rows: list[dict[str, Any]]) -> None:
@@ -896,20 +1063,33 @@ def identity_page(
     isolate_offset: int = 0,
     isolate_limit: int = 50,
 ) -> dict[str, Any]:
-    """统一检索的样本/菌株分页（v1.10.31）。"""
-    full = identity_search(home, query, 5000)
-    specimens = full["specimens"]
-    isolates = full["isolates"]
+    """统一检索的样本/菌株分页（v1.10.31）。
+
+    过滤/分页/count 下推到 SpecimenService/IsolateService，不再每次取 5000 条
+    后 Python 过滤（也避免 specimen_total 被旧 2000 上限截断）。
+    """
+    q = query.strip()
     so, io = max(0, specimen_offset), max(0, isolate_offset)
+    sl, il = max(1, specimen_limit), max(1, isolate_limit)
+    if not q:
+        specimens: list[dict[str, Any]] = []
+        isolates: list[dict[str, Any]] = []
+        specimen_total = 0
+        isolate_total = 0
+    else:
+        specimens = specimen_rows(home, sl, so, query=q)
+        isolates = isolate_rows(home, il, io, query=q)
+        specimen_total = count_specimens(home, query=q)
+        isolate_total = count_isolates(home, query=q)
     return {
-        "specimens": specimens[so : so + max(1, specimen_limit)],
-        "isolates": isolates[io : io + max(1, isolate_limit)],
-        "specimen_total": len(specimens),
-        "isolate_total": len(isolates),
+        "specimens": specimens,
+        "isolates": isolates,
+        "specimen_total": specimen_total,
+        "isolate_total": isolate_total,
         "specimen_offset": so,
         "isolate_offset": io,
-        "specimen_limit": max(1, specimen_limit),
-        "isolate_limit": max(1, isolate_limit),
+        "specimen_limit": sl,
+        "isolate_limit": il,
     }
 
 
@@ -917,28 +1097,11 @@ def identity_search(
     home: Path | str, query: str = "", limit: int = 200
 ) -> dict[str, Any]:
     """统一检索的样本/菌株部分（测序数据仍走原有的结构化 search）。"""
-    q = query.strip().lower()
+    q = query.strip()
     if not q:
         return {"specimens": [], "isolates": []}
-
-    def _match(fields: list[Any]) -> bool:
-        return q in " ".join(str(f) for f in fields if f).lower()
-
-    specimens = [
-        row
-        for row in specimen_rows(home, 2000)
-        if _match([row.get("specimen_id"), row.get("origin"), row.get("note")])
-    ][:limit]
-    isolates = [
-        row
-        for row in isolate_rows(home, 5000)
-        if _match(
-            [
-                row.get("isolate_id"),
-                row.get("specimen_id"),
-                row.get("lineage_id"),
-                row.get("passage"),
-            ]
-        )
-    ][:limit]
-    return {"specimens": specimens, "isolates": isolates}
+    limit_n = max(1, limit)
+    return {
+        "specimens": specimen_rows(home, limit_n, 0, query=q),
+        "isolates": isolate_rows(home, limit_n, 0, query=q),
+    }

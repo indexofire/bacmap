@@ -71,7 +71,14 @@ class LabResultService:
     def _row_to_result(self, row: sqlite3.Row) -> LabResult:
         d = dict(row)
         extra_str = d.pop("extra", None)
-        extra = json.loads(extra_str) if extra_str else {}
+        extra: dict[str, Any] = {}
+        if extra_str:
+            try:
+                parsed = json.loads(str(extra_str))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                extra = parsed
         return LabResult(
             id=d.get("id", ""),
             strain_id=d.get("strain_id", ""),
@@ -103,7 +110,11 @@ class LabResultService:
         now = datetime.now(UTC).isoformat()
         result_id = str(uuid4())
         subject_type = str(kwargs.pop("subject_type", "isolate") or "isolate")
+        if subject_type not in {"isolate", "specimen"}:
+            raise ValueError("subject_type must be 'isolate' or 'specimen'")
         subject_id = str(kwargs.pop("subject_id", "") or strain_id)
+        if subject_type == "isolate" and subject_id != strain_id:
+            raise ValueError("isolate lab result subject_id must equal strain_id")
 
         core_fields = {
             "id": result_id,
@@ -193,6 +204,19 @@ class LabResultService:
             "specimen",
         }:
             raise ValueError("subject_type must be 'isolate' or 'specimen'")
+        if "subject_type" in payload or "subject_id" in payload:
+            new_type = str(payload.get("subject_type", current.subject_type) or "")
+            new_id = str(
+                payload.get("subject_id", current.subject_id)
+                if payload.get("subject_id") is not None
+                else ""
+            )
+            if new_type != current.subject_type or new_id != str(current.subject_id or ""):
+                # 目标主体变更需重新做归属/存在性校验（调用方未必有权限）；
+                # 修改化验结果本身不得把结果移到别的样本/菌株名下。
+                raise ValueError(
+                    "lab result subject cannot be changed; delete and re-create instead"
+                )
         sets = ", ".join(f"{key} = ?" for key in payload)
         self._conn.execute(
             f"UPDATE lab_results SET {sets} WHERE id = ?",  # noqa: S608 — 列名来自本类白名单
@@ -225,13 +249,13 @@ class LabResultService:
         if category:
             rows = self._conn.execute(
                 "SELECT * FROM lab_results WHERE subject_type = 'isolate'"
-                " AND strain_id = ? AND category = ? ORDER BY test_name",
+                " AND subject_id = ? AND category = ? ORDER BY test_name",
                 (strain_id, category),
             ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT * FROM lab_results WHERE subject_type = 'isolate'"
-                " AND strain_id = ? ORDER BY category, test_name",
+                " AND subject_id = ? ORDER BY category, test_name",
                 (strain_id,),
             ).fetchall()
         return [self._row_to_result(r) for r in rows]
@@ -266,7 +290,9 @@ class LabResultService:
                 conditions.append("1 = 0")  # 显式空集 → 不返回任何行
             else:
                 placeholders = ", ".join("?" for _ in strain_ids)
-                conditions.append(f"strain_id IN ({placeholders})")
+                conditions.append(
+                    f"(subject_type = 'isolate' AND subject_id IN ({placeholders}))"
+                )
                 params.extend(strain_ids)
 
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
@@ -289,11 +315,15 @@ class LabResultService:
     def delete_by_strain(self, strain_id: str, category: str | None = None) -> int:
         if category:
             cur = self._conn.execute(
-                "DELETE FROM lab_results WHERE strain_id = ? AND category = ?",
+                "DELETE FROM lab_results WHERE subject_type = 'isolate'"
+                " AND subject_id = ? AND category = ?",
                 (strain_id, category),
             )
         else:
-            cur = self._conn.execute("DELETE FROM lab_results WHERE strain_id = ?", (strain_id,))
+            cur = self._conn.execute(
+                "DELETE FROM lab_results WHERE subject_type = 'isolate' AND subject_id = ?",
+                (strain_id,),
+            )
         return cur.rowcount
 
     def import_tsv(self, tsv_path: Path | str) -> int:

@@ -12,6 +12,79 @@ if TYPE_CHECKING:
     from .analysis.cgmlst_types import CgmlstProfile
 
 
+_GENE_NAME_FIELDS = (
+    "GENE",
+    "Gene symbol",
+    "Element symbol",
+    "gene",
+    "gene_name",
+)
+
+
+def gene_rows_names(rows: Any) -> list[str]:
+    """Extract gene symbols from abricate/gspec/AMRFinder row shapes."""
+    if not isinstance(rows, list):
+        return []
+    out: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key in _GENE_NAME_FIELDS:
+            value = row.get(key)
+            if value not in (None, ""):
+                text = str(value).strip()
+                if text:
+                    out.append(text)
+                break
+    return out
+
+
+def summary_amr_genes(amr: Any) -> list[str]:
+    """All AMR panel gene names from ``steps.amr`` (legacy keys + v1.10.72 panels)."""
+    if not isinstance(amr, dict):
+        return []
+    out: list[str] = []
+    databases = amr.get("databases")
+    if isinstance(databases, dict):
+        for rows in databases.values():
+            out.extend(gene_rows_names(rows))
+    for key in ("abricate_card", "amrfinderplus", "gspec_ncbi"):
+        out.extend(gene_rows_names(amr.get(key)))
+    return list(dict.fromkeys(out))
+
+
+def summary_virulence_genes(virulence_step: Any, amr: Any = None) -> list[str]:
+    """Virulence gene names from ``steps.virulence`` and legacy ``steps.amr`` keys."""
+    out: list[str] = []
+    if isinstance(virulence_step, dict):
+        databases = virulence_step.get("databases")
+        if isinstance(databases, dict):
+            for rows in databases.values():
+                out.extend(gene_rows_names(rows))
+        out.extend(gene_rows_names(virulence_step.get("vfdb")))
+    if isinstance(amr, dict):
+        for key in ("abricate_vfdb", "victors"):
+            out.extend(gene_rows_names(amr.get(key)))
+        databases = amr.get("vfdb_databases")
+        if isinstance(databases, dict):
+            for rows in databases.values():
+                out.extend(gene_rows_names(rows))
+    return list(dict.fromkeys(out))
+
+
+def summary_plasmid_genes(plasmid_step: Any) -> list[str]:
+    """Plasmid replicon names from ``steps.plasmid`` (legacy + panel DBs)."""
+    if not isinstance(plasmid_step, dict):
+        return []
+    out: list[str] = []
+    out.extend(gene_rows_names(plasmid_step.get("plasmidfinder")))
+    databases = plasmid_step.get("databases")
+    if isinstance(databases, dict):
+        for rows in databases.values():
+            out.extend(gene_rows_names(rows))
+    return list(dict.fromkeys(out))
+
+
 def sha256_text(text: str) -> str:
     """文本的 sha256 十六进制摘要（跨模块共享的唯一实现）。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -209,11 +282,15 @@ def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
     兼容。两者都缺 → 空列表。
     """
     root = Path(sample_dir)
-    json_path = root / "gspec" / f"{kind}.json"
-    if json_path.is_file():
-        rows = parse_gspec_report(json_path.read_text(encoding="utf-8"))
-        if rows or json_path.stat().st_size > 0:
-            return rows
+    # v1.10.72：通用面板写入 gspec/panels/<kind>.json；旧固定三库路径保留回退。
+    for json_path in (
+        root / "gspec" / "panels" / f"{kind}.json",
+        root / "gspec" / f"{kind}.json",
+    ):
+        if json_path.is_file():
+            rows = parse_gspec_report(json_path.read_text(encoding="utf-8"))
+            if rows or json_path.stat().st_size > 0:
+                return rows
     tsv_candidates = (
         [root / "plasmid" / "abricate_plasmidfinder.tsv"]
         if kind == "plasmidfinder"

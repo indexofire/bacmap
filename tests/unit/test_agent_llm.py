@@ -280,19 +280,15 @@ min_free_ram_gb_for_heavy_steps = 24
         assert cfg.resources.co_located is True
         assert cfg.resources.min_free_ram_gb_for_heavy_steps == 24.0
 
-    def test_cloud_limit_d3_requires_explicit_opt_in(self):
-        """D3 需要 cloud_allow_d3；D4 仍只允许调试双开关。"""
+    def test_cloud_limit_d3_requires_debug_double_switch(self):
+        """ADR-16：cloud D3/D4 仅调试双开关允许；cloud_allow_d3 不再生效。"""
         assert DataPolicy(cloud_max_data_class=DataClass.D2).cloud_max_data_class == DataClass.D2
         with pytest.raises(ValidationError):
             DataPolicy(cloud_max_data_class=DataClass.D3)
-        policy = DataPolicy(
-            cloud_max_data_class=DataClass.D3, cloud_allow_d3=True
-        )
-        assert policy.cloud_max_data_class == DataClass.D3
         with pytest.raises(ValidationError):
-            DataPolicy(
-                cloud_max_data_class=DataClass.D4, cloud_allow_d3=True
-            )
+            DataPolicy(cloud_max_data_class=DataClass.D3, cloud_allow_d3=True)
+        with pytest.raises(ValidationError):
+            DataPolicy(cloud_max_data_class=DataClass.D4, cloud_allow_d3=True)
 
     def test_debug_switch_allows_d4_cloud_limit(self, monkeypatch):
         monkeypatch.setattr("bacmap.config.debug_mode", lambda: True)

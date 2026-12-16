@@ -12,12 +12,19 @@ from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.i18n import T
 from bacmap.research import phylo, recipes, regression, reporting
 from bacmap.research.analyses import ResearchAnalysisService
+from bacmap.research.hotspot_mining import summarize_hotspot
+from bacmap.research.hotspot_report import (
+    generate_hotspot_report,
+    list_hotspot_reports,
+)
+from bacmap.research.hotspots import HotspotService, QueryValidationError
 from bacmap.research.models import (
     ArtifactKind,
     CreateSessionRequest,
     ResearchError,
     ResearchProfile,
 )
+from bacmap.research.references import ReferenceService
 from bacmap.research.service import (
     ResearchRequestService,
     ResearchService,
@@ -64,11 +71,15 @@ def run_show(args: argparse.Namespace) -> None:
 def run_create(args: argparse.Namespace) -> None:
     try:
         p = ResearchProfile(args.profile) if args.profile else default_profile()
+        spec = _load_json_arg(args.spec, "spec") if args.spec else {}
         view = _service(args).create_session(
             CreateSessionRequest(
                 run_id=args.run_id,
                 gene=args.gene,
                 test_name=args.test_name,
+                analysis_type=args.analysis_type,
+                spec=spec,
+                run_ids=[item.strip() for item in args.run_ids.split(",") if item.strip()],
                 profile=p,
                 study_id=args.study_id,
                 cohort_id=args.cohort_id,
@@ -922,6 +933,19 @@ def run_plan_create(args: argparse.Namespace) -> None:
         print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
 
 
+def run_plan_update(args: argparse.Namespace) -> None:
+    try:
+        plan = _object_service(args).update_plan(
+            args.plan_id, _load_json_arg(args.spec, "spec"), args.by
+        )
+    except Exception as exc:
+        raise _object_error(exc) from exc
+    if args.json:
+        _emit(plan.model_dump(mode="json"), True)
+    else:
+        print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
+
+
 def run_plan_freeze(args: argparse.Namespace) -> None:
     try:
         plan = _object_service(args).freeze_plan(args.plan_id, args.by)
@@ -944,6 +968,76 @@ def run_plan_run(args: argparse.Namespace) -> None:
         print(f"{view.session.session_id}  {view.session.status.value}")
         if view.stat:
             print(f"  n={view.stat.n}  OR={view.stat.odds_ratio}  p={view.stat.p_value}")
+
+
+def run_claim_export(args: argparse.Namespace) -> None:
+    from bacmap.research.claim_export import export_claim_evidence
+
+    try:
+        payload = export_claim_evidence(
+            Path(args.home),
+            args.claim_id,
+            actor=args.by,
+            out_path=args.out or None,
+        )
+    except (KeyError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(payload, True)
+    else:
+        print(f"{payload['export_id']}  {payload['sha256']}")
+        print(payload.get("out") or payload["path"])
+
+
+def run_claim_exports(args: argparse.Namespace) -> None:
+    from bacmap.research.claim_export import list_claim_exports
+
+    try:
+        items = list_claim_exports(Path(args.home), args.claim_id, limit=args.limit)
+    except KeyError as exc:
+        raise SystemExit(str(exc.args[0]) if exc.args else str(exc)) from exc
+    if args.json:
+        _emit(items, True)
+        return
+    for item in items:
+        print(f"{item['export_id']}  {item['created_at']}  {item['sha256'][:12]}")
+
+
+def run_claim_show(args: argparse.Namespace) -> None:
+    try:
+        context = _object_service(args).claim_context(args.claim_id)
+    except Exception as exc:
+        raise _object_error(exc) from exc
+    if args.json:
+        _emit(context, True)
+        return
+    claim = context["claim"]
+    print(f"{claim['claim_id']}  {claim['status']}  {claim['evidence_level']}")
+    print(f"  {claim['wording']}")
+    report = context.get("report")
+    session = context.get("session")
+    if report:
+        print(f"  report: {report['report_id']}  {report['sha256']}")
+    if session:
+        print(f"  session: {session['session']['session_id']}")
+    for edge in context["edges"]:
+        print(
+            f"  edge: {edge['edge_type']} -> "
+            f"{edge['dst_type']}:{edge['dst_id']}"
+        )
+
+
+def run_claim_from_session(args: argparse.Namespace) -> None:
+    try:
+        claim = _object_service(args).claim_from_session(
+            args.session_id, args.wording, args.level, args.by
+        )
+    except Exception as exc:
+        raise _object_error(exc) from exc
+    if args.json:
+        _emit(claim.model_dump(mode="json"), True)
+    else:
+        print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
 
 
 def run_claim_create(args: argparse.Namespace) -> None:
@@ -1116,6 +1210,488 @@ def run_benchmark(args: argparse.Namespace) -> None:
     _emit(out, args.json)
 
 
+
+
+def _hotspot_service(args: argparse.Namespace) -> HotspotService:
+    return HotspotService(Path(args.home))
+
+
+def _hotspot_error(exc: Exception) -> SystemExit:
+    return SystemExit(str(exc))
+
+
+def _reference_service(args: argparse.Namespace) -> ReferenceService:
+    return ReferenceService(Path(args.home))
+
+
+def run_reference_add(args: argparse.Namespace) -> None:
+    try:
+        payload = _reference_service(args).add_reference(
+            title=args.title,
+            doi=args.doi,
+            pmid=args.pmid,
+            authors=args.authors,
+            journal=args.journal,
+            year=args.year,
+            abstract=args.abstract,
+            url=args.url,
+            source=args.source,
+            actor=args.by,
+        )
+    except (ValueError, KeyError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(payload, True)
+    else:
+        print(f"{payload['reference_id']}  {payload['title']}")
+
+
+def run_reference_ls(args: argparse.Namespace) -> None:
+    items = _reference_service(args).list_references(args.q, args.limit)
+    if args.json:
+        _emit([item.model_dump(mode="json") for item in items], True)
+        return
+    for item in items:
+        print(
+            f"{item.reference_id}  {item.year or ''}  {item.journal}  {item.title}"
+        )
+
+
+def run_reference_show(args: argparse.Namespace) -> None:
+    try:
+        item = _reference_service(args).get_reference(args.reference_id)
+    except KeyError as exc:
+        raise SystemExit(str(exc.args[0]) if exc.args else str(exc)) from exc
+    if args.json:
+        _emit(item.model_dump(mode="json"), True)
+        return
+    print(f"{item.reference_id}  {item.title}")
+    print(f"  {item.authors} · {item.journal} {item.year or ''}")
+    print(f"  DOI {item.doi or '—'}  PMID {item.pmid or '—'}")
+
+
+def run_reference_link(args: argparse.Namespace) -> None:
+    try:
+        link = _reference_service(args).link_to_claim(
+            args.claim_id, args.reference_id, role=args.role, actor=args.by
+        )
+    except (KeyError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(link.model_dump(mode="json"), True)
+    else:
+        print(f"{link.claim_id} -> {link.reference_id}  {link.role}")
+
+
+def run_reference_unlink(args: argparse.Namespace) -> None:
+    try:
+        removed = _reference_service(args).unlink_from_claim(
+            args.claim_id, args.reference_id, actor=args.by
+        )
+    except (KeyError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit({"ok": removed}, True)
+    else:
+        print(f"removed={removed}")
+
+
+def run_reference_for_claim(args: argparse.Namespace) -> None:
+    try:
+        items = _reference_service(args).claim_references(args.claim_id)
+    except KeyError as exc:
+        raise SystemExit(str(exc.args[0]) if exc.args else str(exc)) from exc
+    if args.json:
+        _emit(items, True)
+        return
+    for item in items:
+        print(f"{item['reference_id']}  {item.get('role')}  {item.get('title')}")
+
+
+def run_reference_lookup(args: argparse.Namespace) -> None:
+    from bacmap.research.reference_lookup import (
+        LiteratureDisabledError,
+        LiteratureLookupError,
+        import_reference_lookup,
+    )
+
+    try:
+        payload = import_reference_lookup(
+            Path(args.home),
+            doi=args.doi,
+            pmid=args.pmid,
+            actor=args.by,
+        )
+    except (LiteratureDisabledError, LiteratureLookupError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(payload, True)
+    else:
+        print(f"{payload['reference_id']}  {payload['title']}")
+        print(
+            f"  {payload.get('authors', '')} · {payload.get('journal', '')} "
+            f"{payload.get('year') or ''}"
+        )
+
+
+def run_reference_import(args: argparse.Namespace) -> None:
+    from bacmap.research.reference_import import import_references
+
+    try:
+        if args.text:
+            text = args.text
+        elif args.file:
+            path = Path(args.file).expanduser()
+            text = path.read_text(encoding="utf-8")
+        else:
+            raise ValueError("reference import needs a file or --text")
+        result = import_references(
+            Path(args.home), text, fmt=args.format, actor=args.by
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(result, True)
+    else:
+        print(
+            f"parsed={result['parsed']} imported={result['imported']} "
+            f"deduplicated={result['deduplicated']} errors={len(result['errors'])}"
+        )
+        for error in result["errors"]:
+            print(f"  {error}")
+
+
+def run_reference_export(args: argparse.Namespace) -> None:
+    from bacmap.research.reference_format import render_bibliography
+
+    try:
+        service = _reference_service(args)
+        if args.claim_id:
+            refs = service.claim_references(args.claim_id)
+        else:
+            refs = [
+                item.model_dump(mode="json")
+                for item in service.list_references(args.q, 500)
+            ]
+        text = render_bibliography(refs, args.format)
+        if args.out:
+            target = Path(args.out).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+    except (KeyError, ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(
+            {
+                "format": args.format,
+                "count": len(refs),
+                "out": str(target) if args.out else "",
+                "text": "" if args.out else text,
+            },
+            True,
+        )
+    elif args.out:
+        print(str(target))
+    else:
+        print(text, end="")
+
+
+def run_hotspot_ls(args: argparse.Namespace) -> None:
+    items = _hotspot_service(args).list_hotspots(
+        args.limit, include_archived=args.include_archived, user_id=args.by
+    )
+    if args.json:
+        _emit([item.model_dump(mode="json") for item in items], True)
+        return
+    for item in items:
+        print(
+            f"{item.hotspot_id}  {item.status.value:<8} "
+            f"q={item.queryer_count:<2} matches={item.match_count:<4} "
+            f"unread={item.unread_count:<3} {item.title}"
+        )
+
+
+def run_hotspot_create(args: argparse.Namespace) -> None:
+    tags = [tag.strip() for tag in args.tags.split(",") if tag.strip()]
+    try:
+        hotspot = _hotspot_service(args).create_hotspot(
+            args.title, args.question, tags, actor=args.by
+        )
+    except (QueryValidationError, ValueError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(hotspot.model_dump(mode="json"), True)
+    else:
+        print(f"{hotspot.hotspot_id}  {hotspot.status.value}  {hotspot.title}")
+
+
+def run_hotspot_show(args: argparse.Namespace) -> None:
+    try:
+        detail = _hotspot_service(args).get_hotspot(
+            args.hotspot_id, match_limit=args.match_limit, user_id=args.by
+        )
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(detail, True)
+        return
+    hotspot = detail["hotspot"]
+    print(f"{hotspot['hotspot_id']}  {hotspot['status']}  {hotspot['title']}")
+    print(f"  question: {hotspot['question']}")
+    print(f"  queryers: {len(detail['queryers'])}  matches: {detail['match_total']}")
+    for queryer in detail["queryers"]:
+        print(
+            f"    {queryer['queryer_id']}  v{queryer['dsl_version']}  "
+            f"active={queryer['active']}  matches={queryer['match_count']}  "
+            f"{queryer['name']}"
+        )
+    for match in detail["matches"][:10]:
+        summary = (match.get("evidence") or {}).get("summary") or {}
+        print(
+            f"    {match['subject_id']}  {summary.get('species', '')}  "
+            f"{summary.get('mlst_st', '')}  {match['matched_at']}"
+        )
+
+
+def run_hotspot_scan(args: argparse.Namespace) -> None:
+    try:
+        result = _hotspot_service(args).scan_hotspot(args.hotspot_id, actor=args.by)
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(result, True)
+    else:
+        print(f"new matches: {result['new_matches']}")
+        for item in result["queryers"]:
+            print(
+                f"  {item.get('queryer_id')}: +{item.get('new_matches', 0)}"
+                f"  {item.get('error', '')}"
+            )
+
+
+def run_hotspot_promote(args: argparse.Namespace) -> None:
+    try:
+        result = _hotspot_service(args).promote(
+            args.hotspot_id,
+            question=args.question,
+            create_plan=args.create_plan,
+            actor=args.by,
+        )
+    except (KeyError, QueryValidationError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(result, True)
+    else:
+        print(f"study:  {result['study']['study_id']}")
+        print(f"cohort: {result['cohort']['cohort_id']}  members={result['members']}")
+        if result.get("plan"):
+            print(f"plan:   {result['plan']['plan_id']}  (draft)")
+        for warning in result.get("plan_warnings") or []:
+            print(f"  warning: {warning}")
+
+
+def run_hotspot_mining(args: argparse.Namespace) -> None:
+    try:
+        result = summarize_hotspot(
+            Path(args.home),
+            args.hotspot_id,
+            queryer_id=args.queryer_id,
+            background=args.background,
+            min_matches=args.min_matches,
+        )
+    except (KeyError, ValueError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(result, True)
+        return
+    print(
+        f"matches={result['n_matches']}  strains={result['n_unique_strains']}  "
+        f"background={result['n_background']}"
+    )
+    for item in result["genes"]["enrichment"][:10]:
+        print(
+            f"  {item['gene']:<18} match={item['match_pct']:>5}%  "
+            f"bg={item['background_pct']:>5}%  OR={item['odds_ratio']}  "
+            f"q={item['q_value']}"
+        )
+    for warning in result["warnings"]:
+        print(f"  warning: {warning}")
+
+
+def run_queryer_add(args: argparse.Namespace) -> None:
+    try:
+        dsl = _load_json_arg(args.dsl, "dsl")
+        queryer = _hotspot_service(args).create_queryer(
+            args.hotspot_id,
+            args.name,
+            dsl,
+            actor=args.by,
+            backfill=not args.no_backfill,
+        )
+    except (KeyError, QueryValidationError, ValueError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(queryer.model_dump(mode="json"), True)
+    else:
+        print(f"{queryer.queryer_id}  v{queryer.dsl_version}  matches={queryer.match_count}")
+
+
+def run_queryer_ls(args: argparse.Namespace) -> None:
+    try:
+        detail = _hotspot_service(args).get_hotspot(
+            args.hotspot_id, match_limit=1, user_id=args.by
+        )
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(detail["queryers"], True)
+        return
+    for queryer in detail["queryers"]:
+        print(
+            f"{queryer['queryer_id']}  v{queryer['dsl_version']}  "
+            f"active={queryer['active']}  matches={queryer['match_count']}  "
+            f"{queryer['name']}"
+        )
+
+
+def run_queryer_update(args: argparse.Namespace) -> None:
+    dsl = _load_json_arg(args.dsl, "dsl") if args.dsl else None
+    active = True if args.active else False if args.inactive else None
+    try:
+        queryer = _hotspot_service(args).update_queryer(
+            args.queryer_id,
+            name=args.name,
+            dsl=dsl,
+            active=active,
+            actor=args.by,
+        )
+    except (KeyError, QueryValidationError, ValueError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(queryer.model_dump(mode="json"), True)
+    else:
+        print(
+            f"{queryer.queryer_id}  v{queryer.dsl_version}  "
+            f"active={queryer.active}  matches={queryer.match_count}"
+        )
+
+
+def run_queryer_scan(args: argparse.Namespace) -> None:
+    try:
+        result = _hotspot_service(args).scan_queryer(args.queryer_id, actor=args.by)
+    except (KeyError, QueryValidationError) as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(result, True)
+    else:
+        print(
+            f"{result['queryer_id']}  scanned={result['scanned']}  "
+            f"matched={result['matched']}  new={result['new_matches']}"
+        )
+
+
+def run_queryer_delete(args: argparse.Namespace) -> None:
+    try:
+        _hotspot_service(args).delete_queryer(args.queryer_id, actor=args.by)
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit({"ok": True, "queryer_id": args.queryer_id}, True)
+    else:
+        print(f"deleted {args.queryer_id}")
+
+
+
+
+def run_hotspot_report(args: argparse.Namespace) -> None:
+    try:
+        report = generate_hotspot_report(
+            Path(args.home),
+            args.hotspot_id,
+            queryer_id=args.queryer_id,
+            background=args.background,
+            min_matches=args.min_matches,
+            actor=args.by,
+        )
+        text = Path(report["path"]).read_text(encoding="utf-8")
+        if args.out:
+            out = Path(args.out).expanduser()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            report["out"] = str(out)
+    except (KeyError, ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        _emit(report, True)
+    else:
+        print(f"{report['report_id']}  {report['sha256']}")
+        print(report.get("out") or report["path"])
+
+
+def run_hotspot_reports(args: argparse.Namespace) -> None:
+    try:
+        items = list_hotspot_reports(
+            Path(args.home), args.hotspot_id, limit=args.limit
+        )
+    except KeyError as exc:
+        raise SystemExit(str(exc.args[0]) if exc.args else str(exc)) from exc
+    if args.json:
+        _emit(items, True)
+        return
+    for item in items:
+        print(
+            f"{item['report_id']}  {item['created_at']}  "
+            f"bg={item['background']}  {item['sha256'][:12]}"
+        )
+
+
+
+
+def run_hotspot_seen(args: argparse.Namespace) -> None:
+    try:
+        updated = _hotspot_service(args).mark_seen(
+            args.hotspot_id,
+            args.match_id or None,
+            user_id=args.by,
+        )
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit({"updated": updated, "user_id": args.by}, True)
+    else:
+        print(f"marked {updated} match(es) as seen for {args.by}")
+
+
+def run_hotspot_claim(args: argparse.Namespace) -> None:
+    try:
+        claim = _hotspot_service(args).create_claim_draft(
+            args.hotspot_id,
+            study_id=args.study_id,
+            claim_type=args.claim_type,
+            wording=args.wording,
+            evidence_level=args.evidence_level,
+            report_id=args.report_id,
+            actor=args.by,
+        )
+    except Exception as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit(claim.model_dump(mode="json"), True)
+    else:
+        print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
+
+
+def run_match_dismiss(args: argparse.Namespace) -> None:
+    try:
+        ok = _hotspot_service(args).dismiss_match(args.match_id, user_id=args.by)
+    except KeyError as exc:
+        raise _hotspot_error(exc) from exc
+    if args.json:
+        _emit({"ok": ok, "match_id": args.match_id, "user_id": args.by}, True)
+    else:
+        print(f"dismissed {args.match_id}")
+
+
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     p = sub.add_parser(
         "research", help=T("Research Workbench (P1 thin path)", "Research Workbench（P1 薄链路）")
@@ -1141,9 +1717,25 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
             "从既有 run 生成 AMR 关联草案",
         ),
     )
-    create.add_argument("--run-id", required=True)
-    create.add_argument("--gene", required=True)
-    create.add_argument("--test-name", required=True)
+    create.add_argument("--run-id", default="")
+    create.add_argument("--gene", default="")
+    create.add_argument("--test-name", default="")
+    create.add_argument(
+        "--analysis-type", default="association",
+        help=T("generic analysis type (association)", "通用分析类型（association）"),
+    )
+    create.add_argument(
+        "--spec",
+        default="",
+        help=T(
+            "generic analysis spec JSON/file: {run_ids|cohort_id, exposures, outcomes}",
+            "通用分析 spec（JSON/文件）：{run_ids|cohort_id, exposures, outcomes}",
+        ),
+    )
+    create.add_argument(
+        "--run-ids", default="",
+        help=T("comma-separated run ids for a generic analysis", "通用分析的数据 run，逗号分隔"),
+    )
     create.add_argument("--profile", choices=[x.value for x in ResearchProfile], default=None)
     create.add_argument(
         "--study", dest="study_id", default="", help=T("link a Study", "关联 Study")
@@ -1630,6 +2222,253 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     add_json(co_ls)
     co_ls.set_defaults(func=run_cohort_ls)
 
+    reference = s.add_parser("reference", help=T("Local literature library", "本地文献库"))
+    reference_sub = add_subcommands(reference, dest="reference_command")
+    rf_add = reference_sub.add_parser("add", help=T("Add a reference", "登记文献"))
+    rf_add.add_argument("--title", required=True)
+    rf_add.add_argument("--doi", default="")
+    rf_add.add_argument("--pmid", default="")
+    rf_add.add_argument("--authors", default="")
+    rf_add.add_argument("--journal", default="")
+    rf_add.add_argument("--year", type=int, default=None)
+    rf_add.add_argument("--abstract", default="")
+    rf_add.add_argument("--url", default="")
+    rf_add.add_argument("--source", default="manual")
+    rf_add.add_argument("--by", default="cli")
+    add_home(rf_add)
+    add_json(rf_add)
+    rf_add.set_defaults(func=run_reference_add)
+    rf_ls = reference_sub.add_parser(
+        "ls", aliases=["list"], help=T("Search references", "检索文献")
+    )
+    rf_ls.add_argument("--q", default="")
+    rf_ls.add_argument("--limit", type=int, default=100)
+    add_home(rf_ls)
+    add_json(rf_ls)
+    rf_ls.set_defaults(func=run_reference_ls)
+    rf_s = reference_sub.add_parser("show", help=T("Show a reference", "查看文献"))
+    rf_s.add_argument("reference_id")
+    add_home(rf_s)
+    add_json(rf_s)
+    rf_s.set_defaults(func=run_reference_show)
+    rf_link = reference_sub.add_parser("link", help=T("Link to a Claim", "绑定到 Claim"))
+    rf_link.add_argument("claim_id")
+    rf_link.add_argument("reference_id")
+    rf_link.add_argument(
+        "--role", default="supporting",
+        choices=["supporting", "contrasting", "method", "background"],
+    )
+    rf_link.add_argument("--by", default="cli")
+    add_home(rf_link)
+    add_json(rf_link)
+    rf_link.set_defaults(func=run_reference_link)
+    rf_unlink = reference_sub.add_parser("unlink", help=T("Unlink from a Claim", "从 Claim 解绑"))
+    rf_unlink.add_argument("claim_id")
+    rf_unlink.add_argument("reference_id")
+    rf_unlink.add_argument("--by", default="cli")
+    add_home(rf_unlink)
+    add_json(rf_unlink)
+    rf_unlink.set_defaults(func=run_reference_unlink)
+    rf_claim = reference_sub.add_parser(
+        "for-claim", help=T("List Claim references", "列出 Claim 引用")
+    )
+    rf_claim.add_argument("claim_id")
+    add_home(rf_claim)
+    add_json(rf_claim)
+    rf_claim.set_defaults(func=run_reference_for_claim)
+    rf_lookup = reference_sub.add_parser(
+        "lookup", help=T("Lookup DOI/PMID online (opt-in)", "在线查询 DOI/PMID（需显式开启）")
+    )
+    rf_lookup.add_argument("--doi", default="")
+    rf_lookup.add_argument("--pmid", default="")
+    rf_lookup.add_argument("--by", default="cli")
+    add_home(rf_lookup)
+    add_json(rf_lookup)
+    rf_lookup.set_defaults(func=run_reference_lookup)
+    rf_import = reference_sub.add_parser(
+        "import", help=T("Import BibTeX/RIS", "导入 BibTeX/RIS")
+    )
+    rf_import.add_argument("file", nargs="?", default="")
+    rf_import.add_argument("--text", default="", help=T("Inline BibTeX/RIS text", "内联文本"))
+    rf_import.add_argument(
+        "--format", default="auto", choices=["auto", "bibtex", "ris"]
+    )
+    rf_import.add_argument("--by", default="cli")
+    add_home(rf_import)
+    add_json(rf_import)
+    rf_import.set_defaults(func=run_reference_import)
+    rf_export = reference_sub.add_parser(
+        "export",
+        help=T(
+            "Export references (BibTeX/RIS/Markdown)",
+            "导出文献（BibTeX/RIS/Markdown）",
+        ),
+    )
+    rf_export.add_argument("--claim", dest="claim_id", default=None)
+    rf_export.add_argument("--q", default="")
+    rf_export.add_argument(
+        "--format", default="bibtex",
+        choices=["bibtex", "ris", "markdown", "vancouver", "apa"],
+    )
+    rf_export.add_argument("--out", default="", help=T("Write to this file", "写入该文件"))
+    add_home(rf_export)
+    add_json(rf_export)
+    rf_export.set_defaults(func=run_reference_export)
+
+    hotspot = s.add_parser("hotspot", help=T("Research hotspot", "研究热点"))
+    hotspot_sub = add_subcommands(hotspot, dest="hotspot_command")
+    ho_ls = hotspot_sub.add_parser("ls", aliases=["list"], help=T("List hotspots", "列出研究热点"))
+    ho_ls.add_argument("--limit", type=int, default=100)
+    ho_ls.add_argument("--include-archived", action="store_true")
+    ho_ls.add_argument("--by", default="cli")
+    add_home(ho_ls)
+    add_json(ho_ls)
+    ho_ls.set_defaults(func=run_hotspot_ls)
+    ho_c = hotspot_sub.add_parser("create", help=T("Create a hotspot", "创建研究热点"))
+    ho_c.add_argument("--title", required=True)
+    ho_c.add_argument("--question", default="")
+    ho_c.add_argument("--tags", default="", help=T("Comma-separated tags", "逗号分隔标签"))
+    ho_c.add_argument("--by", default="cli")
+    add_home(ho_c)
+    add_json(ho_c)
+    ho_c.set_defaults(func=run_hotspot_create)
+    ho_s = hotspot_sub.add_parser("show", help=T("Show a hotspot", "查看研究热点"))
+    ho_s.add_argument("hotspot_id")
+    ho_s.add_argument("--match-limit", type=int, default=20, dest="match_limit")
+    ho_s.add_argument("--by", default="cli")
+    add_home(ho_s)
+    add_json(ho_s)
+    ho_s.set_defaults(func=run_hotspot_show)
+    ho_scan = hotspot_sub.add_parser("scan", help=T("Rescan a hotspot", "重新扫描研究热点"))
+    ho_scan.add_argument("hotspot_id")
+    ho_scan.add_argument("--by", default="cli")
+    add_home(ho_scan)
+    add_json(ho_scan)
+    ho_scan.set_defaults(func=run_hotspot_scan)
+    ho_p = hotspot_sub.add_parser(
+        "promote", help=T("Promote matches to Study + Cohort", "命中集提升为 Study + Cohort")
+    )
+    ho_p.add_argument("hotspot_id")
+    ho_p.add_argument("--question", default="")
+    ho_p.add_argument("--no-plan", action="store_false", dest="create_plan", default=True)
+    ho_p.add_argument("--by", default="cli")
+    add_home(ho_p)
+    add_json(ho_p)
+    ho_p.set_defaults(func=run_hotspot_promote)
+    ho_m = hotspot_sub.add_parser(
+        "mining", help=T("Descriptive mining summary", "描述性挖掘概览")
+    )
+    ho_m.add_argument("hotspot_id")
+    ho_m.add_argument("--queryer", dest="queryer_id", default=None)
+    ho_m.add_argument("--background", choices=["all", "same_species"], default="all")
+    ho_m.add_argument("--min-matches", type=int, default=2, dest="min_matches")
+    add_home(ho_m)
+    add_json(ho_m)
+    ho_m.set_defaults(func=run_hotspot_mining)
+
+    ho_report = hotspot_sub.add_parser(
+        "report", help=T("Generate a Markdown report", "生成 Markdown 报告")
+    )
+    ho_report.add_argument("hotspot_id")
+    ho_report.add_argument("--queryer", dest="queryer_id", default=None)
+    ho_report.add_argument("--background", choices=["all", "same_species"], default="all")
+    ho_report.add_argument("--min-matches", type=int, default=2, dest="min_matches")
+    ho_report.add_argument(
+        "--out", default="", help=T("Write the report to this path", "写入该路径")
+    )
+    ho_report.add_argument("--by", default="cli")
+    add_home(ho_report)
+    add_json(ho_report)
+    ho_report.set_defaults(func=run_hotspot_report)
+    ho_reports = hotspot_sub.add_parser(
+        "reports", help=T("List report history", "列出报告历史")
+    )
+    ho_reports.add_argument("hotspot_id")
+    ho_reports.add_argument("--limit", type=int, default=20)
+    add_home(ho_reports)
+    add_json(ho_reports)
+    ho_reports.set_defaults(func=run_hotspot_reports)
+    ho_seen = hotspot_sub.add_parser(
+        "seen", help=T("Mark matches as read for a user", "按用户标记命中已读")
+    )
+    ho_seen.add_argument("hotspot_id")
+    ho_seen.add_argument("--match-id", action="append", default=[], dest="match_id")
+    ho_seen.add_argument("--by", default="cli")
+    add_home(ho_seen)
+    add_json(ho_seen)
+    ho_seen.set_defaults(func=run_hotspot_seen)
+    ho_claim = hotspot_sub.add_parser(
+        "claim", help=T("Create a Claim draft from a report", "从报告创建 Claim 草案")
+    )
+    ho_claim.add_argument("hotspot_id")
+    ho_claim.add_argument("--study", required=True, dest="study_id")
+    ho_claim.add_argument("--wording", required=True)
+    ho_claim.add_argument(
+        "--type",
+        dest="claim_type",
+        default="observation",
+        choices=["observation", "association", "transmission", "causal", "mechanism"],
+    )
+    ho_claim.add_argument(
+        "--level", dest="evidence_level", default="E0",
+        choices=["E0", "E1", "E2", "E3", "E4"],
+    )
+    ho_claim.add_argument("--report", dest="report_id", default=None)
+    ho_claim.add_argument("--by", default="cli")
+    add_home(ho_claim)
+    add_json(ho_claim)
+    ho_claim.set_defaults(func=run_hotspot_claim)
+
+    match = s.add_parser("match", help=T("Hotspot match", "研究热点命中"))
+    match_sub = add_subcommands(match, dest="match_command")
+    ma_d = match_sub.add_parser("dismiss", help=T("Dismiss a match", "忽略一条命中"))
+    ma_d.add_argument("match_id")
+    ma_d.add_argument("--by", default="cli")
+    add_home(ma_d)
+    add_json(ma_d)
+    ma_d.set_defaults(func=run_match_dismiss)
+
+    queryer = s.add_parser("queryer", help=T("Hotspot queryer", "研究热点查询器"))
+    queryer_sub = add_subcommands(queryer, dest="queryer_command")
+    q_add = queryer_sub.add_parser("add", help=T("Add a queryer", "添加查询器"))
+    q_add.add_argument("hotspot_id")
+    q_add.add_argument("--name", default="")
+    q_add.add_argument("--dsl", required=True, help=T("JSON object or file", "JSON 对象或文件"))
+    q_add.add_argument("--no-backfill", action="store_true")
+    q_add.add_argument("--by", default="cli")
+    add_home(q_add)
+    add_json(q_add)
+    q_add.set_defaults(func=run_queryer_add)
+    q_ls = queryer_sub.add_parser("ls", aliases=["list"], help=T("List queryers", "列出查询器"))
+    q_ls.add_argument("hotspot_id")
+    q_ls.add_argument("--by", default="cli")
+    add_home(q_ls)
+    add_json(q_ls)
+    q_ls.set_defaults(func=run_queryer_ls)
+    q_upd = queryer_sub.add_parser("update", help=T("Update a queryer", "更新查询器"))
+    q_upd.add_argument("queryer_id")
+    q_upd.add_argument("--name", default=None)
+    q_upd.add_argument("--dsl", default="")
+    q_state = q_upd.add_mutually_exclusive_group()
+    q_state.add_argument("--active", action="store_true")
+    q_state.add_argument("--inactive", action="store_true")
+    q_upd.add_argument("--by", default="cli")
+    add_home(q_upd)
+    add_json(q_upd)
+    q_upd.set_defaults(func=run_queryer_update)
+    q_scan = queryer_sub.add_parser("scan", help=T("Rescan a queryer", "重新扫描查询器"))
+    q_scan.add_argument("queryer_id")
+    q_scan.add_argument("--by", default="cli")
+    add_home(q_scan)
+    add_json(q_scan)
+    q_scan.set_defaults(func=run_queryer_scan)
+    q_del = queryer_sub.add_parser("delete", help=T("Delete a queryer", "删除查询器"))
+    q_del.add_argument("queryer_id")
+    q_del.add_argument("--by", default="cli")
+    add_home(q_del)
+    add_json(q_del)
+    q_del.set_defaults(func=run_queryer_delete)
+
     plan = s.add_parser("plan", help=T("AnalysisPlan object", "AnalysisPlan 对象"))
     plan_sub = add_subcommands(plan, dest="plan_command")
     pl_c = plan_sub.add_parser(
@@ -1642,6 +2481,15 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     add_home(pl_c)
     add_json(pl_c)
     pl_c.set_defaults(func=run_plan_create)
+    pl_u = plan_sub.add_parser(
+        "update", help=T("Edit a draft plan spec", "编辑计划草案规格")
+    )
+    pl_u.add_argument("plan_id")
+    pl_u.add_argument("--spec", required=True, help=T("JSON object or file", "JSON 对象或文件"))
+    pl_u.add_argument("--by", default="cli")
+    add_home(pl_u)
+    add_json(pl_u)
+    pl_u.set_defaults(func=run_plan_update)
     pl_f = plan_sub.add_parser("freeze", help=T("Freeze plan", "冻结计划"))
     pl_f.add_argument("plan_id")
     pl_f.add_argument("--by", default="cli")
@@ -1670,6 +2518,17 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     add_home(cl_c)
     add_json(cl_c)
     cl_c.set_defaults(func=run_claim_create)
+    cl_fs = claim_sub.add_parser(
+        "from-session",
+        help=T("Create a Claim draft from a research session", "从研究会话创建 Claim 草案"),
+    )
+    cl_fs.add_argument("session_id")
+    cl_fs.add_argument("--wording", required=True)
+    cl_fs.add_argument("--level", default="E2", choices=["E0", "E1", "E2", "E3", "E4"])
+    cl_fs.add_argument("--by", default="cli")
+    add_home(cl_fs)
+    add_json(cl_fs)
+    cl_fs.set_defaults(func=run_claim_from_session)
     cl_r = claim_sub.add_parser("review", help=T("Review Claim", "审核 Claim"))
     cl_r.add_argument("claim_id")
     cl_r.add_argument("--decision", required=True,
@@ -1679,6 +2538,28 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     add_home(cl_r)
     add_json(cl_r)
     cl_r.set_defaults(func=run_claim_review)
+    cl_x = claim_sub.add_parser(
+        "export", help=T("Export Claim evidence (Markdown)", "导出 Claim 证据")
+    )
+    cl_x.add_argument("claim_id")
+    cl_x.add_argument("--out", default="", help=T("Write the export to this path", "写入该路径"))
+    cl_x.add_argument("--by", default="cli")
+    add_home(cl_x)
+    add_json(cl_x)
+    cl_x.set_defaults(func=run_claim_export)
+    cl_xs = claim_sub.add_parser(
+        "exports", help=T("List Claim export history", "列出 Claim 导出历史")
+    )
+    cl_xs.add_argument("claim_id")
+    cl_xs.add_argument("--limit", type=int, default=20)
+    add_home(cl_xs)
+    add_json(cl_xs)
+    cl_xs.set_defaults(func=run_claim_exports)
+    cl_s = claim_sub.add_parser("show", help=T("Show Claim evidence", "查看 Claim 证据"))
+    cl_s.add_argument("claim_id")
+    add_home(cl_s)
+    add_json(cl_s)
+    cl_s.set_defaults(func=run_claim_show)
     cl_ls = claim_sub.add_parser("ls", aliases=["list"], help=T("List Claim", "列出 Claim"))
     cl_ls.add_argument("--study", dest="study_id", default=None)
     cl_ls.add_argument("--limit", type=int, default=100)

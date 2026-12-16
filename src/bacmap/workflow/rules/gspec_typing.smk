@@ -6,15 +6,23 @@
 # v1.4.41：vpara_virulence 也由本规则执行（毒力标记归一见 core gspec_typing）；
 # eco_dec 仍由 dec_pathotype 规则专门处理。
 
+import shlex
 import sys
 
+from bacmap.core.analysis.database_panels import PANEL_DATABASES  # noqa: E402
 from bacmap.core.pathogen_registry import resolve_species  # noqa: E402
 
 
 def _sample_databases(sample):
-    """samples.tsv 物种 → 用户覆盖后的库列表（gside 运行时会再按 verdict 过滤）。"""
+    """samples.tsv 物种 → 用户覆盖后的**物种特异库**列表。
+
+    通用毒力/耐药/质粒面板由 panel_screens.smk 单独执行（v1.10.72）；
+    这里排除面板库，避免同一库跑两遍。gside 运行时会再按 verdict 过滤。
+    """
     code = resolve_species(SAMPLES_DF.loc[sample, "species"])
-    return ",".join(TOOL_SELECTION.effective_gspec_databases(code, sample=sample))
+    databases = TOOL_SELECTION.effective_gspec_databases(code, sample=sample)
+    typing = [db for db in databases if db not in PANEL_DATABASES]
+    return ",".join(typing)
 
 
 rule gspec_typing:
@@ -27,14 +35,14 @@ rule gspec_typing:
         py_script = str(PROJECT_ROOT / "workflows/bacmap/scripts/run_gspec_typing.py"),
         python = sys.executable,
         workdir = str(WORKDIR) + "/{sample}/gspec",
-        databases = lambda wc: _sample_databases(wc.sample),
-        selection = str(TOOL_SELECTION_PATH),
-        sample = "{sample}",
+        databases = lambda wc: shlex.quote(_sample_databases(wc.sample)),
+        selection = shlex.quote(str(TOOL_SELECTION_PATH)),
+        sample = lambda wc: shlex.quote(str(wc.sample)),
     threads: _thread_cap(4)
     shell:
-        "mkdir -p {params.workdir} && "
-        "{params.python} {params.py_script} --contigs {input.contigs} "
-        "--species {input.species} --sample {params.sample} "
-        "--selection '{params.selection}' "
-        "--out {output.result} --workdir {params.workdir} "
-        "--databases '{params.databases}' --threads {threads}"
+        "mkdir -p {params.workdir:q} && "
+        "{params.python:q} {params.py_script:q} --contigs {input.contigs:q} "
+        "--species {input.species:q} --sample {params.sample} "
+        "--selection {params.selection} "
+        "--out {output.result:q} --workdir {params.workdir:q} "
+        "--databases {params.databases} --threads {threads}"

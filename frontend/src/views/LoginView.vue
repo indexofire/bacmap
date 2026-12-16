@@ -4,10 +4,10 @@ import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import BrandMark from '../components/BrandMark.vue'
 import { api } from '../api'
-import type { AuthStatus } from '../types'
+import { useAuth } from '../composables/useAuth'
 
 const route = useRoute()
-const status = ref<AuthStatus | null>(null)
+const { auth, refreshAuth } = useAuth()
 const loading = ref(true)
 const submitting = ref(false)
 const token = ref('')
@@ -29,8 +29,8 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    status.value = await api.authStatus()
-    if (status.value.enabled && status.value.authenticated) {
+    const current = await refreshAuth()
+    if (current?.enabled && current.authenticated) {
       window.location.assign(next.value)
     }
   } catch (err) {
@@ -41,7 +41,7 @@ async function refresh() {
 }
 
 async function submit() {
-  const accounts = status.value?.mode === 'accounts'
+  const accounts = auth.value?.mode === 'accounts'
   if (accounts && (!username.value.trim() || !password.value)) return
   if (!accounts && !token.value.trim()) return
   submitting.value = true
@@ -71,8 +71,8 @@ async function submit() {
 
       <p v-if="loading" class="login-hint">正在检查登录状态…</p>
 
-      <template v-else-if="status?.enabled && status.mode === 'accounts'">
-        <p v-if="status.accounts_ready === false" class="login-hint">
+      <template v-else-if="auth?.enabled && auth?.mode === 'accounts'">
+        <p v-if="auth?.accounts_ready === false" class="login-hint">
           尚未创建账号。请在本机执行
           <code>bacmap user create --role admin</code> 后刷新。
         </p>
@@ -113,8 +113,8 @@ async function submit() {
         </template>
       </template>
 
-      <template v-else-if="status?.enabled && status.mode === 'personal'">
-        <p v-if="status.personal_ready === false" class="login-hint">
+      <template v-else-if="auth?.enabled && auth?.mode === 'personal'">
+        <p v-if="auth?.personal_ready === false" class="login-hint">
           个人模式尚未初始化。请在本机执行
           <code>bacmap personal init</code> 生成访问密钥后刷新。
         </p>
@@ -146,7 +146,7 @@ async function submit() {
         </template>
       </template>
 
-      <template v-else-if="status?.enabled && status.mode === 'cookie'">
+      <template v-else-if="auth?.enabled && auth?.mode === 'cookie'">
         <p class="login-hint">
           输入部署令牌（环境变量 <code>BACMAP_WEB_TOKEN</code>）进入本机控制台。
         </p>
@@ -175,14 +175,14 @@ async function submit() {
         <p class="login-foot">令牌只用于本机/局域网控制台登录，不会离开本机。</p>
       </template>
 
-      <template v-else-if="status && !status.enabled">
+      <template v-else-if="auth && !auth.enabled">
         <p class="login-hint">
           鉴权未启用（未设置 <code>BACMAP_WEB_TOKEN</code>），本机用户即全权操作员，可直接进入控制台。
         </p>
         <a class="btn btn--primary login-submit" :href="next">进入控制台</a>
       </template>
 
-      <template v-else-if="status?.mode === 'bearer'">
+      <template v-else-if="auth?.mode === 'bearer'">
         <p class="login-hint">
           当前为 <strong>bearer</strong> 模式（仅供 API 客户端）。浏览器登录需设置
           <code>BACMAP_WEB_AUTH=cookie</code> 后重启服务。

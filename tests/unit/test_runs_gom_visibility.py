@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,21 @@ class TestRunViews:
         detail = views.run_detail(home, run_id)
         assert detail["workflow"] == "bacmap" and detail["config_sha256"] is not None
         assert views.run_detail(home, "nope") is None
+
+    def test_list_marks_failed_task_run_as_not_usable(self, seeded):
+        from bacmap.interfaces import views
+
+        _, _, run_id, home = seeded
+        with sqlite3.connect(home / "tasks.sqlite") as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO tasks"
+                " (task_id, task_type, state, created_at, updated_at)"
+                " VALUES ('t1', 'analyze', 'failed', '2026-01-01T00:00:00+00:00',"
+                " '2026-01-01T00:00:00+00:00')"
+            )
+        row = next(r for r in views.list_runs(home) if r["run_id"] == run_id)
+        assert row["task_state"] == "failed"
+        assert row["usable"] is False
 
     def test_compare(self, seeded):
         from bacmap.interfaces import views

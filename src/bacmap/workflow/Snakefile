@@ -1,11 +1,11 @@
 # bacmap 端到端分析流程：物种由 gside 鉴定（species_identify），
 # 分型/血清型/SNP/cgMLST 等按病原注册表（core/pathogens.yaml）路由。
 
-import os
 import pandas as pd
 from pathlib import Path
 
 from bacmap.core.tool_selection import load_selection
+from bacmap.workflow.selection_path import resolve_tool_selection_path
 
 configfile: str(Path(workflow.basedir) / "config" / "config.yaml")
 # 部署本地覆盖（v1.10.26）：deploy() 保留 config.local.yaml，升级重部署不覆盖。
@@ -27,27 +27,16 @@ def _tool_selection_path() -> Path:
     """用户/项目覆盖：config 显式路径 → 新/旧环境变量 → BACMAP_HOME/config。
 
     新文件 ``tool_selection.yaml`` 优先；旧的 ``db_selection.yaml`` 仍被读取
-    （gspec-only，加载时自动翻译）。
+    （gspec-only，加载时自动翻译）。解析实现与 preflight 脚本共享。
     """
-    raw = str(
-        config.get("tool_selection") or config.get("db_selection") or ""
-    ).strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return path if path.is_absolute() else PROJECT_ROOT / path
-    for env_name in ("BACMAP_TOOL_SELECTION", "BACMAP_DB_SELECTION"):
-        env_value = os.environ.get(env_name, "").strip()
-        if env_value:
-            return Path(env_value).expanduser()
-    for name in ("tool_selection.yaml", "db_selection.yaml"):
-        candidate = PROJECT_ROOT / "config" / name
-        if candidate.is_file():
-            return candidate
-    return PROJECT_ROOT / "config" / "tool_selection.yaml"
+    return resolve_tool_selection_path(config, PROJECT_ROOT)
 
 
 TOOL_SELECTION_PATH = _tool_selection_path()
 TOOL_SELECTION = load_selection(TOOL_SELECTION_PATH)
+# selection keys/names are interpolated into rule shell commands: fail closed
+# before any rule can execute a malicious user overlay.
+TOOL_SELECTION.assert_safe()
 
 
 def _thread_cap(default: int) -> int:
@@ -124,6 +113,7 @@ include: "rules/assembly.smk"
 include: "rules/assembly_long.smk"
 include: "rules/species.smk"
 include: "rules/typing_amr.smk"
+include: "rules/panel_screens.smk"
 include: "rules/gspec_typing.smk"
 include: "rules/dec_shigella.smk"
 include: "rules/snp.smk"

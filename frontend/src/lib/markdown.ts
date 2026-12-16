@@ -16,10 +16,30 @@ function escapeHtml(text: string): string {
 function safeHref(href: string): string | null {
   const trimmed = href.trim()
   if (!trimmed) return null
+  // 反斜杠在浏览器 URL 规范化中会被当作 '/'（如 `/\evil.example` → `//evil.example`）。
+  if (trimmed.includes('\\')) return null
   if (trimmed.startsWith('/')) {
-    return trimmed.startsWith('//') ? null : trimmed
+    if (trimmed.startsWith('//')) return null
+    try {
+      const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+      const url = new URL(trimmed, base)
+      if (url.origin !== base) return null
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+      if (url.pathname.startsWith('//')) return null
+      return trimmed
+    } catch {
+      return null
+    }
   }
-  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+      return trimmed
+    } catch {
+      return null
+    }
+  }
   return null
 }
 

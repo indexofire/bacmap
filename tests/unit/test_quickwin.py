@@ -187,4 +187,10 @@ class TestPlanPrefixResolution:
         from bacmap.interfaces.cli.plans import _resolve_plan_id
 
         service = MagicMock(spec=PlanService)
-        assert _resolve_plan_id(service, "0123456789abcdef") == "0123456789abcdef"
+        conn = service._conn.return_value.__enter__.return_value
+        conn.execute.return_value.fetchall.return_value = [
+            {"plan_id": "0123456789abcdef"}
+        ]
+        assert _resolve_plan_id(service, "0123456789ABCDEF") == "0123456789abcdef"
+        args = conn.execute.call_args.args
+        assert args[1] == ("0123456789abcdef%",)

@@ -35,9 +35,14 @@ class ResearchPackageService:
     ) -> SubmissionPackageRecord:
         with ResearchObjectStore(self.home) as store:
             try:
-                store.get_study(study_id)
+                study = store.get_study(study_id)
             except KeyError as exc:
                 raise ValueError(f"no such study: {study_id}") from exc
+        if study.data_class > 2:
+            raise ValueError(
+                f"study {study_id} data_class=D{study.data_class} exceeds D2; "
+                "submission packages are limited to D0-D2"
+            )
         package_id = f"pkg-{uuid4().hex[:12]}"
         target = self.home / "research" / "packages" / study_id / package_id
         checklist_service = ChecklistService(self.home)
@@ -51,6 +56,7 @@ class ResearchPackageService:
             checklist_review=(
                 review.model_dump(mode="json") if review is not None else None
             ),
+            actor=actor,
         )
         manifest = target / "submission_manifest.json"
         record = SubmissionPackageRecord(
@@ -91,6 +97,42 @@ class ResearchPackageService:
 
     def zip_path(self, record: SubmissionPackageRecord) -> Path:
         target = Path(record.path)
+        # 既有历史投稿包下载时也复核数据级别；D3/D4 Study 不得导出。
+        try:
+            with ResearchObjectStore(self.home) as store:
+                study = store.get_study(record.study_id)
+                sessions = store.list_sessions_by_study(record.study_id)
+                claims = store.list_claims(record.study_id)
+        except KeyError as exc:
+            raise ValueError(f"no such study: {record.study_id}") from exc
+        if study.data_class > 2:
+            raise ValueError(
+                f"study {record.study_id} data_class=D{study.data_class} exceeds D2; "
+                "submission packages are limited to D0-D2"
+            )
+        for session in sessions:
+            if session.data_class > 2:
+                raise ValueError(
+                    f"session {session.session_id} data_class=D{session.data_class} "
+                    "exceeds D2; submission packages are limited to D0-D2"
+                )
+        from bacmap.research.store import ResearchStore
+
+        with ResearchStore(self.home) as research:
+            for claim in claims:
+                linked_session_id = str((claim.evidence or {}).get("session_id") or "")
+                if not linked_session_id:
+                    continue
+                try:
+                    linked_session = research.get_session(linked_session_id)
+                except KeyError:
+                    continue
+                if linked_session.data_class > 2:
+                    raise ValueError(
+                        f"claim {claim.claim_id} references session {linked_session_id} "
+                        f"data_class=D{linked_session.data_class} exceeds D2; "
+                        "submission packages are limited to D0-D2"
+                    )
         archive = target.with_suffix(".zip")
         if not archive.is_file():
             if not target.is_dir():

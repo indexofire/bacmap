@@ -99,22 +99,49 @@ def reconcile_stuck_tasks(home: Path) -> list[str]:
             stuck.append((str(task_id), status or "absent"))
     if not stuck:
         return []
+    from bacmap.tasks import notifications
+    from bacmap.tasks.events import EventLog, EventType
+    from bacmap.tools.spec import DataClass
+
+    reconciled: list[str] = []
     try:
-        with closing(sqlite3.connect(tasks_db)) as conn, conn:
+        event_log = EventLog(tasks_db)
+        with closing(sqlite3.connect(tasks_db, timeout=30)) as conn, conn:
+            conn.row_factory = sqlite3.Row
             for task_id, ws in stuck:
-                conn.execute(
-                    "UPDATE tasks SET state = 'failed', message = ?, updated_at = ? "
-                    "WHERE task_id = ? AND state = 'running'",
-                    (
-                        f"interrupted (workflow {ws}); 恢复：bacmap task resume {task_id}",
-                        _now(),
-                        task_id,
-                    ),
+                message = f"interrupted (workflow {ws}); 恢复：bacmap task resume {task_id}"
+                changed = (
+                    conn.execute(
+                        "UPDATE tasks SET state = 'failed', message = ?, updated_at = ? "
+                        "WHERE task_id = ? AND state = 'running'",
+                        (message, _now(), task_id),
+                    ).rowcount
+                    > 0
                 )
+                if not changed:
+                    continue
+                # 状态迁移、TASK_STATE 事件与 finished 通知同事务提交：崩溃重试
+                # 不会漏事件/通知，幂等。
+                event_log.append_on(
+                    conn,
+                    EventType.TASK_STATE,
+                    task_id=task_id,
+                    actor="engine",
+                    payload={"state": "failed", "message": message},
+                    data_class=DataClass.D2,
+                )
+                notifications.append_on(
+                    conn,
+                    task_id,
+                    "finished",
+                    state="failed",
+                    progress_pct=100,
+                )
+                reconciled.append(task_id)
     except sqlite3.Error:
         logger.warning("reconcile_stuck_tasks update failed", exc_info=True)
         return []
-    return [t for t, _ in stuck]
+    return reconciled
 
 
 def _workflow_status(dbos_db: Path, workflow_uuid: str) -> str | None:

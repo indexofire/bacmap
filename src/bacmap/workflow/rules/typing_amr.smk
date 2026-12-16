@@ -1,4 +1,5 @@
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ _TABLES = get_workflow_tables()
 
 ABRICATE_MINID = config["tools"]["abricate"]["minid"]
 ABRICATE_MINCOV = config["tools"]["abricate"]["mincov"]
-GMLST_BIN = "gmlst"
+_GMLST_SCRIPT = str(PROJECT_ROOT / "workflows/bacmap/scripts/run_gmlst_typing.py")
 
 _AMRFINDER_ORGANISMS = _TABLES.amrfinder_organisms
 
@@ -36,7 +37,9 @@ def _tgmlst_enabled(sample):
 
 def _amr_org_flag(sample):
     code = _sample_code(sample)
-    return f"--organism {_AMRFINDER_ORGANISMS[code]}" if code in _AMRFINDER_ORGANISMS else ""
+    if code not in _AMRFINDER_ORGANISMS:
+        return ""
+    return f"--organism {shlex.quote(str(_AMRFINDER_ORGANISMS[code]))}"
 
 
 # AMRFinderPlus database: base directory may contain version subdirs created by
@@ -61,19 +64,15 @@ rule typing_mlst:
     output:
         result = str(WORKDIR) + "/{sample}/typing/mlst.json"
     params:
+        py_script = _GMLST_SCRIPT,
+        python = sys.executable,
         scheme = lambda wc: _mlst_scheme(wc.sample),
     threads: _thread_cap(4)
     shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "if [ -n \"{params.scheme}\" ]; then "
-        "{GMLST_BIN} typing mlst -s {params.scheme} --format json "
-        "-o {output.result} {input.contigs} || "
-        "echo '{{\"schema_version\":\"gmlst-typing-v1\",\"data\":[{{\"sample_id\":\"{wildcards.sample}\","
-        "\"scheme\":\"{params.scheme}\",\"st\":null,\"status\":\"FAILED\"}}]}}' > {output.result}; "
-        "else "
-        "echo '{{\"schema_version\":\"gmlst-typing-v1\",\"data\":[{{\"sample_id\":\"{wildcards.sample}\","
-        "\"scheme\":\"\",\"st\":null,\"status\":\"NO_SCHEME\"}}]}}' > {output.result}; "
-        "fi"
+        "mkdir -p $(dirname {output.result:q}) && "
+        "{params.python:q} {params.py_script:q} --mode mlst "
+        "--output {output.result:q} --sample {wildcards.sample:q} "
+        "--scheme {params.scheme:q} --contigs {input.contigs:q}"
 
 rule typing_tgmlst:
     input:
@@ -81,60 +80,20 @@ rule typing_tgmlst:
     output:
         result = str(WORKDIR) + "/{sample}/typing/tgmlst.json"
     params:
+        py_script = _GMLST_SCRIPT,
+        python = sys.executable,
         enabled = lambda wc: _tgmlst_enabled(wc.sample)
     threads: _thread_cap(4)
     shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "if [ '{params.enabled}' = '1' ]; then "
-        "{GMLST_BIN} typing tgmlst --format json -t {threads} "
-        "-o {output.result} {input.contigs} || "
-        "echo '{{\"schema_version\":\"gmlst-typing-v1\",\"data\":[{{\"sample_id\":\"{wildcards.sample}\","
-        "\"scheme\":\"tgmlst\",\"st\":null,\"status\":\"FAILED\"}}]}}' > {output.result}; "
-        "else "
-        "echo '{{\"schema_version\":\"gmlst-typing-v1\",\"data\":[{{\"sample_id\":\"{wildcards.sample}\","
-        "\"scheme\":\"tgmlst\",\"st\":null,\"status\":\"NO_SCHEME\"}}]}}' > {output.result}; "
-        "fi"
+        "mkdir -p $(dirname {output.result:q}) && "
+        "{params.python:q} {params.py_script:q} --mode tgmlst "
+        "--output {output.result:q} --sample {wildcards.sample:q} "
+        "--enabled {params.enabled} --threads {threads} "
+        "--contigs {input.contigs:q}"
 
-rule gspec_screen_vfdb:
-    input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
-    output:
-        result = str(WORKDIR) + "/{sample}/gspec/vfdb.json"
-    params:
-        minid = ABRICATE_MINID,
-        mincov = ABRICATE_MINCOV
-    shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "gspec screen {input.contigs} --db vfdb --minid {params.minid} --mincov {params.mincov} "
-        "-f json -o {output.result}"
-
-rule gspec_screen_card:
-    input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
-    output:
-        result = str(WORKDIR) + "/{sample}/gspec/card.json"
-    params:
-        pixi = str(__import__("pathlib").Path(sys.executable).resolve().parent),
-        minid = ABRICATE_MINID,
-        mincov = ABRICATE_MINCOV
-    threads: _thread_cap(2)
-    shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "gspec screen {input.contigs} --db card --minid {params.minid} --mincov {params.mincov} "
-        "-f json -o {output.result}"
-
-rule gspec_screen_plasmidfinder:
-    input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
-    output:
-        result = str(WORKDIR) + "/{sample}/gspec/plasmidfinder.json"
-    params:
-        minid = ABRICATE_MINID,
-        mincov = ABRICATE_MINCOV
-    shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "gspec screen {input.contigs} --db plasmidfinder --minid {params.minid} --mincov {params.mincov} "
-        "-f json -o {output.result}"
+# 毒力/耐药/质粒筛查已迁移到 rules/panel_screens.smk（v1.10.72）：
+# 库清单由 tool_selection.panels 决定，不再固定 vfdb/card/plasmidfinder。
+# AMRFinderPlus 保留独立规则：它提供点突变判定，不属于 gspec 存在性筛查。
 
 rule amr_amrfinderplus:
     """NCBI AMRFinderPlus: AMR genes + point mutations (curated per-family cutoffs).
@@ -154,11 +113,11 @@ rule amr_amrfinderplus:
     threads: _thread_cap(4)
     shell:
         "set -euo pipefail; "
-        "if [ ! -e {params.db} ]; then "
-        "echo \"AMRFinderPlus database not found: {params.db}\" >&2; "
-        "echo \"Run amrfinder_update --database {params.db} or set BACMAP_AMRFINDER_DB\" >&2; "
+        "if [ ! -e {params.db:q} ]; then "
+        "printf 'AMRFinderPlus database not found: %s\\n' {params.db:q} >&2; "
+        "printf 'Run amrfinder_update --database %s or set BACMAP_AMRFINDER_DB\\n' {params.db:q} >&2; "
         "exit 2; fi; "
-        "mkdir -p $(dirname {output.result}) && "
-        "amrfinder -n {input.contigs} -d {params.db} {params.org_flag} "
+        "mkdir -p $(dirname {output.result:q}) && "
+        "amrfinder -n {input.contigs:q} -d {params.db:q} {params.org_flag} "
         "--coverage_min {params.mincov} --threads {threads} "
-        "-o {output.result}"
+        "-o {output.result:q}"

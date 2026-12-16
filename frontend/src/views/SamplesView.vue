@@ -79,7 +79,7 @@ const columns: { key: SortKey; label: string; hint?: string }[] = [
   { key: 'gc_pct', label: 'GC 含量', hint: '组装 GC 百分比' },
   { key: 'st', label: 'MLST', hint: 'MLST 序列型（ST）；同一物种方案内可比' },
   { key: 'serovar', label: '血清型', hint: 'gside/gspec 血清型判定结果' },
-  { key: 'n_card', label: '耐药', hint: 'CARD 耐药基因命中数' },
+  { key: 'n_card', label: '耐药', hint: '所选耐药面板（CARD/ARG-ANNOT/NCBI/…）命中数' },
   { key: 'n_vfdb', label: '毒力', hint: 'VFDB 毒力基因命中数' },
   { key: 'n_plasmid', label: '质粒', hint: 'PlasmidFinder 复制子命中数' },
   { key: 'analysis_date', label: '分析时间', hint: '最近一次分析完成时间' },
@@ -93,6 +93,15 @@ function goRow(event: Event, path: string) {
 
 const COLUMN_STORAGE = 'bacmap-samples-columns'
 
+function columnValue(row: SampleRow, key: SortKey): unknown {
+  switch (key) {
+    case 'species':
+      return row.verdict
+    default:
+      return row[key]
+  }
+}
+
 /** 全列都为 0/空时视为「无信息列」，默认折叠（用户可手动打开）。 */
 function zeroColumnKeys(): Set<string> {
   const rowsNow = rows.value
@@ -101,7 +110,7 @@ function zeroColumnKeys(): Set<string> {
   for (const col of columns) {
     if (['sample_id', 'species', 'analysis_date'].includes(col.key)) continue
     const hasValue = rowsNow.some((row) => {
-      const v = (row as unknown as Record<string, unknown>)[col.key]
+      const v = columnValue(row, col.key)
       if (v == null || v === '' || v === 'N/A') return false
       if (typeof v === 'number') return v !== 0
       return true
@@ -461,7 +470,7 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-else class="muted">—</span>
               </td>
-              <td v-if="showCol('n_card')" data-label="耐药"><span class="mono">{{ row.n_card }}</span></td>
+              <td v-if="showCol('n_card')" data-label="耐药"><span class="mono">{{ row.n_amr || row.n_card }}</span></td>
               <td v-if="showCol('n_vfdb')" data-label="毒力"><span class="mono">{{ row.n_vfdb }}</span></td>
               <td v-if="showCol('n_plasmid')" data-label="质粒"><span class="mono">{{ row.n_plasmid }}</span></td>
               <td v-if="showCol('analysis_date')" data-label="分析时间">{{ formatDate(row.analysis_date) }}</td>

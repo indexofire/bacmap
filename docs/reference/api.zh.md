@@ -45,7 +45,7 @@ bacmap start web
 # 脚本/API 客户端：bacmap user token create alice → Authorization: Bearer bm_...
 ```
 
-admin/analyst/user 的权限与数据可见范围见
+admin/researcher/analyst/user 的权限与数据可见范围见
 [多用户与角色](../concepts/accounts.zh.md)。普通用户只能读取自己提交/归属的
 任务、计划、样本与结果。
 
@@ -64,7 +64,7 @@ Origin: http://127.0.0.1:8800
 
 **排序**：`/samples`、`/specimens`、`/isolates`、`/tasks`、`/records`、`/runs`、`/gom/objects`、`/imports` 另接受 `sort=<字段>&order=asc|desc`。可选字段按接口白名单（见下表）；未知字段回落到该接口的默认列，不会报错。排序稳定（同值按主键升序），且**缺失值恒排最后**，升序降序都一样——不会把没有数据的行顶到最前面。注意：`/specimens` 与 `/isolates` 的排序字段包含 enrich 出来的列（`species`、`n_results`、`last_analysis`、`n_libraries`），因此这两个接口先取全量过滤结果、enrich、排序，再切页。
 
-| GET | `/api/v1/capabilities` | API 版本、bacmap 版本、可计划类型、特性 |
+| GET | `/api/v1/capabilities` | API 版本、bacmap 版本、可计划类型、特性，以及在线文献查询开关 `literature_online`（启用时 `features` 含 `literature.online`） |
 | GET | `/api/v1/auth/status` | 鉴权模式、登录状态与操作员指纹（公开） |
 | POST | `/api/v1/auth/login` | 单令牌：部署令牌换 cookie；accounts：用户名/密码；personal：访问密钥换服务端会话（公开） |
 | POST | `/api/v1/auth/logout` | 撤销服务端会话并清除 cookie（需 CSRF） |
@@ -72,17 +72,27 @@ Origin: http://127.0.0.1:8800
 | PATCH | `/api/v1/users/{id}/role`、`/disabled` | 改角色/停用（admin；需 CSRF） |
 | POST | `/api/v1/users/{id}/password` | 重置密码并撤销旧会话（admin；需 CSRF） |
 | GET/POST/DELETE | `/api/v1/users/{id}/tokens` | 个人 API 令牌管理（admin；明文只返回一次） |
+| GET | `/api/v1/selection/options` | 分析数据库目录 + 当前默认值（`task.submit`；非管理员仅得精简面板 payload，不含安装任务/selection 路径/目录哈希；完整管理 payload 需 `system.manage`） |
+| GET | `/api/v1/selection/panels` | 通用毒力/耐药/质粒面板选项（`task.submit`） |
+| PUT | `/api/v1/selection` | 保存管理员默认值：`{panels:{virulence,amr,plasmid}, species:{CODE:[库]}}`（`system.manage`，admin；需 CSRF） |
+| GET | `/api/v1/selection/installs` | 当前/最近的数据库安装任务状态（admin） |
+| GET | `/api/v1/selection/gside` | gside 分层数据库状态（marker/ani/mash/sourmash/gtdbtk，admin） |
+| POST | `/api/v1/selection/gside/{layer}/install` | 后台 `gside db setup --tier <layer>`（admin；需 CSRF；单并发） |
+| GET | `/api/v1/selection/gmlst` | gmlst 方案目录与下载状态（admin） |
+| POST | `/api/v1/selection/gmlst/{scheme}/install` | 后台 `gmlst scheme download <scheme>`（admin；需 CSRF；单并发） |
+| GET | `/api/v1/selection/status` | 轻量状态轮询：各 gspec 库 installed/indexed + 安装任务（admin；页面每 4 秒调用，手工 CLI 安装也会反映） |
+| POST | `/api/v1/selection/databases/{name}/install` | 后台执行 `gspec db fetch -d name`，返回 202 + job；同一时间只允许一个安装（admin；需 CSRF） |
 | POST | `/api/v1/imports` | 上传湿实验 XLSX/CSV/TSV，生成 `pending_review` 提案（`import.submit`；multipart） |
 | GET | `/api/v1/imports?status=&kind=&offset=&limit=` | 提案列表（`kind=import|edit`）；普通用户只看自己的 |
 | GET | `/api/v1/imports/{id}` | 提案摘要/错误/审核状态（不返回文件路径与数据行） |
 | GET | `/api/v1/imports/{id}/preview?limit=20` | 前 N 行预览（仅授权用户/审核者；D4 本地） |
 | POST | `/api/v1/imports/{id}/advise` | AI 映射建议（只读；需 CSRF；仅 pending_review） |
-| POST | `/api/v1/imports/{id}/approve` | analyst/admin 审核文件导入或修改提案并提交 record 任务（`import.review`；需 CSRF） |
+| POST | `/api/v1/imports/{id}/approve` | analyst/researcher/admin 审核文件导入或修改提案并提交 record 任务（`import.review`；需 CSRF） |
 | POST | `/api/v1/imports/{id}/reject?note=` | 拒绝提案（`import.review`；需 CSRF） |
 | POST | `/api/v1/imports/{id}/withdraw` | 提交人撤回 pending 提案（需 CSRF） |
 | POST | `/api/v1/wetlab/proposals` | 普通用户提交修改/删除/新建/关联提案（`import.submit`；同一目标同操作只允许一个 pending） |
-| POST | `/api/v1/wetlab/specimens` | 新建样本（analyst/admin；`record` 任务；需 CSRF） |
-| POST | `/api/v1/wetlab/isolates` | 新建菌株（analyst/admin；`record` 任务；需 CSRF） |
+| POST | `/api/v1/wetlab/specimens` | 新建样本（analyst/researcher/admin；`record` 任务；需 CSRF） |
+| POST | `/api/v1/wetlab/isolates` | 新建菌株（analyst/researcher/admin；`record` 任务；需 CSRF） |
 | POST | `/api/v1/wetlab/specimens/{id}/metadata` | 保存样本湿实验字段（`record.write`；默认全量替换；需 CSRF） |
 | POST | `/api/v1/wetlab/specimens/{id}/metadata/delete` | 删除样本湿实验字段（不删样本实体；需 CSRF） |
 | POST | `/api/v1/wetlab/specimens/{id}/assign` | 关联菌株/测序数据到样本（`specimen_assign` record 任务；需 CSRF） |
@@ -107,8 +117,8 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/isolates?offset=&limit=&q=` | 菌株列表（物种/ST/血清型/结果数） |
 | GET | `/api/v1/isolates/{id}` | 菌株 + 所属样本 + 测序数据（含 library 元数据） |
 | POST | `/api/v1/specimens/assign` | 把菌株/测序数据关联到样本（CSRF；样本不存在则创建） |
-| POST | `/api/v1/specimens/{id}/delete` | 删除样本（`force: true` 先解除菌株关联；菌株/数据保留） |
-| POST | `/api/v1/isolates/{id}/delete` | 删除空菌株（有测序数据/元数据/化验/GOM/运行记录时 409 拒绝） |
+| POST | `/api/v1/specimens/{id}/delete` | 删除样本（仅 admin；`force: true` 先解除菌株关联；菌株/数据保留） |
+| POST | `/api/v1/isolates/{id}/delete` | 删除空菌株（仅 admin；有测序数据/元数据/化验/GOM/运行记录时 409 拒绝） |
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | 按关键词/血清型/ST/基因检索样本 |
 | GET | `/api/v1/search/identity?q=` | 统一检索：样本与菌株 |
 | GET | `/api/v1/tasks?limit=` | 最近的任务 |
@@ -125,10 +135,10 @@ Origin: http://127.0.0.1:8800
 | POST | `/api/v1/plans/{id}/reject` | 拒绝 |
 | GET | `/api/v1/events?after=&limit=&task_id=&plan_id=` | 事件轮询（`last_seq` 分页游标 + `max_seq` SSE 起点） |
 | GET | `/api/v1/events/stream?after=&timeout=` | SSE 流（从 `Last-Event-ID` 续传） |
-| GET | `/api/v1/runs?limit=&sort=&order=` | 运行记录（`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`） |
+| GET | `/api/v1/runs?limit=&sort=&order=` | 运行记录（`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`/`task_state`/`usable`；失败/未完成 run 仍保留供审计） |
 | GET | `/api/v1/runs/{id}` | 运行详情 + gvixb 视图 |
 | GET | `/api/v1/runs/{id}/compare?other=` | 来源比较 |
-| POST | `/api/v1/runs/{id}/purge` | 清理运行的物理产物（保留记录/GOM；运行中或最新 run 返回 409） |
+| POST | `/api/v1/runs/{id}/purge` | 清理运行的物理产物（仅 admin；保留记录/GOM；运行中或最新 run 返回 409） |
 | GET | `/api/v1/gom/objects?type=&limit=` | 最新的 GOM 对象 |
 | GET | `/api/v1/gom/objects/{id}?version=` | GOM 对象 + 关联 gvixb 视图 |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | 某运行可用的 gvixb 视图 |
@@ -189,7 +199,8 @@ curl -s -X POST \
   http://127.0.0.1:8800/api/v1/plans/9a3f2c1b7d4e4f60/confirm | jq .
 ```
 
-Cookie 模式还需加上 `-H "X-CSRF-Token: $CSRF"` 与 cookie jar。
+Cookie 会话模式还需加上 `-H "X-CSRF-Token: $CSRF"` 与 cookie jar；`Authorization: Bearer`
+请求（部署令牌或账号 API 令牌）不携带 cookie，不需要 CSRF 令牌。
 
 ### 拒绝计划
 

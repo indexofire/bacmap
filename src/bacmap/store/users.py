@@ -17,6 +17,8 @@ import hmac
 import re
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -36,6 +38,7 @@ _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
 class Role(StrEnum):
     ADMIN = "admin"
     ANALYST = "analyst"
+    RESEARCHER = "researcher"
     USER = "user"
 
 
@@ -59,7 +62,7 @@ CREATE TABLE IF NOT EXISTS users (
     user_id      TEXT PRIMARY KEY,
     username     TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
-    role         TEXT NOT NULL CHECK (role IN ('admin','analyst','user')),
+    role         TEXT NOT NULL CHECK (role IN ('admin','analyst','researcher','user')),
     display_name TEXT NOT NULL DEFAULT '',
     disabled     INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
@@ -177,7 +180,9 @@ class UserService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30)
+        self._conn = sqlite3.connect(
+            str(self.db_path), timeout=30, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 30000")
@@ -190,6 +195,17 @@ class UserService:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    @contextmanager
+    def _immediate(self) -> Iterator[sqlite3.Connection]:
+        """显式写事务：跨 SELECT 的保护检查与 UPDATE 必须是同一原子单元。"""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
 
     # ---- 账号 -----------------------------------------------------------------
 
@@ -255,48 +271,60 @@ class UserService:
 
     def set_role(self, user_id: str, role: Role | str) -> User:
         role_value = Role(role).value
-        user = self.get(user_id)
-        if user is None:
-            raise KeyError(user_id)
-        if user.role is Role.ADMIN and not user.disabled and role_value != Role.ADMIN.value:
-            self._guard_last_admin(user)
-        cur = self._conn.execute(
-            "UPDATE users SET role = ?, updated_at = ? WHERE user_id = ?",
-            (role_value, _now(), user_id),
-        )
-        self._conn.commit()
-        if cur.rowcount == 0:
-            raise KeyError(user_id)
+        with self._immediate():
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(user_id)
+            user = _row_to_user(row)
+            if (
+                user.role is Role.ADMIN
+                and not user.disabled
+                and role_value != Role.ADMIN.value
+            ):
+                self._guard_last_admin(user)
+            cur = self._conn.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE user_id = ?",
+                (role_value, _now(), user_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(user_id)
         return self._require(user_id)
 
     def set_disabled(self, user_id: str, disabled: bool) -> User:
-        user = self.get(user_id)
-        if user is None:
-            raise KeyError(user_id)
-        if disabled and not user.disabled:
-            self._guard_last_admin(user)
-        self._conn.execute(
-            "UPDATE users SET disabled = ?, updated_at = ? WHERE user_id = ?",
-            (1 if disabled else 0, _now(), user_id),
-        )
-        self._conn.commit()
-        if disabled:
-            self.revoke_user_sessions(user_id)
-            self.revoke_user_tokens(user_id)
+        with self._immediate():
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(user_id)
+            user = _row_to_user(row)
+            if disabled and not user.disabled:
+                self._guard_last_admin(user)
+            cur = self._conn.execute(
+                "UPDATE users SET disabled = ?, updated_at = ? WHERE user_id = ?",
+                (1 if disabled else 0, _now(), user_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(user_id)
+            if disabled:
+                self._revoke_user_sessions_in_tx(user_id)
+                self._revoke_user_tokens_in_tx(user_id)
         return self._require(user_id)
 
     def set_password(self, user_id: str, password: str) -> None:
         encoded = hash_password(password)
-        cur = self._conn.execute(
-            "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
-            (encoded, _now(), user_id),
-        )
-        self._conn.commit()
-        if cur.rowcount == 0:
-            raise KeyError(user_id)
-        # 改密后旧会话/令牌全部失效，避免泄露的会话继续可用。
-        self.revoke_user_sessions(user_id)
-        self.revoke_user_tokens(user_id)
+        # 改密与旧会话/令牌作废在同一 IMMEDIATE 事务内提交，不留中间态。
+        with self._immediate():
+            cur = self._conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
+                (encoded, _now(), user_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(user_id)
+            self._revoke_user_sessions_in_tx(user_id)
+            self._revoke_user_tokens_in_tx(user_id)
 
     def authenticate(self, username: str, password: str) -> User | None:
         user = self.get_by_username(username)
@@ -409,6 +437,9 @@ class UserService:
         )
         self._conn.commit()
 
+    def _revoke_user_sessions_in_tx(self, user_id: str) -> None:
+        self._conn.execute("DELETE FROM web_sessions WHERE user_id = ?", (user_id,))
+
     def revoke_user_sessions(self, user_id: str) -> None:
         self._conn.execute("DELETE FROM web_sessions WHERE user_id = ?", (user_id,))
         self._conn.commit()
@@ -438,15 +469,28 @@ class UserService:
         expires = (
             (now + timedelta(days=expires_days)).isoformat() if expires_days > 0 else ""
         )
-        self._conn.execute(
-            "INSERT INTO api_tokens"
-            " (token_hash, user_id, name, created_at, last_used_at, expires_at,"
-            "  revoked_at) VALUES (?,?,?,?,?,?, '')",
-            (self._token_hash(token), user_id, name.strip()[:120], now.isoformat(),
-             "", expires),
-        )
-        self._conn.commit()
-        return token
+        for _ in range(5):
+            token_id = "tk_" + secrets.token_hex(12)
+            try:
+                self._conn.execute(
+                    "INSERT INTO api_tokens"
+                    " (token_hash, token_id, user_id, name, created_at, last_used_at,"
+                    "  expires_at, revoked_at) VALUES (?,?,?,?,?,?,?, '')",
+                    (
+                        self._token_hash(token),
+                        token_id,
+                        user_id,
+                        name.strip()[:120],
+                        now.isoformat(),
+                        "",
+                        expires,
+                    ),
+                )
+                return token
+            except sqlite3.IntegrityError:
+                # token_id 碰撞（极低概率）或同一明文重复——重试新 id/明文。
+                token = "bm_" + secrets.token_urlsafe(32)
+        raise RuntimeError("failed to allocate a unique API token id")
 
     def resolve_api_token(self, token: str) -> User | None:
         if not token:
@@ -476,13 +520,13 @@ class UserService:
 
     def list_api_tokens(self, user_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT token_hash, name, created_at, last_used_at, expires_at, revoked_at"
+            "SELECT token_id, name, created_at, last_used_at, expires_at, revoked_at"
             " FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC",
             (user_id,),
         ).fetchall()
         return [
             {
-                "id": str(r["token_hash"])[:16],
+                "id": str(r["token_id"]),
                 "name": str(r["name"]),
                 "created_at": str(r["created_at"]),
                 "last_used_at": str(r["last_used_at"]),
@@ -493,25 +537,24 @@ class UserService:
         ]
 
     def revoke_api_token(self, user_id: str, token_id: str) -> bool:
-        rows = self._conn.execute(
-            "SELECT token_hash FROM api_tokens WHERE user_id = ?", (user_id,)
-        ).fetchall()
-        for row in rows:
-            digest = str(row["token_hash"])
-            if digest.startswith(token_id):
-                self._conn.execute(
-                    "UPDATE api_tokens SET revoked_at = ? WHERE token_hash = ?",
-                    (_now(), digest),
-                )
-                self._conn.commit()
-                return True
-        return False
+        if not token_id:
+            return False
+        cur = self._conn.execute(
+            "UPDATE api_tokens SET revoked_at = ?"
+            " WHERE user_id = ? AND token_id = ?",
+            (_now(), user_id, token_id),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
-    def revoke_user_tokens(self, user_id: str) -> None:
+    def _revoke_user_tokens_in_tx(self, user_id: str) -> None:
         self._conn.execute(
             "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at = ''",
             (_now(), user_id),
         )
+
+    def revoke_user_tokens(self, user_id: str) -> None:
+        self._revoke_user_tokens_in_tx(user_id)
         self._conn.commit()
 
 

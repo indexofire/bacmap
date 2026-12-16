@@ -57,27 +57,40 @@ def _record(
     db = Path(home) / "tasks.sqlite"
     if not task_id or not db.is_file():
         return
+    changed = False
     try:
         progress_pct: int | None = None
         state = ""
         with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
-            changed = conn.execute(
-                "UPDATE tasks SET current_step = ?, updated_at = ? WHERE task_id = ?",
-                (step, datetime.now(UTC).isoformat(), task_id),
-            ).rowcount
+            changed = bool(
+                conn.execute(
+                    "UPDATE tasks SET current_step = ?, updated_at = ? WHERE task_id = ?",
+                    (step, datetime.now(UTC).isoformat(), task_id),
+                ).rowcount
+            )
             if changed:
                 row = conn.execute(
-                    "SELECT state, current_step, task_type, created_at FROM tasks"
+                    "SELECT state, current_step, task_type, created_at, updated_at FROM tasks"
                     " WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
                 if row is not None:
-                    from bacmap.tasks.progress import compute as compute_progress
-
                     state = str(row["state"])
-                    raw = compute_progress(conn, row).get("progress_pct")
-                    progress_pct = int(raw) if isinstance(raw, (int, float)) else None
+                    try:
+                        from bacmap.tasks.progress import compute as compute_progress
+
+                        raw = compute_progress(conn, row).get("progress_pct")
+                        progress_pct = (
+                            int(raw) if isinstance(raw, (int, float)) else None
+                        )
+                    except Exception:  # 进度计算失败不回滚 current_step 更新
+                        logger.warning(
+                            "progress compute failed for %s/%s",
+                            task_id,
+                            step,
+                            exc_info=True,
+                        )
         if changed:
             EventLog(db).append(
                 EventType.TASK_STEP,
@@ -96,5 +109,5 @@ def _record(
                     step=step,
                     progress_pct=progress_pct,
                 )
-    except sqlite3.Error:
+    except Exception:  # 展示信息：任何记录失败只告警，不得拖垮分析步骤
         logger.warning("record_step failed for %s/%s", task_id, step, exc_info=True)

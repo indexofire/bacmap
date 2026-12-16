@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +19,8 @@ from bacmap.research.models import (
     ChecklistReview,
     ChecklistReviewStatus,
     Claim,
+    ClaimExport,
+    ClaimReferenceLink,
     ClaimStatus,
     ClaimType,
     Cohort,
@@ -29,6 +33,7 @@ from bacmap.research.models import (
     FigureDraft,
     FigureDraftStatus,
     PlanStatus,
+    Reference,
     ResearchProfile,
     ResearchRequest,
     ResearchRequestStatus,
@@ -334,6 +339,152 @@ CREATE TABLE IF NOT EXISTS dag_cache (
 )
 """
 
+HOTSPOTS_DDL = """
+CREATE TABLE IF NOT EXISTS research_hotspots (
+    hotspot_id    TEXT PRIMARY KEY,
+    title         TEXT NOT NULL,
+    question      TEXT NOT NULL DEFAULT '',
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'active',
+    tags_json     TEXT NOT NULL DEFAULT '[]',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+)
+"""
+
+QUERYERS_DDL = """
+CREATE TABLE IF NOT EXISTS research_queryers (
+    queryer_id    TEXT PRIMARY KEY,
+    hotspot_id    TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    dsl_json      TEXT NOT NULL,
+    dsl_version   INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_by    TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    last_run_at   TEXT NOT NULL DEFAULT '',
+    last_match_at TEXT NOT NULL DEFAULT ''
+)
+"""
+
+QUERY_MATCHES_DDL = """
+CREATE TABLE IF NOT EXISTS research_query_matches (
+    match_id        TEXT PRIMARY KEY,
+    hotspot_id      TEXT NOT NULL,
+    queryer_id      TEXT NOT NULL,
+    queryer_version INTEGER NOT NULL,
+    subject_type    TEXT NOT NULL DEFAULT 'strain',
+    subject_id      TEXT NOT NULL,
+    run_id          TEXT NOT NULL DEFAULT '',
+    specimen_id     TEXT NOT NULL DEFAULT '',
+    isolate_id      TEXT NOT NULL DEFAULT '',
+    evidence_json   TEXT NOT NULL DEFAULT '{}',
+    matched_at      TEXT NOT NULL,
+    seen_at         TEXT NOT NULL DEFAULT '',
+    dismissed_at    TEXT NOT NULL DEFAULT '',
+    UNIQUE(queryer_id, queryer_version, subject_type, subject_id, run_id)
+)
+"""
+
+HOTSPOT_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS research_hotspot_events (
+    event_id     TEXT PRIMARY KEY,
+    hotspot_id   TEXT NOT NULL,
+    queryer_id   TEXT NOT NULL DEFAULT '',
+    event_type   TEXT NOT NULL,
+    actor        TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+)
+"""
+
+HOTSPOT_REPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS research_hotspot_reports (
+    report_id     TEXT PRIMARY KEY,
+    hotspot_id    TEXT NOT NULL,
+    queryer_id    TEXT NOT NULL DEFAULT '',
+    background    TEXT NOT NULL DEFAULT 'all',
+    sha256        TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    summary_json  TEXT NOT NULL DEFAULT '{}',
+    created_by    TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+)
+"""
+
+REFERENCES_DDL = """
+CREATE TABLE IF NOT EXISTS research_references (
+    reference_id TEXT PRIMARY KEY,
+    doi          TEXT NOT NULL DEFAULT '',
+    pmid         TEXT NOT NULL DEFAULT '',
+    title        TEXT NOT NULL,
+    authors      TEXT NOT NULL DEFAULT '',
+    journal      TEXT NOT NULL DEFAULT '',
+    year         INTEGER,
+    abstract     TEXT NOT NULL DEFAULT '',
+    url          TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL DEFAULT 'manual',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+)
+"""
+
+CLAIM_REFERENCES_DDL = """
+CREATE TABLE IF NOT EXISTS research_claim_references (
+    claim_id     TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    role         TEXT NOT NULL DEFAULT 'supporting',
+    added_by     TEXT NOT NULL DEFAULT '',
+    added_at     TEXT NOT NULL,
+    PRIMARY KEY (claim_id, reference_id)
+)
+"""
+
+CLAIM_EXPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS research_claim_exports (
+    export_id  TEXT PRIMARY KEY,
+    claim_id   TEXT NOT NULL,
+    sha256     TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    format     TEXT NOT NULL DEFAULT 'markdown',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+)
+"""
+
+MATCH_READS_DDL = """
+CREATE TABLE IF NOT EXISTS research_match_reads (
+    match_id TEXT NOT NULL,
+    user_id  TEXT NOT NULL,
+    seen_at  TEXT NOT NULL,
+    PRIMARY KEY (match_id, user_id)
+)
+"""
+
+HOTSPOT_WATCH_STATE_DDL = """
+CREATE TABLE IF NOT EXISTS research_watch_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)
+"""
+
+HOTSPOT_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_hotspots_status"
+    " ON research_hotspots(status, updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_queryers_hotspot"
+    " ON research_queryers(hotspot_id, active)",
+    "CREATE INDEX IF NOT EXISTS idx_matches_hotspot"
+    " ON research_query_matches(hotspot_id, matched_at)",
+    "CREATE INDEX IF NOT EXISTS idx_matches_queryer"
+    " ON research_query_matches(queryer_id, matched_at)",
+    "CREATE INDEX IF NOT EXISTS idx_matches_unseen"
+    " ON research_query_matches(hotspot_id, seen_at)",
+    "CREATE INDEX IF NOT EXISTS idx_hotspot_events_hotspot"
+    " ON research_hotspot_events(hotspot_id, created_at)",
+)
+
 RESEARCH_MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         1,
@@ -412,6 +563,111 @@ RESEARCH_MIGRATIONS: tuple[Migration, ...] = (
         "research: deterministic node cache (cross-task artifact reuse)",
         (DAG_CACHE_DDL,),
     ),
+    Migration(
+        13,
+        "research: hotspots, queryers, incremental matches and hotspot events",
+        (
+            HOTSPOTS_DDL,
+            QUERYERS_DDL,
+            QUERY_MATCHES_DDL,
+            HOTSPOT_EVENTS_DDL,
+            HOTSPOT_WATCH_STATE_DDL,
+            *HOTSPOT_INDEXES,
+        ),
+    ),
+    Migration(
+        14,
+        "research: hotspot report history (markdown + sha256)",
+        (HOTSPOT_REPORTS_DDL, "CREATE INDEX IF NOT EXISTS idx_hotspot_reports_hotspot"
+         " ON research_hotspot_reports(hotspot_id, created_at)"),
+    ),
+    Migration(
+        15,
+        "research: per-user match read state",
+        (
+            MATCH_READS_DDL,
+            "CREATE INDEX IF NOT EXISTS idx_match_reads_user"
+            " ON research_match_reads(user_id)",
+        ),
+    ),
+    Migration(
+        16,
+        "research: claim evidence exports (markdown + sha256 history)",
+        (
+            CLAIM_EXPORTS_DDL,
+            "CREATE INDEX IF NOT EXISTS idx_claim_exports_claim"
+            " ON research_claim_exports(claim_id, created_at)",
+        ),
+    ),
+    Migration(
+        17,
+        "research: local literature references + claim citation links",
+        (
+            REFERENCES_DDL,
+            CLAIM_REFERENCES_DDL,
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_references_doi"
+            " ON research_references(doi) WHERE doi <> ''",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_references_pmid"
+            " ON research_references(pmid) WHERE pmid <> ''",
+            "CREATE INDEX IF NOT EXISTS idx_claim_references_reference"
+            " ON research_claim_references(reference_id)",
+        ),
+    ),
+    Migration(
+        18,
+        "research: case-insensitive normalized DOI uniqueness; merge duplicates",
+        (
+            "DROP INDEX IF EXISTS idx_references_doi",
+            "UPDATE research_references SET doi = lower(trim(doi)) WHERE doi <> ''",
+            """UPDATE OR IGNORE research_claim_references
+               SET reference_id = (
+                   SELECT keep.reference_id
+                   FROM research_references AS dup
+                   JOIN research_references AS keep
+                     ON keep.doi = dup.doi AND keep.doi <> ''
+                   WHERE dup.reference_id = research_claim_references.reference_id
+                   ORDER BY keep.created_at ASC, keep.reference_id ASC
+                   LIMIT 1
+               )
+               WHERE reference_id IN (
+                   SELECT r.reference_id
+                   FROM research_references AS r
+                   WHERE r.doi <> ''
+                     AND r.reference_id <> (
+                         SELECT keep.reference_id
+                         FROM research_references AS keep
+                         WHERE keep.doi = r.doi
+                         ORDER BY keep.created_at ASC, keep.reference_id ASC
+                         LIMIT 1
+                     )
+               )""",
+            """DELETE FROM research_claim_references
+               WHERE reference_id IN (
+                   SELECT r.reference_id
+                   FROM research_references AS r
+                   WHERE r.doi <> ''
+                     AND r.reference_id <> (
+                         SELECT keep.reference_id
+                         FROM research_references AS keep
+                         WHERE keep.doi = r.doi
+                         ORDER BY keep.created_at ASC, keep.reference_id ASC
+                         LIMIT 1
+                     )
+               )""",
+            """DELETE FROM research_references
+               WHERE doi <> ''
+                 AND reference_id <> (
+                     SELECT keep.reference_id
+                     FROM research_references AS keep
+                     WHERE keep.doi = research_references.doi
+                     ORDER BY keep.created_at ASC, keep.reference_id ASC
+                     LIMIT 1
+                 )""",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_references_doi_ci"
+            " ON research_references(lower(trim(doi)))"
+            " WHERE trim(doi) <> ''",
+        ),
+    ),
 )
 
 
@@ -419,21 +675,52 @@ def research_db_path(home: Path | str) -> Path:
     return Path(home) / "research.sqlite"
 
 
+@contextmanager
+def research_transaction(home: Path | str) -> Iterator[sqlite3.Connection]:
+    """One explicit SQLite transaction shared by research store services."""
+    db = research_db_path(home)
+    migrate(db, RESEARCH_MIGRATIONS)
+    conn = sqlite3.connect(str(db), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+    finally:
+        conn.close()
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
 class ResearchStore:
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
         self.db = research_db_path(home)
-        migrate(self.db, RESEARCH_MIGRATIONS)
-        self._conn = sqlite3.connect(str(self.db), isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        if conn is None:
+            migrate(self.db, RESEARCH_MIGRATIONS)
+            self._conn = sqlite3.connect(str(self.db), isolation_level=None)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._owns_conn = True
+        else:
+            self._conn = conn
+            self._owns_conn = False
 
     def close(self) -> None:
-        self._conn.close()
+        if self._owns_conn:
+            self._conn.close()
 
     def __enter__(self) -> ResearchStore:
         return self
@@ -667,11 +954,15 @@ class ResearchStore:
         return self.get_draft(draft_id)
 
 def _row_to_session(row: sqlite3.Row) -> AnalysisSession:
+    payload = json.loads(row["payload_json"])
     return AnalysisSession(
         session_id=row["session_id"],
         run_id=row["run_id"],
         gene=row["gene"],
         test_name=row["test_name"],
+        analysis_type=str(payload.get("analysis_type", "association")),
+        spec=dict(payload.get("spec") or {}),
+        run_ids=[str(item) for item in (payload.get("run_ids") or [])],
         profile=ResearchProfile(row["profile"]),
         status=SessionStatus(row["status"]),
         data_class=int(row["data_class"]),
@@ -682,7 +973,8 @@ def _row_to_session(row: sqlite3.Row) -> AnalysisSession:
         study_id=row["study_id"],
         cohort_id=row["cohort_id"],
         plan_id=row["plan_id"],
-        payload=json.loads(row["payload_json"]),
+        note=str(payload.get("note", "")),
+        payload=payload,
     )
 
 
@@ -693,19 +985,40 @@ def _hash(payload: object) -> str:
     return hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
+def compute_plan_hash(
+    study_id: str, cohort_id: str, cohort_snapshot_hash: str, spec: dict
+) -> str:
+    return _hash(
+        {
+            "study_id": study_id,
+            "cohort_id": cohort_id,
+            "cohort": cohort_snapshot_hash,
+            "spec": spec,
+        }
+    )
+
+
 class ResearchObjectStore:
     """P2 研究语义对象的持久化（P1 的 ResearchStore 保持兼容）。"""
 
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
         self.db = research_db_path(home)
-        migrate(self.db, RESEARCH_MIGRATIONS)
-        self._conn = sqlite3.connect(str(self.db), isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        if conn is None:
+            migrate(self.db, RESEARCH_MIGRATIONS)
+            self._conn = sqlite3.connect(str(self.db), isolation_level=None)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._owns_conn = True
+        else:
+            self._conn = conn
+            self._owns_conn = False
 
     def close(self) -> None:
-        self._conn.close()
+        if self._owns_conn:
+            self._conn.close()
 
     def __enter__(self) -> ResearchObjectStore:
         return self
@@ -749,6 +1062,52 @@ class ResearchObjectStore:
             raise KeyError(f"no such study: {study_id}")
         return _row_to_study(row)
 
+    def _validate_cohort_members(self, members: list[CohortMember]) -> None:
+        from bacmap.store import runs as runs_store
+
+        if not members:
+            raise ValueError("cohort requires at least one member")
+        seen_isolates: set[str] = set()
+        seen_datasets: set[str] = set()
+        duplicate_isolates: list[str] = []
+        duplicate_datasets: list[str] = []
+        missing_runs: list[str] = []
+        checked_runs: dict[str, bool] = {}
+        for member in members:
+            isolate_id = member.isolate_id.strip()
+            if not isolate_id:
+                raise ValueError("cohort member isolate_id must not be empty")
+            if isolate_id in seen_isolates:
+                duplicate_isolates.append(isolate_id)
+            seen_isolates.add(isolate_id)
+            if member.dataset_id:
+                if member.dataset_id in seen_datasets:
+                    duplicate_datasets.append(member.dataset_id)
+                seen_datasets.add(member.dataset_id)
+            if member.run_id:
+                if member.run_id not in checked_runs:
+                    checked_runs[member.run_id] = (
+                        runs_store.read_run(member.run_id, self.home / "runs.sqlite")
+                        is not None
+                    )
+                if not checked_runs[member.run_id]:
+                    missing_runs.append(member.run_id)
+        problems: list[str] = []
+        if duplicate_isolates:
+            problems.append(
+                "duplicate isolate_id: "
+                + ", ".join(dict.fromkeys(duplicate_isolates))
+            )
+        if duplicate_datasets:
+            problems.append(
+                "duplicate dataset_id: "
+                + ", ".join(dict.fromkeys(duplicate_datasets))
+            )
+        if missing_runs:
+            problems.append("missing run: " + ", ".join(dict.fromkeys(missing_runs)))
+        if problems:
+            raise ValueError("; ".join(problems))
+
     def create_cohort(
         self,
         study_id: str,
@@ -762,6 +1121,7 @@ class ResearchObjectStore:
         self.get_study(study_id)
         cid = f"cohort-{uuid.uuid4().hex[:12]}"
         parsed = [CohortMember(**m) for m in members]
+        self._validate_cohort_members(parsed)
         now = _now()
         self._conn.execute(
             "INSERT INTO cohorts (cohort_id, study_id, name, rules_json, members_json,"
@@ -807,6 +1167,7 @@ class ResearchObjectStore:
         c = self.get_cohort(cohort_id)
         if c.status is CohortStatus.FROZEN:
             raise ValueError(f"cohort {cohort_id} is already frozen")
+        self._validate_cohort_members(c.members)
         members = sorted(
             (m.model_dump(mode="json") for m in c.members),
             key=lambda m: (m["isolate_id"], m["dataset_id"], m["run_id"]),
@@ -825,17 +1186,14 @@ class ResearchObjectStore:
 
         self.get_study(study_id)
         cohort = self.get_cohort(cohort_id)
+        if cohort.study_id != study_id:
+            raise ValueError(
+                f"cohort {cohort_id} belongs to study {cohort.study_id}, not {study_id}"
+            )
         if cohort.status is not CohortStatus.FROZEN:
             raise ValueError("cohort must be frozen before creating an analysis plan")
         pid = f"plan-{uuid.uuid4().hex[:12]}"
-        ph = _hash(
-            {
-                "study_id": study_id,
-                "cohort_id": cohort_id,
-                "cohort": cohort.snapshot_hash,
-                "spec": spec,
-            }
-        )
+        ph = compute_plan_hash(study_id, cohort_id, cohort.snapshot_hash, spec)
         now = _now()
         self._conn.execute(
             "INSERT INTO analysis_plans (plan_id, study_id, cohort_id, spec_json, plan_hash,"
@@ -867,6 +1225,22 @@ class ResearchObjectStore:
             ).fetchall()
         return [_row_to_plan(r) for r in rows]
 
+    def update_plan(self, plan_id: str, spec: dict, actor: str) -> AnalysisPlan:
+        plan = self.get_plan(plan_id)
+        if plan.status is not PlanStatus.DRAFT:
+            raise ValueError(f"only draft plans can be edited: {plan_id}")
+        cohort = self.get_cohort(plan.cohort_id)
+        plan_hash = compute_plan_hash(
+            plan.study_id, plan.cohort_id, cohort.snapshot_hash, spec
+        )
+        self._conn.execute(
+            "UPDATE analysis_plans SET spec_json = ?, plan_hash = ?, updated_at = ?"
+            " WHERE plan_id = ?",
+            (json.dumps(spec, ensure_ascii=False), plan_hash, _now(), plan_id),
+        )
+        self._ledger("plan", plan_id, "plan.updated", actor, {"spec": spec})
+        return self.get_plan(plan_id)
+
     def freeze_plan(self, plan_id: str, actor: str) -> AnalysisPlan:
         p = self.get_plan(plan_id)
         if p.status is PlanStatus.FROZEN:
@@ -878,6 +1252,198 @@ class ResearchObjectStore:
         )
         self._ledger("plan", plan_id, "plan.frozen", actor, {"plan_hash": p.plan_hash})
         return self.get_plan(plan_id)
+
+    def add_claim_export(
+        self,
+        export_id: str,
+        claim_id: str,
+        sha256: str,
+        path: str,
+        actor: str,
+    ) -> ClaimExport:
+        self.get_claim(claim_id)
+        self._conn.execute(
+            "INSERT INTO research_claim_exports (export_id, claim_id, sha256, path,"
+            " format, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
+            (export_id, claim_id, sha256, path, "markdown", actor, _now()),
+        )
+        return self.get_claim_export(export_id)
+
+    def get_claim_export(self, export_id: str) -> ClaimExport:
+        row = self._conn.execute(
+            "SELECT * FROM research_claim_exports WHERE export_id = ?",
+            (export_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"no such claim export: {export_id}")
+        return _row_to_claim_export(row)
+
+    def list_claim_exports(
+        self, claim_id: str, limit: int = 20
+    ) -> list[ClaimExport]:
+        rows = self._conn.execute(
+            "SELECT * FROM research_claim_exports WHERE claim_id = ?"
+            " ORDER BY created_at DESC LIMIT ?",
+            (claim_id, max(1, min(limit, 200))),
+        ).fetchall()
+        return [_row_to_claim_export(row) for row in rows]
+
+    def latest_claim_export(self, claim_id: str) -> ClaimExport | None:
+        rows = self.list_claim_exports(claim_id, limit=1)
+        return rows[0] if rows else None
+
+    def add_reference(
+        self,
+        reference_id: str,
+        *,
+        title: str,
+        doi: str = "",
+        pmid: str = "",
+        authors: str = "",
+        journal: str = "",
+        year: int | None = None,
+        abstract: str = "",
+        url: str = "",
+        source: str = "manual",
+        actor: str = "",
+    ) -> Reference:
+        from bacmap.research.references import normalize_doi
+
+        normalized_doi = normalize_doi(doi) if doi.strip() else ""
+        now = _now()
+        try:
+            self._conn.execute(
+                "INSERT INTO research_references (reference_id, doi, pmid, title,"
+                " authors, journal, year, abstract, url, source, created_by,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    reference_id,
+                    normalized_doi,
+                    pmid.strip(),
+                    title.strip(),
+                    authors.strip(),
+                    journal.strip(),
+                    year,
+                    abstract.strip(),
+                    url.strip(),
+                    source,
+                    actor,
+                    now,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("a reference with this DOI/PMID already exists") from exc
+        return self.get_reference(reference_id)
+
+    def get_reference(self, reference_id: str) -> Reference:
+        row = self._conn.execute(
+            "SELECT * FROM research_references WHERE reference_id = ?",
+            (reference_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"no such reference: {reference_id}")
+        return _row_to_reference(row)
+
+    def find_reference(self, *, doi: str = "", pmid: str = "") -> Reference | None:
+        if doi.strip():
+            from bacmap.research.references import normalize_doi
+
+            try:
+                doi_key = normalize_doi(doi)
+            except ValueError:
+                doi_key = doi.strip()
+            row = self._conn.execute(
+                "SELECT * FROM research_references"
+                " WHERE lower(trim(doi)) = lower(?)",
+                (doi_key,),
+            ).fetchone()
+            if row is not None:
+                return _row_to_reference(row)
+        if pmid.strip():
+            row = self._conn.execute(
+                "SELECT * FROM research_references WHERE pmid = ?",
+                (pmid.strip(),),
+            ).fetchone()
+            if row is not None:
+                return _row_to_reference(row)
+        return None
+
+    def list_references(
+        self, query: str = "", limit: int = 100
+    ) -> list[Reference]:
+        clauses: list[str] = []
+        args: list[object] = []
+        text = query.strip()
+        if text:
+            like = f"%{text}%"
+            clauses.append(
+                "(title LIKE ? OR authors LIKE ? OR journal LIKE ?"
+                " OR abstract LIKE ? OR doi LIKE ? OR pmid LIKE ?)"
+            )
+            args.extend([like] * 6)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = self._conn.execute(
+            "SELECT * FROM research_references"  # noqa: S608 — 片段为模块内常量
+            + where
+            + " ORDER BY COALESCE(year, 0) DESC, created_at DESC LIMIT ?",
+            [*args, max(1, min(limit, 500))],
+        ).fetchall()
+        return [_row_to_reference(row) for row in rows]
+
+    def link_claim_reference(
+        self,
+        claim_id: str,
+        reference_id: str,
+        role: str,
+        actor: str,
+    ) -> ClaimReferenceLink:
+        claim = self.get_claim(claim_id)
+        self.get_reference(reference_id)
+        if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
+            raise ValueError("claim is approved_for_export; citations are locked")
+        self._conn.execute(
+            "INSERT INTO research_claim_references (claim_id, reference_id, role,"
+            " added_by, added_at) VALUES (?,?,?,?,?)"
+            " ON CONFLICT(claim_id, reference_id) DO UPDATE SET"
+            " role = excluded.role, added_by = excluded.added_by,"
+            " added_at = excluded.added_at",
+            (claim_id, reference_id, role, actor, _now()),
+        )
+        return self.get_claim_reference_link(claim_id, reference_id)
+
+    def get_claim_reference_link(
+        self, claim_id: str, reference_id: str
+    ) -> ClaimReferenceLink:
+        row = self._conn.execute(
+            "SELECT * FROM research_claim_references"
+            " WHERE claim_id = ? AND reference_id = ?",
+            (claim_id, reference_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(
+                f"reference {reference_id} is not linked to claim {claim_id}"
+            )
+        return _row_to_claim_reference(row)
+
+    def unlink_claim_reference(self, claim_id: str, reference_id: str) -> bool:
+        claim = self.get_claim(claim_id)
+        if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
+            raise ValueError("claim is approved_for_export; citations are locked")
+        cur = self._conn.execute(
+            "DELETE FROM research_claim_references"
+            " WHERE claim_id = ? AND reference_id = ?",
+            (claim_id, reference_id),
+        )
+        return bool(cur.rowcount)
+
+    def list_claim_references(self, claim_id: str) -> list[ClaimReferenceLink]:
+        rows = self._conn.execute(
+            "SELECT * FROM research_claim_references WHERE claim_id = ?"
+            " ORDER BY added_at",
+            (claim_id,),
+        ).fetchall()
+        return [_row_to_claim_reference(row) for row in rows]
 
     def create_claim(
         self,
@@ -933,7 +1499,18 @@ class ResearchObjectStore:
         }
         if decision not in mapping:
             raise ValueError(f"unknown claim decision: {decision}")
-        self.get_claim(claim_id)
+        claim = self.get_claim(claim_id)
+        if claim.status in {ClaimStatus.REJECTED, ClaimStatus.APPROVED_FOR_EXPORT}:
+            raise ValueError(
+                f"claim {claim_id} is {claim.status.value}; terminal claims cannot change state"
+            )
+        if claim.status is ClaimStatus.CHALLENGED and decision == "approve":
+            raise ValueError(
+                f"claim {claim_id} is challenged; support it before approving export"
+            )
+        from bacmap.research.claims import validate_claim
+
+        validate_claim(claim, decision)
         now = _now()
         self._conn.execute(
             "UPDATE claims SET status = ?, reviewed_by = ?, reviewed_at = ?, message = ?,"
@@ -1159,10 +1736,10 @@ class ResearchObjectStore:
         plan_id: str = "",
         session_id: str = "",
     ) -> ResearchRequest:
-        self._conn.execute(
+        cur = self._conn.execute(
             "UPDATE research_requests SET status=?, reviewed_by=?, reviewed_at=?,"
             " review_note=?, study_id=?, cohort_id=?, plan_id=?, session_id=?"
-            " WHERE request_id=?",
+            " WHERE request_id=? AND status=?",
             (
                 status.value,
                 actor,
@@ -1173,8 +1750,19 @@ class ResearchObjectStore:
                 plan_id,
                 session_id,
                 request_id,
+                ResearchRequestStatus.PROPOSED.value,
             ),
         )
+        if cur.rowcount != 1:
+            row = self._conn.execute(
+                "SELECT status FROM research_requests WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"no such research request: {request_id}")
+            raise ValueError(
+                f"request {request_id} is already {row['status']}"
+            )
         if study_id:
             self.ensure_edge(
                 "request", request_id, "REQUEST_OF", "study", study_id,
@@ -1387,6 +1975,46 @@ def _row_to_plan(row: sqlite3.Row) -> AnalysisPlan:
         spec=json.loads(row["spec_json"]), plan_hash=row["plan_hash"],
         status=PlanStatus(row["status"]), created_by=row["created_by"],
         created_at=row["created_at"], updated_at=row["updated_at"],
+    )
+
+
+def _row_to_reference(row: sqlite3.Row) -> Reference:
+    return Reference(
+        reference_id=str(row["reference_id"]),
+        doi=str(row["doi"] or ""),
+        pmid=str(row["pmid"] or ""),
+        title=str(row["title"]),
+        authors=str(row["authors"] or ""),
+        journal=str(row["journal"] or ""),
+        year=int(row["year"]) if row["year"] is not None else None,
+        abstract=str(row["abstract"] or ""),
+        url=str(row["url"] or ""),
+        source=str(row["source"] or "manual"),
+        created_by=str(row["created_by"] or ""),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _row_to_claim_reference(row: sqlite3.Row) -> ClaimReferenceLink:
+    return ClaimReferenceLink(
+        claim_id=str(row["claim_id"]),
+        reference_id=str(row["reference_id"]),
+        role=str(row["role"] or "supporting"),
+        added_by=str(row["added_by"] or ""),
+        added_at=str(row["added_at"]),
+    )
+
+
+def _row_to_claim_export(row: sqlite3.Row) -> ClaimExport:
+    return ClaimExport(
+        export_id=str(row["export_id"]),
+        claim_id=str(row["claim_id"]),
+        sha256=str(row["sha256"]),
+        path=str(row["path"]),
+        format=str(row["format"] or "markdown"),
+        created_by=str(row["created_by"] or ""),
+        created_at=str(row["created_at"]),
     )
 
 

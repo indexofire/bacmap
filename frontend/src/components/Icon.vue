@@ -105,6 +105,7 @@ const icons: Record<string, string[]> = {
   'alert-circle': ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 8v4', 'M12 16h.01'],
   'pause-circle': ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M10 9v6', 'M14 9v6'],
   'chevron-down': ['M6 9l6 6 6-6'],
+  'chevron-up': ['M18 15l-6-6-6 6'],
   'chevron-left': ['M15 18l-6-6 6-6'],
   'arrow-up-right': ['M7 17 17 7', 'M8 7h9v9'],
   'refresh-cw': ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],

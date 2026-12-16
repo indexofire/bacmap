@@ -91,10 +91,11 @@ deliberately unsupported. The container, not an allow-list, is the security boun
 - `bearer` mode: `Authorization: Bearer <BACMAP_WEB_TOKEN>`; browsers cannot set it, so use an SSH
   tunnel or cookie mode.
 - `cookie` mode: `/login` issues a signed `HttpOnly`, `SameSite=Strict` session cookie; every
-  state-changing POST needs a CSRF token and a same-origin Origin/Referer.
+  state-changing cookie-session POST needs a CSRF token and a same-origin Origin/Referer;
+  Bearer-token API requests carry no cookie and are exempt from the CSRF cookie check.
 - `accounts` mode (v1.10.49): username + scrypt password login; the server stores a SHA-256
   hash of the session in `web_sessions`, while the cookie carries only a random token. The
-  server enforces admin/analyst/user permissions and limits `user` to data it submitted or
+  server enforces admin/researcher/analyst/user permissions and limits `user` to data it submitted or
   owns. Failed logins are throttled per username + source IP. See
   [Multi-user accounts](accounts.md) for bootstrap and roles.
 - `BACMAP_WEB_COOKIE_SECURE=1` adds `Secure` behind TLS.

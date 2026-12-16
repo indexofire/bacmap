@@ -186,7 +186,7 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
                                 " FROM strain_amr_genes g"
                                 " JOIN strain_genotype_index s"
                                 "   ON s.strain_id = g.strain_id"
-                                " WHERE s.species = ? AND g.database = 'vfdb'"
+                                " WHERE s.species = ? AND g.database IN ('vfdb', 'victors')"
                                 " GROUP BY g.gene_name ORDER BY n DESC LIMIT 10",
                                 (species,),
                             )

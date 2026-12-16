@@ -46,6 +46,12 @@ from .cgmlst_types import CgmlstProfile
 _S_SONNEI_CAVEAT = "HC5/HC10 unreliable for S. sonnei, confirm with SNV"
 _NO_THRESHOLD_CAVEAT = "no published cgMLST outbreak threshold, local calibration required"
 _ZERO_CALLED_CAVEAT = "query profile has 0 called loci; distance is uninformative"
+_ZERO_COMPARABLE_CAVEAT = (
+    "query and nearest reference share 0 comparable loci; distance is uninformative"
+)
+_SCHEME_MISMATCH_CAVEAT = (
+    "ignored reference profiles from a different cgMLST scheme"
+)
 
 # 物种键归一：统一折叠到三字母码（全系统同一词表；见 core/species_codes.py）。
 # 历史上这里维护过一张别名表（escherichiacoli→ecoli 等），迁码后删除——别名税就此消失。
@@ -211,15 +217,31 @@ def project_sample(
           query will appear at distance 0.
         * A query with 0 called loci yields ``Verdict.UNDETERMINED`` regardless
           of thresholds (the all-zero distances would be a false OUTBREAK).
+        * Zero comparable loci against the nearest reference (including a
+          different cgMLST scheme) also yields ``Verdict.UNDETERMINED`` with a
+          caveat rather than a zero-distance false OUTBREAK.
         * Thresholds with both fields ``None`` yield ``Verdict.UNDETERMINED``
           and the "no published threshold" caveat (V. parahaemolyticus case).
     """
     if not reference:
         raise ValueError("project_sample requires at least one reference profile")
 
+    # A reference profile from another scheme is not comparable even if locus
+    # names happen to collide. Ignore those candidates and record a caveat.
+    candidates = [
+        ref
+        for ref in reference
+        if not (
+            profile.scheme
+            and ref.scheme
+            and profile.scheme != ref.scheme
+        )
+    ]
+    scheme_mismatch = len(candidates) != len(reference)
+
     matches: list[NearestMatch] = []
     comparable_by_id: dict[str, int] = {}
-    for ref in reference:
+    for ref in candidates:
         dist, comp = _hamming_with_comparable(profile.alleles, ref.alleles)
         matches.append(NearestMatch(sample_id=ref.sample_id, distance=dist))
         comparable_by_id[ref.sample_id] = comp
@@ -229,13 +251,31 @@ def project_sample(
     matches.sort(key=lambda m: (m.distance, m.sample_id))
     nearest = matches[:top_n] if top_n > 0 else []
 
-    min_dist = matches[0].distance
-    # n_comparable_loci is reported against the nearest reference (the distance
-    # that actually drove the verdict). Guard against an empty nearest list.
-    nearest_id = nearest[0].sample_id if nearest else ""
-    n_comparable = comparable_by_id.get(nearest_id, 0)
-
     caveats: list[str] = []
+    if scheme_mismatch:
+        caveats.append(_SCHEME_MISMATCH_CAVEAT)
+
+    if not matches:
+        # Every reference belonged to a different scheme: nothing comparable.
+        caveats.append(
+            _ZERO_CALLED_CAVEAT if profile.n_called == 0 else _ZERO_COMPARABLE_CAVEAT
+        )
+        if _is_ssonnei(species):
+            caveats.append(_S_SONNEI_CAVEAT)
+        return ProjectionResult(
+            sample_id=profile.sample_id,
+            nearest=[],
+            verdict=Verdict.UNDETERMINED,
+            threshold_used=thresholds,
+            species=species,
+            caveats=caveats,
+            n_comparable_loci=0,
+        )
+
+    min_dist = matches[0].distance
+    # n_comparable_loci is reported against the actual minimum-distance
+    # reference (the distance that drives the verdict), independent of top_n.
+    n_comparable = comparable_by_id.get(matches[0].sample_id, 0)
 
     has_any_threshold = (
         thresholds.outbreak_allele_dist is not None or thresholds.related_allele_dist is not None
@@ -246,6 +286,11 @@ def project_sample(
         # threshold comparison would falsely flag this as OUTBREAK.
         verdict = Verdict.UNDETERMINED
         caveats.append(_ZERO_CALLED_CAVEAT)
+    elif n_comparable == 0:
+        # The query has calls, but the nearest reference shares none (e.g. an
+        # all-missing reference profile): distance 0 is meaningless.
+        verdict = Verdict.UNDETERMINED
+        caveats.append(_ZERO_COMPARABLE_CAVEAT)
     elif not has_any_threshold:
         # V. parahaemolyticus: only HC1090 species boundary is published
         # (Achtman 2022); no numeric outbreak/related threshold ships.

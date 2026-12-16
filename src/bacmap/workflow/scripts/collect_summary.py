@@ -164,14 +164,68 @@ if gspec_tp["serogroup"]:
     summary["steps"]["serotype"]["serogroup"] = gspec_tp["serogroup"]
     summary["steps"]["serotype"]["serogroup_scheme"] = gspec_tp["serogroup_scheme"]
 
-summary["steps"]["amr"] = {
-    "abricate_vfdb": parse_gspec_screen(snakemake.input.vfdb),
-    "abricate_card": parse_gspec_screen(snakemake.input.card),
-    "amrfinderplus": parse_tsv(snakemake.input.amrfinderplus, []),
+# v1.10.72：通用面板（毒力/耐药/质粒）由管理员默认值 + 用户本次选择决定；
+# 每个库的产物是 gspec/panels/<db>.json。旧运行目录的固定三库路径仍可读取。
+from bacmap.core.analysis.database_panels import (  # noqa: E402
+    AMR_PANEL_DATABASES,
+    PANEL_DATABASES,
+    PLASMID_PANEL_DATABASES,
+    VIRULENCE_PANEL_DATABASES,
+)
+
+_LEGACY_PANEL_INPUTS = {
+    "vfdb": "vfdb",
+    "card": "card",
+    "plasmidfinder": "plasmidfinder",
 }
 
+
+def _panel_input(database):
+    path = opt_input(f"panel_{database}")
+    legacy_name = _LEGACY_PANEL_INPUTS.get(database)
+    if path is None and legacy_name:
+        path = opt_input(legacy_name)
+    return path
+
+
+_panel_hits = {}
+for _database in PANEL_DATABASES:
+    _path = _panel_input(_database)
+    if _path:
+        _panel_hits[_database] = parse_gspec_screen(_path)
+
+summary["steps"]["panels"] = {
+    "databases": {
+        database: {"count": len(rows), "hits": rows}
+        for database, rows in _panel_hits.items()
+    }
+}
+summary["steps"]["amr"] = {
+    # 兼容旧键名：card/vfdb 仍是 CARD 与 VFDB 的命中行。
+    "abricate_vfdb": _panel_hits.get("vfdb", []),
+    "abricate_card": _panel_hits.get("card", []),
+    "victors": _panel_hits.get("victors", []),
+    "amrfinderplus": parse_tsv(getattr(snakemake.input, "amrfinderplus", ""), []),
+    "databases": {
+        database: _panel_hits[database]
+        for database in AMR_PANEL_DATABASES
+        if database in _panel_hits
+    },
+}
+summary["steps"]["virulence"] = {
+    "databases": {
+        database: _panel_hits[database]
+        for database in VIRULENCE_PANEL_DATABASES
+        if database in _panel_hits
+    },
+}
 summary["steps"]["plasmid"] = {
-    "plasmidfinder": parse_gspec_screen(snakemake.input.plasmidfinder),
+    "plasmidfinder": _panel_hits.get("plasmidfinder", []),
+    "databases": {
+        database: _panel_hits[database]
+        for database in PLASMID_PANEL_DATABASES
+        if database in _panel_hits
+    },
 }
 
 dec_serotype = _ecoh_serotype_summary(gspec_tp["databases"].get("ecoh")) or {}

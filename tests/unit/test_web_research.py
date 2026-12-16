@@ -580,6 +580,33 @@ def test_phylo_analysis_saved_to_study(web):
     assert "phylo" in analyses
 
 
+def test_legacy_package_routes_preserve_history(web):
+    client, _, study_id, home = web
+    keep = home / "research" / "packages" / study_id / "pkg-keep"
+    keep.mkdir(parents=True)
+    (keep / "keep.txt").write_text("keep", encoding="utf-8")
+    page = client.get(f"/research/studies/{study_id}/package")
+    assert page.status_code == 200
+    archive = client.get(f"/research/studies/{study_id}/package.zip")
+    assert archive.status_code == 200
+    assert (keep / "keep.txt").is_file()
+
+
+def test_d3_study_package_routes_forbidden(web):
+    client, _, _, home = web
+    study = ResearchObjectService(home).create_study("D3 web study", "KPN", 3, "t")
+    assert client.get(f"/research/studies/{study.study_id}/package").status_code == 403
+    assert (
+        client.get(f"/research/studies/{study.study_id}/package.zip").status_code == 403
+    )
+    posted = client.post(
+        f"/research/studies/{study.study_id}/packages",
+        data={"label": "blocked"},
+        follow_redirects=False,
+    )
+    assert posted.status_code == 403
+
+
 def test_package_page_shows_supplementary_analyses(web):
     client, _, study_id, home = web
     ResearchAnalysisService(home).save(

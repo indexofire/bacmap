@@ -167,7 +167,7 @@ mode = "builtin"
   `bacmap_my_samples` / `bacmap_my_tasks` / `bacmap_task_status`.
 - **Plan confirmation stays in bacmap**: plans created in chat render as native confirmation
   cards; confirm/reject goes through the same `PlanService` as the `/plans` page and the CLI
-  (plan_hash + version checked). `user` cannot confirm plans and waits for an analyst/admin.
+  (plan_hash + version checked). `user` cannot confirm plans and waits for an analyst/researcher/admin.
 - **Dual-mode UI**: the top-right「AI 助手」(AI assistant) button opens the same workspace as
   a right-hand drawer (optionally carrying the current page's entity context, e.g.
   sample/task/plan), and `/chat` is the full page with a session list. The drawer is resizable
@@ -196,7 +196,10 @@ api_key_env = "OPENCODE_GO_PI_API_KEY"   # name of the env var only
 
 Cloud endpoints stay under ADR-16: the ceiling is D1 by default (chat works, D2
 sample-level results are withheld by the tool layer); raising it to D2 is an explicit admin
-choice via `[llm.data_policy] cloud_max_data_class = "D2"`.
+choice via `[llm.data_policy] cloud_max_data_class = "D2"`. D3/D4 to cloud remain limited to
+the debug double switch (`cloud_allow_d3` is deprecated and ignored). Persisted chat history
+is unclassified, so it is replayed to the model only when the active data-policy ceiling is
+D4; a cloud/default or tightened local ceiling starts the request without old turns.
 After changing `[web.chat]` / `[llm.*]`, restart the Web process — the config is read once at
 startup.
 
@@ -248,9 +251,10 @@ Notes:
 
 - The harness still needs its own bacmap MCP configuration (sections 1–3) to call bacmap
   tools; bacmap only bridges the protocol and extracts cards.
-- ACP permission requests are auto-approved only for read-only and bacmap MCP tools;
-  destructive shell/write operations are rejected unless
-  `auto_approve_permissions = true` — the agent never hangs on an unattended prompt.
+- ACP permission requests are auto-approved only for explicitly read-only operations
+  (`kind = "read"`); tool titles containing `bacmap` are not trusted as read-only and
+  destructive shell/write operations default-deny (cancelled if no reject option exists)
+  unless `auto_approve_permissions = true` — the agent never hangs on an unattended prompt.
 - `allowed_roles` is enforced server-side: `user` can neither see nor run external backends.
 
 

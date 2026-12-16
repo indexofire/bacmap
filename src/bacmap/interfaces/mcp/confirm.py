@@ -68,7 +68,11 @@ def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
 
     配置非法或任一任务不满足策略时返回 False（fail-closed）。
     """
-    cfg = _read_config(home).get("plans", {}).get("auto_confirm", {})
+    root = _read_config(home)
+    plans = root.get("plans", {})
+    if not isinstance(plans, dict):
+        return False
+    cfg = plans.get("auto_confirm", {})
     if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
         return False
     try:

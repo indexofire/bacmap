@@ -20,7 +20,7 @@ def test_report_template_is_dark_and_versioned(tmp_path):
     out = tmp_path / "S1_report.html"
     gr.generate_html("S1", summary, DeterministicVerifier().verify_all(summary), out)
     text = out.read_text(encoding="utf-8")
-    assert 'name="bacmap-report" content="12"' in text
+    assert 'name="bacmap-report" content="13"' in text
     assert "--bg: #08090a" in text
     assert "max-width: 900px" not in text  # 旧浅色模板已淘汰
 
@@ -134,3 +134,40 @@ def test_quast_section_handles_transposed_layout():
 def test_sections_empty_when_no_data():
     assert gr._render_annotation_section({"steps": {}}) == ""
     assert gr._render_assembly_qc_section({"steps": {}}) == ""
+
+
+def test_panel_and_typing_sections_render_new_databases():
+    summary = {
+        "steps": {
+            "panels": {
+                "databases": {
+                    "resfinder": {
+                        "count": 1,
+                        "hits": [{"GENE": "blaCTX-M-15"}],
+                    },
+                    "victors": {
+                        "count": 1,
+                        "hits": [{"GENE": "vgrG"}],
+                    },
+                }
+            },
+            "gspec_typing": {
+                "databases": {
+                    "sau_spa": {"status": "no_scheme", "genes": ["t008"]},
+                    "spy_emm": {
+                        "status": "ran",
+                        "schemes": {"emm_type": "emm1"},
+                        "genes": ["emm1"],
+                    },
+                }
+            },
+        }
+    }
+    panels = gr._render_extra_panels_section(summary["steps"])
+    assert "扩展筛查面板" in panels
+    assert "ResFinder" in panels and "blaCTX-M-15" in panels
+    assert "Victors" in panels and "vgrG" in panels
+    typing = gr._render_typing_panels_section(summary["steps"])
+    assert "分型与毒素" in typing
+    assert "spa 分型" in typing and "t008" in typing
+    assert "emm 分型" in typing and "emm1" in typing

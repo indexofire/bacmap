@@ -12,7 +12,20 @@ import type {
   DagArtifactPayload,
   DagView,
   ResearchClaim,
+  ResearchExperiment,
+  ResearchReadiness,
   ResearchCohort,
+  ResearchHotspot,
+  ResearchHotspotDetail,
+  ResearchHotspotMatch,
+  ResearchHotspotMining,
+  ResearchHotspotReport,
+  ResearchClaimContext,
+  ResearchClaimExport,
+  ResearchReference,
+  ResearchWorklist,
+  ResearchQueryPreview,
+  ResearchQueryer,
   ResearchLedgerEntry,
   ResearchPlan,
   ResearchSession,
@@ -35,6 +48,11 @@ import type {
   ChatSession,
   ChatMessage,
   ThemeInfo,
+  SelectionOptions,
+  DatabaseInstallJob,
+  DatabaseStatus,
+  GsidePayload,
+  GmlstPayload,
 } from './types'
 
 export class ApiError extends Error {
@@ -53,6 +71,71 @@ export function csrfToken(): string {
   return match ? decodeURIComponent(match[1]) : ''
 }
 
+/**
+ * 401 统一跳登录页：登录接口本身的 401（密码错误）必须交给登录表单显示，
+ * 不能触发整页跳转；已经在登录页时也不再跳转，避免 next 参数嵌套循环。
+ */
+export function handleUnauthorized(path = ''): void {
+  if (path === '/auth/login' || path.startsWith('/auth/login?')) return
+  const onLoginPage = window.location.pathname.startsWith('/console/login')
+  if (onLoginPage) return
+  const raw = window.location.pathname + window.location.search
+  const safe = raw.startsWith('/console/login') ? '/console/' : raw
+  const next = encodeURIComponent(safe.length > 512 ? '/console/' : safe)
+  window.location.assign(appUrl(`/console/login?next=${next}`))
+}
+
+export async function readResponseBody(response: Response): Promise<unknown> {
+  const text = await response.text()
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+export function parseApiError(
+  status: number,
+  statusText: string,
+  body: unknown,
+  fallback = '',
+): ApiError {
+  const record: Record<string, unknown> =
+    body && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : {}
+  const code = String(record.code ?? 'http_error')
+  const message = String(
+    record.error ?? record.detail ?? statusText ?? (fallback || '请求失败'),
+  )
+  const details = Array.isArray(record.details)
+    ? `：${record.details.map((item) => String(item)).join('；')}`
+    : ''
+  return new ApiError(status, code, (message || fallback || '请求失败') + details)
+}
+
+async function parseResponse<T>(
+  response: Response,
+  options: { path?: string; fallback?: string } = {},
+): Promise<T> {
+  if (response.status === 401) {
+    handleUnauthorized(options.path)
+    const isLoginRequest =
+      options.path === '/auth/login' || Boolean(options.path?.startsWith('/auth/login?'))
+    if (isLoginRequest) {
+      const body = await readResponseBody(response)
+      throw parseApiError(401, response.statusText, body, options.fallback)
+    }
+    throw new ApiError(401, 'unauthorized', '需要登录')
+  }
+  const body = await readResponseBody(response)
+  if (!response.ok) {
+    throw parseApiError(response.status, response.statusText, body, options.fallback)
+  }
+  return body as T
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('Accept', 'application/json')
@@ -68,35 +151,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     credentials: 'same-origin',
   })
-  if (response.status === 401) {
-    // 已经是登录页时不再跳转：否则每次 401 都把 `/console/login?next=…` 当成 next
-    // 再套一层，URL 指数增长、页面反复刷新（v1.10.70 修复）。
-    const onLoginPage = window.location.pathname.startsWith('/console/login')
-    if (!onLoginPage) {
-      // 去掉已有的 next，避免参数嵌套；超长时退回控制台首页。
-      const raw = window.location.pathname + window.location.search
-      const safe = raw.startsWith('/console/login') ? '/console/' : raw
-      const next = encodeURIComponent(safe.length > 512 ? '/console/' : safe)
-      window.location.assign(appUrl(`/console/login?next=${next}`))
-    }
-    throw new ApiError(401, 'unauthorized', '需要登录')
-  }
-  const text = await response.text()
-  let body: unknown = null
-  if (text) {
-    try {
-      body = JSON.parse(text)
-    } catch {
-      body = text
-    }
-  }
-  if (!response.ok) {
-    const record = (body ?? {}) as Record<string, unknown>
-    const code = String(record.code ?? 'http_error')
-    const message = String(record.error ?? record.detail ?? response.statusText)
-    throw new ApiError(response.status, code, message)
-  }
-  return body as T
+  return parseResponse<T>(response, { path })
 }
 
 function json(body: unknown): RequestInit {
@@ -220,28 +275,7 @@ export const api = {
       body,
       credentials: 'same-origin',
     })
-    if (response.status === 401) {
-      window.location.assign(appUrl('/console/login'))
-      throw new ApiError(401, 'unauthorized', '需要登录')
-    }
-    const text = await response.text()
-    let parsed: unknown = null
-    if (text) {
-      try {
-        parsed = JSON.parse(text)
-      } catch {
-        parsed = text
-      }
-    }
-    if (!response.ok) {
-      const record = (parsed ?? {}) as Record<string, unknown>
-      throw new ApiError(
-        response.status,
-        String(record.code ?? 'http_error'),
-        String(record.error ?? record.detail ?? '主题安装失败'),
-      )
-    }
-    return parsed as ThemeInfo
+    return parseResponse<ThemeInfo>(response, { path: '/themes', fallback: '主题安装失败' })
   },
   deleteTheme: (id: string) =>
     request<{ deleted: boolean }>(`/themes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -257,27 +291,7 @@ export const api = {
       body,
       credentials: 'same-origin',
     })
-    if (response.status === 401) {
-      window.location.assign(appUrl('/console/login'))
-      throw new ApiError(401, 'unauthorized', '需要登录')
-    }
-    const text = await response.text()
-    let parsed: unknown = null
-    try {
-      parsed = text ? JSON.parse(text) : null
-    } catch {
-      parsed = text
-    }
-    if (!response.ok) {
-      const record = (parsed ?? {}) as Record<string, unknown>
-      const details = Array.isArray(record.details) ? `：${record.details.join('；')}` : ''
-      throw new ApiError(
-        response.status,
-        String(record.code ?? 'http_error'),
-        String(record.error ?? record.detail ?? '上传失败') + details,
-      )
-    }
-    return parsed as ImportJob
+    return parseResponse<ImportJob>(response, { path: '/imports', fallback: '上传失败' })
   },
   approveImport: (id: string, force = false) =>
     request<ImportJob>(
@@ -337,31 +351,17 @@ export const api = {
   uploadChatAttachment: async (sessionId: string, file: File) => {
     const body = new FormData()
     body.append('file', file)
-    const response = await fetch(
-      appUrl(`/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/attachments`),
-      {
-        method: 'POST',
-        headers: { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' },
-        body,
-        credentials: 'same-origin',
-      },
-    )
-    const text = await response.text()
-    let parsed: unknown = null
-    try {
-      parsed = text ? JSON.parse(text) : null
-    } catch {
-      parsed = text
-    }
-    if (!response.ok) {
-      const record = (parsed ?? {}) as Record<string, unknown>
-      throw new ApiError(
-        response.status,
-        String(record.code ?? 'http_error'),
-        String(record.error ?? record.detail ?? response.statusText),
-      )
-    }
-    return parsed as { attachment_id: string; filename: string; bytes: number }
+    const path = `/chat/sessions/${encodeURIComponent(sessionId)}/attachments`
+    const response = await fetch(appUrl(`/api/v1${path}`), {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' },
+      body,
+      credentials: 'same-origin',
+    })
+    return parseResponse<{ attachment_id: string; filename: string; bytes: number }>(response, {
+      path,
+      fallback: '附件上传失败',
+    })
   },
   getChatSession: (id: string) =>
     request<{ session: ChatSession; messages: ChatMessage[] }>(
@@ -409,7 +409,37 @@ export const api = {
     task_type: string
     samples: string
     scope: string
+    panel_databases?: string[]
   }) => request<TaskRow>('/tasks', json(body)),
+  selectionOptions: () => request<SelectionOptions>('/selection/options'),
+  selectionPanels: () =>
+    request<Pick<SelectionOptions, 'panels' | 'panel_groups' | 'panel_options'>>(
+      '/selection/panels',
+    ),
+  updateSelection: (body: {
+    panels?: Record<string, string[]>
+    species?: Record<string, string[]>
+  }) => request<SelectionOptions>('/selection', { ...json(body), method: 'PUT' }),
+  installDatabase: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/databases/${encodeURIComponent(name)}/install`,
+      json({}),
+    ),
+  selectionInstalls: () =>
+    request<{ installs: DatabaseInstallJob[] }>('/selection/installs'),
+  selectionStatus: () => request<DatabaseStatus>('/selection/status'),
+  selectionGside: () => request<GsidePayload>('/selection/gside'),
+  installGsideLayer: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/gside/${encodeURIComponent(name)}/install`,
+      json({}),
+    ),
+  selectionGmlst: () => request<GmlstPayload>('/selection/gmlst'),
+  installGmlstScheme: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/gmlst/${encodeURIComponent(name)}/install`,
+      json({}),
+    ),
   approveTask: (
     id: string,
     body: {
@@ -660,9 +690,12 @@ export const api = {
   listResearchSessions: (limit = 50) =>
     request<{ items: ResearchSession[] }>(`/research/sessions?limit=${limit}`).then((r) => r.items),
   createResearchSession: (body: {
-    run_id: string
-    gene: string
-    test_name: string
+    run_id?: string
+    gene?: string
+    test_name?: string
+    analysis_type?: string
+    spec?: Record<string, unknown>
+    run_ids?: string[]
     profile?: string
     study_id?: string
     cohort_id?: string
@@ -677,8 +710,21 @@ export const api = {
     ).then((r) => r.items),
   listResearchStudies: (limit = 50) =>
     request<{ items: ResearchStudy[] }>(`/research/studies?limit=${limit}`).then((r) => r.items),
+  createResearchStudy: (body: {
+    question: string
+    pathogen_scope?: string
+    data_class?: number
+  }) => request<ResearchStudy>('/research/studies', json(body)),
   getResearchStudy: (id: string) =>
     request<ResearchStudy>(`/research/studies/${encodeURIComponent(id)}`),
+  createResearchCohort: (body: {
+    study_id: string
+    name?: string
+    rules?: Record<string, unknown>
+    members: Array<{ isolate_id: string; dataset_id?: string; run_id?: string }>
+  }) => request<ResearchCohort>('/research/cohorts', json(body)),
+  freezeResearchCohort: (id: string) =>
+    request<ResearchCohort>(`/research/cohorts/${encodeURIComponent(id)}/freeze`, json({})),
   listResearchCohorts: (studyId?: string, limit = 100) => {
     const q = new URLSearchParams({ limit: String(limit) })
     if (studyId) q.set('study_id', studyId)
@@ -686,6 +732,20 @@ export const api = {
       (r) => r.items,
     )
   },
+  updateResearchPlan: (id: string, body: { spec: Record<string, unknown> }) =>
+    request<ResearchPlan>(`/research/plans/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  createResearchPlan: (body: {
+    study_id: string
+    cohort_id: string
+    spec: Record<string, unknown>
+  }) => request<ResearchPlan>('/research/plans', json(body)),
+  freezeResearchPlan: (id: string) =>
+    request<ResearchPlan>(`/research/plans/${encodeURIComponent(id)}/freeze`, json({})),
+  runResearchPlan: (id: string) =>
+    request<ResearchSessionView>(`/research/plans/${encodeURIComponent(id)}/run`, json({})),
   listResearchPlans: (studyId?: string, limit = 100) => {
     const q = new URLSearchParams({ limit: String(limit) })
     if (studyId) q.set('study_id', studyId)
@@ -700,4 +760,217 @@ export const api = {
       (r) => r.items,
     )
   },
+  exportResearchClaim: (id: string) =>
+    request<ResearchClaimExport>(
+      `/research/claims/${encodeURIComponent(id)}/export`,
+      json({}),
+    ),
+  listResearchClaimExports: (id: string, limit = 20) =>
+    request<{ items: ResearchClaimExport[] }>(
+      `/research/claims/${encodeURIComponent(id)}/exports?limit=${limit}`,
+    ).then((r) => r.items),
+  researchClaimEvidenceUrl: (id: string, exportId?: string) =>
+    appUrl(
+      `/api/v1/research/claims/${encodeURIComponent(id)}/evidence.md` +
+        (exportId ? `?export_id=${encodeURIComponent(exportId)}` : ''),
+    ),
+  listResearchReferences: (q = '', limit = 100) => {
+    const params = new URLSearchParams({ q, limit: String(limit) })
+    return request<{ items: ResearchReference[] }>(
+      `/research/references?${params.toString()}`,
+    ).then((r) => r.items)
+  },
+  researchReferenceExportUrl: (params: { claim_id?: string; q?: string; format?: string }) => {
+    const q = new URLSearchParams({ format: params.format ?? 'bibtex' })
+    if (params.claim_id) q.set('claim_id', params.claim_id)
+    if (params.q) q.set('q', params.q)
+    return appUrl(`/api/v1/research/references/export?${q.toString()}`)
+  },
+  lookupResearchReference: (body: { doi?: string; pmid?: string }) =>
+    request<ResearchReference & { deduplicated?: boolean; lookup?: Record<string, unknown> }>(
+      '/research/references/lookup',
+      json(body),
+    ),
+  importResearchReferences: (body: { text: string; format?: string }) =>
+    request<{
+      parsed: number
+      imported: number
+      deduplicated: number
+      errors: string[]
+      references: Array<{ reference_id: string; title: string; deduplicated: boolean }>
+    }>('/research/references/import', json(body)),
+  createResearchReference: (body: {
+    title: string
+    doi?: string
+    pmid?: string
+    authors?: string
+    journal?: string
+    year?: number | null
+    abstract?: string
+    url?: string
+  }) => request<ResearchReference & { deduplicated?: boolean }>('/research/references', json(body)),
+  linkResearchClaimReference: (claimId: string, body: { reference_id: string; role?: string }) =>
+    request<{ claim_id: string; reference_id: string; role: string }>(
+      `/research/claims/${encodeURIComponent(claimId)}/references`,
+      json(body),
+    ),
+  unlinkResearchClaimReference: (claimId: string, referenceId: string) =>
+    request<{ ok: boolean }>(
+      `/research/claims/${encodeURIComponent(claimId)}/references/${encodeURIComponent(referenceId)}`,
+      { method: 'DELETE', body: JSON.stringify({}) },
+    ),
+  getResearchClaimContext: (id: string) =>
+    request<ResearchClaimContext>(
+      `/research/claims/${encodeURIComponent(id)}/context`,
+    ),
+  claimResearchFromSession: (body: {
+    session_id: string
+    wording: string
+    evidence_level?: string
+  }) => request<ResearchClaim>('/research/claims/from-session', json(body)),
+  createResearchClaim: (body: {
+    study_id: string
+    claim_type: string
+    wording: string
+    evidence_level: string
+    evidence?: Record<string, unknown>
+  }) => request<ResearchClaim>('/research/claims', json(body)),
+  reviewResearchClaim: (
+    id: string,
+    body: { decision: 'support' | 'challenge' | 'reject' | 'approve'; message?: string },
+  ) => request<ResearchClaim>(`/research/claims/${encodeURIComponent(id)}/review`, json(body)),
+  listResearchExperiments: (studyId?: string, limit = 100) => {
+    const q = new URLSearchParams({ limit: String(limit) })
+    if (studyId) q.set('study_id', studyId)
+    return request<{ items: ResearchExperiment[] }>(
+      `/research/experiments?${q.toString()}`,
+    ).then((r) => r.items)
+  },
+  createResearchExperiment: (body: {
+    plan_id: string
+    status: 'success' | 'failed' | 'negative' | 'deviated'
+    run_ids?: string[]
+    outcome?: Record<string, unknown>
+    deviation?: string
+  }) => request<ResearchExperiment>('/research/experiments', json(body)),
+  researchReadiness: (studyId: string) =>
+    request<ResearchReadiness>(
+      `/research/studies/${encodeURIComponent(studyId)}/publication-readiness`,
+    ),
+  researchWorklist: () => request<ResearchWorklist>('/research/worklist'),
+  listResearchHotspots: (limit = 100, includeArchived = false) =>
+    request<{ items: ResearchHotspot[] }>(
+      `/research/hotspots?limit=${limit}&include_archived=${includeArchived}`,
+    ).then((r) => r.items),
+  researchHotspotUnread: () =>
+    request<{ items: Record<string, number>; total: number }>('/research/hotspots/unread'),
+  researchHotspotMining: (
+    id: string,
+    params: { queryer_id?: string; background?: 'all' | 'same_species'; min_matches?: number } = {},
+  ) => {
+    const q = new URLSearchParams({
+      background: params.background ?? 'all',
+      min_matches: String(params.min_matches ?? 2),
+    })
+    if (params.queryer_id) q.set('queryer_id', params.queryer_id)
+    return request<ResearchHotspotMining>(
+      `/research/hotspots/${encodeURIComponent(id)}/mining?${q.toString()}`,
+    )
+  },
+  generateResearchHotspotReport: (
+    id: string,
+    body: { queryer_id?: string; background?: 'all' | 'same_species'; min_matches?: number } = {},
+  ) => request<ResearchHotspotReport>(`/research/hotspots/${encodeURIComponent(id)}/report`, json(body)),
+  listResearchHotspotReports: (id: string, limit = 20) =>
+    request<{ items: ResearchHotspotReport[] }>(
+      `/research/hotspots/${encodeURIComponent(id)}/reports?limit=${limit}`,
+    ).then((r) => r.items),
+  createResearchHotspotClaim: (
+    id: string,
+    body: {
+      study_id: string
+      claim_type: string
+      wording: string
+      evidence_level: string
+      report_id?: string
+    },
+  ) => request<ResearchClaim>(`/research/hotspots/${encodeURIComponent(id)}/claim`, json(body)),
+  researchHotspotReportUrl: (id: string, reportId?: string) =>
+    appUrl(
+      `/api/v1/research/hotspots/${encodeURIComponent(id)}/report.md` +
+        (reportId ? `?report_id=${encodeURIComponent(reportId)}` : ''),
+    ),
+  researchHotspotFields: () =>
+    request<{
+      items: Array<{ key: string; label: string; kind: string; ops: string[]; source: string }>
+    }>('/research/hotspots/fields').then((r) => r.items),
+  createResearchHotspot: (body: { title: string; question?: string; tags?: string[] }) =>
+    request<ResearchHotspot>('/research/hotspots', json(body)),
+  getResearchHotspot: (id: string) =>
+    request<ResearchHotspotDetail>(`/research/hotspots/${encodeURIComponent(id)}`),
+  updateResearchHotspot: (
+    id: string,
+    body: { title?: string; question?: string; tags?: string[]; status?: string },
+  ) =>
+    request<ResearchHotspot>(`/research/hotspots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  scanResearchHotspot: (id: string) =>
+    request<{ hotspot_id: string; queryers: Array<Record<string, unknown>>; new_matches: number }>(
+      `/research/hotspots/${encodeURIComponent(id)}/scan`,
+      json({}),
+    ),
+  listResearchHotspotMatches: (
+    id: string,
+    params: { queryer_id?: string; unseen_only?: boolean; limit?: number; offset?: number } = {},
+  ) => {
+    const q = new URLSearchParams()
+    if (params.queryer_id) q.set('queryer_id', params.queryer_id)
+    if (params.unseen_only) q.set('unseen_only', 'true')
+    q.set('limit', String(params.limit ?? 100))
+    q.set('offset', String(params.offset ?? 0))
+    return request<{ items: ResearchHotspotMatch[]; total: number }>(
+      `/research/hotspots/${encodeURIComponent(id)}/matches?${q.toString()}`,
+    )
+  },
+  markResearchHotspotSeen: (id: string, matchIds?: string[]) =>
+    request<{ updated: number }>(`/research/hotspots/${encodeURIComponent(id)}/seen`, json({ match_ids: matchIds ?? null })),
+  promoteResearchHotspot: (id: string, body: { match_ids?: string[]; question?: string } = {}) =>
+    request<{
+      study: ResearchStudy
+      cohort: ResearchCohort
+      plan: ResearchPlan | null
+      plan_warnings: string[]
+      members: number
+    }>(`/research/hotspots/${encodeURIComponent(id)}/promote`, json(body)),
+  createResearchQueryer: (hotspotId: string, body: { name?: string; dsl: Record<string, unknown> }) =>
+    request<ResearchQueryer>(`/research/hotspots/${encodeURIComponent(hotspotId)}/queryers`, json(body)),
+  updateResearchQueryer: (
+    id: string,
+    body: { name?: string; dsl?: Record<string, unknown>; active?: boolean },
+  ) =>
+    request<ResearchQueryer>(`/research/queryers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteResearchQueryer: (id: string) =>
+    request<{ ok: boolean }>(`/research/queryers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({}),
+    }),
+  scanResearchQueryer: (id: string) =>
+    request<{ queryer_id: string; scanned: number; matched: number; new_matches: number; truncated: boolean }>(
+      `/research/queryers/${encodeURIComponent(id)}/scan`,
+      json({}),
+    ),
+  previewResearchQuery: (dsl: Record<string, unknown>) =>
+    request<ResearchQueryPreview>('/research/hotspots/preview', json({ dsl })),
+  translateResearchQuery: (question: string) =>
+    request<{ dsl: Record<string, unknown>; explanation: string; warnings: string[] }>(
+      '/research/hotspots/translate',
+      json({ question }),
+    ),
+  dismissResearchMatch: (id: string) =>
+    request<{ ok: boolean }>(`/research/matches/${encodeURIComponent(id)}/dismiss`, json({})),
 }

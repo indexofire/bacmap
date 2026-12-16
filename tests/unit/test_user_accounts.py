@@ -161,6 +161,24 @@ class TestAccountsWeb:
         assert created.json()["role"] == "user"
         assert admin.get("/api/v1/users").status_code == 200
 
+    def test_api_token_bearer_write_does_not_require_csrf(self, accounts_home):
+        home, _, client, _, _ = accounts_home
+        with UserService(home / "data" / "bacmap.sqlite") as users:
+            admin = users.get_by_username("admin")
+            token = users.create_api_token(admin.user_id, "ci")
+        r = client.post(
+            "/api/v1/tasks",
+            json={"task_type": "analyze", "samples": ["S1"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 200, r.text
+        # 无 cookie 的 API 客户端不应被 CSRF 拦截；cookie 会话仍缺令牌拒绝。
+        _login(client, "alice", "alice-pass")
+        no_csrf = client.post(
+            "/api/v1/tasks", json={"task_type": "analyze", "samples": ["S1"]}
+        )
+        assert no_csrf.status_code == 403
+
     def test_invalid_login_and_logout(self, accounts_home):
         _, _, client, _, _ = accounts_home
         bad = client.post(

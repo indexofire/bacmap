@@ -10,9 +10,10 @@ import LoginDialog from './LoginDialog.vue'
 import CommandPalette from './CommandPalette.vue'
 import { api } from '../api'
 import { appUrl } from '../lib/format'
-import type { AgentEmbedLink, AuthStatus } from '../types'
+import type { AgentEmbedLink } from '../types'
 import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
+import { useAuth } from '../composables/useAuth'
 import { activeCrumbs } from '../composables/useBreadcrumbs'
 
 const route = useRoute()
@@ -78,16 +79,20 @@ const crumbs = computed(() => {
 })
 
 const agentEmbeds = ref<AgentEmbedLink[]>([])
-const auth = ref<AuthStatus | null>(null)
+const { auth, isManager, hasPermission, ensureAuth } = useAuth()
 const toast = useToast()
 const chat = useChat()
 const handledTaskStates = new Set<string>()
 let eventSource: EventSource | undefined
 
-const role = computed(() => auth.value?.role ?? '')
-const isManager = computed(() => !role.value || role.value === 'admin' || role.value === 'analyst')
-const isAdmin = computed(() => role.value === 'admin')
-const canManageThemes = computed(() => !role.value || role.value === 'admin')
+const isAdmin = computed(() => hasPermission('user.manage'))
+const canManageThemes = computed(() => hasPermission('theme.manage'))
+const canUseManagerApis = computed(
+  () =>
+    isManager.value &&
+    auth.value !== null &&
+    (!auth.value.enabled || auth.value.authenticated),
+)
 const chatEnabled = computed(() => chat.config.value?.enabled === true)
 const showChatToggle = computed(() => chatEnabled.value && route.path !== '/chat')
 
@@ -119,12 +124,15 @@ const groups = computed(() => {
       { to: '/gom', label: 'GOM', icon: 'server' },
     )
   }
-  const system: NavItem[] = [
-    { to: '/overview', label: '系统概览', icon: 'monitor' },
-    { to: '/search', label: '检索', icon: 'search' },
-  ]
+  const system: NavItem[] = [{ to: '/search', label: '检索', icon: 'search' }]
+  if (isManager.value) {
+    system.unshift({ to: '/overview', label: '系统概览', icon: 'monitor' })
+  }
   if (isAdmin.value) {
-    system.push({ to: '/admin/users', label: '用户管理', icon: 'users' })
+    system.push(
+      { to: '/admin/databases', label: '数据库管理', icon: 'database' },
+      { to: '/admin/users', label: '用户管理', icon: 'users' },
+    )
   }
   const base = [
     { label: '工作台', items: workbench },
@@ -151,10 +159,22 @@ watch(
   },
 )
 
+watch(canUseManagerApis, (ready) => {
+  if (ready) {
+    void loadPending()
+    void startTaskStream()
+  } else {
+    pendingApprovals.value = 0
+  }
+})
+
 onMounted(async () => {
   window.addEventListener('keydown', onPaletteShortcut)
-  void loadPending()
-  void loadAuth()
+  void ensureAuth()
+  if (canUseManagerApis.value) {
+    void loadPending()
+    void startTaskStream()
+  }
   pendingTimer = setInterval(() => void loadPending(), 60_000)
   try {
     const cap = await api.capabilities()
@@ -175,7 +195,7 @@ onBeforeUnmount(() => {
 })
 
 async function loadPending() {
-  if (!isManager.value) {
+  if (!canUseManagerApis.value) {
     pendingApprovals.value = 0
     return
   }
@@ -184,17 +204,6 @@ async function loadPending() {
     pendingApprovals.value = stats.tasks.by_state.awaiting_approval ?? 0
   } catch {
     // 统计接口不可用时保持上次计数，不打断导航。
-  }
-}
-
-async function loadAuth() {
-  try {
-    auth.value = await api.authStatus()
-    if ((!auth.value.enabled || auth.value.authenticated) && isManager.value) {
-      void startTaskStream()
-    }
-  } catch {
-    // 旧服务端没有 /auth/status：不显示操作员信息，控制台照常使用。
   }
 }
 

@@ -17,10 +17,31 @@ from bacmap.tasks.reanalyze import (
 
 
 def _base_home(tmp_path: Path, sample: str = "S1") -> tuple[Path, str, str]:
+    import sqlite3
+
+    from bacmap.store.migrations import migrate
+    from bacmap.tasks.spec import TASKS_MIGRATIONS
+
     home = tmp_path / "home"
     wf = home / "workflows" / "bacmap"
     (wf / "config").mkdir(parents=True)
     (wf / "config" / "config.yaml").write_text("threads: 1\n")
+    tasks_db = home / "tasks.sqlite"
+    migrate(tasks_db, TASKS_MIGRATIONS)
+    with sqlite3.connect(tasks_db) as conn:
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, state, params_json, submitted_by,"
+            " created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                "base-task",
+                "analyze",
+                "succeeded",
+                "{}",
+                "test",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
     db = home / "runs.sqlite"
     run = runs_store.create_run(
         workflow="bacmap",
@@ -158,7 +179,9 @@ def test_reanalyze_workflow_marks_new_run_provenance(tmp_path: Path, monkeypatch
     monkeypatch.setattr(eng, "_step_report", lambda *a: {})
     captured: dict = {}
     monkeypatch.setattr(eng, "_step_mark_terminal", lambda p, out: captured.update(p=p, out=out))
-    out = eng.reanalyze_workflow(params)
+    # 直接单测工作流体（DBOS.workflow 包装器要求已 launch 的系统库）。
+    workflow_body = getattr(eng.reanalyze_workflow, "__wrapped__", eng.reanalyze_workflow)
+    out = workflow_body(params)
     assert out["status"] == "SUCCEEDED"
     assert captured["p"]["base_run_id"] == base_run_id
     assert captured["p"]["steps"] == ["mlst"]

@@ -11,7 +11,7 @@ write stores directly.
 | `analyze` | run the fixed Snakemake pipeline for datasets | one of `samples`, `fasta_dir`, `fastq_dir` | `succeeded`, or `awaiting_approval` if the analysis-claims gate flags a text |
 | `curate` | build a local epidemiological baseline candidate | optional `scope` | `awaiting_approval` (release gate + signature) |
 | `mine` | run a user/agent Python script in a network-less sandbox | `objective`, `script`, optional `input_paths` | `awaiting_approval` (mining gate + signature) |
-| `write` | gate a draft manuscript/report against the local knowledge base | `objective`, `draft`, `known_citations` | `awaiting_approval` or `failed` on unknown citations |
+| `write` | gate a draft manuscript/report against the local knowledge base | `objective`, `draft` (`known_citations` deprecated/ignored) | `awaiting_approval` or `failed` on unknown citations |
 | `record` | metadata, lab result, knowledge import/approval | `kind` + fields | `succeeded` / `failed` |
 
 **Closed path**: `analyze` and `curate` run a fixed DAG/algorithm. **Open path**: `mine` and `write`
@@ -48,10 +48,49 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fastq_dir` | one of three | absolute directory of paired `*_R1/_R2` (or `*_1/_2`) reads |
 | `species` | only with a directory | code or name; for FASTA it is auto-detected with gside when omitted; for FASTQ it defaults to `UNK` |
 | `resource_profile` | no | `auto` (default), `low`, `balanced` or `max`; the engine caps threads/cores by live CPU load and free RAM |
+| `panel_databases` | no | virulence/AMR/plasmid screening databases; omitted = administrator defaults, empty list = disable all generic panels for this run |
 | `interpretation_text` | no | internal/engine-level only: optional text checked by the analysis-claims gate; not a CLI/plan field and not generated automatically |
 
 Exactly one input form is allowed. `samples` and a directory are mutually exclusive; `species`
 cannot be combined with `samples`.
+
+### Screening databases
+
+Generic panels (available for every species) have three groups; administrators set defaults
+under **System → Database management** in the console. A single run can override them:
+
+| Group | Selectable databases |
+|---|---|
+| Virulence | `vfdb`, `victors` |
+| AMR | `card`, `argannot`, `bacmet2`, `ncbi`, `megares`, `resfinder` |
+| Plasmid | `plasmidfinder` |
+
+```bash
+# Run only VFDB + Victors + ResFinder for this task
+bacmap task submit --type analyze --samples SAM-TYP-001 \
+  --panel-databases vfdb,victors,resfinder
+```
+
+Species-specific molecular serotyping, toxin and typing databases are routed from the
+registry (for example Salmonella `sen_sero`, DEC `eco_dec/ecoh`, Shigella `shi_sero`,
+V. parahaemolyticus `vpa_ok/vpa_vf/vpa_pai`, V. cholerae `vch_oagc/vch_vf`,
+C. jejuni `cje_penner/cam_vf`, A. baumannii `ab_k/ab_o`, K. pneumoniae
+`kpsc_k/kpsc_o`, L. monocytogenes `lmo_sero`, S. pneumoniae `spn_sero`,
+N. meningitidis `nme_sero`, P. aeruginosa `pau_sero`, S. agalactiae `sag_sero`,
+L. pneumophila `lpn_sero/lpn_vf`, S. pyogenes `spy_emm`, S. aureus
+`sau_ent/sau_spa`, C. difficile `cdi_vf`). Missing databases fail preflight with
+`gspec db fetch -d <db>` commands; nothing is downloaded implicitly.
+
+> Administrators can install missing databases directly from **System → Database
+> management** in the console (a background `gspec db fetch`); non-Web deployments
+> can still follow the preflight command.
+>
+> Note: the Campylobacter virulence panel is named `cam_vf` in the gspec catalog
+> (the `cje_vf` panel in the requirement); upstream has no `cje_vf` database with that name.
+>
+> Note: `spy_emm` is the emm typing database for S. pyogenes (group A, SPY); S. agalactiae
+> (group B, SAG) uses capsular serotyping `sag_sero`. A group-B emm assay would need a
+> dedicated upstream database; bacmap does not repurpose the SPY database for SAG.
 
 ### Examples
 
@@ -224,7 +263,7 @@ an approved local knowledge entry (PMID or DOI).
 |---|---|---|
 | `objective` | yes | 1–500 characters |
 | `draft` | yes | full text, ≤40,000 characters; enters the plan hash |
-| `known_citations` | no | identifiers to accept; an **empty list** means "use the approved knowledge base". A non-empty list replaces the knowledge-base set, so it is reviewed with the plan |
+| `known_citations` | no | **deprecated and ignored**: the citation whitelist is always loaded server-side from approved local-knowledge-base entries, so callers cannot self-fill identifiers to bypass the citation gate |
 
 ```json
 {

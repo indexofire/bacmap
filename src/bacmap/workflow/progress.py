@@ -186,7 +186,7 @@ def parse_amrfinder(path: Path) -> dict[str, Any]:
 
 
 def parse_screen(path: Path) -> dict[str, Any]:
-    """gspec screen（vfdb/card/plasmidfinder）：命中计数。"""
+    """gspec screen（通用毒力/耐药/质粒面板）：命中计数。"""
     data = _read_json(path)
     count = _count_hits(data)
     if count is None and isinstance(data, dict):
@@ -265,7 +265,13 @@ def parse_step_result(parser_key: str, path: Path) -> dict[str, Any]:
         "serotype": parse_gspec_typing,
         "amr": parse_amrfinder,
         "vfdb": parse_screen,
+        "victors": parse_screen,
         "card": parse_screen,
+        "argannot": parse_screen,
+        "bacmet2": parse_screen,
+        "ncbi": parse_screen,
+        "megares": parse_screen,
+        "resfinder": parse_screen,
         "plasmid": parse_screen,
         "prelim_summary": parse_summary,
         "final_summary": parse_summary,

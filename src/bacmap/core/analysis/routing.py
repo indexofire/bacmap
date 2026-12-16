@@ -53,21 +53,21 @@ def report_inputs(
     qc_json 不进 DAG，summary 的 qc 段由脚本侧容错为空。
     """
     base = f"{workdir}/{sample}"
+    selection = selection or ToolSelection()
     files: dict[str, str] = {
         "assembly_stats": f"{base}/assembly/assembly_stats.tsv",
         "quast": f"{base}/assembly/quast/transposed_report.tsv",
         "contig_stats": f"{base}/assembly/contig_stats.tsv",
         "species_id": f"{base}/species/species_id.json",
         "mlst": f"{base}/typing/mlst.json",
-        # v1.10.19：gspec screen 以 JSON 为主输出（保留 provenance），
-        # TSV 布局仅在旧运行目录由读取层回退。
-        "vfdb": f"{base}/gspec/vfdb.json",
-        "card": f"{base}/gspec/card.json",
+        # v1.10.72：毒力/耐药/质粒改为通用面板（selection.panels），
+        # 每个选中的库一个可选输入；旧 vfdb/card/plasmidfinder 固定输入移除。
         "amrfinderplus": f"{base}/amr/amrfinderplus.tsv",
-        "plasmidfinder": f"{base}/gspec/plasmidfinder.json",
         "gspec_typing": f"{base}/gspec/typing.json",
         "annotation": f"{base}/annotation/annotation.json",
     }
+    for database in selection.effective_panel_databases():
+        files[f"panel_{database}"] = f"{base}/gspec/panels/{database}.json"
     if has_qc:
         files["qc_json"] = f"{base}/qc/{sample}_fastp.json"
     if uses_gspec_db(species_value, "eco_dec", selection=selection, sample=sample):

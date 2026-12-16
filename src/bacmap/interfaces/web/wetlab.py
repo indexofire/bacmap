@@ -17,11 +17,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from bacmap.interfaces.web.auth import principal_of, verify_csrf
 from bacmap.interfaces.web.rbac import Permission, require_permission
 from bacmap.store.import_jobs import ImportJobService
+from bacmap.store.lab_results import LabResultService
 from bacmap.store.strain_metadata import METADATA_FIELDS
 from bacmap.store.users import Role
 from bacmap.store.wetlab_targets import target_exists, target_owner, target_version
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tasks.records import (
+    ENGINE_KEYS,
     IsolateCreate,
     LabResultDelete,
     LabResultRecord,
@@ -125,6 +127,7 @@ _PROPOSAL_KINDS = {
     "specimen_create",
     "isolate_create",
 }
+_PROPOSAL_ENGINE_KEYS = ENGINE_KEYS | {"callback_url"}
 
 
 def _row_target(row: Any) -> tuple[str, str] | None:
@@ -156,11 +159,32 @@ def _row_target(row: Any) -> tuple[str, str] | None:
     return None
 
 
-def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:
+def _effective_lab_subject(
+    home: Any, row: LabResultUpdate
+) -> tuple[str, str] | None:
+    """LabResultUpdate 生效后的 (subject_type, subject_id)；结果不存在返回 None。"""
+    with LabResultService(Path(home) / "data" / "bacmap.sqlite") as store:
+        current = store.get_by_id(row.result_id)
+    if current is None:
+        return None
+    subject_type = row.subject_type or current.subject_type or "isolate"
+    if row.subject_id is not None:
+        subject_id = row.subject_id.strip()
+    else:
+        subject_id = (current.subject_id or current.strain_id).strip()
+    return subject_type, subject_id
+
+
+def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  # noqa: C901 — 行类型分派内聚
     """返回 rows 中不属于 username 的目标 ID（无主数据视为可用）。"""
     denied: list[str] = []
 
-    def _check(target_type: str, target_id: str) -> None:
+    def _check(
+        target_type: str, target_id: str, *, require_exists: bool = False
+    ) -> None:
+        if require_exists and not target_exists(home, target_type, target_id):
+            denied.append(target_id)
+            return
         owner = target_owner(home, target_type, target_id)
         if owner and owner != username:
             denied.append(target_id)
@@ -184,6 +208,21 @@ def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:
                 _check("isolate", isolate_id)
             for dataset_id in row.datasets:
                 _check("library", dataset_id)
+            continue
+        if isinstance(row, LabResultUpdate):
+            _check("lab", row.result_id, require_exists=True)
+            if row.subject_type is not None or row.subject_id is not None:
+                target = _effective_lab_subject(home, row)
+                if target is None or not target[1]:
+                    denied.append(row.result_id)
+                else:
+                    _check(target[0], target[1], require_exists=True)
+            continue
+        if isinstance(row, IsolateCreate):
+            if row.isolate_id:
+                _check("isolate", row.isolate_id)
+            if row.specimen_id:
+                _check("specimen", row.specimen_id, require_exists=True)
             continue
         target = _row_target(row)
         if target is not None:
@@ -405,8 +444,13 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         """普通用户提交修改/删除提案；审核通过后由审核人提交 record 任务。"""
         _require_csrf(request)
         principal = require_permission(request, Permission.IMPORT_SUBMIT)
+        proposal_params = {
+            key: value
+            for key, value in body.params.items()
+            if key not in _PROPOSAL_ENGINE_KEYS
+        }
         try:
-            record = parse_record(body.params)
+            record = parse_record(proposal_params)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if record.kind not in _PROPOSAL_KINDS:
@@ -421,6 +465,17 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             Path(engine.home), owner_type, owner_id
         ):
             raise HTTPException(404, f"no such {owner_type}: {owner_id}")
+        if isinstance(record, LabResultUpdate) and (
+            record.subject_type is not None or record.subject_id is not None
+        ):
+            effective = _effective_lab_subject(Path(engine.home), record)
+            if effective is None:
+                raise HTTPException(404, f"no such lab result: {record.result_id}")
+            subject_type, subject_id = effective
+            if not subject_id:
+                raise HTTPException(400, "subject_id cannot be empty")
+            if not target_exists(Path(engine.home), subject_type, subject_id):
+                raise HTTPException(404, f"no such {subject_type}: {subject_id}")
         current = (
             target_version(Path(engine.home), base_type, base_id)
             if base_id
@@ -430,7 +485,9 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             raise HTTPException(
                 409, "target changed since the editor was opened; reload and retry"
             )
-        params = dict(body.params)
+        # 引擎注入参数（home/submitted_by/task_id/cores）永远由服务端决定，
+        # 回调地址也不属于提案载荷；不得携带它们进入待审核队列。
+        params = dict(proposal_params)
         operation = str(params.get("kind") or "")
         with _job_service(engine) as service:
             pending = [
@@ -684,6 +741,25 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         }
         if not fields:
             raise HTTPException(400, "no fields to update")
+        if "subject_type" in fields or "subject_id" in fields:
+            with LabResultService(_db(engine)) as store:
+                current = store.get_by_id(result_id)
+            if current is None:
+                raise HTTPException(404, f"no such lab result: {result_id}")
+            subject_type = str(
+                fields.get("subject_type") or current.subject_type or "isolate"
+            )
+            subject_id = (
+                str(fields["subject_id"]).strip()
+                if "subject_id" in fields
+                else str(current.subject_id or current.strain_id).strip()
+            )
+            if not subject_id:
+                raise HTTPException(400, "subject_id cannot be empty")
+            if subject_type == "specimen":
+                _ensure_specimen(engine, subject_id)
+            else:
+                _ensure_isolate(engine, subject_id)
         return _submit(
             engine,
             request,

@@ -128,6 +128,9 @@ class OperatorContext:
     input_artifacts: dict[str, str]
     workdir: Path
     runner: SandboxRunner | None = None
+    # None means "not supplied by the caller"; report operators resolve the
+    # plan/artifact data class from the local DAG ledger and fall back to D2.
+    data_class: int | None = None
 
 
 OperatorFn = Callable[[OperatorContext], dict[str, Any]]

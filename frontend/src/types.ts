@@ -20,7 +20,7 @@ export interface AuthStatus {
   authenticated: boolean
   operator: string
   login_url: string
-  role?: 'admin' | 'analyst' | 'user' | ''
+  role?: 'admin' | 'analyst' | 'researcher' | 'user' | ''
   username?: string
   display_name?: string
   accounts_ready?: boolean
@@ -91,7 +91,7 @@ export interface ImportJob {
 export interface UserRow {
   user_id: string
   username: string
-  role: 'admin' | 'analyst' | 'user'
+  role: 'admin' | 'analyst' | 'researcher' | 'user'
   display_name: string
   disabled: boolean
   created_at: string
@@ -218,6 +218,8 @@ export interface RunRow {
   workflow?: string
   baseline_version?: string
   task_id?: string
+  task_state?: string
+  usable?: boolean
   gvixb_views?: GvixbLink[]
   [key: string]: unknown
 }
@@ -260,11 +262,19 @@ export interface SampleRow {
   serovar: string
   n_card: number
   n_vfdb: number
+  n_victors?: number
+  n_virulence?: number
+  n_amr?: number
+  n_amr_panels?: number
+  amr_counts?: Record<string, number>
+  amr_genes?: string[]
   n_plasmid: number
   ipaH?: string
   pathotype?: string
   card_genes: string[]
   vfdb_genes: string[]
+  victors_genes?: string[]
+  virulence_genes?: string[]
   plasmids: string[]
   specimen_id?: string
   isolate_id?: string
@@ -372,6 +382,9 @@ export interface ResearchSession {
   run_id: string
   gene: string
   test_name: string
+  analysis_type?: string
+  spec?: Record<string, unknown>
+  run_ids?: string[]
   profile: string
   status: string
   data_class: number
@@ -406,9 +419,32 @@ export interface ResearchArtifact {
   created_at: string
 }
 
+export interface ResearchAssociationRow {
+  exposure: string
+  exposure_kind: string
+  outcome: string
+  table: Record<string, number>
+  odds_ratio: number | null
+  ci_low: number | null
+  ci_high: number | null
+  p_value: number | null
+  q_value: number | null
+  n: number
+  diagnostics: string[]
+}
+
+export interface ResearchAssociationResult {
+  analysis_type: string
+  scope: Record<string, unknown>
+  spec: Record<string, unknown>
+  rows: ResearchAssociationRow[]
+  diagnostics: string[]
+}
+
 export interface ResearchSessionView {
   session: ResearchSession
   stat: ResearchStat | null
+  result?: ResearchAssociationResult | null
   artifacts: ResearchArtifact[]
 }
 
@@ -427,13 +463,17 @@ export interface ResearchCohort {
   name?: string
   status: string
   n_members?: number
+  members?: Array<{ isolate_id: string; dataset_id?: string; run_id?: string }>
   [key: string]: unknown
 }
 
 export interface ResearchPlan {
   plan_id: string
   study_id: string
+  cohort_id?: string
   status: string
+  spec?: Record<string, unknown>
+  plan_hash?: string
   [key: string]: unknown
 }
 
@@ -444,7 +484,222 @@ export interface ResearchClaim {
   evidence_level: string
   status: string
   wording: string
+  evidence?: Record<string, unknown>
+  reviewed_by?: string
+  reviewed_at?: string
+  message?: string
+  created_by?: string
+  created_at?: string
+  updated_at?: string
   [key: string]: unknown
+}
+
+export interface ResearchHotspot {
+  hotspot_id: string
+  title: string
+  question: string
+  owner_user_id: string
+  status: 'active' | 'archived'
+  tags: string[]
+  created_at: string
+  updated_at: string
+  queryer_count: number
+  match_count: number
+  unread_count: number
+}
+
+export interface ResearchQueryer {
+  queryer_id: string
+  hotspot_id: string
+  name: string
+  dsl: Record<string, unknown>
+  dsl_version: number
+  active: boolean
+  created_by: string
+  created_at: string
+  updated_at: string
+  last_run_at: string
+  last_match_at: string
+  match_count: number
+}
+
+export interface ResearchHotspotMatch {
+  match_id: string
+  hotspot_id: string
+  queryer_id: string
+  queryer_name: string
+  queryer_version: number
+  subject_type: string
+  subject_id: string
+  run_id: string
+  specimen_id: string
+  isolate_id: string
+  evidence: {
+    queryer_name?: string
+    task_id?: string
+    summary?: Record<string, unknown>
+  }
+  matched_at: string
+  seen_at: string
+  dismissed_at: string
+}
+
+export interface ResearchHotspotDetail {
+  hotspot: ResearchHotspot
+  queryers: ResearchQueryer[]
+  matches: ResearchHotspotMatch[]
+  match_total: number
+  promotion?: { study_id?: string; cohort_id?: string; plan_id?: string }
+  events: Array<{
+    event_id: string
+    event_type: string
+    actor: string
+    payload: Record<string, unknown>
+    created_at: string
+  }>
+}
+
+export interface ResearchHotspotMining {
+  hotspot_id: string
+  queryer_id: string
+  background: 'all' | 'same_species'
+  n_matches: number
+  n_unique_strains: number
+  n_indexed_matches: number
+  n_background: number
+  missing_subjects: number
+  genes: {
+    distribution: Array<{ name: string; count: number; pct: number }>
+    enrichment: Array<{
+      gene: string
+      in_matches: number
+      match_total: number
+      match_pct: number
+      in_background: number
+      background_total: number
+      background_pct: number
+      odds_ratio: number | null
+      ci_low: number | null
+      ci_high: number | null
+      p_value: number | null
+      q_value: number | null
+      lift: number | null
+    }>
+  }
+  gene_pairs: Array<{ genes: string[]; count: number; pct: number }>
+  lab_tests: Array<{
+    test_name: string
+    resistant: number
+    susceptible: number
+    intermediate: number
+    total: number
+  }>
+  species: Array<{ name: string; count: number; pct: number }>
+  mlst_st: Array<{ name: string; count: number; pct: number }>
+  province: Array<{ name: string; count: number; pct: number }>
+  sample_source: Array<{ name: string; count: number; pct: number }>
+  temporal: Array<{ name: string; count: number; pct: number }>
+  warnings: string[]
+  guard: string
+}
+
+export interface ResearchHotspotReport {
+  report_id: string
+  hotspot_id: string
+  queryer_id: string
+  background: 'all' | 'same_species'
+  sha256: string
+  path: string
+  summary: ResearchHotspotMining
+  created_by: string
+  created_at: string
+  download_url?: string
+}
+
+export interface ResearchQueryPreview {
+  count: number
+  scanned: number
+  truncated: boolean
+  fields: string[]
+  items: Array<Record<string, unknown>>
+  warnings: string[]
+}
+
+export interface ResearchReference {
+  reference_id: string
+  doi: string
+  pmid: string
+  title: string
+  authors: string
+  journal: string
+  year: number | null
+  abstract: string
+  url: string
+  source: string
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ResearchClaimReference extends ResearchReference {
+  role: string
+  added_by: string
+  added_at: string
+}
+
+export interface ResearchEvidenceEdge {
+  edge_id: string
+  src_type: string
+  src_id: string
+  edge_type: string
+  dst_type: string
+  dst_id: string
+  reason: string
+  created_by: string
+  created_at: string
+}
+
+export interface ResearchClaimExport {
+  export_id: string
+  claim_id: string
+  sha256: string
+  path: string
+  format: string
+  created_by: string
+  created_at: string
+  download_url?: string
+  out?: string
+}
+
+export interface ResearchWorklist {
+  claims: ResearchClaim[]
+  plans: ResearchPlan[]
+  hotspots: ResearchHotspot[]
+  imports: ImportJob[]
+  task_approvals: Array<{
+    task_id: string
+    task_type: string
+    state: string
+    submitted_by: string
+    created_at: string
+  }>
+  totals: {
+    claims: number
+    plans: number
+    hotspots: number
+    imports: number
+    task_approvals: number
+    total: number
+  }
+}
+
+export interface ResearchClaimContext {
+  claim: ResearchClaim
+  edges: ResearchEvidenceEdge[]
+  ledger: Array<Record<string, unknown>>
+  report: ResearchHotspotReport | null
+  session: ResearchSessionView | null
+  references: ResearchClaimReference[]
 }
 
 export interface ResearchLedgerEntry {
@@ -472,6 +727,8 @@ export interface Capabilities {
   features: string[]
   agent_embeds?: AgentEmbedLink[]
   chat?: ChatCapabilities
+  /** Optional capability flag for online DOI/PMID lookup (off by default). */
+  literature_online?: boolean
 }
 
 export interface CountItem {
@@ -713,4 +970,124 @@ export interface ThemeInfo {
   order: number
   swatch: string
   builtin: boolean
+}
+
+export interface PanelOption {
+  name: string
+  category: string
+  category_label: string
+  description: string
+  installed: boolean
+  available: boolean
+}
+
+export interface SelectionSpecies {
+  code: string
+  display_name: string
+  labels: string[]
+  defaults: string[]
+  effective: string[]
+  databases: Array<{
+    name: string
+    description?: string
+    kind?: string
+    typing?: boolean
+    installed?: boolean
+    default?: boolean
+    selected?: boolean
+  }>
+}
+
+export interface SelectionOptions {
+  panels: Record<string, string[]>
+  panel_defaults: Record<string, string[]>
+  panel_groups: Record<string, { label: string; databases: string[] }>
+  panel_options: PanelOption[]
+  all_panel_databases: string[]
+  installs: DatabaseInstallJob[]
+  selection_path: string
+  species: SelectionSpecies[]
+  databases: Array<{ name: string; description?: string; kind?: string; installed?: boolean }>
+  catalog_available: boolean
+  gmlst_catalog_available: boolean
+}
+
+export interface DatabaseInstallJob {
+  name: string
+  state: 'queued' | 'running' | 'succeeded' | 'failed'
+  started_at: string
+  finished_at: string
+  message: string
+  returncode: number | null
+  output: string
+}
+
+export interface DatabaseStatusEntry {
+  installed: boolean
+  indexed: boolean
+}
+
+export interface DatabaseStatus {
+  catalog_available: boolean
+  databases: Record<string, DatabaseStatusEntry>
+  gside?: Record<string, { ready: boolean }>
+  gmlst?: Record<string, { downloaded: boolean; scheme_type?: string }>
+  installs: DatabaseInstallJob[]
+}
+
+export interface ResearchExperiment {
+  experiment_id: string
+  study_id: string
+  plan_id: string
+  plan_hash: string
+  status: string
+  run_ids: string[]
+  outcome: Record<string, unknown>
+  deviation: string
+  created_by: string
+  created_at: string
+  [key: string]: unknown
+}
+
+export interface ResearchReadiness {
+  ready?: boolean
+  gates?: Array<Record<string, unknown>>
+  blockers?: string[]
+  [key: string]: unknown
+}
+
+export interface GsideDatabaseRow {
+  mode: string
+  name: string
+  database: string
+  default: boolean
+  ready: boolean
+  path: string
+  description: string
+  size: string
+  inputs: string
+  installable: boolean
+}
+
+export interface GsidePayload {
+  available: boolean
+  databases: GsideDatabaseRow[]
+  installs: DatabaseInstallJob[]
+}
+
+export interface GmlstSchemeRow {
+  name: string
+  organism: string
+  scheme_type: string
+  n_loci: number | null
+  provider: string
+  display_name: string
+  downloaded: boolean
+}
+
+export interface GmlstPayload {
+  available: boolean
+  schemes: GmlstSchemeRow[]
+  downloaded: number
+  installs: DatabaseInstallJob[]
 }

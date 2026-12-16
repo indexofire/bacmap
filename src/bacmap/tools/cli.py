@@ -14,7 +14,6 @@ import tempfile
 from typing import Any
 
 from ._common import (
-    _ensure_biopython,
     _resolve_path,
     _run_cmd,
     _which_or_error,
@@ -25,7 +24,7 @@ from ._common import (
 
 @tool_handler
 def blast(args: dict[str, Any], **kwargs: Any) -> str:
-    mode = args.get("mode", "remote")
+    mode = args.get("mode", "local")
     query = args.get("query", "")
     if not query:
         return json.dumps({"error": "Provide 'query'."})
@@ -36,14 +35,16 @@ def blast(args: dict[str, Any], **kwargs: Any) -> str:
     out_file = args.get("output_file")
 
     if mode == "remote":
-        return _blast_remote(
-            query,
-            args.get("query_is_file", False),
-            program,
-            args.get("database", "nt"),
-            evalue,
-            max_hits,
-            out_file,
+        # ADR-16 / C2：序列数据（D3）不得离开本地网络；NCBI BLAST 会把
+        # query 序列直接发往公网端点，因此 fail-closed 拒绝并提供本地替代。
+        return json.dumps(
+            {
+                "error": (
+                    "remote BLAST is disabled: sequence data (D3) must not leave the "
+                    "local network (ADR-16). Use mode='local' with a local subject "
+                    "FASTA database, or run NCBI BLAST manually on a networked workstation."
+                )
+            }
         )
     if mode == "local":
         return _blast_local(
@@ -56,82 +57,6 @@ def blast(args: dict[str, Any], **kwargs: Any) -> str:
             out_file,
         )
     return json.dumps({"error": f"Unknown mode: {mode}"})
-
-
-def _blast_remote(
-    query: str,
-    is_file: bool,
-    program: str,
-    db: str,
-    evalue: float,
-    max_hits: int,
-    out_file: str | None,
-) -> str:
-    if not _ensure_biopython():
-        return json.dumps({"error": "Biopython required. Run: pip install biopython"})
-    try:
-        from Bio.Blast import NCBIWWW, NCBIXML
-    except Exception as e:
-        logger.exception("blast_remote import failed")
-        return json.dumps({"error": f"Blast module import failed: {e}"})
-
-    query_str = query
-    if is_file:
-        with open(query) as f:
-            query_str = f.read()
-
-    try:
-        result_handle = NCBIWWW.qblast(
-            program,
-            db,
-            query_str,
-            expect=evalue,
-            hitlist_size=max_hits,
-        )
-        blast_records = list(NCBIXML.parse(result_handle))
-    except Exception as e:
-        logger.exception("blast_remote failed")
-        return json.dumps({"error": f"NCBI BLAST failed: {e}"})
-
-    hits = []
-    for rec in blast_records:
-        for alignment in rec.alignments:
-            for hsp in alignment.hsps:
-                hits.append(
-                    {
-                        "title": alignment.title,
-                        "length": alignment.length,
-                        "e_value": hsp.expect,
-                        "bit_score": hsp.bits,
-                        "identity": hsp.identities,
-                        "align_length": hsp.align_length,
-                        "query_start": hsp.query_start,
-                        "identity_pct": round(hsp.identities / hsp.align_length * 100, 2)
-                        if hsp.align_length
-                        else 0,
-                    }
-                )
-
-    hits = hits[:max_hits]
-    if out_file:
-        with open(out_file, "w") as f:
-            f.write("query\tsubject\tevalue\tbitscore\tidentity%\n")
-            for h in hits:
-                f.write(
-                    f"{query[:50]}\t{h['title']}\t{h['e_value']}\t"
-                    f"{h['bit_score']}\t{h['identity_pct']}\n"
-                )
-
-    return json.dumps(
-        {
-            "mode": "remote",
-            "program": program,
-            "database": db,
-            "hit_count": len(hits),
-            "hits": hits[:50],
-        },
-        indent=2,
-    )
 
 
 def _blast_local(
@@ -154,18 +79,22 @@ def _blast_local(
     if not makedb:
         return json.dumps({"error": "makeblastdb not found. Install blast+."})
 
+    dbtype = "nucl" if program in ("blastn", "tblastn", "tblastx") else "prot"
+    expected_db_files = (
+        (".nhr", ".nin", ".nsq") if dbtype == "nucl" else (".phr", ".pin", ".psq")
+    )
     subj_path = _resolve_path(subject)
     db_prefix = subj_path + ".blastdb"
 
-    # Build DB if not present
-    if not os.path.exists(db_prefix + ".ndb" if makedb else db_prefix + ".nsq"):
+    # Build DB only when no index/sidecar of the expected molecule type exists.
+    if not any(os.path.exists(db_prefix + ext) for ext in expected_db_files):
         r = _run_cmd(
             [
-                "makeblastdb",
+                makedb,
                 "-in",
                 subj_path,
                 "-dbtype",
-                "nucl" if program in ("blastn", "tblastn", "tblastx") else "prot",
+                dbtype,
                 "-out",
                 db_prefix,
             ]
@@ -173,7 +102,7 @@ def _blast_local(
         if r["returncode"] != 0:
             return json.dumps({"error": "makeblastdb failed", "stderr": r["stderr"]})
 
-    query_path = query if is_file else None
+    query_path = _resolve_path(query) if is_file else None
     tmp_path: str | None = None
     if not query_path:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".fa", delete=False) as tf:
@@ -182,7 +111,7 @@ def _blast_local(
         query_path = tmp_path
 
     cmd = [
-        program,
+        blast_bin,
         "-query",
         query_path,
         "-db",
@@ -194,9 +123,14 @@ def _blast_local(
         "-outfmt",
         "6",
     ]
-    r = _run_cmd(cmd)
-    if tmp_path:
-        os.unlink(tmp_path)
+    try:
+        r = _run_cmd(cmd)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError as exc:
+                logger.warning("failed to remove temporary BLAST query %s: %s", tmp_path, exc)
 
     if r["returncode"] != 0:
         return json.dumps({"error": f"{program} failed", "stderr": r["stderr"]})

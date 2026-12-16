@@ -22,7 +22,7 @@ rule recombination_detect:
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("snp_mb")
     shell:
-        "mkdir -p {params.workdir} && "
-        "{params.python} {params.py_script} --alignment {input.alignment} "
-        "--out {output.result} --workdir {params.workdir} --threads {threads} "
+        "mkdir -p {params.workdir:q} && "
+        "{params.python:q} {params.py_script:q} --alignment {input.alignment:q} "
+        "--out {output.result:q} --workdir {params.workdir:q} --threads {threads} "
         "--seed {params.seed}"

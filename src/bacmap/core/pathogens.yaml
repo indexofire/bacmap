@@ -62,6 +62,8 @@ pathogens:
   VCH:
     display_name: 霍乱弧菌
     gside_labels: [Vibrio_cholerae, Vibrio_cholerae_O1, Vibrio_cholerae_O139]
+    # v1.10.72：O 抗原分子血清分型 + 霍乱毒力（CTX/RS2、ctxB/tcpA）。
+    gspec_screens: [vch_oagc, vch_vf]
     snp_group: vch
     plan: {snp: true}
   VVU:
@@ -79,6 +81,8 @@ pathogens:
   SAU:
     display_name: 金黄色葡萄球菌
     gside_labels: [Staphylococcus_aureus]
+    # v1.10.72：肠毒素基因 panel + spa 分型（screen-only，最佳命中即 spa 型）。
+    gspec_screens: [sau_ent, sau_spa]
     snp_group: sau
     plan: {snp: true}
   KPN:
@@ -96,6 +100,7 @@ pathogens:
   PAE:
     display_name: 铜绿假单胞菌
     gside_labels: [Pseudomonas_aeruginosa]
+    gspec_screens: [pau_sero]
     snp_group: pae
     plan: {snp: true}
   EFA:
@@ -109,22 +114,28 @@ pathogens:
   SPN:
     display_name: 肺炎链球菌
     gside_labels: [Streptococcus_pneumoniae]
+    gspec_screens: [spn_sero]
     snp_group: spn
     plan: {snp: true}
   SPY:
     display_name: 化脓性链球菌
     gside_labels: [Streptococcus_pyogenes]
+    # v1.10.72：A 群链球菌（GAS）emm 分子分型。
+    gspec_screens: [spy_emm]
     snp_group: spy
     plan: {snp: true}
   SAG:
     display_name: 无乳链球菌
     gside_labels: [Streptococcus_agalactiae]
+    # v1.10.72：GBS 荚膜血清分型；emm 分型属于 S. pyogenes（SPY）。
+    gspec_screens: [sag_sero]
   SSU:
     display_name: 猪链球菌
     gside_labels: [Streptococcus_suis]
   NME:
     display_name: 脑膜炎奈瑟菌
     gside_labels: [Neisseria_meningitidis]
+    gspec_screens: [nme_sero]
     snp_group: nme
     plan: {snp: true}
   NGO:
@@ -135,6 +146,8 @@ pathogens:
   CDI:
     display_name: 艰难拟梭菌
     gside_labels: [Clostridioides_difficile]
+    # v1.10.72：PaLoc 毒素 A/B + 二元毒素 CDT。
+    gspec_screens: [cdi_vf]
     snp_group: cdi
     plan: {snp: true}
   CDP:
@@ -146,6 +159,8 @@ pathogens:
   LPN:
     display_name: 嗜肺军团菌
     gside_labels: [Legionella_pneumophila]
+    # v1.10.72：血清群 1–15 LPS 位点 + LegionProfiler 毒力 panel。
+    gspec_screens: [lpn_sero, lpn_vf]
     snp_group: lpn
     plan: {snp: true}
   MPN:
@@ -202,6 +217,9 @@ pathogens:
   CJE:
     display_name: 空肠弯曲菌
     gside_labels: [Campylobacter_jejuni]
+    # v1.10.72：Penner CPS 分子血清分型 + 弯曲菌毒力 panel（gspec 目录名
+    # cam_vf，即需求中所说的 cje_vf；上游没有同名 cje_vf 库）。
+    gspec_screens: [cje_penner, cam_vf]
     snp_group: cje
     plan: {snp: true}
   CCO:

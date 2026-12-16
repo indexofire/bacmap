@@ -65,13 +65,24 @@ class IsolateService:
         specimen_id: str | None = None,
         owner_user_id: str | None = None,
     ) -> None:
-        """登记 isolate；已存在时不覆盖显式 lineage/passage（幂等）。
+        """登记 isolate；已存在时保持不变（幂等，仅插入，不重写既有行）。
 
-        ``specimen_id``（v1.10.27）把菌株挂到样本；为空表示外部尚未提供样本
-        信息（后续可用 ``bacmap specimen import`` 补录）。
+        ``specimen_id``（v1.10.27）只在新登记时把菌株挂到样本；为空表示外部
+        尚未提供样本信息（后续可用 ``bacmap specimen import`` 补录）。给已有
+        菌株补挂/更换样本必须走显式 ``set_specimen``（由调用方做授权检查），
+        避免普通“创建菌株”路径静默改写他人菌株的样本归属。
         """
         auto_lineage, auto_passage, _ = parse_isolate_identity(isolate_id)
         now = datetime.now(UTC).isoformat()
+        if specimen_id and owner_user_id:
+            existing = self.get(isolate_id)
+            if existing is not None:
+                existing_owner = str(existing.get("owner_user_id") or "")
+                if existing_owner and existing_owner != str(owner_user_id):
+                    raise ValueError(
+                        f"isolate {isolate_id!r} belongs to another user; "
+                        "cannot link it to a specimen"
+                    )
         self._conn.execute(
             "INSERT OR IGNORE INTO isolates"
             " (isolate_id, lineage_id, passage, specimen_id, created_at, updated_at,"
@@ -87,13 +98,6 @@ class IsolateService:
                 owner_user_id or None,
             ),
         )
-        if specimen_id:
-            # 已存在的 isolate：仅补空关联（幂等）；更换样本走显式 set_specimen。
-            self._conn.execute(
-                "UPDATE isolates SET specimen_id = ?, updated_at = ?"
-                " WHERE isolate_id = ? AND (specimen_id IS NULL OR specimen_id = ?)",
-                (specimen_id, now, isolate_id, specimen_id),
-            )
 
     def set_specimen(self, isolate_id: str, specimen_id: str) -> bool:
         """显式设置菌株所属样本；返回是否命中该菌株。"""
@@ -135,11 +139,31 @@ class IsolateService:
         return [dict(r) for r in rows]
 
     def delete(self, isolate_id: str) -> bool:
-        """删除 isolates 行（仅空菌株；关联检查在 workflow/samples_registry）。"""
-        cur = self._conn.execute(
-            "DELETE FROM isolates WHERE isolate_id = ?", (isolate_id,)
-        )
-        return cur.rowcount > 0
+        """删除 isolates 行（仅空菌株；关联检查在 workflow/samples_registry）。
+
+        删除时在同一事务内清掉 ``library_metadata.isolate_id`` 悬空链接，避免
+        只存在于 library_metadata 的引用在菌株删除后变成孤儿。
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM isolates WHERE isolate_id = ?", (isolate_id,)
+        ).fetchone()
+        if exists is None:
+            return False
+        self._conn.execute("BEGIN")
+        try:
+            self._conn.execute(
+                "UPDATE library_metadata SET isolate_id = NULL WHERE isolate_id = ?",
+                (isolate_id,),
+            )
+            cur = self._conn.execute(
+                "DELETE FROM isolates WHERE isolate_id = ?", (isolate_id,)
+            )
+            deleted = cur.rowcount > 0
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return deleted
 
     def count(
         self, *, query: str = "", owner_user_id: str | None = None

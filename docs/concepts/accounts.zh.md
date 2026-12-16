@@ -62,23 +62,28 @@ bacmap personal init --rotate   # 轮换密钥，旧密钥立即失效
 
 ## 角色
 
-| 权限 | admin | analyst | user |
-|---|---|---|---|
-| 查看全部样本/菌株/结果 | ✓ | ✓ | 仅自己 |
-| 提交分析任务 | ✓ | ✓ | ✓ |
-| 创建计划 / 确认计划 / 任务签批 | ✓ | ✓ | — |
-| 登记元数据/化验/知识库 | ✓ | ✓ | — |
-| 上传湿实验导入提案 | ✓ | ✓ | ✓（仅自己的，需审核） |
-| 提交修改/删除/新建/关联提案 | ✓ | ✓ | ✓（仅自己可见数据，需审核） |
-| 审核提案 | ✓ | ✓ | — |
-| 删除样本/菌株、清理运行产物 | ✓ | ✓ | — |
-| 研究、运行记录、GOM、系统概览 | ✓ | ✓ | — |
-| 用户管理 | ✓ | — | — |
-| 安装/删除第三方控制台主题 | ✓ | — | — |
+| 权限 | admin | researcher | analyst | user |
+|---|---|---|---|---|
+| 查看全部样本/菌株/结果 | ✓ | ✓ | ✓ | 仅自己 |
+| 提交分析任务 | ✓ | ✓ | ✓ | ✓ |
+| 创建计划 / 确认计划 / 任务签批 | ✓ | ✓ | ✓ | — |
+| 登记元数据/化验/知识库 | ✓ | ✓ | ✓ | — |
+| 上传湿实验导入提案 | ✓ | ✓ | ✓ | ✓（仅自己的，需审核） |
+| 提交修改/删除/新建/关联提案 | ✓ | ✓ | ✓ | ✓（仅自己可见数据，需审核） |
+| 审核提案 | ✓ | ✓ | ✓ | — |
+| 删除样本/菌株、清理运行产物 | ✓ | — | — | — |
+| 研究、运行记录、GOM、系统概览 | ✓ | ✓ | ✓ | — |
+| 创建研究热点/查询器、执行数据挖掘 | ✓ | ✓ | — | — |
+| 用户管理 | ✓ | — | — | — |
+| 安装/删除第三方控制台主题 | ✓ | — | — | — |
+
+`researcher` = analyst 的审核面 + 独享的研究热点与数据挖掘能力；数据删除
+刻意只保留给 admin。普通 `user` 账号同时被拒绝访问 `/gvixb` HTML/API 可视化路由
+（需要 `data.read_all`）。
 
 审核通过后，无主 specimen/isolate 会自动归属到提交人；已有 owner 不会被覆盖。
 普通用户的“自己”指：任务/计划的 `submitted_by`，以及样本/菌株/结果索引上的
-`owner_user_id`。无主的历史数据默认仅 analyst/admin 可见，管理员可用
+`owner_user_id`。无主的历史数据默认仅 analyst/researcher/admin 可见，管理员可用
 `bacmap specimen assign-owner <specimen> <username>` 归属。
 
 ## 安全实现
@@ -87,7 +92,8 @@ bacmap personal init --rotate   # 轮换密钥，旧密钥立即失效
 - 浏览器会话：服务端 `web_sessions` 表存 SHA-256 哈希；cookie 只含随机令牌。
   禁用用户或改密码会立即撤销该用户的会话与 API 令牌；改角色在下一次请求按新角色生效。
 - 登录限速：同一用户名 + 来源 IP 5 分钟内失败 10 次后返回 429。
-- CSRF：沿用 ADR-14 的 `SameSite=Strict` + `Origin/Referer` + 双提交令牌。
+- CSRF：cookie 会话沿用 ADR-14 的 `SameSite=Strict` + `Origin/Referer` + 双提交令牌；
+  Bearer 请求（`Authorization: Bearer` API 令牌或部署令牌）不携带 cookie，免做 CSRF cookie 校验。
 - 审批/计划确认的操作者由服务端从登录主体认定；请求体里的 `approver`/`confirmer`
   仅用于旧单令牌模式兼容。
 - 审计：登录/登出/用户创建/角色变更/停用写入领域事件（D2，不含密码/令牌）。
@@ -112,15 +118,16 @@ ai_max_data_class = "D2"      # AI 总上限：D0–D4，默认 D4
 
 ## 数据存储
 
-`data/bacmap.sqlite` 迁移 4：
+`data/bacmap.sqlite` 迁移 4（角色约束在迁移 10 扩展；迁移 11 增加 `api_tokens.token_id` 与规范化的 `chat_session_tasks` 关联表）：
 
 ```
 users(user_id, username UNIQUE COLLATE NOCASE, password_hash, role,
       display_name, disabled, created_at, updated_at)
 web_sessions(session_hash PK, user_id, created_at, expires_at,
              last_seen_at, client_ip, user_agent)
-api_tokens(token_hash PK, user_id, name, created_at, last_used_at,
-           expires_at, revoked_at)
+api_tokens(token_hash PK, token_id UNIQUE, user_id, name, created_at,
+           last_used_at, expires_at, revoked_at)
+chat_sessions / chat_messages / chat_session_tasks
 specimens.owner_user_id / isolates.owner_user_id
 ```
 
@@ -130,7 +137,7 @@ specimens.owner_user_id / isolates.owner_user_id
 
 ```bash
 bacmap user list
-bacmap user create <username> --role admin|analyst|user
+bacmap user create <username> --role admin|researcher|analyst|user
 bacmap user set-role <username> admin
 bacmap user disable <username> [--enable]
 bacmap user passwd <username>

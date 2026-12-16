@@ -7,12 +7,23 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from bacmap.store.schema import ensure_data_schema
+
+_LIBRARY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def validate_library_id(library_id: str) -> bool:
+    """测序数据编号白名单（拒绝空串、. / .. 与路径分隔符）。"""
+    return bool(library_id) and library_id not in (".", "..") and bool(
+        _LIBRARY_ID_RE.match(library_id)
+    )
+
 
 DDL_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS library_metadata (
@@ -69,13 +80,71 @@ class LibraryMetadataService:
         library_id: str,
         data: dict[str, Any],
         *,
-        specimen_id: str = "",
-        isolate_id: str = "",
+        specimen_id: str | None = None,
+        isolate_id: str | None = None,
         replace: bool = False,
     ) -> dict[str, Any]:
-        if not library_id:
-            raise ValueError("library_id is required")
+        """写入 library 元数据。
+
+        ``specimen_id``/``isolate_id`` 为 ``None`` 表示"未提供"：新行存 NULL，
+        既有行保留原链接；显式空串才清除链接。library 必须已在 samples.tsv
+        登记，链接必须与 samples.tsv 一致且指向已存在的实体。
+        """
+        if not validate_library_id(library_id):
+            raise ValueError(f"invalid library id: {library_id!r}")
+        from bacmap.store.catalog import library_exists, library_links
+
+        home = (
+            self.db_path.parent.parent
+            if self.db_path.parent.name == "data"
+            else self.db_path.parent
+        )
+        if not library_exists(home, library_id):
+            raise KeyError(f"no such library: {library_id}")
+        links = library_links(home, library_id)
         existing = self.get(library_id)
+        resolved_specimen = (
+            str((existing or {}).get("specimen_id") or "")
+            if specimen_id is None
+            else specimen_id
+        )
+        resolved_isolate = (
+            str((existing or {}).get("isolate_id") or "")
+            if isolate_id is None
+            else isolate_id
+        )
+        if resolved_specimen:
+            if not links["specimen_id"]:
+                raise ValueError(f"library {library_id} is not linked to a specimen")
+            if resolved_specimen != links["specimen_id"]:
+                raise ValueError(
+                    f"library {library_id} belongs to specimen {links['specimen_id']},"
+                    f" not {resolved_specimen}"
+                )
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM specimens WHERE specimen_id = ?",
+                    (resolved_specimen,),
+                ).fetchone()
+                is None
+            ):
+                raise KeyError(f"no such specimen: {resolved_specimen}")
+        if resolved_isolate:
+            if not links["isolate_id"]:
+                raise ValueError(f"library {library_id} is not linked to an isolate")
+            if resolved_isolate != links["isolate_id"]:
+                raise ValueError(
+                    f"library {library_id} belongs to isolate {links['isolate_id']},"
+                    f" not {resolved_isolate}"
+                )
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM isolates WHERE isolate_id = ?",
+                    (resolved_isolate,),
+                ).fetchone()
+                is None
+            ):
+                raise KeyError(f"no such isolate: {resolved_isolate}")
         merged = (
             dict(data)
             if replace
@@ -91,8 +160,8 @@ class LibraryMetadataService:
             " data_json=excluded.data_json, updated_at=excluded.updated_at",
             (
                 library_id,
-                specimen_id or None,
-                isolate_id or None,
+                resolved_specimen or None,
+                resolved_isolate or None,
                 json.dumps(merged, ensure_ascii=False),
                 now,
                 now,
@@ -100,8 +169,8 @@ class LibraryMetadataService:
         )
         return {
             "library_id": library_id,
-            "specimen_id": specimen_id,
-            "isolate_id": isolate_id,
+            "specimen_id": resolved_specimen,
+            "isolate_id": resolved_isolate,
             "data": merged,
         }
 

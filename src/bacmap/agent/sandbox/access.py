@@ -27,33 +27,41 @@ def build_access(
     datasets: list[Dataset],
 ) -> tuple[dict[str, str], dict]:
     """返回 ``(readonly_mounts, context)``；context 内路径与后端一致。"""
+    results = Path(results_dir).resolve()
+    gom = Path(gom_db).resolve()
     mounts: dict[str, str] = {}
-    ctx: dict = {"backend": backend, "datasets": {}}
-
     if backend in _CONTAINER_BACKENDS:
-        if results_dir.is_dir():
-            mounts[str(results_dir)] = "/data/results"
+        ctx: dict = {"backend": backend, "datasets": {}}
+        if results.is_dir():
+            mounts[str(results)] = "/data/results"
             ctx["results_dir"] = "/data/results"
-        if gom_db.is_file():
-            mounts[str(gom_db)] = "/data/gom.sqlite"
+        if gom.is_file():
+            mounts[str(gom)] = "/data/gom.sqlite"
             ctx["gom_db"] = "/data/gom.sqlite"
         # 一个 input_paths 恰好指向 home/results（或 gom.sqlite）时，宿主路径同 key
         # 会覆盖上面的规范挂载、把 /data/results 挤掉（v1.4.40 前的实测坑）。
         # 该数据经规范 guest 路径已可读，登记到 context 指向真实路径即可。
-        canonical = {str(results_dir): "/data/results", str(gom_db): "/data/gom.sqlite"}
+        canonical = {str(results): "/data/results", str(gom): "/data/gom.sqlite"}
         for ds in datasets:
-            guest = canonical.get(ds.resolved_path)
+            ds_path = str(Path(ds.resolved_path).resolve())
+            guest = canonical.get(ds_path)
             if guest is None:
-                mounts[ds.resolved_path] = ds.mount_guest
+                mounts[ds_path] = ds.mount_guest
                 guest = ds.mount_guest
             ctx["datasets"][ds.dataset_id] = guest
-    else:
-        ctx["results_dir"] = str(results_dir)
-        if gom_db.is_file():
-            ctx["gom_db"] = str(gom_db)
+    elif backend == "direct":
+        ctx = {"backend": backend, "datasets": {}}
+        ctx["results_dir"] = str(results)
+        if gom.is_file():
+            ctx["gom_db"] = str(gom)
         for ds in datasets:
-            ctx["datasets"][ds.dataset_id] = ds.resolved_path
-    schema = read_schema_snapshot(gom_db)
+            ctx["datasets"][ds.dataset_id] = str(Path(ds.resolved_path).resolve())
+    elif backend == "unavailable":
+        # No sandbox can start; never leak host absolute paths into context.json.
+        return {}, {"backend": backend, "datasets": {}}
+    else:
+        raise ValueError(f"unsupported sandbox backend: {backend!r}")
+    schema = read_schema_snapshot(gom)
     if schema:
         # 脚本先查 schema/真实取值，再决定查询与分列，避免把样本 ID 格式等假设写死。
         ctx["schema"] = {"gom.sqlite": schema}
@@ -64,5 +72,32 @@ def allowed_roots(
     *, results_dir: Path, gom_db: Path, datasets: list[Dataset]
 ) -> tuple[Path, ...]:
     """只读挂载的允许根（fs_scope 白名单，供 SandboxSpec 校验）。"""
-    roots = [results_dir, gom_db, *(Path(ds.resolved_path) for ds in datasets)]
+    roots = [
+        Path(results_dir).resolve(),
+        Path(gom_db).resolve(),
+        *(Path(ds.resolved_path).resolve() for ds in datasets),
+    ]
     return tuple(roots)
+
+
+def role_allowed_roots(
+    role: str,
+    *,
+    results_dir: Path,
+    gom_db: Path,
+    workspace: Path | None = None,
+    extra_placeholders: dict[str, Path | str] | None = None,
+) -> tuple[Path, ...]:
+    """Resolve a role's fs_scope read roots (``${GOM_EXPORT}`` etc.) for sandbox access."""
+    from bacmap.agent import roledef
+
+    placeholders: dict[str, Path | str] = {
+        "GOM_EXPORT": Path(gom_db).resolve(),
+        "RESULTS_EXPORT": Path(results_dir).resolve(),
+    }
+    if workspace is not None:
+        placeholders["TASK_WORKSPACE"] = Path(workspace).resolve()
+    if extra_placeholders:
+        placeholders.update(extra_placeholders)
+    resolved = roledef.load_role_def(role).resolve_fs_scope(placeholders)
+    return resolved.get("read", ())

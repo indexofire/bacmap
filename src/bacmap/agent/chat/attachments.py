@@ -12,20 +12,13 @@ import json
 import re
 import secrets
 import shutil
-from dataclasses import dataclass
 from pathlib import Path
+
+from bacmap.agent.chat.types import ChatAttachment
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 _ALLOWED_SUFFIXES = {".csv", ".tsv"}
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-
-@dataclass(frozen=True)
-class ChatAttachment:
-    attachment_id: str
-    filename: str
-    path: str
-    bytes: int
 
 
 class ChatAttachmentError(ValueError):

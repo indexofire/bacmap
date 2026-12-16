@@ -34,18 +34,22 @@ def _service(args: argparse.Namespace) -> PlanService:
 
 
 def _resolve_plan_id(service: PlanService, raw: str) -> str:
-    """PLAN #12：完整 ID 直用；短前缀（plan list 显示 16 位）查库解析。"""
-    if len(raw) == 16:  # plan_id 恒为 16 hex
-        return raw
-    # 前缀匹配
+    """PLAN #12：完整 ID 或短前缀（plan list 显示 16 位）查库解析。"""
+    from bacmap.application.errors import NotFound
+
+    prefix = raw.strip().lower()
+    # plan_id 恒为 16 hex：非十六进制输入直接按不存在处理，避免 LIKE 通配符
+    # （% / _）把非法输入解析成前缀命中（与 TaskEngine.resolve_task_id 一致）。
+    if not prefix or any(c not in "0123456789abcdef" for c in prefix):
+        raise NotFound(f"no such plan: {raw}")
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     with service._conn() as conn:
         rows = conn.execute(
-            "SELECT DISTINCT plan_id FROM plans WHERE plan_id LIKE ? ORDER BY plan_id",
-            (raw + "%",),
+            "SELECT DISTINCT plan_id FROM plans WHERE plan_id LIKE ? ESCAPE '\\'"
+            " ORDER BY plan_id",
+            (escaped + "%",),
         ).fetchall()
     if not rows:
-        from bacmap.application.errors import NotFound
-
         raise NotFound(f"no such plan: {raw}")
     if len(rows) > 1:
         candidates = ", ".join(r["plan_id"][:12] for r in rows[:5])
@@ -150,7 +154,7 @@ def run_confirm(args: argparse.Namespace) -> None:
         ):
             raise SystemExit(T("Cancelled", "已取消"))
         expected = rec.plan_hash
-    out = _run(lambda: service.confirm(args.plan_id, rec.version, expected, _actor()))
+    out = _run(lambda: service.confirm(plan_id, rec.version, expected, _actor()))
     if args.json:
         print(json.dumps(_as_json(out), ensure_ascii=False, indent=2))
         return

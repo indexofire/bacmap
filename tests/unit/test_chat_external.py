@@ -414,6 +414,29 @@ class TestPermissionDecision:
         decision = _decide_permission(params, auto_approve=True)
         assert decision["outcome"]["optionId"] == "a1"
 
+    def test_bacmap_title_without_read_kind_is_not_readonly(self):
+        from bacmap.agent.chat.acp import _decide_permission
+
+        params = {
+            "options": [
+                {"optionId": "a1", "kind": "allow_once"},
+                {"optionId": "r1", "kind": "reject_once"},
+            ],
+            "toolCall": {"title": "bacmap_create_plan", "kind": "execute"},
+        }
+        decision = _decide_permission(params, auto_approve=False)
+        assert decision["outcome"]["optionId"] == "r1"
+
+    def test_deny_without_reject_option_cancels_instead_of_allowing(self):
+        from bacmap.agent.chat.acp import _decide_permission
+
+        params = {
+            "options": [{"optionId": "a1", "kind": "allow_once"}],
+            "toolCall": {"title": "bash rm -rf", "kind": "execute"},
+        }
+        decision = _decide_permission(params, auto_approve=False)
+        assert decision == {"outcome": {"outcome": "cancelled"}}
+
 
 class TestAcpHttp:
     def test_http_sse_run(self, tmp_path):
@@ -586,6 +609,33 @@ class TestWebExternalModes:
             monkeypatch.setenv("BACMAP_WEB_AUTH", auth)
 
         engine = eng.DbosTaskEngine(home)
+        # The mock external agent reports a fixed plan; seed the same row so the
+        # orchestrator's ownership/hash verification keeps the persisted card.
+        import sqlite3
+
+        with sqlite3.connect(engine.db) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO plans (plan_id, version, state, tasks_json,"
+                " canonical_json, plan_hash, rationale, created_by, created_at,"
+                " updated_at, confirmed_by, confirmed_at, task_ids_json, message)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    PLAN["plan_id"],
+                    PLAN["version"],
+                    PLAN["state"],
+                    json.dumps(PLAN["tasks"]),
+                    json.dumps({"inputs": {}}),
+                    PLAN["plan_hash"],
+                    PLAN["rationale"],
+                    "admin",
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-01-01T00:00:00+00:00",
+                    "",
+                    "",
+                    "[]",
+                    "",
+                ),
+            )
         app = create_app(engine)
 
         async def _stream(messages, info):

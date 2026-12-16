@@ -15,6 +15,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from bacmap.core.analysis.database_panels import (
+    PANEL_GROUPS,
+)
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry, resolve_species
 from bacmap.core.species_codes import UNK
 from bacmap.core.tool_selection import (
@@ -161,6 +164,8 @@ class OptionsDocument(BaseModel):
     gmlst_catalog_available: bool = False
     gmlst_catalog_hash: str = ""
     registry_signature: str = ""
+    panels: dict[str, list[str]] = Field(default_factory=dict)
+    panel_groups: dict[str, list[str]] = Field(default_factory=dict)
     species: list[SpeciesOption] = Field(default_factory=list)
     databases: list[DbOption] = Field(default_factory=list)
     gmlst_schemes: list[GmlstSchemeOption] = Field(default_factory=list)
@@ -671,13 +676,20 @@ def _gmlst_options(
     ]
 
 
+_NEGATED_SPECIES = re.compile(r"\bnon\b", re.IGNORECASE)
+
+
 def scheme_matches_species(entry: GmlstScheme, labels: list[str]) -> bool:
     """Cheap organism filter: every long label token appears in the organism.
 
     Heuristic only — upstream catalogs put genus-level organism strings on
     sub-species schemes (``Campylobacter non-jejuni/coli``), so a match means
     "plausibly related", never "this scheme is the right one for the species".
+    Negated organism/display labels are excluded here so option building and
+    preflight share one identical filter.
     """
+    if _NEGATED_SPECIES.search(f"{entry.organism} {entry.display_name}"):
+        return False
     organism = re.sub(r"[^a-z0-9]+", " ", entry.organism.lower())
     tokens: set[str] = set()
     for label in labels:
@@ -804,6 +816,8 @@ def build_options(
     return OptionsDocument(
         selection_path=selection_path,
         legacy_selection=legacy_selection,
+        panels=selection.panel_groups(),
+        panel_groups={group: list(databases) for group, databases in PANEL_GROUPS.items()},
         catalog_available=bool(catalog),
         catalog_hash=catalog_hash(catalog) if catalog else "",
         gmlst_catalog_available=bool(gmlst_catalog),

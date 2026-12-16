@@ -1,9 +1,8 @@
 """High-level analysis pipeline tool handlers (project.md §7).
 
 Covers bio_analyze_pathogen, bio_get_result, bio_verify_result,
-bio_generate_report, bio_list_samples, bio_gene_scan,
-bio_validate_taxonomy, bio_annotate, bio_diagnose. All handlers return JSON
-strings. Errors are {"error": "..."}.
+bio_generate_report, bio_list_samples, bio_gene_scan, bio_diagnose.
+All handlers return JSON strings. Errors are {"error": "..."}.
 """
 
 from __future__ import annotations
@@ -55,13 +54,14 @@ def analyze_pathogen(args: dict[str, Any], **kwargs: Any) -> str:
         "run_analysis.py", ["--sample", sample_id, "--cores", str(cores)]
     )
 
+    # 先检查脚本失败信封：旧 summary 可能是上一次运行遗留，不得掩盖本次失败。
+    detail = _script_error(script_out)
+    if detail:
+        return json.dumps({"error": "Pipeline failed", "detail": detail}, ensure_ascii=False)
     summary_path = _RESULTS_DIR / sample_id / "report" / f"{sample_id}_summary.json"
     if summary_path.exists():
         with summary_path.open() as f:
             return str(f.read())
-    detail = _script_error(script_out)
-    if detail:
-        return json.dumps({"error": "Pipeline failed", "detail": detail}, ensure_ascii=False)
     return json.dumps({"error": "Pipeline completed but summary not found"})
 
 
@@ -228,14 +228,15 @@ def generate_report(args: dict[str, Any], **kwargs: Any) -> str:
     if results_dir != _RESULTS_DIR:
         script_args += ["--results-dir", str(results_dir)]
     script_out = _run_project_script("generate_report.py", script_args, timeout=60)
-    report_path = results_dir / sample_id / "report" / f"{sample_id}_report.html"
-    if report_path.exists():
-        return json.dumps({"sample_id": sample_id, "report_path": str(report_path)})
+    # 先检查脚本失败信封：旧报告文件可能是上一次运行遗留，不得掩盖本次失败。
     detail = _script_error(script_out)
     if detail:
         return json.dumps(
             {"error": "Report generation failed", "detail": detail}, ensure_ascii=False
         )
+    report_path = results_dir / sample_id / "report" / f"{sample_id}_report.html"
+    if report_path.exists():
+        return json.dumps({"sample_id": sample_id, "report_path": str(report_path)})
     return json.dumps({"error": "Report generation failed"})
 
 
@@ -315,12 +316,6 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
     results = [run_one(d) for d in db_list]
     payload = results[0] if len(results) == 1 else {"tool": "gspec", "results": results}
     return json.dumps(payload, ensure_ascii=False)
-
-
-@tool_handler
-
-
-
 
 
 @tool_handler

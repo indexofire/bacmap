@@ -45,7 +45,10 @@ def _scope_from(value: str | dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def submit_task_payload(
-    task_type: str, samples: str | list[str] = "", scope: str | dict[str, Any] | None = None
+    task_type: str,
+    samples: str | list[str] = "",
+    scope: str | dict[str, Any] | None = None,
+    panel_databases: list[str] | None = None,
 ) -> tuple[TaskType, dict[str, Any]]:
     """提交表单/JSON → (任务类型, 引擎参数)；非法值抛 HTTPException。"""
     try:
@@ -63,6 +66,13 @@ def submit_task_payload(
     parsed_scope = _scope_from(scope)
     if parsed_scope is not None:
         params["scope"] = parsed_scope
+    if panel_databases is not None:
+        from bacmap.core.analysis.database_panels import PANEL_DATABASES
+
+        bad = [item for item in panel_databases if item not in PANEL_DATABASES]
+        if bad:
+            raise HTTPException(400, f"未知筛查库: {', '.join(bad)}")
+        params["panel_databases"] = list(dict.fromkeys(panel_databases))
     return tt, params
 
 

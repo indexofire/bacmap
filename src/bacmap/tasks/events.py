@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -47,6 +48,7 @@ class EventType(StrEnum):
     WETLAB_PROPOSED = "wetlab.proposed"
     IMPORT_APPROVED = "import.approved"
     IMPORT_REJECTED = "import.rejected"
+    HOTSPOT_MATCH = "hotspot.match"
 
 
 class Event(BaseModel):
@@ -85,24 +87,78 @@ class EventLog:
         actor: str = "",
         payload: dict[str, JsonValue] | None = None,
         data_class: DataClass = DataClass.D0,
+        idempotency_key: str | None = None,
     ) -> int:
-        event_type = EventType(type_)
         with self._conn() as conn:
-            cur = conn.execute(
-                "INSERT INTO events (event_id, type, occurred_at, actor, task_id, plan_id,"
-                " data_class, payload_json) VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    uuid.uuid4().hex,
-                    event_type.value,
-                    datetime.now(UTC).isoformat(),
-                    actor,
-                    task_id,
-                    plan_id,
-                    int(data_class),
-                    json.dumps(payload or {}, ensure_ascii=False),
-                ),
+            return self.append_on(
+                conn,
+                type_,
+                task_id=task_id,
+                plan_id=plan_id,
+                actor=actor,
+                payload=payload,
+                data_class=data_class,
+                idempotency_key=idempotency_key,
             )
-            seq = cur.lastrowid
+
+    def append_on(
+        self,
+        conn: sqlite3.Connection,
+        type_: EventType,
+        *,
+        task_id: str | None = None,
+        plan_id: str | None = None,
+        actor: str = "",
+        payload: dict[str, JsonValue] | None = None,
+        data_class: DataClass = DataClass.D0,
+        idempotency_key: str | None = None,
+    ) -> int:
+        """在调用方事务内追加事件（状态迁移与事件同事务提交）。
+
+        指定 ``idempotency_key`` 时事件 ID 由键确定性派生，重复追加返回既有 seq；
+        计划生命周期事件自动按 ``(plan_id, version, state, type)`` 去重（并发确认/
+        崩溃重试不会产生重复事件，且无需额外 schema 约束）。
+        """
+        event_type = EventType(type_)
+        body = payload or {}
+        key = idempotency_key
+        if (
+            key is None
+            and plan_id
+            and isinstance(body, dict)
+            and "version" in body
+            and event_type.value.startswith("plan.")
+        ):
+            key = (
+                f"plan:{event_type.value}:{plan_id}:{body.get('version')}:"
+                f"{body.get('state', '')}"
+            )
+        event_id = (
+            hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+            if key is not None
+            else uuid.uuid4().hex
+        )
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO events (event_id, type, occurred_at, actor, task_id, plan_id,"
+            " data_class, payload_json) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                event_id,
+                event_type.value,
+                datetime.now(UTC).isoformat(),
+                actor,
+                task_id,
+                plan_id,
+                int(data_class),
+                json.dumps(body, ensure_ascii=False),
+            ),
+        )
+        if key is not None and cur.rowcount == 0:
+            row = conn.execute(
+                "SELECT seq FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if row is not None:
+                return int(row[0])
+        seq = cur.lastrowid
         if seq is None:
             raise RuntimeError("event insert returned no rowid")
         return int(seq)

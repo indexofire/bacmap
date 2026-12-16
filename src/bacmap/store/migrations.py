@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
@@ -55,10 +57,26 @@ def _has_tables(conn: sqlite3.Connection) -> bool:
     return int(row[0]) > 0
 
 
-def _backup(conn: sqlite3.Connection, db_path: Path, current: int) -> Path:
+def _backup(db_path: Path, current: int) -> Path:
+    """在持有写锁（调用方已 BEGIN IMMEDIATE）时备份当前已提交快照。
+
+    备份经独立只读连接完成，避免主连接上的写事务与 backup 互等；
+    先写唯一临时文件名再 ``os.replace``，并发启动不会互相覆盖半截备份。
+    """
     target = db_path.with_name(f"{db_path.name}.bak-v{current}")
-    with closing(sqlite3.connect(target)) as dst:
-        conn.backup(dst)
+    tmp = target.with_name(
+        f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        with (
+            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(tmp)) as dst,
+        ):
+            src.backup(dst)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return target
 
 
@@ -76,18 +94,22 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
             )
         if current == latest:
             return current
-        # 备份在写事务之外进行（backup API 自身取一致快照）；随后在 IMMEDIATE
-        # 事务内复核版本——并发进程已完成迁移时直接返回。
-        if _has_tables(conn):
-            _backup(conn, db_path, current)
+        # 先取写锁再复核版本/做备份：多进程同时启动时只有第一个进程执行
+        # 备份与迁移，其余进程等锁释放后看到最新版本直接返回。
         conn.execute("BEGIN IMMEDIATE")
         current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if current >= latest:
+        if current > latest:
+            conn.execute("ROLLBACK")
+            raise MigrationError(
+                f"{db_path.name} schema version {current} is newer than this bacmap "
+                f"(knows up to {latest}); refusing to open"
+            )
+        if current == latest:
             conn.execute("COMMIT")
-            if current > latest:
-                raise MigrationError(f"{db_path.name} was upgraded concurrently to {current}")
             return current
         try:
+            if _has_tables(conn):
+                _backup(db_path, current)
             for m in migrations[current:]:
                 for stmt in m.statements:
                     conn.execute(stmt)

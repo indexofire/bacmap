@@ -184,7 +184,7 @@ bacmap record import wetlab.xlsx
 ```
 
 控制台 **数据导入** 页也支持上传：`user` 上传后生成 `pending_review` 提案，
-`analyst`/`admin` 审核通过才提交 record 任务；提交人不能审核自己的提案
+`analyst`/`researcher`/`admin` 审核通过才提交 record 任务；提交人不能审核自己的提案
 （admin 可显式强制）。上传文件只在本机 `imports/<job_id>/` 保存。
 
 普通用户修改/删除已有数据、或新建样本/菌株时，会生成与文件导入相同的审核
@@ -192,7 +192,7 @@ bacmap record import wetlab.xlsx
 会检查目标是否在提案期间被修改。审核通过后，无主数据自动归到提交人名下。
 上传/修改提案的本机文件与记录可用 `bacmap imports list|prune` 管理保留期。
 
-样本/菌株详情页现在可以直接管理湿实验数据（仅 `analyst`/`admin`，写入仍经
+样本/菌株详情页现在可以直接管理湿实验数据（仅 `analyst`/`researcher`/`admin`，写入仍经
 `record` 任务）：编辑或清空 specimen / isolate 字段、编辑或删除 library 附加
 元数据、为 isolate 或 specimen 新增/修改/删除化验结果，以及在样本页关联菌株/
 测序数据。保存会等待 record 任务结束后刷新详情；普通 `user` 仍只能上传提案，

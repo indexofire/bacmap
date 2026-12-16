@@ -47,7 +47,8 @@ class TestRegistryAccessors:
         from bacmap.tools import registry
 
         specs = registry.list_specs()
-        assert len(specs) == 28  # 元数据缺项会被静默丢弃——此处锁死数量
+        assert len(specs) == 26  # 元数据缺项会被静默丢弃——此处锁死数量
+        # v1.10.91 移除无可达写入口的 bio_add_metadata / bio_add_lab_result。
 
     def test_get_returns_spec(self):
         from bacmap.tools import registry
@@ -61,15 +62,20 @@ class TestRegistryAccessors:
 
         # v1.4.29：bio_generate_report 修正为 WRITE（报告落盘，冻结规则 5）。
         # v1.10.33：bio_align/bio_samtools/bio_variant 修正为 WRITE（任意 output 路径 + 原样 extra_args）。
+        # v1.10.91：bio_seq_ops/bio_fastq_qc/bio_seq_convert/bio_blast/bio_verify_result
+        # 修正为 WRITE（写调用方 output/report 或 GOM 反射审计库）。
         names = {s.name for s in registry.by_effect(Effect.WRITE)}
         assert names == {
             "bio_analyze_pathogen",
-            "bio_add_metadata",
-            "bio_add_lab_result",
             "bio_generate_report",
             "bio_align",
             "bio_samtools",
             "bio_variant",
+            "bio_seq_ops",
+            "bio_fastq_qc",
+            "bio_seq_convert",
+            "bio_blast",
+            "bio_verify_result",
         }
 
     def test_by_trust_layer_l1_non_empty(self):

@@ -7,7 +7,8 @@ import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
-import type { AuthStatus, ImportJob, MappingAdvice } from '../types'
+import { useAuth } from '../composables/useAuth'
+import type { ImportJob, MappingAdvice } from '../types'
 import { fmtBytes, shortId } from '../lib/format'
 
 type SortKey =
@@ -85,19 +86,13 @@ const filter = ref('')
 const offset = ref(0)
 const limit = ref(25)
 const total = ref(0)
-const auth = ref<AuthStatus | null>(null)
+const { auth, hasPermission } = useAuth()
 const preview = ref<{ job: ImportJob; rows: Array<Record<string, unknown>> } | null>(null)
 const advice = ref<MappingAdvice | null>(null)
 const advising = ref(false)
 
-const isReviewer = computed(
-  () =>
-    auth.value !== null &&
-    (!auth.value.role ||
-      auth.value.role === 'admin' ||
-      auth.value.role === 'analyst'),
-)
-const isAdmin = computed(() => auth.value?.role === 'admin')
+const isReviewer = computed(() => hasPermission('import.review'))
+const isAdmin = computed(() => hasPermission('user.manage'))
 
 const statusLabel: Record<string, string> = {
   pending_review: '待审核',
@@ -261,14 +256,7 @@ watch([sort, order], () => {
   void load()
 })
 
-onMounted(async () => {
-  try {
-    auth.value = await api.authStatus()
-  } catch {
-    // 旧服务端没有 auth/status 时按普通用户展示。
-  }
-  await load()
-})
+onMounted(() => void load())
 </script>
 
 <template>

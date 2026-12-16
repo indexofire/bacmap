@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,22 @@ from bacmap.store.migrations import migrate
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Write via a same-directory temp file + os.replace so readers never see a partial file."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
 
 
 class DagStore:
@@ -48,6 +66,21 @@ class DagStore:
     def ensure_run(self, task_id: str, dag_hash: str, data_class: int) -> None:
         now = _now()
         with self._conn:
+            previous = self._conn.execute(
+                "SELECT dag_hash FROM dag_runs WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if previous is not None and str(previous["dag_hash"]) != dag_hash:
+                # A changed DAG must not inherit completed nodes/outputs from the old hash.
+                self._conn.execute(
+                    "DELETE FROM dag_nodes WHERE task_id = ?", (task_id,)
+                )
+                # Detach (not delete) old metadata: content-addressed rows may still be
+                # referenced by other tasks, but this task must not list them again.
+                self._conn.execute(
+                    "UPDATE dag_artifacts SET producer_task = '', producer_node = ''"
+                    " WHERE producer_task = ?",
+                    (task_id,),
+                )
             self._conn.execute(
                 "INSERT INTO dag_runs"
                 " (task_id, dag_hash, state, data_class, created_at, updated_at)"
@@ -70,6 +103,13 @@ class DagStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def artifact_data_class(self, artifact_id: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT data_class FROM dag_artifacts WHERE artifact_id = ?",
+            (artifact_id,),
+        ).fetchone()
+        return int(row["data_class"]) if row is not None else None
+
     # ---- nodes --------------------------------------------------------
 
     def completed_nodes(self, task_id: str) -> set[str]:
@@ -81,7 +121,8 @@ class DagStore:
 
     def node_outputs(self, task_id: str, node_id: str) -> dict[str, str]:
         row = self._conn.execute(
-            "SELECT outputs_json FROM dag_nodes WHERE task_id = ? AND node_id = ?",
+            "SELECT outputs_json FROM dag_nodes"
+            " WHERE task_id = ? AND node_id = ? AND state = 'succeeded'",
             (task_id, node_id),
         ).fetchone()
         if row is None:
@@ -95,7 +136,8 @@ class DagStore:
                 "INSERT INTO dag_nodes (task_id, node_id, op, state, started_at)"
                 " VALUES (?,?,?,'running',?)"
                 " ON CONFLICT(task_id, node_id) DO UPDATE SET"
-                " state='running', op=excluded.op, error='', started_at=excluded.started_at",
+                " state='running', op=excluded.op, cache_hit=0, outputs_json='{}',"
+                " error='', started_at=excluded.started_at, finished_at=''",
                 (task_id, node_id, op, now),
             )
 
@@ -121,7 +163,8 @@ class DagStore:
                 "INSERT INTO dag_nodes (task_id, node_id, op, state, error, finished_at)"
                 " VALUES (?,?,?,'failed',?,?)"
                 " ON CONFLICT(task_id, node_id) DO UPDATE SET"
-                " state='failed', error=excluded.error, finished_at=excluded.finished_at",
+                " state='failed', cache_hit=0, outputs_json='{}', error=excluded.error,"
+                " finished_at=excluded.finished_at",
                 (task_id, node_id, "", error[:4000], _now()),
             )
 
@@ -174,8 +217,16 @@ class DagStore:
         artifact_id = f"sha256:{digest}"
         path = self.artifacts_dir / digest[:2] / f"{digest}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_bytes(payload)
+        existing: bytes | None = None
+        if path.is_file():
+            try:
+                existing = path.read_bytes()
+            except OSError:
+                # Unreadable/corrupt cached file is rewritten atomically below.
+                existing = None
+        if existing != payload:
+            # Atomic replace also repairs a crash-truncated/corrupt cached file.
+            _atomic_write_bytes(path, payload)
         now = _now()
         with self._conn:
             self._conn.execute(
@@ -211,6 +262,10 @@ class DagStore:
         referenced: set[str] = set()
         for row in self._conn.execute("SELECT outputs_json FROM dag_nodes"):
             referenced |= {str(v) for v in json.loads(row["outputs_json"]).values()}
+        for row in self._conn.execute("SELECT outputs_json FROM dag_cache"):
+            referenced |= {
+                str(v) for v in json.loads(row["outputs_json"] or "{}").values()
+            }
         for row in self._conn.execute(
             "SELECT artifact_id FROM dag_artifacts WHERE type = 'Text'"
         ):
@@ -247,25 +302,44 @@ class DagStore:
         }
 
     def list_artifacts(self, task_id: str) -> list[dict[str, Any]]:
-        """任务可见产物：本任务产出的 + 本任务节点引用的（含缓存复用）。
+        """任务可见产物：成功节点引用的 + 当前运行中节点刚产出的（含缓存复用）。
 
-        缓存命中时产物由别的任务产出，但仍须能从当前任务列出/导出。
+        缓存命中时产物由别的任务产出，但仍须能从当前任务列出/导出。失败/旧
+        DAG 节点留下的 outputs_json 或生产索引不得再暴露给任务。
         """
+        node_rows = self._conn.execute(
+            "SELECT node_id, state, outputs_json FROM dag_nodes WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
         used: set[str] = set()
-        for row in self._conn.execute(
-            "SELECT outputs_json FROM dag_nodes WHERE task_id = ?", (task_id,)
-        ):
-            used |= {str(v) for v in json.loads(row["outputs_json"]).values()}
-        if not used:
+        running_nodes: set[str] = set()
+        for row in node_rows:
+            state = str(row["state"])
+            if state == "succeeded":
+                outputs = json.loads(row["outputs_json"] or "{}")
+                used |= {str(v) for v in outputs.values()}
+            elif state == "running":
+                running_nodes.add(str(row["node_id"]))
+        if not node_rows:
+            # Direct store writes (and legacy pre-node artifacts) keep producer fallback.
             rows = self._conn.execute(
                 "SELECT * FROM dag_artifacts WHERE producer_task = ? ORDER BY rowid",
                 (task_id,),
             ).fetchall()
             return [dict(row) for row in rows]
+        if running_nodes:
+            for artifact_row in self._conn.execute(
+                "SELECT artifact_id, producer_node FROM dag_artifacts WHERE producer_task = ?",
+                (task_id,),
+            ):
+                if str(artifact_row["producer_node"]) in running_nodes:
+                    used.add(str(artifact_row["artifact_id"]))
+        if not used:
+            return []
         placeholders = ",".join("?" * len(used))
         rows = self._conn.execute(
-            f"SELECT * FROM dag_artifacts WHERE producer_task = ?"  # noqa: S608
-            f" OR artifact_id IN ({placeholders}) ORDER BY rowid",
-            (task_id, *sorted(used)),
+            f"SELECT * FROM dag_artifacts WHERE artifact_id IN ({placeholders})"  # noqa: S608
+            " ORDER BY rowid",
+            tuple(sorted(used)),
         ).fetchall()
         return [dict(row) for row in rows]

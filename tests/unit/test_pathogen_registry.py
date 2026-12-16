@@ -42,9 +42,19 @@ GOLDEN_GSPEC_SCREENS = {
     "SHI": ["shi_sero"],
     "ECO": ["eco_dec", "ecoh"],
     "VPA": ["vpa_vf", "vpa_ok", "vpa_pai"],
+    "VCH": ["vch_oagc", "vch_vf"],
     "LMO": ["lmo_sero"],
     "KPN": ["kpsc_k", "kpsc_o"],
     "ABA": ["ab_k", "ab_o"],
+    "PAE": ["pau_sero"],
+    "SPN": ["spn_sero"],
+    "SPY": ["spy_emm"],
+    "SAG": ["sag_sero"],
+    "NME": ["nme_sero"],
+    "CDI": ["cdi_vf"],
+    "LPN": ["lpn_sero", "lpn_vf"],
+    "SAU": ["sau_ent", "sau_spa"],
+    "CJE": ["cje_penner", "cam_vf"],
 }
 GOLDEN_SNP_GROUPS = {
     "salmonella": (DATA_DIR / "reference/genomes/salmonella_LT2.fasta", ["SAL"]),
@@ -207,6 +217,17 @@ class TestResolveDualAccept:
         assert gspec_screens_for("Shigella") == ["shi_sero"]
         assert gspec_screens_for("Listeria_monocytogenes") == ["lmo_sero"]
         assert gspec_screens_for("Salmonella") == ["sen_sero"]  # v1.10.24
+        # v1.10.72：其余常见病原的分子血清型 / 毒素 / 分型库
+        assert gspec_screens_for("Vibrio_cholerae") == ["vch_oagc", "vch_vf"]
+        assert gspec_screens_for("Campylobacter_jejuni") == ["cje_penner", "cam_vf"]
+        assert gspec_screens_for("Streptococcus_pneumoniae") == ["spn_sero"]
+        assert gspec_screens_for("Neisseria_meningitidis") == ["nme_sero"]
+        assert gspec_screens_for("Pseudomonas_aeruginosa") == ["pau_sero"]
+        assert gspec_screens_for("Streptococcus_agalactiae") == ["sag_sero"]
+        assert gspec_screens_for("Streptococcus_pyogenes") == ["spy_emm"]
+        assert gspec_screens_for("Staphylococcus_aureus") == ["sau_ent", "sau_spa"]
+        assert gspec_screens_for("Clostridioides_difficile") == ["cdi_vf"]
+        assert gspec_screens_for("Legionella_pneumophila") == ["lpn_sero", "lpn_vf"]
         assert gspec_screens_for("Unknown") == []
 
 

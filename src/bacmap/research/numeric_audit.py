@@ -16,11 +16,22 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-# ISO 时间戳、sha256/长十六进制 id、Markdown 标题（章节号是结构不是数据）：不参与审计
-_HEADING = re.compile(r"(?m)^#{1,6} .*$")
+# ISO 时间戳、sha256/长十六进制 id、Markdown 标题前缀（仅结构章节号，不整行丢弃）
+_HEADING_PREFIX = re.compile(
+    r"(?m)^[ \t]{0,3}#{1,6}[ \t]+"
+    r"(?:第[ \t]*\d+(?:\.\d+)*[章节][ \t]*"
+    r"|\d+(?:\.\d+)*[.)、:：]?[ \t]+)?"
+)
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+\-Z]+")
 _HEX = re.compile(r"\b[0-9a-fA-F]{16,}\b")
-_NUM = re.compile(r"(?<![\w.\-])\d+(?:\.\d+)?(?![\w.\-])")
+# 支持带符号、科学计数法、前导小数点；符号前不能紧邻单词/小数点，
+# 因此范围写法 `1.20-8.00` 的连字符不会被误当成负号，但 `-0.45` 会被完整抽取。
+_NUM = re.compile(
+    r"(?<![\w.])"
+    r"(?<![^\W\d]-)"  # 不把 blaCTX-M-15 这类带连字符名称里的尾数当数据数字
+    r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"(?![\w.])"
+)
 
 # 模板结构常量：章节号、表格/图号、95% CI、α、Haldane 校正、2×2
 TEMPLATE_CONSTANTS: tuple[float, ...] = (1.0, 2.0, 3.0, 4.0, 95.0, 0.05, 0.5)
@@ -29,7 +40,7 @@ _MISSING = {"无法估计", "—"}
 
 
 def mask_non_data(text: str) -> str:
-    return _HEX.sub(" ", _ISO.sub(" ", _HEADING.sub(" ", text)))
+    return _HEX.sub(" ", _ISO.sub(" ", _HEADING_PREFIX.sub(" ", text)))
 
 
 def numeric_tokens(text: str) -> list[str]:

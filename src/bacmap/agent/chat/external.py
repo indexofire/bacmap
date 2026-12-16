@@ -10,8 +10,11 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from bacmap.agent.chat.agui import CustomEvent
 from bacmap.agent.chat.config import ExternalAgentConfig
@@ -71,14 +74,118 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+_BACMAP_CARD_TOOLS = frozenset(
+    {
+        "bacmap_create_plan",
+        "bacmap_revise_plan",
+        "bacmap_get_plan",
+        "bacmap_submit_task",
+        "bacmap_task_status",
+        "bacmap_task_result",
+        "bacmap_list_tasks",
+        "bacmap_my_tasks",
+        "bacmap_task_watch",
+        "bacmap_task_notifications",
+    }
+)
+
+
+class PlanCardPayload(BaseModel):
+    """Strict whitelist for native plan cards extracted from untrusted tool output."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    plan_id: str = Field(min_length=1, max_length=128)
+    plan_hash: str = Field(min_length=1, max_length=128)
+    version: int = Field(ge=1)
+    state: str = Field(min_length=1, max_length=64)
+    rationale: str = Field(default="", max_length=20_000)
+    tasks: list[dict[str, Any]] = Field(default_factory=list)
+    task_ids: list[str] = Field(default_factory=list)
+    created_by: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    confirmed_by: str = ""
+    confirmed_at: str = ""
+    message: str = ""
+    inputs: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("plan_id", "plan_hash", "state")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _strict_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("version must be an integer")
+        return value
+
+    @field_validator("task_ids", mode="before")
+    @classmethod
+    def _clean_task_ids(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, str) and item.strip()]
+
+
+class TaskRefPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str = Field(min_length=1, max_length=128)
+    state: str = ""
+    plan_id: str = ""
+
+    @field_validator("task_id")
+    @classmethod
+    def _task_id_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("task_id must not be blank")
+        return value
+
+    @field_validator("plan_id", mode="before")
+    @classmethod
+    def _plan_id_text(cls, value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+
+def validate_plan_card(
+    value: Mapping[str, Any], *, can_confirm: bool
+) -> dict[str, Any] | None:
+    try:
+        data = PlanCardPayload.model_validate(dict(value))
+    except ValidationError:
+        return None
+    payload = data.model_dump(mode="json")
+    payload["short_hash"] = data.plan_hash[:12]
+    payload["can_confirm"] = can_confirm
+    return payload
+
+
+def validate_task_ref(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        data = TaskRefPayload.model_validate(dict(value))
+    except ValidationError:
+        return None
+    payload: dict[str, Any] = {"task_id": data.task_id, "state": data.state}
+    if data.plan_id:
+        payload["plan_id"] = data.plan_id
+    return payload
+
+
 def extract_bacmap_cards(
     tool_name: str, result_text: str, *, can_confirm: bool
 ) -> list[CustomEvent]:
     """从工具结果中识别 bacmap 计划/任务对象并生成原生卡片事件。
 
+    仅信任已知 bacmap 计划/任务工具且按严格字段模型白名单解析；
     永不因畸形或非 JSON 输出抛错——无法识别时返回空列表。
     """
-    del tool_name  # 识别以载荷结构为准，工具名仅作将来启发式
+    if tool_name not in _BACMAP_CARD_TOOLS:
+        return []
     try:
         data = _extract_json_object(result_text)
     except Exception:  # 防御：提取逻辑任何异常都不应炸掉对话流
@@ -86,43 +193,24 @@ def extract_bacmap_cards(
     if not data:
         return []
 
-    events: list[CustomEvent] = []
-    if (
-        isinstance(data.get("plan_id"), str)
-        and isinstance(data.get("plan_hash"), str)
-        and "version" in data
-        and "state" in data
-    ):
-        value = dict(data)
-        value["short_hash"] = str(data["plan_hash"])[:12]
-        value["can_confirm"] = can_confirm
-        events.append(CustomEvent(name="bacmap.plan_card", value=value))
-        task_ids = data.get("task_ids")
-        if isinstance(task_ids, list):
-            for tid in task_ids:
-                if isinstance(tid, str) and tid:
-                    events.append(
-                        CustomEvent(
-                            name="bacmap.task_ref",
-                            value={
-                                "task_id": tid,
-                                "plan_id": data["plan_id"],
-                            },
-                        )
-                    )
+    plan = validate_plan_card(data, can_confirm=can_confirm)
+    if plan is not None:
+        events: list[CustomEvent] = [
+            CustomEvent(name="bacmap.plan_card", value=plan)
+        ]
+        for tid in plan["task_ids"]:
+            events.append(
+                CustomEvent(
+                    name="bacmap.task_ref",
+                    value={"task_id": tid, "plan_id": plan["plan_id"]},
+                )
+            )
         return events
 
-    if isinstance(data.get("task_id"), str) and data.get("task_id"):
-        events.append(
-            CustomEvent(
-                name="bacmap.task_ref",
-                value={
-                    "task_id": data["task_id"],
-                    "state": str(data.get("state", "") or ""),
-                },
-            )
-        )
-    return events
+    ref = validate_task_ref(data)
+    if ref is not None:
+        return [CustomEvent(name="bacmap.task_ref", value=ref)]
+    return []
 
 
 def format_prompt_with_context(ctx: ChatRunContext) -> str:
@@ -182,6 +270,22 @@ def build_external_backend(cfg: ExternalAgentConfig, home: Path) -> ChatBackend:
     from bacmap.agent.chat.acp import AcpStdioBackend
 
     return AcpStdioBackend(cfg, home)
+
+
+async def shutdown_chat_runtime(interpreter: Any = None) -> None:
+    """Production shutdown hook: stop auto-interpret and reap pooled subprocesses.
+
+    Must be awaited on the Web app's event loop (the loop that created the
+    subprocess transports); the FastAPI app should call this from its shutdown
+    lifespan / shutdown handler.
+    """
+    if interpreter is not None:
+        interpreter.stop()
+    from bacmap.agent.chat.acp import reap_acp_pool
+    from bacmap.agent.chat.pi_rpc import reap_pi_pool
+
+    await reap_acp_pool()
+    await reap_pi_pool()
 
 
 async def aclose_external_session(session_id: str) -> None:

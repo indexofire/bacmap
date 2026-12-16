@@ -14,6 +14,7 @@ LLM 不可用时抛 ``LlmUnavailableError``，由接口层给出可操作的配�
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -99,6 +100,9 @@ def build_prompt(
         if constraints.allow_checkpoints
         else "不要设置 checkpoints。"
     )
+    species_rule = (
+        f"- 物种范围：{constraints.species}。\n" if constraints.species else ""
+    )
     repair_section = ""
     if repair:
         repair_section = (
@@ -116,7 +120,7 @@ def build_prompt(
 
 约束：
 - 数据级别上限：D{constraints.max_data_class}（不得越界）。
-- 执行模式：线性（execution.mode="linear"）；不允许嵌套 DAG。
+{species_rule}- 执行模式：线性（execution.mode="linear"）；不允许嵌套 DAG。
 - {checkpoint_rule}
 - 节点 op 必须精确等于下面目录中的 ref，禁止发明算子。
 - inputs 用 "<节点id>.<端口名>"；每个输入端口都必须连线。
@@ -190,10 +194,8 @@ def propose_dag(
     )
 
 
-def recent_run_summaries(home: Any, limit: int = 10) -> list[dict[str, Any]]:
+def recent_run_summaries(home: Path | str, limit: int = 10) -> list[dict[str, Any]]:
     """最近 run 摘要（只含 run_id/菌株数/时间，D2 元数据）。"""
-    from pathlib import Path
-
     from bacmap.store import runs as runs_store
 
     db = Path(home) / "runs.sqlite"

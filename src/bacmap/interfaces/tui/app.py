@@ -18,6 +18,7 @@ import contextlib
 from typing import Any, ClassVar
 
 from rich.markup import escape as _esc
+from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -229,7 +230,10 @@ class BacmapTUI(App[None]):
         table.clear()
         for t in tasks:
             table.add_row(
-                t["task_id"][:10], t["state"], t.get("current_step") or "", key=t["task_id"]
+                Text(str(t["task_id"])[:10]),
+                Text(str(t["state"])),
+                Text(str(t.get("current_step") or "")),
+                key=str(t["task_id"]),
             )
         self._restore_selection(table, prev)
         self._announce_task_failures(tasks)
@@ -250,9 +254,12 @@ class BacmapTUI(App[None]):
             prev = self._task_states.get(tid)
             if state in ("failed", "cancelled") and prev != state:
                 msg = (t.get("message") or "").strip()
-                detail = f"：{msg[:300]}" if msg else ""
+                detail = f"：{_esc(msg[:300])}" if msg else ""
                 step = t.get("current_step") or "-"
-                self._logline(f"[#f85149]任务 {tid[:10]} {state}（{step}）{detail}[/]")
+                self._logline(
+                    f"[#f85149]任务 {_esc(str(tid[:10]))} {_esc(state)}"
+                    f"（{_esc(str(step))}）{detail}[/]"
+                )
             self._task_states[tid] = state
 
     def _render_samples(self, rows: list[dict[str, Any]]) -> None:
@@ -260,7 +267,12 @@ class BacmapTUI(App[None]):
         prev = self._selected_key(table)
         table.clear()
         for r in rows:
-            table.add_row(r["sample_id"], r["verdict"], str(r["st"]), key=r["sample_id"])
+            table.add_row(
+                Text(str(r["sample_id"])),
+                Text(str(r["verdict"])),
+                Text(str(r["st"])),
+                key=r["sample_id"],
+            )
         self._restore_selection(table, prev)
 
     @staticmethod
@@ -387,14 +399,21 @@ class BacmapTUI(App[None]):
         from bacmap.tasks.spec import Approval, TaskId
 
         try:
+            raw_id = pending["task_id"]
+            try:
+                resolved = self.engine.resolve_task_id(raw_id)
+                task_id = TaskId(str(resolved))
+            except KeyError:
+                # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
+                task_id = TaskId(raw_id)
             approval = Approval(
                 approver=pending["signature"],
                 decision="approve",
                 signature=pending["signature"],
                 at=datetime.now(UTC),
             )
-            self.engine.approve(TaskId(pending["task_id"]), approval)
-            msg = f"[green]已签批 {_esc(pending['task_id'][:10])}[/green]"
+            self.engine.approve(task_id, approval)
+            msg = f"[green]已签批 {_esc(str(task_id)[:10])}[/green]"
         except (KeyError, ValueError) as exc:
             msg = f"[#f85149]签批失败：{_esc(str(exc))}[/]"
         self.call_from_thread(self._logline, msg)
@@ -478,26 +497,19 @@ class BacmapTUI(App[None]):
 
     @work(thread=True, exclusive=False)
     def _result_worker(self, sample: str) -> None:
-        import json
-        from pathlib import Path
+        from bacmap.interfaces.views import report_path, sample_detail
 
-        from bacmap.interfaces.views import report_path, sample_digest
-
-        sj = Path(self.engine.home) / "results" / sample / "report" / f"{sample}_summary.json"
-        if not sj.is_file():
+        detail = sample_detail(self.engine.home, sample)
+        if detail is None:
             self.call_from_thread(
                 self._logline, f"[#f85149]样本 {_esc(sample)} 无结果（未完成或不存在）[/]"
             )
             return
-        try:
-            summary = json.loads(sj.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            self.call_from_thread(
-                self._logline, f"[#f85149]读取失败 {_esc(sample)}：{_esc(str(exc))}[/]"
-            )
-            return
-        d = sample_digest(summary)
-        vpa = summary.get("steps", {}).get("vpa_virulence", {}) or {}
+        summary = detail["summary"]
+        d = detail["digest"]
+        steps = summary.get("steps") if isinstance(summary.get("steps"), dict) else {}
+        vpa_raw = steps.get("vpa_virulence", {}) if isinstance(steps, dict) else {}
+        vpa = vpa_raw if isinstance(vpa_raw, dict) else {}
         marks = (
             "  |  VPA 标记: "
             + "".join(k + ("⁺" if vpa.get(k) else "⁻") for k in ("tlh", "tdh", "trh"))
@@ -509,8 +521,8 @@ class BacmapTUI(App[None]):
         lines = [
             f"[b #79c0ff]结果 · {_esc(str(d['sample_id']))}[/]",
             f"  物种: {_esc(str(d['verdict']))}   MLST: {_esc(str(d['st']))}{sero}",
-            f"  耐药(CARD {d['n_card']}): {_esc(amr)}",
-            f"  毒力: vfdb {d['n_vfdb']}  |  质粒: {d['n_plasmid']}{marks}",
+            f"  耐药(面板 {d.get('n_amr') or d['n_card']}): {_esc(amr)}",
+            f"  毒力: {d.get('n_virulence') or d['n_vfdb']}  |  质粒: {d['n_plasmid']}{marks}",
             f"  报告: [underline]{_esc(str(report_path(self.engine, sample)))}[/underline]",
         ]
         self.call_from_thread(self._logline, "\n".join(lines))

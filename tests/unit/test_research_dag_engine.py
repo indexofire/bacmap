@@ -389,6 +389,16 @@ def test_linear_order_is_stable_for_independent_nodes() -> None:
     assert [n.id for n in dag.linear_order()] == ["b", "a"]
 
 
+def test_dag_external_state_reads_are_dbos_steps() -> None:
+    # DBOS replay determinism: external-state decisions must be memoized steps.
+    for fn in (
+        dag_engine._step_dag_completed,
+        dag_engine._step_dag_stopped,
+        dag_engine._step_dag_code_approval,
+    ):
+        assert hasattr(fn, "__wrapped__")
+
+
 def test_dagstore_module_has_no_tasks_import() -> None:
     """research 层不得依赖 tasks（ADR-02 契约的模块级兜底断言）。"""
     source = Path(dagstore.__file__).read_text(encoding="utf-8")

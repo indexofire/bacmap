@@ -1,4 +1,4 @@
-import { ApiError, csrfToken } from '../api'
+import { ApiError, csrfToken, handleUnauthorized, parseApiError, readResponseBody } from '../api'
 import { appUrl } from './format'
 import type { AgUiEvent, ChatPageContext } from '../types'
 
@@ -35,21 +35,12 @@ export async function streamChatRun(opts: {
     },
   )
   if (response.status === 401) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search)
-    window.location.assign(appUrl(`/console/login?next=${next}`))
+    handleUnauthorized()
     throw new ApiError(401, 'unauthorized', '需要登录')
   }
   if (!response.ok) {
-    let message = response.statusText
-    let code = 'http_error'
-    try {
-      const record = (await response.json()) as Record<string, unknown>
-      code = String(record.code ?? 'http_error')
-      message = String(record.error ?? record.detail ?? message)
-    } catch {
-      // 非 JSON 错误体：保留 statusText。
-    }
-    throw new ApiError(response.status, code, message)
+    const body = await readResponseBody(response)
+    throw parseApiError(response.status, response.statusText, body)
   }
   if (!response.body) {
     throw new ApiError(response.status, 'http_error', '响应不含流式正文')

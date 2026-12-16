@@ -8,19 +8,92 @@ from __future__ import annotations
 
 import math
 from html import escape
+from typing import Any
 
 from bacmap.research.figures import FigureSpec, build_association_spec
-from bacmap.research.models import AnalysisSession, StatResult
+from bacmap.research.models import AnalysisSession, AssociationResult, StatResult
+
+# 关联条形图的布局契约：renderer（SVG）与 figure_template（沙箱 matplotlib 模板）
+# 共用同一组行键、标签和配色，模板在生成时注入这两个常量而不是另抄一份。
+ASSOCIATION_ROWS: tuple[tuple[str, str], ...] = (
+    ("gene_pos_resistant", "gene+ / resistant"),
+    ("gene_pos_susceptible", "gene+ / susceptible"),
+    ("gene_neg_resistant", "gene- / resistant"),
+    ("gene_neg_susceptible", "gene- / susceptible"),
+)
+ASSOCIATION_PALETTE: tuple[str, ...] = ("#c44e52", "#dd8452", "#4c72b0", "#55a868")
 
 
-def _fmt(value: float | None, digits: int = 3) -> str:
-    return "NA" if value is None else f"{value:.{digits}g}"
+def format_stat_value(
+    value: float | None, *, digits: int = 2, missing: str = "NA"
+) -> str:
+    """Canonical report/manuscript number formatting (fixed decimals)."""
+    if value is None:
+        return missing
+    return f"{value:.{digits}f}"
+
+
+def format_p_value(value: float | None, *, missing: str = "NA") -> str:
+    if value is None:
+        return missing
+    return "<0.001" if value < 0.001 else f"{value:.3f}"
+
+
+def _fmt(value: float | None, digits: int = 2) -> str:
+    return format_stat_value(value, digits=digits, missing="NA")
 
 
 def _fmt_p(value: float | None) -> str:
-    if value is None:
-        return "NA"
-    return "<0.001" if value < 0.001 else f"{value:.3f}"
+    return format_p_value(value, missing="NA")
+
+
+def verdict_zh(stat: StatResult) -> str:
+    if stat.odds_ratio is None or stat.p_value is None:
+        return "数据不足以估计关联（存在零单元格或有效样本不足）"
+    if stat.p_value < 0.05:
+        if stat.odds_ratio > 1:
+            return "阳性与耐药表型呈统计学显著正关联"
+        return "阳性与耐药表型呈统计学显著负关联"
+    return "未发现统计学显著关联"
+
+
+def build_stat_slots(
+    *,
+    run_id: str,
+    gene: str,
+    drug: str,
+    stat: StatResult,
+    generated_at: str,
+    data_class: int = 2,
+) -> dict[str, Any]:
+    """Build the single shared numeric slot map used by every report renderer."""
+    table = dict(stat.table)
+    a = int(table.get("gene_pos_resistant", 0))
+    b = int(table.get("gene_pos_susceptible", 0))
+    c = int(table.get("gene_neg_resistant", 0))
+    d = int(table.get("gene_neg_susceptible", 0))
+    return {
+        "run_id": run_id,
+        "gene": gene,
+        "drug": drug,
+        "generated_at": generated_at,
+        "data_class": data_class,
+        "n": stat.n,
+        "a": a,
+        "b": b,
+        "c": c,
+        "d": d,
+        "gene_pos": a + b,
+        "gene_neg": c + d,
+        "resistant": a + c,
+        "susceptible": b + d,
+        "or": format_stat_value(stat.odds_ratio, missing="无法估计"),
+        "ci_low": format_stat_value(stat.ci_low, missing="无法估计"),
+        "ci_high": format_stat_value(stat.ci_high, missing="无法估计"),
+        "p": format_p_value(stat.p_value, missing="无法估计"),
+        "verdict": verdict_zh(stat),
+        "diagnostics": list(stat.diagnostics),
+    }
 
 
 def _fmt_num(value: float | None) -> str:
@@ -53,10 +126,8 @@ def _render_association_svg(spec: FigureSpec) -> str:
     data = spec.data
     table: dict[str, int] = dict(data.get("table", {}))
     rows = [
-        ("gene+ / resistant", table.get("gene_pos_resistant", 0), "#c44e52"),
-        ("gene+ / susceptible", table.get("gene_pos_susceptible", 0), "#dd8452"),
-        ("gene- / resistant", table.get("gene_neg_resistant", 0), "#4c72b0"),
-        ("gene- / susceptible", table.get("gene_neg_susceptible", 0), "#55a868"),
+        (label, table.get(key, 0), ASSOCIATION_PALETTE[index])
+        for index, (key, label) in enumerate(ASSOCIATION_ROWS)
     ]
     total = max(1, sum(v for _, v, _ in rows))
     width, left, bar_h, gap, top = 760, 210, 38, 32, 80
@@ -336,19 +407,26 @@ def render_flow_svg(spec: FigureSpec) -> str:
 
 
 def _stat_section(session: AnalysisSession, stat: StatResult) -> str:
-    table = stat.table
+    slots = build_stat_slots(
+        run_id=session.run_id,
+        gene=session.gene,
+        drug=session.test_name,
+        stat=stat,
+        generated_at=session.created_at,
+        data_class=session.data_class,
+    )
     return f"""## Statistical result
 
 | Group | Count |
 |---|---:|
-| gene+ / resistant | {table.get("gene_pos_resistant", 0)} |
-| gene+ / susceptible | {table.get("gene_pos_susceptible", 0)} |
-| gene- / resistant | {table.get("gene_neg_resistant", 0)} |
-| gene- / susceptible | {table.get("gene_neg_susceptible", 0)} |
+| gene+ / resistant | {slots["a"]} |
+| gene+ / susceptible | {slots["b"]} |
+| gene- / resistant | {slots["c"]} |
+| gene- / susceptible | {slots["d"]} |
 
-- n = {stat.n}
-- odds ratio = {_fmt(stat.odds_ratio)} (95% CI {_fmt(stat.ci_low)}–{_fmt(stat.ci_high)})
-- Fisher exact p = {_fmt(stat.p_value)}
+- n = {slots["n"]}
+- odds ratio = {slots["or"]} (95% CI {slots["ci_low"]}–{slots["ci_high"]})
+- Fisher exact p = {slots["p"]}
 - diagnostics: {"; ".join(stat.diagnostics) if stat.diagnostics else "none"}
 """
 
@@ -386,40 +464,114 @@ The numbers above are reproducible from the named run and the local `gom.sqlite`
 
 
 def render_manuscript_markdown(session: AnalysisSession, stat: StatResult) -> str:
-    return f"""# Association between {escape(session.gene)} and {escape(session.test_name)}
-## in a local run
+    """Legacy session entry point: delegate to the single canonical IMRAD renderer."""
+    from bacmap.research.report_dag import render_imrad_manuscript
 
-> **TEST / UNVERIFIED** — generated by the P1 Research Workbench. Do not submit as a scientific
-> manuscript without cohort freezing, lineage-aware statistics, sensitivity analysis and human
-> review.
+    rendered = render_imrad_manuscript(
+        run_id=session.run_id,
+        gene=session.gene,
+        drug=session.test_name,
+        stat=stat,
+        table_artifact=f"session:{session.session_id}",
+        generated_at=session.created_at or None,
+        data_class=session.data_class,
+    )
+    return str(rendered["markdown"])
 
-## Abstract
 
-We examined whether `{escape(session.gene)}` is associated with `{escape(session.test_name)}` among
-the strains analysed in run `{escape(session.run_id)}`. This is an exploratory, descriptive
-analysis of existing local evidence.
+def _association_table(result: AssociationResult) -> str:
+    lines = [
+        "| exposure | outcome | OR (95% CI) | p | q (BH) | n |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for row in result.rows:
+        ci = (
+            f"{_fmt_num(row.ci_low)}–{_fmt_num(row.ci_high)}"
+            if row.ci_low is not None and row.ci_high is not None
+            else "NA"
+        )
+        lines.append(
+            f"| {escape(row.exposure)} | {escape(row.outcome)} | "
+            f"{_fmt_num(row.odds_ratio)} ({ci}) | {_fmt_p(row.p_value)} | "
+            f"{_fmt_p(row.q_value)} | {row.n} |"
+        )
+    if not result.rows:
+        lines.append("| — | — | — | — | — | 0 |")
+    return "\n".join(lines)
 
-## Methods
 
-Gene presence was taken from the local AMR index (`strain_amr_genes`); phenotype was taken from
-local lab results for the named test. Strains without a usable interpretation were excluded.
-A two-sided Fisher exact test and a Woolf odds-ratio confidence interval were used. A
-Haldane-Anscombe correction was applied when a 2×2 cell was zero.
+def render_generic_report_markdown(
+    session: AnalysisSession, result: AssociationResult
+) -> str:
+    scope = result.scope
+    scope_text = (
+        f"cohort `{escape(str(scope.get('cohort_id')))}`"
+        if scope.get("cohort_id")
+        else "run(s) " + ", ".join(f"`{escape(str(r))}`" for r in scope.get("run_ids", []))
+    )
+    diagnostics = "\n".join(f"- {escape(item)}" for item in result.diagnostics) or "- 无"
+    return f"""# 通用关联分析报告 — {escape(session.session_id)}
 
-## Results
+> **{escape(session.label or session.status.value)}**. 由既有本地证据确定性生成，
+> 不是可发表结论。
 
-{_stat_section(session, stat)}
+## 数据范围
 
-## Limitations
+- {scope_text}
+- 成员数：{scope.get("n_members", "—")}
+- profile：`{escape(session.profile.value)}`
+- 数据级别：D{session.data_class}
+- 会话：`{escape(session.session_id)}`
 
-- Single run; no independent cohort or external validation.
-- No lineage, population-structure, co-carriage or batch adjustment.
-- Phenotype interpretation and breakpoints are taken as recorded.
-- The result is an association, not evidence of causality or mechanism.
-- The manuscript is a draft and may not be used for publication without review.
+## 结果
 
-## Data and code availability
+{_association_table(result)}
 
-The analysis is reproducible from run `{escape(session.run_id)}` and the local bacmap research
-session `{escape(session.session_id)}`.
+## 诊断
+
+{diagnostics}
+
+## 解释边界
+
+本报告只描述暴露变量与药敏表型之间的关联；不建立因果、机制或传播结论。
+多重比较使用 Benjamini–Hochberg FDR（q 值）；未校正的 p 值仅作参考。
+"""
+
+
+def render_generic_manuscript_markdown(
+    session: AnalysisSession, result: AssociationResult
+) -> str:
+    scope = result.scope
+    scope_text = (
+        f"cohort `{scope.get('cohort_id')}`"
+        if scope.get("cohort_id")
+        else "、".join(str(r) for r in scope.get("run_ids", []))
+    )
+    return f"""# 暴露变量与药敏表型的关联分析（研究草案）
+
+> **REVIEW REQUIRED / 非发表稿** — 由 Research Workbench 的通用关联分析生成。
+> 正式发表前需要队列冻结、混杂控制、敏感性分析与人工评审。
+
+## 摘要
+
+本研究在 {escape(scope_text)} 的数据范围内，评估 {len(result.rows)} 组
+暴露变量—表型关联。结果以 2×2 表、Fisher 精确检验、Woolf OR 置信区间和
+Benjamini–Hochberg q 值呈现。该分析为观察性、探索性分析，不推断因果。
+
+## 方法
+
+数据来自本地 GOM 基因索引、菌株索引、湿实验元数据与药敏化验结果；缺少暴露或
+表型解释的菌株被排除。零格使用 Haldane–Anscombe 0.5 校正。多重比较采用
+Benjamini–Hochberg FDR。
+
+## 结果
+
+{_association_table(result)}
+
+## 限制
+
+- 未做克隆群/谱系校正；
+- 未做混杂变量调整；
+- 关联不等于因果；
+- 需要在独立队列或前瞻性数据中验证。
 """

@@ -50,7 +50,8 @@ Demo 页底部的 Phylo/MST 会跳到 `/static/gvixb/demo/preview.html`（与上
 - 解析组装 FASTA、CARD/VFDB TSV、Bakta GFF3、eggNOG TSV、树汇总和 gmlst MST；
 - 提供 `/api/v1/gvixb/...`；
 - 从 `/static/gvixb/` 提供 gvixb 静态资源；
-- Web 认证与 CSP / 安全响应头。
+- Web 认证与 CSP / 安全响应头。accounts 模式下 `/gvixb/...` HTML 页面与
+  `/api/v1/gvixb/...` 接口均要求 `data.read_all`，普通 `user` 账号被拒绝。
 
 gvixb 不直接访问 `results/`、SQLite 数据库或 bacmap 配置。
 

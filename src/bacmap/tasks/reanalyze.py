@@ -23,17 +23,44 @@ class ReanalyzeError(ValueError):
 
 
 def _task_state(home: Path, task_id: str) -> str | None:
+    """读取任务行状态；库缺失/不可读抛 ReanalyzeError（不再当成“未知但可接受”）。
+
+    返回 None 仅表示任务行不存在（无法证明成功 → 调用方按不满足 succeeded 跳过）。
+    """
     db = home / "tasks.sqlite"
     if not db.is_file():
-        return None
+        raise ReanalyzeError(
+            "task state database (tasks.sqlite) is missing; cannot verify base run state"
+        )
     try:
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as exc:
+        raise ReanalyzeError(
+            f"cannot read task state for base run {task_id}: {exc}"
+        ) from exc
     return str(row[0]) if row else None
+
+
+def _iter_run_candidates(
+    db: Path, wanted: set[str]
+) -> list[dict[str, Any]]:
+    """按最近优先分页遍历全部 run，返回包含全部样本的候选（不受 500 截断）。"""
+    candidates: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        page = runs_store.list_runs(db, limit=500, offset=offset)
+        if not page:
+            break
+        for row in page:
+            if wanted.issubset(set(row["strain_ids"])):
+                candidates.append(row)
+        if len(page) < 500:
+            break
+        offset += len(page)
+    return candidates
 
 
 def resolve_base_run(home: Path, samples: list[str], base_run_id: str = "") -> dict[str, Any]:
@@ -48,16 +75,12 @@ def resolve_base_run(home: Path, samples: list[str], base_run_id: str = "") -> d
             raise ReanalyzeError("base run does not contain all requested samples")
         candidates = [run.model_dump(mode="json")]
     else:
-        candidates = [
-            row for row in runs_store.list_runs(db, limit=100_000)
-            if wanted.issubset(set(row["strain_ids"]))
-        ]
+        candidates = _iter_run_candidates(db, wanted)
     for row in candidates:
         task_id = str(row.get("task_id") or "")
         if not task_id:
             continue
-        state = _task_state(home, task_id)
-        if state not in (None, "succeeded", "awaiting_approval"):
+        if _task_state(home, task_id) != "succeeded":
             continue
         directory = run_results_dir(home, task_id)
         if not directory.is_dir():

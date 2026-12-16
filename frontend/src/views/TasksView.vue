@@ -113,12 +113,7 @@ const { sort, order, changeSort } = useTableSort<SortKey>(
 )
 
 const ordered = computed(() =>
-  sortRows(
-    filtered.value as unknown as Record<string, unknown>[],
-    sort.value,
-    order.value,
-    'task_id',
-  ) as unknown as TaskRow[],
+  sortRows(filtered.value, sort.value, order.value, 'task_id'),
 )
 
 const paged = computed(() => ordered.value.slice(offset.value, offset.value + limit.value))

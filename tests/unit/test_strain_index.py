@@ -372,3 +372,17 @@ def test_explicit_counts_not_overwritten(idx):
     assert row["n_card"] == 7
     assert row["n_vfdb"] == 3
     assert row["n_plasmid"] == 4
+
+
+def test_extract_amr_includes_all_panels_and_dedupes_legacy_keys():
+    hit = {"GENE": "blaCTX-M-15", "%COVERAGE": 100, "%IDENTITY": 99}
+    genes = _extract_genotype(
+        {
+            "amr": {
+                "databases": {"card": [hit], "resfinder": [hit]},
+                "abricate_card": [hit],
+            }
+        }
+    )["amr_genes"]
+    assert len(genes) == 2
+    assert {row["database"] for row in genes} == {"card", "resfinder"}

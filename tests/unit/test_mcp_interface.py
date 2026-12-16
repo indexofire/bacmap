@@ -35,6 +35,11 @@ WRITE_TOOLS = {
     "bio_align",
     "bio_samtools",
     "bio_variant",
+    "bio_seq_ops",
+    "bio_fastq_qc",
+    "bio_seq_convert",
+    "bio_blast",
+    "bio_verify_result",
 }
 
 
@@ -496,6 +501,25 @@ class TestTaskControlTools:
         )
         out = _call(server, "bacmap_task_cancel", {"task_id": done.task_ids[0]})
         assert out["state"] == "cancelled"
+
+    def test_task_notifications_are_owner_filtered(self, engine):
+        from bacmap.tasks import notifications
+        from bacmap.tasks.spec import TaskType
+
+        foreign = engine.submit(TaskType.ANALYZE, {"samples": ["S1"]}, "cli:someone")
+        notifications.append(engine.home, str(foreign), "step", step="foreign-step")
+        server = build_server(engine, TRUSTED)
+        denied = _call(
+            server, "bacmap_task_notifications", {"task_id": str(foreign), "after": 0}
+        )
+        assert denied["code"] == "forbidden"
+        own_tid = _call(
+            server, "bacmap_submit_task", {"task_type": "analyze", "samples": ["S1"]}
+        )["task_id"]
+        notifications.append(engine.home, own_tid, "step", step="own-step")
+        out = _call(server, "bacmap_task_notifications", {"after": 0})
+        assert out["notifications"]
+        assert {item["task_id"] for item in out["notifications"]} == {own_tid}
 
     def test_cloud_status_withholds_message(self, engine):
         from bacmap.tasks.spec import TaskState, TaskType

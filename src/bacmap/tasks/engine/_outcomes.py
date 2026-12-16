@@ -122,11 +122,23 @@ def _map_workflow_outcome(
         return None
     if ws == "SUCCESS":
         status_val = str(result.get("status", "SUCCEEDED"))
-        state = {
+        mapping = {
+            "SUCCESS": TaskState.SUCCEEDED,
+            "SUCCEEDED": TaskState.SUCCEEDED,
             "AWAITING_APPROVAL": TaskState.AWAITING_APPROVAL,
             "PAUSED": TaskState.PAUSED,
             "FAILED": TaskState.FAILED,
-        }.get(status_val, TaskState.SUCCEEDED)
+            "CANCELLED": TaskState.CANCELLED,
+        }
+        if status_val not in mapping:
+            # 未知状态 fail-closed：绝不默认当成成功（此前拼写错误/新增状态被
+            # 静默记为 SUCCEEDED）。
+            detail = str(result.get("message") or "")
+            message = f"unknown workflow status: {status_val}"
+            if detail:
+                message = f"{message}: {detail}"
+            return TaskState.FAILED, message
+        state = mapping[status_val]
         message = str(result.get("message") or "") or json.dumps(
             result.get("gates", {}), ensure_ascii=False
         )

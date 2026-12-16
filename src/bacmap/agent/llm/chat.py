@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -64,7 +63,13 @@ from bacmap.agent.chat.agui import (
 )
 from bacmap.agent.chat.config import BuiltinChatConfig
 from bacmap.agent.chat.types import ChatRunContext
-from bacmap.agent.llm.endpoints import LlmConfig, LlmEndpoint
+from bacmap.agent.llm.concurrency import endpoint_limiter
+from bacmap.agent.llm.endpoints import (
+    LlmConfig,
+    LlmEndpoint,
+    resolve_effective_ceiling,
+)
+from bacmap.agent.llm.gateway import _model_settings
 from bacmap.tasks.params import PlannableTask
 from bacmap.tools.spec import DataClass, Effect
 
@@ -74,18 +79,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _TOOL_RESULT_WIRE_LIMIT = 16_000
-_ENDPOINT_SEMS: dict[tuple[str, int, Any], asyncio.Semaphore] = {}
-
-
-def _endpoint_semaphore(endpoint: LlmEndpoint) -> asyncio.Semaphore:
-    """每端点并发信号量；键含当前事件循环，避免跨循环测试共享陈旧绑定。"""
-    loop = asyncio.get_running_loop()
-    key = (endpoint.name, max(endpoint.max_concurrency, 1), loop)
-    sem = _ENDPOINT_SEMS.get(key)
-    if sem is None:
-        sem = asyncio.Semaphore(max(endpoint.max_concurrency, 1))
-        _ENDPOINT_SEMS[key] = sem
-    return sem
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -95,6 +88,15 @@ def _safe_error(exc: BaseException) -> str:
 
 def _dump(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
+
+
+def _actor_role_def(role: str) -> Any:
+    """Return the role.yaml policy when the actor role names an internal role."""
+    from bacmap.agent import roledef
+
+    if not role or role not in roledef.list_roles():
+        return None
+    return roledef.load_role_def(role)
 
 
 class _TaskTooling:
@@ -281,6 +283,14 @@ class _PlanTooling:
         return rec
 
     def _check_user_tasks(self, tasks: list[Any]) -> str | None:
+        role_def = _actor_role_def(self._actor.role)
+        if role_def is not None:
+            for t in tasks:
+                task_type = str(getattr(t, "task_type", ""))
+                try:
+                    role_def.ensure_task_type_allowed(task_type)
+                except PermissionError as exc:
+                    return _dump({"error": str(exc)})
         if self._actor.can_confirm_plans:
             return None
         for t in tasks:
@@ -293,7 +303,7 @@ class _PlanTooling:
                 )
         return None
 
-    def _run_guarded(self, action: str, fn: Any) -> str:
+    def _run_guarded(self, fn: Any) -> str:
         from bacmap.application.errors import ApplicationError
 
         try:
@@ -316,7 +326,7 @@ class _PlanTooling:
             rec = self._service.create(tasks, rationale, self._actor.username)
             return self._maybe_auto_confirm(rec)
 
-        return self._run_guarded("create", _do)
+        return self._run_guarded(_do)
 
     def revise_plan(self, plan_id: str, tasks: list[PlannableTask], rationale: str = "") -> str:
         """修订未确认/已拒绝的计划（产生新版本，旧版本作废）。"""
@@ -336,7 +346,7 @@ class _PlanTooling:
             rec = self._service.revise(plan_id, tasks, rationale, self._actor.username)
             return self._maybe_auto_confirm(rec)
 
-        return self._run_guarded("revise", _do)
+        return self._run_guarded(_do)
 
     def get_plan(self, plan_id: str, version: int | None = None) -> str:
         """查询计划状态；确认后返回 task_ids 供 bacmap_task_status 跟踪。"""
@@ -372,6 +382,9 @@ class _GaxisChatTooling:
         ceiling: DataClass,
         side: list[AgUiEvent],
         attachments: list[Any] | None = None,
+        *,
+        session_id: str = "",
+        allow_arbitrary_paths: bool = False,
     ) -> None:
         self._home = Path(home)
         self._engine = engine
@@ -379,8 +392,8 @@ class _GaxisChatTooling:
         self._ceiling = ceiling
         self._side = side
         self._attachments = {str(item.attachment_id): item for item in (attachments or [])}
-        self._allow_arbitrary_paths = False
-        self._session = ""
+        self._allow_arbitrary_paths = allow_arbitrary_paths
+        self._session = session_id
         self._upstream: Any | None = None
 
     def _build(self) -> Any:
@@ -399,6 +412,19 @@ class _GaxisChatTooling:
         self._upstream = build_upstream(profile)
         return self._upstream
 
+    def _resolve_file_arg(self, key: str, raw: str) -> str:
+        if raw.startswith("attachment:"):
+            attachment = self._attachments.get(raw.removeprefix("attachment:"))
+            if attachment is None:
+                raise ValueError(f"unknown attachment: {raw}")
+            return attachment.path
+        if not self._allow_arbitrary_paths:
+            raise ValueError(f"{key} must be attachment:<id> in chat")
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ValueError(f"{key} must be an absolute path")
+        return str(path)
+
     def _resolve_paths(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Only uploaded attachments may be used as gaxis table paths in chat."""
         resolved = dict(arguments)
@@ -406,17 +432,7 @@ class _GaxisChatTooling:
             raw = resolved.get(key)
             if not isinstance(raw, str) or not raw:
                 continue
-            if raw.startswith("attachment:"):
-                attachment = self._attachments.get(raw.removeprefix("attachment:"))
-                if attachment is None:
-                    raise ValueError(f"unknown attachment: {raw}")
-                resolved[key] = attachment.path
-                continue
-            if not self._allow_arbitrary_paths:
-                raise ValueError(f"{key} must be attachment:<id> in chat")
-            if not Path(raw).expanduser().is_absolute():
-                raise ValueError(f"{key} must be an absolute path")
-            resolved[key] = str(Path(raw).expanduser())
+            resolved[key] = self._resolve_file_arg(key, raw)
         inputs = resolved.get("inputs")
         if inputs:
             if not self._allow_arbitrary_paths:
@@ -430,6 +446,26 @@ class _GaxisChatTooling:
                 key: str(Path(value).expanduser()) for key, value in inputs.items()
             }
         return resolved
+
+    def _resolve_amr_paths(
+        self, tree_edges_path: str | None, out_dir: str | None
+    ) -> tuple[str | None, str | None]:
+        tree_edges = (
+            self._resolve_file_arg("tree_edges_path", tree_edges_path)
+            if tree_edges_path is not None
+            else None
+        )
+        resolved_out: str | None = None
+        if out_dir is not None:
+            path = Path(out_dir).expanduser()
+            if not path.is_absolute():
+                raise ValueError("out_dir must be an absolute path")
+            target = path.resolve()
+            home = self._home.resolve()
+            if target != home and home not in target.parents:
+                raise ValueError("out_dir must be inside BACMAP_HOME")
+            resolved_out = str(target)
+        return tree_edges, resolved_out
 
     def _card_from_payload(
         self,
@@ -501,15 +537,22 @@ class _GaxisChatTooling:
         ) -> str:
             if not self._run_visible(run_id):
                 return _dump({"error": "run not found"})
+            try:
+                resolved_tree, resolved_out = self._resolve_amr_paths(
+                    tree_edges_path, out_dir
+                )
+            except ValueError as exc:
+                return _dump({"error": str(exc)})
             text = await _render(
                 {
                     "run_id": run_id,
                     "min_prevalence": min_prevalence,
                     "min_support": min_support,
-                    "tree_edges_path": tree_edges_path,
+                    "tree_edges_path": resolved_tree,
                     "tree_annotation": tree_annotation,
-                    "out_dir": out_dir,
-                }
+                    "out_dir": resolved_out,
+                },
+                home=self._home,
             )
             try:
                 payload = json.loads(text)
@@ -633,18 +676,7 @@ class BuiltinChatBackend:
                 "no enabled LLM endpoint for chat purpose "
                 f"{self._chat_config.purpose!r} (or 'interpretation')"
             )
-        ceiling = self._llm_config.policy.ai_max_data_class
-        if endpoint.location == "cloud":
-            from bacmap.config import debug_allow_cloud_d4
-
-            policy = self._llm_config.policy.cloud_max_data_class
-            allow_d3 = policy == DataClass.D3 and self._llm_config.policy.cloud_allow_d3
-            cloud_cap = (
-                policy
-                if policy <= DataClass.D2 or allow_d3 or debug_allow_cloud_d4()
-                else DataClass.D2
-            )
-            ceiling = min(ceiling, cloud_cap)
+        ceiling = resolve_effective_ceiling(endpoint, self._llm_config.policy)
         return endpoint, ceiling
 
     # ---- 说明书 -----------------------------------------------------------------
@@ -691,27 +723,45 @@ class BuiltinChatBackend:
 
     # ---- 工具面 -----------------------------------------------------------------
 
-    def _registry_tools(self, ceiling: DataClass, read_all: bool) -> list[Tool]:
+    def _registry_tools(
+        self, ceiling: DataClass, read_all: bool, role: str = ""
+    ) -> list[Tool]:
         from bacmap.tools import registry
 
+        role_def = _actor_role_def(role)
         tools: list[Tool] = []
         for spec in registry.list_specs():
             if spec.effect not in (Effect.READ, Effect.COMPUTE):
                 continue
             if spec.legacy_schema is None or spec.legacy_handler is None:
                 continue
+            if role_def is not None and not role_def.allows_tool(spec.name):
+                continue
             if read_all:
                 if spec.output_data_class > ceiling:
                     continue
             elif spec.output_data_class != DataClass.D0:
                 continue
-            tools.append(self._wrap_legacy(spec.name, spec.description, spec))
+            tools.append(
+                self._wrap_legacy(
+                    spec.name,
+                    spec.description,
+                    spec,
+                    role=role if role_def is not None else "",
+                )
+            )
         return tools
 
     @staticmethod
-    def _wrap_legacy(name: str, description: str, spec: Any) -> Tool:
+    def _wrap_legacy(
+        name: str, description: str, spec: Any, *, role: str = ""
+    ) -> Tool:
         def run(**kwargs: Any) -> str:
             try:
+                if role:
+                    from bacmap.agent import roledef
+
+                    roledef.check_tool_allowed(role, name)
                 return str(spec.legacy_handler({k: v for k, v in kwargs.items() if v is not None}))
             except Exception as exc:
                 return _dump({"error": _safe_error(exc)})
@@ -740,7 +790,17 @@ class BuiltinChatBackend:
     ) -> list[Tool]:
         """Optional gaxis tools; absent without BACMAP_GAXIS_URL (behaviour unchanged)."""
         try:
-            return _GaxisChatTooling(self._home, self._engine, ctx.actor, ceiling, side).tools()
+            tooling = _GaxisChatTooling(
+                self._home,
+                self._engine,
+                ctx.actor,
+                ceiling,
+                side,
+                ctx.attachments,
+                session_id=ctx.session_id,
+                allow_arbitrary_paths=self._allow_arbitrary_paths(ctx, location),
+            )
+            return tooling.tools()
         except Exception as exc:
             logger.warning("gaxis chat tools skipped: %s", exc)
             return []
@@ -784,15 +844,31 @@ class BuiltinChatBackend:
         side: list[AgUiEvent],
         location: str = "local",
     ) -> list[Tool]:
-        tools = self._registry_tools(ceiling, ctx.actor.can_read_all)
-        tools.extend(self._gaxis_tools(ctx, ceiling, side, location))
+        role_def = _actor_role_def(ctx.actor.role)
+        tools = self._registry_tools(ceiling, ctx.actor.can_read_all, ctx.actor.role)
+        if role_def is None or any(
+            allowed.startswith("bacmap_chart_")
+            for allowed in role_def.tools
+        ):
+            tools.extend(self._gaxis_tools(ctx, ceiling, side, location))
         tools.extend(self._task_tools(ctx, ceiling, side))
         tools.extend(self._plan_tools(ctx, side))
         return tools
 
     # ---- 历史转换 -----------------------------------------------------------------
 
-    def _model_history(self, history: list[ChatMessage]) -> list[Any]:
+    def _model_history(
+        self,
+        history: list[ChatMessage],
+        *,
+        ceiling: DataClass | None = None,
+    ) -> list[Any]:
+        # 持久化的聊天历史没有逐条数据级别标注，可能含早先本地轮次的
+        # D2–D4 工具结果/用户输入。仅当当前策略允许无限制 D4 时才回放历史；
+        # 任何收紧到 D2/D1 的端点（含默认 cloud，除非 debug 双开关）都不
+        # 重放历史，避免把旧轮次内容越级发送给模型。
+        if ceiling is not None and ceiling < DataClass.D4:
+            return []
         bound = max(2, self._chat_config.max_history_messages)
         messages: list[Any] = []
         for msg in history[-bound:]:
@@ -828,14 +904,14 @@ class BuiltinChatBackend:
                 "data_class_ceiling": ceiling.name,
             }
         )
-        sem = _endpoint_semaphore(endpoint)
-        was_queued = sem.locked()
+        limiter = endpoint_limiter(endpoint)
+        was_queued = limiter.is_full()
         if was_queued:
             yield CustomEvent(
                 name="bacmap.queue_status",
                 value={"queued": True, "endpoint": endpoint.name},
             )
-        async with sem:
+        async with limiter.async_slot():
             if was_queued:
                 yield CustomEvent(
                     name="bacmap.queue_status",
@@ -847,8 +923,9 @@ class BuiltinChatBackend:
                     self._build_model(endpoint),
                     instructions=self._instructions(ctx),
                     tools=self._build_tools(ctx, ceiling, side, endpoint.location),
+                    model_settings=_model_settings(endpoint),
                 )
-                async for event in self._stream_agent(agent, ctx, side):
+                async for event in self._stream_agent(agent, ctx, side, ceiling):
                     yield event
             except Exception as exc:
                 logger.warning("chat builtin run failed: %s", exc, exc_info=True)
@@ -856,9 +933,13 @@ class BuiltinChatBackend:
                 return
 
     async def _stream_agent(
-        self, agent: Any, ctx: ChatRunContext, side: list[AgUiEvent]
+        self,
+        agent: Any,
+        ctx: ChatRunContext,
+        side: list[AgUiEvent],
+        ceiling: DataClass = DataClass.D4,
     ) -> AsyncIterator[AgUiEvent]:
-        history = self._model_history(ctx.history)
+        history = self._model_history(ctx.history, ceiling=ceiling)
         async with agent.iter(ctx.message, message_history=history) as run:
             async for node in run:
                 if isinstance(node, ModelRequestNode):
@@ -891,8 +972,12 @@ class BuiltinChatBackend:
                     yield ThinkingTextMessageContentEvent(delta=delta.content_delta)
                 elif isinstance(delta, TextPartDelta) and delta.content_delta:
                     mid = text_ids.get(event.index)
-                    if mid is not None:
-                        yield TextMessageContentEvent(messageId=mid, delta=delta.content_delta)
+                    if mid is None:
+                        # 部分实现在 delta 前不发 PartStart——懒开文本段，避免丢字。
+                        mid = new_id("cm_msg_")
+                        text_ids[event.index] = mid
+                        yield TextMessageStartEvent(messageId=mid)
+                    yield TextMessageContentEvent(messageId=mid, delta=delta.content_delta)
             elif isinstance(event, PartEndEvent):
                 part = event.part
                 if isinstance(part, ThinkingPart) and thinking_open.pop(event.index, False):

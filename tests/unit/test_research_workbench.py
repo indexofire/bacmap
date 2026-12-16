@@ -16,7 +16,7 @@ from bacmap.store import runs
 
 def _workflow_dir(home: Path) -> Path:
     wf = home / "workflows" / "bacmap"
-    (wf / "config").mkdir(parents=True)
+    (wf / "config").mkdir(parents=True, exist_ok=True)
     (wf / "config" / "config.yaml").write_text("threads: 2\niqu_tree_seed: 42\n")
     return wf
 
@@ -46,12 +46,20 @@ def _gom(home: Path, genes: dict[str, list[str]]) -> None:
                 )
 
 
-def _labs(home: Path, values: dict[str, str]) -> None:
+def _labs(home: Path, values: dict[str, str], test_name: str = "meropenem") -> None:
     from bacmap.store.lab_results import LabResultService
 
     with LabResultService(home / "data" / "bacmap.sqlite") as svc:
         for sid, interp in values.items():
-            svc.add(sid, "mic", "meropenem", "0.25", interpretation=interp)
+            svc.add(sid, "mic", test_name, "0.25", interpretation=interp)
+
+
+def _metadata(home: Path, values: dict[str, str], field: str) -> None:
+    from bacmap.store.strain_metadata import StrainMetadataService
+
+    with StrainMetadataService(home / "data" / "bacmap.sqlite") as svc:
+        for sid, value in values.items():
+            svc.upsert(sid, {field: value})
 
 
 @pytest.fixture
@@ -162,6 +170,87 @@ class TestService:
         assert "figure" in cap.artifacts
 
 
+class TestGenericAssociation:
+    def test_multiple_exposures_and_outcomes(self, home: Path):
+        _labs(home, {s: ("R" if i % 2 == 0 else "S") for i, s in enumerate([f"S{i}" for i in range(16)])}, "ciprofloxacin")
+        _metadata(home, {f"S{i}": ("clinical" if i < 8 else "food") for i in range(16)}, "sample_source")
+        view = ResearchService(home).create_session(
+            CreateSessionRequest(
+                analysis_type="association",
+                study_id="",
+                spec={
+                    "run_id": "run-1",
+                    "exposures": [
+                        "blaKPC-33",
+                        {"kind": "metadata", "name": "sample_source", "value": "clinical"},
+                    ],
+                    "outcomes": ["meropenem", "ciprofloxacin"],
+                    "multiple_testing": "bh",
+                },
+            ),
+            profile=ResearchProfile.RESEARCH,
+        )
+        assert view.session.analysis_type == "association"
+        assert view.result is not None
+        assert len(view.result.rows) == 4
+        assert all(row.q_value is not None for row in view.result.rows)
+        assert {row.outcome for row in view.result.rows} == {"meropenem", "ciprofloxacin"}
+        assert {row.exposure_kind for row in view.result.rows} == {"gene", "metadata"}
+        assert view.stat is None
+        assert {a.kind.value for a in view.artifacts} == {"report", "manuscript"}
+
+    def test_cohort_scope_is_multi_run(self, home: Path):
+        from bacmap.research.service import ResearchObjectService
+
+        _run(home, ["T1", "T2"], run_id="run-2")
+        _gom(home, {"T1": ["blaKPC-33"], "T2": []})
+        _labs(home, {"T1": "R", "T2": "S"})
+        objects = ResearchObjectService(home)
+        study = objects.create_study("cross-run", "VPA", 2, "tester")
+        cohort = objects.create_cohort(
+            study.study_id,
+            [
+                {"isolate_id": "S0", "dataset_id": "S0", "run_id": "run-1"},
+                {"isolate_id": "T1", "dataset_id": "T1", "run_id": "run-2"},
+                {"isolate_id": "T2", "dataset_id": "T2", "run_id": "run-2"},
+            ],
+            {},
+            "multi",
+            "tester",
+        )
+        objects.freeze_cohort(cohort.cohort_id, "tester")
+        view = ResearchService(home).create_session(
+            CreateSessionRequest(
+                analysis_type="association",
+                study_id=study.study_id,
+                cohort_id=cohort.cohort_id,
+                spec={
+                    "cohort_id": cohort.cohort_id,
+                    "exposures": ["blaKPC-33"],
+                    "outcomes": ["meropenem"],
+                },
+            )
+        )
+        assert view.result is not None
+        assert view.result.scope["n_members"] == 3
+        assert set(view.result.scope["run_ids"]) == {"run-1", "run-2"}
+        assert view.result.rows[0].n == 3
+        assert view.session.run_ids == ["run-1", "run-2"]
+
+    def test_non_gene_exposure_requires_value(self, home: Path):
+        with pytest.raises(ResearchError, match="needs a value"):
+            ResearchService(home).create_session(
+                CreateSessionRequest(
+                    analysis_type="association",
+                    spec={
+                        "run_id": "run-1",
+                        "exposures": [{"kind": "serotype", "name": "serotype"}],
+                        "outcomes": ["meropenem"],
+                    },
+                )
+            )
+
+
 class TestAPI:
     @pytest.fixture
     def engine(self, home: Path, monkeypatch):
@@ -202,6 +291,34 @@ class TestAPI:
         assert fig.status_code == 200 and fig.text.startswith("<svg")
         report = client.get(f"/api/v1/research/sessions/{sid}/report.md")
         assert report.status_code == 200 and "TEST/UNVERIFIED" in report.text
+
+    def test_generic_session_roundtrip(self, engine):
+        from fastapi.testclient import TestClient
+
+        from bacmap.interfaces.web import create_app
+
+        client = TestClient(create_app(engine))
+        created = client.post(
+            "/api/v1/research/sessions",
+            json={
+                "analysis_type": "association",
+                "spec": {
+                    "run_id": "run-1",
+                    "exposures": ["blaKPC-33"],
+                    "outcomes": ["meropenem"],
+                },
+            },
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        sid = body["session"]["session_id"]
+        assert body["session"]["analysis_type"] == "association"
+        assert body["result"]["rows"][0]["exposure"] == "blaKPC-33"
+        assert body["result"]["rows"][0]["q_value"] is not None
+        got = client.get(f"/api/v1/research/sessions/{sid}").json()
+        assert got["result"]["rows"][0]["outcome"] == "meropenem"
+        report = client.get(f"/api/v1/research/sessions/{sid}/report.md")
+        assert report.status_code == 200 and "通用关联分析报告" in report.text
 
     def test_web_page_and_create(self, engine):
         from fastapi.testclient import TestClient
@@ -267,8 +384,8 @@ class TestResearchObjects:
         cohort = svc.create_cohort(
             study.study_id,
             [
-                {"isolate_id": "I1", "dataset_id": "D1", "run_id": "R1"},
-                {"isolate_id": "I2", "dataset_id": "D2", "run_id": "R2"},
+                {"isolate_id": "I1", "dataset_id": "D1"},
+                {"isolate_id": "I2", "dataset_id": "D2"},
             ],
             rules={"min_qc": True},
             name="discovery",
@@ -347,7 +464,7 @@ class TestResearchObjectAPI:
                 "study_id": sid,
                 "name": "discovery",
                 "rules": {"qc": True},
-                "members": [{"isolate_id": "I1", "dataset_id": "D1", "run_id": "R1"}],
+                "members": [{"isolate_id": "I1", "dataset_id": "D1"}],
             },
         )
         assert cohort.status_code == 200, cohort.text
@@ -391,6 +508,48 @@ class TestResearchObjectAPI:
         ledger = c.get(f"/api/v1/research/ledger?object_type=plan&object_id={pid}")
         assert ledger.status_code == 200 and ledger.json()["items"]
 
+    def test_frozen_plan_runs_generic_association(self, engine):
+        from fastapi.testclient import TestClient
+
+        from bacmap.interfaces.web import create_app
+
+        c = TestClient(create_app(engine))
+        study = c.post(
+            "/api/v1/research/studies",
+            json={"question": "generic plan", "pathogen_scope": "VPA", "data_class": 2},
+        ).json()
+        cohort = c.post(
+            "/api/v1/research/cohorts",
+            json={
+                "study_id": study["study_id"],
+                "name": "generic",
+                "members": [
+                    {"isolate_id": "S0", "dataset_id": "S0", "run_id": "run-1"},
+                    {"isolate_id": "S1", "dataset_id": "S1", "run_id": "run-1"},
+                ],
+            },
+        ).json()
+        cid = cohort["cohort_id"]
+        c.post(f"/api/v1/research/cohorts/{cid}/freeze")
+        plan = c.post(
+            "/api/v1/research/plans",
+            json={
+                "study_id": study["study_id"],
+                "cohort_id": cid,
+                "spec": {
+                    "exposures": ["blaKPC-33"],
+                    "outcomes": ["meropenem"],
+                },
+            },
+        ).json()
+        pid = plan["plan_id"]
+        c.post(f"/api/v1/research/plans/{pid}/freeze")
+        run = c.post(f"/api/v1/research/plans/{pid}/run")
+        assert run.status_code == 200, run.text
+        body = run.json()
+        assert body["result"]["rows"][0]["exposure"] == "blaKPC-33"
+        assert body["session"]["plan_id"] == pid
+
     def test_web_forms_create_and_freeze_objects(self, engine):
         from fastapi.testclient import TestClient
 
@@ -409,7 +568,7 @@ class TestResearchObjectAPI:
             f"/research/studies/{study_id}/cohorts",
             data={
                 "name": "web",
-                "members": '[{"isolate_id":"I1","run_id":"R1"}]',
+                "members": '[{"isolate_id":"I1"}]',
                 "rules": "{}",
             },
             follow_redirects=False,
@@ -786,10 +945,13 @@ class TestFigures:
         after = ResearchService(home).get_session(view.session.session_id)
         kinds = {a.kind.value for a in after.artifacts}
         assert {"figure_custom", "figure_manifest"} <= kinds
-        manifest = json.loads(
-            (home / "research" / view.session.session_id / "figure_custom.manifest.json")
-            .read_text(encoding="utf-8")
+        manifest_files = list(
+            (home / "research" / view.session.session_id).glob(
+                "figure_custom_*.manifest.json"
+            )
         )
+        assert len(manifest_files) == 1
+        manifest = json.loads(manifest_files[0].read_text(encoding="utf-8"))
         assert manifest["schema"] == "bacmap.figure_artifact/1"
         assert manifest["renderer"] == "agent-script"
         assert manifest["recipe_id"] == "custom"

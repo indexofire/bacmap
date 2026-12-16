@@ -110,6 +110,20 @@ def _run_targets_with_retry(
     return result
 
 
+def _panel_selection(home: Path, params: dict[str, Any]) -> Any:
+    """本次运行的 panel 覆盖（None = 使用管理员默认值）。"""
+    selected = params.get("panel_databases")
+    if selected is None:
+        return None
+    from bacmap.core.analysis.database_panels import groups_from_databases
+    from bacmap.core.tool_selection import PanelSelection, load_selection
+
+    selection = load_selection(home=home)
+    return selection.model_copy(
+        update={"panels": PanelSelection(**groups_from_databases(selected))}
+    )
+
+
 def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """深合并两份部署配置（后者覆盖前者），与 Snakefile 的双 configfile 语义一致。"""
     out = dict(base)
@@ -175,22 +189,40 @@ def _cohort_targets(deployed: Path, params: dict[str, Any], run_dir: Path) -> li
     cfg = _deployed_config(deployed)
     tsv = Path(deployed) / "config" / "samples.tsv"
     species: dict[str, str] = {}
+    reads: dict[str, bool] = {}
     if tsv.is_file():
         with tsv.open(encoding="utf-8", newline="") as fh:
             for row in _csv.DictReader(fh, delimiter="\t"):
                 sid = (row.get("sample") or "").strip()
                 if sid:
                     species[sid] = (row.get("species") or "").strip()
+                    reads[sid] = bool(
+                        (row.get("R1") or "").strip() and (row.get("R2") or "").strip()
+                    )
 
     from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species
 
+    tables = get_workflow_tables()
+    codes_by_sample = {
+        str(s): resolve_species(species.get(str(s), "")) for s in samples
+    }
     # 按样本（不是按去重后的物种码）计数：同组 2 株必须算 2。
-    run_codes = [
-        code for code in (resolve_species(species.get(str(s), "")) for s in samples) if code
-    ]
+    run_codes = [code for code in codes_by_sample.values() if code]
     targets: list[str] = []
+    # SNP cohort 摘要只挂 rule all，此前从未作为显式目标传给 Snakemake → 永不产出，
+    # 而 ingestion 却在找 snp/*/snp_summary.json。按本次样本（reads 且同 SNP 组 ≥2）
+    # 追加目标；snp.smk 的分组样本由 run-scoped samples_file 限定为本次样本。
+    for group, spec in tables.snp_groups.items():
+        group_species = set(spec.get("species") or [])
+        members = [
+            str(s)
+            for s in samples
+            if reads.get(str(s)) and codes_by_sample.get(str(s)) in group_species
+        ]
+        if len(members) >= 2:
+            targets.append(str(Path(run_dir) / "snp" / group / "snp_summary.json"))
     if cfg.get("cgmlst", {}).get("run_cgmlst_cohort"):
-        for group, spec in get_workflow_tables().cgmlst_species_groups.items():
+        for group, spec in tables.cgmlst_species_groups.items():
             group_species = set(spec.get("species") or [])
             members = [code for code in run_codes if code in group_species]
             # 与 cgmlst.smk:222-235 / snp.smk 的“≥2 样本”门保持一致：单株组不构成
@@ -199,6 +231,48 @@ def _cohort_targets(deployed: Path, params: dict[str, Any], run_dir: Path) -> li
             if len(members) >= 2:
                 targets.append(str(Path(run_dir) / "cgmlst" / group / "cgmlst_summary.json"))
     return targets
+
+
+def _write_run_samples(deployed: Path, params: dict[str, Any], run_dir: Path) -> Path | None:
+    """生成本次运行专属 samples.tsv（仅含 params.samples 行）。
+
+    snp.smk / cgmlst.smk 的分组样本从 ``SAMPLES`` 派生；不限定的话，引擎请求
+    cohort 目标会把 samples.tsv 中其它批次的样本一起拖进 DAG。
+    """
+    tsv = Path(deployed) / "config" / "samples.tsv"
+    samples = [str(item) for item in (params.get("samples") or [])]
+    if not tsv.is_file() or not samples:
+        return None
+    wanted = set(samples)
+    try:
+        with tsv.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter="\t")
+            fieldnames = reader.fieldnames
+            if not fieldnames:
+                return None
+            rows = [
+                row for row in reader
+                if (row.get("sample") or "").strip() in wanted
+            ]
+    except OSError:
+        logger.warning("cannot read samples.tsv for run scoping", exc_info=True)
+        return None
+    if not rows:
+        return None
+    target = run_dir / ".bacmap_samples.tsv"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(
+                fh, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore"
+            )
+            writer.writeheader()
+            for row in rows:
+                writer.writerow(row)
+    except OSError:
+        logger.warning("cannot write run-scoped samples.tsv", exc_info=True)
+        return None
+    return target
 
 
 def _run_snakemake(params: dict[str, Any]) -> Any:
@@ -245,6 +319,18 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
 
     overrides = {"workdir": f"results/runs/{task_id}"} if task_id else {}
+    run_samples = _write_run_samples(deployed, params, run_dir)
+    if run_samples is not None:
+        overrides["samples_file"] = str(run_samples)
+    # v1.10.72：用户在提交时勾选的毒力/耐药/质粒面板 → 运行专属
+    # tool_selection.yaml（保留管理员默认的物种特异库与 gmlst 选择）。
+    selection = _panel_selection(home, params)
+    if selection is not None:
+        from bacmap.core.tool_selection import write_selection
+
+        selection_path = run_dir / "tool_selection.yaml"
+        write_selection(selection, selection_path, backup=False)
+        overrides["tool_selection"] = str(selection_path)
     # Host-aware budget (v1.10.72): fixed threads/cores are unsafe on a 30 GB
     # workstation or while the LLM/Web UI is busy.  The plan caps the
     # deployment maxima by available RAM, current load and requested profile;
@@ -406,9 +492,12 @@ def _memory_arbiter() -> Any:
 
 
 def _progress(params: dict[str, Any], step: str) -> None:
-    from bacmap.tasks.engine._progress import record_step
+    try:
+        from bacmap.tasks.engine._progress import record_step
 
-    record_step(Path(params["home"]), str(params.get("task_id", "")), step)
+        record_step(Path(params["home"]), str(params.get("task_id", "")), step)
+    except Exception:  # 进度只是展示信息：记录失败只告警，不得影响分析
+        logger.warning("progress record failed at step %s", step, exc_info=True)
 
 
 @DBOS.step()
@@ -418,9 +507,9 @@ def _step_run(params: dict[str, Any]) -> dict[str, Any]:
     时间戳在 step 内取：step 结果被 DBOS 记忆化，工作流重放时直接复用，
     不会产生新的"开始/结束"时间。
     """
-    _progress(params, "pipeline")
     started_at = datetime.now(UTC)
     try:
+        _progress(params, "pipeline")
         with _memory_arbiter().heavy_step():
             proc = _run_snakemake(params)
     except Exception as exc:  # 记录而非静默：失败以 FAILED + message 呈现，不留裸 DBOS 堆栈
@@ -498,33 +587,38 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
         return False
     state, message = mapped
     db = Path(home) / "tasks.sqlite"
-    with closing(sqlite3.connect(db)) as conn, conn:
+    if not db.is_file():
+        return False
+    from bacmap.tasks import notifications
+
+    event_log = EventLog(db)
+    # 状态迁移 + TASK_STATE 事件 + finished 通知同事务提交（崩溃可重试且不丢
+    # 事件/通知）；网络投递由后台 notifier 负责，绝不在 DBOS 步骤里同步 HTTP。
+    with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
         changed = (
             conn.execute(
-                "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
+                "UPDATE tasks SET state = ?, message = COALESCE(?, message), updated_at = ?"
                 " WHERE task_id = ? AND state = ?",
                 (state.value, message, datetime.now(UTC).isoformat(), task_id, "running"),
             ).rowcount
             > 0
         )
-    if changed:
-        EventLog(db).append(
-            EventType.TASK_STATE,
-            task_id=task_id,
-            actor="engine",
-            payload={"state": state.value, "message": message or ""},
-            data_class=DataClass.D2,
-        )
-        from bacmap.tasks import notifications
-
-        notifications.append(
-            Path(home),
-            task_id,
-            "finished",
-            state=state.value,
-            progress_pct=100,
-        )
-        notifications.deliver_task(Path(home), task_id)
+        if changed:
+            event_log.append_on(
+                conn,
+                EventType.TASK_STATE,
+                task_id=task_id,
+                actor="engine",
+                payload={"state": state.value, "message": message or ""},
+                data_class=DataClass.D2,
+            )
+            notifications.append_on(
+                conn,
+                task_id,
+                "finished",
+                state=state.value,
+                progress_pct=100,
+            )
     return changed
 
 
@@ -668,9 +762,22 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
             n_card=sum(
                 1
                 for g in genes
-                if str(g.get("database", "")).lower() in ("card", "ncbi", "amrfinderplus")
+                if str(g.get("database", "")).lower()
+                in {
+                    "card",
+                    "argannot",
+                    "bacmet2",
+                    "ncbi",
+                    "megares",
+                    "resfinder",
+                    "amrfinderplus",
+                }
             ),
-            n_vfdb=sum(1 for g in genes if str(g.get("database", "")).lower() == "vfdb"),
+            n_vfdb=sum(
+                1
+                for g in genes
+                if str(g.get("database", "")).lower() in {"vfdb", "victors"}
+            ),
             n_plasmid=len(genotype["plasmid_types"]),
             owner_user_id=identity["owner_user_id"],
         )
@@ -944,8 +1051,13 @@ def _task_state_cancelled(task_id: str, home_s: str) -> bool:
     return bool(row) and str(row[0]) in {"cancelled", "failed", "paused"}
 
 
-@DBOS.step()
 def _step_cancelled(task_id: str, home_s: str) -> bool:
+    """工作流体内实时读取任务状态（刻意不装饰为 DBOS step）。
+
+    若记忆化为 step，崩溃恢复会直接重放旧的 ``False``，用户取消/暂停在恢复后
+    失效（升级前 guard ① 的实际缺陷）。读取只依赖 tasks.sqlite 当前任务行；
+    已取消任务提前返回 CANCELLED 信封正是期望的恢复行为。
+    """
     return _task_state_cancelled(task_id, home_s)
 
 
@@ -958,6 +1070,32 @@ def _cancelled_envelope(task_id: str) -> dict[str, Any]:
     }
 
 
+@DBOS.step()
+def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
+    """analyze 资源预检（DBOS 步骤：重放必须看到同一结果，不能在工作流体读盘分支）。"""
+    from bacmap.core.pipeline.resources import preflight_resources
+
+    home = Path(str(params["home"]))
+    try:
+        preflight = preflight_resources(
+            home,
+            list(params.get("samples") or []),
+            annotation=bool(params.get("annotation", True)),
+            selection=_panel_selection(home, params),
+        )
+    except Exception:  # 预检自身异常不应把可运行的分析判死
+        logger.exception("resource preflight crashed; continuing without it")
+        return None
+    if preflight is None:
+        return None
+    return {
+        "ok": bool(preflight.ok),
+        "failure_message": preflight.failure_message() if not preflight.ok else "",
+        "decisions": [str(item.name) for item in preflight.decisions],
+        "warning": preflight.warning,
+    }
+
+
 @DBOS.workflow()
 def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     home = Path(params["home"])
@@ -965,7 +1103,9 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     # 防唤醒守卫①：工作流入口（DBOS 重放的已取消任务在此即刻终止）。
     task_id_guard = str(params.get("task_id") or "")
     if task_id_guard and _step_cancelled(task_id_guard, str(home)):
-        return _cancelled_envelope(task_id_guard)
+        cancelled_out = _cancelled_envelope(task_id_guard)
+        _step_mark_terminal(params, cancelled_out)
+        return cancelled_out
 
     if params.get("fasta_dir") or params.get("fastq_dir"):
         try:
@@ -995,31 +1135,21 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         params = {**params, "samples": reg["samples"]}
 
     # 数据库/参考基因组预检：缺库时秒级失败，不进入 DAG、不创建 run。
-    try:
-        from bacmap.core.pipeline.resources import preflight_resources
-
-        preflight = preflight_resources(
-            home,
-            list(params["samples"]),
-            annotation=bool(params.get("annotation", True)),
-        )
-    except Exception:  # 预检自身异常不应把可运行的分析判死
-        logger.exception("resource preflight crashed; continuing without it")
-        preflight = None
-    if preflight is not None and not preflight.ok:
+    preflight = _step_preflight_analyze(params)
+    if preflight is not None and not preflight["ok"]:
         failed = {
             "status": "FAILED",
             "snakemake_returncode": 0,
-            "message": "数据库预检失败：\n" + preflight.failure_message(),
+            "message": "数据库预检失败：\n" + str(preflight.get("failure_message") or ""),
             "gates": {},
         }
         _step_mark_terminal(params, failed)
         return failed
-    if preflight is not None and preflight.decisions:
+    if preflight is not None and preflight.get("decisions"):
         # 不失败（不装 MLST 可能是刻意选择），但必须进日志：否则该步静默写 N/A。
         logger.warning(
             "typing schemes available but not enabled: %s",
-            ", ".join(item.name for item in preflight.decisions),
+            ", ".join(str(name) for name in preflight["decisions"]),
         )
 
     rc = _step_run(params)
@@ -1030,7 +1160,9 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     # 防唤醒守卫②：管线可能运行数小时，期间用户可能取消——结束后
     # 再查一次，已取消则不再入库/出报告，直接终态收场。
     if task_id_guard and _step_cancelled(task_id_guard, str(home)):
-        return _cancelled_envelope(task_id_guard)
+        cancelled_out = _cancelled_envelope(task_id_guard)
+        _step_mark_terminal(params, cancelled_out)
+        return cancelled_out
     if rc["returncode"] != 0:
         detail = rc.get("error") or rc.get("stderr_tail") or "无 stderr 输出"
         failed = {
@@ -1135,13 +1267,27 @@ def _sandbox_backend_name() -> str:
 @DBOS.step()
 def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     """登记外部数据（零拷贝）→ 只读挂载 → 沙箱执行脚本（L2，ADR-11）。"""
-    from bacmap.agent.sandbox.access import allowed_roots, build_access
+    from bacmap.agent import roledef
+    from bacmap.agent.sandbox.access import (
+        allowed_roots,
+        build_access,
+        role_allowed_roots,
+    )
     from bacmap.store.datasets import DatasetRegistry
 
     _progress(params, "sandbox")
     home = Path(params["home"])
     workspace = home / "workspaces" / params["task_id"]
     workspace.mkdir(parents=True, exist_ok=True)
+    role_placeholders = {
+        "GOM_EXPORT": home / "gom.sqlite",
+        "RESULTS_EXPORT": home / "results",
+        "TASK_WORKSPACE": workspace,
+    }
+    miner_role = roledef.load_role_def("miner")
+    miner_role.ensure_task_type_allowed("mine")
+    miner_role.ensure_network_allowed(requested=False)
+    miner_role.ensure_fs_scope_path("write", workspace, role_placeholders)
     script = workspace / "analysis.py"
     script.write_text(params.get("script", "# no-op\n"), encoding="utf-8")
 
@@ -1172,14 +1318,22 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     (workspace / "context.json").write_text(
         json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    explicit_roots = allowed_roots(
+        results_dir=home / "results", gom_db=home / "gom.sqlite", datasets=datasets
+    )
+    role_roots = role_allowed_roots(
+        "miner",
+        results_dir=home / "results",
+        gom_db=home / "gom.sqlite",
+        workspace=workspace,
+    )
+    allowed_readonly = tuple(dict.fromkeys((*explicit_roots, *role_roots)))
     spec = _build_sandbox_spec(
         params.get("sandbox_image"),
         script.name,
         workspace,
         readonly_mounts=mounts,
-        allowed_readonly_roots=allowed_roots(
-            results_dir=home / "results", gom_db=home / "gom.sqlite", datasets=datasets
-        ),
+        allowed_readonly_roots=allowed_readonly,
     )
     try:
         result = _run_sandbox(spec)
@@ -1326,12 +1480,14 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         result = _step_mine_run(params)
     except Exception as exc:
         logger.exception("mine sandbox preparation failed")
-        return {
+        failed = {
             "status": "FAILED",
             "sandbox_returncode": 1,
             "message": f"沙箱准备失败：{type(exc).__name__}: {exc}",
             "gates": {},
         }
+        _step_mark_terminal(params, failed)
+        return failed
     while result["returncode"] != 0 and len(repairs) < max_repairs:
         attempt = len(repairs) + 1
         try:
@@ -1358,22 +1514,26 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
     if result["returncode"] != 0:
         detail = (result.get("stderr") or "").strip() or "无 stderr 输出"
         tried = f"（已自动修复 {len(repairs)} 次）" if repairs else ""
-        return {
+        failed = {
             "status": "FAILED",
             "sandbox_returncode": result["returncode"],
             "message": f"沙箱脚本退出码 {result['returncode']}{tried}：{detail[-500:]}",
             "gates": {},
             "repairs": repairs,
         }
+        _step_mark_terminal(params, failed)
+        return failed
     gate = _step_mining_gate(result["artifacts"], None)
     _step_gate_audit(params["home"], params["task_id"], gate)
-    return {
+    out = {
         "status": "AWAITING_APPROVAL",
         "gates": gate,
         "artifacts": result["artifacts"],
         "workspace": result["workspace"],
         "repairs": repairs,
     }
+    _step_mark_terminal(params, out)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1637,37 +1797,45 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+@DBOS.step()
+def _step_run_dag(params: dict[str, Any]) -> dict[str, Any]:
+    """整个 DAG 执行包在单个 DBOS 步骤内。
+
+    重放稳定性：步内以 DagStore 的已完成节点/产物（内容寻址幂等）恢复，
+    不再在工作流体里按可变外部状态有条件地调用节点级 DBOS step。
+    """
+    from bacmap.tasks.engine.dag_engine import run_dag
+
+    return run_dag(params)
+
+
 @DBOS.workflow()
 def research_workflow(params: dict[str, Any]) -> dict[str, Any]:
     if params.get("analysis") == "gaxis":
-        return _step_gaxis_action(params)
-    if params.get("analysis") == "dag":
-        # 研究编排层 P1：节点级 step 在 dag_engine（模块级 @DBOS.step），
-        # 这里不另开工作流，保持同一 task 身份与既有恢复/检查点语义。
-        from bacmap.tasks.engine.dag_engine import run_dag
-
-        return run_dag(params)
-    if params.get("analysis") == "advstats":
-        return _step_research_advstats(params)
-    return _step_research_session(params)
+        out = _step_gaxis_action(params)
+    elif params.get("analysis") == "dag":
+        out = _step_run_dag(params)
+    elif params.get("analysis") == "advstats":
+        out = _step_research_advstats(params)
+    else:
+        out = _step_research_session(params)
+    _step_mark_terminal(params, out)
+    return out
 
 
 @DBOS.step()
 def _step_write_draft(params: dict[str, Any]) -> dict[str, Any]:
     """成稿（provided-draft 模式；LLM 生成走 gateway，本步可注入）。
 
-    known_citations 缺省时从本地文献知识库装载已人审条目标识符
-    （store.knowledge，引用门后端；ADR-07/V11⑥）。
+    引用白名单只来自本地文献知识库中已人审的条目（store.knowledge），
+    不接受调用方传入的 known_citations：该参数此前可由计划/任务提交者
+    伪造任意 PMID/DOI 从而绕过引用门（ADR-07/V11⑥）。
     """
     _progress(params, "draft")
-    known = params.get("known_citations")
-    if not known:
-        # WriteParams 的默认值是空列表而非 None；按契约"空则由知识库已审核条目决定"，
-        # 空列表同样回退知识库（v1.9.2 巡检：此前只有 None 才回退，默认成稿必被拒）。
-        from bacmap.store.knowledge import KnowledgeStore
+    from bacmap.store.knowledge import KnowledgeStore
 
-        home = Path(params["home"])
-        known = KnowledgeStore(home / "data" / "knowledge.sqlite").known_citations()
+    home = Path(params["home"])
+    known = KnowledgeStore(home / "data" / "knowledge.sqlite").known_citations()
     return {
         "draft": params.get("draft", ""),
         "known_citations": list(known),
@@ -1689,16 +1857,20 @@ def write_workflow(params: dict[str, Any]) -> dict[str, Any]:
     gate = _step_citation_gate(draft_result["draft"], draft_result["known_citations"])
     _step_gate_audit(params["home"], params["task_id"], gate)
     if gate["verdict"] != "pass":
-        return {
+        failed = {
             "status": "FAILED",
             "gates": {"citation": gate},
             "draft": draft_result["draft"],
         }
-    return {
+        _step_mark_terminal(params, failed)
+        return failed
+    out = {
         "status": "AWAITING_APPROVAL",
         "gates": {"citation": gate},
         "draft": draft_result["draft"],
     }
+    _step_mark_terminal(params, out)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1732,6 +1904,7 @@ def curate_workflow(params: dict[str, Any]) -> dict[str, Any]:
     out = _step_curate_build(params)
     if isinstance(out.get("gate"), dict):
         _step_gate_audit(params["home"], params["task_id"], out["gate"])
+    _step_mark_terminal(params, out)
     return out
 
 
@@ -1749,7 +1922,8 @@ def _write_metadata_record(home: Path, record: Any) -> dict[str, Any]:
     from bacmap.store.strain_metadata import StrainMetadataService
 
     data = dict(record.fields)
-    data["sample_id"] = record.sample_id or record.strain_id
+    if record.sample_id:
+        data["sample_id"] = record.sample_id
     data.update(record.extra)
     with StrainMetadataService(home / "data" / "bacmap.sqlite") as store:
         store.upsert(record.strain_id, data, replace=bool(record.replace))
@@ -1883,7 +2057,7 @@ def _create_isolate(home: Path, record: Any) -> dict[str, Any]:
             specimen_id=record.specimen_id or None,
             owner_user_id=record.owner_user_id or None,
         )
-    if record.owner_user_id:
+    if created and record.owner_user_id:
         claim_owner(home, "isolate", record.isolate_id, record.owner_user_id)
         if record.specimen_id:
             claim_owner(home, "specimen", record.specimen_id, record.owner_user_id)
@@ -2146,9 +2320,14 @@ def record_workflow(params: dict[str, Any]) -> dict[str, Any]:
         out = _step_record(params)
     except Exception as exc:  # 记录失败原因进任务消息，而不是只剩裸 workflow ERROR
         logger.exception("record step failed")
-        return {"status": "FAILED", "message": f"{type(exc).__name__}: {exc}"}
+        failed = {"status": "FAILED", "message": f"{type(exc).__name__}: {exc}"}
+        _step_mark_terminal(params, failed)
+        return failed
     if out.get("status") != "SUCCEEDED":
-        return {**out, "status": "FAILED"}
+        failed = {**out, "status": "FAILED"}
+        _step_mark_terminal(params, failed)
+        return failed
+    _step_mark_terminal(params, out)
     return out
 
 
@@ -2250,6 +2429,32 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
     }
 
 
+@DBOS.step()
+def _step_preflight_reanalyze(params: dict[str, Any]) -> dict[str, Any] | None:
+    """reanalyze 资源预检（DBOS 步骤：重放结果确定性）。"""
+    from bacmap.core.pipeline.resources import preflight_resources
+
+    home = Path(str(params["home"]))
+    steps = list(params.get("steps") or [])
+    try:
+        preflight = preflight_resources(
+            home,
+            list(params.get("samples") or []),
+            annotation="annotation" in steps,
+            stages=set(steps),
+        )
+    except Exception:
+        logger.exception("reanalyze resource preflight crashed; continuing")
+        return None
+    if preflight is None:
+        return None
+    return {
+        "ok": bool(preflight.ok),
+        "failure_message": preflight.failure_message() if not preflight.ok else "",
+        "decisions": [str(item.name) for item in preflight.decisions],
+    }
+
+
 @DBOS.workflow()
 def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     """在既有 run 上补跑指定阶段，生成新 run；base 保持不可变。"""
@@ -2257,31 +2462,20 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     samples = list(params["samples"])
     steps = list(params["steps"])
 
-    try:
-        from bacmap.core.pipeline.resources import preflight_resources
-
-        preflight = preflight_resources(
-            home,
-            samples,
-            annotation="annotation" in steps,
-            stages=set(steps),
-        )
-    except Exception:
-        logger.exception("reanalyze resource preflight crashed; continuing")
-        preflight = None
-    if preflight is not None and not preflight.ok:
+    preflight = _step_preflight_reanalyze(params)
+    if preflight is not None and not preflight["ok"]:
         failed = {
             "status": "FAILED",
             "snakemake_returncode": 0,
-            "message": "数据库预检失败：\n" + preflight.failure_message(),
+            "message": "数据库预检失败：\n" + str(preflight.get("failure_message") or ""),
             "gates": {},
         }
         _step_mark_terminal(params, failed)
         return failed
-    if preflight is not None and preflight.decisions:
+    if preflight is not None and preflight.get("decisions"):
         logger.warning(
             "typing schemes available but not enabled (reanalyze): %s",
-            ", ".join(item.name for item in preflight.decisions),
+            ", ".join(str(name) for name in preflight["decisions"]),
         )
 
     try:

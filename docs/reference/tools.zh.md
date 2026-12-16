@@ -1,11 +1,11 @@
 # bacmap 工具参考
 
 
-`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 28 个已注册工具；它们当前都处于 0.1.0 版本。
+`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 26 个已注册工具；它们当前都处于 0.1.0 版本。
 
-每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 21 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes`、`bio_diagnose` 与 `bio_describe_schema`；计划/任务/能力工具另行注册），而 `local-trusted`（管理员显式选择加入）暴露全部 21 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
+每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 16 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes`、`bio_diagnose` 与 `bio_describe_schema`；计划/任务/能力工具另行注册），而 `local-trusted`（管理员显式选择加入）暴露全部 16 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
 
-信任层标记调用层拥有多少自主权：L1 是固定流水线，只能调用，不能改写；L2 是在沙箱中受控探索，并有人工复核；L3 是门之后的自由对话。28 个工具分为 11 个读、10 个计算与 7 个写。七个写工具是 `bio_analyze_pathogen`、`bio_generate_report`、`bio_add_lab_result`、`bio_add_metadata`、`bio_align`、`bio_samtools` 与 `bio_variant`。后三者向调用方指定的输出路径落盘，并把原样 `extra_args` 拼进比对器/samtools/bcftools 命令行，因此归为写工具，不经 MCP 暴露，也不进入内置对话的工具面（v1.10.62）。
+信任层标记调用层拥有多少自主权：L1 是固定流水线，只能调用，不能改写；L2 是在沙箱中受控探索，并有人工复核；L3 是门之后的自由对话。26 个工具分为 11 个读、5 个计算与 10 个写。十个写工具是 `bio_analyze_pathogen`、`bio_generate_report`、`bio_align`、`bio_samtools`、`bio_variant`、`bio_seq_ops`、`bio_fastq_qc`、`bio_seq_convert`、`bio_blast` 与 `bio_verify_result`。湿实验元数据/化验结果写入只经 Web/CLI 记录路径与任务层；已下线的 `bio_add_metadata`/`bio_add_lab_result` 注册项不再暴露。`bio_align`/`bio_samtools`/`bio_variant` 向调用方指定的输出路径落盘，并把原样 `extra_args` 拼进比对器/samtools/bcftools 命令行；`bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast` 接受输出/报告路径；`bio_verify_result` 在传入解读文本时把 NLI 反射写入 GOM 审计库。因此它们都归为写工具，不经 MCP 暴露，也不进入内置对话的工具面。
 
 ## 调用工具
 
@@ -34,15 +34,13 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 | 工具 | 效果 | 用途 |
 | --- | --- | --- |
-| bio_add_lab_result | write | 记录样本的湿实验检测结果（AST、血清学、生化、PCR） |
-| bio_add_metadata | write | 添加或更新菌株背景与流行病学元数据 |
 | bio_align | write | 将读段比对到参考基因组（BWA-MEM、minimap2、STAR） |
 | bio_analyze_pathogen | write | 对样本运行完整的病原菌分析流水线 |
-| bio_blast | compute | 针对 NCBI 或本地目标文件运行 BLAST 搜索 |
+| bio_blast | write | 针对本地目标文件运行 BLAST 搜索（远程已禁用） |
 | bio_cgmlst | compute | 将样本的 cgMLST 谱型对照本地参考库进行追溯 |
 | bio_describe_schema | read | 返回结果库的表/列结构，供编写查询前参考 |
 | bio_diagnose | read | 从 Snakemake 日志或 stderr 诊断流水线故障 |
-| bio_fastq_qc | compute | 对 FASTQ 文件做质量控制，输出紧凑的 JSON 报告 |
+| bio_fastq_qc | write | 对 FASTQ 文件做质量控制，输出紧凑的 JSON 报告 |
 | bio_gene_scan | compute | 扫描 contig 中的 AMR、毒力、血清型或质粒基因 |
 | bio_generate_report | write | 生成包含结果与证据链的 HTML 报告 |
 | bio_get_result | read | 获取已完成样本的分析摘要 |
@@ -54,42 +52,15 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 | bio_review_flags | read | 列出被标记为需人工复核的 NLI Reflector 审计事件 |
 | bio_samtools | write | 包装常见的 SAM/BAM/FASTA 文件 samtools 操作 |
 | bio_search_samples | read | 按血清型、MLST ST、AMR 基因、物种或关键词查找菌株 |
-| bio_seq_convert | compute | 在多种格式之间转换序列文件 |
-| bio_seq_ops | compute | 执行翻译、ORF 查找、k-mer 计数等序列操作 |
+| bio_seq_convert | write | 在多种格式之间转换序列文件 |
+| bio_seq_ops | write | 执行翻译、ORF 查找、k-mer 计数等序列操作 |
 | bio_seq_stats | compute | 计算序列文件的统计信息 |
 | bio_snp_tree | compute | 获取队列 SNP 树与两两 SNP 距离 |
 | bio_tool_selection_options | read | 列出按物种的 gspec 库与 gmlst 模式/scheme（应用用户覆盖层） |
 | bio_variant | write | 对变异进行检出、过滤、查询、注释或构建一致性序列 |
-| bio_verify_result | compute | 对结果运行确定性验证，可选 NLI 反思 |
+| bio_verify_result | write | 对结果运行确定性验证，可选 NLI 反思 |
 
 ## 工具详情
-
-### bio_add_lab_result
-
-版本 `v0.1.0` | 效果：`write` | 信任层：`L3`
-
-记录样本的湿实验检测结果（AST、血清学、生化、PCR）。当用户想要录入表型数据（例如纸片扩散结果、MIC 值或经典血清分型结果）时使用。
-
-**参数**
-
-- `strain_id` *（必填）*：`string`。菌株/样本标识符。
-- `category` *（必填）*：`string`。检测类别：`ast`、`serology`、`biochemical`、`pcr`。
-- `test_name` *（必填）*：`string`。检测名称（例如 Ampicillin、O antigen、oxidase）。
-- `result` *（必填）*：`string`。原始结果值（例如 16、O4、positive）。
-- `interpretation`：`string`。S、I、R、positive、negative。
-- `method`：`string`。所用方法（broth_microdilution、disk_diffusion、antiserum）。
-- `unit`：`string`。单位（ug/mL、mm）。
-
-### bio_add_metadata
-
-版本 `v0.1.0` | 效果：`write` | 信任层：`L3`
-
-添加或更新菌株背景元数据（患者姓名、年龄、分离日期、省份、暴发 ID 等）。创建新记录或更新现有记录。当用户想要记录或修改样本的流行病学信息时使用。
-
-**参数**
-
-- `strain_id` *（必填）*：`string`。菌株/样本标识符。
-- `data` *（必填）*：`object`。要设置的元数据字段。核心字段：`patient_name`、`patient_age`、`patient_gender`、`isolation_date`、`province`、`city`、`sample_source`、`outbreak_id`。自定义字段存放在 extra JSON 中。
 
 ### bio_align
 
@@ -120,17 +91,17 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_blast
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L2`
+版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
 
-运行 BLAST 搜索。两种模式：(1) 'remote' 查询 NCBI BLAST API（需要互联网，无需本地数据库）；(2) 'local' 针对用户提供的目标文件运行本地的 makeblastdb+blastn/blastp 流水线（需要安装 blast+ CLI）。用于序列鉴定与同源发现。
+针对用户提供的目标 FASTA 文件运行本地 BLAST 搜索（makeblastdb+blastn/blastp；需要安装 blast+ CLI）。远程模式已禁用：序列数据（D3）不得离开本地网络（ADR-16），`mode=remote` 会返回错误。用于序列鉴定与同源发现。
 
 **参数**
 
-- `mode` *（必填）*：`string`，枚举 `remote|local`。'remote'（NCBI）或 'local'（blast+ CLI）。
+- `mode` *（必填）*：`string`，枚举 `remote|local`。`local`（blast+ CLI）；`remote` 已禁用并返回错误。
 - `query` *（必填）*：`string`。查询序列：原始序列，或当 query_is_file=true 时的 FASTA 文件路径。
 - `query_is_file`：`boolean`。若为 true，'query' 是文件路径。
 - `program`：`string`，枚举 `blastn|blastp|blastx|tblastn|tblastx`。BLAST 程序（默认 blastn）。
-- `database`：`string`。远程：NCBI 数据库名（nt、nr、refseq_rna、swissprot 等）。本地：目标 FASTA 文件路径。
+- `database`：`string`。本地模式的目标 FASTA 文件路径。
 - `expect`：`number`。E-value 阈值（默认 10）。
 - `max_hits`：`integer`。报告的最大命中数（默认 10）。
 - `output_file`：`string`。可选：把表格形式的 BLAST 输出写入此处。
@@ -180,7 +151,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_fastq_qc
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L2`
+版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
 
 对 FASTQ 文件做质量控制：逐碱基质量统计、接头污染检查、重复率估计与长度分布。输出紧凑的 JSON 报告。需要完整图形化报告时可通过 shell 使用 FastQC，但本工具无需外部工具即可快速分诊。
 
@@ -323,7 +294,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_seq_convert
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L2`
+版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
 
 在格式之间转换序列文件：FASTA、FASTQ、GenBank、EMBL、NEXUS、PhylIP、Stockholm、Clustal、GFF。在运行需要特定输入格式的工具之前很有用。
 
@@ -335,7 +306,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_seq_ops
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L2`
+版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
 
 执行序列操作：反向互补、翻译、GC-skew、基序搜索、ORF 查找、限制性位点检测、k-mer 计数。可作用于序列字符串，或已加载文件中的记录 ID。用于不调用比对工具的临时序列分析。
 
@@ -383,7 +354,6 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 - `tool`：`string`。`gspec | gmlst | all`（默认 `all`）。
 - `species`：`string`。可选的物种码/标签过滤（如 `VPA` 或 `V_parahaemolyticus`）；省略则返回全部物种。
 - `datadir`：`string`。可选的 gspec datadir（默认取 `GSPEC_DATADIR`）。
-- `selection_path`：`string`。可选的待检查 `tool_selection.yaml` 路径。
 - `include_remote_schemes`：`boolean`。是否包含尚未下载的 gmlst scheme（默认 `true`；设为 `false` 只看已缓存 scheme）。
 
 ### bio_variant
@@ -404,9 +374,9 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_verify_result
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L1`
+版本 `v0.1.0` | 效果：`write` | 信任层：`L1`
 
-对结果运行确定性验证。检查物种、MLST、血清型、AMR。标记关键耐药（CTX-M/NDM/KPC/mcr-1）以供人工复核。可选传入 interpretation_text（你对样本的解读草稿），以同时运行 Layer 3 NLI Reflector：文本中的主张会对照样本事实检查，矛盾率高时会标记 NEEDS_HUMAN_REVIEW。了解验证规则请阅读 MCP 提示词 bacmap_role_analyst。
+对结果运行确定性验证。检查物种、MLST、血清型、AMR。标记关键耐药（CTX-M/NDM/KPC/mcr-1）以供人工复核。可选传入 interpretation_text（你对样本的解读草稿），以同时运行 Layer 3 NLI Reflector：文本中的主张会对照样本事实检查，矛盾率高时会标记 NEEDS_HUMAN_REVIEW。传入解读文本时会把反射结果写入 GOM 审计库，因此该工具分类为 `write`，不经 MCP 暴露。了解验证规则请阅读 MCP 提示词 bacmap_role_analyst。
 
 **参数**
 

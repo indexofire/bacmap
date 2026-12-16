@@ -79,7 +79,10 @@ def load_agent_embeds(config_path: Path) -> list[AgentEmbed]:
         data = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return []
-    raw = data.get("web", {}).get("agent_embed", [])
+    web = data.get("web")
+    if not isinstance(web, dict):
+        return []
+    raw = web.get("agent_embed", [])
     if not isinstance(raw, list):
         return []
     out: list[AgentEmbed] = []

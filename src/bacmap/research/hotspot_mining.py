@@ -1,0 +1,293 @@
+"""研究热点命中集的描述性挖掘概览（v1.10.76，P4）。
+
+输入是热点当前命中集与一个**背景集**（全库，或同物种且未命中）。输出：
+
+- 命中/背景的物种、MLST ST、省份、样本来源分布；
+- 按采集月份（缺失时用分析日期）的时间趋势；
+- 命中基因频率，以及“命中集 vs 背景集”的 2×2 富集（OR/CI/Fisher p/BH q）；
+- 命中集内共现的基因对（描述性，不做组合显著性）。
+
+边界：全部为描述性筛选，不建立因果、不生成 Claim、不改变证据等级；q 值只用于
+排序/预算控制，任何候选都应在独立数据上确认。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from bacmap.research.hotspots import HotspotMatch, QuerySubject, load_subjects
+from bacmap.research.stats import associate_counts, benjamini_hochberg
+
+MAX_BACKGROUND = 50000
+
+
+def _pct(count: int, total: int) -> float:
+    return round((count / total) * 100, 1) if total else 0.0
+
+
+def _distribution(values: list[str], total: int, limit: int = 20) -> list[dict[str, Any]]:
+    counts = Counter(value for value in values if value)
+    return [
+        {"name": name, "count": count, "pct": _pct(count, total)}
+        for name, count in counts.most_common(limit)
+    ]
+
+
+def _period(subject: QuerySubject) -> str:
+    raw = str(
+        subject.metadata.get("collection_date")
+        or subject.metadata.get("isolation_date")
+        or subject.analysis_date
+        or ""
+    )
+    match = re.search(r"(\d{4})[-/.]?(\d{2})", raw)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}"
+    year = re.search(r"(\d{4})", raw)
+    return year.group(1) if year else ""
+
+
+def _risk_ratio(match_pct: float, background_pct: float) -> float | None:
+    if background_pct <= 0:
+        return None
+    return round(match_pct / background_pct, 2)
+
+
+def _gene_counts(subjects: list[QuerySubject]) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for subject in subjects:
+        for gene in set(subject.amr_genes):
+            if gene:
+                counts[gene] += 1
+    return counts
+
+
+def _enrichment(
+    match_subjects: list[QuerySubject],
+    background_subjects: list[QuerySubject],
+    *,
+    min_matches: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    match_counts = _gene_counts(match_subjects)
+    background_counts = _gene_counts(background_subjects)
+    match_total = len(match_subjects)
+    background_total = len(background_subjects)
+    if background_total == 0:
+        return [], ["background set is empty; enrichment statistics are unavailable"]
+    if match_total == 0:
+        return [], ["match set is empty; enrichment statistics are unavailable"]
+    tested: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for gene, in_matches in match_counts.items():
+        if in_matches < min_matches:
+            continue
+        in_background = background_counts.get(gene, 0)
+        stat = associate_counts(
+            in_matches,
+            match_total - in_matches,
+            in_background,
+            background_total - in_background,
+        )
+        tested.append(
+            {
+                "gene": gene,
+                "in_matches": in_matches,
+                "match_total": match_total,
+                "match_pct": _pct(in_matches, match_total),
+                "in_background": in_background,
+                "background_total": background_total,
+                "background_pct": _pct(in_background, background_total),
+                "odds_ratio": stat.odds_ratio,
+                "ci_low": stat.ci_low,
+                "ci_high": stat.ci_high,
+                "p_value": stat.p_value,
+                "q_value": None,
+                "lift": _risk_ratio(
+                    _pct(in_matches, match_total), _pct(in_background, background_total)
+                ),
+            }
+        )
+    q_values = benjamini_hochberg([item["p_value"] for item in tested])
+    for item, q_value in zip(tested, q_values, strict=True):
+        item["q_value"] = q_value
+    tested.sort(
+        key=lambda item: (
+            item["q_value"] is None,
+            item["q_value"] if item["q_value"] is not None else 1.0,
+            -(item["odds_ratio"] or 0.0),
+            item["gene"],
+        )
+    )
+    if len(tested) > 50:
+        warnings.append("more than 50 genes tested; BH q-values are exploratory only")
+    return tested[:20], warnings
+
+
+def _lab_tests(subjects: list[QuerySubject]) -> list[dict[str, Any]]:
+    counts: dict[str, dict[str, int]] = {}
+    for subject in subjects:
+        seen: set[str] = set()
+        for lab in subject.labs:
+            test_name = str(lab.get("test_name") or "").strip()
+            if not test_name or test_name in seen:
+                continue
+            seen.add(test_name)
+            entry = counts.setdefault(
+                test_name,
+                {"resistant": 0, "susceptible": 0, "intermediate": 0, "total": 0},
+            )
+            entry["total"] += 1
+            interpretation = str(lab.get("interpretation") or "").strip().upper()[:1]
+            if interpretation == "R":
+                entry["resistant"] += 1
+            elif interpretation == "S":
+                entry["susceptible"] += 1
+            elif interpretation == "I":
+                entry["intermediate"] += 1
+    ordered = sorted(
+        counts.items(), key=lambda item: (-item[1]["total"], item[0])
+    )
+    return [{"test_name": name, **values} for name, values in ordered[:20]]
+
+
+def _gene_pairs(subjects: list[QuerySubject], *, min_count: int = 2) -> list[dict[str, Any]]:
+    counts: Counter[tuple[str, str]] = Counter()
+    for subject in subjects:
+        genes = sorted({gene for gene in subject.amr_genes if gene})
+        for index, left in enumerate(genes):
+            for right in genes[index + 1 :]:
+                counts[(left, right)] += 1
+    total = len(subjects)
+    return [
+        {
+            "genes": [left, right],
+            "count": count,
+            "pct": _pct(count, total),
+        }
+        for (left, right), count in counts.most_common(20)
+        if count >= min_count
+    ]
+
+
+def summarize_hotspot(
+    home: Path | str,
+    hotspot_id: str,
+    *,
+    queryer_id: str | None = None,
+    background: str = "all",
+    min_matches: int = 2,
+) -> dict[str, Any]:
+    """Return a descriptive mining summary for a hotspot's current matches."""
+    from bacmap.research.hotspots import HotspotStore
+
+    if background not in {"all", "same_species"}:
+        raise ValueError("background must be 'all' or 'same_species'")
+    if min_matches < 1:
+        raise ValueError("min_matches must be >= 1")
+
+    page_size = 500
+    all_matches: list[HotspotMatch] = []
+    declared_total = 0
+    with HotspotStore(home) as store:
+        store.get_hotspot(hotspot_id)
+        offset = 0
+        while True:
+            page, page_total = store.list_matches(
+                hotspot_id,
+                queryer_id=queryer_id,
+                include_dismissed=True,
+                limit=page_size,
+                offset=offset,
+            )
+            declared_total = page_total
+            all_matches.extend(page)
+            offset += len(page)
+            if not page or offset >= page_total:
+                break
+    matches = [match for match in all_matches if not match.dismissed_at]
+    warnings: list[str] = []
+    if len(all_matches) < declared_total:
+        warnings.append(
+            f"match list truncated to {len(all_matches)} of {declared_total} matches;"
+            " background exclusion may be incomplete"
+        )
+    subject_ids = sorted({match.subject_id for match in matches})
+    current = {
+        subject.strain_id: subject
+        for subject in load_subjects(home, strain_ids=subject_ids)
+    }
+    match_subjects = [current[strain_id] for strain_id in subject_ids if strain_id in current]
+    missing = len(subject_ids) - len(match_subjects)
+
+    all_subjects = load_subjects(home)
+    known_ids = {match.subject_id for match in all_matches}
+    match_species = {subject.species for subject in match_subjects if subject.species}
+    background_subjects = [
+        subject
+        for subject in all_subjects
+        if subject.strain_id not in known_ids
+        and (background != "same_species" or subject.species in match_species)
+    ]
+    if len(background_subjects) > MAX_BACKGROUND:
+        background_subjects = background_subjects[:MAX_BACKGROUND]
+        warnings.append(
+            f"background truncated to {MAX_BACKGROUND} subjects; results are approximate"
+        )
+
+    enrichment, enrich_warnings = _enrichment(
+        match_subjects, background_subjects, min_matches=min_matches
+    )
+    warnings.extend(enrich_warnings)
+    if missing:
+        warnings.append(
+            f"{missing} matched strains are no longer in the current index"
+        )
+
+    match_total = len(match_subjects)
+    background_total = len(background_subjects)
+    return {
+        "hotspot_id": hotspot_id,
+        "queryer_id": queryer_id or "",
+        "background": background,
+        "n_matches": len(matches),
+        "n_unique_strains": len(subject_ids),
+        "n_indexed_matches": match_total,
+        "n_background": background_total,
+        "missing_subjects": missing,
+        "genes": {
+            "distribution": _distribution(
+                [gene for subject in match_subjects for gene in subject.amr_genes],
+                match_total,
+            ),
+            "enrichment": enrichment,
+        },
+        "gene_pairs": _gene_pairs(match_subjects),
+        "lab_tests": _lab_tests(match_subjects),
+        "species": _distribution(
+            [subject.species for subject in match_subjects], match_total
+        ),
+        "mlst_st": _distribution(
+            [subject.mlst_st for subject in match_subjects], match_total
+        ),
+        "province": _distribution(
+            [str(subject.metadata.get("province") or "") for subject in match_subjects],
+            match_total,
+        ),
+        "sample_source": _distribution(
+            [str(subject.metadata.get("sample_source") or "") for subject in match_subjects],
+            match_total,
+        ),
+        "temporal": sorted(
+            _distribution([_period(subject) for subject in match_subjects], match_total),
+            key=lambda item: item["name"],
+        ),
+        "warnings": warnings,
+        "guard": (
+            "Descriptive screening only. Enrichment q-values control ranking; they do not "
+            "establish causation, create Claims, or change evidence levels. Confirm any "
+            "candidate on independent data."
+        ),
+    }

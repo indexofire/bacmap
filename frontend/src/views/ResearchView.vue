@@ -3,10 +3,13 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
+import LongId from '../components/LongId.vue'
+import RunPicker from '../components/RunPicker.vue'
 import { api } from '../api'
 import type {
   ResearchClaim,
   ResearchCohort,
+  ResearchHotspot,
   ResearchPlan,
   ResearchSession,
   ResearchStudy,
@@ -18,14 +21,17 @@ import { useToast } from '../composables/useToast'
 const toast = useToast()
 const router = useRouter()
 const tabs = [
+  { key: 'hotspots', label: '研究热点' },
   { key: 'sessions', label: '会话' },
-  { key: 'studies', label: '研究' },
+  { key: 'studies', label: '项目' },
   { key: 'cohorts', label: '队列' },
   { key: 'plans', label: '计划' },
   { key: 'claims', label: '断言' },
 ] as const
 const active = ref<(typeof tabs)[number]['key']>('sessions')
+const createPanel = ref<'project' | 'session' | null>(null)
 
+const hotspots = ref<ResearchHotspot[]>([])
 const sessions = ref<ResearchSession[]>([])
 const studies = ref<ResearchStudy[]>([])
 const cohorts = ref<ResearchCohort[]>([])
@@ -44,8 +50,52 @@ const form = ref({
   study_id: '',
   note: '',
 })
+const studyForm = ref({
+  question: '',
+  pathogen_scope: '',
+  data_class: 2,
+})
+const studyBusy = ref(false)
+const sessionMode = ref<'legacy' | 'generic'>('legacy')
+const genericForm = ref({
+  cohort_id: '',
+  study_id: '',
+  profile: 'research',
+  note: '',
+  multiple_testing: true,
+  exposures: [{ kind: 'gene', name: '', value: '' }],
+  outcomes: [{ test_name: '' }],
+})
+
+function addExposure() {
+  genericForm.value.exposures.push({ kind: 'gene', name: '', value: '' })
+}
+
+function removeExposure(index: number) {
+  if (genericForm.value.exposures.length <= 1) return
+  genericForm.value.exposures.splice(index, 1)
+}
+
+function syncStudyFromCohort() {
+  const cohort = cohorts.value.find((row) => row.cohort_id === genericForm.value.cohort_id)
+  if (cohort?.study_id) genericForm.value.study_id = cohort.study_id
+}
+
+function addOutcome() {
+  genericForm.value.outcomes.push({ test_name: '' })
+}
+
+function removeOutcome(index: number) {
+  if (genericForm.value.outcomes.length <= 1) return
+  genericForm.value.outcomes.splice(index, 1)
+}
+
+function openCreate(panel: 'project' | 'session') {
+  createPanel.value = panel
+}
 
 const counts = computed(() => ({
+  hotspots: hotspots.value.length,
   sessions: sessions.value.length,
   studies: studies.value.length,
   cohorts: cohorts.value.length,
@@ -63,7 +113,8 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [s, st, co, pl, cl, rn] = await Promise.all([
+    const [hs, s, st, co, pl, cl, rn] = await Promise.all([
+      api.listResearchHotspots(100),
       api.listResearchSessions(100),
       api.listResearchStudies(100),
       api.listResearchCohorts(undefined, 100),
@@ -71,6 +122,7 @@ async function load() {
       api.listResearchClaims(undefined, 100),
       api.listRuns(100),
     ])
+    hotspots.value = hs
     sessions.value = s
     studies.value = st
     cohorts.value = co
@@ -84,32 +136,94 @@ async function load() {
   }
 }
 
+async function createStudy() {
+  studyBusy.value = true
+  error.value = ''
+  try {
+    const study = await api.createResearchStudy({
+      question: studyForm.value.question.trim(),
+      pathogen_scope: studyForm.value.pathogen_scope.trim(),
+      data_class: Number(studyForm.value.data_class),
+    })
+    toast.ok(`研究项目已创建：${study.study_id}`)
+    studyForm.value = { question: '', pathogen_scope: '', data_class: 2 }
+    await router.push(`/research/studies/${study.study_id}`)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '创建研究项目失败'
+  } finally {
+    studyBusy.value = false
+  }
+}
+
 async function createSession() {
   busy.value = true
   error.value = ''
   try {
-    const view = await api.createResearchSession({
-      ...form.value,
-      study_id: form.value.study_id || '',
-      note: form.value.note,
-    })
-    toast.ok(`研究会话已创建：${view.session.session_id}`)
-    form.value = {
-      run_id: '',
-      gene: '',
-      test_name: '',
-      profile: 'research',
-      study_id: '',
-      note: '',
+    let view
+    if (sessionMode.value === 'legacy') {
+      view = await api.createResearchSession({
+        run_id: form.value.run_id,
+        gene: form.value.gene,
+        test_name: form.value.test_name,
+        profile: form.value.profile,
+        study_id: form.value.study_id || '',
+        note: form.value.note,
+      })
+      form.value = {
+        run_id: '',
+        gene: '',
+        test_name: '',
+        profile: 'research',
+        study_id: '',
+        note: '',
+      }
+    } else {
+      if (!genericForm.value.cohort_id) {
+        throw new Error('请选择 Cohort（可跨多个 run）')
+      }
+      const exposures = genericForm.value.exposures
+        .filter((row) => row.name.trim() || row.value.trim())
+        .map((row) => ({
+          kind: row.kind,
+          name: row.name.trim(),
+          value: row.value.trim(),
+        }))
+      const outcomes = genericForm.value.outcomes
+        .filter((row) => row.test_name.trim())
+        .map((row) => ({ test_name: row.test_name.trim() }))
+      const spec = {
+        analysis_type: 'association',
+        cohort_id: genericForm.value.cohort_id,
+        exposures,
+        outcomes,
+        multiple_testing: genericForm.value.multiple_testing ? 'bh' : 'none',
+      }
+      view = await api.createResearchSession({
+        analysis_type: 'association',
+        spec,
+        cohort_id: genericForm.value.cohort_id,
+        study_id: genericForm.value.study_id,
+        profile: genericForm.value.profile,
+        note: genericForm.value.note,
+      })
+      genericForm.value = {
+        cohort_id: '',
+        study_id: '',
+        profile: 'research',
+        note: '',
+        multiple_testing: true,
+        exposures: [{ kind: 'gene', name: '', value: '' }],
+        outcomes: [{ test_name: '' }],
+      }
     }
-    await load()
+    toast.ok(`研究会话已创建：${view.session.session_id}`)
+    await router.push(`/research/sessions/${view.session.session_id}`)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '创建会话失败'
   } finally {
     busy.value = false
   }
 }
-
 onMounted(() => void load())
 </script>
 
@@ -121,43 +235,105 @@ onMounted(() => void load())
         <p class="pagehead__sub">
           AMR 关联会话、研究、队列、计划与断言，全部可追溯到证据链；不做因果或机制推断。
         </p>
+        <p class="research-flow">
+          <span>研究项目</span><Icon name="chevron-right" :size="12" />
+          <span>队列</span><Icon name="chevron-right" :size="12" />
+          <span>分析计划</span><Icon name="chevron-right" :size="12" />
+          <span>研究会话</span><Icon name="chevron-right" :size="12" />
+          <span>断言</span>
+        </p>
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" />
           刷新
         </button>
-        <RouterLink class="btn btn--ghost" to="/research/workbench">
-          <Icon name="external-link" />
-          高级研究工作台
+        <RouterLink class="btn btn--ghost" to="/research/worklist">
+          <Icon name="inbox" />
+          待办
         </RouterLink>
+        <RouterLink class="btn btn--ghost" to="/research/hotspots">
+          <Icon name="flask-conical" />
+          研究热点
+        </RouterLink>
+        <RouterLink class="btn btn--ghost" to="/research/references">
+          <Icon name="file-text" />
+          文献库
+        </RouterLink>
+        <button class="btn btn--ghost" type="button" @click="openCreate('session')">
+          <Icon name="plus" />
+          新建会话
+        </button>
+        <button class="btn btn--primary" type="button" @click="openCreate('project')">
+          <Icon name="plus" />
+          新建项目
+        </button>
       </div>
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
-    <div class="detail-grid">
-      <section class="card">
-        <div class="filters">
-          <button
-            v-for="tab in tabs"
-            :key="tab.key"
-            type="button"
-            class="chip"
-            :class="{ 'is-active': active === tab.key }"
-            @click="active = tab.key"
-          >
-            {{ tab.label }} · {{ counts[tab.key] }}
-          </button>
-        </div>
+    <section class="research-kpis">
+      <button
+        v-for="tab in tabs"
+        :key="tab.key"
+        type="button"
+        class="research-kpi"
+        :class="{ 'is-active': active === tab.key }"
+        @click="active = tab.key"
+      >
+        <span class="research-kpi__label">{{ tab.label }}</span>
+        <strong class="research-kpi__value">{{ counts[tab.key] }}</strong>
+      </button>
+    </section>
 
+    <div>
+      <section class="card">
         <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
         <template v-else>
-          <div v-if="active === 'sessions'">
+          <div v-if="active === 'hotspots'">
+            <div v-if="hotspots.length" class="table-wrap">
+              <table class="table">
+                <thead><tr><th>热点</th><th>研究问题</th><th>查询器</th><th>命中</th><th>未读</th><th>更新时间</th></tr></thead>
+                <tbody>
+                  <tr
+                    v-for="h in hotspots"
+                    :key="h.hotspot_id"
+                    class="row-click"
+                    tabindex="0"
+                    @click="goRow($event, `/research/hotspots/${h.hotspot_id}`)"
+                    @keydown.enter="goRow($event, `/research/hotspots/${h.hotspot_id}`)"
+                  >
+                    <td data-label="热点">
+                      <RouterLink class="link-cell" :to="`/research/hotspots/${h.hotspot_id}`">
+                        <strong>{{ h.title }}</strong>
+                      </RouterLink>
+                    </td>
+                    <td data-label="研究问题" class="research-wrap">{{ h.question || '—' }}</td>
+                    <td data-label="查询器"><span class="mono">{{ h.queryer_count }}</span></td>
+                    <td data-label="命中"><span class="mono">{{ h.match_count }}</span></td>
+                    <td data-label="未读">
+                      <span v-if="h.unread_count" class="nav-link__count nav-link__count--alert">{{ h.unread_count }}</span>
+                      <span v-else class="muted">—</span>
+                    </td>
+                    <td data-label="更新时间"><span class="mono muted">{{ fmtTime(h.updated_at) }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <EmptyState
+              v-else
+              title="还没有研究热点"
+              hint="研究热点由一个持续关注的问题和 1–N 个查询器组成；新分析完成后会自动重新匹配。"
+              icon="flask-conical"
+            />
+          </div>
+
+          <div v-else-if="active === 'sessions'">
             <div v-if="sessions.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>session</th><th>run</th><th>gene × test</th><th>profile</th><th>status</th><th>created</th></tr></thead>
+                <thead><tr><th>会话 ID</th><th>运行记录</th><th>暴露 × 结局</th><th>分析类型</th><th>治理 Profile</th><th>状态</th><th>创建时间</th></tr></thead>
                 <tbody>
                   <tr
                     v-for="s in sessions"
@@ -167,27 +343,30 @@ onMounted(() => void load())
                     @click="goRow($event, `/research/sessions/${s.session_id}`)"
                     @keydown.enter="goRow($event, `/research/sessions/${s.session_id}`)"
                   >
-                    <td data-label="session">
+                    <td data-label="会话 ID">
                       <RouterLink class="link-cell" :to="`/research/sessions/${s.session_id}`">
-                        {{ shortId(s.session_id) }}
+                        <LongId :value="s.session_id" :head="9" :tail="4" :copy="false" />
                       </RouterLink>
                     </td>
-                    <td data-label="run"><span class="mono muted">{{ shortId(s.run_id, 16) }}</span></td>
-                    <td data-label="gene × test">{{ s.gene }} × {{ s.test_name }}</td>
-                    <td data-label="profile"><code>{{ s.profile }}</code></td>
-                    <td data-label="status"><code>{{ s.status }}</code><span v-if="s.label" class="muted"> · {{ s.label }}</span></td>
-                    <td data-label="created"><span class="mono muted">{{ fmtTime(s.created_at) }}</span></td>
+                    <td data-label="运行记录">
+                      <span class="mono muted" :title="s.run_id">{{ shortId(s.run_id, 16) }}</span>
+                    </td>
+                    <td data-label="暴露 × 结局" class="research-wrap">{{ s.gene }} × {{ s.test_name }}</td>
+                    <td data-label="分析类型"><code>{{ s.analysis_type || 'association' }}</code></td>
+                    <td data-label="治理 Profile"><code>{{ s.profile }}</code></td>
+                    <td data-label="状态"><code>{{ s.status }}</code><span v-if="s.label" class="muted"> · {{ s.label }}</span></td>
+                    <td data-label="创建时间"><span class="mono muted">{{ fmtTime(s.created_at) }}</span></td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="还没有研究会话" hint="在右侧创建第一个 AMR 关联会话。" icon="chart" />
+            <EmptyState v-else title="还没有研究会话" hint="先点右上角「新建项目」创建研究项目，再新建会话生成分析草案。" icon="chart" />
           </div>
 
           <div v-else-if="active === 'studies'">
             <div v-if="studies.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>study</th><th>question</th><th>status</th><th>D</th></tr></thead>
+                <thead><tr><th>研究项目</th><th>研究问题</th><th>状态</th><th>数据级别</th></tr></thead>
                 <tbody>
                   <tr
                     v-for="s in studies"
@@ -197,27 +376,31 @@ onMounted(() => void load())
                     @click="goRow($event, `/research/studies/${s.study_id}`)"
                     @keydown.enter="goRow($event, `/research/studies/${s.study_id}`)"
                   >
-                    <td data-label="study"><RouterLink class="link-cell" :to="`/research/studies/${s.study_id}`">{{ shortId(s.study_id) }}</RouterLink></td>
-                    <td data-label="question">{{ s.question }}</td>
-                    <td data-label="status"><code>{{ s.status }}</code></td>
-                    <td data-label="D"><span class="mono">D{{ s.data_class }}</span></td>
+                    <td data-label="研究项目">
+                      <RouterLink class="link-cell" :to="`/research/studies/${s.study_id}`">
+                        <LongId :value="s.study_id" :head="10" :tail="4" :copy="false" />
+                      </RouterLink>
+                    </td>
+                    <td data-label="研究问题" class="research-wrap">{{ s.question }}</td>
+                    <td data-label="状态"><code>{{ s.status }}</code></td>
+                    <td data-label="数据级别"><span class="mono">D{{ s.data_class }}</span></td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <EmptyState v-else title="还没有 Study" hint="Study 由 MCP 研究请求或旧版研究页创建。" icon="plans" />
+            <EmptyState v-else title="还没有 Study" hint="点右上角「新建项目」创建第一个 Study。" icon="plans" />
           </div>
 
           <div v-else-if="active === 'cohorts'">
             <div v-if="cohorts.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>cohort</th><th>study</th><th>status</th><th>members</th></tr></thead>
+                <thead><tr><th>队列 ID</th><th>研究项目</th><th>状态</th><th>成员数</th></tr></thead>
                 <tbody>
                   <tr v-for="c in cohorts" :key="c.cohort_id">
-                    <td data-label="cohort"><span class="mono">{{ shortId(c.cohort_id) }}</span></td>
-                    <td data-label="study"><span class="mono muted">{{ shortId(c.study_id) }}</span></td>
-                    <td data-label="status"><code>{{ c.status }}</code></td>
-                    <td data-label="members"><span class="mono">{{ c.n_members ?? '—' }}</span></td>
+                    <td data-label="队列 ID"><LongId :value="c.cohort_id" :head="9" :tail="4" :copy="false" /></td>
+                    <td data-label="研究项目"><LongId :value="c.study_id" :head="10" :tail="4" :copy="false" /></td>
+                    <td data-label="状态"><code>{{ c.status }}</code></td>
+                    <td data-label="成员数"><span class="mono">{{ c.n_members ?? c.members?.length ?? '—' }}</span></td>
                   </tr>
                 </tbody>
               </table>
@@ -228,12 +411,12 @@ onMounted(() => void load())
           <div v-else-if="active === 'plans'">
             <div v-if="plans.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>plan</th><th>study</th><th>status</th></tr></thead>
+                <thead><tr><th>计划 ID</th><th>研究项目</th><th>状态</th></tr></thead>
                 <tbody>
                   <tr v-for="p in plans" :key="p.plan_id">
-                    <td data-label="plan"><span class="mono">{{ shortId(p.plan_id) }}</span></td>
-                    <td data-label="study"><span class="mono muted">{{ shortId(p.study_id) }}</span></td>
-                    <td data-label="status"><code>{{ p.status }}</code></td>
+                    <td data-label="计划 ID"><LongId :value="p.plan_id" :head="9" :tail="4" :copy="false" /></td>
+                    <td data-label="研究项目"><LongId :value="p.study_id" :head="10" :tail="4" :copy="false" /></td>
+                    <td data-label="状态"><code>{{ p.status }}</code></td>
                   </tr>
                 </tbody>
               </table>
@@ -244,14 +427,14 @@ onMounted(() => void load())
           <div v-else>
             <div v-if="claims.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>claim</th><th>type</th><th>level</th><th>status</th><th>wording</th></tr></thead>
+                <thead><tr><th>断言 ID</th><th>类型</th><th>证据等级</th><th>状态</th><th>表述</th></tr></thead>
                 <tbody>
                   <tr v-for="c in claims" :key="c.claim_id">
-                    <td data-label="claim"><span class="mono">{{ shortId(c.claim_id) }}</span></td>
-                    <td data-label="type">{{ c.claim_type }}</td>
-                    <td data-label="level">{{ c.evidence_level }}</td>
-                    <td data-label="status"><code>{{ c.status }}</code></td>
-                    <td data-label="wording">{{ c.wording }}</td>
+                    <td data-label="断言 ID"><LongId :value="c.claim_id" :head="9" :tail="4" :copy="false" /></td>
+                    <td data-label="类型">{{ c.claim_type }}</td>
+                    <td data-label="证据等级">{{ c.evidence_level }}</td>
+                    <td data-label="状态"><code>{{ c.status }}</code></td>
+                    <td data-label="表述" class="research-wrap">{{ c.wording }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -261,21 +444,111 @@ onMounted(() => void load())
         </template>
       </section>
 
-      <aside class="stack">
-        <section class="card card--pad">
-          <h2 class="card__title">新建研究会话</h2>
-          <p class="card__hint" style="margin: 4px 0 14px">
-            从既有 run 生成确定性 AMR 关联统计、图、报告与论文草案。
-          </p>
-          <form class="form" @submit.prevent="createSession">
+
+    </div>
+  </div>
+
+    <section class="card card--pad research-tools">
+      <div>
+        <h2 class="card__title">研究工具</h2>
+        <p class="card__hint">系统发育规划与多变量 logistic 回归仍在迁移中。</p>
+      </div>
+      <div class="inline-actions">
+        <RouterLink class="btn btn--ghost btn--sm" to="/research/phylo"><Icon name="plans" /> 系统发育</RouterLink>
+        <RouterLink class="btn btn--ghost btn--sm" to="/research/stats"><Icon name="chart" /> Logistic</RouterLink>
+      </div>
+    </section>
+
+  <Teleport to="body">
+    <template v-if="createPanel">
+      <div class="overlay" @click="createPanel = null" />
+      <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="research-drawer-title">
+        <div class="drawer__head">
+          <div>
+            <h2 id="research-drawer-title" class="drawer__title">
+              {{ createPanel === 'project' ? '新建研究项目' : '新建研究会话' }}
+            </h2>
+            <p class="card__hint" style="margin-top: 2px">
+              {{ createPanel === 'project'
+                ? '先定义研究问题与数据边界；创建后进入项目页管理队列、计划与断言。'
+                : '从已有 run 生成分析草案；通用模式读取 Cohort，可跨多个 run。' }}
+            </p>
+          </div>
+          <button class="icon-btn" type="button" aria-label="关闭" @click="createPanel = null">
+            <Icon name="x" />
+          </button>
+        </div>
+        <div class="drawer__body">
+          <div v-if="error" class="form-error" style="margin-bottom: 12px">{{ error }}</div>
+          <div v-if="createPanel === 'project'"><section class="card card--pad">
+          <form class="form" @submit.prevent="createStudy">
+            <div class="field">
+              <label class="field__label" for="study-question">研究问题</label>
+              <textarea
+                id="study-question"
+                v-model="studyForm.question"
+                class="textarea"
+                rows="3"
+                required
+                placeholder="例如：blaKPC 是否与肺炎克雷伯菌 meropenem 耐药相关？"
+              />
+            </div>
+            <div class="field">
+              <label class="field__label" for="study-pathogen">
+                病原范围 <span class="field__optional">可选</span>
+              </label>
+              <input
+                id="study-pathogen"
+                v-model="studyForm.pathogen_scope"
+                class="input"
+                placeholder="例如 KPN / Klebsiella pneumoniae"
+              />
+            </div>
+            <div class="field">
+              <label class="field__label" for="study-dclass">数据级别</label>
+              <select id="study-dclass" v-model.number="studyForm.data_class" class="select">
+                <option :value="0">D0 · 公开知识</option>
+                <option :value="1">D1 · 聚合统计</option>
+                <option :value="2">D2 · 单株结果（默认）</option>
+                <option :value="3">D3 · 本地敏感数据</option>
+                <option :value="4">D4 · 个人信息</option>
+              </select>
+            </div>
+            <div class="form__actions">
+              <button class="btn btn--primary" type="submit" :disabled="studyBusy">
+                <span v-if="studyBusy" class="spinner" />
+                <Icon v-else name="plus" />
+                创建研究项目
+              </button>
+            </div>
+          </form>
+        </section>
+
+        </div>
+          <div v-else><section class="card card--pad">
+          <div class="session-mode">
+            <button
+              type="button"
+              class="chip"
+              :class="{ 'is-active': sessionMode === 'legacy' }"
+              @click="sessionMode = 'legacy'"
+            >
+              快速单基因
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ 'is-active': sessionMode === 'generic' }"
+              @click="sessionMode = 'generic'"
+            >
+              通用关联
+            </button>
+          </div>
+
+          <form v-if="sessionMode === 'legacy'" class="form" @submit.prevent="createSession">
             <div class="field">
               <label class="field__label" for="r-run">运行记录</label>
-              <select id="r-run" v-model="form.run_id" class="select" required>
-                <option value="">请选择 run</option>
-                <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
-                  {{ shortId(run.run_id, 16) }} · {{ run.strain_ids.join(', ') || '无样本' }}
-                </option>
-              </select>
+              <RunPicker v-model="form.run_id" :runs="runs" />
               <p v-if="!runs.length" class="field__hint">还没有可用的运行记录；请先完成一次分析。</p>
             </div>
             <div class="field">
@@ -313,19 +586,202 @@ onMounted(() => void load())
               </button>
             </div>
           </form>
+
+          <form v-else class="form" @submit.prevent="createSession">
+            <div class="field">
+              <label class="field__label" for="g-cohort">数据范围（Cohort，可跨 run）</label>
+              <select
+                id="g-cohort"
+                v-model="genericForm.cohort_id"
+                class="select"
+                required
+                @change="syncStudyFromCohort"
+              >
+                <option value="">请选择 Cohort</option>
+                <option v-for="c in cohorts" :key="c.cohort_id" :value="c.cohort_id">
+                  {{ shortId(c.cohort_id) }} · {{ c.name || '未命名队列' }} · {{ c.status }} · {{ c.n_members ?? c.members?.length ?? 0 }} 成员
+                </option>
+              </select>
+              <p v-if="!cohorts.length" class="field__hint">
+                还没有 Cohort；请先在 Study 项目页创建并冻结队列。
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="field__label">暴露变量</label>
+              <div v-for="(row, index) in genericForm.exposures" :key="`e-${index}`" class="generic-row">
+                <select v-model="row.kind" class="select generic-row__kind">
+                  <option value="gene">基因</option>
+                  <option value="plasmid">质粒</option>
+                  <option value="serotype">血清型</option>
+                  <option value="mlst_st">MLST ST</option>
+                  <option value="species">物种</option>
+                  <option value="metadata">元数据</option>
+                </select>
+                <input
+                  v-model="row.name"
+                  class="input"
+                  :placeholder="row.kind === 'metadata' ? '字段名，如 sample_source' : row.kind === 'gene' ? '基因名，如 blaKPC-33' : '变量名（可选）'"
+                />
+                <input
+                  v-if="!['gene', 'plasmid'].includes(row.kind)"
+                  v-model="row.value"
+                  class="input"
+                  placeholder="取值，如 clinical / O3:K6"
+                />
+                <button class="icon-btn" type="button" title="删除暴露" @click="removeExposure(index)">
+                  <Icon name="x" :size="13" />
+                </button>
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="addExposure">
+                <Icon name="plus" /> 添加暴露变量
+              </button>
+            </div>
+
+            <div class="field">
+              <label class="field__label">结局表型</label>
+              <div v-for="(row, index) in genericForm.outcomes" :key="`o-${index}`" class="generic-row">
+                <input
+                  v-model="row.test_name"
+                  class="input"
+                  placeholder="药敏检测名，如 meropenem"
+                />
+                <button class="icon-btn" type="button" title="删除表型" @click="removeOutcome(index)">
+                  <Icon name="x" :size="13" />
+                </button>
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" @click="addOutcome">
+                <Icon name="plus" /> 添加表型
+              </button>
+            </div>
+
+            <label class="field field--inline">
+              <input v-model="genericForm.multiple_testing" type="checkbox" />
+              <span>多重比较校正（Benjamini–Hochberg q 值）</span>
+            </label>
+
+            <div class="field">
+              <label class="field__label" for="g-profile">治理 Profile</label>
+              <select id="g-profile" v-model="genericForm.profile" class="select">
+                <option value="open-test">open-test</option>
+                <option value="research">research</option>
+                <option value="publication">publication</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="g-study">关联 Study <span class="field__optional">可选</span></label>
+              <select id="g-study" v-model="genericForm.study_id" class="select">
+                <option value="">不关联</option>
+                <option v-for="s in studies" :key="s.study_id" :value="s.study_id">{{ s.study_id }} · {{ s.question }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="g-note">研究说明 <span class="field__optional">可选</span></label>
+              <textarea id="g-note" v-model="genericForm.note" class="textarea" rows="3" />
+            </div>
+            <div class="form__actions">
+              <button class="btn btn--primary" type="submit" :disabled="busy">
+                <span v-if="busy" class="spinner" />
+                <Icon v-else name="plus" />
+                生成通用草案
+              </button>
+            </div>
+          </form>
         </section>
 
-        <section class="card card--pad">
-          <h2 class="card__title" style="margin-bottom: 12px">高级研究工具</h2>
-          <p class="card__hint" style="margin-bottom: 12px">
-            系统发育与多变量 logistic 回归仍在旧版研究页；迁移到 SPA 的下一批。
-          </p>
-          <div class="inline-actions">
-            <RouterLink class="btn btn--ghost btn--sm" to="/research/phylo"><Icon name="plans" /> 系统发育</RouterLink>
-            <RouterLink class="btn btn--ghost btn--sm" to="/research/stats"><Icon name="chart" /> Logistic</RouterLink>
-          </div>
-        </section>
+        </div>
+        </div>
       </aside>
-    </div>
-  </div>
+    </template>
+  </Teleport>
 </template>
+
+
+<style scoped>
+.research-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+}
+.research-wrap {
+  max-width: 46ch;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.research-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: var(--sp-4);
+}
+.research-kpi {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-card);
+  background: var(--surface);
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+.research-kpi:hover {
+  border-color: var(--accent-line);
+}
+.research-kpi.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.research-kpi__label {
+  font-size: var(--fs-xs);
+}
+.research-kpi__value {
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+}
+.research-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: var(--sp-4);
+}
+.drawer__body .card {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.drawer__body .card__body,
+.drawer__body .card__head {
+  padding-left: 0;
+  padding-right: 0;
+}
+.session-mode {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.generic-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.generic-row__kind {
+  max-width: 110px;
+}
+.field--inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-direction: row;
+}
+</style>

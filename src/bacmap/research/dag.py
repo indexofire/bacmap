@@ -16,7 +16,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from bacmap.research.operators.spec import OperatorError, OperatorSpec, PortType, get_operator
+from bacmap.research.operators.spec import (
+    Operator,
+    OperatorError,
+    OperatorSpec,
+    PortType,
+    get_operator,
+)
 
 DAG_SCHEMA: Literal["bacmap.research.dag/1"] = "bacmap.research.dag/1"
 NODE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -56,7 +62,7 @@ class ResearchDag(BaseModel):
             raise DagValidationError(problems)
 
     def operator_of(self, node: DagNode) -> OperatorSpec:
-        return get_operator(node.op).spec
+        return _resolve_operator_ref(node).spec
 
     def producers(self) -> dict[str, OperatorSpec]:
         return {node.id: self.operator_of(node) for node in self.nodes}
@@ -103,11 +109,26 @@ def _check_node_ids(dag: ResearchDag) -> list[str]:
     return problems
 
 
+def _resolve_operator_ref(node: DagNode) -> Operator:
+    """Resolve a node operator, requiring an exact ``name@version`` reference.
+
+    Unversioned names resolve to "latest" and would let a newly registered version
+    silently change execution under an already confirmed plan hash/cache key.
+    """
+    name, sep, version = node.op.partition("@")
+    if not sep or not name or not version or "@" in version:
+        raise OperatorError(
+            "unversioned_operator",
+            f"operator reference must be '<name>@<version>': {node.op!r}",
+        )
+    return get_operator(node.op)
+
+
 def _resolve_specs(dag: ResearchDag, problems: list[str]) -> dict[str, OperatorSpec]:
     specs: dict[str, OperatorSpec] = {}
     for node in dag.nodes:
         try:
-            op = get_operator(node.op)
+            op = _resolve_operator_ref(node)
         except OperatorError as exc:
             problems.append(f"node {node.id}: {exc.message}")
             continue
@@ -199,6 +220,11 @@ def _check_data_class(dag: ResearchDag, specs: dict[str, OperatorSpec]) -> list[
 
 
 def _check_execution(dag: ResearchDag) -> list[str]:
+    if dag.execution.on_failure == "continue":
+        return [
+            "execution.on_failure='continue' is not supported yet; "
+            "only 'fail_fast' is implemented"
+        ]
     return []
 
 
@@ -254,5 +280,6 @@ def parallel_waves(dag: ResearchDag) -> list[list[DagNode]]:
 
 
 def port_type_of(dag: ResearchDag, node_id: str, port: str) -> PortType:
-    spec = get_operator(next(n.op for n in dag.nodes if n.id == node_id)).spec
+    node = next(n for n in dag.nodes if n.id == node_id)
+    spec = _resolve_operator_ref(node).spec
     return spec.outputs[port]

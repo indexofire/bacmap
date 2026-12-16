@@ -18,6 +18,14 @@ import sys
 from pathlib import Path
 
 
+def _is_single_base_snp(ref: str, alt: str) -> bool:
+    """True only when REF is one base and every comma-separated ALT is one base."""
+    if len(ref) != 1 or not alt:
+        return False
+    alts = alt.split(",")
+    return bool(alts) and all(len(allele) == 1 for allele in alts)
+
+
 def read_vcf(vcf_path: str, min_qual: float = 30.0) -> tuple[list[str], list[list[str]]]:
     opener = gzip.open if vcf_path.endswith(".gz") else open
 
@@ -40,7 +48,7 @@ def read_vcf(vcf_path: str, min_qual: float = 30.0) -> tuple[list[str], list[lis
             alt = fields[4]
             qual_str = fields[5]
 
-            if len(ref) != 1 or not alt or len(alt.split(",")[0]) != 1:
+            if not _is_single_base_snp(ref, alt):
                 continue
 
             try:
@@ -88,6 +96,8 @@ def build_snp_matrix(
     for fields in variants:
         ref = fields[3]
         alt = fields[4]
+        if not _is_single_base_snp(ref, alt):
+            continue
         alts = alt.split(",")
         fmt_keys = fields[8].split(":")
         gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else 0

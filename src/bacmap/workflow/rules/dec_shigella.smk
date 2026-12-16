@@ -21,6 +21,7 @@ rule dec_pathotype:
         db = "eco_dec"
     threads: _thread_cap(4)
     shell:
-        "mkdir -p $(dirname {output.result}) && "
-        "{params.python} {params.py_script} --contigs {input.contigs} "
-        "--out {output.result} --workdir {params.workdir} --db {params.db}"
+        "mkdir -p $(dirname {output.result:q}) && "
+        "{params.python:q} {params.py_script:q} --contigs {input.contigs:q} "
+        "--out {output.result:q} --workdir {params.workdir:q} "
+        "--db {params.db:q}"

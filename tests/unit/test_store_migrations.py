@@ -191,7 +191,7 @@ class TestDataDbVersioned:
         assert strain_metadata.StrainMetadataService(db).get("S1") is not None
         from bacmap.store.schema import data_migrations
 
-        assert schema_version(db) == len(data_migrations()) == 9
+        assert schema_version(db) == len(data_migrations()) == 11
         assert (tmp_path / "bacmap.sqlite.bak-v0").is_file()
 
 
@@ -220,15 +220,22 @@ class TestKnowledgeDbVersioned:
         store.import_candidate(
             {"title": "Salmonella outbreak", "content": "cluster in 2025"}, imported_by="t"
         )
-        assert schema_version(db) == len(knowledge_migrations()) == 1
+        assert schema_version(db) == len(knowledge_migrations()) == 2
         assert store.search("Salmonella"), "FTS 触发器必须随迁移建好"
 
     def test_legacy_knowledge_adopted(self, tmp_path: Path):
         from bacmap.store import knowledge
+        from bacmap.store.schema import knowledge_migrations
 
         db = tmp_path / "knowledge.sqlite"
         with sqlite3.connect(db) as conn:
-            conn.executescript(knowledge.LEGACY_DDL)
+            # 旧库只有 entries 表与数据，没有 FTS 虚拟表/触发器。
+            conn.execute(knowledge.DDL_STATEMENTS[0])
+            conn.execute(
+                "INSERT INTO knowledge_entries (title, content, imported_at)"
+                " VALUES ('Legacy outbreak', 'old cluster', 'x')"
+            )
         store = knowledge.KnowledgeStore(db)
-        assert schema_version(db) == 1
-        assert store.search("anything") == []
+        assert schema_version(db) == len(knowledge_migrations()) == 2
+        hits = store.search("Legacy")
+        assert [h["title"] for h in hits] == ["Legacy outbreak"]

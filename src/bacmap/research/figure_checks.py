@@ -8,9 +8,9 @@ PDF/PNG 解析依赖）：
   （字形程序内联，matplotlib 默认即 Type3）时判"未嵌入"。matplotlib 不使用
   ObjStm，token 可直接扫描；完全扫描不到字体 token 的 PDF（纯图像图）视为无文本，
   放行（已知放行面，见模块测试）。
-- **PNG**：签名与 chunk 结构（含 CRC）、IHDR 合法（尺寸>0、色彩类型 ∈
-  灰度/RGB/索引/灰度A/RGBA、位深 ≤16）、pHYs 密度 ≥ 契约 dpi；缺 pHYs 视为
-  无法验证（契约要求栅格 ≥300 dpi，写不出密度即不合格）。
+- **PNG**：签名与 chunk 结构（含 CRC、完整 IDAT/IEND、无中途截断）、IHDR 合法
+  （尺寸>0、色彩类型 ∈ 灰度/RGB/索引/灰度A/RGBA、位深 ≤16）、pHYs 密度 ≥ 契约
+  dpi；缺 pHYs 视为无法验证（契约要求栅格 ≥300 dpi，写不出密度即不合格）。
 - **SVG**：XML 良构（ElementTree 解析）。
 
 规则贴合实测：bacmap-figures:py312（matplotlib 3.10，PDF fonttype=3 默认）产出
@@ -49,28 +49,45 @@ def _pdf_problems(data: bytes) -> list[str]:
     return problems
 
 
-def _iter_png_chunks(data: bytes):
+def _iter_png_chunks(
+    data: bytes,
+) -> tuple[list[tuple[bytes, bytes, bytes]], bool, bool]:
+    """Return (complete chunks, saw IEND, truncated mid-chunk)."""
+    chunks: list[tuple[bytes, bytes, bytes]] = []
+    saw_iend = False
+    truncated = False
     offset = len(_PNG_SIGNATURE)
-    while offset + 8 <= len(data):
+    while offset < len(data):
+        if offset + 8 > len(data):
+            truncated = True
+            break
         length = int.from_bytes(data[offset : offset + 4], "big")
         chunk = data[offset + 4 : offset + 8]
-        body = data[offset + 8 : offset + 8 + length]
-        crc = data[offset + 8 + length : offset + 12 + length]
-        if len(body) < length or len(crc) < 4:
-            return  # 截断：由 IHDR/pHYs 检查兜底报错
-        yield chunk, body, crc
+        body_start = offset + 8
+        body_end = body_start + length
+        crc_end = body_end + 4
+        if crc_end > len(data):
+            truncated = True
+            break
+        body = data[body_start:body_end]
+        crc = data[body_end:crc_end]
+        chunks.append((chunk, body, crc))
         if chunk == b"IEND":
-            return
-        offset += 12 + length
+            saw_iend = True
+            break
+        offset = crc_end
+    return chunks, saw_iend, truncated
 
 
-def _png_problems(data: bytes, min_dpi: int) -> list[str]:
+def _png_problems(data: bytes, min_dpi: int) -> list[str]:  # noqa: C901 — 顺序检查
     problems: list[str] = []
     if not data.startswith(_PNG_SIGNATURE):
         return ["PNG 签名无效（不是 PNG 文件）"]
+    chunks, saw_iend, truncated = _iter_png_chunks(data)
     ihdr: bytes | None = None
     phys: bytes | None = None
-    for chunk, body, crc in _iter_png_chunks(data):
+    saw_idat = False
+    for chunk, body, crc in chunks:
         if zlib.crc32(chunk + body) & 0xFFFFFFFF != int.from_bytes(crc, "big"):
             problems.append(f"PNG chunk {chunk.decode('latin-1', '?')} CRC 校验失败")
             return problems
@@ -78,6 +95,14 @@ def _png_problems(data: bytes, min_dpi: int) -> list[str]:
             ihdr = body
         if chunk == b"pHYs" and phys is None:
             phys = body
+        if chunk == b"IDAT":
+            saw_idat = True
+    if truncated:
+        problems.append("PNG 数据在 chunk 中途被截断（文件不完整）")
+    if not saw_idat:
+        problems.append("PNG 缺少 IDAT 图像数据 chunk")
+    if not saw_iend:
+        problems.append("PNG 缺少 IEND 结束 chunk（文件不完整）")
     if ihdr is None or len(ihdr) < 13:
         problems.append("PNG 缺少有效的 IHDR chunk")
         return problems

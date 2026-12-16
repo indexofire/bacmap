@@ -83,6 +83,7 @@ returns each gate's blockers; `ready=true` still requires human review.
 
 Run `bacmap start web` and open **研究 / Research**. The Web is the primary review surface:
 
+0. use **New research project** on the right: enter the research question, pathogen scope and data level to create a Study (or use `bacmap research study create`); the project page opens after creation;
 1. choose a run from the dropdown (or type a `run_id` when no runs exist);
 2. enter gene/phenotype, choose a governance profile, optionally link a Study/Cohort/Plan and
    add a research note;
@@ -112,6 +113,164 @@ Run `bacmap start web` and open **研究 / Research**. The Web is the primary re
 Natural-language research instructions are handled by an external agent over MCP (Pi/Hermes/
 DSH); the agent can read research objects and propose next steps, while writes currently stay in
 the Web/CLI/API. The Web remains the human review and result-viewing surface.
+
+### How projects and sessions relate
+
+- **Study (research project)**: the question and governance boundary (pathogen scope, data
+  level, status); it can contain zero or many sessions, cohorts, plans and claims.
+- **Cohort**: freezes the set of runs/samples; a plan can only be built after freezing.
+- **AnalysisPlan**: binds the frozen cohort to an analysis spec and carries a deterministic
+  hash after freezing.
+- **Research session**: one concrete analysis draft generated from a run + gene + phenotype
+  (2×2 table, figure, report, manuscript skeleton); selecting “link Study” files it under the
+  project.
+- **Claim**: a research conclusion requiring an evidence level and human review.
+
+So a session is optional immediately after creating a Study. Keep the project empty while you
+are only registering the question; when you want a concrete AMR association analysis, create a
+session from an existing run and link it to the Study. For the publication-oriented path use
+Study → Cohort (freeze) → Plan (freeze) → Session → Experiment → Claim →
+publication-readiness.
+
+## Generic association sessions
+
+The research page offers two session modes:
+
+- **Quick single gene**: the original P1 single-run × single-gene × single-phenotype snapshot;
+- **Generic association**: select a Cohort (members may span runs), provide one or more
+  exposures and outcomes, and get multiple 2×2 results with Benjamini–Hochberg correction.
+
+Exposure kinds:
+
+| kind | Meaning | Example |
+|---|---|---|
+| `gene` | AMR/virulence gene presence | `blaKPC-33` |
+| `plasmid` | PlasmidFinder replicon presence | `IncF` |
+| `serotype` | serotype from the strain index | `O3:K6` |
+| `mlst_st` | MLST ST | `ST11` |
+| `species` | species | `Klebsiella_pneumoniae` |
+| `metadata` | wet-lab metadata value | `sample_source=clinical` |
+
+Outcomes are binary susceptibility tests from `lab_results`; one session may contain several
+tests. CLI example:
+
+```bash
+bacmap research create \
+  --analysis-type association \
+  --cohort <cohort_id> \
+  --spec '{
+    "cohort_id":"<cohort_id>",
+    "exposures":[{"kind":"gene","name":"blaKPC-33"},
+                 {"kind":"metadata","name":"sample_source","value":"clinical"}],
+    "outcomes":[{"test_name":"meropenem"},{"test_name":"ciprofloxacin"}],
+    "multiple_testing":"bh"
+  }'
+```
+
+Generic sessions produce `report.md` and `manuscript.md`; the result table is rendered on the
+session page. They do not create the single-gene standard figure. Lineage and confounder
+adjustment are still out of scope for this path — use the advanced stats/advstats or DAG
+operators for those models.
+
+## Research hotspots and queryers (v1.10.75)
+
+A hotspot is a persistent research question that owns one or more **queryers**. The
+`researcher` role (and `admin`) can create hotspots and mine matches; `analyst` can read
+research data but cannot create hotspots or promote matches.
+
+- Web: `/console/research/hotspots` (also the “研究热点” tab on `/console/research`).
+- A queryer is a **controlled DSL**. Fields come from a fixed registry (species/ST/serotype,
+  AMR genes, plasmids, wet-lab metadata, lab results, assembly metrics); the AI layer only
+  translates natural language into this DSL and never emits SQL or runs code.
+- Creating a queryer runs a one-time backfill. After that, the Web daemon watches
+  `task.state` → `succeeded` events: `analyze`/`reanalyze` re-evaluates only the run's
+  strains, while `record` re-evaluates the affected strains/specimens. Matches are
+  deduplicated by queryer version + strain + run and appear as unread counts.
+  Unread state is **per user** (`research_match_reads`); the `seen_at` returned by the API
+  is the requesting user's read time, while legacy global `seen_at` values are treated as
+  already read. Marking one user's matches read does not hide them from another researcher.
+
+```json
+{
+  "all": [
+    {"field": "amr_gene", "op": "contains_any", "value": ["blaNDM", "blaKPC"]},
+    {"field": "province", "op": "in", "value": ["广东", "广西"]},
+    {"field": "collection_date", "op": "gte", "value": "2025-01-01"},
+    {"field": "lab_interpretation", "op": "eq", "value": "R"}
+  ]
+}
+```
+
+`contains_any` / `contains_all` / `contains_none` are substring matches over gene or
+plasmid lists; text/date/number fields support `eq`, `ne`, `in`, `gte`, `lte`, and
+`contains`. `all` is AND, `any` is OR, and the two groups are combined with AND.
+
+“Promote to Study” creates a Study + Cohort and a **draft analysis plan** from the current
+match set: the cohort is frozen, exposures are the top enriched AMR genes and outcomes are
+the binary lab tests with both R and S in the match set. Review/edit the plan before
+freezing; `create_plan=false` (CLI `--no-plan`) skips the plan draft. On the Study page,
+draft plans can be edited inline before freezing — frozen plans are immutable. API endpoints:
+
+```
+GET/POST /api/v1/research/hotspots
+GET/POST /api/v1/research/hotspots/fields
+POST     /api/v1/research/hotspots/preview
+POST     /api/v1/research/hotspots/translate
+GET      /api/v1/research/hotspots/{id}
+POST     /api/v1/research/hotspots/{id}/queryers
+POST     /api/v1/research/hotspots/{id}/scan
+POST     /api/v1/research/hotspots/{id}/promote
+POST     /api/v1/research/queryers/{id}/scan
+```
+
+The first version is deterministic and local: no arbitrary SQL, no scripts, and no
+automatic claims. Literature retrieval and gene-polymorphism workflows remain later phases.
+
+### Mining summary (v1.10.76)
+
+`GET /api/v1/research/hotspots/{id}/mining` (and `bacmap research hotspot mining`) turns the
+current match set into a descriptive overview:
+
+- distributions by species, MLST ST, province, sample source and collection month;
+- lab test R/S/I counts (used to seed the plan draft's binary outcomes);
+- AMR gene frequency in the match set vs a background set (`all` or `same_species`);
+- odds ratio, 95% CI, Fisher p and Benjamini–Hochberg q for genes present in at least
+  `min_matches` matches, plus `lift` against the background;
+- gene pairs co-occurring in the match set (descriptive, no combination significance);
+- warnings for an empty background, missing index rows or a truncated background.
+
+```bash
+bacmap research hotspot create --title "Carbapenem resistance" --question "New NDM/KPC combinations?"
+bacmap research queryer add <hotspot_id> --name "NDM" \
+  --dsl '{"all":[{"field":"amr_gene","op":"contains_any","value":["blaNDM"]}]}'
+bacmap research hotspot mining <hotspot_id> --background same_species --json
+bacmap research hotspot promote <hotspot_id>
+```
+
+The output is a screening summary: it does not create Claims, change evidence levels, or
+establish causation. Confirm candidates on independent data.
+
+### Hotspot reports (v1.10.77)
+
+A hotspot can generate a reproducible Markdown report from its current match set:
+
+```bash
+bacmap research hotspot report <hotspot_id> --background same_species --out hotspot.md
+bacmap research hotspot reports <hotspot_id>
+```
+
+`POST /api/v1/research/hotspots/{id}/report` renders the report, writes it under
+`$BACMAP_HOME/research/hotspots/<hotspot_id>/reports/<report_id>.md` (0600), and records
+the SHA256, background mode, queryer filter and generator in `research_hotspot_reports`.
+`GET /api/v1/research/hotspots/{id}/report.md` returns the latest report (or a specific
+`report_id`).
+
+The report contains the hotspot metadata, queryer range, methods, gene enrichment,
+distributions, temporal trend, co-occurring gene pairs, up to 500 matched strains and the
+limitations/warnings. It deliberately excludes patient names, phone numbers and other
+identity fields. It is a screening artifact, not a paper or a clinical conclusion.
+
+
 
 ## 5. JSON API
 
@@ -176,9 +335,12 @@ reproducible from the named run plus local GOM/lab databases. P2 core objects ar
 - `GET /api/v1/research/benchmarks/osf-cohort` (L2 cohort/phenotype summary)
 - `GET /api/v1/research/benchmarks/verify?dataset=...` (SHA-256 + row-count checks)
 
-A cohort must be frozen before a plan; a plan carries a deterministic hash; a claim records type,
-evidence level and review status. Claim review enforces a minimum level/wording gate
-(association E2, transmission E3+time/epidemiology, causal E3+design, mechanism E4+functional).
+A cohort must be frozen before a plan, and the cohort must belong to the same Study; a plan
+carries a deterministic hash. Sessions inherit the linked Study's `data_class` (including the
+legacy single-gene path) and reject cohort/plan links that belong to a different Study. A claim
+records type, evidence level and review status. Claim review enforces a minimum level/wording
+gate (association E2, transmission E3+time/epidemiology, causal E3+design, mechanism E4+functional);
+`rejected` and `approved_for_export` are terminal states and cannot transition again.
 The Web `/research/studies/{id}` page lists cohorts, plans and claims for a study.
 
 The statistics layer also provides:
@@ -213,6 +375,8 @@ The repository ships **code and manifests**, not the data. Public snapshots are 
 | L2 | OSF n78q3 outbreak + colistin | phenotype missingness, cohort composition, negative-result handling |
 
 Run them with `bacmap research benchmark amr|bvbrc|osf|verify-bvbrc|verify-osf`, or use the API.
+Snapshot manifests must list files inside the dataset directory and include a valid SHA-256 for
+each file; missing hashes, traversal paths, size/row mismatches fail verification.
 The L1 benchmark deliberately keeps CTX-M as a **negative/confounded example**: a crude OR below 1
 must not be rewritten as a protective mechanism. L2 reports 37.6% colistin-phenotype coverage and
 preserves the original study's negative GWAS result.
@@ -490,7 +654,8 @@ bacmap research stats logistic --data cohort.csv --outcome resistant \
 
 The implementation is deterministic IRLS (no scipy): coefficients, odds ratios, Wald 95%
 CIs, two-sided p-values and diagnostics (events, convergence, separation warning). Rows with
-missing/invalid values are dropped and counted.
+missing/invalid values, non-finite predictors or outcomes other than 0/1 (for example `0.5`)
+are dropped and counted.
 
 Over MCP (local-trusted, D3): `bacmap_research_logistic`.
 
@@ -521,8 +686,11 @@ podman --cgroup-manager=cgroupfs build -t bacmap-stats:r45 docker/stats/r45
 ```
 
 Methods and R engines: `mixed_logistic` (lme4 glmer), `iptw` (WeightIt+survey),
-`matching` (MatchIt 1:1 nearest), `survival_km` (survfit+survdiff), `cox`
-(coxph+cox.zph).
+`matching` (MatchIt 1:1 nearest; requires outcome), `survival_km` (survfit+survdiff),
+`cox` (coxph+cox.zph). `alpha` sets the rendered CI level (`qnorm(1-alpha/2)` / `confint(level=1-alpha)`);
+`n_used` is the fitted sample size (model observations, matched rows, or Cox `fit$n`), while
+`events` remains separate. Deterministic verifier/NLI facts also read every AMR/virulence/plasmid
+panel database and normalized dict MLST results.
 
 ### Research-session tasks (ADR-23: the research plan type)
 
@@ -592,11 +760,17 @@ The package contains:
   met/partial/missing items and evidence IDs;
 - `artifacts/<session_id>/...` — session figures, reports and manuscripts copied with SHA-256;
 - `supplementary/analyses.json` + `analyses.tsv` — persisted analysis results with hashes;
-  the manifest also carries an `analyses` summary list.
+  the manifest also carries an `analyses` summary list;
+- `supplementary/claim-evidence/<claim_id>.md` + `supplementary/claims.json` — current Claim
+  evidence snapshots (report/session, edges, ledger) with SHA-256; each package build takes a
+  fresh snapshot, so the package reflects the reviewed evidence at build time.
 
 The checklist is a draft, not a publication approval. Narrative items (abstract, discussion,
 limitations, generalisability, funding/conflicts) remain `missing` until a human completes them.
-Gate pass is necessary, not sufficient.
+Gate pass is necessary, not sufficient. Submission packages are limited to D0–D2: building or
+downloading a package for a D3/D4 Study (or session) is refused; only artifacts whose resolved
+path stays inside `$BACMAP_HOME/research` are copied. Legacy GET package pages build in a
+temporary directory and never delete versioned package history.
 
 Over MCP (D2, read-only): `bacmap_research_reporting_checklist`.
 

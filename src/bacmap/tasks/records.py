@@ -94,19 +94,19 @@ class LabResultUpdate(BaseModel):
 
     kind: Literal["lab_result_update"] = "lab_result_update"
     result_id: str = Field(min_length=1, max_length=64)
-    category: str | None = Field(default=None, max_length=64)
-    test_name: str | None = Field(default=None, max_length=128)
-    result: str | None = Field(default=None, max_length=256)
-    unit: str | None = None
-    method: str | None = None
-    interpretation: str | None = None
-    standard: str | None = None
-    tested_date: str | None = None
-    tested_by: str | None = None
-    lab: str | None = None
-    notes: str | None = None
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    test_name: str | None = Field(default=None, min_length=1, max_length=128)
+    result: str | None = Field(default=None, min_length=1, max_length=256)
+    unit: str | None = Field(default=None, max_length=64)
+    method: str | None = Field(default=None, max_length=128)
+    interpretation: str | None = Field(default=None, max_length=2000)
+    standard: str | None = Field(default=None, max_length=512)
+    tested_date: str | None = Field(default=None, max_length=64)
+    tested_by: str | None = Field(default=None, max_length=128)
+    lab: str | None = Field(default=None, max_length=256)
+    notes: str | None = Field(default=None, max_length=4000)
     subject_type: Literal["isolate", "specimen"] | None = None
-    subject_id: str | None = None
+    subject_id: str | None = Field(default=None, max_length=128)
     extra: dict[str, str | int | float | bool | None] | None = None
 
     def model_post_init(self, __context: Any) -> None:
@@ -286,7 +286,7 @@ _ADAPTER: TypeAdapter[RecordModel] = TypeAdapter(RecordTask)
 
 
 # 引擎注入的字段不属于记录载荷（提交入口校验时剔除，避免误报 extra_forbidden）。
-ENGINE_KEYS = frozenset({"home", "cores", "submitted_by", "task_id"})
+ENGINE_KEYS = frozenset({"home", "cores", "submitted_by", "task_id", "resumed"})
 
 
 def parse_record(params: dict[str, Any]) -> RecordModel:

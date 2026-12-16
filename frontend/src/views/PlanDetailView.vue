@@ -10,10 +10,12 @@ import { fmtTime, jsonText, shortId } from '../lib/format'
 import { planIntent } from '../lib/plans'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useAuth } from '../composables/useAuth'
 
 const route = useRoute()
 const toast = useToast()
 const breadcrumbs = useBreadcrumbs()
+const { auth, hasPermission } = useAuth()
 const id = String(route.params.id)
 const version = route.query.version ? Number(route.query.version) : undefined
 
@@ -31,6 +33,7 @@ const rejectOpen = ref(false)
 const rejectField = ref<HTMLInputElement>()
 
 const hashPrefix = computed(() => plan.value?.plan_hash.slice(0, 12) ?? '')
+const canConfirm = computed(() => hasPermission('plan.confirm'))
 
 /** 标题用人话意图：`重分析 · 24 个样本`（与计划列表同一套说法）。 */
 const intent = computed(() => (plan.value ? planIntent(plan.value) : ''))
@@ -66,6 +69,7 @@ const paramLabels: Record<string, string> = {
   sandbox_image: '沙箱镜像',
   image: '统计镜像',
   input_data_class: '输入数据级别',
+  panel_databases: '筛查数据库',
   input_paths: '输入路径',
   input_files: '输入文件',
   objective: '目标',
@@ -101,6 +105,7 @@ const paramOrder = [
   'sandbox_image',
   'image',
   'input_data_class',
+  'panel_databases',
   'input_paths',
   'input_files',
   'objective',
@@ -144,7 +149,12 @@ function buildRow(key: string, value: unknown): ParamRow {
   if (key === 'run_id') {
     return { key, label, kind: 'run', text: asText(value), list: [], value }
   }
-  if (key === 'input_paths' || key === 'input_files' || key === 'known_citations') {
+  if (
+    key === 'input_paths' ||
+    key === 'input_files' ||
+    key === 'known_citations' ||
+    key === 'panel_databases'
+  ) {
     return { key, label, kind: 'list', text: '', list: asList(value), value }
   }
   if (key === 'script' || key === 'draft') {
@@ -196,6 +206,10 @@ async function load() {
 
 async function confirmPlan() {
   if (!plan.value) return
+  if (!canConfirm.value) {
+    actionError.value = '当前账号无权确认计划'
+    return
+  }
   // 走查（v1.10.63）：原先要求手抄哈希前 12 位，旁边还有「填入当前」一键——
   // 纯仪式性摩擦，既不提升安全又制造挫败感。改为显式勾选「我已核对」+
   // 服务端仍校验 plan_hash（客户端始终发送当前版本哈希）。
@@ -221,6 +235,10 @@ async function confirmPlan() {
 }
 
 function openReject() {
+  if (!canConfirm.value) {
+    actionError.value = '当前账号无权拒绝计划'
+    return
+  }
   actionError.value = ''
   rejectOpen.value = true
   requestAnimationFrame(() => rejectField.value?.focus())
@@ -228,6 +246,10 @@ function openReject() {
 
 async function rejectPlan() {
   if (!plan.value) return
+  if (!canConfirm.value) {
+    actionError.value = '当前账号无权拒绝计划'
+    return
+  }
   if (!rejectReason.value.trim()) {
     actionError.value = '拒绝理由不能为空'
     return
@@ -254,12 +276,7 @@ onMounted(async () => {
     { label: '计划', to: '/plans' },
     { label: shortId(id, 18) },
   ])
-  try {
-    const status = await api.authStatus()
-    confirmer.value = status.username || status.operator || ''
-  } catch {
-    // 旧服务端无 /auth/status：保留空值，由用户填写。
-  }
+  confirmer.value = auth.value?.username || auth.value?.operator || ''
   await load()
 })
 </script>
@@ -496,47 +513,52 @@ onMounted(async () => {
             class="card card--pad"
             style="border-top: 2px solid var(--st-await-dot)"
           >
-            <h2 class="card__title">确认计划</h2>
-            <p class="card__hint" style="margin: 4px 0 14px">
-              确认事实由服务端记录，外部 Harness 不能代替。确认后该版本立即进入任务队列。
+            <h2 class="card__title">{{ canConfirm ? '确认计划' : '等待确认' }}</h2>
+            <template v-if="canConfirm">
+              <p class="card__hint" style="margin: 4px 0 14px">
+                确认事实由服务端记录，外部 Harness 不能代替。确认后该版本立即进入任务队列。
+              </p>
+
+              <dl class="statuslist" style="margin-bottom: 14px">
+                <div class="statuslist__row">
+                  <dt>计划版本</dt>
+                  <dd class="mono">v{{ plan.version }}</dd>
+                </div>
+                <div class="statuslist__row">
+                  <dt>计划哈希</dt>
+                  <dd class="inline-actions" style="gap: 6px">
+                    <code class="mono" :title="plan.plan_hash">{{ hashPrefix }}…</code>
+                    <CopyButton :value="plan.plan_hash" label="完整哈希" />
+                  </dd>
+                </div>
+                <div class="statuslist__row">
+                  <dt>确认人</dt>
+                  <dd>{{ confirmer || '（当前登录身份）' }}</dd>
+                </div>
+              </dl>
+
+              <form class="form" @submit.prevent="confirmPlan">
+                <label class="checkline">
+                  <input v-model="reviewed" type="checkbox" />
+                  <span>我已核对上方参数与计划哈希，确认按此版本执行</span>
+                </label>
+                <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
+                <div class="form__actions">
+                  <button class="btn btn--primary" type="submit" :disabled="submitting || !reviewed">
+                    <span v-if="submitting" class="spinner" />
+                    <Icon v-else name="check" />
+                    确认并提交
+                  </button>
+                  <button class="btn btn--ghost" type="button" :disabled="submitting" @click="openReject">
+                    <Icon name="ban" />
+                    拒绝…
+                  </button>
+                </div>
+              </form>
+            </template>
+            <p v-else class="card__hint" style="margin: 4px 0 0">
+              当前账号无权确认或拒绝该计划（需要 plan.confirm 权限）；请等待分析员、研究员或管理员处理。
             </p>
-
-            <dl class="statuslist" style="margin-bottom: 14px">
-              <div class="statuslist__row">
-                <dt>计划版本</dt>
-                <dd class="mono">v{{ plan.version }}</dd>
-              </div>
-              <div class="statuslist__row">
-                <dt>计划哈希</dt>
-                <dd class="inline-actions" style="gap: 6px">
-                  <code class="mono" :title="plan.plan_hash">{{ hashPrefix }}…</code>
-                  <CopyButton :value="plan.plan_hash" label="完整哈希" />
-                </dd>
-              </div>
-              <div class="statuslist__row">
-                <dt>确认人</dt>
-                <dd>{{ confirmer || '（当前登录身份）' }}</dd>
-              </div>
-            </dl>
-
-            <form class="form" @submit.prevent="confirmPlan">
-              <label class="checkline">
-                <input v-model="reviewed" type="checkbox" />
-                <span>我已核对上方参数与计划哈希，确认按此版本执行</span>
-              </label>
-              <div v-if="actionError" class="form-error" role="alert">{{ actionError }}</div>
-              <div class="form__actions">
-                <button class="btn btn--primary" type="submit" :disabled="submitting || !reviewed">
-                  <span v-if="submitting" class="spinner" />
-                  <Icon v-else name="check" />
-                  确认并提交
-                </button>
-                <button class="btn btn--ghost" type="button" :disabled="submitting" @click="openReject">
-                  <Icon name="ban" />
-                  拒绝…
-                </button>
-              </div>
-            </form>
           </section>
         </div>
       </div>

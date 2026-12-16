@@ -132,9 +132,12 @@ class DatasetRegistry:
         manifest = _manifest_sha256(entries)
         total = sum(int(e["size"]) for e in entries)
 
+        # kind 也参与去重键与 id：单文件与其"只含一个同名文件"的目录清单哈希
+        # 相同，但挂载语义不同，绝不能复用同一条登记。
         existing = self._conn.execute(
-            "SELECT dataset_id FROM datasets WHERE manifest_sha256 = ? AND status != 'missing'",
-            (manifest,),
+            "SELECT dataset_id FROM datasets"
+            " WHERE manifest_sha256 = ? AND kind = ? AND status != 'missing'",
+            (manifest, kind),
         ).fetchone()
         if existing:
             found = self.get(existing["dataset_id"])
@@ -160,7 +163,7 @@ class DatasetRegistry:
             return found  # 内容去重：同清单复用既有 dataset_id
 
         st = resolved.stat()
-        dataset_id = f"ds-{manifest[:16]}"
+        dataset_id = f"ds-{kind}-{manifest[:16]}"
         self._conn.execute(
             """INSERT OR REPLACE INTO datasets
                (dataset_id, kind, source_path, resolved_path, entries_json, manifest_sha256,

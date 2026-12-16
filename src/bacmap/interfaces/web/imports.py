@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import shutil
+import sqlite3
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +33,32 @@ from bacmap.store.users import Role, UserService
 from bacmap.store.wetlab_targets import target_version
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tasks.events import EventLog, EventType
-from bacmap.tasks.records import parse_record
+from bacmap.tasks.records import ENGINE_KEYS, parse_record
 from bacmap.tasks.spec import TaskId, TaskType
 from bacmap.tools.spec import DataClass
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _ALLOWED_SUFFIXES = {".xlsx", ".xlsm", ".csv", ".tsv", ".txt"}
+_PROPOSAL_ENGINE_KEYS = ENGINE_KEYS | {"callback_url"}
+_log = logging.getLogger(__name__)
+
+
+def _release_approval_claim(
+    engine: DbosTaskEngine, job_id: str, task_id: str
+) -> None:
+    """提交 record 任务失败时把原子 claim 回滚为 pending_review。"""
+    db = Path(engine.home) / "data" / "bacmap.sqlite"
+    now = datetime.now(UTC).isoformat()
+    try:
+        with sqlite3.connect(str(db), timeout=30) as conn:
+            conn.execute(
+                "UPDATE import_jobs SET status = 'pending_review', reviewed_by = '',"
+                " reviewed_at = '', review_note = '', task_id = '', updated_at = ?"
+                " WHERE job_id = ? AND status = 'submitted' AND task_id = ?",
+                (now, job_id, task_id),
+            )
+    except sqlite3.Error:
+        _log.exception("failed to release import approval claim for %s", job_id)
 
 
 def _imports_home(engine: DbosTaskEngine) -> Path:
@@ -409,7 +432,11 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 payload = job.get("payload") or []
                 if not payload:
                     raise HTTPException(409, "proposal payload is empty")
-                params = dict(payload[0])
+                params = {
+                    key: value
+                    for key, value in dict(payload[0]).items()
+                    if key not in _PROPOSAL_ENGINE_KEYS
+                }
                 try:
                     record = parse_record(params)
                 except ValueError as exc:
@@ -442,23 +469,31 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             task_id = TaskId(
                 hashlib.sha256(f"import:{job_id}".encode()).hexdigest()[:32]
             )
-            try:
-                tid = engine.submit(
-                    TaskType.RECORD,
-                    params,
-                    f"web:{reviewer}",
-                    task_id=task_id,
-                )
-            except (ValueError, NotImplementedError) as exc:
-                raise HTTPException(400, f"cannot submit record task: {exc}") from exc
-            updated = svc.mark_reviewed(
+            # 先原子 claim（pending_review -> submitted），再提交 record 任务：
+            # 并发 reject/withdraw 因 WHERE status='pending_review' 失败，不会
+            # 出现“已拒绝/撤回但写任务已提交”的竞态。
+            claimed = svc.mark_reviewed(
                 job_id,
                 status="submitted",
                 reviewed_by=reviewer,
-                task_id=str(tid),
+                task_id=str(task_id),
             )
-            if updated is None:
+            if claimed is None:
                 raise HTTPException(409, "proposal was already reviewed")
+            updated = claimed
+        try:
+            tid = engine.submit(
+                TaskType.RECORD,
+                params,
+                f"web:{reviewer}",
+                task_id=task_id,
+            )
+        except (ValueError, NotImplementedError) as exc:
+            _release_approval_claim(engine, job_id, str(task_id))
+            raise HTTPException(400, f"cannot submit record task: {exc}") from exc
+        except Exception:
+            _release_approval_claim(engine, job_id, str(task_id))
+            raise
         _audit(
             engine,
             EventType.IMPORT_APPROVED,

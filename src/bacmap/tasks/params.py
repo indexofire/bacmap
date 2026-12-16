@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from bacmap.core.analysis.database_panels import PANEL_DATABASES
 from bacmap.tasks.spec import TaskType
 
 if TYPE_CHECKING:
@@ -51,11 +52,28 @@ class AnalyzeParams(BaseModel):
         default="auto",
         description="主机资源档位；auto 按当前 CPU 负载/可用内存动态限流",
     )
+    panel_databases: list[str] | None = Field(
+        default=None,
+        description=(
+            "本次运行的毒力/耐药/质粒筛查库；省略则用管理员默认值。"
+            f"可选：{', '.join(PANEL_DATABASES)}"
+        ),
+    )
 
     @field_validator("samples")
     @classmethod
     def _samples_ok(cls, v: list[str]) -> list[str]:
         return _check_sample_ids(v)
+
+    @field_validator("panel_databases")
+    @classmethod
+    def _panel_databases_ok(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        bad = [item for item in v if item not in PANEL_DATABASES]
+        if bad:
+            raise ValueError(f"unknown panel database(s): {bad!r}")
+        return list(dict.fromkeys(v))
 
     @field_validator("fasta_dir", "fastq_dir")
     @classmethod
@@ -166,7 +184,8 @@ class WriteParams(BaseModel):
     objective: str = Field(min_length=1, max_length=500)
     draft: str = Field(min_length=1, max_length=40_000, description="成稿全文")
     known_citations: list[str] = Field(
-        default_factory=list, description="可引用标识符；空则由知识库已审核条目决定"
+        default_factory=list,
+        description="已废弃且被忽略：引用白名单始终来自知识库已人审条目",
     )
 
 

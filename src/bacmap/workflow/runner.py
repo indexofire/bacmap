@@ -181,8 +181,18 @@ class WorkflowRunner:
             start_new_session=True,
         )
 
-    def dry_run(self, targets: list[str] | None = None) -> subprocess.CompletedProcess[str]:
-        cmd = ["snakemake", "-s", str(self.dir / "Snakefile"), "-n", "-p"]
+    def dry_run(
+        self, targets: list[str] | None = None, *, cores: int = 1
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            "snakemake",
+            "-s",
+            str(self.dir / "Snakefile"),
+            "-n",
+            "-p",
+            "--cores",
+            str(max(1, int(cores))),
+        ]
         if targets:
             cmd += targets
         return subprocess.run(

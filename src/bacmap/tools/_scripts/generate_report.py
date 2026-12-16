@@ -465,6 +465,125 @@ def _render_plasmid_section(genes: list[dict]) -> str:
 """
 
 
+_PANEL_LABELS = {
+    "victors": "毒力基因（Victors）",
+    "argannot": "耐药基因（ARG-ANNOT）",
+    "bacmet2": "耐药基因（BacMet2）",
+    "ncbi": "耐药基因（NCBI）",
+    "megares": "耐药基因（MEGARes）",
+    "resfinder": "耐药基因（ResFinder）",
+}
+
+
+_TYPING_LABELS = {
+    "sen_sero": "沙门菌血清型",
+    "shi_sero": "志贺菌血清型",
+    "ecoh": "大肠 O/H 血清型",
+    "vpa_ok": "副溶血弧菌 O/K 血清型",
+    "vpa_vf": "副溶血弧菌毒力",
+    "vpa_pai": "副溶血弧菌毒力岛",
+    "vch_oagc": "霍乱弧菌 O 抗原",
+    "vch_vf": "霍乱弧菌毒力",
+    "cje_penner": "弯曲菌 Penner 血清型",
+    "cam_vf": "弯曲菌毒力",
+    "lmo_sero": "李斯特菌血清群",
+    "kpsc_k": "肺炎克雷伯菌 K 位点",
+    "kpsc_o": "肺炎克雷伯菌 O 位点",
+    "ab_k": "鲍曼不动杆菌 K 位点",
+    "ab_o": "鲍曼不动杆菌 O 位点",
+    "pau_sero": "铜绿假单胞菌 O 血清群",
+    "spn_sero": "肺炎链球菌荚膜血清型",
+    "nme_sero": "脑膜炎奈瑟菌血清群",
+    "sag_sero": "无乳链球菌荚膜血清型",
+    "spy_emm": "A 群链球菌 emm 分型",
+    "sau_spa": "金黄色葡萄球菌 spa 分型",
+    "sau_ent": "金黄色葡萄球菌肠毒素",
+    "lpn_sero": "嗜肺军团菌血清群",
+    "lpn_vf": "嗜肺军团菌毒力",
+    "cdi_vf": "艰难梭菌毒素",
+}
+
+
+def _render_typing_panels_section(steps: dict) -> str:
+    """物种特异分型/毒素库（gspec typing.json）→ 报告表格。"""
+    typing = steps.get("gspec_typing")
+    if not isinstance(typing, dict):
+        return ""
+    databases = typing.get("databases")
+    if not isinstance(databases, dict):
+        return ""
+    rows: list[str] = []
+    for name, raw in databases.items():
+        if not isinstance(raw, dict):
+            continue
+        label = _TYPING_LABELS.get(str(name), str(name))
+        schemes = raw.get("schemes")
+        phenotypes = (
+            [str(value) for value in schemes.values() if value]
+            if isinstance(schemes, dict)
+            else []
+        )
+        genes = raw.get("genes")
+        genes = [str(gene) for gene in genes] if isinstance(genes, list) else []
+        phenotype = str(raw.get("phenotype") or (phenotypes[0] if phenotypes else ""))
+        if not phenotype and genes:
+            phenotype = ", ".join(genes[:8]) + ("…" if len(genes) > 8 else "")
+        if not phenotype:
+            phenotype = str(raw.get("status") or "—")
+        rows.append(
+            f"<tr><td>{html.escape(label)} <span class=\"muted mono\">{html.escape(str(name))}</span></td>"
+            f"<td>{html.escape(phenotype)}</td>"
+            f"<td class=\"mono\">{len(genes)}</td></tr>"
+        )
+    if not rows:
+        return ""
+    return f"""
+<h2>分型与毒素</h2>
+<table>
+<tr><th>数据库</th><th>结论</th><th>命中基因数</th></tr>
+{''.join(rows)}
+</table>
+"""
+
+
+def _render_extra_panels_section(steps: dict) -> str:
+    """通用面板中除 CARD/VFDB/PlasmidFinder 外的库：计数 + 命中基因。"""
+    panels = steps.get("panels")
+    if not isinstance(panels, dict):
+        return ""
+    databases = panels.get("databases")
+    if not isinstance(databases, dict):
+        return ""
+    rows: list[str] = []
+    for name, label in _PANEL_LABELS.items():
+        entry = databases.get(name)
+        if not isinstance(entry, dict):
+            continue
+        hits = entry.get("hits")
+        hits = hits if isinstance(hits, list) else []
+        genes = sorted(
+            {
+                str(hit.get("GENE", ""))
+                for hit in hits
+                if isinstance(hit, dict) and hit.get("GENE")
+            }
+        )
+        gene_text = ", ".join(genes[:12]) + ("…" if len(genes) > 12 else "")
+        rows.append(
+            f"<tr><td>{html.escape(label)}</td><td class=\"mono\">{len(hits)}</td>"
+            f"<td class=\"mono\">{html.escape(gene_text or '—')}</td></tr>"
+        )
+    if not rows:
+        return ""
+    return f"""
+<h2>扩展筛查面板</h2>
+<table>
+<tr><th>数据库</th><th>命中数</th><th>基因</th></tr>
+{''.join(rows)}
+</table>
+"""
+
+
 def _nx_svg(points: list[dict], *, width: int = 560, height: int = 180) -> str:
     """Nx 曲线（纯内联 SVG；报告 CSP 禁脚本，SVG 不进图片外链）。"""
     values: list[tuple[float, float]] = []
@@ -1013,6 +1132,8 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     amr_section = _render_amr_section(card_genes)
     vf_section = _render_vf_section(vfdb_genes)
     plasmid_section = _render_plasmid_section(plasmid_genes)
+    extra_panels_section = _render_extra_panels_section(steps)
+    typing_panels_section = _render_typing_panels_section(steps)
     pai_section = _render_pai_section(sample_id, summary)
     ann_meta = steps.get("annotation") if isinstance(steps.get("annotation"), dict) else {}
     ann_status = str(ann_meta.get("status") or "未运行") if ann_meta else "未运行"
@@ -1049,6 +1170,16 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     pai_block = (
         f'<section class="card" id="pai">{pai_section}</section>' if pai_section else ""
     )
+    extra_panels_block = (
+        f'<section class="card" id="panels">{extra_panels_section}</section>'
+        if extra_panels_section
+        else ""
+    )
+    typing_panels_block = (
+        f'<section class="card" id="typing-panels">{typing_panels_section}</section>'
+        if typing_panels_section
+        else ""
+    )
     toc_items: list[tuple[str, str]] = [
         ("basic", "基本信息"),
         ("verifier", "Verifier 校验"),
@@ -1063,6 +1194,10 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
         toc_items.append(("virulence", "毒力基因"))
     if plasmid_section:
         toc_items.append(("plasmid", "质粒"))
+    if typing_panels_section:
+        toc_items.append(("typing-panels", "分型与毒素"))
+    if extra_panels_section:
+        toc_items.append(("panels", "扩展筛查面板"))
     if pai_section:
         toc_items.append(("pai", "PAI 结构"))
     if cgmlst_section:
@@ -1086,7 +1221,7 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="bacmap-report" content="12">
+<meta name="bacmap-report" content="13">
 <title>{sample_id} · 分析报告 · bacmap</title>
 <style>
   :root {{
@@ -1484,6 +1619,8 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     {plasmid_section}
   </section>
 
+  {typing_panels_block}
+  {extra_panels_block}
   {pai_block}
   {cgmlst_block}
 

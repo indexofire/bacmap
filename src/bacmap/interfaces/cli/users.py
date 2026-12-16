@@ -172,14 +172,16 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         default="",
         help=T("password (prompted if omitted)", "密码（省略则交互输入）"),
     )
-    p_create.add_argument("--role", choices=["admin", "analyst", "user"], default="user")
+    p_create.add_argument(
+        "--role", choices=["admin", "analyst", "researcher", "user"], default="user"
+    )
     p_create.add_argument("--display-name", default="")
     p_create.set_defaults(func=run_create)
 
     p_role = p_sub.add_parser("set-role", help=T("change a role", "修改角色"))
     add_home(p_role)
     p_role.add_argument("username")
-    p_role.add_argument("role", choices=["admin", "analyst", "user"])
+    p_role.add_argument("role", choices=["admin", "analyst", "researcher", "user"])
     p_role.set_defaults(func=run_set_role)
 
     p_disable = p_sub.add_parser("disable", help=T("disable a user", "停用用户"))

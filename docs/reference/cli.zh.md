@@ -135,6 +135,7 @@ bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
                     [--species CODE] [--scope JSON] [--annotation|--no-annotation]
+                    [--panel-databases DB1,DB2,...]
                     [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
 bacmap task approve <task_id> --approver NAME --decision {approve,reject}
                     --signature SIG [--comment TEXT]
@@ -151,6 +152,7 @@ bacmap task submit --type analyze --fasta-dir /data/genomes --species VPA
 bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
 bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
+bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder
 # 在既有 run 上只补跑 MLST；生成新的不可变 run
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst --base-run <run_id>
@@ -207,7 +209,7 @@ bacmap record import <file.xlsx|file.csv|file.tsv>
 
 ```text
 bacmap user list|ls [--home H] [--json]
-bacmap user create <username> --role {admin,analyst,user} [--password P] [--display-name N]
+bacmap user create <username> --role {admin,researcher,analyst,user} [--password P] [--display-name N]
 bacmap user set-role <username> {admin,analyst,user}
 bacmap user disable <username> [--enable]
 bacmap user passwd <username> [--password P]
@@ -350,9 +352,53 @@ bacmap research analysis show <analysis_id>
 bacmap research analysis save --study ID --type TYPE --result FILE [--params FILE]
                                  [--input PATH]... [--title TEXT] [--note TEXT]
 
+bacmap research reference add --title TEXT [--doi D] [--pmid P] [--authors A]
+                               [--journal J] [--year Y] [--abstract TEXT] [--url U]
+bacmap research reference ls|list [--q TEXT] [--limit N]
+bacmap research reference show <reference_id>
+bacmap research reference link <claim_id> <reference_id> [--role supporting|...]
+bacmap research reference unlink <claim_id> <reference_id>
+bacmap research reference for-claim <claim_id>
+bacmap research reference lookup [--doi DOI] [--pmid PMID]
+
+bacmap research reference import <file> [--format auto|bibtex|ris]
+bacmap research reference lookup [--doi DOI] [--pmid PMID]
+
+bacmap research reference import --text TEXT [--format auto|bibtex|ris]
+
+bacmap research reference export [--claim ID] [--q TEXT]
+                                 [--format bibtex|ris|markdown|vancouver|apa]
+                                 [--out FILE]
+
 bacmap research study create --question TEXT [--pathogen SCOPE] [--data-class 0-4]
 bacmap research study ls|list [--limit N]
 bacmap research study show <study_id>
+
+bacmap research hotspot ls|list [--limit N] [--include-archived]
+bacmap research hotspot create --title TEXT [--question TEXT] [--tags A,B]
+bacmap research hotspot show <hotspot_id> [--match-limit N]
+bacmap research hotspot scan <hotspot_id>
+bacmap research hotspot mining <hotspot_id> [--background all|same_species]
+                                 [--queryer ID] [--min-matches N]
+bacmap research hotspot promote <hotspot_id> [--question TEXT] [--no-plan]
+
+bacmap research hotspot report <hotspot_id> [--background all|same_species]
+                                 [--queryer ID] [--min-matches N] [--out FILE]
+bacmap research hotspot reports <hotspot_id> [--limit N]
+
+bacmap research hotspot seen <hotspot_id> [--match-id ID ...] [--by USER]
+bacmap research match dismiss <match_id> [--by USER]
+
+bacmap research hotspot claim <hotspot_id> --study ID --wording TEXT
+                               [--type observation|association|...] [--level E0-E4]
+                               [--report REPORT_ID]
+
+bacmap research queryer add <hotspot_id> --name NAME --dsl JSON|FILE [--no-backfill]
+bacmap research queryer ls|list <hotspot_id>
+bacmap research queryer update <queryer_id> [--name NAME] [--dsl JSON|FILE]
+                                 [--active|--inactive]
+bacmap research queryer scan <queryer_id>
+bacmap research queryer delete <queryer_id>
 
 bacmap research cohort create --study ID --members FILE [--name NAME] [--rules JSON]
 bacmap research cohort preview --study ID --members FILE
@@ -360,8 +406,16 @@ bacmap research cohort freeze <cohort_id>
 bacmap research cohort ls|list [--study ID]
 
 bacmap research plan create --study ID --cohort ID --spec JSON|FILE
+bacmap research plan update <plan_id> --spec JSON|FILE
 bacmap research plan freeze <plan_id>
 bacmap research plan run <plan_id>
+
+bacmap research claim export <claim_id> [--out FILE]
+bacmap research claim exports <claim_id> [--limit N]
+
+bacmap research claim show <claim_id>
+
+bacmap research claim from-session <session_id> --wording TEXT [--level E2]
 
 bacmap research claim create --study ID --type association --wording TEXT --level E2
 bacmap research claim review <claim_id> --decision support|challenge|reject|approve

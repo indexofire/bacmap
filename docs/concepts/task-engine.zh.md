@@ -119,7 +119,7 @@ Web+CLI 的双击，或崩溃重试，都只会提交同一批任务一次。修
 - 与已批准的知识标识符（规范化后）比对；
 - 未知引用 → `reject`（任务失败且不可签批）。
 
-`known_citations=[]` 会自动加载已批准的知识库。
+引用白名单始终从已批准的知识库加载；调用方传入的 `known_citations` 已废弃并被忽略。
 
 门结果作为 GOM `gate.<name>` 事件持久化到分析对象或任务对象上，可通过 `bacmap gom show`、
 Web 与 `bacmap_task_result` 查看（cloud Profile 下仅返回计数）。

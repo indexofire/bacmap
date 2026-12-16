@@ -6,6 +6,7 @@ import json
 import mimetypes
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -13,9 +14,12 @@ from uuid import uuid4
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from bacmap.interfaces.web.auth import verify_csrf
 from bacmap.interfaces.web.markdown import render_markdown
+from bacmap.interfaces.web.rbac import actor
 from bacmap.research import phylo, regression, reporting
 from bacmap.research.analyses import ResearchAnalysisService
 from bacmap.research.checklist import ChecklistService
@@ -41,6 +45,7 @@ _TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 _EMPTY_MEMBER_FORM = Form(default=[])
 _STUDY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _DRAFT_FILE_FORM = File(...)
+MAX_DRAFT_BYTES = 10 * 1024 * 1024
 
 
 def _status(code: str) -> int:
@@ -49,6 +54,39 @@ def _status(code: str) -> int:
 
 def _raise(exc: ResearchError) -> None:
     raise HTTPException(_status(exc.code), exc.message)
+
+
+def _safe_input_path(engine: DbosTaskEngine, raw: str, what: str) -> Path:
+    """把表单路径限制在 bacmap home 内（跟随 symlink 后复核）。"""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError(f"{what} path is required")
+    root = Path(engine.home).resolve()
+    try:
+        target = Path(text).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"invalid {what} path") from exc
+    if target != root and root not in target.parents:
+        raise ValueError(f"{what} path must be inside the bacmap home directory")
+    return target
+
+
+def _safe_research_error(exc: Exception) -> str:
+    """渲染到页面前去掉可能来自文件内容的原始行/病原路径细节。"""
+    message = str(exc)
+    replacements = (
+        ("dates line needs taxon and date:", "dates line needs taxon and date (line redacted)"),
+        ("duplicate FASTA taxon:", "duplicate FASTA taxon (name redacted)"),
+        ("dates reference unknown taxa:", "dates reference unknown taxa (names redacted)"),
+        ("empty alignment:", "empty alignment"),
+        ("alignment not found:", "alignment not found"),
+        ("dates file not found:", "dates file not found"),
+        ("table not found:", "table not found"),
+    )
+    for prefix, replacement in replacements:
+        if message.startswith(prefix):
+            return replacement
+    return message
 
 
 def _study_context(
@@ -233,7 +271,7 @@ def build_research_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                     plan_id=plan_id,
                     note=note,
                 ),
-                actor="web",
+                actor=actor(request),
                 profile=p,
             )
         except ResearchError as exc:
@@ -289,7 +327,9 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            study = objects.create_study(question, pathogen_scope, data_class, "web")
+            study = objects.create_study(
+                question, pathogen_scope, data_class, actor(request)
+            )
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse(f"/research/studies/{study.study_id}", status_code=303)
@@ -308,7 +348,7 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
         try:
             objects.create_cohort(
                 study_id, _json_field(members, "members"), _json_field(rules, "rules"),
-                name, "web",
+                name, actor(request),
             )
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -321,7 +361,7 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            cohort = objects.freeze_cohort(cohort_id, "web")
+            cohort = objects.freeze_cohort(cohort_id, actor(request))
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse(f"/research/studies/{cohort.study_id}", status_code=303)
@@ -338,7 +378,9 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            objects.create_plan(study_id, cohort_id, _json_field(spec, "spec"), "web")
+            objects.create_plan(
+                study_id, cohort_id, _json_field(spec, "spec"), actor(request)
+            )
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse(f"/research/studies/{study_id}", status_code=303)
@@ -348,7 +390,7 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            plan = objects.freeze_plan(plan_id, "web")
+            plan = objects.freeze_plan(plan_id, actor(request))
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse(f"/research/studies/{plan.study_id}", status_code=303)
@@ -372,7 +414,7 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
                 [x.strip() for x in run_ids.split(",") if x.strip()],
                 _json_field(outcome, "outcome"),
                 deviation,
-                "web",
+                actor(request),
             )
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -394,7 +436,7 @@ def _claim_form_routes(app: FastAPI, objects: ResearchObjectService) -> None:
         try:
             objects.create_claim(
                 study_id, claim_type, wording, evidence_level,
-                _json_field(evidence, "evidence"), "web",
+                _json_field(evidence, "evidence"), actor(request),
             )
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -411,7 +453,7 @@ def _claim_form_routes(app: FastAPI, objects: ResearchObjectService) -> None:
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            claim = objects.review_claim(claim_id, decision, message, "web")
+            claim = objects.review_claim(claim_id, decision, message, actor(request))
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse(f"/research/studies/{claim.study_id}", status_code=303)
@@ -470,18 +512,32 @@ def _package_routes(
             raise HTTPException(400, "invalid study id")
         return target
 
-    @app.get("/research/studies/{study_id}/package", response_class=HTMLResponse)
-    def research_package_page(request: Request, study_id: str) -> HTMLResponse:
-        target = _package_dir(study_id)
+    def _cleanup_temp(path: Path) -> None:
+        shutil.rmtree(path, ignore_errors=True)
+
+    def _check_study(study_id: str) -> Any:
         try:
             study = objects.get_study(study_id)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
-        shutil.rmtree(target, ignore_errors=True)
-        try:
-            package = reporting.build_submission_package(engine.home, study_id, target)
-        except ValueError as exc:
-            raise HTTPException(404, str(exc)) from exc
+        if study.data_class > 2:
+            raise HTTPException(
+                403,
+                f"study data_class=D{study.data_class} exceeds D2; "
+                "submission packages are limited to D0-D2",
+            )
+        return study
+
+    @app.get("/research/studies/{study_id}/package", response_class=HTMLResponse)
+    def research_package_page(request: Request, study_id: str) -> HTMLResponse:
+        _package_dir(study_id)  # validate id without touching package history
+        study = _check_study(study_id)
+        with tempfile.TemporaryDirectory(prefix="bacmap-legacy-package-") as tmp:
+            try:
+                package = reporting.build_submission_package(engine.home, study_id, tmp)
+            except ValueError as exc:
+                status = 403 if "exceeds D2" in str(exc) else 404
+                raise HTTPException(status, str(exc)) from exc
         return _TEMPLATES.TemplateResponse(
             request,
             "research_package.html",
@@ -490,21 +546,27 @@ def _package_routes(
 
     @app.get("/research/studies/{study_id}/package.zip")
     def research_package_zip(study_id: str) -> FileResponse:
-        target = _package_dir(study_id)
+        _package_dir(study_id)  # validate id without touching package history
+        _check_study(study_id)
+        temp_root = Path(tempfile.mkdtemp(prefix="bacmap-legacy-package-"))
+        build_dir = temp_root / "build"
         try:
-            objects.get_study(study_id)
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        shutil.rmtree(target, ignore_errors=True)
-        try:
-            reporting.build_submission_package(engine.home, study_id, target)
+            reporting.build_submission_package(engine.home, study_id, build_dir)
+            archive = Path(
+                shutil.make_archive(str(temp_root / "submission"), "zip", root_dir=build_dir)
+            )
         except ValueError as exc:
-            raise HTTPException(404, str(exc)) from exc
-        archive = Path(shutil.make_archive(str(target), "zip", root_dir=target))
+            _cleanup_temp(temp_root)
+            status = 403 if "exceeds D2" in str(exc) else 404
+            raise HTTPException(status, str(exc)) from exc
+        except Exception:
+            _cleanup_temp(temp_root)
+            raise
         return FileResponse(
             archive,
             media_type="application/zip",
             filename=f"{study_id}_submission.zip",
+            background=BackgroundTask(_cleanup_temp, temp_root),
         )
 
 
@@ -546,10 +608,14 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
             "error": "",
         }
         try:
+            alignment_path = _safe_input_path(engine, alignment, "alignment")
+            dates_path = (
+                _safe_input_path(engine, dates, "dates") if dates.strip() else None
+            )
             if action == "profile" or not profile_json:
                 profile = phylo.profile_alignment(
-                    alignment,
-                    dates=dates or None,
+                    str(alignment_path),
+                    dates=str(dates_path) if dates_path is not None else None,
                     partitions=[
                         item.strip() for item in partitions.split(",") if item.strip()
                     ],
@@ -586,7 +652,7 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
             if action == "iqtree":
                 prefix = str(output_dir / f"iqtree-{uuid4().hex[:8]}")
                 context["iqtree_command"] = phylo.render_iqtree_command(
-                    plan, alignment, prefix
+                    plan, str(alignment_path), prefix
                 )
 
             if action == "save":
@@ -603,12 +669,16 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                         "xml": context.get("xml_result", {}),
                     },
                     title="phylogenetic planning",
-                    params={"goal": goal, "partitions": partitions, "dates": dates},
-                    input_paths=[alignment],
-                    actor="web",
+                    params={
+                        "goal": goal,
+                        "partitions": partitions,
+                        "dates": str(dates_path) if dates_path is not None else "",
+                    },
+                    input_paths=[str(alignment_path)],
+                    actor=actor(request),
                 )
         except (phylo.PhyloError, ValueError, OSError) as exc:
-            context["error"] = str(exc)
+            context["error"] = _safe_research_error(exc)
         return _TEMPLATES.TemplateResponse(request, "research_phylo.html", context)
 
     @app.get("/research/phylo/download/{name}")
@@ -651,8 +721,9 @@ def _stats_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         }
         names = [name.strip() for name in predictors.split(",") if name.strip()]
         try:
+            data_path_obj = _safe_input_path(engine, data_path, "data_path")
             rows, outcomes, dropped = regression.load_table(
-                data_path, outcome, names
+                str(data_path_obj), outcome, names
             )
             result = regression.fit_logistic(rows, outcomes, names)
             context["result"] = result
@@ -686,11 +757,11 @@ def _stats_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                     result.model_dump(mode="json"),
                     title="logistic",
                     params={"outcome": outcome, "predictors": names},
-                    input_paths=[data_path],
-                    actor="web",
+                    input_paths=[str(data_path_obj)],
+                    actor=actor(request),
                 )
-        except ValueError as exc:
-            context["error"] = str(exc)
+        except (ValueError, OSError) as exc:
+            context["error"] = _safe_research_error(exc)
         return _TEMPLATES.TemplateResponse(request, "research_stats.html", context)
 
 
@@ -712,18 +783,24 @@ def _draft_upload_routes(
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in {".svg", ".png", ".pdf"}:
             raise HTTPException(400, "draft must be SVG, PNG or PDF")
-        data = await file.read()
-        if len(data) > 10 * 1024 * 1024:
-            raise HTTPException(400, "draft exceeds 10 MiB")
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        temp = upload_dir / f"{uuid4().hex}{suffix}"
-        temp.write_bytes(data)
+        data = await file.read(MAX_DRAFT_BYTES + 1)
+        if len(data) > MAX_DRAFT_BYTES:
+            raise HTTPException(413, "draft exceeds 10 MiB")
+        actor_name = actor(request)
+
+        def _save_draft() -> None:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            temp = upload_dir / f"{uuid4().hex}{suffix}"
+            temp.write_bytes(data)
+            try:
+                service.create_draft(session_id, temp, note=note, actor=actor_name)
+            finally:
+                temp.unlink(missing_ok=True)
+
         try:
-            service.create_draft(session_id, temp, note=note, actor="web")
+            await run_in_threadpool(_save_draft)
         except ResearchError as exc:
             _raise(exc)
-        finally:
-            temp.unlink(missing_ok=True)
         return RedirectResponse(f"/research/{session_id}", status_code=303)
 
 
@@ -753,7 +830,9 @@ def _draft_routes(
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            draft = service.add_draft_feedback(draft_id, feedback, actor="web")
+            draft = service.add_draft_feedback(
+                draft_id, feedback, actor=actor(request)
+            )
         except ResearchError as exc:
             _raise(exc)
             raise  # pragma: no cover
@@ -775,7 +854,7 @@ def _draft_routes(
                 draft_id,
                 recipe_id=recipe_id or "custom",
                 code_path=code_path or None,
-                actor="web",
+                actor=actor(request),
             )
         except ResearchError as exc:
             _raise(exc)
@@ -792,7 +871,7 @@ def _draft_routes(
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            draft = service.reject_draft(draft_id, note=note, actor="web")
+            draft = service.reject_draft(draft_id, note=note, actor=actor(request))
         except ResearchError as exc:
             _raise(exc)
             raise  # pragma: no cover
@@ -898,7 +977,7 @@ def _cohort_builder_routes(
                     preview=preview,
                     error="预检未通过：请先处理重复成员或缺失 run",
                 )
-            objects.create_cohort(study_id, members, rules_obj, name, "web")
+            objects.create_cohort(study_id, members, rules_obj, name, actor(request))
             return RedirectResponse(
                 f"/research/studies/{study_id}", status_code=303
             )
@@ -929,7 +1008,7 @@ def _request_routes(app: FastAPI, requests: ResearchRequestService) -> None:
                 request_id,
                 members=_json_field(members, "members") if members.strip() else None,
                 plan_spec=_json_field(plan_spec, "plan_spec") if plan_spec.strip() else None,
-                actor="web",
+                actor=actor(request),
                 note=note,
             )
         except (ResearchError, ValueError) as exc:
@@ -950,7 +1029,7 @@ def _request_routes(app: FastAPI, requests: ResearchRequestService) -> None:
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            requests.reject_request(request_id, actor="web", note=note)
+            requests.reject_request(request_id, actor=actor(request), note=note)
         except (ResearchError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return RedirectResponse("/research", status_code=303)
@@ -994,9 +1073,10 @@ def _package_history_routes(
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
-            record = packages.build(study_id, actor="web", label=label)
+            record = packages.build(study_id, actor=actor(request), label=label)
         except ValueError as exc:
-            raise HTTPException(404, str(exc)) from exc
+            status = 403 if "exceeds D2" in str(exc) else 404
+            raise HTTPException(status, str(exc)) from exc
         return RedirectResponse(
             f"/research/packages/{record.package_id}", status_code=303
         )
@@ -1009,6 +1089,12 @@ def _package_history_routes(
             manifest = packages.load_manifest(record)
         except (ValueError, KeyError) as exc:
             raise HTTPException(404, str(exc)) from exc
+        if study.data_class > 2:
+            raise HTTPException(
+                403,
+                f"study data_class=D{study.data_class} exceeds D2; "
+                "submission packages are limited to D0-D2",
+            )
         return _TEMPLATES.TemplateResponse(
             request,
             "research_package.html",
@@ -1026,7 +1112,8 @@ def _package_history_routes(
             record = packages.get_package(package_id)
             archive = packages.zip_path(record)
         except ValueError as exc:
-            raise HTTPException(404, str(exc)) from exc
+            status = 403 if "exceeds D2" in str(exc) else 404
+            raise HTTPException(status, str(exc)) from exc
         return FileResponse(
             archive,
             media_type="application/zip",
@@ -1092,11 +1179,21 @@ def _checklist_routes(
             )
         try:
             if action == "reset":
-                service.reset(study_id, actor="web")
+                service.reset(study_id, actor=actor(request))
             elif action == "sign":
-                service.sign(study_id, overrides, actor="web", note=str(form.get("note", "")))
+                service.sign(
+                    study_id,
+                    overrides,
+                    actor=actor(request),
+                    note=str(form.get("note", "")),
+                )
             else:
-                service.save(study_id, overrides, actor="web", note=str(form.get("note", "")))
+                service.save(
+                    study_id,
+                    overrides,
+                    actor=actor(request),
+                    note=str(form.get("note", "")),
+                )
         except ValueError as exc:
             return _TEMPLATES.TemplateResponse(
                 request,

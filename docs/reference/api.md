@@ -63,7 +63,7 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 
 **Sorting.** The list endpoints `/samples`, `/specimens`, `/isolates`, `/tasks`, `/records`, `/runs`, `/gom/objects` and `/imports` also accept `sort=<field>&order=asc|desc`. Fields are whitelisted per endpoint (see the tables below); an unknown field falls back to that endpoint's default column instead of failing. Ordering is stable (ties break on the primary key) and **missing values always sort last**, in both directions — nothing is silently pushed to the top. Unnoticeable-in-UI details: `/specimens` and `/isolates` sort on the enriched columns too (`species`, `n_results`, `last_analysis`, `n_libraries`), which is why those two endpoints enrich the full filtered set before slicing the page.
 
-| GET | `/api/v1/capabilities` | API version, bacmap version, plannable types, features |
+| GET | `/api/v1/capabilities` | API version, bacmap version, plannable types, features, `literature_online` opt-in flag (`features` includes `literature.online` when enabled) |
 | GET | `/api/v1/auth/status` | auth mode, login state and operator fingerprint (public) |
 | POST | `/api/v1/auth/login` | single-token: token → cookie; accounts: username/password → server-side session (public) |
 | POST | `/api/v1/auth/logout` | clear session + CSRF cookies (CSRF-protected) |
@@ -72,6 +72,16 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | POST | `/api/v1/themes` | install a theme zip (`theme.manage`, admin; multipart; CSRF) |
 | DELETE | `/api/v1/themes/{id}` | remove a theme (`theme.manage`, admin; CSRF) |
 | GET | `/api/v1/overview` | system overview (versions, paths, policy, sandbox, counts) |
+| GET | `/api/v1/selection/options` | analysis database catalog + current defaults (`task.submit`; non-admin gets the slim panel payload without install jobs/selection path/catalog hashes; full admin payload requires `system.manage`) |
+| GET | `/api/v1/selection/panels` | generic virulence/AMR/plasmid panel options (`task.submit`) |
+| PUT | `/api/v1/selection` | save administrator defaults (`system.manage`, admin; CSRF) |
+| GET | `/api/v1/selection/installs` | current/recent database install jobs (admin) |
+| GET | `/api/v1/selection/gside` | gside layer status (marker/ani/mash/sourmash/gtdbtk, admin) |
+| POST | `/api/v1/selection/gside/{layer}/install` | background `gside db setup --tier <layer>` (admin; CSRF; one at a time) |
+| GET | `/api/v1/selection/gmlst` | gmlst scheme catalog and download status (admin) |
+| POST | `/api/v1/selection/gmlst/{scheme}/install` | background `gmlst scheme download <scheme>` (admin; CSRF; one at a time) |
+| GET | `/api/v1/selection/status` | lightweight status poll: installed/indexed per gspec database + install jobs (admin; called every 4s, also reflects manual CLI installs) |
+| POST | `/api/v1/selection/databases/{name}/install` | run `gspec db fetch -d name` in the background and return 202 + job; one install at a time (admin; CSRF) |
 | GET | `/api/v1/stats` | database statistics (tasks/runs/GOM/strains/serotypes/MLST/AMR/research/knowledge) |
 | GET | `/api/v1/samples?cursor=&limit=` | completed-sample page (only the page is parsed) |
 | GET | `/api/v1/samples/{id}` | sample digest + full steps + report-ready flag + gvixb latest-result links |
@@ -80,8 +90,8 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/isolates?limit=` | isolate list (specimen link, library counts) |
 | GET | `/api/v1/isolates/{id}` | isolate + specimen + libraries (with library metadata) |
 | POST | `/api/v1/specimens/assign` | link isolates/datasets to a specimen (CSRF; creates the specimen) |
-| POST | `/api/v1/specimens/{id}/delete` | delete a specimen (`force: true` unlinks isolates first; isolates/data are kept) |
-| POST | `/api/v1/isolates/{id}/delete` | delete an empty isolate (linked libraries/metadata/lab/GOM/runs block deletion; 409) |
+| POST | `/api/v1/specimens/{id}/delete` | delete a specimen (admin only; `force: true` unlinks isolates first; isolates/data are kept) |
+| POST | `/api/v1/isolates/{id}/delete` | delete an empty isolate (admin only; linked libraries/metadata/lab/GOM/runs block deletion; 409) |
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | sample search by keyword/serotype/ST/gene |
 | GET | `/api/v1/search/identity?q=` | unified search: specimens and isolates |
 | GET | `/api/v1/tasks?limit=` | recent tasks |
@@ -98,10 +108,10 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | POST | `/api/v1/plans/{id}/reject` | reject |
 | GET | `/api/v1/events?after=&limit=&task_id=&plan_id=` | event poll (`last_seq` page cursor + `max_seq` for SSE start) |
 | GET | `/api/v1/events/stream?after=&timeout=` | SSE stream (resumes from `Last-Event-ID`) |
-| GET | `/api/v1/runs?limit=&sort=&order=` | run records (`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`) |
+| GET | `/api/v1/runs?limit=&sort=&order=` | run records (`run_id`/`task_id`/`workflow`/`started_at`/`finished_at`/`baseline_version`/`task_state`/`usable`; failed/incomplete runs stay for audit) |
 | GET | `/api/v1/runs/{id}` | run detail + gvixb views |
 | GET | `/api/v1/runs/{id}/compare?other=` | provenance comparison |
-| POST | `/api/v1/runs/{id}/purge` | delete a run's physical artifacts (record/GOM kept; 409 for active or latest runs) |
+| POST | `/api/v1/runs/{id}/purge` | delete a run's physical artifacts (admin only; record/GOM kept; 409 for active or latest runs) |
 | GET | `/api/v1/gom/objects?type=&limit=` | latest GOM objects |
 | GET | `/api/v1/gom/objects/{id}?version=` | GOM object + linked gvixb views |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | gvixb views available for a run |
@@ -162,7 +172,8 @@ curl -s -X POST \
   http://127.0.0.1:8800/api/v1/plans/9a3f2c1b7d4e4f60/confirm | jq .
 ```
 
-Cookie mode adds `-H "X-CSRF-Token: $CSRF"` and a cookie jar.
+Cookie-session mode adds `-H "X-CSRF-Token: $CSRF"` and a cookie jar; `Authorization: Bearer`
+requests (deployment or account API token) carry no cookie and do not require a CSRF token.
 
 ### Reject a plan
 

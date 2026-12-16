@@ -361,21 +361,17 @@ def checklist_markdown(checklist: Checklist) -> str:
     return "\n".join(lines)
 
 
-def build_submission_package(
+def build_submission_package(  # noqa: C901 — manifest assembly is sequential
     home: Path | str,
     study_id: str,
     out_dir: Path | str,
     *,
     checklist: Checklist | None = None,
     checklist_review: dict[str, Any] | None = None,
+    actor: str = "package",
 ) -> SubmissionPackage:
     """Collect research artifacts and write a reproducible submission manifest."""
     home_path = Path(home)
-    target = Path(out_dir).expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    artifacts_dir = target / "artifacts"
-    artifacts_dir.mkdir(exist_ok=True)
-
     with ResearchObjectStore(home_path) as store:
         try:
             study = store.get_study(study_id)
@@ -387,6 +383,40 @@ def build_submission_package(
         experiments = store.list_experiments(study_id)
         sessions = store.list_sessions_by_study(study_id)
         analyses = store.list_analyses(study_id, limit=500)
+    # 投稿包会离开本机进入投稿流程：ADR-16 数据边界只允许 D0–D2。
+    if study.data_class > 2:
+        raise ValueError(
+            f"study {study_id} data_class=D{study.data_class} exceeds D2; "
+            "submission packages are limited to D0-D2"
+        )
+    for session in sessions:
+        if session.data_class > 2:
+            raise ValueError(
+                f"session {session.session_id} data_class=D{session.data_class} exceeds D2; "
+                "submission packages are limited to D0-D2"
+            )
+    # Claim evidence exports embed linked sessions; a D2 study must not export
+    # evidence from a linked D3/D4 session either.
+    with ResearchStore(home_path) as research:
+        for claim in claims:
+            linked_session_id = str((claim.evidence or {}).get("session_id") or "")
+            if not linked_session_id:
+                continue
+            try:
+                linked_session = research.get_session(linked_session_id)
+            except KeyError:
+                continue
+            if linked_session.data_class > 2:
+                raise ValueError(
+                    f"claim {claim.claim_id} references session {linked_session_id} "
+                    f"data_class=D{linked_session.data_class} exceeds D2; "
+                    "submission packages are limited to D0-D2"
+                )
+    target = Path(out_dir).expanduser().resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    artifacts_dir = target / "artifacts"
+    artifacts_dir.mkdir(exist_ok=True)
+    research_root = (home_path / "research").resolve()
 
     if checklist is None:
         checklist = build_checklist(study, cohorts, plans, claims, experiments, sessions)
@@ -394,21 +424,35 @@ def build_submission_package(
     files: list[PackageFile] = []
     with ResearchStore(home_path) as research:
         for session in sessions:
+            sid = session.session_id
+            if "/" in sid or "\\" in sid or sid in {".", ".."}:
+                continue
+            session_dir = (artifacts_dir / sid).resolve()
+            if not session_dir.is_relative_to(artifacts_dir.resolve()):
+                continue
             for artifact in research.list_artifacts(session.session_id):
                 source = Path(artifact.path)
-                if not source.is_file():
+                try:
+                    resolved_source = source.resolve()
+                except OSError:
                     continue
-                session_dir = artifacts_dir / session.session_id
+                # 只允许复制 research 目录内真实存在的产物，防止伪造路径把
+                # 任意本机文件（如 /etc/passwd）打进投稿包。
+                if (
+                    not resolved_source.is_relative_to(research_root)
+                    or not resolved_source.is_file()
+                ):
+                    continue
                 session_dir.mkdir(exist_ok=True)
                 # Keep the source file name: a session can carry several figures
                 # of the same kind (e.g. figure.svg + figure_forest.svg) and a
                 # kind-based name would silently overwrite the earlier copy.
-                dest = session_dir / f"{source.stem}{source.suffix.lower()}"
-                shutil.copy2(source, dest)
+                dest = session_dir / f"{resolved_source.stem}{resolved_source.suffix.lower()}"
+                shutil.copy2(resolved_source, dest)
                 files.append(
                     PackageFile(
                         kind=artifact.kind.value,
-                        source=str(source),
+                        source=str(resolved_source),
                         path=str(dest),
                         sha256=_sha256(dest),
                     )
@@ -446,6 +490,68 @@ def build_submission_package(
             )
         )
 
+    claim_blockers: list[str] = []
+    claim_rows: list[dict[str, Any]] = []
+    claims_dir = supplementary_dir / "claim-evidence"
+    claims_dir.mkdir(exist_ok=True)
+    if claims:
+        from bacmap.research.claim_export import export_claim_evidence
+
+        for claim in claims:
+            try:
+                export = export_claim_evidence(home_path, claim.claim_id, actor=actor)
+            except (KeyError, OSError, ValueError) as exc:
+                claim_blockers.append(f"claim {claim.claim_id}: evidence export failed: {exc}")
+                continue
+            source = Path(export["path"])
+            try:
+                resolved_claim = source.resolve()
+            except OSError:
+                claim_blockers.append(f"claim {claim.claim_id}: evidence export path invalid")
+                continue
+            if (
+                not resolved_claim.is_relative_to(research_root)
+                or not resolved_claim.is_file()
+            ):
+                claim_blockers.append(
+                    f"claim {claim.claim_id}: evidence export file missing or outside research"
+                )
+                continue
+            dest = claims_dir / f"{claim.claim_id}.md"
+            shutil.copy2(resolved_claim, dest)
+            files.append(
+                PackageFile(
+                    kind="claim_evidence",
+                    source=str(resolved_claim),
+                    path=str(dest),
+                    sha256=_sha256(dest),
+                )
+            )
+            claim_rows.append(
+                {
+                    "claim_id": claim.claim_id,
+                    "claim_type": claim.claim_type.value,
+                    "status": claim.status.value,
+                    "evidence_level": claim.evidence_level.value,
+                    "wording": claim.wording,
+                    "export_id": export["export_id"],
+                    "export_sha256": export["sha256"],
+                }
+            )
+    claims_json = supplementary_dir / "claims.json"
+    claims_json.write_text(
+        json.dumps(claim_rows, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    files.append(
+        PackageFile(
+            kind="supplementary",
+            source=str(claims_json),
+            path=str(claims_json),
+            sha256=_sha256(claims_json),
+        )
+    )
+
     checklist_json = target / "strobe_checklist.json"
     checklist_json.write_text(
         json.dumps(
@@ -473,6 +579,7 @@ def build_submission_package(
         for gate in readiness.get("gates", [])
         for blocker in gate.get("blockers", [])
     ]
+    blockers.extend(claim_blockers)
     package = SubmissionPackage(
         study_id=study_id,
         generated_at=datetime.now(UTC).isoformat(),

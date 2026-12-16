@@ -34,13 +34,13 @@ rule qc_fastp:
         html = str(WORKDIR) + "/{sample}/qc/{sample}_fastp.html"
     threads: _thread_cap(config["threads"])
     shell:
-        "mkdir -p $(dirname {output.json}) && "
-        "fastp -i {input.r1} -I {input.r2} "
-        "-o {output.r1_clean} -O {output.r2_clean} "
+        "mkdir -p $(dirname {output.json:q}) && "
+        "fastp -i {input.r1:q} -I {input.r2:q} "
+        "-o {output.r1_clean:q} -O {output.r2_clean:q} "
         "--qualified_quality_phred {FASTP_Q} "
         "--length_required {FASTP_LEN} "
         "--detect_adapter_for_pe "
-        "--json {output.json} --html {output.html} "
+        "--json {output.json:q} --html {output.html:q} "
         "--thread {threads}"
 
 
@@ -63,13 +63,13 @@ rule kraken2_prefilter:
         outdir = str(WORKDIR) + "/{sample}/kraken2"
     threads: _thread_cap(4)
     shell:
-        "export PATH={params.pixi}:$PATH && mkdir -p {params.outdir} && "
-        "kraken2 --paired --db {params.db} --threads {threads} "
-        "--report {output.report} --output {params.outdir}/kraken2_out.txt "
-        "--unclassified-out {params.outdir}/{wildcards.sample}_unc_#.fq "
-        "{input.r1} {input.r2} && "
-        "bracken -d {params.db} -i {output.report} -o {output.bracken} "
+        "export PATH={params.pixi:q}:$PATH && mkdir -p {params.outdir:q} && "
+        "kraken2 --paired --db {params.db:q} --threads {threads} "
+        "--report {output.report:q} --output {params.outdir:q}/kraken2_out.txt "
+        "--unclassified-out {params.outdir:q}/{wildcards.sample:q}_unc_#.fq "
+        "{input.r1:q} {input.r2:q} && "
+        "bracken -d {params.db:q} -i {output.report:q} -o {output.bracken:q} "
         "-k 35 -l S -t {threads} && "
-        "{params.python} {params.report_py} --report {output.report} "
-        "--bracken {output.bracken} --declared-species '{params.species}' "
-        "--output {output.result}"
+        "{params.python:q} {params.report_py:q} --report {output.report:q} "
+        "--bracken {output.bracken:q} --declared-species {params.species:q} "
+        "--output {output.result:q}"

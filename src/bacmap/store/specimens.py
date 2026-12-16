@@ -120,8 +120,8 @@ class SpecimenService:
                 f"specimen {specimen_id!r} has {linked} linked isolate(s); "
                 "reassign them first or use force to unlink"
             )
-        # autocommit 连接（isolation_level=None）：解绑+删除必须包进显式事务——
-        # 否则两次写入各自独立提交，中途崩溃会留下"菌株已解绑但样本仍存在"的不一致态。
+        # autocommit 连接（isolation_level=None）：解绑 + 清理依赖层 + 删除必须包进
+        # 显式事务——否则中途崩溃会留下"菌株已解绑但样本仍存在"或孤儿元数据/化验。
         unlinked = 0
         self._conn.execute("BEGIN")
         try:
@@ -133,6 +133,18 @@ class SpecimenService:
                     (now, specimen_id),
                 )
                 unlinked = int(linked)
+            self._conn.execute(
+                "DELETE FROM specimen_metadata WHERE specimen_id = ?", (specimen_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM lab_results WHERE subject_type = 'specimen'"
+                " AND (subject_id = ? OR (subject_id IS NULL AND strain_id = ?))",
+                (specimen_id, specimen_id),
+            )
+            self._conn.execute(
+                "UPDATE library_metadata SET specimen_id = NULL WHERE specimen_id = ?",
+                (specimen_id,),
+            )
             self._conn.execute("DELETE FROM specimens WHERE specimen_id = ?", (specimen_id,))
             self._conn.execute("COMMIT")
         except Exception:

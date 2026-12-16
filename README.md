@@ -52,16 +52,22 @@ fallback and operations surface.
   can propose, humans confirm plans and sign releases.
 - **Immutable evidence** — run-scoped results, `runs.sqlite` records, manifests with hashes/tool
   versions/seeds, and versioned GOM objects.
-- **MCP-only agent access** — 21 read/compute registry tools plus plan/task/record tools, filtered by a fixed
+- **MCP-only agent access** — 16 read/compute registry tools plus plan/task/record tools, filtered by a fixed
   `cloud` (default) or `local-trusted` data-class profile. Optional gaxis upstream exposes
   `bacmap_chart_*` figure tools when configured. No built-in chat (ADR-21).
 - **Interfaces** — Vue 3 console at `/console/` (built-in dark/light/gray/mist themes plus admin-installed third-party themes, charts, approvals, Ctrl/⌘K command palette),
   CLI, TUI, JSON API `/api/v1`, MCP (stdio / Streamable HTTP).
 - **Personal mode or local accounts** — `BACMAP_WEB_AUTH=personal` uses a one-time access
   key (`bacmap personal init`) for a single-user full-feature workstation; `accounts` adds
-  admin/analyst/user roles where a `user` only sees tasks, plans and data it submitted or owns;
+  admin/researcher/analyst/user roles where a `user` only sees tasks, plans and data it submitted
+  or owns, `researcher` adds research hotspots and data mining, and data deletion is admin-only;
   edits/deletes/creates go through the same review queue. Single-token mode remains the default.
   See [accounts](docs/concepts/accounts.md).
+- **Research hotspots** — a hotspot owns one or more controlled-DSL queryers; new analyses
+  re-evaluate only the affected strains, append deduplicated matches and surface unread
+  counts, and a match set can be promoted to a Study + Cohort. Natural-language questions
+  are translated to the DSL by the LLM layer and re-validated server-side; no arbitrary SQL.
+  See [research hotspots](docs/guide/research-workbench.md#research-hotspots-and-queryers-v11075).
 - **gvixb integration** — result-launched linear assemblies, annotated Bakta/eggNOG circles,
   SNP phylogenies and original gmlst MSTs from the console's sample, run and GOM pages, with
   local assets and run-scoped reads.

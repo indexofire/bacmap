@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -7,6 +7,7 @@ import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
+import { useAuth } from '../composables/useAuth'
 import type { RunRow } from '../types'
 import { fmtTime, runDuration, shortId } from '../lib/format'
 
@@ -26,6 +27,8 @@ const { sort, order, changeSort } = useTableSort<SortKey>(
   'desc',
 )
 const total = ref(0)
+const { hasPermission } = useAuth()
+const isAdmin = computed(() => hasPermission('data.delete'))
 
 function strainText(ids: string[] | undefined): string {
   const text = (ids ?? []).join(', ')
@@ -179,6 +182,7 @@ onMounted(() => void load(true))
               </td>
               <td data-label="操作">
                 <button
+                  v-if="isAdmin"
                   class="icon-btn icon-btn--danger"
                   type="button"
                   :disabled="purging === run.run_id"

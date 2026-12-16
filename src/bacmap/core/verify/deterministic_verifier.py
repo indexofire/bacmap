@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from bacmap.core.utils import parse_mlst
+from bacmap.core.utils import parse_mlst, summary_amr_genes
 
 from ..analysis.species_canon import UNKNOWN, canonical_from_verdict, collapse_binomial
 
@@ -61,9 +61,12 @@ _KNOWN_SEROGROUPS = frozenset(
 _MLST_LOCI = ("aroC", "dnaN", "hemD", "hisD", "purE", "sucA", "thrA")
 
 # 每个 MLST 方案的期望位点（gmlst TSV 的 SCHEME 列 → loci）。
-# ``_MLST_LOCI`` 即 salmonella_2 的位点表；vparahaemolyticus_1 来自 gmlst 0.6.1
-# 真实输出的表头。未登记的方案回退为"按 TSV 实际位点全量校验"，绝不套用别种的位点表。
+# ``_MLST_LOCI`` 即沙门 7 基因 Achtman 方案（v1.10.21 起 registry 的当前方案名
+# 为 ``senterica_1``；``salmonella_2`` 仅作旧运行/旧 fixtures 的兼容别名）；
+# vparahaemolyticus_1 来自 gmlst 0.6.1 真实输出的表头。未登记的方案回退为
+# "按 TSV 实际位点全量校验"，绝不套用别种的位点表。
 _SCHEME_LOCI: dict[str, tuple[str, ...]] = {
+    "senterica_1": _MLST_LOCI,
     "salmonella_2": _MLST_LOCI,
     "vparahaemolyticus_1": ("dnaE", "gyrB", "recA", "dtdS", "pntA", "pyrC", "tnaA"),
 }
@@ -234,12 +237,11 @@ class DeterministicVerifier:
             sero_check = self.verify_serotype(serovar, serogroup)
 
         amr_raw = steps.get("amr", {})
-        card_genes = []
-        if isinstance(amr_raw, dict):
-            card = amr_raw.get("abricate_card", [])
-            if isinstance(card, list):
-                card_genes = [r.get("GENE", "") for r in card if isinstance(r, dict)]
-        amr_check = self.verify_amr_genes(card_genes)
+        # v1.10.72: AMR hits can live in any panel database under steps.amr.databases
+        # (or AMRFinderPlus); reading only abricate_card missed critical genes
+        # reported by other selected AMR databases.
+        amr_genes = summary_amr_genes(amr_raw)
+        amr_check = self.verify_amr_genes(amr_genes)
 
         checks = [species_check, mlst_check, sero_check, amr_check]
         failed = [c for c in checks if not c.passed]

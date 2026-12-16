@@ -265,6 +265,9 @@ def external_validation(
     结论只回答"两队列估计是否可合并/一致"，不把验证队列的显著性当作
     复现成功——验证队列自身可能把握度不足（配 ``power`` 字段辅助解读）。
     """
+    if not 0 < alpha < 0.5:
+        raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
+    z_alpha = _Z.inv_cdf(1 - alpha / 2)
     strata: list[dict[str, Any]] = []
     for label, stat in (("derivation", derivation), ("validation", validation)):
         a = stat.table.get("gene_pos_resistant", 0)
@@ -282,8 +285,8 @@ def external_validation(
                 "cohort": label,
                 "n": stat.n,
                 "odds_ratio": math.exp(ln_or),
-                "ci_low": math.exp(ln_or - 1.959963984540054 * se),
-                "ci_high": math.exp(ln_or + 1.959963984540054 * se),
+                "ci_low": math.exp(ln_or - z_alpha * se),
+                "ci_high": math.exp(ln_or + z_alpha * se),
                 "weight": 1 / var,
                 "ln_or": ln_or,
             }

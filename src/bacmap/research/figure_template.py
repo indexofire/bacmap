@@ -17,13 +17,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-TEMPLATE = '''#!/usr/bin/env python
+from bacmap.research.render import ASSOCIATION_PALETTE, ASSOCIATION_ROWS
+
+# The standalone sandbox script cannot import bacmap, so render_template() injects
+# the shared row/palette contract (render.ASSOCIATION_ROWS / ASSOCIATION_PALETTE)
+# into the template text; there is no second copy of labels or colors to drift.
+_TEMPLATE_TEMPLATE = '''#!/usr/bin/env python
 """bacmap B-tier custom figure template.
 
 Runs inside the mine sandbox (image ``bacmap-figures:py312``): no network,
 bacmap not importable. Numbers come from the FigureSpec only; the output format
 must be allowed by spec.style.formats. After rendering, register the figure
 with `bacmap research figure attach <session_id> --path <out> --code <this file>`.
+
+The association row labels and palette below are injected at template render
+time from bacmap.research.render.ASSOCIATION_ROWS/ASSOCIATION_PALETTE so this
+standalone script stays in lockstep with the deterministic SVG renderer.
 """
 
 from __future__ import annotations
@@ -33,13 +42,8 @@ import hashlib
 import json
 import sys
 
-_COLORS = ["#4c72b0", "#55a868", "#c44e52", "#dd8452"]  # colorblind-safe
-_LABELS = [
-    ("gene_pos_resistant", "gene+ / resistant"),
-    ("gene_pos_susceptible", "gene+ / susceptible"),
-    ("gene_neg_resistant", "gene- / resistant"),
-    ("gene_neg_susceptible", "gene- / susceptible"),
-]
+_COLORS = __ASSOCIATION_COLORS__  # colorblind-safe, same contract as builtin SVG
+_LABELS = __ASSOCIATION_LABELS__
 
 
 def _canonical(value) -> str:
@@ -118,6 +122,12 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 '''
+
+TEMPLATE = (
+    _TEMPLATE_TEMPLATE.replace(
+        "__ASSOCIATION_COLORS__", repr(list(ASSOCIATION_PALETTE))
+    ).replace("__ASSOCIATION_LABELS__", repr(ASSOCIATION_ROWS))
+)
 
 
 def render_template() -> str:

@@ -29,6 +29,8 @@ import json
 import sys
 from pathlib import Path
 
+import yaml
+
 # Ensure the bacmap package is importable under the pixi env.
 from bacmap.core.utils import parse_cgmlst_profiles
 
@@ -52,13 +54,34 @@ def _missing_rate(profiles_tsv: str) -> float:
     return round(missing / total, 4) if total > 0 else 0.0
 
 
+def _threshold_key(group: str) -> str:
+    """Resolve a cohort group name (or code) to the registry's 3-letter code."""
+    from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species
+
+    tables = get_workflow_tables()
+    for groups in (tables.snp_groups, tables.cgmlst_species_groups):
+        info = groups.get(group)
+        if info:
+            code = resolve_species(str(info.get("organism") or ""))
+            if code:
+                return code
+            members = info.get("species") or []
+            if len(members) == 1:
+                return str(members[0])
+    code = resolve_species(group)
+    if code:
+        return code
+    return group
+
+
 def _load_thresholds(config_file: str | None, group: str | None) -> dict[str, object]:
     """Read this group's thresholds from config.yaml for the summary audit trail.
 
     Returns ``{}`` when the config or group is unavailable so the summary is
-    still valid; a missing threshold file is non-fatal (the cohort summary is
-    descriptive, the per-sample trace-back in todo 7 is the authoritative
-    threshold consumer).
+    still valid; a missing/unreadable threshold file is non-fatal (the cohort
+    summary is descriptive, the per-sample trace-back in todo 7 is the
+    authoritative threshold consumer), but read/parse errors are warned about
+    instead of silently hidden.
     """
     if not config_file or not group:
         return {}
@@ -66,19 +89,26 @@ def _load_thresholds(config_file: str | None, group: str | None) -> dict[str, ob
     if not cfg_path.exists():
         return {}
     try:
-        import yaml  # PyYAML ships with snakemake in the pixi env.
-        cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    except Exception:  # pragma: no cover - defensive: config read must never break summary
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        print(
+            f"WARNING: cannot read cgMLST thresholds config {cfg_path}: {exc}",
+            file=sys.stderr,
+        )
         return {}
-    thresholds = cfg.get("cgmlst", {}).get("thresholds", {})
-    # cohort 的 group 名（pathogens.yaml 的 snp_groups 键）→ 阈值键（三字母码）。
-    group_to_code = {
-        "salmonella": "SAL",
-        "ecoli": "ECO",
-        "shigella": "SHI",
-        "vpara": "VPA",
-    }
-    return thresholds.get(group_to_code.get(group, group), {}) or {}
+    if not isinstance(cfg, dict):
+        print(
+            f"WARNING: cgMLST thresholds config {cfg_path} is not a mapping",
+            file=sys.stderr,
+        )
+        return {}
+    cgmlst_cfg = cfg.get("cgmlst", {})
+    if not isinstance(cgmlst_cfg, dict):
+        return {}
+    thresholds = cgmlst_cfg.get("thresholds", {})
+    if not isinstance(thresholds, dict):
+        return {}
+    return thresholds.get(_threshold_key(group), {}) or {}
 
 
 def main() -> int:
@@ -96,6 +126,11 @@ def main() -> int:
         "--config-file",
         default=None,
         help="config.yaml path (used to record thresholds_applied for the group).",
+    )
+    parser.add_argument(
+        "--profiles-meta",
+        default=None,
+        help="Sidecar meta JSON from cgmlst_cohort_profiles (failed sample list).",
     )
     args = parser.parse_args()
 
@@ -121,6 +156,20 @@ def main() -> int:
             matrix_payload = inner
     profiles_text = profiles_path.read_text()
     missing_rate = _missing_rate(profiles_text)
+    failed_samples: list[object] = []
+    if args.profiles_meta:
+        try:
+            meta_payload = json.loads(Path(args.profiles_meta).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(
+                f"WARNING: cannot read cgMLST profiles meta {args.profiles_meta}: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            if isinstance(meta_payload, dict) and isinstance(
+                meta_payload.get("failed_samples"), list
+            ):
+                failed_samples = list(meta_payload["failed_samples"])
 
     samples = matrix_payload.get("samples") or matrix_payload.get("labels") or []
     scheme = args.scheme or matrix_payload.get("scheme", "")
@@ -155,6 +204,8 @@ def main() -> int:
         "tree_newick": newick,
         "missing_rate": missing_rate,
         "thresholds_applied": _load_thresholds(args.config_file, args.group),
+        "failed_samples": failed_samples,
+        "n_failed_samples": len(failed_samples),
     }
     if args.group:
         summary["group"] = args.group

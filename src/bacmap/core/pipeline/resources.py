@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from bacmap.core.analysis.database_panels import PANEL_DATABASES
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
 from bacmap.core.tool_selection import ToolSelection, load_selection
 from bacmap.core.tool_selection_validate import GmlstScheme, scheme_matches_species
@@ -35,8 +36,7 @@ _TYPING_SCHEME_TYPES = ("mlst", "cgmlst", "wgmlst")
 
 # 上游 catalog 把"非本种"方案也挂在同一属名 organism 下
 # （Campylobacter 的 9 个 non-jejuni/coli 方案 organism 全是
-# "Campylobacter non-jejuni/coli"），仅靠标签 token 会误命中，需要显式排除。
-_NEGATED_SPECIES = re.compile(r"\bnon\b", re.IGNORECASE)
+# "Campylobacter non-jejuni/coli"）；共享的 scheme_matches_species 已过滤。
 
 
 @dataclass(frozen=True)
@@ -206,8 +206,12 @@ def _amrfinder_db(base: Path) -> Path | None:
     return versions[-1] if versions else None
 
 
+def _samples_tsv_path(home: Path) -> Path:
+    return Path(home) / "workflows" / "bacmap" / "config" / "samples.tsv"
+
+
 def _sample_rows(home: Path, samples: list[str]) -> dict[str, dict[str, str]]:
-    tsv = Path(home) / "workflows" / "bacmap" / "config" / "samples.tsv"
+    tsv = _samples_tsv_path(home)
     if not tsv.is_file():
         return {}
     try:
@@ -282,8 +286,6 @@ def _typing_scheme_candidates(
             continue
         if not scheme_matches_species(entry, labels):
             continue
-        if _NEGATED_SPECIES.search(f"{entry.organism} {entry.display_name}"):
-            continue
         found.append(entry)
     return sorted(found, key=lambda item: (item.scheme_type, item.name))
 
@@ -311,11 +313,34 @@ def preflight_resources(  # noqa: C901
     config = workflow_config(home) if config is None else dict(config or {})
     registry = registry or load_registry()
     selection = selection or load_selection(home=home)
-    rows = _sample_rows(home, samples)
-    if not rows:
+    samples_tsv = _samples_tsv_path(home)
+    if not samples_tsv.is_file() or not samples:
         # 测试/空 home 没有 samples.tsv：预检无法推断物种需求，交给后续登记/管线。
         return PreflightReport(
             ok=True, warning="samples.tsv unavailable; resource preflight skipped"
+        )
+    rows = _sample_rows(home, samples)
+    missing_samples = [
+        sample for sample in dict.fromkeys(samples) if sample not in rows
+    ]
+    if missing_samples:
+        return PreflightReport(
+            ok=False,
+            checked=tuple(
+                _status(
+                    name=f"sample:{sample}",
+                    kind="sample",
+                    path=samples_tsv,
+                    required_by=(sample,),
+                    install="add the sample to workflows/bacmap/config/samples.tsv",
+                    present=False,
+                    detail="sample id not found in samples.tsv",
+                )
+                for sample in missing_samples
+            ),
+            warning=(
+                "samples not found in samples.tsv: " + ", ".join(missing_samples)
+            ),
         )
 
     checked: list[ResourceStatus] = []
@@ -399,7 +424,8 @@ def preflight_resources(  # noqa: C901
         ))
 
     if wants("gspec"):
-        for database in ("vfdb", "card", "plasmidfinder"):
+        # v1.10.72：通用面板由管理员/用户选择，不再固定三库。
+        for database in selection.effective_panel_databases():
             require_gspec(database, all_samples)
 
     typing_wanted = wants("mlst") or wants("cgmlst")
@@ -455,6 +481,8 @@ def preflight_resources(  # noqa: C901
                 code, sample=sample, registry=registry
             )
             for database in databases:
+                if database in PANEL_DATABASES:
+                    continue
                 require_gspec(database, (sample,))
 
     # ---- SNP cohort 参考基因组（reads 且 >=2 样本才参与联合分析） ---------

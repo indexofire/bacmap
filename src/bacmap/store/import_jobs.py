@@ -84,11 +84,12 @@ class ImportJobService:
 
     @staticmethod
     def _payload(row: sqlite3.Row) -> dict[str, Any]:
-        def _json(value: str, fallback: Any) -> Any:
+        def _json(value: str, fallback: Any, expected: type) -> Any:
             try:
-                return json.loads(value or "")
+                parsed = json.loads(value or "")
             except ValueError:
                 return fallback
+            return parsed if isinstance(parsed, expected) else fallback
 
         return {
             "job_id": str(row["job_id"]),
@@ -96,7 +97,7 @@ class ImportJobService:
             "target_type": str(row["target_type"] or ""),
             "target_id": str(row["target_id"] or ""),
             "base_version": str(row["base_version"] or ""),
-            "payload": _json(str(row["payload_json"] or "[]"), []),
+            "payload": _json(str(row["payload_json"] or "[]"), [], list),
             "filename": str(row["filename"]),
             "file_sha256": str(row["file_sha256"]),
             "status": str(row["status"]),
@@ -107,9 +108,9 @@ class ImportJobService:
             "reviewed_at": str(row["reviewed_at"] or ""),
             "review_note": str(row["review_note"] or ""),
             "task_id": str(row["task_id"] or ""),
-            "sheet_args": _json(str(row["sheet_args"] or "{}"), {}),
-            "summary": _json(str(row["summary_json"] or "{}"), {}),
-            "errors": _json(str(row["errors_json"] or "[]"), []),
+            "sheet_args": _json(str(row["sheet_args"] or "{}"), {}, dict),
+            "summary": _json(str(row["summary_json"] or "{}"), {}, dict),
+            "errors": _json(str(row["errors_json"] or "[]"), [], list),
         }
 
     def create(
@@ -129,6 +130,26 @@ class ImportJobService:
         target_id: str = "",
         base_version: str = "",
     ) -> dict[str, Any]:
+        if kind not in {"import", "edit"}:
+            raise ValueError(f"invalid import job kind: {kind!r}")
+        if target_type not in {"", "specimen", "isolate", "library", "lab"}:
+            raise ValueError(f"invalid target_type: {target_type!r}")
+        if payload is None:
+            payload_rows: list[dict[str, Any]] = []
+        else:
+            if not isinstance(payload, list) or any(
+                not isinstance(item, dict) for item in payload
+            ):
+                raise ValueError("payload must be a list of objects")
+            payload_rows = payload
+        if kind == "import":
+            if target_type or target_id or base_version or payload_rows:
+                raise ValueError("import job cannot carry a target or edit payload")
+        else:
+            if not target_type or not target_id:
+                raise ValueError("edit proposal requires target_type and target_id")
+            if not payload_rows:
+                raise ValueError("edit proposal requires a payload")
         now = datetime.now(UTC).isoformat()
         self._conn.execute(
             "INSERT INTO import_jobs"
@@ -149,7 +170,7 @@ class ImportJobService:
                 json.dumps(summary, ensure_ascii=False),
                 json.dumps(errors, ensure_ascii=False),
                 kind,
-                json.dumps(payload or [], ensure_ascii=False),
+                json.dumps(payload_rows, ensure_ascii=False),
                 target_type,
                 target_id,
                 base_version,
@@ -170,7 +191,10 @@ class ImportJobService:
         row = self._conn.execute(
             "SELECT file_path FROM import_jobs WHERE job_id = ?", (job_id,)
         ).fetchone()
-        return Path(str(row["file_path"])) if row else None
+        if row is None:
+            return None
+        raw = str(row["file_path"] or "").strip()
+        return Path(raw) if raw else None
 
     def list(
         self,

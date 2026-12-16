@@ -138,7 +138,9 @@ class TestGspecMerge:
                 )
             },
             samples={
-                "S1": SampleSelection(gspec=GspecSelection(databases=["vpa_pai"]))
+                "S1": SampleSelection(
+                    gspec=GspecSelection(mode="replace", databases=["vpa_pai"])
+                )
             },
         )
         assert selection.effective_gspec_databases("VPA", sample="S1") == ["vpa_pai"]
@@ -522,3 +524,32 @@ class TestCatalogs:
     def test_missing_providers_raises(self):
         with pytest.raises(SelectionError):
             parse_catalog({})
+
+
+class TestRuntimeSafety:
+    def test_unsafe_loaded_names_rejected(self):
+        payloads = (
+            {"samples": {"S1; touch /tmp/pwn": ["vpa_ok"]}},
+            {"species": {"VPA": {"gspec": {"databases": ["vpa_ok;id"]}}}},
+            {
+                "species": {
+                    "VPA": {
+                        "gmlst": {"schemes": {"cgmlst": "scheme$(id)"}}
+                    }
+                }
+            },
+        )
+        for payload in payloads:
+            with pytest.raises(SelectionError, match=r"unsafe|invalid"):
+                load_selection_data(payload)
+
+    def test_assert_safe_rejects_injected_database(self):
+        selection = ToolSelection(
+            species={
+                "VPA": SpeciesSelection(
+                    gspec=GspecSelection(databases=["vpa_ok;rm -rf /"])
+                )
+            }
+        )
+        with pytest.raises(SelectionError, match="unsafe database"):
+            selection.assert_safe()

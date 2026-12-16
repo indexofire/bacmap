@@ -38,6 +38,20 @@ class TestService:
     def test_unknown_returns_none(self, tmp_path: Path):
         assert IsolateService(tmp_path / "data" / "bacmap.sqlite").get("nope") is None
 
+    def test_link_existing_isolate_cannot_steal_other_owner(self, tmp_path: Path):
+        from bacmap.store.specimens import SpecimenService
+
+        db = tmp_path / "data" / "bacmap.sqlite"
+        svc = IsolateService(db)
+        svc.ensure("ISO-B", owner_user_id="bob")
+        with SpecimenService(db) as specimens:
+            specimens.ensure("SP-A", owner_user_id="alice")
+        with pytest.raises(ValueError, match="another user"):
+            svc.ensure("ISO-B", specimen_id="SP-A", owner_user_id="alice")
+        row = svc.get("ISO-B")
+        assert row is not None
+        assert row["specimen_id"] is None and row["owner_user_id"] == "bob"
+
 
 class TestRegistrationIntegration:
     def test_registration_creates_isolate_rows(self, tmp_path: Path):

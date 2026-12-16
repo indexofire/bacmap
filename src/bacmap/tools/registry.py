@@ -1,8 +1,9 @@
 """ToolSpec 注册表（ADR-04：唯一事实来源）。
 
-由 hermes-bacmap 的 29 项 legacy 表迁移而来，现存 28 项。
+由 hermes-bacmap 的 29 项 legacy 表迁移而来，现存 26 项。
 v1.4.5 去 bio_vpa_serotype（typing→gspec）；v1.4.7 去
 bio_validate_taxonomy / bio_species_compare / bio_db_setup / bio_db_status（物种鉴定→gside）；
+v1.10.91 去 bio_add_metadata / bio_add_lab_result（无可达写入口且与 Web 湿实验写路径重复）；
 新增 bio_compare_runs（ADR-18 运行比较工具）、bio_inspect_dataset（沙箱数据集登记查看）、
 bio_list_reference_genomes（参考基因组清单/供给状态）、bio_describe_schema
 （结果库表/列结构，供挖掘脚本先看 schema 再写 SQL）。
@@ -50,9 +51,7 @@ _TOOL_REGISTRY: list[HandlerEntry] = [
     ),
     ("bio_diagnose", schemas.DIAGNOSE, pipeline.diagnose_failure),
     ("bio_query_metadata", schemas.QUERY_METADATA, services.query_metadata),
-    ("bio_add_metadata", schemas.ADD_METADATA, services.add_metadata),
     ("bio_query_lab_results", schemas.QUERY_LAB_RESULTS, services.query_lab_results),
-    ("bio_add_lab_result", schemas.ADD_LAB_RESULT, services.add_lab_result),
     ("bio_compare_runs", schemas.COMPARE_RUNS, services.compare_runs),
     (
         "bio_tool_selection_options",
@@ -63,10 +62,12 @@ _TOOL_REGISTRY: list[HandlerEntry] = [
 
 _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     "bio_seq_stats": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
-    "bio_seq_ops": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
-    "bio_fastq_qc": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
-    "bio_seq_convert": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
-    "bio_blast": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
+    # 以下四者接受调用方 output_file/report_file 并落盘；按冻结规则 5
+    # 不得以 COMPUTE 暴露到 MCP/内置对话只读工具面（此前误标 COMPUTE）。
+    "bio_seq_ops": (TrustLayer.L2, Effect.WRITE, DataClass.D3, False),
+    "bio_fastq_qc": (TrustLayer.L2, Effect.WRITE, DataClass.D3, False),
+    "bio_seq_convert": (TrustLayer.L2, Effect.WRITE, DataClass.D3, False),
+    "bio_blast": (TrustLayer.L2, Effect.WRITE, DataClass.D3, False),
     # effect=WRITE（v1.10.33 修正）：三者向调用方指定的 output/output_bam 落盘，并把原样
     # extra_args 拼进 bwa/minimap2/samtools/bcftools 命令行（可注入 -o/-d 另写任意路径），
     # 按冻结规则 5 不得经 MCP 直接暴露——此前误标 COMPUTE（同 v1.4.29 bio_generate_report）。
@@ -75,7 +76,9 @@ _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     "bio_variant": (TrustLayer.L2, Effect.WRITE, DataClass.D3, False),
     "bio_analyze_pathogen": (TrustLayer.L1, Effect.WRITE, DataClass.D2, True),
     "bio_get_result": (TrustLayer.L1, Effect.READ, DataClass.D2, False),
-    "bio_verify_result": (TrustLayer.L1, Effect.COMPUTE, DataClass.D2, False),
+    # effect=WRITE：interpretation_text 分支会把解读与反射结果写入 GOM 审计库
+    # （record_reflection_event），不再作为只读/计算工具暴露 MCP。
+    "bio_verify_result": (TrustLayer.L1, Effect.WRITE, DataClass.D2, False),
     # effect=WRITE（v1.4.29 修正）：报告生成会落盘 HTML/PDF（_scripts/generate_report.py
     # 三处 write_text），按冻结规则 5 不得经 MCP 只读面直接暴露——此前误标 COMPUTE。
     "bio_generate_report": (TrustLayer.L1, Effect.WRITE, DataClass.D2, False),
@@ -91,9 +94,7 @@ _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     "bio_list_reference_genomes": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
     "bio_diagnose": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
     "bio_query_metadata": (TrustLayer.L3, Effect.READ, DataClass.D4, False),
-    "bio_add_metadata": (TrustLayer.L3, Effect.WRITE, DataClass.D4, False),
     "bio_query_lab_results": (TrustLayer.L3, Effect.READ, DataClass.D4, False),
-    "bio_add_lab_result": (TrustLayer.L3, Effect.WRITE, DataClass.D4, False),
     "bio_compare_runs": (TrustLayer.L1, Effect.COMPUTE, DataClass.D2, False),
     "bio_tool_selection_options": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
 }

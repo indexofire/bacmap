@@ -666,7 +666,8 @@ def test_amr_tool_emits_figure_card(tmp_path, monkeypatch):
     from bacmap.agent.chat.agui import CustomEvent
     from bacmap.agent.llm.chat import _GaxisChatTooling
 
-    async def fake_render(args):
+    async def fake_render(args, home=None):
+        assert home == tmp_path / "home"
         return json.dumps(
             {
                 "figure_id": "composition-abc",
@@ -762,9 +763,12 @@ class TestChatAttachments:
         assert side[-1].value["figure_id"] == "scatter-abc"
 
 
-def test_cloud_d3_is_visible_with_explicit_policy(tmp_path, monkeypatch):
+def test_cloud_d3_requires_debug_double_switch(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
+    # cloud_allow_d3 alone is ignored (ADR-16); debug double switch allows D3.
+    monkeypatch.setattr("bacmap.config.debug_mode", lambda: True)
+    monkeypatch.setenv("BACMAP_DEBUG_ALLOW_CLOUD_D4", "1")
     backend, _, actor = _backend(
         home,
         _never_called,
@@ -781,6 +785,22 @@ def test_cloud_d3_is_visible_with_explicit_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
     names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
     assert "bacmap_chart_render_chart_from_data" in names
+
+
+def test_chat_history_is_filtered_by_data_policy(tmp_path):
+    from bacmap.store.chat import ChatMessage
+
+    msg = ChatMessage(
+        message_id="m1",
+        session_id="s1",
+        role="user",
+        content="prior D3 sequence ATGCGT",
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    backend, _, _ = _backend(tmp_path / "home", _never_called)
+    # cloud D1 cannot replay unclassified persisted history; local D4 can.
+    assert backend._model_history([msg], ceiling=DataClass.D1) == []
+    assert len(backend._model_history([msg], ceiling=DataClass.D4)) == 1
 
 
 def test_arbitrary_paths_require_explicit_effective_flag(tmp_path, monkeypatch):

@@ -156,7 +156,7 @@ mode = "builtin"
   加本人限定的 `bacmap_my_samples` / `bacmap_my_tasks` / `bacmap_task_status`。
 - **计划确认不出控制台**：对话中创建的计划渲染为原生确认卡，确认/拒绝走与
   `/plans` 页面、CLI 相同的 `PlanService`（校验 plan_hash + version）；
-  `user` 不能确认计划，只能等待 analyst/admin。
+  `user` 不能确认计划，只能等待 analyst/researcher/admin。
 - **双形态界面**：任意页面右上角「AI 助手」开合侧栏（可附带当前页实体上下文，如样本/任务/计划），
   以及独立全页 `/chat`（同一叫法「AI 助手」，会话列表 + 完整工作区）。侧栏可拖动改宽
   360–720px 并记忆；`Esc` 关闭、打开即聚焦输入框、关闭后焦点回到触发按钮；窄屏为全屏
@@ -180,6 +180,9 @@ api_key_env = "OPENCODE_GO_PI_API_KEY"   # 只写环境变量名
 
 cloud 端点仍受 ADR-16 约束：默认上限 D1（对话可用，D2 的样本级结果由工具层
 withhold）；确需 D2 时由管理员在 `[llm.data_policy] cloud_max_data_class = "D2"` 显式放开。
+cloud D3/D4 仍仅 debug 双开关允许（`cloud_allow_d3` 已废弃并被忽略）。持久化聊天历史
+没有逐条数据级别标注，仅当当前数据策略上限允许 D4 时才回放给模型；cloud/默认或收紧后的
+本地上限不会重放旧轮次。
 改完 `[web.chat]` / `[llm.*]` 必须重启 Web 进程，配置只在启动时读一次。
 
 ### 接入外部 Harness（`mode = "external" | "both"`）
@@ -229,8 +232,9 @@ allowed_roles = ["admin", "analyst"]
 
 - 外部 Harness 需自行配置 bacmap MCP（见第 1–3 节）才能调 bacmap 工具；bacmap 侧只做
   协议桥接与卡片提取。
-- ACP 权限请求默认只放行只读与 bacmap MCP 工具，破坏性 shell/写操作被拒绝
-  （`auto_approve_permissions = true` 才全部自动放行）——代理永不悬挂。
+- ACP 权限请求只自动放行显式只读操作（`kind = "read"`）；标题含 `bacmap` 不再视为只读，
+  破坏性 shell/写操作默认拒绝（无 reject 选项时显式取消）。
+  `auto_approve_permissions = true` 才全部自动放行——代理永不悬挂。
 - `allowed_roles` 服务端强制：`user` 看不到也跑不了外部后端。
 
 

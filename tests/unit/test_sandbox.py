@@ -82,7 +82,7 @@ class TestPodmanFallbacks:
         calls: list[list[str]] = []
         results = [
             SandboxResult(
-                1,
+                125,
                 "",
                 "unable to apply cgroup configuration: interactive authentication",
                 "podman",

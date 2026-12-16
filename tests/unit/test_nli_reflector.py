@@ -510,13 +510,13 @@ class TestVerifyResultLayer3:
 class TestNonStringAndGomLifecycle:
     """非字符串 mlst 不崩；GOM 读写用 with 关闭连接。"""
 
-    def test_extract_facts_tolerates_dict_mlst(self):
+    def test_extract_facts_reads_dict_mlst(self):
         from bacmap.core.verify.nli_reflector import extract_facts
 
         facts = extract_facts(
             {"steps": {"species": {"verdict": "Salmonella"}, "mlst": {"st": "19"}}}, "X"
         )
-        assert facts.mlst_st == ""
+        assert facts.mlst_st == "19"
 
     def test_record_and_readback_roundtrip(self, tmp_path):
         from bacmap.core.verify.nli_reflector import (

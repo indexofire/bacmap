@@ -5,6 +5,29 @@ from collections.abc import Sequence
 from .hits import Hit
 
 
+def _half_open_interval(hit: Hit) -> tuple[int, int] | None:
+    """Normalize a hit's subject coordinates to 0-based half-open ``[s, e)``.
+
+    ``Hit.from_paf_line`` parses minimap2 PAF's 0-based half-open coordinates;
+    BLAST tabular and manually constructed legacy hits use 1-based inclusive
+    coordinates. A zero start on a non-PAF hit can only be an origin-based
+    half-open coordinate (1-based coordinates start at 1), so keep it as-is.
+    Returns ``None`` for zero-length / invalid intervals.
+    """
+    s, e = hit.subject_start, hit.subject_end
+    if s > e:
+        s, e = e, s
+    if hit.backend == "minimap2":
+        if s < 0 or e <= s:
+            return None
+        return s, e
+    if s < 0 or e <= 0:
+        return None
+    if s == 0:
+        return 0, e
+    return s - 1, e
+
+
 def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float, float]:
     """Merge subject intervals across multiple HSPs for one subject.
 
@@ -22,11 +45,10 @@ def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float
     total_aln = 0.0
     id_sum = 0.0
     for h in hits:
-        s, e = h.subject_start, h.subject_end
-        if s > e:
-            s, e = e, s
-        if s > 0 and e > 0:
-            intervals.append((s, e))
+        interval = _half_open_interval(h)
+        if interval is None:
+            continue
+        intervals.append(interval)
         aln = float(h.alignment_length)
         total_aln += aln
         id_sum += h.identity * aln
@@ -42,7 +64,7 @@ def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float
         else:
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
 
-    covered = sum(e - s + 1 for s, e in merged)
+    covered = sum(e - s for s, e in merged)
     coverage = min((covered / subject_length) * 100.0, 100.0)
     avg_id = (id_sum / total_aln) if total_aln > 0 else 0.0
     return round(coverage, 2), round(avg_id, 2)

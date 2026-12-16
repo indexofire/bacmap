@@ -14,61 +14,50 @@ from datetime import UTC, datetime
 from typing import Any
 
 from bacmap.research.models import StatResult
+from bacmap.research.render import (
+    build_stat_slots,
+    format_p_value,
+    format_stat_value,
+    verdict_zh,
+)
+
+# 导出目录中图的固定文件名（dag export 写 figure.svg）；报告里的相对链接必须指向它。
+FIGURE_EXPORT_NAME = "figure.svg"
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
-    if value is None:
-        return "无法估计"
-    return f"{value:.{digits}f}"
+    return format_stat_value(value, digits=digits, missing="无法估计")
 
 
 def _fmt_p(value: float | None) -> str:
-    if value is None:
-        return "无法估计"
-    if value < 0.001:
-        return "<0.001"
-    return f"{value:.3f}"
+    return format_p_value(value, missing="无法估计")
 
 
 def _verdict(stat: StatResult) -> str:
-    if stat.odds_ratio is None or stat.p_value is None:
-        return "数据不足以估计关联（存在零单元格或有效样本不足）"
-    if stat.p_value < 0.05:
-        if stat.odds_ratio > 1:
-            return "阳性与耐药表型呈统计学显著正关联"
-        return "阳性与耐药表型呈统计学显著负关联"
-    return "未发现统计学显著关联"
+    return verdict_zh(stat)
 
 
 def build_slots(
-    *, run_id: str, gene: str, drug: str, stat: StatResult, generated_at: str
+    *,
+    run_id: str,
+    gene: str,
+    drug: str,
+    stat: StatResult,
+    generated_at: str,
+    data_class: int = 2,
 ) -> dict[str, Any]:
-    table = dict(stat.table)
-    a = int(table.get("gene_pos_resistant", 0))
-    b = int(table.get("gene_pos_susceptible", 0))
-    c = int(table.get("gene_neg_resistant", 0))
-    d = int(table.get("gene_neg_susceptible", 0))
-    return {
-        "run_id": run_id,
-        "gene": gene,
-        "drug": drug,
-        "generated_at": generated_at,
-        "n": stat.n,
-        "a": a,
-        "b": b,
-        "c": c,
-        "d": d,
-        "gene_pos": a + b,
-        "gene_neg": c + d,
-        "resistant": a + c,
-        "susceptible": b + d,
-        "or": _fmt(stat.odds_ratio),
-        "ci_low": _fmt(stat.ci_low),
-        "ci_high": _fmt(stat.ci_high),
-        "p": _fmt_p(stat.p_value),
-        "verdict": _verdict(stat),
-        "diagnostics": list(stat.diagnostics),
-    }
+    return build_stat_slots(
+        run_id=run_id,
+        gene=gene,
+        drug=drug,
+        stat=stat,
+        generated_at=generated_at,
+        data_class=data_class,
+    )
+
+
+def _claim_evidence(table_artifact: str, figure_artifact: str) -> list[str]:
+    return [item for item in (table_artifact, figure_artifact) if item]
 
 
 def render_surveillance_report(
@@ -80,17 +69,27 @@ def render_surveillance_report(
     table_artifact: str,
     figure_artifact: str = "",
     generated_at: str | None = None,
+    data_class: int = 2,
 ) -> dict[str, Any]:
     """渲染中文监测报告；返回 markdown + 槽位 + claims（证据绑定）。"""
     stamp = generated_at or datetime.now(UTC).isoformat(timespec="seconds")
-    s = build_slots(run_id=run_id, gene=gene, drug=drug, stat=stat, generated_at=stamp)
+    s = build_slots(
+        run_id=run_id,
+        gene=gene,
+        drug=drug,
+        stat=stat,
+        generated_at=stamp,
+        data_class=data_class,
+    )
 
     diagnostics = s["diagnostics"]
     diagnostics_md = (
         "\n".join(f"- {item}" for item in diagnostics) if diagnostics else "- 无"
     )
     figure_md = (
-        f"\n![森林图]({figure_artifact})\n" if figure_artifact else "\n（未附森林图）\n"
+        f"\n![森林图]({FIGURE_EXPORT_NAME})\n"
+        if figure_artifact
+        else "\n（未附森林图）\n"
     )
 
     markdown = f"""# {s["gene"]} 与 {s["drug"]} 耐药关联分析报告
@@ -98,7 +97,7 @@ def render_surveillance_report(
 | 项目 | 内容 |
 |---|---|
 | 数据来源 | run `{s["run_id"]}` |
-| 数据级别 | D2（菌株分型结果） |
+| 数据级别 | D{s["data_class"]} |
 | 生成时间 | {s["generated_at"]} |
 | 分析方法 | 2×2 列联表 + Woolf 95% 置信区间 |
 
@@ -156,11 +155,12 @@ AMR 基因筛查结果，表型来自本地药敏记录。仅纳入基因与表�
 
 """
 
+    evidence = _claim_evidence(table_artifact, figure_artifact)
     claims = [
         {
             "claim_type": "observation",
             "wording": f"纳入 {s['n']} 株菌株完成基因-表型关联分析",
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
         {
             "claim_type": "association",
@@ -168,12 +168,12 @@ AMR 基因筛查结果，表型来自本地药敏记录。仅纳入基因与表�
                 f"{s['gene']} 与 {s['drug']} 耐药的 OR={s['or']}"
                 f"（95% CI {s['ci_low']}–{s['ci_high']}，p={s['p']}）"
             ),
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
         {
             "claim_type": "association",
             "wording": str(s["verdict"]),
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
     ]
     return {"markdown": markdown, "slots": s, "claims": claims}
@@ -204,10 +204,18 @@ def render_imrad_manuscript(
     figure_artifact: str = "",
     title: str = "",
     generated_at: str | None = None,
+    data_class: int = 2,
 ) -> dict[str, Any]:
     """IMRAD 稿（英文）；数字全部来自槽位，不含文献引用。"""
     stamp = generated_at or datetime.now(UTC).isoformat(timespec="seconds")
-    s = build_slots(run_id=run_id, gene=gene, drug=drug, stat=stat, generated_at=stamp)
+    s = build_slots(
+        run_id=run_id,
+        gene=gene,
+        drug=drug,
+        stat=stat,
+        generated_at=stamp,
+        data_class=data_class,
+    )
     verdict_en = _verdict_en(stat)
     p_is_sig = stat.p_value is not None and stat.p_value < 0.05
     manuscript_title = title or (
@@ -219,7 +227,8 @@ def render_imrad_manuscript(
         "\n".join(f"- {item}" for item in diagnostics) if diagnostics else "- None"
     )
     figure_md = (
-        f"\n![Figure 1]({figure_artifact})\n\n**Figure 1.** Forest plot of the association.\n"
+        f"\n![Figure 1]({FIGURE_EXPORT_NAME})\n\n"
+        "**Figure 1.** Forest plot of the association.\n"
         if figure_artifact
         else ""
     )
@@ -301,8 +310,8 @@ the zero-cell correction where applicable.
 
 ## Data availability
 
-All inputs are local. Statistical results are stored as artifact `{table_artifact}`;
-the analysis is reproducible from the run identifier and the parameters above.
+All inputs are local (data class D{s["data_class"]}). Statistical results are stored as artifact
+`{table_artifact}`; the analysis is reproducible from the run identifier and the parameters above.
 
 ## Diagnostics
 
@@ -310,23 +319,24 @@ the analysis is reproducible from the run identifier and the parameters above.
 
 """
 
+    evidence = _claim_evidence(table_artifact, figure_artifact)
     claims = [
         {
             "claim_type": "observation",
             "wording": f"{s['n']} isolates had both a gene call and a phenotype",
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
         {
             "claim_type": "association",
             "wording": (
                 f"OR={s['or']} (95% CI {s['ci_low']}-{s['ci_high']}, p={s['p']})"
             ),
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
         {
             "claim_type": "association",
             "wording": verdict_en,
-            "evidence": [table_artifact],
+            "evidence": list(evidence),
         },
     ]
     return {"markdown": markdown, "slots": s, "claims": claims}

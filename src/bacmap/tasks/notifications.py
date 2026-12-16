@@ -15,16 +15,22 @@ outbox，并支持两种消费方式：
 
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
 import os
 import sqlite3
+import threading
 import urllib.error
 import urllib.request
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
@@ -58,6 +64,38 @@ def validate_callback_url(url: str) -> str:
     return url
 
 
+def append_on(
+    conn: sqlite3.Connection,
+    task_id: str,
+    kind: str,
+    *,
+    state: str = "",
+    step: str = "",
+    progress_pct: int | None = None,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    """在调用方事务内追加通知（与状态迁移同事务提交）。"""
+    if not task_id:
+        return 0
+    body = dict(payload or {})
+    body.setdefault("task_id", task_id)
+    cur = conn.execute(
+        "INSERT INTO task_notifications"
+        " (task_id, kind, state, step, progress_pct, created_at, payload_json)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (
+            task_id,
+            kind,
+            state,
+            step,
+            progress_pct,
+            _now(),
+            json.dumps(body, ensure_ascii=False),
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
 def append(
     home: Path,
     task_id: str,
@@ -72,24 +110,16 @@ def append(
     db = _db(home)
     if not task_id or not db.is_file():
         return 0
-    body = dict(payload or {})
-    body.setdefault("task_id", task_id)
     with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
-        cur = conn.execute(
-            "INSERT INTO task_notifications"
-            " (task_id, kind, state, step, progress_pct, created_at, payload_json)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (
-                task_id,
-                kind,
-                state,
-                step,
-                progress_pct,
-                _now(),
-                json.dumps(body, ensure_ascii=False),
-            ),
+        return append_on(
+            conn,
+            task_id,
+            kind,
+            state=state,
+            step=step,
+            progress_pct=progress_pct,
+            payload=payload,
         )
-        return int(cur.lastrowid or 0)
 
 
 def _rows_to_notifications(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -120,7 +150,7 @@ def _rows_to_notifications(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 def _plan_task_ids(conn: sqlite3.Connection, plan_id: str) -> list[str]:
     row = conn.execute(
         "SELECT task_ids_json FROM plans"
-        " WHERE plan_id = ? AND state = 'submitted'"
+        " WHERE plan_id = ?"
         " ORDER BY version DESC LIMIT 1",
         (plan_id,),
     ).fetchone()
@@ -133,6 +163,28 @@ def _plan_task_ids(conn: sqlite3.Connection, plan_id: str) -> list[str]:
     return [str(item) for item in loaded] if isinstance(loaded, list) else []
 
 
+def _actor_owns_task(conn: sqlite3.Connection, task_id: str, actor: str) -> bool:
+    """任务归属：本主体直接提交，或本主体创建的计划派生的任务。"""
+    row = conn.execute(
+        "SELECT submitted_by FROM tasks WHERE task_id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    by = str(row["submitted_by"] or "")
+    if by == actor:
+        return True
+    marker = " via plan "
+    if marker not in by:
+        return False
+    plan_ref = by.rsplit(marker, 1)[1]
+    plan_id = plan_ref.split("@", 1)[0]
+    plan_row = conn.execute(
+        "SELECT created_by FROM plans WHERE plan_id = ? ORDER BY version DESC LIMIT 1",
+        (plan_id,),
+    ).fetchone()
+    return bool(plan_row is not None and str(plan_row["created_by"]) == actor)
+
+
 def list_after(
     home: Path,
     *,
@@ -140,10 +192,12 @@ def list_after(
     task_id: str = "",
     plan_id: str = "",
     limit: int = 200,
+    owner_actor: str = "",
 ) -> list[dict[str, Any]]:
     db = _db(home)
     if not db.is_file():
         return []
+    limit = max(1, min(limit, 500))
     clauses = ["seq > ?"]
     args: list[Any] = [max(0, after)]
     with closing(sqlite3.connect(db, timeout=30)) as conn:
@@ -157,13 +211,36 @@ def list_after(
                 return []
             clauses.append(f"task_id IN ({','.join('?' for _ in ids)})")
             args.extend(ids)
-        args.append(max(1, min(limit, 500)))
-        rows = conn.execute(
-            f"SELECT * FROM task_notifications WHERE {' AND '.join(clauses)}"  # noqa: S608
-            " ORDER BY seq LIMIT ?",
-            args,
-        ).fetchall()
-    return _rows_to_notifications(rows)
+        if not owner_actor:
+            args.append(limit)
+            rows = conn.execute(
+                f"SELECT * FROM task_notifications WHERE {' AND '.join(clauses)}"  # noqa: S608
+                " ORDER BY seq LIMIT ?",
+                args,
+            ).fetchall()
+            return _rows_to_notifications(rows)
+        # 按主体过滤：可能跨过大量他人通知，分块扫描直到收集满 limit。
+        collected: list[sqlite3.Row] = []
+        scan_after = max(0, after)
+        fetch_size = max(limit, 200)
+        while len(collected) < limit:
+            chunk_args = [scan_after, *args[1:], fetch_size]
+            rows = conn.execute(
+                f"SELECT * FROM task_notifications WHERE {' AND '.join(clauses)}"  # noqa: S608
+                " ORDER BY seq LIMIT ?",
+                chunk_args,
+            ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                scan_after = int(row["seq"])
+                if _actor_owns_task(conn, str(row["task_id"]), owner_actor):
+                    collected.append(row)
+                    if len(collected) >= limit:
+                        break
+            if len(rows) < fetch_size:
+                break
+        return _rows_to_notifications(collected)
 
 
 def register_watch(home: Path, scope: str, target_id: str, callback_url: str) -> int:
@@ -206,10 +283,34 @@ def _watch_payload(watch: sqlite3.Row, notification: dict[str, Any]) -> dict[str
     }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """回调禁止 3xx 跳转：初始 URL 的主机白名单不能替跳转目标背书。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ValueError(f"callback_url redirect ({code}) is not allowed: {newurl}")
+
+
+def _callback_opener() -> urllib.request.OpenerDirector:
+    # ProxyHandler({}) 显式禁用环境代理（http_proxy/https_proxy），避免白名单
+    # 主机被代理转发到任意内网目标；禁止重定向防止 302 跳出白名单。
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirectHandler()
+    )
+
+
 def _post(url: str, payload: dict[str, Any], timeout: float) -> None:
+    safe_url = validate_callback_url(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(  # noqa: S310 — URL 已在注册时白名单校验
-        url,
+        safe_url,
         data=data,
         headers={
             "Content-Type": "application/json",
@@ -218,8 +319,127 @@ def _post(url: str, payload: dict[str, Any], timeout: float) -> None:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout):  # noqa: S310
+    with _callback_opener().open(req, timeout=timeout):
         return
+
+
+_WATCH_LOCKS_GUARD = threading.Lock()
+_WATCH_LOCKS: dict[tuple[str, int], threading.Lock] = {}
+
+
+@contextmanager
+def _watch_lock(home: Path, watch_id: int) -> Iterator[None]:
+    """同一 watch 的投递互斥（进程内线程锁 + 跨进程文件锁）。
+
+    deliver_pending（notifier 线程）与 deliver_task（终态同步路径）可能并发；
+    没有互斥会同时读到同一 last_seq 并重复 POST。锁覆盖“读游标→发送→推进
+    last_seq”整段，保证每条通知至多发送一次。
+    """
+    key = (str(Path(home).resolve()), int(watch_id))
+    with _WATCH_LOCKS_GUARD:
+        lock = _WATCH_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        lock_dir = Path(home) / ".task_watch_locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / f"{int(watch_id)}.lock"
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _plan_ids_for_task(conn: sqlite3.Connection, task_id: str) -> set[str]:
+    """该任务所属的计划 ID（计划 watch 终态投递需要）。"""
+    ids: set[str] = set()
+    try:
+        rows = conn.execute(
+            "SELECT plan_id, task_ids_json FROM plans"
+        ).fetchall()
+        for row in rows:
+            try:
+                loaded = json.loads(row["task_ids_json"] or "[]")
+            except ValueError:
+                continue
+            if isinstance(loaded, list) and task_id in [str(item) for item in loaded]:
+                ids.add(str(row["plan_id"]))
+        row = conn.execute(
+            "SELECT submitted_by FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if row is not None:
+            by = str(row["submitted_by"] or "")
+            marker = " via plan "
+            if marker in by:
+                plan_id = by.rsplit(marker, 1)[1].split("@", 1)[0]
+                if plan_id:
+                    ids.add(plan_id)
+    except sqlite3.Error:
+        logger.debug("plan lookup for task %s failed", task_id, exc_info=True)
+    return ids
+
+
+def _deliver_watch(
+    home: Path,
+    watch_id: int,
+    *,
+    timeout: float,
+    only_task_id: str | None = None,
+) -> int:
+    db = _db(home)
+    if not db.is_file():
+        return 0
+    delivered = 0
+    with _watch_lock(home, watch_id), closing(sqlite3.connect(db, timeout=30)) as conn:
+        conn.row_factory = sqlite3.Row
+        watch = conn.execute(
+            "SELECT * FROM task_watches WHERE watch_id = ?", (int(watch_id),)
+        ).fetchone()
+        if watch is None:
+            return 0
+        last_seq = int(watch["last_seq"])
+        if only_task_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM task_notifications WHERE seq > ? AND task_id = ?"
+                " ORDER BY seq LIMIT 50",
+                (last_seq, only_task_id),
+            ).fetchall()
+        else:
+            task_ids = (
+                [str(watch["target_id"])]
+                if watch["scope"] == "task"
+                else _plan_task_ids(conn, str(watch["target_id"]))
+            )
+            if not task_ids:
+                return 0
+            marks = ",".join("?" for _ in task_ids)
+            rows = conn.execute(
+                f"SELECT * FROM task_notifications WHERE seq > ? AND task_id IN ({marks})"  # noqa: S608
+                " ORDER BY seq LIMIT 50",
+                [last_seq, *task_ids],
+            ).fetchall()
+        for notification in _rows_to_notifications(rows):
+            try:
+                _post(
+                    str(watch["callback_url"]),
+                    _watch_payload(watch, notification),
+                    timeout,
+                )
+            except (OSError, urllib.error.URLError, ValueError) as exc:
+                with conn:
+                    conn.execute(
+                        "UPDATE task_watches SET last_error=?, updated_at=? WHERE watch_id=?",
+                        (str(exc)[:300], _now(), int(watch["watch_id"])),
+                    )
+                break
+            delivered += 1
+            with conn:
+                conn.execute(
+                    "UPDATE task_watches SET last_seq=?, last_error='', updated_at=?"
+                    " WHERE watch_id=?",
+                    (notification["seq"], _now(), int(watch["watch_id"])),
+                )
+    return delivered
 
 
 def deliver_pending(home: Path, *, timeout: float = 3.0) -> int:
@@ -227,84 +447,40 @@ def deliver_pending(home: Path, *, timeout: float = 3.0) -> int:
     db = _db(home)
     if not db.is_file():
         return 0
-    delivered = 0
     with closing(sqlite3.connect(db, timeout=30)) as conn:
-        conn.row_factory = sqlite3.Row
-        watches = conn.execute("SELECT * FROM task_watches").fetchall()
-        for watch in watches:
-            task_ids = (
-                [str(watch["target_id"])]
-                if watch["scope"] == "task"
-                else _plan_task_ids(conn, str(watch["target_id"]))
-            )
-            if not task_ids:
-                continue
-            marks = ",".join("?" for _ in task_ids)
-            rows = conn.execute(
-                f"SELECT * FROM task_notifications WHERE seq > ? AND task_id IN ({marks})"  # noqa: S608
-                " ORDER BY seq LIMIT 50",
-                [int(watch["last_seq"]), *task_ids],
-            ).fetchall()
-            for notification in _rows_to_notifications(rows):
-                try:
-                    _post(
-                        str(watch["callback_url"]),
-                        _watch_payload(watch, notification),
-                        timeout,
-                    )
-                except (OSError, urllib.error.URLError, ValueError) as exc:
-                    with conn:
-                        conn.execute(
-                            "UPDATE task_watches SET last_error=?, updated_at=? WHERE watch_id=?",
-                            (str(exc)[:300], _now(), int(watch["watch_id"])),
-                        )
-                    break
-                delivered += 1
-                with conn:
-                    conn.execute(
-                        "UPDATE task_watches SET last_seq=?, last_error='', updated_at=?"
-                        " WHERE watch_id=?",
-                        (notification["seq"], _now(), int(watch["watch_id"])),
-                    )
+        watch_ids = [
+            int(row[0]) for row in conn.execute("SELECT watch_id FROM task_watches").fetchall()
+        ]
+    delivered = 0
+    for watch_id in watch_ids:
+        delivered += _deliver_watch(home, watch_id, timeout=timeout)
     return delivered
 
 
 def deliver_task(home: Path, task_id: str, *, timeout: float = 3.0) -> int:
-    """终态时同步投递该任务的通知（不依赖 notifier 线程）。"""
+    """终态投递该任务的通知（覆盖 task watch 与包含该任务的 plan watch）。"""
     db = _db(home)
     if not db.is_file():
         return 0
-    delivered = 0
     with closing(sqlite3.connect(db, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
-        watches = conn.execute(
-            "SELECT * FROM task_watches WHERE scope='task' AND target_id=?", (task_id,)
+        plan_ids = sorted(_plan_ids_for_task(conn, task_id))
+        clauses = ["(scope = 'task' AND target_id = ?)"]
+        args: list[Any] = [task_id]
+        if plan_ids:
+            clauses.append(f"(scope = 'plan' AND target_id IN ({','.join('?' for _ in plan_ids)}))")
+            args.extend(plan_ids)
+        rows = conn.execute(
+            f"SELECT watch_id, scope FROM task_watches WHERE {' OR '.join(clauses)}",  # noqa: S608
+            args,
         ).fetchall()
-        for watch in watches:
-            rows = conn.execute(
-                "SELECT * FROM task_notifications WHERE seq > ? AND task_id = ?"
-                " ORDER BY seq LIMIT 50",
-                (int(watch["last_seq"]), task_id),
-            ).fetchall()
-            for notification in _rows_to_notifications(rows):
-                try:
-                    _post(
-                        str(watch["callback_url"]),
-                        _watch_payload(watch, notification),
-                        timeout,
-                    )
-                except (OSError, urllib.error.URLError, ValueError) as exc:
-                    with conn:
-                        conn.execute(
-                            "UPDATE task_watches SET last_error=?, updated_at=? WHERE watch_id=?",
-                            (str(exc)[:300], _now(), int(watch["watch_id"])),
-                        )
-                    break
-                delivered += 1
-                with conn:
-                    conn.execute(
-                        "UPDATE task_watches SET last_seq=?, last_error='', updated_at=?"
-                        " WHERE watch_id=?",
-                        (notification["seq"], _now(), int(watch["watch_id"])),
-                    )
+        watches = [(int(row["watch_id"]), str(row["scope"])) for row in rows]
+    delivered = 0
+    for watch_id, scope in watches:
+        delivered += _deliver_watch(
+            home,
+            watch_id,
+            timeout=timeout,
+            only_task_id=task_id if scope == "task" else None,
+        )
     return delivered

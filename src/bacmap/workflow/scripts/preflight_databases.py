@@ -7,8 +7,8 @@ from pathlib import Path
 
 
 def main() -> None:
-    home = Path(snakemake.params.home)  # type: ignore[name-defined]
-    workdir = Path(snakemake.params.workdir)  # type: ignore[name-defined]
+    home = Path(snakemake.params.home)
+    workdir = Path(snakemake.params.workdir)
     request_path = workdir / ".bacmap_request.json"
     samples: list[str] = []
     annotation = True
@@ -20,14 +20,20 @@ def main() -> None:
         samples = [str(item) for item in request.get("samples") or []]
         annotation = bool(request.get("annotation", True))
     if not samples:
-        samples = [item for item in str(snakemake.params.samples).split() if item]  # type: ignore[name-defined]
+        samples = [item for item in str(snakemake.params.samples).split() if item]
     if os.environ.get("BACMAP_ANNOTATION_ENABLED", "1").strip().lower() in {"0", "false", "no", "off"}:
         annotation = False
 
     from bacmap.core.pipeline.resources import preflight_resources
+    from bacmap.core.tool_selection import load_selection
+    from bacmap.workflow.selection_path import resolve_tool_selection_path
 
-    report = preflight_resources(home, samples, annotation=annotation)
-    target = Path(snakemake.output[0])  # type: ignore[name-defined]
+    selection_path = resolve_tool_selection_path(snakemake.config, home)
+    selection = load_selection(selection_path, home=home)
+    report = preflight_resources(
+        home, samples, annotation=annotation, selection=selection
+    )
+    target = Path(snakemake.output[0])
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(report.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     if report.ok:

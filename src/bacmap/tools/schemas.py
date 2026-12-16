@@ -189,11 +189,10 @@ SEQ_CONVERT = {
 BLAST = {
     "name": "bio_blast",
     "description": (
-        "Run a BLAST search. Two modes: (1) 'remote' queries the NCBI BLAST API "
-        "(requires internet, no local database needed); (2) 'local' runs a local "
-        "makeblastdb+blastn/blastp pipeline against a user-provided subject file "
-        "(requires the blast+ CLI installed). Use this for sequence identification "
-        "and homology discovery."
+        "Run a local BLAST search against a user-provided subject FASTA file "
+        "(makeblastdb+blastn/blastp; requires the blast+ CLI). Remote mode is "
+        "disabled: sequence data (D3) must not leave the local network (ADR-16). "
+        "Use this for sequence identification and homology discovery."
     ),
     "parameters": {
         "type": "object",
@@ -201,7 +200,7 @@ BLAST = {
             "mode": {
                 "type": "string",
                 "enum": ["remote", "local"],
-                "description": "'remote' (NCBI) or 'local' (blast+ CLI).",
+                "description": "'local' (blast+ CLI). 'remote' is disabled and returns an error.",
             },
             "query": {
                 "type": "string",
@@ -220,10 +219,7 @@ BLAST = {
             },
             "database": {
                 "type": "string",
-                "description": (
-                    "Remote: NCBI DB name (nt, nr, refseq_rna, swissprot, etc.). "
-                    "Local: subject FASTA file path."
-                ),
+                "description": "Subject FASTA file path for local mode.",
             },
             "expect": {
                 "type": "number",
@@ -727,36 +723,6 @@ QUERY_METADATA = {
 }
 
 
-ADD_METADATA = {
-    "name": "bio_add_metadata",
-    "description": (
-        "Add or update strain background metadata (patient name, age, "
-        "isolation date, province, outbreak ID, etc.). Creates a new record "
-        "or updates an existing one. Use this when the user wants to record "
-        "or modify epidemiological information for a sample."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "strain_id": {
-                "type": "string",
-                "description": "Strain/sample identifier.",
-            },
-            "data": {
-                "type": "object",
-                "description": (
-                    "Metadata fields to set. Core fields: patient_name,"
-                    " patient_age, patient_gender, isolation_date, province,"
-                    " city, sample_source, outbreak_id."
-                    " Custom fields stored in extra JSON."
-                ),
-            },
-        },
-        "required": ["strain_id", "data"],
-    },
-}
-
-
 QUERY_LAB_RESULTS = {
     "name": "bio_query_lab_results",
     "description": (
@@ -796,43 +762,6 @@ QUERY_LAB_RESULTS = {
         },
     },
 }
-
-
-ADD_LAB_RESULT = {
-    "name": "bio_add_lab_result",
-    "description": (
-        "Record a wet lab experiment result (AST, serology, biochemical, PCR) "
-        "for a sample. Use this when the user wants to enter phenotypic "
-        "data such as disk diffusion results, MIC values, or classical "
-        "serotyping results."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "strain_id": {"type": "string", "description": "Strain/sample identifier."},
-            "category": {
-                "type": "string",
-                "description": "Test category: ast, serology, biochemical, pcr.",
-            },
-            "test_name": {
-                "type": "string",
-                "description": "Test name (e.g. Ampicillin, O antigen, oxidase).",
-            },
-            "result": {
-                "type": "string",
-                "description": "Raw result value (e.g. 16, O4, positive).",
-            },
-            "interpretation": {"type": "string", "description": "S, I, R, positive, negative."},
-            "method": {
-                "type": "string",
-                "description": "Method used (broth_microdilution, disk_diffusion, antiserum).",
-            },
-            "unit": {"type": "string", "description": "Unit (ug/mL, mm)."},
-        },
-        "required": ["strain_id", "category", "test_name", "result"],
-    },
-}
-
 
 
 COMPARE_RUNS = {
@@ -932,10 +861,6 @@ TOOL_SELECTION_OPTIONS = {
             "datadir": {
                 "type": "string",
                 "description": "Optional gspec datadir (defaults to GSPEC_DATADIR).",
-            },
-            "selection_path": {
-                "type": "string",
-                "description": "Optional tool_selection.yaml path to inspect.",
             },
             "include_remote_schemes": {
                 "type": "boolean",

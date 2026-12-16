@@ -2,11 +2,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import CopyButton from '../components/CopyButton.vue'
+import LongId from '../components/LongId.vue'
 import { api } from '../api'
 import type { ResearchArtifact, ResearchLedgerEntry, ResearchSessionView } from '../types'
 import { appUrl, fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
 import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
+import { EVIDENCE_LEVEL_OPTIONS } from '../lib/research'
 
 const ARTIFACT_LABELS: Record<string, string> = {
   figure: '图',
@@ -32,9 +33,77 @@ const view = ref<ResearchSessionView | null>(null)
 const ledger = ref<ResearchLedgerEntry[]>([])
 const loading = ref(true)
 const error = ref('')
+const claimOpen = ref(false)
+const claimBusy = ref(false)
+const claimError = ref('')
+const claimForm = ref({ wording: '', evidence_level: 'E2' })
 
 const stat = computed(() => view.value?.stat)
 const session = computed(() => view.value?.session)
+const result = computed(() => view.value?.result ?? null)
+const isGeneric = computed(() => Boolean(result.value?.rows.length))
+const sessionTitle = computed(() => {
+  const current = session.value
+  if (!current) return '研究会话'
+  const rows = result.value?.rows ?? []
+  if (rows.length === 1) return `${rows[0].exposure} × ${rows[0].outcome}`
+  if (rows.length > 1) return `${rows.length} 组暴露—表型关联`
+  return current.gene && current.test_name ? `${current.gene} × ${current.test_name}` : '通用关联会话'
+})
+function openClaim() {
+  claimOpen.value = true
+  claimError.value = ''
+  const rows = result.value?.rows ?? []
+  if (rows.length) {
+    const row = rows[0]
+    const q = row.q_value === null || row.q_value === undefined ? 'NA' : row.q_value.toExponential(2)
+    claimForm.value.wording = `${row.exposure} 与 ${row.outcome} 相关（OR=${fmt(row.odds_ratio)}, q=${q}）`
+  } else {
+    const current = session.value
+    claimForm.value.wording = current
+      ? `${current.gene} 与 ${current.test_name} 相关`
+      : '研究关联结果'
+  }
+}
+
+async function createClaim() {
+  if (!claimForm.value.wording.trim()) {
+    claimError.value = '请填写 Claim 表述'
+    return
+  }
+  claimBusy.value = true
+  claimError.value = ''
+  try {
+    const claim = await api.claimResearchFromSession({
+      session_id: id,
+      wording: claimForm.value.wording.trim(),
+      evidence_level: claimForm.value.evidence_level,
+    })
+    claimOpen.value = false
+    claimError.value = ''
+    window.alert(`Claim 草案已创建：${claim.claim_id}`)
+  } catch (err) {
+    claimError.value = err instanceof Error ? err.message : '创建 Claim 草案失败'
+  } finally {
+    claimBusy.value = false
+  }
+}
+
+const scopeText = computed(() => {
+  const scope = result.value?.scope
+  if (!scope) return ''
+  if (scope.cohort_id) return `Cohort ${scope.cohort_id}`
+  const runs = Array.isArray(scope.run_ids) ? scope.run_ids.map(String) : []
+  return runs.length ? `run ${runs.join(', ')}` : ''
+})
+function fmt(value: number | null): string {
+  return value === null || value === undefined ? 'NA' : String(Number(value.toPrecision(3)))
+}
+function ciText(row: { ci_low: number | null; ci_high: number | null }): string {
+  return row.ci_low !== null && row.ci_high !== null
+    ? `${fmt(row.ci_low)}–${fmt(row.ci_high)}`
+    : 'NA'
+}
 const figureUrl = computed(() =>
   appUrl(`/api/v1/research/sessions/${encodeURIComponent(id)}/figure.svg`),
 )
@@ -180,20 +249,70 @@ onMounted(() => {
             返回研究
           </RouterLink>
         </div>
-        <h1 class="pagehead__title">
-          {{ session ? `${session.gene} × ${session.test_name}` : '研究会话' }}
-        </h1>
-        <p class="pagehead__sub">确定性 AMR 关联统计、图、报告与论文草案。</p>
+        <h1 class="pagehead__title">{{ sessionTitle }}</h1>
+        <p class="pagehead__sub">
+          {{ isGeneric ? '多暴露/多表型通用关联统计、报告与论文草案。' : '确定性 AMR 关联统计、图、报告与论文草案。' }}
+        </p>
+        <p v-if="scopeText" class="pagehead__sub">
+          <span class="mono">{{ scopeText }}</span>
+        </p>
       </div>
       <div class="pagehead__actions">
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" />
           刷新
         </button>
+        <button
+          v-if="session?.study_id"
+          class="btn btn--ghost"
+          type="button"
+          @click="openClaim"
+        >
+          <Icon name="file-text" />
+          创建 Claim 草案
+        </button>
       </div>
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
+    <section v-if="claimOpen" class="card" style="margin-bottom: 16px">
+      <div class="card__body">
+        <h2 class="card__title">创建 Claim 草案</h2>
+        <p class="muted">
+          以本会话的关联结果作为证据，Claim 进入 Study 的待审核队列；不会自动成立。
+        </p>
+        <div v-if="claimError" class="form-error" style="margin-bottom: 12px">{{ claimError }}</div>
+        <div class="field">
+          <label class="field__label" for="session-claim-wording">表述</label>
+          <textarea
+            id="session-claim-wording"
+            v-model="claimForm.wording"
+            class="input"
+            rows="3"
+          />
+        </div>
+        <div class="field" style="max-width: 220px">
+          <label class="field__label" for="session-claim-level">证据等级</label>
+          <select id="session-claim-level" v-model="claimForm.evidence_level" class="input">
+            <option
+              v-for="option in EVIDENCE_LEVEL_OPTIONS"
+              :key="option.value"
+              :value="option.value"
+            >
+              {{ option.label }}
+            </option>
+          </select>
+        </div>
+        <div class="form__actions">
+          <button class="btn btn--ghost" type="button" @click="claimOpen = false">取消</button>
+          <button class="btn btn--primary" type="button" :disabled="claimBusy" @click="createClaim">
+            <span v-if="claimBusy" class="spinner" />
+            <Icon v-else name="check" />
+            创建 Claim 草案
+          </button>
+        </div>
+      </div>
+    </section>
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="view && session">
@@ -203,8 +322,7 @@ onMounted(() => {
             <div class="card__head">
               <div>
                 <div class="inline-actions">
-                  <code class="detail-id">{{ session.session_id }}</code>
-                  <CopyButton :value="session.session_id" label="会话 ID" />
+                  <LongId :value="session.session_id" :head="12" :tail="8" label="会话 ID" />
                 </div>
                 <p class="card__hint" style="margin-top: 4px">
                   <RouterLink
@@ -221,6 +339,8 @@ onMounted(() => {
             </div>
             <div class="card__body">
               <dl class="statuslist">
+                <div class="statuslist__row"><dt>分析类型</dt><dd><code>{{ session.analysis_type || 'association' }}</code></dd></div>
+                <div v-if="scopeText" class="statuslist__row"><dt>数据范围</dt><dd class="mono">{{ scopeText }}</dd></div>
                 <div class="statuslist__row"><dt>标签</dt><dd>{{ session.label || '—' }}</dd></div>
                 <div class="statuslist__row"><dt>创建者</dt><dd>{{ session.created_by }}</dd></div>
                 <div class="statuslist__row"><dt>创建时间</dt><dd class="mono">{{ fmtTime(session.created_at) }}</dd></div>
@@ -249,6 +369,48 @@ onMounted(() => {
                 </div>
                 <div v-if="session.note" class="statuslist__row"><dt>说明</dt><dd>{{ session.note }}</dd></div>
               </dl>
+            </div>
+          </section>
+
+          <section v-if="isGeneric" class="card">
+            <div class="card__head">
+              <h2 class="card__title">关联结果</h2>
+              <span class="card__hint">{{ result?.rows.length ?? 0 }} 组 · BH q 值</span>
+            </div>
+            <div class="card__body">
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>暴露</th>
+                      <th>结局</th>
+                      <th>OR（95% CI）</th>
+                      <th>p</th>
+                      <th>q</th>
+                      <th>n</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(row, index) in result?.rows ?? []" :key="`${row.exposure}-${row.outcome}-${index}`">
+                      <td>
+                        <span>{{ row.exposure }}</span>
+                        <span class="muted mono"> · {{ row.exposure_kind }}</span>
+                      </td>
+                      <td>{{ row.outcome }}</td>
+                      <td class="mono">{{ fmt(row.odds_ratio) }}（{{ ciText(row) }}）</td>
+                      <td class="mono">{{ fmt(row.p_value) }}</td>
+                      <td class="mono">{{ fmt(row.q_value) }}</td>
+                      <td class="mono">{{ row.n }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-if="result?.diagnostics.length" class="card__hint" style="margin-top: 12px">
+                诊断：{{ result.diagnostics.join('; ') }}
+              </p>
+              <p class="card__hint" style="margin-top: 12px">
+                关联不等于因果；未做克隆群/混杂校正。完整解释见报告与论文草案。
+              </p>
             </div>
           </section>
 

@@ -25,6 +25,28 @@ from bacmap.research.operators.spec import (
     operator,
 )
 
+
+def _report_data_class(ctx: OperatorContext) -> int:
+    """Resolve the plan data class for report labels without a hardcoded D2."""
+    if ctx.data_class is not None:
+        return int(ctx.data_class)
+    db_path = ctx.home / "research.sqlite"
+    if not db_path.is_file():
+        return 2
+    from bacmap.research.dagstore import DagStore
+
+    with DagStore(ctx.home) as store:
+        run = store.get_run(ctx.task_id)
+        if run is not None:
+            return int(run["data_class"])
+        table_id = ctx.input_artifacts.get("table", "")
+        if table_id:
+            artifact_class = store.artifact_data_class(table_id)
+            if artifact_class is not None:
+                return artifact_class
+    return 2
+
+
 # ---------------------------------------------------------------------------
 # cohort.from_run
 # ---------------------------------------------------------------------------
@@ -44,6 +66,8 @@ class CohortFromRunParams(BaseModel):
     outputs={"cohort": PortType.COHORT},
     params=CohortFromRunParams,
     data_class=2,
+    # 读取可变的 runs.sqlite；run 记录内容变化时输入产物 id 不会变，故不缓存。
+    determinism="stochastic",
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=60),
 )
 def cohort_from_run(ctx: OperatorContext) -> dict[str, Any]:
@@ -77,6 +101,8 @@ class AssocParams(BaseModel):
     outputs={"table": PortType.TABLE},
     params=AssocParams,
     data_class=2,
+    # 读取可变的 GOM/药敏 SQLite；输入产物 id 不能覆盖底层数据变化，故不缓存。
+    determinism="stochastic",
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=120),
 )
 def stats_assoc(ctx: OperatorContext) -> dict[str, Any]:
@@ -119,28 +145,44 @@ class ForestParams(BaseModel):
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=60),
 )
 def figure_forest(ctx: OperatorContext) -> dict[str, Any]:
-    from bacmap.research.figures import build_association_spec
-    from bacmap.research.render import render_association_svg
+    import hashlib
+    import json
+
+    from bacmap.research.figures import build_forest_spec
+    from bacmap.research.render import render_forest_svg
 
     table = ctx.inputs["table"]
     stat = StatResult.model_validate(table["stat"])
-    now = datetime.now(UTC).isoformat()
+    # 同一定义（run/gene/test/stat）必须得到相同的 figure_id；不能混入
+    # task_id/node_id/当前时间，否则 deterministic 声明与跨任务缓存都会失真。
+    identity = json.dumps(
+        {
+            "run_id": str(table["run_id"]),
+            "gene": str(table["gene"]),
+            "test_name": str(table["test_name"]),
+            "stat": stat.model_dump(mode="json"),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    session_id = "dag-" + hashlib.sha256(identity.encode()).hexdigest()[:12]
     session = AnalysisSession(
-        session_id=f"dag-{ctx.task_id}-{ctx.node_id}",
+        session_id=session_id,
         run_id=str(table["run_id"]),
         gene=str(table["gene"]),
         test_name=str(table["test_name"]),
         profile=ResearchProfile.RESEARCH,
         status=SessionStatus.REVIEW_REQUIRED,
         data_class=2,
-        created_by=f"dag:{ctx.task_id}",
-        created_at=now,
-        updated_at=now,
+        created_by="dag",
+        created_at=stat.created_at,
+        updated_at=stat.created_at,
     )
-    spec = build_association_spec(session, stat)
+    spec = build_forest_spec(session, stat)
     if ctx.params.get("title"):
         spec = spec.model_copy(update={"title": str(ctx.params["title"])})
-    svg = render_association_svg(spec)
+    svg = render_forest_svg(spec)
     return {"figure": {"format": "svg", "data": svg, "figure_id": spec.figure_id}}
 
 
@@ -163,6 +205,7 @@ class ReportParams(BaseModel):
     outputs={"text": PortType.TEXT},
     params=ReportParams,
     data_class=2,
+    determinism="stochastic",
     # 发表门在导出路径接入（P2）；当前仅声明意图，不作为执行期门。
     approval="none",
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=60),
@@ -185,6 +228,7 @@ def text_report(ctx: OperatorContext) -> dict[str, Any]:
         table_artifact=ctx.input_artifacts.get("table", ""),
         figure_artifact=ctx.input_artifacts.get("figure", ""),
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        data_class=_report_data_class(ctx),
     )
     violations = audit_numbers(rendered["markdown"], rendered["slots"])
     if violations:
@@ -235,12 +279,16 @@ class ScriptParams(BaseModel):
 )
 def script_python(ctx: OperatorContext) -> dict[str, Any]:
     import json
+    import shutil
 
     from bacmap.research.operators.spec import SandboxRequest
 
     if ctx.runner is None:
         raise OperatorError("sandbox_unavailable", "no sandbox runner in this context")
     sandbox = ctx.workdir / "sandbox"
+    # 复用节点工作区重跑时，旧的 result.json/inputs/data.json 不能冒充本次结果。
+    if sandbox.exists():
+        shutil.rmtree(sandbox)
     sandbox.mkdir(parents=True, exist_ok=True)
     (sandbox / "analysis.py").write_text(str(ctx.params["code"]), encoding="utf-8")
     data = ctx.inputs.get("data")
@@ -337,6 +385,7 @@ def render_env_dockerfile(params: dict[str, Any], *, proxy: str = "", pypi: str 
     params=EnvBuildParams,
     data_class=0,
     approval="code",
+    determinism="stochastic",
     resources=ResourceSpec(cpu=2, mem_gb=8, timeout_s=3600),
 )
 def env_build(ctx: OperatorContext) -> dict[str, Any]:
@@ -420,6 +469,7 @@ class ManuscriptParams(BaseModel):
     outputs={"text": PortType.TEXT},
     params=ManuscriptParams,
     data_class=2,
+    determinism="stochastic",
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=60),
 )
 def text_manuscript(ctx: OperatorContext) -> dict[str, Any]:
@@ -442,6 +492,7 @@ def text_manuscript(ctx: OperatorContext) -> dict[str, Any]:
         figure_artifact=ctx.input_artifacts.get("figure", ""),
         title=str(ctx.params.get("title") or ""),
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        data_class=_report_data_class(ctx),
     )
     violations = audit_numbers(rendered["markdown"], rendered["slots"])
     if violations:

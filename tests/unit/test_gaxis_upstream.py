@@ -43,11 +43,12 @@ def test_local_trusted_profile_exposes_every_gaxis_tool(
 ) -> None:
     monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
     names = _chart_tools(DataClass.D4)
-    assert len(names) == 13
+    assert len(names) == 12
     assert "bacmap_chart_render_chart_from_data" in names
     assert "bacmap_chart_list_figure_recipes" in names
     assert "bacmap_chart_render_figure_recipe" in names
-    assert "bacmap_chart_amr_summary" in names
+    # 写文件的 AMR 导出工具不再直接注册进 MCP（仅内置对话受控工具面保留）
+    assert "bacmap_chart_amr_summary" not in names
 
 
 def test_registration_is_fail_open_for_a_broken_upstream(
@@ -59,6 +60,34 @@ def test_registration_is_fail_open_for_a_broken_upstream(
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert "bacmap_capabilities" in names or "bacmap_create_plan" in names
     assert any(name.startswith("bacmap_chart_") for name in names)
+
+
+def test_render_rejects_paths_outside_home(tmp_path, monkeypatch) -> None:
+    import json
+
+    from bacmap.interfaces.mcp.upstream import amr_figure
+
+    home = tmp_path / "home"
+    (home / "results" / "runs" / "run1").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setattr(amr_figure, "BACMAP_HOME", str(home))
+    monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
+    monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "t")
+    out = json.loads(
+        asyncio.run(amr_figure._render({"run_id": "run1", "out_dir": str(outside)}))
+    )
+    assert "error" in out and "inside BACMAP_HOME" in out["error"]
+    out2 = json.loads(asyncio.run(amr_figure._render({"run_id": "../escape"})))
+    assert "error" in out2 and "invalid run_id" in out2["error"]
+    out3 = json.loads(
+        asyncio.run(
+            amr_figure._render(
+                {"run_id": "run1", "tree_edges_path": str(outside / "edges.csv")}
+            )
+        )
+    )
+    assert "error" in out3 and "inside BACMAP_HOME" in out3["error"]
 
 
 def test_tree_recipe_follows_metadata_variation(tmp_path) -> None:

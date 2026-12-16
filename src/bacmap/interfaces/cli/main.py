@@ -670,6 +670,19 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         params["annotation"] = args.annotation
     if args.resource_profile and args.type in ("analyze", "reanalyze"):
         params["resource_profile"] = args.resource_profile
+    if args.panel_databases and args.type == "analyze":
+        from bacmap.core.analysis.database_panels import PANEL_DATABASES
+
+        selected = [item.strip() for item in args.panel_databases.split(",") if item.strip()]
+        bad = [item for item in selected if item not in PANEL_DATABASES]
+        if bad:
+            raise SystemExit(
+                T(
+                    f"unknown panel database(s): {', '.join(bad)}",
+                    f"未知筛查库：{', '.join(bad)}",
+                )
+            )
+        params["panel_databases"] = list(dict.fromkeys(selected))
     if args.type == "reanalyze":
         if not params.get("samples"):
             raise SystemExit(
@@ -1189,6 +1202,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=T(
             "run Bakta/eggNOG annotation (use --no-annotation for a faster run)",
             "运行 Bakta/eggNOG 注释（--no-annotation 可显著提速）",
+        ),
+    )
+    t_sub.add_argument(
+        "--panel-databases",
+        default="",
+        help=T(
+            "comma-separated virulence/AMR/plasmid databases "
+            "(default: admin selection; e.g. vfdb,victors,card,resfinder)",
+            "毒力/耐药/质粒筛查库，逗号分隔（缺省用管理员默认值；"
+            "如 vfdb,victors,card,resfinder）",
         ),
     )
     t_sub.add_argument(

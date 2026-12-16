@@ -23,30 +23,31 @@ from bacmap.agent.chat.attachments import ChatAttachmentError, ChatAttachmentSto
 from bacmap.agent.chat.config import load_chat_config
 from bacmap.agent.chat.service import ChatOrchestrator
 from bacmap.agent.chat.types import ChatActor, PageContext
-from bacmap.interfaces.web.auth import principal_of, verify_csrf
-from bacmap.interfaces.web.rbac import Permission, require_permission
+from bacmap.interfaces.web.auth import principal_of, require_csrf
+from bacmap.interfaces.web.rbac import (
+    Permission,
+    has_permission,
+    require_permission,
+)
 from bacmap.store.chat import ChatStore
-from bacmap.store.users import Role
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 
 logger = logging.getLogger(__name__)
 
 
 def _require_csrf(request: Request) -> None:
-    if not verify_csrf(request, request.headers.get("x-csrf-token", "")):
-        raise HTTPException(403, "CSRF check failed")
+    require_csrf(request)
 
 
 def _chat_actor(request: Request) -> ChatActor:
     principal = principal_of(request)
     if principal is not None:
-        privileged = principal.role in (Role.ADMIN, Role.ANALYST)
         return ChatActor(
             user_id=principal.user_id,
             username=principal.username,
             role=principal.role.value,
-            can_read_all=privileged,
-            can_confirm_plans=privileged,
+            can_read_all=has_permission(principal, Permission.DATA_READ_ALL),
+            can_confirm_plans=has_permission(principal, Permission.PLAN_CONFIRM),
             is_admin=principal.is_admin,
         )
     return ChatActor(

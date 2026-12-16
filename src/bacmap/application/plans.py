@@ -194,8 +194,8 @@ class PlanService:
         plan_id = uuid.uuid4().hex[:16]
         with self._txn() as conn:
             self._insert(conn, plan_id, 1, tasks, rationale, actor)
-        record = self.get(plan_id, 1)
-        self._emit(EventType.PLAN_CREATED, record, actor)
+            record = self._record_on(conn, plan_id, 1)
+            self._emit(conn, EventType.PLAN_CREATED, record, actor)
         if _debug_mode():
             return self.confirm(plan_id, 1, record.plan_hash, "policy:debug-auto-confirm")
         return record
@@ -218,14 +218,14 @@ class PlanService:
             if state is PlanState.AWAITING_CONFIRMATION:
                 self._set_state(conn, plan_id, version - 1, PlanState.SUPERSEDED, "")
             self._insert(conn, plan_id, version, tasks, rationale, actor)
-        record = self.get(plan_id, version)
-        self._emit(EventType.PLAN_REVISED, record, actor)
+            record = self._record_on(conn, plan_id, version)
+            self._emit(conn, EventType.PLAN_REVISED, record, actor)
         if _debug_mode():
             return self.confirm(plan_id, version, record.plan_hash, "policy:debug-auto-confirm")
         return record
 
     def reject(self, plan_id: str, version: int, reason: str, actor: str) -> PlanRecord:
-        with self._conn() as conn:
+        with self._txn() as conn:
             changed = conn.execute(
                 "UPDATE plans SET state = ?, message = ?, confirmed_by = ?, updated_at = ?"
                 " WHERE plan_id = ? AND version = ? AND state = ?",
@@ -239,10 +239,12 @@ class PlanService:
                     PlanState.AWAITING_CONFIRMATION.value,
                 ),
             ).rowcount
-        record = self.get(plan_id, version)
-        if not changed:
-            raise Conflict(f"plan {plan_id} v{version} is {record.state.value}; cannot reject")
-        self._emit(EventType.PLAN_REJECTED, record, actor)
+            record = self._record_on(conn, plan_id, version)
+            if not changed:
+                raise Conflict(
+                    f"plan {plan_id} v{version} is {record.state.value}; cannot reject"
+                )
+            self._emit(conn, EventType.PLAN_REJECTED, record, actor)
         return record
 
     # ---- 确认并提交（仅可信界面调用） ----------------------------------------------
@@ -270,7 +272,7 @@ class PlanService:
                     f"input directories of plan {plan_id} v{version} changed since the plan was "
                     "created; revise the plan and confirm again"
                 )
-            with self._conn() as conn:
+            with self._txn() as conn:
                 claimed = conn.execute(
                     "UPDATE plans SET state = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ?"
                     " WHERE plan_id = ? AND version = ? AND state = ?",
@@ -284,9 +286,9 @@ class PlanService:
                         PlanState.AWAITING_CONFIRMATION.value,
                     ),
                 ).rowcount
-            record = self.get(plan_id, version)
-            if claimed:
-                self._emit(EventType.PLAN_CONFIRMED, record, actor)
+                record = self._record_on(conn, plan_id, version)
+                if claimed:
+                    self._emit(conn, EventType.PLAN_CONFIRMED, record, actor)
         if record.state is PlanState.SUBMITTED:
             return record
         if record.state is not PlanState.CONFIRMED:
@@ -301,18 +303,29 @@ class PlanService:
             try:
                 self._engine.submit(task_type_of(task), engine_params(task), by, task_id=tid)
             except (ValueError, NotImplementedError) as exc:
-                self._finish(record, PlanState.FAILED, submitted, f"task {index} rejected: {exc}")
-                failed = self.get(record.plan_id, record.version)
-                self._emit(EventType.PLAN_FAILED, failed, record.confirmed_by)
-                return failed
+                return self._finish_and_emit(
+                    record,
+                    PlanState.FAILED,
+                    submitted,
+                    f"task {index} rejected: {exc}",
+                    EventType.PLAN_FAILED,
+                    record.confirmed_by,
+                )
             submitted.append(str(tid))
-        self._finish(record, PlanState.SUBMITTED, submitted, "")
-        done = self.get(record.plan_id, record.version)
-        self._emit(EventType.PLAN_SUBMITTED, done, record.confirmed_by)
-        return done
+        return self._finish_and_emit(
+            record,
+            PlanState.SUBMITTED,
+            submitted,
+            "",
+            EventType.PLAN_SUBMITTED,
+            record.confirmed_by,
+        )
 
-    def _emit(self, type_: EventType, record: PlanRecord, actor: str) -> None:
-        self._events.append(
+    def _emit(
+        self, conn: sqlite3.Connection, type_: EventType, record: PlanRecord, actor: str
+    ) -> None:
+        self._events.append_on(
+            conn,
             type_,
             plan_id=record.plan_id,
             actor=actor,
@@ -324,10 +337,16 @@ class PlanService:
             },
         )
 
-    def _finish(
-        self, record: PlanRecord, state: PlanState, task_ids: list[str], message: str
-    ) -> None:
-        with self._conn() as conn:
+    def _finish_and_emit(
+        self,
+        record: PlanRecord,
+        state: PlanState,
+        task_ids: list[str],
+        message: str,
+        event_type: EventType,
+        actor: str,
+    ) -> PlanRecord:
+        with self._txn() as conn:
             conn.execute(
                 "UPDATE plans SET state = ?, task_ids_json = ?, message = ?, updated_at = ?"
                 " WHERE plan_id = ? AND version = ?",
@@ -340,6 +359,9 @@ class PlanService:
                     record.version,
                 ),
             )
+            updated = self._record_on(conn, record.plan_id, record.version)
+            self._emit(conn, event_type, updated, actor)
+        return updated
 
     # ---- 读 ---------------------------------------------------------------------
 
@@ -418,6 +440,16 @@ class PlanService:
         if row is None:
             raise NotFound(f"no such plan: {plan_id}")
         return row
+
+    @staticmethod
+    def _record_on(conn: sqlite3.Connection, plan_id: str, version: int) -> PlanRecord:
+        row: sqlite3.Row | None = conn.execute(
+            "SELECT * FROM plans WHERE plan_id = ? AND version = ?",
+            (plan_id, version),
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"no such plan: {plan_id} v{version}")
+        return _record(row)
 
     @staticmethod
     def _set_state(
