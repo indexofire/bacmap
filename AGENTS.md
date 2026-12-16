@@ -363,4 +363,4 @@ runtime Node).
    program version (`pyproject.toml`/`pixi.toml`) are independent of each other.
    Do not casually change the program version when revising the document; the
    program version is explicitly bumped only at the user's discretion (currently
-   0.1.11).
+   0.1.12).

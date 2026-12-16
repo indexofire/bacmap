@@ -143,7 +143,7 @@ curl -fsSL https://raw.githubusercontent.com/indexofire/bacmap/main/scripts/setu
 git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # all environments: Python 3.12 + Snakemake 9 + tools
 pixi shell            # activate it
-bacmap --version      # 0.1.11
+bacmap --version      # 0.1.12
 pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
 ```
 
