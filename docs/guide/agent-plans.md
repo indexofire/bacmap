@@ -570,7 +570,7 @@ Exact visibility depends on the profile. Ask the server first:
 // call bacmap_capabilities
 {
   "server": "bacmap",
-  "bacmap_version": "0.1.12",
+  "bacmap_version": "0.1.13",
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",

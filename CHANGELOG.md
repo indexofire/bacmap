@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+- 暂无。
+
+## [0.1.13] - 2026-12-17
+
+`bacmap update` 到 v0.1.13 即可获得二次第一性原理审计修复（冻结修订 v1.10.93）、
+ADR-04 工具契约类型化（v1.10.94）与后台数据库管理更新按钮（v1.10.95）。
+
+### 后台数据库管理更新按钮（冻结修订 v1.10.95）
+
+- `/console/admin/databases` 的 gspec、gside、gmlst 页签在安装/下载之外增加「更新」按钮：
+  已安装 gspec 库执行 `gspec db fetch -d <name> --force`；已就绪 gside 默认层重新执行
+  `gside db setup --tier <layer> -f json`；已下载 gmlst MLST/cgMLST/wgMLST 方案执行
+  `gmlst scheme update -s <scheme> --format json`。
+- 新增 `POST /api/v1/selection/databases/{name}/update`、
+  `/selection/gside/{layer}/update`、`/selection/gmlst/{scheme}/update`（admin + CSRF +
+  单任务并发；未安装目标 409）；后台任务携带 `action=install|update`，前端显示安装/更新进度与
+  失败重试文案并刷新状态；旧接口保持兼容。
+- 文档、冻结修订 `v1.10.95`、证据 §10.95 同步；测试基线 3514 → 3516（+2）。
+
 ### ADR-04 工具契约类型化落地（冻结修订 v1.10.94）
 
 - 删除手写 `tools/schemas.py`，新增 `tools/models.py`：26 个注册工具全部声明严格 pydantic 输入模型

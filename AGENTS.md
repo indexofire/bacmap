@@ -8,7 +8,7 @@ the commands are, and where the boundaries lie.
 ## Golden rules (violating any one means rework)
 
 1. **The frozen document is the constitution**: decisions marked "frozen" in
-   `docs/concepts/frozen-design.zh.md` (v1.10.94) may only be changed by adding a
+   `docs/concepts/frozen-design.zh.md` (v1.10.95) may only be changed by adding a
    new `v1.10.x` revision entry in section 10 of that document (reason, evidence,
    migration cost), and by synchronizing the corresponding §10.x evidence
    subsection in `dev/research-framework-evidence.md` (local working log) plus
@@ -34,7 +34,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 3514 passed. Deleting tests
+7. **The test baseline must not regress**: currently 3516 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -221,7 +221,7 @@ the commands are, and where the boundaries lie.
    loopback/capabilities, core species/NLI/cgMLST/gspec fixes, task/workflow
    guards/idempotency/CAS, store/web/frontend/research/hotspot/reference/DAG
    fixes, baseline migration 2/research migration 19, frozen revision table
-   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514;
+   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514; v1.10.95 admin database update actions (gspec fetch --force / gside setup / gmlst scheme update, admin API endpoints, console update buttons and polling) added 2 tests, baseline 3514 → 3516;
    legitimate adjustments caused by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)
@@ -370,4 +370,4 @@ runtime Node).
    program version (`pyproject.toml`/`pixi.toml`) are independent of each other.
    Do not casually change the program version when revising the document; the
    program version is explicitly bumped only at the user's discretion (currently
-   0.1.12).
+   0.1.13).

@@ -75,13 +75,16 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/selection/options` | analysis database catalog + current defaults (`task.submit`; non-admin gets the slim panel payload without install jobs/selection path/catalog hashes; full admin payload requires `system.manage`) |
 | GET | `/api/v1/selection/panels` | generic virulence/AMR/plasmid panel options (`task.submit`) |
 | PUT | `/api/v1/selection` | save administrator defaults (`system.manage`, admin; CSRF) |
-| GET | `/api/v1/selection/installs` | current/recent database install jobs (admin) |
+| GET | `/api/v1/selection/installs` | current/recent database install/update jobs (admin; each job reports `tool` and `action=install|update`) |
 | GET | `/api/v1/selection/gside` | gside layer status (marker/ani/mash/sourmash/gtdbtk, admin) |
-| POST | `/api/v1/selection/gside/{layer}/install` | background `gside db setup --tier <layer>` (admin; CSRF; one at a time) |
+| POST | `/api/v1/selection/gside/{layer}/install` | background `gside db setup --tier <layer>` (admin; CSRF; one job at a time) |
+| POST | `/api/v1/selection/gside/{layer}/update` | background refresh of an installed gside default layer with `gside db setup --tier <layer>` (admin; CSRF; 409 if not installed) |
 | GET | `/api/v1/selection/gmlst` | gmlst scheme catalog and download status (admin) |
-| POST | `/api/v1/selection/gmlst/{scheme}/install` | background `gmlst scheme download <scheme>` (admin; CSRF; one at a time) |
-| GET | `/api/v1/selection/status` | lightweight status poll: installed/indexed per gspec database + install jobs (admin; called every 4s, also reflects manual CLI installs) |
-| POST | `/api/v1/selection/databases/{name}/install` | run `gspec db fetch -d name` in the background and return 202 + job; one install at a time (admin; CSRF) |
+| POST | `/api/v1/selection/gmlst/{scheme}/install` | background `gmlst scheme download -f json <scheme>` (admin; CSRF; one job at a time) |
+| POST | `/api/v1/selection/gmlst/{scheme}/update` | background `gmlst scheme update -s <scheme> --format json` for a downloaded scheme (admin; CSRF; 409 if not downloaded) |
+| GET | `/api/v1/selection/status` | lightweight status poll: installed/indexed per gspec database + install/update jobs (admin; called every 4s, also reflects manual CLI installs) |
+| POST | `/api/v1/selection/databases/{name}/install` | run `gspec db fetch -d name` in the background and return 202 + job; one job at a time (admin; CSRF) |
+| POST | `/api/v1/selection/databases/{name}/update` | run `gspec db fetch -d name --force` for an installed database and return 202 + job (admin; CSRF; 409 if not installed) |
 | GET | `/api/v1/stats` | database statistics (tasks/runs/GOM/strains/serotypes/MLST/AMR/research/knowledge) |
 | GET | `/api/v1/samples?cursor=&limit=` | completed-sample page (only the page is parsed) |
 | GET | `/api/v1/samples/{id}` | sample digest + full steps + report-ready flag + gvixb latest-result links |

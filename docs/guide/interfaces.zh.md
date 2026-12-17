@@ -65,7 +65,7 @@ pixi run -e web web-build
 | `/console/research/hotspots/{id}` | 查询器、预览、增量命中与提升为 Study |
 | `/console/overview` | 系统概览（版本、路径、数据策略、沙箱） |
 | `/console/search` | 统一检索：样本（背景信息）、菌株（湿实验元数据）与测序数据（分析结果） |
-| `/console/admin/databases` | 数据库管理（admin）：gspec（毒力/耐药/质粒面板 + 物种特异库）、gside（按具体数据库列出 default/命名库）与 gmlst（MLST/cgMLST 方案）三个页签；未安装项带「安装/下载」按钮（后台执行对应工具命令，页面每 4 秒轮询；手工 CLI 安装完成后也会自动更新）；保存写入 `$BACMAP_HOME/config/tool_selection.yaml` |
+| `/console/admin/databases` | 数据库管理（admin）：gspec（毒力/耐药/质粒面板 + 物种特异库）、gside（按具体数据库列出 default/命名库）与 gmlst（MLST/cgMLST 方案）三个页签；未安装项带「安装/下载」按钮，已安装/就绪/已下载项带「更新」按钮（后台执行对应工具命令，页面每 4 秒轮询；手工 CLI 安装完成后也会自动更新）；保存写入 `$BACMAP_HOME/config/tool_selection.yaml` |
 | `/console/admin/users` | 用户管理（admin） |
 | `/research` | 高级研究工具（系统发育、logistic、对象写操作；Jinja） |
 | `/samples/{id}/report` | 独立报告页：自带固定目录导航与“返回控制台”；`?download=1` 改为附件，`?theme=<id>` 按内置或已安装主题渲染，缺省时跟随控制台主题 cookie（`?embed=1` 隐藏独立页的返回链接，供控制台页签内嵌） |

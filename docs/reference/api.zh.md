@@ -75,13 +75,16 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/selection/options` | 分析数据库目录 + 当前默认值（`task.submit`；非管理员仅得精简面板 payload，不含安装任务/selection 路径/目录哈希；完整管理 payload 需 `system.manage`） |
 | GET | `/api/v1/selection/panels` | 通用毒力/耐药/质粒面板选项（`task.submit`） |
 | PUT | `/api/v1/selection` | 保存管理员默认值：`{panels:{virulence,amr,plasmid}, species:{CODE:[库]}}`（`system.manage`，admin；需 CSRF） |
-| GET | `/api/v1/selection/installs` | 当前/最近的数据库安装任务状态（admin） |
+| GET | `/api/v1/selection/installs` | 当前/最近的数据库安装与更新任务状态（admin；每个任务包含 `tool` 与 `action=install|update`） |
 | GET | `/api/v1/selection/gside` | gside 分层数据库状态（marker/ani/mash/sourmash/gtdbtk，admin） |
-| POST | `/api/v1/selection/gside/{layer}/install` | 后台 `gside db setup --tier <layer>`（admin；需 CSRF；单并发） |
+| POST | `/api/v1/selection/gside/{layer}/install` | 后台 `gside db setup --tier <layer>`（admin；需 CSRF；单任务） |
+| POST | `/api/v1/selection/gside/{layer}/update` | 对已就绪的 gside default 层后台执行 `gside db setup --tier <layer>` 更新（admin；需 CSRF；未安装返回 409） |
 | GET | `/api/v1/selection/gmlst` | gmlst 方案目录与下载状态（admin） |
-| POST | `/api/v1/selection/gmlst/{scheme}/install` | 后台 `gmlst scheme download <scheme>`（admin；需 CSRF；单并发） |
-| GET | `/api/v1/selection/status` | 轻量状态轮询：各 gspec 库 installed/indexed + 安装任务（admin；页面每 4 秒调用，手工 CLI 安装也会反映） |
-| POST | `/api/v1/selection/databases/{name}/install` | 后台执行 `gspec db fetch -d name`，返回 202 + job；同一时间只允许一个安装（admin；需 CSRF） |
+| POST | `/api/v1/selection/gmlst/{scheme}/install` | 后台 `gmlst scheme download -f json <scheme>`（admin；需 CSRF；单任务） |
+| POST | `/api/v1/selection/gmlst/{scheme}/update` | 对已下载方案后台执行 `gmlst scheme update -s <scheme> --format json`（admin；需 CSRF；未下载返回 409） |
+| GET | `/api/v1/selection/status` | 轻量状态轮询：各 gspec 库 installed/indexed + 安装/更新任务（admin；页面每 4 秒调用，手工 CLI 安装也会反映） |
+| POST | `/api/v1/selection/databases/{name}/install` | 后台执行 `gspec db fetch -d name`，返回 202 + job；同一时间只允许一个任务（admin；需 CSRF） |
+| POST | `/api/v1/selection/databases/{name}/update` | 对已安装库后台执行 `gspec db fetch -d name --force`，返回 202 + job（admin；需 CSRF；未安装返回 409） |
 | POST | `/api/v1/imports` | 上传湿实验 XLSX/CSV/TSV，生成 `pending_review` 提案（`import.submit`；multipart） |
 | GET | `/api/v1/imports?status=&kind=&offset=&limit=` | 提案列表（`kind=import|edit`）；普通用户只看自己的 |
 | GET | `/api/v1/imports/{id}` | 提案摘要/错误/审核状态（不返回文件路径与数据行） |

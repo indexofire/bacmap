@@ -84,8 +84,9 @@ L. pneumophila `lpn_sero/lpn_vf`, S. pyogenes `spy_emm`, S. aureus
 `gspec db fetch -d <db>` commands; nothing is downloaded implicitly.
 
 > Administrators can install missing databases directly from **System → Database
-> management** in the console (a background `gspec db fetch`); non-Web deployments
-> can still follow the preflight command.
+> management** in the console (a background `gspec db fetch`) and update an installed
+> database in place (background fetch/refetch; gmlst schemes use `gmlst scheme update`);
+> non-Web deployments can still follow the preflight command.
 >
 > Note: the Campylobacter virulence panel is named `cam_vf` in the gspec catalog
 > (the `cje_vf` panel in the requirement); upstream has no `cje_vf` database with that name.

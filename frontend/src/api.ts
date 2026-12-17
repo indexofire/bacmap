@@ -488,6 +488,11 @@ export const api = {
       `/selection/databases/${encodeURIComponent(name)}/install`,
       json({}),
     ),
+  updateDatabase: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/databases/${encodeURIComponent(name)}/update`,
+      json({}),
+    ),
   selectionInstalls: () =>
     request<{ installs: DatabaseInstallJob[] }>('/selection/installs'),
   selectionStatus: () => request<DatabaseStatus>('/selection/status'),
@@ -497,10 +502,20 @@ export const api = {
       `/selection/gside/${encodeURIComponent(name)}/install`,
       json({}),
     ),
+  updateGsideLayer: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/gside/${encodeURIComponent(name)}/update`,
+      json({}),
+    ),
   selectionGmlst: () => request<GmlstPayload>('/selection/gmlst'),
   installGmlstScheme: (name: string) =>
     request<DatabaseInstallJob>(
       `/selection/gmlst/${encodeURIComponent(name)}/install`,
+      json({}),
+    ),
+  updateGmlstScheme: (name: string) =>
+    request<DatabaseInstallJob>(
+      `/selection/gmlst/${encodeURIComponent(name)}/update`,
       json({}),
     ),
   approveTask: (

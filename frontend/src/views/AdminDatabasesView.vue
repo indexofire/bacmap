@@ -126,20 +126,38 @@ function installed(name: string): boolean {
   return Boolean(options.value?.databases.find((row) => row.name === name)?.installed)
 }
 
-function jobFor(name: string): DatabaseInstallJob | undefined {
-  return installs.value[name]
+function jobFor(
+  name: string,
+  tool: 'gspec' | 'gside' | 'gmlst' = 'gspec',
+): DatabaseInstallJob | undefined {
+  return installs.value[`${tool}:${name}`]
 }
 
-function installLabel(name: string): string {
-  const job = jobFor(name)
-  if (job?.state === 'queued') return '排队中…'
-  if (job?.state === 'running') return '安装中…'
-  if (job?.state === 'failed') return '重试安装'
-  return '安装'
+function setJob(job: DatabaseInstallJob, fallbackTool: 'gspec' | 'gside' | 'gmlst' = 'gspec'): void {
+  const tool = job.tool ?? fallbackTool
+  installs.value = { ...installs.value, [`${tool}:${job.name}`]: job }
+}
+
+function installLabel(
+  name: string,
+  action: 'install' | 'update' = 'install',
+  tool: 'gspec' | 'gside' | 'gmlst' = 'gspec',
+): string {
+  const job = jobFor(name, tool)
+  const updating = action === 'update'
+  if (job?.state === 'queued') return updating ? '更新排队中…' : '排队中…'
+  if (job?.state === 'running') return updating ? '更新中…' : '安装中…'
+  if (job?.state === 'failed') return updating ? '重试更新' : '重试安装'
+  return updating ? '更新' : '安装'
 }
 
 function canInstall(name: string): boolean {
   if (installed(name)) return false
+  return !activeJob.value && !installBusy.value
+}
+
+function canUpdate(name: string): boolean {
+  if (!installed(name)) return false
   return !activeJob.value && !installBusy.value
 }
 
@@ -150,9 +168,21 @@ function canInstallGside(database: string): boolean {
   )
 }
 
+function canUpdateGside(database: string): boolean {
+  const row = gside.value?.databases.find((item) => item.database === database)
+  return Boolean(
+    row && row.installable && row.ready && !activeJob.value && !installBusy.value,
+  )
+}
+
 function canInstallGmlst(name: string): boolean {
   const row = gmlst.value?.schemes.find((item) => item.name === name)
   return Boolean(row && !row.downloaded && !activeJob.value && !installBusy.value)
+}
+
+function canUpdateGmlst(name: string): boolean {
+  const row = gmlst.value?.schemes.find((item) => item.name === name)
+  return Boolean(row && row.downloaded && !activeJob.value && !installBusy.value)
 }
 
 function togglePanel(group: string, name: string, event: Event) {
@@ -178,7 +208,9 @@ function toggleTyping(name: string, event: Event) {
 }
 
 function applyInstalls(jobs: DatabaseInstallJob[]): void {
-  installs.value = Object.fromEntries(jobs.map((job) => [job.name, job]))
+  installs.value = Object.fromEntries(
+    jobs.map((job) => [`${job.tool ?? 'gspec'}:${job.name}`, job]),
+  )
 }
 
 async function load(silent = false) {
@@ -246,11 +278,26 @@ async function install(name: string) {
   installBusy.value = name
   try {
     const job = await api.installDatabase(name)
-    installs.value = { ...installs.value, [name]: job }
+    setJob(job, 'gspec')
     toast.info(`开始安装 ${name}…`)
     void pollStatus()
   } catch (err) {
     installError.value = err instanceof Error ? err.message : `安装 ${name} 失败`
+  } finally {
+    installBusy.value = ''
+  }
+}
+
+async function updateDatabase(name: string) {
+  installError.value = ''
+  installBusy.value = name
+  try {
+    const job = await api.updateDatabase(name)
+    setJob(job, 'gspec')
+    toast.info(`开始更新 ${name}…`)
+    void pollStatus()
+  } catch (err) {
+    installError.value = err instanceof Error ? err.message : `更新 ${name} 失败`
   } finally {
     installBusy.value = ''
   }
@@ -261,11 +308,26 @@ async function installGside(name: string) {
   installBusy.value = `gside:${name}`
   try {
     const job = await api.installGsideLayer(name)
-    installs.value = { ...installs.value, [name]: job }
+    setJob(job, 'gside')
     toast.info(`开始安装 gside ${name}…`)
     void pollStatus()
   } catch (err) {
     installError.value = err instanceof Error ? err.message : `安装 gside ${name} 失败`
+  } finally {
+    installBusy.value = ''
+  }
+}
+
+async function updateGside(name: string) {
+  installError.value = ''
+  installBusy.value = `gside:${name}`
+  try {
+    const job = await api.updateGsideLayer(name)
+    setJob(job, 'gside')
+    toast.info(`开始更新 gside ${name}…`)
+    void pollStatus()
+  } catch (err) {
+    installError.value = err instanceof Error ? err.message : `更新 gside ${name} 失败`
   } finally {
     installBusy.value = ''
   }
@@ -276,11 +338,26 @@ async function installGmlst(name: string) {
   installBusy.value = `gmlst:${name}`
   try {
     const job = await api.installGmlstScheme(name)
-    installs.value = { ...installs.value, [name]: job }
+    setJob(job, 'gmlst')
     toast.info(`开始下载 gmlst ${name}…`)
     void pollStatus()
   } catch (err) {
     installError.value = err instanceof Error ? err.message : `下载 gmlst ${name} 失败`
+  } finally {
+    installBusy.value = ''
+  }
+}
+
+async function updateGmlst(name: string) {
+  installError.value = ''
+  installBusy.value = `gmlst:${name}`
+  try {
+    const job = await api.updateGmlstScheme(name)
+    setJob(job, 'gmlst')
+    toast.info(`开始更新 gmlst ${name}…`)
+    void pollStatus()
+  } catch (err) {
+    installError.value = err instanceof Error ? err.message : `更新 gmlst ${name} 失败`
   } finally {
     installBusy.value = ''
   }
@@ -362,7 +439,8 @@ onBeforeUnmount(stopStatusPolling)
         <h1 class="pagehead__title">数据库管理</h1>
         <p class="pagehead__sub">
           管理 gspec/gside/gmlst 三类参考数据：gspec 负责基因、血清型与毒素面板，
-          gside 负责物种鉴定分层库，gmlst 负责 MLST/cgMLST 方案。未安装的库可直接在此安装。
+          gside 负责物种鉴定分层库，gmlst 负责 MLST/cgMLST 方案。未安装的库可直接在此安装，
+          已安装/已下载的库可点击「更新」刷新（后台执行对应工具更新命令）。
         </p>
       </div>
       <div class="pagehead__actions">
@@ -440,7 +518,7 @@ onBeforeUnmount(stopStatusPolling)
       <section v-if="activeJob" class="install-banner">
         <span class="spinner" />
         <div class="install-banner__body">
-          <strong>正在安装 {{ activeJob.name }}…</strong>
+          <strong>正在{{ activeJob.action === 'update' ? '更新' : '安装' }} {{ activeJob.name }}…</strong>
           <span class="card__hint">{{ activeJob.message || '下载并构建数据库，可能需要几分钟。' }}</span>
         </div>
       </section>
@@ -448,7 +526,7 @@ onBeforeUnmount(stopStatusPolling)
       <section v-if="failedJobs.length && !activeJob" class="install-banner install-banner--failed">
         <Icon name="alert-circle" />
         <div class="install-banner__body">
-          <strong>最近有 {{ failedJobs.length }} 个安装失败</strong>
+          <strong>最近有 {{ failedJobs.length }} 个数据库安装/更新失败</strong>
           <span v-for="job in failedJobs" :key="job.name" class="card__hint">
             {{ job.name }}：{{ job.message || '未知错误' }}
           </span>
@@ -491,7 +569,17 @@ onBeforeUnmount(stopStatusPolling)
                   </span>
                 </td>
                 <td>
-                  <span v-if="installed(db.name)" class="muted card__hint">—</span>
+                  <button
+                    v-if="installed(db.name)"
+                    class="btn btn--ghost btn--sm"
+                    type="button"
+                    :disabled="!canUpdate(db.name)"
+                    @click="updateDatabase(db.name)"
+                  >
+                    <span v-if="jobFor(db.name)?.state === 'running' || jobFor(db.name)?.state === 'queued'" class="spinner" />
+                    <Icon v-else name="refresh-cw" />
+                    {{ installLabel(db.name, 'update') }}
+                  </button>
                   <button
                     v-else
                     class="btn btn--ghost btn--sm"
@@ -575,7 +663,17 @@ onBeforeUnmount(stopStatusPolling)
                     </span>
                   </td>
                   <td>
-                    <span v-if="db.installed" class="muted card__hint">—</span>
+                    <button
+                      v-if="db.installed"
+                      class="btn btn--ghost btn--sm"
+                      type="button"
+                      :disabled="!canUpdate(db.name)"
+                      @click="updateDatabase(db.name)"
+                    >
+                      <span v-if="jobFor(db.name)?.state === 'running' || jobFor(db.name)?.state === 'queued'" class="spinner" />
+                      <Icon v-else name="refresh-cw" />
+                      {{ installLabel(db.name, 'update') }}
+                    </button>
                     <button
                       v-else
                       class="btn btn--ghost btn--sm"
@@ -650,7 +748,18 @@ onBeforeUnmount(stopStatusPolling)
                   </span>
                 </td>
                 <td>
-                  <span v-if="db.ready" class="muted card__hint">—</span>
+                  <span v-if="db.ready && !db.installable" class="muted card__hint">本地库</span>
+                  <button
+                    v-else-if="db.ready"
+                    class="btn btn--ghost btn--sm"
+                    type="button"
+                    :disabled="!canUpdateGside(db.database)"
+                    @click="updateGside(db.mode)"
+                  >
+                    <span v-if="jobFor(db.mode, 'gside')?.state === 'running' || jobFor(db.mode, 'gside')?.state === 'queued'" class="spinner" />
+                    <Icon v-else name="refresh-cw" />
+                    {{ installLabel(db.mode, 'update', 'gside') }}
+                  </button>
                   <button
                     v-else-if="db.installable"
                     class="btn btn--ghost btn--sm"
@@ -658,9 +767,9 @@ onBeforeUnmount(stopStatusPolling)
                     :disabled="!canInstallGside(db.database)"
                     @click="installGside(db.mode)"
                   >
-                    <span v-if="jobFor(db.mode)?.state === 'running' || jobFor(db.mode)?.state === 'queued'" class="spinner" />
+                    <span v-if="jobFor(db.mode, 'gside')?.state === 'running' || jobFor(db.mode, 'gside')?.state === 'queued'" class="spinner" />
                     <Icon v-else name="download" />
-                    {{ installLabel(db.mode) }}
+                    {{ installLabel(db.mode, 'install', 'gside') }}
                   </button>
                   <span v-else class="card__hint">自定义库：需本地 source</span>
                 </td>
@@ -697,7 +806,7 @@ onBeforeUnmount(stopStatusPolling)
       <section class="card">
         <div class="card__head">
           <h2 class="card__title">gmlst 分型方案</h2>
-          <span class="card__hint">MLST / cgMLST / wgMLST 方案按需下载</span>
+          <span class="card__hint">MLST / cgMLST / wgMLST 方案按需下载，已下载方案可更新</span>
         </div>
         <div class="card__body stack">
           <div class="db-toolbar">
@@ -740,7 +849,17 @@ onBeforeUnmount(stopStatusPolling)
                     </span>
                   </td>
                   <td>
-                    <span v-if="scheme.downloaded" class="muted card__hint">—</span>
+                    <button
+                      v-if="scheme.downloaded"
+                      class="btn btn--ghost btn--sm"
+                      type="button"
+                      :disabled="!canUpdateGmlst(scheme.name)"
+                      @click="updateGmlst(scheme.name)"
+                    >
+                      <span v-if="jobFor(scheme.name, 'gmlst')?.state === 'running' || jobFor(scheme.name, 'gmlst')?.state === 'queued'" class="spinner" />
+                      <Icon v-else name="refresh-cw" />
+                      {{ installLabel(scheme.name, 'update', 'gmlst') }}
+                    </button>
                     <button
                       v-else
                       class="btn btn--ghost btn--sm"
@@ -748,9 +867,9 @@ onBeforeUnmount(stopStatusPolling)
                       :disabled="!canInstallGmlst(scheme.name)"
                       @click="installGmlst(scheme.name)"
                     >
-                      <span v-if="jobFor(scheme.name)?.state === 'running' || jobFor(scheme.name)?.state === 'queued'" class="spinner" />
+                      <span v-if="jobFor(scheme.name, 'gmlst')?.state === 'running' || jobFor(scheme.name, 'gmlst')?.state === 'queued'" class="spinner" />
                       <Icon v-else name="download" />
-                      {{ installLabel(scheme.name) }}
+                      {{ installLabel(scheme.name, 'install', 'gmlst') }}
                     </button>
                   </td>
                 </tr>
@@ -762,7 +881,8 @@ onBeforeUnmount(stopStatusPolling)
           </div>
           <p class="card__hint">
             gmlst 方案下载后还需在 <code>tool_selection.yaml</code> 或
-            <code>bacmap selection select</code> 中为该物种声明，才会进入分析流程。
+            <code>bacmap selection select</code> 中为该物种声明，才会进入分析流程；
+            点击「更新」会执行 <code>gmlst scheme update</code> 刷新已下载方案的目录与数据。
           </p>
         </div>
       </section>

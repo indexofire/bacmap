@@ -107,8 +107,59 @@ print("ARGS", " ".join(sys.argv[1:]))
     service.start("marker", "gside")
     job = _wait(service, "marker", 5, "gside")
     assert job["tool"] == "gside"
+    assert job["action"] == "install"
     assert "db setup --tier marker" in job["output"]
     service.start("ecoli_1", "gmlst")
     job = _wait(service, "ecoli_1", 5, "gmlst")
     assert job["tool"] == "gmlst"
     assert "scheme download -f json ecoli_1" in job["output"]
+
+
+def test_update_commands_and_job_metadata(tmp_path: Path):
+    gspec = _script(
+        tmp_path,
+        """
+import sys
+print("ARGS", " ".join(sys.argv[1:]))
+""",
+        "gspec",
+    )
+    gside = _script(
+        tmp_path,
+        """
+import sys
+print("ARGS", " ".join(sys.argv[1:]))
+""",
+        "gside",
+    )
+    gmlst = _script(
+        tmp_path,
+        """
+import sys
+print("ARGS", " ".join(sys.argv[1:]))
+""",
+        "gmlst",
+    )
+    service = DatabaseInstallService(
+        tmp_path, gspec=str(gspec), gside=str(gside), gmlst=str(gmlst)
+    )
+    service.start("card", action="update")
+    job = _wait(service, "card")
+    assert job["action"] == "update"
+    assert job["state"] == "succeeded"
+    assert "db fetch -d card --force" in job["output"]
+    assert "updated gspec:card" in job["message"]
+
+    service.start("marker", "gside", action="update")
+    job = _wait(service, "marker", 5, "gside")
+    assert job["action"] == "update"
+    assert job["state"] == "succeeded"
+    assert "db setup --tier marker" in job["output"]
+    assert "updated gside:marker" in job["message"]
+
+    service.start("ecoli_1", "gmlst", action="update")
+    job = _wait(service, "ecoli_1", 5, "gmlst")
+    assert job["action"] == "update"
+    assert job["state"] == "succeeded"
+    assert "scheme update -s ecoli_1 --format json" in job["output"]
+    assert "updated gmlst:ecoli_1" in job["message"]

@@ -6,7 +6,7 @@
 AI 智能体使用的 MCP 服务。数据不出本地网络。
 
 冻结设计：[docs/concepts/frozen-design.zh.md](docs/concepts/frozen-design.zh.md)（中文权威，修订
-**v1.10.92**）；[英文参考翻译](docs/concepts/frozen-design.md)。程序版本：**0.1.12**。
+**v1.10.95**）；[英文参考翻译](docs/concepts/frozen-design.md)。程序版本：**0.1.13**。
 
 ## 用自然语言操作（推荐入口）
 
@@ -75,7 +75,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash   # 交互式：中/英，workst
 git clone <repo> bacmap && cd bacmap
 pixi install            # 运行时环境（Python 3.12 + 生信工具链）
 pixi shell
-bacmap --version        # 0.1.12
+bacmap --version        # 0.1.13
 bacmap config init      # 可选：从 config.example.toml 生成配置
 bacmap doctor           # 只读体检
 bacmap start web        # http://127.0.0.1:8800/console/

@@ -1014,6 +1014,8 @@ export interface SelectionOptions {
 
 export interface DatabaseInstallJob {
   name: string
+  tool?: 'gspec' | 'gside' | 'gmlst'
+  action?: 'install' | 'update'
   state: 'queued' | 'running' | 'succeeded' | 'failed'
   started_at: string
   finished_at: string

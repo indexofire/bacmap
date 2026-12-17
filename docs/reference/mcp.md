@@ -51,7 +51,7 @@ plannable types.
 // bacmap_capabilities → (abridged)
 {
   "server": "bacmap",
-  "bacmap_version": "0.1.12",
+  "bacmap_version": "0.1.13",
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",

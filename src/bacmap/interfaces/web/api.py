@@ -1349,6 +1349,25 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @router.post("/selection/databases/{name}/update", status_code=202)
+    def update_database(request: Request, name: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        from bacmap.tools.tool_catalog import fetch_gspec_catalog
+
+        catalog = fetch_gspec_catalog()
+        if catalog and name not in catalog:
+            raise HTTPException(404, f"unknown gspec database: {name}")
+        entry = catalog.get(name)
+        if entry is not None and not entry.installed:
+            raise HTTPException(409, f"database not installed: {name}")
+        try:
+            return installs.start(name, action="update")
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @router.get("/selection/status")
     def selection_status(request: Request) -> dict[str, Any]:
         """轻量轮询：外部 CLI 安装 gspec 库后，页面无需手动刷新即可看到状态。"""
@@ -1415,6 +1434,38 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @router.post("/selection/gside/{layer}/update", status_code=202)
+    def update_gside(request: Request, layer: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        payload = _gside_payload()
+        names = {row["database"]: row for row in payload["databases"]}
+        target = names.get(layer) or next(
+            (
+                row
+                for row in payload["databases"]
+                if row["mode"] == layer and row["default"]
+            ),
+            None,
+        )
+        if payload["available"] and target is None:
+            raise HTTPException(404, f"unknown gside database: {layer}")
+        if target is not None and not target["installable"]:
+            raise HTTPException(
+                400,
+                f"gside database {layer} is a named/custom database; "
+                "update it from a local source",
+            )
+        if target is not None and not target["ready"]:
+            raise HTTPException(409, f"gside database not installed: {layer}")
+        update_layer = target["mode"] if target is not None else layer
+        try:
+            return installs.start(update_layer, "gside", action="update")
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @router.get("/selection/gmlst")
     def selection_gmlst(request: Request) -> dict[str, Any]:
         require_permission(request, Permission.SYSTEM_MANAGE)
@@ -1432,6 +1483,23 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
             raise HTTPException(409, f"gmlst scheme already downloaded: {scheme}")
         try:
             return installs.start(scheme, "gmlst")
+        except RuntimeError as exc:
+            raise Conflict(str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/selection/gmlst/{scheme}/update", status_code=202)
+    def update_gmlst(request: Request, scheme: str) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        payload = _gmlst_payload()
+        names = {row["name"]: row for row in payload["schemes"]}
+        if payload["available"] and scheme not in names:
+            raise HTTPException(404, f"unknown gmlst scheme: {scheme}")
+        if names.get(scheme) is not None and not names[scheme].get("downloaded"):
+            raise HTTPException(409, f"gmlst scheme not downloaded: {scheme}")
+        try:
+            return installs.start(scheme, "gmlst", action="update")
         except RuntimeError as exc:
             raise Conflict(str(exc)) from exc
         except ValueError as exc:

@@ -6,8 +6,8 @@ A local pathogen-genomics workstation: deterministic analysis, a durable task en
 an immutable evidence chain, and an MCP server for external AI agents. Data stays on the machine.
 
 Frozen design: [docs/concepts/frozen-design.md](docs/concepts/frozen-design.md) (English reference;
-the [Chinese version](docs/concepts/frozen-design.zh.md) is authoritative, revision **v1.10.94**).
-Program version: **0.1.12**.
+the [Chinese version](docs/concepts/frozen-design.zh.md) is authoritative, revision **v1.10.95**).
+Program version: **0.1.13**.
 
 ## Operating in natural language (the intended entry point)
 
@@ -84,7 +84,7 @@ Prefer to wire it yourself:
 git clone <repo> bacmap && cd bacmap
 pixi install            # runtime environment (Python 3.12 + bioinformatics tools)
 pixi shell
-bacmap --version        # 0.1.12
+bacmap --version        # 0.1.13
 bacmap config init      # optional: create config from config.example.toml
 bacmap doctor           # health check
 bacmap start web        # http://127.0.0.1:8800/console/

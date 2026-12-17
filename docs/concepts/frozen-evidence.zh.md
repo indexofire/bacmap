@@ -481,3 +481,33 @@
 
 - Full suite, lint, typecheck, import-linter contracts (6/6), docs-build: green.
 - Test baseline 3512 → 3514 (+2); tool version 0.2.0 documented in reference tools.
+
+## §10.95 admin database update actions (v1.10.95, 2026-12-17)
+
+### Decision
+
+- Add explicit Update actions to `/console/admin/databases` for installed/ready/downloaded
+  targets, with particular coverage for gmlst MLST/cgMLST/wgMLST downloaded schemes.
+- Keep the existing single-concurrency job service and additive API surface: jobs carry
+  `action=install|update`; updates use the upstream tools' own refresh commands.
+
+### Implementation evidence
+
+- `interfaces/web/databases.py`: `InstallJob.action`, `start(..., action=...)`, commands:
+  gspec `db fetch -d NAME --force`, gside `db setup --tier LAYER -f json`, gmlst
+  `scheme update -s NAME --format json`; success/failure messages and active-slot conflict label
+  include the action.
+- `interfaces/web/api.py`: `POST /selection/databases/{name}/update`,
+  `/selection/gside/{layer}/update`, `/selection/gmlst/{scheme}/update` with CSRF, admin
+  permission, catalog/readiness validation (409 when not installed/downloaded) and 202 job.
+- Frontend `AdminDatabasesView.vue`, `api.ts`, `types.ts`: per-row Update button with loading/
+  retry labels, install/update banners, action-keyed job lookup; static console rebuilt.
+- Bilingual docs: `docs/reference/api*.md`, `docs/guide/interfaces*.md`, `docs/guide/tasks*.md`.
+- Tests: `test_database_install.py` covers all three update commands and job metadata;
+  `test_web_interface.py` covers update endpoints and action payloads.
+
+### Verification
+
+- Full suite, lint, typecheck, import-linter contracts (6/6), docs-build and frontend build:
+  green.
+- Test baseline 3514 → 3516 (+2).

@@ -1,13 +1,14 @@
-"""数据库安装任务（v1.10.73）。
+"""数据库安装/更新任务（v1.10.73，v1.10.95 增加更新）。
 
-管理员在控制台点击「安装」后，后台执行对应工具的安装命令：
+管理员在控制台点击「安装」或「更新」后，后台执行对应工具的命令：
 
-- gspec: ``gspec db fetch -d <name>``
-- gside: ``gside db setup --tier <layer> -f json``
-- gmlst: ``gmlst scheme download <scheme> -f json``
+- gspec: ``gspec db fetch -d <name>``（更新追加 ``--force``）
+- gside: ``gside db setup --tier <layer> -f json``（安装或更新）
+- gmlst: ``gmlst scheme download -f json <scheme>``；
+  更新为 ``gmlst scheme update -s <scheme> --format json``
 
-安装可能持续数分钟，因此接口立即返回 job，由前端轮询状态；同一时间只允许
-一个安装，避免并发下载/索引把磁盘与网络打满。这里只做进程编排与状态展示，
+任务可能持续数分钟，因此接口立即返回 job，由前端轮询状态；同一时间只允许
+一个任务，避免并发下载/索引把磁盘与网络打满。这里只做进程编排与状态展示，
 不实现下载逻辑（ADR-20）。
 """
 
@@ -32,12 +33,14 @@ def _now() -> str:
 
 
 ToolName = Literal["gspec", "gside", "gmlst"]
+JobAction = Literal["install", "update"]
 
 
 @dataclass
 class InstallJob:
     name: str
     tool: ToolName = "gspec"
+    action: JobAction = "install"
     state: Literal["queued", "running", "succeeded", "failed"] = "queued"
     started_at: str = field(default_factory=_now)
     finished_at: str = ""
@@ -49,6 +52,7 @@ class InstallJob:
         return {
             "name": self.name,
             "tool": self.tool,
+            "action": self.action,
             "state": self.state,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -93,9 +97,13 @@ class DatabaseInstallService:
     def _key(name: str, tool: ToolName) -> str:
         return name if tool == "gspec" else f"{tool}:{name}"
 
-    def start(self, name: str, tool: ToolName = "gspec") -> dict[str, object]:
+    def start(
+        self, name: str, tool: ToolName = "gspec", action: JobAction = "install"
+    ) -> dict[str, object]:
         if tool not in {"gspec", "gside", "gmlst"}:
             raise ValueError(f"invalid database tool: {tool!r}")
+        if action not in {"install", "update"}:
+            raise ValueError(f"invalid database action: {action!r}")
         clean = str(name or "").strip()
         if not _NAME_RE.match(clean):
             raise ValueError(f"invalid database name: {name!r}")
@@ -104,9 +112,9 @@ class DatabaseInstallService:
             active = self._jobs.get(self._active)
             if active is not None and active.state in {"queued", "running"}:
                 raise RuntimeError(
-                    f"another database install is running: {active.tool}:{active.name}"
+                    f"another database {active.action} is running: {active.tool}:{active.name}"
                 )
-            job = InstallJob(name=clean, tool=tool)
+            job = InstallJob(name=clean, tool=tool, action=action)
             self._jobs[key] = job
             self._active = key
             snapshot = job.as_dict()
@@ -139,7 +147,20 @@ class DatabaseInstallService:
             if job.tool == "gside":
                 cmd = [binary, "db", "setup", "--tier", job.name, "-f", "json"]
             elif job.tool == "gmlst":
-                cmd = [binary, "scheme", "download", "-f", "json", job.name]
+                if job.action == "update":
+                    cmd = [
+                        binary,
+                        "scheme",
+                        "update",
+                        "-s",
+                        job.name,
+                        "--format",
+                        "json",
+                    ]
+                else:
+                    cmd = [binary, "scheme", "download", "-f", "json", job.name]
+            elif job.action == "update":
+                cmd = [binary, "db", "fetch", "-d", job.name, "--force"]
             else:
                 cmd = [binary, "db", "fetch", "-d", job.name]
             try:
@@ -168,13 +189,14 @@ class DatabaseInstallService:
                             del job.output[:-_MAX_OUTPUT_LINES * 2]
                         job.message = last_message
             code = proc.wait()
+            verb = "updated" if job.action == "update" else "installed"
             if code == 0:
-                self._finish(job, "succeeded", f"installed {job.tool}:{job.name}")
+                self._finish(job, "succeeded", f"{verb} {job.tool}:{job.name}")
             else:
                 self._finish(
                     job,
                     "failed",
-                    last_message or f"{job.tool} install exited with {code}",
+                    last_message or f"{job.tool} {job.action} exited with {code}",
                     code,
                 )
         except Exception as exc:  # 安装线程异常必须落盘到 job，不能静默

@@ -81,7 +81,8 @@ bacmap task submit --type analyze --samples SAM-TYP-001 \
 就不会硬跑：预检会列出缺失库和 `gspec db fetch -d <库>` 安装命令，绝不隐式下载。
 
 > 管理员可在控制台「系统 → 数据库管理」直接点击未安装库的「安装」按钮（后台执行
-> `gspec db fetch`）；CLI 等非 Web 场景仍按预检提示手动执行。
+> `gspec db fetch`），已安装库可点击「更新」按钮原地刷新（gmlst 方案执行
+> `gmlst scheme update`）；CLI 等非 Web 场景仍按预检提示手动执行。
 >
 > 注：弯曲菌毒力库在 gspec 目录中的实际名称是 `cam_vf`（需求中的 `cje_vf` 面板）；
 > 上游没有同名 `cje_vf` 库。

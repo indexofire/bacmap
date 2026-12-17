@@ -723,3 +723,66 @@ class TestWebSelection:
         )
         assert r.status_code == 202, r.text
         assert r.json()["state"] == "queued"
+
+    def test_update_endpoints_start_update_jobs(self, client, monkeypatch):
+        from types import SimpleNamespace
+
+        from bacmap.core.tool_selection_validate import GmlstScheme
+        from bacmap.interfaces.web.databases import DatabaseInstallService
+
+        calls: list[tuple[str, str, str]] = []
+
+        def fake_start(self, name: str, tool: str = "gspec", action: str = "install"):
+            calls.append((name, tool, action))
+            return {
+                "name": name,
+                "tool": tool,
+                "action": action,
+                "state": "queued",
+                "started_at": "",
+                "finished_at": "",
+                "message": "",
+                "returncode": None,
+                "output": "",
+            }
+
+        monkeypatch.setattr(DatabaseInstallService, "start", fake_start)
+        monkeypatch.setattr(
+            "bacmap.tools.tool_catalog.fetch_gspec_catalog",
+            lambda **_: {"resfinder": SimpleNamespace(installed=True)},
+        )
+        monkeypatch.setattr(
+            "bacmap.tools.tool_catalog.fetch_gmlst_schemes",
+            lambda **_: {
+                "ecoli_1": GmlstScheme(
+                    name="ecoli_1", scheme_type="mlst", downloaded=True
+                )
+            },
+        )
+        monkeypatch.setattr(
+            "bacmap.tools.tool_catalog.fetch_gside_catalog",
+            lambda **_: {
+                "layers": {},
+                "modes": {
+                    "marker": [{"name": "default", "default": True, "ready": True}],
+                },
+            },
+        )
+        c, _ = client
+        headers = {"origin": "http://testserver"}
+        csrf = c.cookies.get("bacmap_csrf")
+        if csrf:
+            headers["x-csrf-token"] = csrf
+        for path in (
+            "/api/v1/selection/databases/resfinder/update",
+            "/api/v1/selection/gside/marker/update",
+            "/api/v1/selection/gmlst/ecoli_1/update",
+        ):
+            response = c.post(path, headers=headers)
+            assert response.status_code == 202, (path, response.text)
+            assert response.json()["action"] == "update"
+        assert calls == [
+            ("resfinder", "gspec", "update"),
+            ("marker", "gside", "update"),
+            ("ecoli_1", "gmlst", "update"),
+        ]

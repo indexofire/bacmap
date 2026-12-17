@@ -72,7 +72,7 @@ Console routes:
 | `/console/research/hotspots/{id}` | queryers, preview, incremental matches and promote-to-Study |
 | `/console/overview` | system overview (versions, paths, policy, sandbox) |
 | `/console/search` | unified search: specimens (background), isolates (wet-lab metadata) and libraries (analysis results) |
-| `/console/admin/databases` | database management (admin): three tabs — gspec (generic virulence/AMR/plasmid panels and species-specific databases), gside (concrete default/named databases) and gmlst (MLST/cgMLST schemes); uninstalled items have Install/Download buttons (background tool command, page polls every 4s, manual CLI installs also update); saves to `$BACMAP_HOME/config/tool_selection.yaml` |
+| `/console/admin/databases` | database management (admin): three tabs — gspec (generic virulence/AMR/plasmid panels and species-specific databases), gside (concrete default/named databases) and gmlst (MLST/cgMLST schemes); uninstalled items have Install/Download buttons and installed/ready/downloaded items have Update buttons (background tool command, page polls every 4s, manual CLI installs also update); saves to `$BACMAP_HOME/config/tool_selection.yaml` |
 | `/console/admin/users` | user management (admin) |
 | `/research` | advanced research tooling (phylogenetics, logistic, object writes; Jinja) |
 | `/samples/{id}/report` | standalone report page with sticky section navigation and “back to console”; `?download=1` for attachment, `?theme=<id>` for a built-in or installed report theme (falls back to the console theme cookie; `?embed=1` hides the standalone back links for the console tab) |
