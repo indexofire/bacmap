@@ -2,12 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import KeyValueEditor from '../components/KeyValueEditor.vue'
 import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
-import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { waitForTask } from '../lib/tasks'
 import { displaySpecies } from '../lib/format'
 import { METADATA_FIELDS, metadataLabel } from '../lib/metadata'
 import { useAuth } from '../composables/useAuth'
@@ -41,6 +42,30 @@ const libraryEditing = ref('')
 const libraryDraft = ref<Record<string, unknown>>({})
 const savingLibrary = ref(false)
 const notice = ref('')
+const pendingTaskId = ref('')
+const confirmState = ref<{ title: string; message: string; confirmLabel: string; run: () => Promise<void> } | null>(null)
+const confirmBusy = ref(false)
+function askConfirm(title: string, message: string, confirmLabel: string, run: () => Promise<void>) {
+  confirmState.value = { title, message, confirmLabel, run }
+}
+function cancelConfirm() {
+  if (confirmBusy.value) return
+  confirmState.value = null
+}
+async function runConfirm() {
+  const state = confirmState.value
+  if (!state || confirmBusy.value) return
+  confirmBusy.value = true
+  try {
+    await state.run()
+    confirmState.value = null
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '操作失败'
+    confirmState.value = null
+  } finally {
+    confirmBusy.value = false
+  }
+}
 
 const { auth, hasPermission } = useAuth()
 const canWrite = computed(() => hasPermission('record.write'))
@@ -92,9 +117,19 @@ async function load() {
   }
 }
 
-async function afterTask(result: WetlabWriteResult) {
-  requireSucceeded(await waitForTask(result.task_id))
-  await load()
+async function afterTask(result: WetlabWriteResult): Promise<boolean> {
+  const waited = await waitForTask(result.task_id)
+  if (waited.outcome === 'succeeded') {
+    pendingTaskId.value = ''
+    await load()
+    return true
+  }
+  if (waited.outcome === 'pending') {
+    pendingTaskId.value = waited.taskId
+    notice.value = waited.reason
+    return false
+  }
+  throw new Error(waited.reason)
 }
 
 function startMetadataEdit() {
@@ -109,9 +144,10 @@ async function saveMetadata() {
   try {
     if (canWrite.value) {
       const sampleId = String(metadataDraft.value.sample_id ?? '')
-      await afterTask(
+      const ok = await afterTask(
         await api.saveIsolateMetadata(id, metadataDraft.value, sampleId, true),
       )
+      if (!ok) return
       notice.value = '菌株湿实验元数据已保存'
     } else {
       const data = { ...metadataDraft.value }
@@ -144,13 +180,22 @@ async function saveMetadata() {
   }
 }
 
-async function deleteMetadata() {
-  if (!window.confirm('删除该菌株的全部湿实验元数据？菌株实体与测序数据不会删除。')) return
+function deleteMetadata() {
+  if (savingMeta.value || pendingTaskId.value) return
+  askConfirm(
+    '删除菌株湿实验元数据？',
+    '删除该菌株的全部湿实验元数据？菌株实体与测序数据不会删除。',
+    '删除全部',
+    performDeleteMetadata,
+  )
+}
+
+async function performDeleteMetadata() {
   savingMeta.value = true
   error.value = ''
   try {
     if (canWrite.value) {
-      await afterTask(await api.deleteIsolateMetadata(id))
+      if (!(await afterTask(await api.deleteIsolateMetadata(id)))) return
       notice.value = '菌株湿实验元数据已删除'
     } else {
       await api.proposeWetlab({ kind: 'metadata_delete', strain_id: id })
@@ -183,12 +228,20 @@ async function labSaved() {
   await load()
 }
 
-async function removeLab(lab: LabResultRow) {
-  if (!window.confirm(`删除化验结果 ${lab.category} / ${lab.test_name}？`)) return
+function removeLab(lab: LabResultRow) {
+  askConfirm(
+    '删除化验结果？',
+    `删除化验结果 ${lab.category} / ${lab.test_name}？`,
+    '删除',
+    () => performRemoveLab(lab),
+  )
+}
+
+async function performRemoveLab(lab: LabResultRow) {
   error.value = ''
   try {
     if (canWrite.value) {
-      await afterTask(await api.deleteLabResult(lab.id))
+      if (!(await afterTask(await api.deleteLabResult(lab.id)))) return
       notice.value = '化验结果已删除'
     } else {
       await api.proposeWetlab({ kind: 'lab_result_delete', result_id: lab.id })
@@ -210,9 +263,10 @@ async function saveLibrary() {
   error.value = ''
   try {
     if (canWrite.value) {
-      await afterTask(
+      const ok = await afterTask(
         await api.saveLibraryMetadata(libraryEditing.value, libraryDraft.value, true),
       )
+      if (!ok) return
       notice.value = '测序数据元数据已保存'
     } else {
       await api.proposeWetlab({
@@ -231,12 +285,20 @@ async function saveLibrary() {
   }
 }
 
-async function deleteLibrary(lib: LibraryRow) {
-  if (!window.confirm(`删除测序数据 ${lib.library_id} 的附加元数据？（不影响测序文件与结果）`)) return
+function deleteLibrary(lib: LibraryRow) {
+  askConfirm(
+    '删除测序数据元数据？',
+    `删除测序数据 ${lib.library_id} 的附加元数据？（不影响测序文件与结果）`,
+    '删除',
+    () => performDeleteLibrary(lib),
+  )
+}
+
+async function performDeleteLibrary(lib: LibraryRow) {
   error.value = ''
   try {
     if (canWrite.value) {
-      await afterTask(await api.deleteLibraryMetadata(lib.library_id))
+      if (!(await afterTask(await api.deleteLibraryMetadata(lib.library_id)))) return
       notice.value = '测序数据元数据已删除'
     } else {
       await api.proposeWetlab({
@@ -251,18 +313,24 @@ async function deleteLibrary(lib: LibraryRow) {
   }
 }
 
-async function remove() {
-  if (!window.confirm(`删除菌株 ${id}？只有无测序数据/元数据/化验/GOM/运行记录的空菌株可以删除。`)) return
-  deleting.value = true
-  error.value = ''
-  try {
-    await api.deleteIsolate(id)
-    await router.push(backTo.value)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '删除菌株失败'
-  } finally {
-    deleting.value = false
-  }
+function remove() {
+  askConfirm(
+    '删除菌株？',
+    `删除菌株 ${id}？只有无测序数据/元数据/化验/GOM/运行记录的空菌株可以删除。`,
+    '删除菌株',
+    async () => {
+      deleting.value = true
+      error.value = ''
+      try {
+        await api.deleteIsolate(id)
+        await router.push(backTo.value)
+      } catch (err) {
+        error.value = err instanceof Error ? err.message : '删除菌株失败'
+      } finally {
+        deleting.value = false
+      }
+    },
+  )
 }
 
 onMounted(async () => {
@@ -307,7 +375,12 @@ onMounted(async () => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="notice" class="card__hint" style="margin-bottom: 16px">{{ notice }}</div>
+    <div v-if="notice" class="card__hint" style="margin-bottom: 16px" role="status">
+      {{ notice }}
+      <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
+        查看任务
+      </RouterLink>
+    </div>
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="isolate">
@@ -354,7 +427,7 @@ onMounted(async () => {
                 <KeyValueEditor v-model="metadataDraft" :disabled="savingMeta" />
                 <p class="card__hint">保存会全量替换该菌株的湿实验字段；删除字段即清空。</p>
                 <div class="form__actions">
-                  <button class="btn btn--primary" type="submit" :disabled="savingMeta">
+                  <button class="btn btn--primary" type="submit" :disabled="savingMeta || !!pendingTaskId">
                     <span v-if="savingMeta" class="spinner" />
                     <Icon v-else name="check" />
                     保存
@@ -502,7 +575,7 @@ onMounted(async () => {
                             查看结果
                           </RouterLink>
                           <button
-                            v-if="canWrite"
+                            v-if="canEdit"
                             class="btn btn--ghost btn--sm"
                             type="button"
                             @click="editLibrary(lib)"
@@ -537,7 +610,7 @@ onMounted(async () => {
                 </div>
                 <KeyValueEditor :key="libraryEditing" v-model="libraryDraft" :disabled="savingLibrary" />
                 <div class="form__actions">
-                  <button class="btn btn--primary" type="submit" :disabled="savingLibrary">
+                  <button class="btn btn--primary" type="submit" :disabled="savingLibrary || !!pendingTaskId">
                     <span v-if="savingLibrary" class="spinner" />
                     <Icon v-else name="check" />
                     保存测序元数据
@@ -550,5 +623,16 @@ onMounted(async () => {
         </div>
       </div>
     </template>
+
+    <ConfirmDialog
+      :open="!!confirmState"
+      :title="confirmState?.title || ''"
+      :message="confirmState?.message || ''"
+      :confirm-label="confirmState?.confirmLabel || '确定'"
+      danger
+      :busy="confirmBusy"
+      @confirm="runConfirm"
+      @cancel="cancelConfirm"
+    />
   </div>
 </template>

@@ -10,11 +10,18 @@ Usage:
 from __future__ import annotations
 
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bacmap.config import WORKFLOW_LOG_DIR
+from bacmap.config import DEPLOYED_WORKFLOWS_DIR, WORKFLOW_LOG_DIR
+
+MAX_LOG_BYTES = 2 * 1024 * 1024
+
+
+class LogAccessError(ValueError):
+    """A requested diagnostic input is outside the server-controlled log roots."""
 
 
 @dataclass
@@ -188,25 +195,138 @@ def diagnose(stderr: str) -> Diagnosis:
     return result
 
 
-def diagnose_from_log(log_path: str) -> Diagnosis:
-    """Read the latest Snakemake log file and diagnose."""
+_ABS_PATH_RE = re.compile(r"(?<![\w$])/(?:[^\s,;|]+)")
+_UNKNOWN_LOG_DETAILS = "Unrecognized Snakemake error (inspect the workflow log locally)"
 
-    p = Path(log_path)
-    if not p.exists():
-        log_dir = WORKFLOW_LOG_DIR
-        if log_dir.exists():
-            logs = sorted(log_dir.glob("*.snakemake.log"))
-            if logs:
-                p = logs[-1]
 
-    if not p.exists():
+def redact_diagnosis_paths(text: str) -> str:
+    """Remove absolute host paths from a diagnosis detail string."""
+    return _ABS_PATH_RE.sub("<path>", text)
+
+
+def _workflow_log_roots(extra_root: Path | None = None) -> list[Path]:
+    roots: list[Path] = []
+    candidates = [Path(WORKFLOW_LOG_DIR), Path(DEPLOYED_WORKFLOWS_DIR) / ".snakemake" / "log"]
+    if extra_root is not None:
+        candidates.append(Path(extra_root) / ".snakemake" / "log")
+    for raw in candidates:
+        try:
+            resolved = raw.expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _is_safe_log_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or path.is_symlink():
+        return False
+    return st.st_size <= MAX_LOG_BYTES
+
+
+def _latest_log_in(directory: Path) -> Path | None:
+    try:
+        if not directory.is_dir():
+            return None
+        candidates = [
+            p
+            for p in directory.glob("*.snakemake.log")
+            if _is_safe_log_file(p)
+        ]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    try:
+        return max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name))
+    except OSError:
+        return candidates[-1]
+
+
+def _resolve_log_file(
+    log_path: str | None, *, extra_root: Path | None = None
+) -> Path | None:
+    """Resolve a caller path to a regular log file under a server log root.
+
+    ``None``/empty selects the latest Snakemake log across the configured
+    server roots. An explicit directory under a root selects the latest log
+    inside it. Anything outside the roots, symlinks, non-regular files, and
+    oversized files are rejected with ``LogAccessError``.
+    """
+    roots = _workflow_log_roots(extra_root)
+    raw_text = str(log_path).strip() if log_path is not None else ""
+    if not raw_text:
+        # Default reads only the configured workflow log root; the deployed
+        # workflow's legacy .snakemake/log remains reachable by explicit path.
+        if not roots:
+            return None
+        return _latest_log_in(roots[0])
+
+    try:
+        raw = Path(raw_text).expanduser()
+        resolved = raw.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise LogAccessError("log_path is not a valid workflow log path") from exc
+    allowed_root: Path | None = None
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root):
+            allowed_root = root
+            break
+    if allowed_root is None:
+        raise LogAccessError(
+            "log_path must point to a Snakemake log inside the server "
+            "workflow log directory"
+        )
+    if not resolved.exists():
+        return None
+    if resolved.is_dir():
+        return _latest_log_in(resolved)
+    if raw.is_symlink():
+        raise LogAccessError("log_path must not be a symlink")
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise LogAccessError(f"cannot access workflow log: {type(exc).__name__}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise LogAccessError("log_path must be a regular file")
+    if st.st_size > MAX_LOG_BYTES:
+        raise LogAccessError(f"workflow log exceeds {MAX_LOG_BYTES} bytes")
+    return resolved
+
+
+def _read_log_text(path: Path) -> str:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_LOG_BYTES + 1)
+    except OSError as exc:
+        raise LogAccessError(f"cannot read workflow log: {type(exc).__name__}") from exc
+    if len(data) > MAX_LOG_BYTES:
+        raise LogAccessError(f"workflow log exceeds {MAX_LOG_BYTES} bytes")
+    return data.decode("utf-8", errors="replace")
+
+
+def diagnose_from_log(
+    log_path: str | None = None, *, extra_root: Path | None = None
+) -> Diagnosis:
+    """Diagnose the latest (or a named) server-controlled Snakemake log.
+
+    Inputs are confined to the configured ``WORKFLOW_LOG_DIR`` (and the
+    deployed workflow's ``.snakemake/log``) with regular-file/size checks.
+    """
+    p = _resolve_log_file(log_path, extra_root=extra_root)
+    if p is None:
         return Diagnosis(
             error_type="no_log",
             details="No Snakemake log file found",
             severity="low",
         )
 
-    text = p.read_text(errors="replace")
+    text = _read_log_text(p)
     error_lines = [
         ln
         for ln in text.split("\n")
@@ -220,4 +340,9 @@ def diagnose_from_log(log_path: str) -> Diagnosis:
             severity="low",
         )
 
-    return diagnose("\n".join(error_lines))
+    result = diagnose("\n".join(error_lines))
+    if result.error_type == "unknown":
+        result.details = _UNKNOWN_LOG_DETAILS
+    else:
+        result.details = redact_diagnosis_paths(result.details)
+    return result

@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -69,9 +71,16 @@ from bacmap.agent.llm.endpoints import (
     LlmEndpoint,
     resolve_effective_ceiling,
 )
-from bacmap.agent.llm.gateway import _model_settings
+from bacmap.agent.llm.gateway import (
+    DataClassViolationError,
+    _enforce_policy_ceiling,
+    _model_settings,
+    audit_llm_event,
+    classify_text_data_class,
+    validate_endpoint_for_role,
+)
 from bacmap.tasks.params import PlannableTask
-from bacmap.tools.spec import DataClass, Effect
+from bacmap.tools.spec import DataClass, Effect, ToolContext
 
 if TYPE_CHECKING:
     from bacmap.store.chat import ChatMessage
@@ -79,11 +88,72 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _TOOL_RESULT_WIRE_LIMIT = 16_000
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_prompt_field(text: str, limit: int) -> str:
+    """Collapse control characters/newlines and bound prompt-injected fields."""
+    cleaned = _CONTROL_CHARS_RE.sub(" ", str(text or "")).strip()
+    return cleaned[:limit]
 
 
 def _safe_error(exc: BaseException) -> str:
-    text = f"{type(exc).__name__}: {exc}"
-    return text[:300]
+    # 异常 message 可能含本机绝对路径/样本信息；对外只给类型名，细节仅本地日志。
+    return type(exc).__name__
+
+
+def _tool_error(exc: BaseException, code: str = "tool_error") -> str:
+    logger.warning(
+        "chat tool failed code=%s error_type=%s: %s",
+        code,
+        type(exc).__name__,
+        exc,
+        exc_info=True,
+    )
+    return _dump({"error": code, "error_type": type(exc).__name__})
+
+
+def _guard_tool_result(fn: Any) -> Any:
+    """Convert unexpected tool exceptions into a path-free error envelope."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> str:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            return _tool_error(exc, f"{fn.__name__}_error")
+
+    return wrapper
+
+
+def _page_context_class(page: Any) -> DataClass:
+    parts = [
+        str(getattr(page, "entity_type", "") or ""),
+        str(getattr(page, "entity_id", "") or ""),
+        str(getattr(page, "route", "") or ""),
+        str(getattr(page, "title", "") or ""),
+    ]
+    classified = classify_text_data_class("\n".join(parts))
+    if getattr(page, "entity_id", ""):
+        classified = max(classified, DataClass.D2)
+    return classified
+
+
+def _attachment_metadata_class(item: Any) -> DataClass:
+    filename = str(getattr(item, "filename", "") or "")
+    # Attachment existence/name is at least local file metadata (D2); names can
+    # themselves embed patient/sample identifiers and escalate further.
+    return max(classify_text_data_class(filename), DataClass.D2)
+
+
+def _history_payload_class(messages: list[Any]) -> DataClass:
+    highest = DataClass.D0
+    for message in messages:
+        for part in getattr(message, "parts", []) or []:
+            content = getattr(part, "content", None)
+            if isinstance(content, str):
+                highest = max(highest, classify_text_data_class(content))
+    return highest
 
 
 def _dump(data: Any) -> str:
@@ -123,6 +193,7 @@ class _TaskTooling:
             data["message_withheld"] = True
         return data
 
+    @_guard_tool_result
     def task_status(self, task_id: str) -> str:
         """查询任务状态（state/step/message）。普通用户仅能查询本人任务。"""
         if not self._actor.can_read_all:
@@ -145,11 +216,13 @@ class _TaskTooling:
         )
         return _dump(data)
 
+    @_guard_tool_result
     def list_tasks(self, limit: int = 20, task_type: str = "") -> str:
         """列出最近的任务（可按类型过滤）。"""
         rows = self._engine.list_tasks(limit, task_type=task_type or "")
         return _dump({"items": [self._redact(dict(r)) for r in rows]})
 
+    @_guard_tool_result
     def task_result(self, task_id: str) -> str:
         """已完成任务的结果摘要（run_id 与门结论）。"""
         try:
@@ -170,6 +243,7 @@ class _TaskTooling:
                 out["result_withheld"] = True
         return _dump(out)
 
+    @_guard_tool_result
     def my_samples(self, query: str = "", limit: int = 20) -> str:
         """列出当前用户自己的样本（严格 owner 隔离）。"""
         if self._ceiling < DataClass.D2:
@@ -187,6 +261,7 @@ class _TaskTooling:
             )
         return _dump({"items": items, "total": total})
 
+    @_guard_tool_result
     def my_tasks(self, limit: int = 20, task_type: str = "") -> str:
         """列出当前用户自己提交的任务。"""
         rows = self._engine.list_tasks(
@@ -311,10 +386,11 @@ class _PlanTooling:
         except ApplicationError as exc:
             return _dump(exc.to_dict())
         except Exception as exc:
-            return _dump({"error": _safe_error(exc)})
+            return _tool_error(exc, "plan_tool_error")
         self._emit(rec)
         return _dump(self._card(rec))
 
+    @_guard_tool_result
     def create_plan(self, tasks: list[PlannableTask], rationale: str = "") -> str:
         """创建分析计划。计划创建后必须由用户在控制台确认才会执行；
         你不能自行确认。"""
@@ -328,6 +404,7 @@ class _PlanTooling:
 
         return self._run_guarded(_do)
 
+    @_guard_tool_result
     def revise_plan(self, plan_id: str, tasks: list[PlannableTask], rationale: str = "") -> str:
         """修订未确认/已拒绝的计划（产生新版本，旧版本作废）。"""
         rejected = self._check_user_tasks(tasks)
@@ -348,6 +425,7 @@ class _PlanTooling:
 
         return self._run_guarded(_do)
 
+    @_guard_tool_result
     def get_plan(self, plan_id: str, version: int | None = None) -> str:
         """查询计划状态；确认后返回 task_ids 供 bacmap_task_status 跟踪。"""
         from bacmap.application.errors import ApplicationError
@@ -543,17 +621,20 @@ class _GaxisChatTooling:
                 )
             except ValueError as exc:
                 return _dump({"error": str(exc)})
-            text = await _render(
-                {
-                    "run_id": run_id,
-                    "min_prevalence": min_prevalence,
-                    "min_support": min_support,
-                    "tree_edges_path": resolved_tree,
-                    "tree_annotation": tree_annotation,
-                    "out_dir": resolved_out,
-                },
-                home=self._home,
-            )
+            try:
+                text = await _render(
+                    {
+                        "run_id": run_id,
+                        "min_prevalence": min_prevalence,
+                        "min_support": min_support,
+                        "tree_edges_path": resolved_tree,
+                        "tree_annotation": tree_annotation,
+                        "out_dir": resolved_out,
+                    },
+                    home=self._home,
+                )
+            except Exception as exc:
+                return _tool_error(exc, "amr_render_error")
             try:
                 payload = json.loads(text)
             except (TypeError, ValueError):
@@ -610,8 +691,12 @@ class _GaxisChatTooling:
         upstream = self._build()
         if upstream is None:
             return []
+        from bacmap.interfaces.mcp.upstream.gaxis import is_exposable_spec
+
         tools: list[Tool] = []
         for spec in upstream.visible_specs():
+            if not is_exposable_spec(spec):
+                continue
             if spec.name in self._DEFERRED:
                 continue
             data_class = str(spec.data_class)
@@ -624,7 +709,10 @@ class _GaxisChatTooling:
                     resolved = self._resolve_paths(kwargs)
                 except ValueError as exc:
                     return _dump({"error": str(exc)})
-                text = await upstream.call(_name, resolved)
+                try:
+                    text = await upstream.call(_name, resolved)
+                except Exception as exc:
+                    return _tool_error(exc, "gaxis_tool_error")
                 try:
                     payload = json.loads(text)
                 except (TypeError, ValueError):
@@ -667,7 +755,22 @@ class BuiltinChatBackend:
 
     # ---- 端点与数据级别 ---------------------------------------------------------
 
-    def resolve_chat_endpoint(self) -> tuple[LlmEndpoint, DataClass]:
+    @staticmethod
+    def _policy_role(actor_role: str) -> str | None:
+        """Only internal role.yaml roles are enforced here; Web roles are wired
+        by the caller layer. Unknown/internal roles still fail closed in gateway."""
+        try:
+            from bacmap.agent import roledef
+
+            if actor_role and actor_role in roledef.list_roles():
+                return actor_role
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def resolve_chat_endpoint(
+        self, role: str | None = None
+    ) -> tuple[LlmEndpoint, DataClass]:
         endpoint = self._llm_config.resolve(self._chat_config.purpose)
         if endpoint is None and self._chat_config.purpose != "interpretation":
             endpoint = self._llm_config.resolve("interpretation")
@@ -676,14 +779,19 @@ class BuiltinChatBackend:
                 "no enabled LLM endpoint for chat purpose "
                 f"{self._chat_config.purpose!r} (or 'interpretation')"
             )
-        ceiling = resolve_effective_ceiling(endpoint, self._llm_config.policy)
+        if role:
+            validate_endpoint_for_role(endpoint, role)
+        ceiling = resolve_effective_ceiling(endpoint, self._llm_config.policy, role)
         return endpoint, ceiling
 
     # ---- 说明书 -----------------------------------------------------------------
 
-    def _instructions(self, ctx: ChatRunContext) -> str:
+    def _instructions(
+        self, ctx: ChatRunContext, *, ceiling: DataClass | None = None
+    ) -> str:
         from bacmap.agent.instructions import external_operating_rules
 
+        effective_ceiling = DataClass.D4 if ceiling is None else ceiling
         base = external_operating_rules()
         web_rules = (
             "你运行在 bacmap Web 控制台的对话面板中，而不是外部 MCP 客户端。"
@@ -704,20 +812,48 @@ class BuiltinChatBackend:
             "必须把 lint 结论转述给用户，不能只报成功。"
         )
         parts = [base, web_rules, gaxis_rules]
-        if ctx.attachments:
+        role = self._policy_role(ctx.actor.role)
+        if role:
+            try:
+                from bacmap.agent import roledef
+
+                parts.append(roledef.build_system_prompt(role))
+            except (OSError, ValueError):
+                pass
+        if ctx.attachments and effective_ceiling >= DataClass.D2:
             lines = [
                 "用户已上传以下附件；调用 gaxis 工具时 data_path 只能写 "
-                f"attachment:{item.attachment_id}（{item.filename}，{item.bytes} bytes）："
-                for item in ctx.attachments
+                "attachment:<id>。"
             ]
+            for item in ctx.attachments[:20]:
+                meta_class = _attachment_metadata_class(item)
+                attachment_id = _sanitize_prompt_field(item.attachment_id, 80)
+                if meta_class > effective_ceiling:
+                    lines.append(
+                        f"- attachment:{attachment_id}（附件，{item.bytes} bytes；"
+                        "文件名已隐藏）"
+                    )
+                else:
+                    filename = _sanitize_prompt_field(item.filename, 120)
+                    lines.append(
+                        f"- attachment:{attachment_id}（{filename}，{item.bytes} bytes）"
+                    )
             parts.append("\n".join(lines))
         extra = self._chat_config.system_prompt_extra.strip()
         if extra:
             parts.append(extra)
         page = ctx.page_context
-        if page is not None and (page.entity_type or page.route):
+        if (
+            page is not None
+            and effective_ceiling >= DataClass.D2
+            and _page_context_class(page) <= effective_ceiling
+            and (page.entity_type or page.route)
+        ):
+            entity_type = _sanitize_prompt_field(page.entity_type, 40)
+            entity_id = _sanitize_prompt_field(page.entity_id, 120)
+            route = _sanitize_prompt_field(page.route, 200)
             parts.append(
-                f"当前用户正在浏览: {page.entity_type} {page.entity_id} ({page.route})".strip()
+                f"当前用户正在浏览: {entity_type} {entity_id} ({route})".strip()
             )
         return "\n".join(parts)
 
@@ -733,7 +869,7 @@ class BuiltinChatBackend:
         for spec in registry.list_specs():
             if spec.effect not in (Effect.READ, Effect.COMPUTE):
                 continue
-            if spec.legacy_schema is None or spec.legacy_handler is None:
+            if spec.input_model is None or spec.typed_handler is None:
                 continue
             if role_def is not None and not role_def.allows_tool(spec.name):
                 continue
@@ -762,11 +898,24 @@ class BuiltinChatBackend:
                     from bacmap.agent import roledef
 
                     roledef.check_tool_allowed(role, name)
+                if (
+                    getattr(spec, "input_model", None) is not None
+                    and getattr(spec, "typed_handler", None) is not None
+                ):
+                    payload = {k: v for k, v in kwargs.items() if v is not None}
+                    result = spec.call(
+                        payload,
+                        ToolContext(role=role, actor="chat", profile="chat"),
+                    )
+                    return json.dumps(result.wire_payload(), ensure_ascii=False)
                 return str(spec.legacy_handler({k: v for k, v in kwargs.items() if v is not None}))
             except Exception as exc:
-                return _dump({"error": _safe_error(exc)})
+                return _tool_error(exc, "tool_error")
 
-        schema = dict(spec.legacy_schema.get("parameters") or {"type": "object"})
+        if hasattr(spec, "input_json_schema"):
+            schema = dict(spec.input_json_schema())
+        else:
+            schema = dict(spec.legacy_schema.get("parameters") or {"type": "object"})
         return Tool.from_schema(run, name=name, description=description, json_schema=schema)
 
     def _allow_arbitrary_paths(self, ctx: ChatRunContext, location: str) -> bool:
@@ -878,6 +1027,93 @@ class BuiltinChatBackend:
                 messages.append(ModelResponse([TextPart(content=msg.content)]))
         return messages
 
+    # ---- 发送前数据分级门禁 -------------------------------------------------------
+
+    def _enforce_turn_policy(
+        self,
+        endpoint: LlmEndpoint,
+        ceiling: DataClass,
+        ctx: ChatRunContext,
+        history: list[Any],
+        *,
+        role: str | None = None,
+    ) -> None:
+        """Classify the exact current-turn payload before any model call.
+
+        The user message and replayed history must fit the effective ceiling;
+        page context / attachment metadata are auxiliary and are stripped when
+        they exceed it (fail-closed omission, never sent).
+        """
+        purpose = self._chat_config.purpose or "chat"
+        message_class = classify_text_data_class(ctx.message)
+        included_classes: list[DataClass] = [message_class]
+        page = ctx.page_context
+        if page is not None:
+            page_class = _page_context_class(page)
+            if ceiling < DataClass.D2 or page_class > ceiling:
+                audit_llm_event(
+                    "llm.redact",
+                    purpose=purpose,
+                    endpoint=endpoint.name,
+                    location=endpoint.location,
+                    data_class=page_class,
+                    ceiling=ceiling,
+                    role=role,
+                    reason="page_context",
+                )
+            else:
+                included_classes.append(page_class)
+        for item in ctx.attachments:
+            metadata_class = _attachment_metadata_class(item)
+            if ceiling < DataClass.D2 or metadata_class > ceiling:
+                audit_llm_event(
+                    "llm.redact",
+                    purpose=purpose,
+                    endpoint=endpoint.name,
+                    location=endpoint.location,
+                    data_class=metadata_class,
+                    ceiling=ceiling,
+                    role=role,
+                    reason="attachment_metadata",
+                )
+            else:
+                included_classes.append(metadata_class)
+        history_class = _history_payload_class(history)
+        if history_class > DataClass.D0:
+            included_classes.append(history_class)
+            audit_llm_event(
+                "llm.history_replay",
+                purpose=purpose,
+                endpoint=endpoint.name,
+                location=endpoint.location,
+                data_class=history_class,
+                ceiling=ceiling,
+                role=role,
+            )
+        payload_class = max(included_classes, default=DataClass.D0)
+        if payload_class > ceiling:
+            audit_llm_event(
+                "llm.block",
+                purpose=purpose,
+                endpoint=endpoint.name,
+                location=endpoint.location,
+                data_class=payload_class,
+                ceiling=ceiling,
+                role=role,
+                reason="chat_payload_exceeds_effective_ceiling",
+            )
+            raise DataClassViolationError(
+                f"chat payload {payload_class.name} exceeds effective ceiling "
+                f"{ceiling.name}"
+            )
+        _enforce_policy_ceiling(
+            purpose,
+            endpoint,
+            payload_class,
+            self._llm_config.policy,
+            role=role,
+        )
+
     # ---- 流式运行 -----------------------------------------------------------------
 
     def _build_model(self, endpoint: LlmEndpoint) -> Any:
@@ -889,9 +1125,11 @@ class BuiltinChatBackend:
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncIterator[AgUiEvent]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
+        role = self._policy_role(ctx.actor.role)
         try:
-            endpoint, ceiling = self.resolve_chat_endpoint()
+            endpoint, ceiling = self.resolve_chat_endpoint(role=role)
         except Exception as exc:
+            logger.warning("chat endpoint policy rejected: %s", exc)
             yield RunErrorEvent(message=_safe_error(exc))
             return
         yield StateSnapshotEvent(
@@ -904,6 +1142,15 @@ class BuiltinChatBackend:
                 "data_class_ceiling": ceiling.name,
             }
         )
+        history = self._model_history(ctx.history, ceiling=ceiling)
+        try:
+            self._enforce_turn_policy(
+                endpoint, ceiling, ctx, history, role=role
+            )
+        except DataClassViolationError as exc:
+            logger.warning("chat data policy blocked: %s", exc)
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         limiter = endpoint_limiter(endpoint)
         was_queued = limiter.is_full()
         if was_queued:
@@ -911,26 +1158,31 @@ class BuiltinChatBackend:
                 name="bacmap.queue_status",
                 value={"queued": True, "endpoint": endpoint.name},
             )
-        async with limiter.async_slot():
-            if was_queued:
-                yield CustomEvent(
-                    name="bacmap.queue_status",
-                    value={"queued": False, "endpoint": endpoint.name},
-                )
-            side: list[AgUiEvent] = []
-            try:
+        try:
+            async with limiter.async_slot(
+                acquire_timeout=float(endpoint.request_timeout_s)
+            ):
+                if was_queued:
+                    yield CustomEvent(
+                        name="bacmap.queue_status",
+                        value={"queued": False, "endpoint": endpoint.name},
+                    )
+                side: list[AgUiEvent] = []
                 agent = Agent(
                     self._build_model(endpoint),
-                    instructions=self._instructions(ctx),
+                    instructions=self._instructions(ctx, ceiling=ceiling),
                     tools=self._build_tools(ctx, ceiling, side, endpoint.location),
                     model_settings=_model_settings(endpoint),
+                    retries=0,
                 )
-                async for event in self._stream_agent(agent, ctx, side, ceiling):
+                async for event in self._stream_agent(
+                    agent, ctx, side, ceiling, history=history
+                ):
                     yield event
-            except Exception as exc:
-                logger.warning("chat builtin run failed: %s", exc, exc_info=True)
-                yield RunErrorEvent(message=_safe_error(exc))
-                return
+        except Exception as exc:
+            logger.warning("chat builtin run failed: %s", exc, exc_info=True)
+            yield RunErrorEvent(message=_safe_error(exc))
+            return
 
     async def _stream_agent(
         self,
@@ -938,8 +1190,11 @@ class BuiltinChatBackend:
         ctx: ChatRunContext,
         side: list[AgUiEvent],
         ceiling: DataClass = DataClass.D4,
+        *,
+        history: list[Any] | None = None,
     ) -> AsyncIterator[AgUiEvent]:
-        history = self._model_history(ctx.history, ceiling=ceiling)
+        if history is None:
+            history = self._model_history(ctx.history, ceiling=ceiling)
         async with agent.iter(ctx.message, message_history=history) as run:
             async for node in run:
                 if isinstance(node, ModelRequestNode):

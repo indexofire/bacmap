@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -298,11 +299,23 @@ class DoctorResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+MAX_HASH_BYTES = 16 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
+
+
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, *, max_bytes: int = MAX_HASH_BYTES) -> str:
+    """Hash a regular file with a hard size bound (no symlink following)."""
+    st = path.lstat()
+    if path.is_symlink():
+        raise OSError(f"refusing to hash symlink: {path}")
+    if not path.is_file():
+        raise OSError(f"not a regular file: {path}")
+    if st.st_size > max_bytes:
+        raise OSError(f"file exceeds hash size bound ({max_bytes} bytes): {path}")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -310,23 +323,113 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _manifest_owned_paths(manifest_path: Path) -> set[Path]:
-    """Paths recorded by an existing install manifest that still match their hash."""
-    if not manifest_path.is_file():
-        return set()
+def _relative_to_base(base: Path, path: Path) -> str:
+    resolved = path.resolve()
+    base_r = base.resolve()
     try:
+        rel = resolved.relative_to(base_r)
+    except ValueError as exc:
+        raise InstallError(f"path escapes install base {base_r}: {path}") from exc
+    return rel.as_posix()
+
+
+def _validate_install_target(base: Path, target: Path) -> Path:
+    """Ensure an install target stays inside base and has no symlink ancestors."""
+    base_r = base.resolve()
+    candidate = target if target.is_absolute() else base_r / target
+    try:
+        rel = candidate.relative_to(base_r)
+    except ValueError as exc:
+        raise InstallError(f"install target escapes base {base_r}: {target}") from exc
+    if any(part in {"", ".."} for part in rel.parts):
+        raise InstallError(f"invalid install target relative path: {target}")
+    current = base_r
+    for index, part in enumerate(rel.parts):
+        current = current / part
+        if current.is_symlink():
+            raise InstallError(f"refusing symlinked install path: {current}")
+        if current.exists():
+            if index < len(rel.parts) - 1 and not current.is_dir():
+                raise InstallError(f"install path parent is not a directory: {current}")
+            if index == len(rel.parts) - 1 and current.is_dir():
+                raise InstallError(f"install target is an existing directory: {current}")
+    resolved = candidate.resolve(strict=False)
+    if resolved != base_r and base_r not in resolved.parents:
+        raise InstallError(f"install target escapes base after resolve: {target}")
+    return candidate
+
+
+def _resolve_manifest_entry(
+    base: Path, raw_path: object, *, allow_legacy_absolute: bool = True
+) -> Path:
+    base_r = base.resolve()
+    text = str(raw_path or "")
+    if not text or any(ord(ch) < 32 for ch in text):
+        raise InstallError("manifest entry has an invalid empty/control path")
+    raw = Path(text)
+    if raw.is_absolute():
+        if not allow_legacy_absolute:
+            raise InstallError(f"manifest path must be relative to base: {text}")
+        candidate = raw
+    else:
+        candidate = base_r / raw
+    try:
+        rel = candidate.relative_to(base_r)
+    except ValueError:
+        # Relative paths with '..' are lexical escapes too.
+        raise InstallError(
+            f"manifest path escapes install base {base_r}: {text}"
+        ) from None
+    if any(part == ".." for part in rel.parts):
+        raise InstallError(f"manifest path escapes install base {base_r}: {text}")
+    resolved = candidate.resolve(strict=False)
+    if resolved != base_r and base_r not in resolved.parents:
+        raise InstallError(f"manifest path escapes install base {base_r}: {text}")
+    return candidate
+
+
+def _read_manifest_raw(manifest_path: Path) -> dict[str, object] | None:
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return None
+    try:
+        st = manifest_path.stat()
+        if st.st_size > MAX_MANIFEST_BYTES:
+            return None
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
+        return None
     if not isinstance(raw, dict):
+        return None
+    return raw
+
+
+def _manifest_owned_paths(manifest_path: Path) -> set[Path]:
+    """Paths recorded by an existing install manifest that still match their hash.
+
+    Entries outside the install base, symlinks, missing/unreadable files and
+    oversized files are ignored (never trusted/hashed).
+    """
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return set()
+    base = manifest_path.parent.resolve()
+    raw = _read_manifest_raw(manifest_path)
+    if raw is None:
         return set()
     owned: set[Path] = set()
-    for entry in raw.get("files") or []:
+    entries = raw.get("files")
+    if not isinstance(entries, list):
+        return owned
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
-        path = Path(str(entry.get("path") or ""))
         expected = str(entry.get("sha256") or "")
-        if not path.is_file() or not expected:
+        if not expected:
+            continue
+        try:
+            path = _resolve_manifest_entry(base, entry.get("path"))
+        except InstallError:
+            continue
+        if path.is_symlink() or not path.is_file():
             continue
         try:
             actual = _sha256_file(path)
@@ -337,33 +440,210 @@ def _manifest_owned_paths(manifest_path: Path) -> set[Path]:
     return owned
 
 
-def _atomic_write_many(writes: list[tuple[Path, str]]) -> None:
-    """Stage every file first, then atomically replace targets."""
-    staged: list[tuple[Path, Path]] = []
+def _fsync_dir(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _backup_file(path: Path) -> Path:
+    fd, backup_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.bak.", suffix=".tmp"
+    )
+    os.close(fd)
+    backup = Path(backup_name)
+    shutil.copy2(path, backup)
+    return backup
+
+
+def _remove_empty_parents(path: Path, base: Path) -> None:
+    base_r = base.resolve()
+    parent = path.parent
+    while parent != base_r and base_r in parent.parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _ensure_parent_dirs(base: Path, target: Path, created: list[Path]) -> None:
+    """Create missing parents inside base and remember which ones we created."""
+    base_r = base.resolve()
+    if not base_r.exists():
+        base_r.mkdir(parents=True, exist_ok=True)
+        created.append(base_r)
+    rel = target.relative_to(base_r)
+    current = base_r
+    for part in rel.parts[:-1]:
+        current = current / part
+        if not current.exists():
+            current.mkdir()
+            created.append(current)
+
+
+def _cleanup_created_dirs(created: list[Path]) -> None:
+    for path in reversed(created):
+        with contextlib.suppress(OSError):
+            path.rmdir()
+
+
+def _restore_backup(backup: Path, target: Path) -> None:
+    """Restore a backup, falling back to copy if os.replace is the failing seam."""
     try:
-        for path, text in writes:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-            )
-            tmp = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
-                os.chmod(tmp, mode)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
-                raise
-            staged.append((tmp, path))
-        for tmp, path in staged:
-            os.replace(tmp, path)
+        os.replace(backup, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            shutil.copy2(backup, target)
+
+
+def _stage_file(target: Path, text: str) -> Path:
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        mode = (target.stat().st_mode & 0o777) if target.exists() else 0o644
+        os.chmod(tmp, mode)
     except BaseException:
-        for tmp, _path in staged:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _stage_targets(
+    base_r: Path, targets: list[tuple[Path, str]]
+) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    staged: list[tuple[Path, Path]] = []
+    created: list[Path] = []
+    try:
+        for target, text in targets:
+            _ensure_parent_dirs(base_r, target, created)
+            # Re-check after mkdir in case a concurrent actor changed a path.
+            _validate_install_target(base_r, target)
+            staged.append((_stage_file(target, text), target))
+    except BaseException:
+        for tmp, _target in staged:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
+        _cleanup_created_dirs(created)
         raise
+    return staged, created
+
+
+def _backup_existing(paths: list[Path], backups: dict[Path, Path]) -> None:
+    for path in paths:
+        if path.is_symlink():
+            raise InstallError(f"refusing symlinked install target: {path}")
+        if path.is_dir():
+            raise InstallError(f"install target is an existing directory: {path}")
+        if not path.is_file():
+            raise InstallError(f"install target is not a regular file: {path}")
+        backups[path] = _backup_file(path)
+
+
+def _rollback(
+    applied: list[Path],
+    stale: set[Path],
+    backups: dict[Path, Path],
+) -> None:
+    for path in applied:
+        backup = backups.get(path)
+        if backup is not None and backup.exists():
+            _restore_backup(backup, path)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink()
+    for stale_target in sorted(stale):
+        backup = backups.get(stale_target)
+        if not stale_target.exists() and backup is not None and backup.exists():
+            _restore_backup(backup, stale_target)
+
+
+def _apply_writes(
+    staged: list[tuple[Path, Path]],
+    stale: set[Path],
+    backups: dict[Path, Path],
+) -> list[Path]:
+    applied: list[Path] = []
+    removed_stale: list[Path] = []
+    try:
+        for tmp, target in staged:
+            os.replace(tmp, target)
+            applied.append(target)
+            _fsync_dir(target.parent)
+        for stale_target in sorted(stale):
+            if stale_target.exists():
+                stale_target.unlink()
+                removed_stale.append(stale_target)
+                _fsync_dir(stale_target.parent)
+    except BaseException:
+        _rollback(applied, stale, backups)
+        raise
+    return removed_stale
+
+
+def _prepare_stale(
+    base_r: Path, stale_paths: list[Path] | None, target_paths: set[Path]
+) -> set[Path]:
+    stale: set[Path] = set()
+    for raw_stale in stale_paths or []:
+        stale_target = _validate_install_target(base_r, raw_stale)
+        if stale_target.resolve(strict=False) in target_paths:
+            continue
+        if stale_target.is_symlink() or stale_target.is_dir():
+            continue
+        stale.add(stale_target)
+    return stale
+
+
+def _atomic_write_many(
+    writes: list[tuple[Path, str]],
+    *,
+    base: Path | None = None,
+    stale_paths: list[Path] | None = None,
+) -> None:
+    """Stage all files, back up existing targets, replace, and rollback on failure."""
+    base_r = (base or Path.cwd()).resolve()
+    targets = [
+        (_validate_install_target(base_r, target), text)
+        for target, text in writes
+    ]
+    target_paths = {resolve.resolve(strict=False) for resolve, _ in targets}
+    stale = _prepare_stale(base_r, stale_paths, target_paths)
+    staged, created_dirs = _stage_targets(base_r, targets)
+    backups: dict[Path, Path] = {}
+    removed_stale: list[Path] = []
+    completed = False
+    try:
+        try:
+            existing = [t for t, _ in targets if t.exists()] + list(stale)
+            _backup_existing(existing, backups)
+            removed_stale = _apply_writes(staged, stale, backups)
+        except BaseException:
+            _cleanup_created_dirs(created_dirs)
+            raise
+        completed = True
+    finally:
+        for tmp, _target in staged:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        for backup in backups.values():
+            with contextlib.suppress(OSError):
+                backup.unlink(missing_ok=True)
+        if completed:
+            for stale_target in removed_stale:
+                _remove_empty_parents(stale_target, base_r)
+        else:
+            _cleanup_created_dirs(created_dirs)
 
 
 def _base_dir(scope: str, target: str | Path | None) -> Path:
@@ -394,30 +674,39 @@ def install(
         )
     base = _base_dir(scope, target)
     rel = Path(spec.instructions[scope])
-    dest = base / rel
-    manifest_path = base / MANIFEST_NAME
+    if rel.is_absolute() or ".." in rel.parts:
+        raise InstallError(f"invalid instructions path for harness {spec.name!r}: {rel}")
+    dest = _validate_install_target(base, base / rel)
+    manifest_path = _validate_install_target(base, base / MANIFEST_NAME)
     owned_paths = _manifest_owned_paths(manifest_path)
     content = instructions_markdown(spec, inline_roles=inline_roles)
     if dest.exists() and not force:
+        if not dest.is_file():
+            raise InstallError(f"install target is not a regular file: {dest}")
         existing = dest.read_text(encoding="utf-8", errors="replace")
         if GENERATED_MARKER not in existing:
             raise InstallError(
                 f"refusing to overwrite user file {dest}; pass --force to replace it"
             )
 
-    files: list[InstalledFile] = [
+    files_abs: list[InstalledFile] = [
         InstalledFile(path=str(dest), sha256=_sha256_text(content))
     ]
     writes: list[tuple[Path, str]] = [(dest, content)]
     skills: list[str] = []
+    skill_paths: list[Path] = []
     if with_skills:
         # 2026-11 实测约定：有约定目录的 harness 直写（Hermes ~/.hermes/skills、
         # Pi ~/.pi/agent/skills、OpenCode/通用 ~/.agents/skills），其余保持
         # .bacmap/skills 便携副本——doctor 按 manifest 记录的实际路径校验。
         skills_rel = Path(spec.skills.get(scope) or SKILLS_REL)
+        if skills_rel.is_absolute() or ".." in skills_rel.parts:
+            raise InstallError(f"invalid skills path for harness {spec.name!r}: {skills_rel}")
         for role in roledef.list_roles():
-            skill_path = base / skills_rel / role / "SKILL.md"
+            skill_path = _validate_install_target(base, base / skills_rel / role / "SKILL.md")
             if skill_path.exists() and not force:
+                if not skill_path.is_file():
+                    raise InstallError(f"install target is not a regular file: {skill_path}")
                 existing = skill_path.read_text(encoding="utf-8", errors="replace")
                 owned = skill_path.resolve() in owned_paths or GENERATED_MARKER in existing
                 if not owned:
@@ -427,8 +716,20 @@ def install(
                     )
             text = export_skill(role)
             writes.append((skill_path, text))
-            files.append(InstalledFile(path=str(skill_path), sha256=_sha256_text(text)))
+            skill_paths.append(skill_path)
+            files_abs.append(
+                InstalledFile(path=str(skill_path), sha256=_sha256_text(text))
+            )
             skills.append(str(skill_path))
+
+    new_target_resolved = {path.resolve(strict=False) for path, _ in writes}
+    # Delete old manifest-owned files that are no longer generated (only if
+    # unmodified since they were installed; modified user files are preserved).
+    stale_paths = sorted(
+        path
+        for path in owned_paths
+        if path not in new_target_resolved and path != manifest_path.resolve()
+    )
 
     result = InstallResult(
         harness=spec.name,
@@ -439,29 +740,58 @@ def install(
         manifest=str(manifest_path),
         skills=skills,
         inline_roles=list(inline_roles or []),
-        files=files,
+        files=files_abs,
     )
+    manifest_payload = result.model_dump(mode="json", by_alias=True)
+    manifest_payload["base"] = "."
+    manifest_payload["manifest"] = MANIFEST_NAME
+    manifest_payload["instructions"] = _relative_to_base(base, dest)
+    manifest_payload["skills"] = [_relative_to_base(base, p) for p in skill_paths]
+    # Build files list directly from the relative target paths.
+    rel_writes = [
+        (path, entry.sha256) for (path, _text), entry in zip(writes, files_abs, strict=True)
+    ]
+    manifest_payload["files"] = [
+        {"path": _relative_to_base(base, path), "sha256": digest}
+        for path, digest in rel_writes
+    ]
     manifest = json.dumps(
-        result.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
+        manifest_payload, ensure_ascii=False, indent=2
     )
     writes.append((manifest_path, manifest + "\n"))
-    _atomic_write_many(writes)
+    _atomic_write_many(writes, base=base, stale_paths=stale_paths)
     return result
 
 
 def _verify_installed_instructions(
     raw: dict[str, object],
     spec: HarnessSpec,
+    base: Path,
     errors: list[str],
     warnings: list[str],
 ) -> None:
-    instructions_path = Path(str(raw.get("instructions") or ""))
+    raw_instructions = str(raw.get("instructions") or "")
+    if not raw_instructions:
+        errors.append("manifest missing instructions path")
+        return
+    try:
+        instructions_path = _resolve_manifest_entry(base, raw_instructions)
+    except InstallError as exc:
+        errors.append(f"instructions path escapes install base: {exc}")
+        return
+    if instructions_path.is_symlink():
+        errors.append(f"symlinked instructions file rejected: {instructions_path}")
+        return
     if not instructions_path.is_file():
         return
     inline = raw.get("inline_roles") or []
     inline_roles = [str(role) for role in inline] if isinstance(inline, list) else []
     try:
         expected_text = instructions_markdown(spec, inline_roles=inline_roles)
+        st = instructions_path.stat()
+        if st.st_size > MAX_HASH_BYTES:
+            errors.append(f"instructions file too large to verify: {instructions_path}")
+            return
         actual_text = instructions_path.read_text(encoding="utf-8")
     except (InstallError, OSError, ValueError) as exc:
         errors.append(f"cannot verify instructions file {instructions_path}: {exc}")
@@ -472,27 +802,143 @@ def _verify_installed_instructions(
         )
 
 
+def _scan_stale_generated_skills(
+    base: Path,
+    spec: HarnessSpec,
+    scope: str,
+    expected_files: set[Path],
+    errors: list[str],
+) -> None:
+    """Detect generated SKILL.md files under convention roots absent from manifest."""
+    roots: set[Path] = set()
+    try:
+        if scope in spec.instructions:
+            skills_rel = Path(spec.skills.get(scope) or SKILLS_REL)
+            if not skills_rel.is_absolute() and ".." not in skills_rel.parts:
+                roots.add((base / skills_rel).resolve())
+    except (KeyError, ValueError):
+        pass
+    roots.add((base / SKILLS_REL).resolve())
+    current_roles = set(roledef.list_roles())
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            candidates = list(root.glob("*/SKILL.md"))
+        except OSError:
+            continue
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved in expected_files:
+                continue
+            if base.resolve() not in resolved.parents:
+                continue
+            role = candidate.parent.name
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if role in current_roles and text == roledef.skill_markdown(role):
+                errors.append(
+                    f"stale generated skill file not owned by manifest: {candidate}"
+                )
+            elif role not in current_roles and root == (base / SKILLS_REL).resolve():
+                # Portable copy is bacmap-owned; detect removed-role leftovers.
+                meta, _body = roledef._split_skill_frontmatter(text)
+                if meta.get("name") == role and "version" in meta:
+                    errors.append(
+                        f"stale skill file for unknown role {role!r}: {candidate}"
+                    )
+
+
+def _verify_manifest_files(
+    base: Path, entries: object, errors: list[str]
+) -> set[Path]:
+    expected_files: set[Path] = set()
+    if not isinstance(entries, list):
+        errors.append("manifest files must be a list")
+        return expected_files
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        expected = str(entry.get("sha256") or "")
+        try:
+            path = _resolve_manifest_entry(base, entry.get("path"))
+        except InstallError as exc:
+            errors.append(str(exc))
+            continue
+        expected_files.add(path.resolve(strict=False))
+        if path.is_symlink():
+            errors.append(f"symlinked file rejected: {path}")
+            continue
+        if not path.is_file():
+            errors.append(f"missing file: {path}")
+            continue
+        try:
+            actual = _sha256_file(path)
+        except OSError as exc:
+            errors.append(f"cannot verify file {path}: {exc}")
+            continue
+        if expected and actual != expected:
+            errors.append(f"modified file: {path}")
+    return expected_files
+
+
+def _verify_manifest_skills(
+    base: Path, raw_skills: object, errors: list[str], warnings: list[str]
+) -> None:
+    if not isinstance(raw_skills, list):
+        errors.append("manifest skills must be a list")
+        return
+    current_roles = set(roledef.list_roles())
+    for skill_entry in raw_skills:
+        try:
+            skill_path = _resolve_manifest_entry(base, skill_entry)
+        except InstallError as exc:
+            errors.append(f"skill path escapes install base: {exc}")
+            continue
+        role = skill_path.parent.name
+        if role not in current_roles:
+            errors.append(
+                f"stale skill recorded for unknown role {role!r}: {skill_path}"
+            )
+            continue
+        if not skill_path.is_file() or skill_path.is_symlink():
+            continue
+        try:
+            if skill_path.stat().st_size <= MAX_HASH_BYTES:
+                actual_text = skill_path.read_text(encoding="utf-8")
+                if actual_text != roledef.skill_markdown(role):
+                    warnings.append(
+                        f"skill differs from current bacmap content: {skill_path}"
+                    )
+        except OSError:
+            continue
+
+
 def doctor(target: str | Path | None = None) -> DoctorResult:
     """Verify an installed adapter against the current bacmap content (drift check)."""
     base = Path(target).expanduser().resolve() if target is not None else Path.cwd().resolve()
     manifest_path = base / MANIFEST_NAME
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or manifest_path.is_symlink():
         return DoctorResult(
             ok=False,
             base=str(base),
             manifest=str(manifest_path),
             errors=[f"no install manifest at {manifest_path}"],
         )
-    try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    raw = _read_manifest_raw(manifest_path)
+    if raw is None:
         return DoctorResult(
             ok=False,
             base=str(base),
             manifest=str(manifest_path),
-            errors=[f"invalid install manifest: {exc}"],
+            errors=["invalid install manifest"],
         )
-    if not isinstance(raw, dict) or raw.get("schema") != MANIFEST_SCHEMA:
+    if raw.get("schema") != MANIFEST_SCHEMA:
         return DoctorResult(
             ok=False,
             base=str(base),
@@ -504,17 +950,8 @@ def doctor(target: str | Path | None = None) -> DoctorResult:
     warnings: list[str] = []
     harness = str(raw.get("harness") or "")
     installed_version = str(raw.get("bacmap_version") or "")
-    for entry in raw.get("files") or []:
-        if not isinstance(entry, dict):
-            continue
-        path = Path(str(entry.get("path") or ""))
-        expected = str(entry.get("sha256") or "")
-        if not path.is_file():
-            errors.append(f"missing file: {path}")
-            continue
-        actual = _sha256_file(path)
-        if expected and actual != expected:
-            errors.append(f"modified file: {path}")
+    expected_files = _verify_manifest_files(base, raw.get("files"), errors)
+    _verify_manifest_skills(base, raw.get("skills"), errors, warnings)
     if installed_version != __version__:
         warnings.append(
             f"installed by bacmap {installed_version or '?'}; current {__version__}; "
@@ -526,7 +963,9 @@ def doctor(target: str | Path | None = None) -> DoctorResult:
         except InstallError:
             errors.append(f"unknown harness in manifest: {harness}")
         else:
-            _verify_installed_instructions(raw, spec, errors, warnings)
+            _verify_installed_instructions(raw, spec, base, errors, warnings)
+            scope = str(raw.get("scope") or "project")
+            _scan_stale_generated_skills(base, spec, scope, expected_files, errors)
     return DoctorResult(
         ok=not errors,
         base=str(base),

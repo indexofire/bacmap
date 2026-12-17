@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -21,12 +22,12 @@ def run_ls(args: argparse.Namespace) -> None:
     with _service(args.home) as svc:
         rows = svc.list()
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
     for r in rows:
         lineage = r["lineage_id"] or "-"
         passage = "-" if r["passage"] is None else r["passage"]
-        print(f"{r['isolate_id']:<28} lineage={lineage:<20} passage={passage}")
+        safe_print(f"{r['isolate_id']:<28} lineage={lineage:<20} passage={passage}")
 
 
 def run_show(args: argparse.Namespace) -> None:
@@ -37,11 +38,11 @@ def run_show(args: argparse.Namespace) -> None:
             T(f"isolate not found: {args.isolate_id}", f"isolate 不存在：{args.isolate_id}")
         )
     if args.json:
-        print(json.dumps(row, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(row, ensure_ascii=False, indent=2))
         return
-    print(f"isolate : {row['isolate_id']}")
-    print(f"lineage : {row['lineage_id'] or '-'}")
-    print(f"passage : {'-' if row['passage'] is None else row['passage']}")
+    safe_print(f"isolate : {row['isolate_id']}")
+    safe_print(f"lineage : {row['lineage_id'] or '-'}")
+    safe_print(f"passage : {'-' if row['passage'] is None else row['passage']}")
 
 
 def run_delete(args: argparse.Namespace) -> None:
@@ -56,9 +57,9 @@ def run_delete(args: argparse.Namespace) -> None:
             T(f"isolate not found: {args.isolate_id}", f"isolate 不存在：{args.isolate_id}")
         )
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    print(
+    safe_print(
         T(
             f"deleted isolate {args.isolate_id}",
             f"已删除菌株 {args.isolate_id}",

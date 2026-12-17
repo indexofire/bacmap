@@ -4,6 +4,7 @@
  * 侧栏底部「设置」按钮打开；Esc / 点遮罩关闭。
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import ConfirmDialog from './ConfirmDialog.vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
 import { useTheme } from '../composables/useTheme'
@@ -24,6 +25,8 @@ const panel = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const installError = ref('')
+const themeToDelete = ref<ThemeInfo | null>(null)
+const deletingTheme = ref(false)
 const density = ref<Density>(readDensity())
 
 const THEME_ICONS: Record<string, string> = {
@@ -75,15 +78,24 @@ async function onFile(event: Event) {
   }
 }
 
-async function removeTheme(theme: ThemeInfo) {
-  if (!window.confirm(`删除第三方主题「${theme.name}」？`)) return
+function removeTheme(theme: ThemeInfo) {
+  themeToDelete.value = theme
+}
+
+async function confirmRemoveTheme() {
+  const theme = themeToDelete.value
+  if (!theme || deletingTheme.value) return
+  deletingTheme.value = true
   try {
     await api.deleteTheme(theme.id)
     if (resolvedTheme.value === theme.id) setTheme('dark')
     await refreshThemes()
     toast.ok(`已删除主题：${theme.name}`)
+    themeToDelete.value = null
   } catch (error) {
     toast.err(error instanceof Error ? error.message : '主题删除失败')
+  } finally {
+    deletingTheme.value = false
   }
 }
 </script>
@@ -212,6 +224,16 @@ async function removeTheme(theme: ThemeInfo) {
       </div>
     </template>
   </Teleport>
+  <ConfirmDialog
+    :open="!!themeToDelete"
+    :title="`删除第三方主题「${themeToDelete?.name || ''}」？`"
+    message="删除后该主题将从控制台移除并刷新主题列表。"
+    confirm-label="删除主题"
+    danger
+    :busy="deletingTheme"
+    @confirm="confirmRemoveTheme"
+    @cancel="themeToDelete = null"
+  />
 </template>
 
 <style scoped>

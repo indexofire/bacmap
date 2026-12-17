@@ -43,11 +43,19 @@ def test_local_trusted_profile_exposes_every_gaxis_tool(
 ) -> None:
     monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
     names = _chart_tools(DataClass.D4)
-    assert len(names) == 12
-    assert "bacmap_chart_render_chart_from_data" in names
-    assert "bacmap_chart_list_figure_recipes" in names
-    assert "bacmap_chart_render_figure_recipe" in names
-    # 写文件的 AMR 导出工具不再直接注册进 MCP（仅内置对话受控工具面保留）
+    # Side-effecting / sandbox-executing / network gaxis tools are never exposed.
+    assert names == {
+        "bacmap_chart_describe_data_schema",
+        "bacmap_chart_search_chart_assets",
+        "bacmap_chart_get_chart_manifest",
+        "bacmap_chart_list_figure_recipes",
+        "bacmap_chart_plan_chart_from_brief",
+        "bacmap_chart_health",
+    }
+    assert "bacmap_chart_render_chart_from_data" not in names
+    assert "bacmap_chart_render_figure_recipe" not in names
+    assert "bacmap_chart_ingest_paper" not in names
+    assert "bacmap_chart_reproduce_chart_code" not in names
     assert "bacmap_chart_amr_summary" not in names
 
 

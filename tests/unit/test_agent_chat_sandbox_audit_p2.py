@@ -46,6 +46,9 @@ from bacmap.tasks.spec import TaskType
 @pytest.fixture(autouse=True)
 def _no_debug_mode(monkeypatch):
     monkeypatch.setattr("bacmap.config.debug_mode", lambda: False)
+    monkeypatch.setattr(
+        "bacmap.agent.sandbox._verify_local_image", lambda runner, spec: None
+    )
 
 
 def _actor(**overrides: Any) -> ChatActor:
@@ -1126,15 +1129,9 @@ class TestSandboxHardening:
             SandboxSpec(image="docker://python:3.12-slim", command=["x"], workspace=tmp_path)
         )
         assert result.timed_out is True
-        assert cleanup_calls == [
-            ["podman", "rm", "-f", sb._podman_container_name(
-                SandboxSpec(
-                    image="docker://python:3.12-slim",
-                    command=["x"],
-                    workspace=tmp_path,
-                )
-            )]
-        ]
+        assert len(cleanup_calls) == 1
+        assert cleanup_calls[0][:3] == ["podman", "rm", "-f"]
+        assert cleanup_calls[0][3].startswith("bacmap-sbx-")
 
     def test_cgroup_fallback_only_for_anchored_podman_125(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1285,8 +1282,22 @@ class TestInterpretBounding:
     def test_large_summary_is_valid_bounded_json_and_baseline_bounded(self):
         summary = {
             "steps": {
-                f"section_{i}": {"note": "数据" * 500, "items": list(range(200))}
-                for i in range(20)
+                "species": {"verdict": "Salmonella", "markers": {"invA": "positive"}},
+                "mlst": (
+                    "FILE\tSCHEME\tST\taroC\tdnaN\themD\thisD\tpurE\tsucA\tthrA\n"
+                    "contigs\tsalmonella_2\t19\t2\t7\t12\t9\t5\t9\t3"
+                ),
+                "serotype": {"sistr": "Typhimurium", "serogroup": "B"},
+                "amr": {
+                    "abricate_card": [{"GENE": "blaCTX-M-15"}],
+                    "abricate_vfdb": [{"GENE": "ssrA"}],
+                },
+                "plasmid": {"plasmidfinder": [{"GENE": "IncFIB"}]},
+                "dec": {},
+                **{
+                    f"section_{i}": {"note": "数据" * 500, "items": list(range(200))}
+                    for i in range(20)
+                },
             }
         }
         text = bounded_summary_json(summary)

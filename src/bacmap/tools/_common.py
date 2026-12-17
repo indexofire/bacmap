@@ -72,32 +72,21 @@ def _run_project_script(script_name: str, args: list[str], timeout: int = 3600) 
 
 
 def _ensure_biopython() -> bool:
-    """Return True if Biopython can be imported; try lazy install once."""
+    """Return True if Biopython can be imported; never installs at runtime."""
     global _BIOPYTHON_AVAILABLE
     if _BIOPYTHON_AVAILABLE is not None:
         return _BIOPYTHON_AVAILABLE
     try:
-        import Bio
-
-        _BIOPYTHON_AVAILABLE = True
-        return True
-    except ImportError:
-        pass
-    try:
-        subprocess.run(
-            [PIXI_PYTHON, "-m", "pip", "install", "biopython"],
-            check=True,
-            capture_output=True,
-            timeout=120,
-        )
         import Bio  # noqa: F401
-
-        _BIOPYTHON_AVAILABLE = True
-        return True
-    except Exception as e:
-        logger.warning("Biopython not available and lazy install failed: %s", e)
-    _BIOPYTHON_AVAILABLE = False
-    return False
+    except ImportError:
+        logger.error(
+            "Biopython is not installed in this environment; "
+            "install project dependencies with `pixi install` instead of runtime pip"
+        )
+        _BIOPYTHON_AVAILABLE = False
+        return False
+    _BIOPYTHON_AVAILABLE = True
+    return True
 
 
 def _which_or_error(cmd: str) -> str | None:

@@ -1,136 +1,295 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import SpeciesName from '../components/SpeciesName.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
-import type { IsolateRow, SampleRow, SpecimenRow } from '../types'
+import type { IsolateRow, Page, SampleRow, SpecimenRow } from '../types'
+import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
+const resultsGuard = useLatestRequest()
+const identityGuard = useLatestRequest()
 
-const query = ref(String(route.query.q ?? ''))
-const serotype = ref(String(route.query.serotype ?? ''))
-const mlst = ref(String(route.query.mlst_st ?? ''))
-const gene = ref(String(route.query.amr_gene ?? ''))
+function normalizeLimit(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 25
+}
+
+const query = ref(firstQuery(route.query.q))
+const serotype = ref(firstQuery(route.query.serotype))
+const mlst = ref(firstQuery(route.query.mlst_st))
+const gene = ref(firstQuery(route.query.amr_gene))
 const results = ref<SampleRow[]>([])
 const specimens = ref<SpecimenRow[]>([])
 const isolates = ref<IsolateRow[]>([])
-const offset = ref(0)
-const limit = ref(25)
+const offset = ref(intQuery(route.query.offset, 0, 0))
+const limit = ref(normalizeLimit(intQuery(route.query.limit, 25, 1)))
 const totalResults = ref(0)
-const specimenOffset = ref(0)
-const specimenLimit = ref(25)
+const specimenOffset = ref(intQuery(route.query.specimen_offset, 0, 0))
+const specimenLimit = ref(normalizeLimit(intQuery(route.query.specimen_limit, 25, 1)))
 const specimenTotal = ref(0)
-const isolateOffset = ref(0)
-const isolateLimit = ref(25)
+const isolateOffset = ref(intQuery(route.query.isolate_offset, 0, 0))
+const isolateLimit = ref(normalizeLimit(intQuery(route.query.isolate_limit, 25, 1)))
 const isolateTotal = ref(0)
 const loading = ref(false)
 const searched = ref(false)
 const error = ref('')
+let searchToken = 0
 
 const total = computed(
   () => totalResults.value + specimenTotal.value + isolateTotal.value,
 )
 
-async function loadIdentity() {
-  const page = await api.searchIdentityPage({
-    q: query.value.trim(),
-    specimen_offset: specimenOffset.value,
-    specimen_limit: specimenLimit.value,
-    isolate_offset: isolateOffset.value,
-    isolate_limit: isolateLimit.value,
-  })
-  specimens.value = page.specimens
-  isolates.value = page.isolates
-  specimenTotal.value = page.specimen_total
-  isolateTotal.value = page.isolate_total
+interface ResultsParams {
+  q: string
+  serotype: string
+  mlst_st: string
+  amr_gene: string
+  offset: number
+  limit: number
 }
 
-async function loadResults() {
-  const page = await api.searchPage({
+interface IdentityParams {
+  q: string
+  specimen_offset: number
+  specimen_limit: number
+  isolate_offset: number
+  isolate_limit: number
+}
+
+function hasFilters(): boolean {
+  return Boolean(
+    query.value.trim() || serotype.value.trim() || mlst.value.trim() || gene.value.trim(),
+  )
+}
+
+function resultsParams(): ResultsParams {
+  return {
     q: query.value.trim(),
     serotype: serotype.value.trim(),
     mlst_st: mlst.value.trim(),
     amr_gene: gene.value.trim(),
     offset: offset.value,
     limit: limit.value,
-  })
-  results.value = page.items
-  totalResults.value = page.total
-}
-
-function changeSpecimenPage(value: number) {
-  specimenOffset.value = value
-  void loadIdentity().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-function changeSpecimenLimit(value: number) {
-  specimenLimit.value = value
-  specimenOffset.value = 0
-  void loadIdentity().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-function changeIsolatePage(value: number) {
-  isolateOffset.value = value
-  void loadIdentity().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-function changeIsolateLimit(value: number) {
-  isolateLimit.value = value
-  isolateOffset.value = 0
-  void loadIdentity().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-function changePage(value: number) {
-  offset.value = value
-  void loadResults().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-function changeLimit(value: number) {
-  limit.value = value
-  offset.value = 0
-  void loadResults().catch((err) => {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  })
-}
-
-async function runSearch() {
-  loading.value = true
-  error.value = ''
-  searched.value = true
-  try {
-    offset.value = 0
-    specimenOffset.value = 0
-    isolateOffset.value = 0
-    await Promise.all([loadResults(), loadIdentity()])
-    const next: Record<string, string> = {}
-    if (query.value.trim()) next.q = query.value.trim()
-    if (serotype.value.trim()) next.serotype = serotype.value.trim()
-    if (mlst.value.trim()) next.mlst_st = mlst.value.trim()
-    if (gene.value.trim()) next.amr_gene = gene.value.trim()
-    router.replace({ query: next })
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '检索失败'
-  } finally {
-    loading.value = false
   }
 }
 
+function identityParams(): IdentityParams {
+  return {
+    q: query.value.trim(),
+    specimen_offset: specimenOffset.value,
+    specimen_limit: specimenLimit.value,
+    isolate_offset: isolateOffset.value,
+    isolate_limit: isolateLimit.value,
+  }
+}
+
+function buildQueryFromState(): Record<string, string> {
+  const next: Record<string, string> = {}
+  if (query.value.trim()) next.q = query.value.trim()
+  if (serotype.value.trim()) next.serotype = serotype.value.trim()
+  if (mlst.value.trim()) next.mlst_st = mlst.value.trim()
+  if (gene.value.trim()) next.amr_gene = gene.value.trim()
+  if (offset.value > 0) next.offset = String(offset.value)
+  if (limit.value !== 25) next.limit = String(limit.value)
+  if (specimenOffset.value > 0) next.specimen_offset = String(specimenOffset.value)
+  if (specimenLimit.value !== 25) next.specimen_limit = String(specimenLimit.value)
+  if (isolateOffset.value > 0) next.isolate_offset = String(isolateOffset.value)
+  if (isolateLimit.value !== 25) next.isolate_limit = String(isolateLimit.value)
+  return next
+}
+
+function stateFromRoute() {
+  return {
+    query: firstQuery(route.query.q),
+    serotype: firstQuery(route.query.serotype),
+    mlst: firstQuery(route.query.mlst_st),
+    gene: firstQuery(route.query.amr_gene),
+    offset: intQuery(route.query.offset, 0, 0),
+    limit: normalizeLimit(intQuery(route.query.limit, 25, 1)),
+    specimenOffset: intQuery(route.query.specimen_offset, 0, 0),
+    specimenLimit: normalizeLimit(intQuery(route.query.specimen_limit, 25, 1)),
+    isolateOffset: intQuery(route.query.isolate_offset, 0, 0),
+    isolateLimit: normalizeLimit(intQuery(route.query.isolate_limit, 25, 1)),
+  }
+}
+
+function stateMatchesRoute(): boolean {
+  const current = stateFromRoute()
+  return (
+    current.query === query.value &&
+    current.serotype === serotype.value &&
+    current.mlst === mlst.value &&
+    current.gene === gene.value &&
+    current.offset === offset.value &&
+    current.limit === limit.value &&
+    current.specimenOffset === specimenOffset.value &&
+    current.specimenLimit === specimenLimit.value &&
+    current.isolateOffset === isolateOffset.value &&
+    current.isolateLimit === isolateLimit.value
+  )
+}
+
+function applyRoute() {
+  const current = stateFromRoute()
+  query.value = current.query
+  serotype.value = current.serotype
+  mlst.value = current.mlst
+  gene.value = current.gene
+  offset.value = current.offset
+  limit.value = current.limit
+  specimenOffset.value = current.specimenOffset
+  specimenLimit.value = current.specimenLimit
+  isolateOffset.value = current.isolateOffset
+  isolateLimit.value = current.isolateLimit
+}
+
+function writeRoute() {
+  const next = buildQueryFromState()
+  const current: Record<string, string> = {}
+  for (const key of Object.keys(next)) {
+    const value = firstQuery(route.query[key], '')
+    if (value !== '') current[key] = value
+  }
+  if (sameStringRecord(next, current)) return
+  void router.replace({ query: next })
+}
+
+async function fetchResults(params: ResultsParams): Promise<void> {
+  const token = resultsGuard.next()
+  try {
+    const page: Page<SampleRow> = await api.searchPage(params)
+    if (!resultsGuard.isCurrent(token)) return
+    results.value = page.items
+    totalResults.value = page.total
+    if (params.offset >= page.total && page.total > 0) {
+      offset.value = Math.max(0, Math.floor((page.total - 1) / params.limit) * params.limit)
+      writeRoute()
+      await fetchResults({ ...params, offset: offset.value })
+      return
+    }
+  } catch (err) {
+    if (!resultsGuard.isCurrent(token)) return
+    error.value = err instanceof Error ? err.message : '检索失败'
+  }
+}
+
+async function fetchIdentity(params: IdentityParams): Promise<void> {
+  const token = identityGuard.next()
+  try {
+    const page = await api.searchIdentityPage(params)
+    if (!identityGuard.isCurrent(token)) return
+    specimens.value = page.specimens
+    isolates.value = page.isolates
+    specimenTotal.value = page.specimen_total
+    isolateTotal.value = page.isolate_total
+  } catch (err) {
+    if (!identityGuard.isCurrent(token)) return
+    error.value = err instanceof Error ? err.message : '检索失败'
+  }
+}
+
+async function loadCurrent(showLoading = false): Promise<void> {
+  if (!hasFilters()) {
+    resultsGuard.invalidate()
+    identityGuard.invalidate()
+    results.value = []
+    specimens.value = []
+    isolates.value = []
+    totalResults.value = 0
+    specimenTotal.value = 0
+    isolateTotal.value = 0
+    searched.value = false
+    loading.value = false
+    error.value = ''
+    return
+  }
+  const token = ++searchToken
+  searched.value = true
+  error.value = ''
+  if (showLoading) loading.value = true
+  await Promise.allSettled([
+    fetchResults(resultsParams()),
+    fetchIdentity(identityParams()),
+  ])
+  if (token === searchToken) loading.value = false
+}
+
+async function runSearch() {
+  offset.value = 0
+  specimenOffset.value = 0
+  isolateOffset.value = 0
+  loading.value = true
+  searched.value = true
+  error.value = ''
+  writeRoute()
+  await loadCurrent(true)
+}
+
+function changeSpecimenPage(value: number) {
+  error.value = ''
+  specimenOffset.value = value
+  writeRoute()
+  void fetchIdentity(identityParams())
+}
+
+function changeSpecimenLimit(value: number) {
+  error.value = ''
+  specimenLimit.value = normalizeLimit(value)
+  specimenOffset.value = 0
+  writeRoute()
+  void fetchIdentity(identityParams())
+}
+
+function changeIsolatePage(value: number) {
+  error.value = ''
+  isolateOffset.value = value
+  writeRoute()
+  void fetchIdentity(identityParams())
+}
+
+function changeIsolateLimit(value: number) {
+  error.value = ''
+  isolateLimit.value = normalizeLimit(value)
+  isolateOffset.value = 0
+  writeRoute()
+  void fetchIdentity(identityParams())
+}
+
+function changePage(value: number) {
+  error.value = ''
+  offset.value = value
+  writeRoute()
+  void fetchResults(resultsParams())
+}
+
+function changeLimit(value: number) {
+  error.value = ''
+  limit.value = normalizeLimit(value)
+  offset.value = 0
+  writeRoute()
+  void fetchResults(resultsParams())
+}
+
+watch(
+  () => route.query,
+  () => {
+    if (stateMatchesRoute()) return
+    applyRoute()
+    if (!hasFilters()) {
+      void loadCurrent(false)
+    } else {
+      void loadCurrent(true)
+    }
+  },
+)
+
 onMounted(() => {
-  if (query.value || serotype.value || mlst.value || gene.value) void runSearch()
+  if (hasFilters()) void loadCurrent(true)
 })
 
 function displayOrDash(value: string): string {
@@ -138,6 +297,9 @@ function displayOrDash(value: string): string {
 }
 
 function reset() {
+  resultsGuard.invalidate()
+  identityGuard.invalidate()
+  searchToken += 1
   query.value = ''
   serotype.value = ''
   mlst.value = ''
@@ -146,14 +308,18 @@ function reset() {
   specimens.value = []
   isolates.value = []
   offset.value = 0
+  limit.value = 25
   totalResults.value = 0
   specimenOffset.value = 0
+  specimenLimit.value = 25
   specimenTotal.value = 0
   isolateOffset.value = 0
+  isolateLimit.value = 25
   isolateTotal.value = 0
   searched.value = false
+  loading.value = false
   error.value = ''
-  void router.replace({ query: {} })
+  writeRoute()
 }
 </script>
 

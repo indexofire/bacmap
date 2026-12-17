@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +28,11 @@ from bacmap.research.hotspot_report import (
 from bacmap.research.models import ClaimExport
 from bacmap.research.reference_format import format_vancouver
 from bacmap.research.service import ResearchObjectService
-from bacmap.research.store import ResearchObjectStore
+from bacmap.research.store import ResearchObjectStore, research_transaction
+
+
+def _inline(value: Any) -> str:
+    return " ".join(str(value or "").splitlines()).strip()
 
 
 def _cell(value: Any, limit: int = 200) -> str:
@@ -60,7 +65,7 @@ def render_claim_evidence(
 ) -> str:
     claim = context["claim"]
     lines = [
-        f"# Claim 证据导出：{claim.get('wording', '')}",
+        f"# Claim 证据导出：{_inline(claim.get('wording', ''))}",
         "",
         "> 本文件是 Claim 的证据快照，用于归档/审阅；不改变 Claim 状态，也不替代人工审核。",
         "",
@@ -87,6 +92,19 @@ def render_claim_evidence(
         ),
         "",
     ]
+    missing_evidence = list(context.get("missing_evidence") or [])
+    if missing_evidence:
+        lines.extend(
+            [
+                "## 1b. 缺失证据",
+                "",
+                *[
+                    f"- {markdown_cell(item, limit=400)}"
+                    for item in missing_evidence
+                ],
+                "",
+            ]
+        )
 
     report = context.get("report")
     if report:
@@ -116,7 +134,7 @@ def render_claim_evidence(
         enrichment = (summary.get("genes") or {}).get("enrichment", [])
         lines.append(
             render_enrichment_table(
-                enrichment, limit=10, ci_formatter=_ci_text, cell_limit=200
+                enrichment, ci_formatter=_ci_text, cell_limit=200
             )
         )
         lines.append("")
@@ -157,7 +175,7 @@ def render_claim_evidence(
                         row.get("q_value"),
                         row.get("n", 0),
                     ]
-                    for row in result.get("rows", [])[:50]
+                    for row in result.get("rows", [])
                 ],
             )
         )
@@ -228,14 +246,26 @@ def render_claim_evidence(
         )
     )
 
+    evidence_json = json.dumps(
+        claim.get("evidence") or {}, ensure_ascii=False, indent=2
+    )
+    longest_backticks = 0
+    current = 0
+    for char in evidence_json:
+        if char == "`":
+            current += 1
+            longest_backticks = max(longest_backticks, current)
+        else:
+            current = 0
+    fence = "`" * max(3, longest_backticks + 1)
     lines.extend(
         [
             "",
             "## 7. 原始证据",
             "",
-            "```json",
-            json.dumps(claim.get("evidence") or {}, ensure_ascii=False, indent=2),
-            "```",
+            f"{fence}json",
+            evidence_json,
+            fence,
             "",
             "## 8. 边界",
             "",
@@ -270,20 +300,34 @@ def export_claim_evidence(
     export_id = f"claim-export-{uuid.uuid4().hex[:12]}"
     path = _export_dir(home, claim_id) / f"{export_id}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    with contextlib.suppress(OSError):
-        path.chmod(0o600)
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    with ResearchObjectStore(home) as store:
-        export = store.add_claim_export(export_id, claim_id, sha256, str(path), actor)
-        store._ledger(
-            "claim",
-            claim_id,
-            "claim.exported",
-            actor,
-            {"export_id": export_id, "sha256": sha256},
-        )
+    replaced = False
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            tmp_path.chmod(0o600)
+        with research_transaction(home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(home, conn=conn) as store:
+                os.replace(tmp_path, path)
+                replaced = True
+                export = store.add_claim_export(
+                    export_id, claim_id, sha256, str(path), actor
+                )
+                store._ledger(
+                    "claim",
+                    claim_id,
+                    "claim.exported",
+                    actor,
+                    {"export_id": export_id, "sha256": sha256},
+                )
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        if replaced:
+            path.unlink(missing_ok=True)
+        raise
     payload = export.model_dump(mode="json")
+    payload["missing_evidence"] = list(context.get("missing_evidence") or [])
     if out_path:
         target = Path(out_path).expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -295,9 +339,16 @@ def export_claim_evidence(
 def list_claim_exports(
     home: Path | str, claim_id: str, *, limit: int = 20
 ) -> list[dict[str, Any]]:
+    from bacmap.research.claims import claim_max_data_class
+
     with ResearchObjectStore(home) as store:
-        store.get_claim(claim_id)
+        claim = store.get_claim(claim_id)
         items = store.list_claim_exports(claim_id, limit)
+    if claim_max_data_class(home, claim) > 2:
+        raise ValueError(
+            f"claim {claim_id} evidence exceeds D2; claim evidence export is "
+            "limited to D0-D2"
+        )
     return [item.model_dump(mode="json") for item in items]
 
 
@@ -313,7 +364,10 @@ def read_claim_export(
     home: Path | str, claim_id: str, export_id: str | None = None
 ) -> tuple[ClaimExport, Path, str]:
     home = Path(home)
+    from bacmap.research.claims import claim_max_data_class
+
     with ResearchObjectStore(home) as store:
+        claim = store.get_claim(claim_id)
         if export_id:
             found = store.get_claim_export(export_id)
             if found.claim_id != claim_id:
@@ -323,5 +377,22 @@ def read_claim_export(
             if latest is None:
                 raise KeyError(f"no exports for claim: {claim_id}")
             found = latest
+    if claim_max_data_class(home, claim) > 2:
+        raise ValueError(
+            f"claim {claim_id} evidence exceeds D2; claim evidence export is "
+            "limited to D0-D2"
+        )
     path = _safe_path(home, found.path)
-    return found, path, path.read_text(encoding="utf-8")
+    claim_root = (home / "research" / "claims" / claim_id).resolve()
+    if not path.resolve().is_relative_to(claim_root):
+        raise KeyError(
+            "claim export file is missing or outside the claim export directory"
+        )
+    text = path.read_text(encoding="utf-8")
+    actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if actual != found.sha256:
+        raise ValueError(
+            f"claim export {found.export_id} sha256 mismatch: recorded "
+            f"{found.sha256} actual {actual}"
+        )
+    return found, path, text

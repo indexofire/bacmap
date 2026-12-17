@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import type { ECharts } from 'echarts/core'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -14,7 +14,13 @@ import { useThemeColors } from '../lib/themeColors'
 import { useAuth } from '../composables/useAuth'
 
 const colors = useThemeColors()
+const route = useRoute()
 const router = useRouter()
+function clearDenied() {
+  const next = { ...route.query }
+  delete next.denied
+  void router.replace({ query: next })
+}
 const { isManager } = useAuth()
 
 const tasks = ref<TaskRow[]>([])
@@ -22,6 +28,7 @@ const overview = ref<Overview | null>(null)
 const stats = ref<DatabaseStats | null>(null)
 const loading = ref(true)
 const error = ref('')
+const tasksError = ref('')
 
 const statusEl = ref<HTMLElement>()
 const trendEl = ref<HTMLElement>()
@@ -442,8 +449,14 @@ async function load() {
       canReadManagerData ? api.stats() : Promise.resolve(null),
     ])
     const failures: string[] = []
-    if (taskRes.status === 'fulfilled') tasks.value = taskRes.value
-    else failures.push('任务列表加载失败')
+    if (taskRes.status === 'fulfilled') {
+      tasks.value = taskRes.value
+      tasksError.value = ''
+    } else {
+      tasksError.value =
+        taskRes.reason instanceof Error ? taskRes.reason.message : '任务列表加载失败'
+      failures.push('任务列表加载失败')
+    }
     if (overviewRes.status === 'fulfilled') {
       if (overviewRes.value) overview.value = overviewRes.value
     } else if (!(overviewRes.reason instanceof ApiError && overviewRes.reason.status === 403)) {
@@ -572,6 +585,10 @@ watch([statusItems, trend, colors], () => {
       </RouterLink>
     </div>
 
+    <div v-if="route.query.denied" class="card card--pad" role="alert" style="margin-bottom: 16px">
+      当前账号角色无权访问刚才的页面，已返回仪表盘。
+      <button class="btn btn--ghost btn--sm" type="button" @click="clearDenied">知道了</button>
+    </div>
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
     <template v-if="loading">
@@ -624,7 +641,16 @@ watch([statusItems, trend, colors], () => {
           <div class="card__head">
             <h2 class="card__title"><Icon name="chart" /> 最近 7 天任务</h2>
           </div>
-          <div v-if="tasks.length && !trendEmpty" class="card__body card__body--fill">
+          <div v-if="tasksError && !tasks.length" class="card__body">
+            <EmptyState
+              title="任务列表加载失败"
+              :hint="tasksError"
+              icon="alert-triangle"
+            >
+              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+            </EmptyState>
+          </div>
+          <div v-else-if="tasks.length && !trendEmpty" class="card__body card__body--fill">
             <div ref="trendEl" class="chart chart--sm" role="img" aria-label="最近 7 天任务数量柱状图" />
           </div>
           <EmptyState
@@ -641,7 +667,16 @@ watch([statusItems, trend, colors], () => {
             <h2 class="card__title"><Icon name="tasks" /> 任务状态分布</h2>
             <RouterLink to="/tasks" class="btn btn--ghost btn--sm">任务页</RouterLink>
           </div>
-          <div v-if="total" class="card__body card__body--fill">
+          <div v-if="tasksError && !tasks.length && !stats" class="card__body">
+            <EmptyState
+              title="任务状态不可用"
+              :hint="tasksError"
+              icon="alert-triangle"
+            >
+              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+            </EmptyState>
+          </div>
+          <div v-else-if="total" class="card__body card__body--fill">
             <div ref="statusEl" class="chart chart--fill" role="img" aria-label="任务状态分布环形图" />
           </div>
           <EmptyState v-else title="还没有任务" hint="提交第一个任务后，这里显示各状态占比。" icon="tasks" />
@@ -675,7 +710,16 @@ watch([statusItems, trend, colors], () => {
               <RouterLink to="/tasks" class="btn btn--ghost btn--sm">全部</RouterLink>
             </div>
           </div>
-          <div v-if="recentPaged.length" class="table-wrap table-wrap--fill">
+          <div v-if="tasksError && !tasks.length" class="card__body">
+            <EmptyState
+              title="任务列表加载失败"
+              :hint="tasksError"
+              icon="alert-triangle"
+            >
+              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+            </EmptyState>
+          </div>
+          <div v-else-if="recentPaged.length" class="table-wrap table-wrap--fill">
             <table class="table table--compact">
               <thead>
                 <tr>

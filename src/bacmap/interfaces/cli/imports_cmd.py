@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.store.import_jobs import ImportJobService
 
@@ -26,13 +27,13 @@ def run_list(args: argparse.Namespace) -> None:
             kind=(args.kind or "").strip(),
         )
     if args.json:
-        print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
         return
     if not items:
-        print(T("no proposals", "暂无提案"))
+        safe_print(T("no proposals", "暂无提案"))
         return
     for item in items:
-        print(
+        safe_print(
             f"{item['job_id']:<28} {item['kind']:<6} {item['status']:<14}"
             f" {item['created_by']:<16} {item['filename']}"
         )
@@ -73,10 +74,10 @@ def run_prune(args: argparse.Namespace) -> None:
         "freed_bytes": freed,
     }
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     prefix = T("dry-run: would", "dry-run：将")
-    print(
+    safe_print(
         T(
             f"{prefix} expire {expired} pending proposal(s), "
             f"remove {len(jobs)} terminal proposal(s) older than {days} day(s), "

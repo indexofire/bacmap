@@ -20,6 +20,9 @@ WeightIt+survey（IPTW）、jsonlite（输出）。输出统一 schema
 
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -140,27 +143,85 @@ class AnalysisSpec(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _method_requirements(self) -> AnalysisSpec:
-        need: dict[str, tuple[tuple[str, str], ...]] = {
-            "mixed_logistic": (("outcome", self.outcome), ("group", self.group)),
+    def _method_columns_ok(self) -> AnalysisSpec:
+        allowed_by_method: dict[str, set[str]] = {
+            "mixed_logistic": {"outcome", "group", "predictors"},
+            "iptw": {"treatment", "outcome", "confounders"},
+            "matching": {"treatment", "outcome", "confounders"},
+            "survival_km": {"time", "event", "treatment", "group"},
+            "cox": {"time", "event", "predictors"},
+        }
+        allowed = allowed_by_method[self.method]
+        field_values: dict[str, list[str]] = {
+            "outcome": [self.outcome] if self.outcome else [],
+            "treatment": [self.treatment] if self.treatment else [],
+            "group": [self.group] if self.group else [],
+            "time": [self.time] if self.time else [],
+            "event": [self.event] if self.event else [],
+            "predictors": list(self.predictors),
+            "confounders": list(self.confounders),
+        }
+        unused = [
+            name
+            for name, values in field_values.items()
+            if values and name not in allowed
+        ]
+        if unused:
+            raise ValueError(
+                f"{self.method} does not use field(s): {', '.join(unused)}"
+            )
+        if self.method == "survival_km" and self.treatment and self.group:
+            raise ValueError(
+                "survival_km accepts only one of treatment or group"
+            )
+        seen: dict[str, str] = {}
+        for role, values in field_values.items():
+            for name in values:
+                if name in seen:
+                    raise ValueError(
+                        f"column {name!r} cannot be used in multiple roles "
+                        f"({seen[name]} and {role})"
+                    )
+                seen[name] = role
+
+        required: dict[str, tuple[tuple[str, bool], ...]] = {
+            "mixed_logistic": (
+                ("outcome", bool(self.outcome)),
+                ("group", bool(self.group)),
+            ),
             "iptw": (
-                ("treatment", self.treatment),
-                ("outcome", self.outcome),
-                ("confounders", ",".join(self.confounders)),
+                ("treatment", bool(self.treatment)),
+                ("outcome", bool(self.outcome)),
+                ("confounders", bool(self.confounders)),
             ),
             "matching": (
-                ("treatment", self.treatment),
-                ("outcome", self.outcome),
-                ("confounders", ",".join(self.confounders)),
+                ("treatment", bool(self.treatment)),
+                ("outcome", bool(self.outcome)),
+                ("confounders", bool(self.confounders)),
             ),
-            "survival_km": (("time", self.time), ("event", self.event)),
-            "cox": (("time", self.time), ("event", self.event)),
+            "survival_km": (
+                ("time", bool(self.time)),
+                ("event", bool(self.event)),
+            ),
         }
-        missing = [label for label, value in need[self.method] if not value]
-        if missing:
-            raise ValueError(f"{self.method} requires: {', '.join(missing)}")
-        if self.method == "cox" and not self.predictors:
-            raise ValueError("cox requires at least one predictor")
+        if self.method in required:
+            missing = [label for label, ok in required[self.method] if not ok]
+            if missing:
+                raise ValueError(
+                    f"{self.method} requires: {', '.join(missing)}"
+                )
+        if self.method == "cox":
+            missing_cox = [
+                label
+                for label, value in (("time", self.time), ("event", self.event))
+                if not value
+            ]
+            if missing_cox:
+                raise ValueError(
+                    f"cox requires: {', '.join(missing_cox)}"
+                )
+            if not self.predictors:
+                raise ValueError("cox requires at least one predictor")
         return self
 
 
@@ -243,16 +304,22 @@ des <- svydesign(ids=~1, weights=w1$weights, data=df)
 fit <- svyglm({spec.outcome} ~ {spec.treatment}, design=des, family=quasibinomial())
 co <- summary(fit)$coefficients
 tr <- rownames(co)[2]
+df_iptw <- degf(des)
+tcrit <- qt(1 - alpha / 2, df_iptw)
+est_iptw <- unname(co[2,1])
+se_iptw <- unname(co[2,2])
 ests <- list(list(
-  name=tr, odds_ratio=exp(unname(co[2,1])),
-  ci_low=exp(unname(co[2,1]) - z_alpha*unname(co[2,2])),
-  ci_high=exp(unname(co[2,1]) + z_alpha*unname(co[2,2])),
-  p_value=unname(co[2, ncol(co)])))
+  name=tr, odds_ratio=exp(est_iptw),
+  ci_low=exp(est_iptw - tcrit*se_iptw),
+  ci_high=exp(est_iptw + tcrit*se_iptw),
+  p_value=unname(2*pt(-abs(est_iptw/se_iptw), df_iptw))))
 balance_summary <- paste(capture.output(summary(w1)), collapse="\\n")
 emit(list(ok=TRUE, n=nrow(df), n_used=sum(!is.na(w1$weights)), estimates=ests,
           diagnostics=list(estimand="ATE", method="ps",
                            effective_n=sum(w1$weights)^2/sum(w1$weights^2),
                            max_weight=max(w1$weights),
+                           df=df_iptw,
+                           reference_distribution="t",
                            balance_summary=balance_summary)))
 """
 
@@ -266,7 +333,7 @@ suppressPackageStartupMessages({{ library(MatchIt) }})
 m <- matchit({spec.treatment} ~ {conf}, data=df, method="nearest", ratio=1)
 md <- match.data(m)
 suppressPackageStartupMessages({{ library(survey) }})
-des <- svydesign(ids=~1, weights=md$weights, data=md)
+des <- svydesign(ids=~subclass, weights=md$weights, data=md)
 fit <- svyglm({spec.outcome} ~ {spec.treatment}, design=des, family=quasibinomial())
 co <- summary(fit)$coefficients
 s <- summary(m)
@@ -278,13 +345,16 @@ ests <- list(list(
   name=rownames(co)[2], odds_ratio=exp(unname(co[2,1])),
   ci_low=exp(unname(co[2,1]) - z_alpha*unname(co[2,2])),
   ci_high=exp(unname(co[2,1]) + z_alpha*unname(co[2,2])),
-  p_value=unname(co[2, ncol(co)])))
+  p_value=unname(2*pnorm(-abs(unname(co[2,1])/unname(co[2,2]))))))
 emit(list(ok=TRUE, n=nrow(df), n_used=nrow(md), estimates=ests,
           diagnostics=list(method="nearest 1:1",
+                           matched_pairs=length(unique(md$subclass)),
+                           subclasses=length(unique(md$subclass)),
                            matched_treated=sum(md${spec.treatment}==1),
                            matched_control=sum(md${spec.treatment}==0),
                            max_abs_smd_before=max(abs(smd_before)),
-                           max_abs_smd_after=max(abs(smd_after)))))
+                           max_abs_smd_after=max(abs(smd_after)),
+                           cluster="subclass")))
 """
 
 
@@ -361,18 +431,219 @@ def method_title(method: str) -> str:
 
 def summarize(payload: dict[str, Any]) -> dict[str, Any]:
     """容器 result.json → 规范化研究结论（不判定、不补造字段）。"""
-    method = str(payload.get("method", ""))
+    if not isinstance(payload, dict):
+        payload = {}
+    method = str(payload.get("method", "") or "")
     n_used = payload.get("n_used")
+    ok_value = payload.get("ok")
+    ok = ok_value if isinstance(ok_value, bool) else False
     out: dict[str, Any] = {
         "schema": ADVSTATS_RESULT_SCHEMA,
         "method": method,
         "title": method_title(method),
-        "ok": bool(payload.get("ok")),
+        "ok": ok,
         "n": payload.get("n"),
         "n_used": n_used if n_used is not None else payload.get("n"),
         "estimates": payload.get("estimates", []) or [],
         "diagnostics": payload.get("diagnostics", {}) or {},
     }
-    if not out["ok"]:
-        out["error"] = str(payload.get("error", "container run failed"))
+    if not ok:
+        error_value = payload.get("error")
+        out["error"] = (
+            str(error_value).strip()
+            if error_value is not None and str(error_value).strip()
+            else "container run failed"
+        )
     return out
+
+
+RESULT_FILENAME = "result.json"
+
+
+def parse_result_text(text: str) -> tuple[dict[str, Any] | None, str]:
+    """Parse raw result.json text into (payload, error).
+
+    Distinguishes a missing/invalid JSON artifact from a structured R failure
+    payload (``{"ok": false, "error": "..."}``), which is returned as payload.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None, "result.json is empty"
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"result.json is not valid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "result.json must contain a JSON object"
+    if not data:
+        return None, "result.json is empty"
+    return data, ""
+
+
+def read_result_payload(path: Path | str) -> tuple[dict[str, Any] | None, str]:
+    """Read and validate a sandbox result.json; never raises on bad JSON."""
+    target = Path(path)
+    if not target.is_file():
+        return None, "result.json missing"
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"result.json unreadable: {exc}"
+    return parse_result_text(text)
+
+
+def summarize_run(
+    payload: dict[str, Any] | None,
+    *,
+    method: str = "",
+    returncode: int = 0,
+    stderr: str = "",
+    result_error: str = "",
+    stderr_tail: int = 500,
+) -> dict[str, Any]:
+    """Normalize any run outcome (including missing/invalid result.json)."""
+    tail = stderr.strip()[-stderr_tail:] if stderr else ""
+    if payload is None:
+        detail = result_error or "result.json is missing or invalid"
+        if returncode != 0:
+            message = f"statistics container exited with code {returncode}: {detail}"
+        else:
+            message = detail
+        if tail:
+            message = f"{message}; stderr: {tail}"
+        return {
+            "schema": ADVSTATS_RESULT_SCHEMA,
+            "method": method,
+            "title": method_title(method),
+            "ok": False,
+            "n": None,
+            "n_used": None,
+            "estimates": [],
+            "diagnostics": {},
+            "error": message,
+            "returncode": returncode,
+        }
+    summary = summarize(payload)
+    if not summary["method"] and method:
+        summary["method"] = method
+        summary["title"] = method_title(method)
+    summary["returncode"] = returncode
+    if not summary["ok"]:
+        if summary.get("error") == "container run failed" and tail:
+            summary["error"] = (
+                f"container run failed (returncode {returncode}): {tail}"
+            )
+    elif returncode != 0:
+        summary["ok"] = False
+        summary["error"] = (
+            f"statistics container exited with code {returncode} despite ok=true"
+        )
+    return summary
+
+
+def artifact_hashes(
+    *,
+    spec: dict[str, Any],
+    script: str,
+    stderr: str,
+    payload_text: str = "",
+    image: str = "",
+) -> dict[str, str]:
+    """SHA-256 provenance for spec, rendered script, stderr, result and image."""
+    return {
+        "spec_sha256": hashlib.sha256(
+            json.dumps(
+                spec, sort_keys=True, ensure_ascii=False, default=str
+            ).encode("utf-8")
+        ).hexdigest(),
+        "script_sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        "stderr_sha256": hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+        "result_sha256": hashlib.sha256(payload_text.encode("utf-8")).hexdigest(),
+        "image_sha256": hashlib.sha256(image.encode("utf-8")).hexdigest(),
+    }
+
+
+def prepare_result(
+    *,
+    workspace: Path | str,
+    out_dir: Path | str,
+    task_id: str,
+    params: dict[str, Any],
+    script: str,
+    image: str,
+    method: str = "",
+    returncode: int = 0,
+    stderr: str = "",
+    result_error: str = "",
+) -> dict[str, Any]:
+    """Collect/normalize a sandbox run (success or failure) and persist artifacts.
+
+    Reads ``workspace/result.json`` regardless of return code, preserves a
+    structured ``ok=false`` error, records spec/script/stderr/result hashes, and
+    writes ``advstats.R``, ``stderr.log`` and ``result.json`` into ``out_dir``.
+    Callers must still write the ``research.advstats`` ledger entry (see
+    :func:`ledger_entry`) on both success and failure paths.
+    """
+    workspace_path = Path(workspace)
+    result_path = workspace_path / RESULT_FILENAME
+    payload_text = ""
+    read_error = ""
+    if result_path.is_file():
+        try:
+            payload_text = result_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            read_error = f"result.json unreadable: {exc}"
+            payload: dict[str, Any] | None = None
+        else:
+            payload, read_error = parse_result_text(payload_text)
+    else:
+        payload = None
+        read_error = "result.json missing"
+    if result_error:
+        read_error = result_error
+    summary = summarize_run(
+        payload,
+        method=method,
+        returncode=returncode,
+        stderr=stderr,
+        result_error=read_error,
+    )
+    summary["task_id"] = task_id
+    summary.update(
+        artifact_hashes(
+            spec=params,
+            script=script,
+            stderr=stderr,
+            payload_text=payload_text,
+            image=image,
+        )
+    )
+    summary["image"] = image
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    (out_path / "advstats.R").write_text(script, encoding="utf-8")
+    (out_path / "stderr.log").write_text(stderr, encoding="utf-8")
+    (out_path / RESULT_FILENAME).write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
+def ledger_entry(
+    summary: dict[str, Any], *, result_path: str | Path
+) -> dict[str, Any]:
+    """Build the ``research.advstats`` ledger payload for success or failure."""
+    entry: dict[str, Any] = {
+        "task_id": summary.get("task_id", ""),
+        "method": summary.get("method", ""),
+        "ok": bool(summary.get("ok", False)),
+        "script_sha256": summary.get("script_sha256", ""),
+        "spec_sha256": summary.get("spec_sha256", ""),
+        "stderr_sha256": summary.get("stderr_sha256", ""),
+        "result_sha256": summary.get("result_sha256", ""),
+        "image": summary.get("image", ""),
+        "returncode": summary.get("returncode"),
+        "result": str(result_path),
+    }
+    if not entry["ok"] and summary.get("error"):
+        entry["error"] = str(summary["error"])
+    return entry

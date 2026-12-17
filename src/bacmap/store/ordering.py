@@ -63,7 +63,9 @@ def _is_missing(value: Any) -> bool:
 
 
 def _tiebreak_key(row: Mapping[str, Any], tiebreak: str) -> str:
-    return str(row.get(tiebreak) or "").casefold()
+    # tiebreak 使用原始唯一键（与 SQLite BINARY collation 一致），不折叠大小写，
+    # 避免不同主键在内存排序中变成同值后依赖不稳定的输入顺序。
+    return str(row.get(tiebreak) or "")
 
 
 def sort_dicts(

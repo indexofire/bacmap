@@ -7,6 +7,16 @@ SHOVILL_RAM = config["tools"]["shovill"]["ram"]
 SHOVILL_DEPTH = config["tools"]["shovill"]["depth"]
 
 
+def _effective_shovill_ram() -> int:
+    """Align shovill --ram with the host-budget-clipped rule mem_mb."""
+    try:
+        configured = max(1, int(float(SHOVILL_RAM)))
+    except (TypeError, ValueError):
+        configured = 8
+    budget_gb = max(1, _mem_mb("shovill_mb") // 1024)
+    return max(1, min(configured, budget_gb))
+
+
 def _contigs_src(wc):
     """contigs 的上游：按输入形态路由到对应组装器。
 
@@ -37,13 +47,13 @@ rule assembly_shovill:
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/shovill",
         minlen = SHOVILL_MINLEN,
-        ram = SHOVILL_RAM,
+        ram = _effective_shovill_ram(),
         depth = SHOVILL_DEPTH
     shell:
         "mkdir -p {params.outdir:q} && "
         "shovill --R1 {input.r1:q} --R2 {input.r2:q} "
         "--outdir {params.outdir:q} --force "
-        "--minlen {params.minlen} --ram {params.ram} --depth {params.depth} "
+        "--minlen {params.minlen:q} --ram {params.ram:q} --depth {params.depth:q} "
         "--cpus {threads}"
 
 
@@ -53,6 +63,7 @@ rule contigs_finalize:
         src = _contigs_src
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.contigs:q}) && cp {input.src:q} {output.contigs:q}"
 
@@ -62,5 +73,6 @@ rule assembly_stats:
         contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
     output:
         stats = str(WORKDIR) + "/{sample}/assembly/assembly_stats.tsv"
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "seqkit stats -T {input.contigs:q} > {output.stats:q}"

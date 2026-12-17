@@ -9,11 +9,14 @@ debug 双开关例外）。
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
+import stat
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -23,6 +26,37 @@ _logger = logging.getLogger(__name__)
 
 DEFAULT_STRATA_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_STRATA_MODEL = "qwen3.8-flash-next-iq3_xxs"
+MAX_REQUEST_TIMEOUT_S = 3600
+MAX_CONCURRENCY = 64
+Tier = Literal["T0", "T1", "T2"]
+
+
+def _parse_host(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    address = _parse_host(host)
+    return address is not None and address.is_loopback
+
+
+def _is_private_network_host(host: str) -> bool:
+    address = _parse_host(host)
+    if address is None:
+        return host.endswith(".local") or host == "localhost"
+    if address.is_loopback or address.is_private or address.is_link_local:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped is not None and (mapped.is_loopback or mapped.is_private)
+
+
+def _is_single_label_host(host: str) -> bool:
+    return bool(host) and "." not in host and ":" not in host
 
 
 class LlmEndpoint(BaseModel):
@@ -33,8 +67,8 @@ class LlmEndpoint(BaseModel):
     location: Literal["local", "lan", "cloud"] = "local"
     base_url: str
     model: str
-    tier: str = "T2"
-    max_concurrency: int = 1
+    tier: Tier = "T2"
+    max_concurrency: int = Field(default=1, ge=1, le=MAX_CONCURRENCY)
     api_key_env: str | None = None
     # 凭据文件（0600）：daemon/systemd 场景不依赖启动 shell 的环境变量；
     # 与 api_key_env 同时声明时文件优先。内容为单行密钥，首尾空白忽略。
@@ -44,12 +78,52 @@ class LlmEndpoint(BaseModel):
     # 文档编写的 config.toml——修复为可解析；默认值对齐 §4.5 示例）。
     supports_tools_with_schema: bool = False
     constrained_decoding: bool = False
-    request_timeout_s: int = Field(default=300, gt=0)
+    request_timeout_s: int = Field(default=300, gt=0, le=MAX_REQUEST_TIMEOUT_S)
     admin_url: str | None = None  # Strata /load、/unload 管理端点（ADR-17）
     # 额外 HTTP 头（如 opencode-go 的路由头 ``x-opencode-session``）。空表时
     # 走最朴素的 OpenAIProvider，不构造自定义 client。
     # 只允许静态字符串：值不进日志，也不从文件读密钥。
     extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_transport_boundary(self) -> LlmEndpoint:
+        """ADR-16/17：location 是出境边界，URL scheme/host 必须与之一致。"""
+        raw_url = self.base_url.strip()
+        try:
+            parts = urlsplit(raw_url)
+            _port = parts.port
+        except ValueError as exc:
+            raise ValueError(f"base_url 解析失败：{self.base_url!r}") from exc
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError(
+                f"base_url 必须是带主机的 http(s) URL，收到 {self.base_url!r}"
+            )
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("base_url 不得内嵌凭据（用户名/密码）")
+        host = parts.hostname.lower()
+        if self.location == "cloud":
+            if parts.scheme != "https":
+                raise ValueError("cloud 端点必须使用 https://（ADR-16）")
+            if (
+                _is_loopback_host(host)
+                or _is_private_network_host(host)
+                or _is_single_label_host(host)
+            ):
+                raise ValueError(
+                    f"cloud 端点不得指向本机/私网主机 {host!r}（ADR-16）"
+                )
+        elif self.location == "local":
+            if not (_is_loopback_host(host) or _is_single_label_host(host)):
+                raise ValueError(
+                    f"local 端点必须指向回环/本机主机，收到 {host!r}"
+                )
+        elif self.location == "lan" and not (
+            _is_private_network_host(host) or _is_single_label_host(host)
+        ):
+            raise ValueError(
+                f"lan 端点必须指向私网/本机主机，收到 {host!r}"
+            )
+        return self
 
 
 class LlmResources(BaseModel):
@@ -142,26 +216,58 @@ def resolve_effective_ceiling(
         )
         ceiling = min(ceiling, cloud_cap)
     if role:
-        from bacmap.config import debug_mode
+        from bacmap.agent import roledef
 
-        if not debug_mode():
-            from bacmap.agent import roledef
-
-            rd = roledef.load_role_def(role)
-            ceiling = min(ceiling, DataClass[rd.max_data_class])
+        rd = roledef.load_role_def(role)
+        ceiling = min(ceiling, DataClass[rd.max_data_class])
     return ceiling
 
 
-def resolve_api_key(endpoint: LlmEndpoint) -> str:
-    """端点密钥：``api_key_file`` > ``api_key_env`` > 占位值（本地端点不校验）。
+def _validate_key_file(endpoint: LlmEndpoint, path: Path) -> None:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
+            f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件不得是符号链接：{path}"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件必须是普通文件：{path}"
+        )
+    if st.st_uid != os.geteuid():
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件属主不正确：{path}"
+        )
+    if st.st_mode & 0o077:
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件权限过宽（要求 0600）：{path}"
+        )
 
-    缺凭据时抛 ``RuntimeError`` 而不是把字符串 ``"missing"`` 发给服务端——
-    后者只会换回一个看不懂的 ``401 Invalid credential``。错误文案要能照着修。
+
+def resolve_api_key(endpoint: LlmEndpoint) -> str:
+    """端点密钥：``api_key_file`` > ``api_key_env`` > 本地占位值。
+
+    云端点必须配置真实凭据（缺凭据直接报错，不能把占位值发给云端）；
+    凭据文件必须是属主所有的 0600 普通文件且不得是符号链接。
     """
     if endpoint.api_key_file:
         path = Path(endpoint.api_key_file).expanduser()
+        _validate_key_file(endpoint, path)
         try:
-            key = path.read_text(encoding="utf-8").strip()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise RuntimeError(
+                f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
+                f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
+            ) from exc
+        try:
+            with os.fdopen(fd, encoding="utf-8") as handle:
+                key = handle.read().strip()
         except OSError as exc:
             raise RuntimeError(
                 f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
@@ -171,6 +277,11 @@ def resolve_api_key(endpoint: LlmEndpoint) -> str:
             raise RuntimeError(f"端点 {endpoint.name!r} 的凭据文件为空：{path}")
         return key
     if not endpoint.api_key_env:
+        if endpoint.location == "cloud":
+            raise RuntimeError(
+                f"cloud 端点 {endpoint.name!r} 缺少凭据：请配置 "
+                f"[llm.endpoints.{endpoint.name}] 的 api_key_env 或 api_key_file"
+            )
         return "local"
     key = os.environ.get(endpoint.api_key_env, "").strip()
     if not key:
@@ -197,23 +308,21 @@ def build_openai_model(endpoint: LlmEndpoint, *, api_key: str | None = None) -> 
     ``extra_headers`` 非空时经 ``AsyncOpenAI(default_headers=...)`` 注入——
     代理类端点（如 opencode-go 要求 ``x-opencode-session``）缺头会直接 400。
     """
+    from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
     key = resolve_api_key(endpoint) if api_key is None else api_key
-    provider: Any
+    client_kwargs: dict[str, Any] = {
+        "base_url": endpoint.base_url,
+        "api_key": key,
+        # ADR-08：重试预算只在 LlmGateway.structured 外层循环里计算；
+        # OpenAI SDK 默认 max_retries=2 会与网关 3 次尝试相乘。
+        "max_retries": 0,
+    }
     if endpoint.extra_headers:
-        from openai import AsyncOpenAI
-
-        provider = OpenAIProvider(
-            openai_client=AsyncOpenAI(
-                base_url=endpoint.base_url,
-                api_key=key,
-                default_headers=dict(endpoint.extra_headers),
-            )
-        )
-    else:
-        provider = OpenAIProvider(base_url=endpoint.base_url, api_key=key)
+        client_kwargs["default_headers"] = dict(endpoint.extra_headers)
+    provider = OpenAIProvider(openai_client=AsyncOpenAI(**client_kwargs))
     return OpenAIChatModel(endpoint.model, provider=provider)
 
 

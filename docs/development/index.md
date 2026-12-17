@@ -15,7 +15,7 @@ Never use the system Python for tests: `pixi run -e dev test` (without `-e dev`,
 back to a Python without DBOS).
 
 ```bash
-pixi run -e dev test          # pytest; current baseline 2607 passed
+pixi run -e dev test          # pytest; current baseline 3514 passed
 pixi run -e dev lint          # ruff (src + tests)
 pixi run -e dev typecheck     # mypy on src/bacmap
 pixi run -e dev contracts     # import-linter (6 contracts)
@@ -99,23 +99,25 @@ Genome-only analysis belongs in an external tool (ADR-20), not in bacmap:
 
 ## 5. Adding a tool
 
-1. Add a JSON schema in `tools/schemas.py`.
-2. Implement the handler with `@tool_handler` (errors become `{"error": "<type>"}`).
-3. Register it in `tools/registry.py` with `effect`, `trust_layer` and `output_data_class`.
-   Write tools must not be registered into MCP directly.
-4. Add tests for happy path, invalid input and data-class behaviour.
+1. Add a strict pydantic input model (`extra="forbid"`) in `tools/models.py` (with a tool
+   description in `TOOL_DESCRIPTIONS`); the JSON Schema for MCP/chat is generated from it.
+2. Implement the handler. It returns a `ToolResult` envelope (`ok/data/error/evidence`) by
+   the typed path; legacy dict→JSON helpers stay JSON strings and are wrapped by
+   `tools/typed.py`.
+3. Register it in `tools/registry.py` with `effect`, `trust_layer`, `output_data_class` and the
+   input model. Write tools must not be registered into MCP directly.
+4. Add tests for happy path, invalid input (enum/extra fields), typed `ToolResult` envelope and
+   data-class behaviour.
 5. Update [Tool registry](../reference/tools.md) and the MCP docs if visibility changes.
 
 ```python
-# tools/schemas.py
-MY_TOOL = {
-    "name": "bio_my_tool",
-    "description": "...",
-    "parameters": {"type": "object", "properties": {...}, "required": [...]},
-}
+# tools/models.py
+class BioMyToolInput(ToolInput):          # extra="forbid"
+    target: str
+    mode: Literal["fast", "full"] = "fast"
 
 # tools/registry.py
-("bio_my_tool", schemas.MY_TOOL, my_module.my_tool),
+("bio_my_tool", models.BioMyToolInput, my_module.my_tool),
 "bio_my_tool": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
 ```
 
@@ -159,8 +161,8 @@ Guidelines:
 - Program version: `pyproject.toml` / `pixi.toml` (currently 0.1.12), changed only by explicit
   release decision.
 - Frozen design revision: the title and revision table in
-  `docs/concepts/frozen-design.zh.md` (v1.10.92), independent of the program version.
-- Test baseline: `AGENTS.md` rule 7 (currently 3081).
+  `docs/concepts/frozen-design.zh.md` (v1.10.94), independent of the program version.
+- Test baseline: `AGENTS.md` rule 7 (currently 3514).
 
 ## 10. Commit checklist
 

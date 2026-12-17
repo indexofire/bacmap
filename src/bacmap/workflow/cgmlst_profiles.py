@@ -40,6 +40,8 @@ def _failure_info(text: str) -> tuple[str, str]:
 
 def build_cgmlst_profiles(
     entries: list[tuple[str, Path]],
+    *,
+    allow_degraded: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(profiles_tsv, meta)`` for the cohort entries.
 
@@ -47,7 +49,9 @@ def build_cgmlst_profiles(
     ``n_total > 0`` contributes a profile row; failed/no-scheme stubs and
     unreadable/corrupt files are excluded and recorded in ``meta``.  Raises
     ``ValueError`` when no valid profile remains (an empty cohort matrix would
-    otherwise be meaningless).
+    otherwise be meaningless), when fewer than two valid profiles exist, or
+    when any sample failed unless ``allow_degraded=True`` was explicitly
+    configured for the run.
     """
     profiles: list[CgmlstProfile] = []
     failed: list[dict[str, str]] = []
@@ -73,14 +77,26 @@ def build_cgmlst_profiles(
             continue
         profiles.extend(valid)
 
+    details = "; ".join(
+        f"{item['sample_id']}: {item['status']} ({item['error']})"
+        for item in failed
+    )
     if not profiles:
-        details = "; ".join(
-            f"{item['sample_id']}: {item['status']} ({item['error']})"
-            for item in failed
-        )
         raise ValueError(
             "no valid cgMLST profiles in cohort" + (f" [{details}]" if details else "")
         )
+    if not allow_degraded:
+        if len(profiles) < 2:
+            raise ValueError(
+                "cgMLST cohort requires at least 2 valid profiles, got "
+                f"{len(profiles)}"
+                + (f" [failed: {details}]" if details else "")
+            )
+        if failed:
+            raise ValueError(
+                f"cgMLST cohort has {len(failed)} failed sample(s): {details}; "
+                "set cgmlst.allow_degraded_cohort=true to accept degraded results"
+            )
 
     loci: list[str] = []
     seen_loci: set[str] = set()
@@ -112,7 +128,10 @@ def build_cgmlst_profiles(
         "schema": "bacmap.cgmlst_profiles_meta/1",
         "n_loci": len(loci),
         "profile_samples": [profile.sample_id or "" for profile in profiles],
+        "n_profile_samples": len(profiles),
         "failed_samples": failed,
         "n_failed_samples": len(failed),
+        "degraded": bool(failed),
+        "allow_degraded": bool(allow_degraded),
     }
     return "\n".join(lines) + "\n", meta

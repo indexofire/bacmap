@@ -668,6 +668,29 @@ RESEARCH_MIGRATIONS: tuple[Migration, ...] = (
             " WHERE trim(doi) <> ''",
         ),
     ),
+    Migration(
+        19,
+        "research: subject-level uniqueness for hotspot matches",
+        (
+            "DELETE FROM research_match_reads WHERE match_id IN ("
+            " SELECT m.match_id FROM research_query_matches AS m"
+            " WHERE m.rowid > ("
+            "  SELECT MIN(keep.rowid) FROM research_query_matches AS keep"
+            "  WHERE keep.queryer_id = m.queryer_id"
+            "    AND keep.queryer_version = m.queryer_version"
+            "    AND keep.subject_type = m.subject_type"
+            "    AND keep.subject_id = m.subject_id"
+            " )"
+            ")",
+            "DELETE FROM research_query_matches WHERE rowid NOT IN ("
+            " SELECT MIN(rowid) FROM research_query_matches"
+            " GROUP BY queryer_id, queryer_version, subject_type, subject_id"
+            ")",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_query_matches_subject_identity"
+            " ON research_query_matches("
+            " queryer_id, queryer_version, subject_type, subject_id)",
+        ),
+    ),
 )
 
 
@@ -793,6 +816,49 @@ class ResearchStore:
             (status.value, _now(), session_id),
         )
 
+    def review_session(
+        self, session_id: str, actor: str, note: str = ""
+    ) -> AnalysisSession:
+        """Conditional session review transition: review_required -> reviewed."""
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchStore(self.home, conn=conn).review_session(
+                    session_id, actor, note
+                )
+        session = self.get_session(session_id)
+        if (
+            session.profile is ResearchProfile.OPEN_TEST
+            or session.status is SessionStatus.COMPLETE_TEST
+        ):
+            raise ValueError(
+                "open-test/TEST/UNVERIFIED sessions cannot be reviewed as evidence"
+            )
+        if session.status is not SessionStatus.REVIEW_REQUIRED:
+            raise ValueError(
+                f"session {session_id} is {session.status.value}; "
+                "only review_required sessions can be reviewed"
+            )
+        cur = self._conn.execute(
+            "UPDATE analysis_sessions SET status = ?, updated_at = ?"
+            " WHERE session_id = ? AND status = ? AND profile != ?",
+            (
+                SessionStatus.REVIEWED.value,
+                _now(),
+                session_id,
+                SessionStatus.REVIEW_REQUIRED.value,
+                ResearchProfile.OPEN_TEST.value,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"session {session_id} was reviewed concurrently")
+        self.ledger(
+            session_id,
+            "session.reviewed",
+            actor,
+            {"status": SessionStatus.REVIEWED.value, "note": note},
+        )
+        return self.get_session(session_id)
+
     def put_stat(self, stat: StatResult) -> None:
         self._conn.execute(
             "INSERT OR REPLACE INTO stat_results"
@@ -874,11 +940,17 @@ class ResearchStore:
             (session_id, event, actor, json.dumps(payload or {}, ensure_ascii=False), _now()),
         )
 
-    def list_ledger(self, session_id: str, limit: int = 100) -> list[dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM research_ledger WHERE session_id = ? ORDER BY seq LIMIT ?",
-            (session_id, max(1, min(limit, 500))),
-        ).fetchall()
+    def list_ledger(self, session_id: str, limit: int | None = 100) -> list[dict]:
+        if limit is None:
+            rows = self._conn.execute(
+                "SELECT * FROM research_ledger WHERE session_id = ? ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM research_ledger WHERE session_id = ? ORDER BY seq LIMIT ?",
+                (session_id, max(1, min(limit, 500))),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -934,15 +1006,41 @@ class ResearchStore:
         status: FigureDraftStatus | None = None,
         actor: str = "",
     ) -> FigureDraft:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchStore(self.home, conn=conn).update_draft(
+                    draft_id, feedback=feedback, status=status, actor=actor
+                )
         draft = self.get_draft(draft_id)
+        if draft.status is not FigureDraftStatus.DRAFT:
+            raise ValueError(
+                f"draft {draft_id} is already {draft.status.value}; "
+                "only draft figures can change"
+            )
+        if feedback is None and status is None:
+            return draft
         new_feedback = draft.feedback if feedback is None else feedback
         new_status = draft.status if status is None else status
-        reviewed_at = _now() if status is not None else draft.reviewed_at
-        self._conn.execute(
+        reviewed_by = actor or draft.reviewed_by
+        reviewed_at = _now() if (status is not None or feedback is not None) else draft.reviewed_at
+        cur = self._conn.execute(
             "UPDATE figure_drafts SET feedback=?, status=?, reviewed_by=?,"
-            " reviewed_at=? WHERE draft_id=?",
-            (new_feedback, new_status.value, actor or draft.reviewed_by, reviewed_at, draft_id),
+            " reviewed_at=? WHERE draft_id=? AND status=?",
+            (
+                new_feedback,
+                new_status.value,
+                reviewed_by,
+                reviewed_at,
+                draft_id,
+                FigureDraftStatus.DRAFT.value,
+            ),
         )
+        if cur.rowcount != 1:
+            fresh = self.get_draft(draft_id)
+            raise ValueError(
+                f"draft {draft_id} is already {fresh.status.value}; "
+                "only draft figures can change"
+            )
         self.ledger(
             draft.session_id,
             "figure.draft.feedback"
@@ -995,6 +1093,77 @@ def compute_plan_hash(
             "cohort": cohort_snapshot_hash,
             "spec": spec,
         }
+    )
+
+
+def compute_cohort_snapshot_hash(
+    study_id: str, rules: dict, members: list[CohortMember | dict[str, object]]
+) -> str:
+    """Deterministic frozen cohort snapshot hash (members sorted, JSON-stable)."""
+    dumped = [
+        member.model_dump(mode="json")
+        if isinstance(member, CohortMember)
+        else dict(member)
+        for member in members
+    ]
+    normalized = sorted(
+        dumped,
+        key=lambda m: (m.get("isolate_id", ""), m.get("dataset_id", ""), m.get("run_id", "")),
+    )
+    return _hash({"study_id": study_id, "rules": rules, "members": normalized})
+
+
+def _strain_in_member_ids(home: Path, strain_id: str, member_ids: set[str]) -> bool:
+    sid = str(strain_id or "").strip()
+    if not sid:
+        return False
+    if sid in member_ids:
+        return True
+    from bacmap.store.catalog import library_identity
+
+    identity = library_identity(home, sid)
+    for key in ("isolate_id", "specimen_id"):
+        value = str(identity.get(key) or "").strip()
+        if value and value in member_ids:
+            return True
+    return False
+
+
+def cohort_member_ids(cohort: Cohort) -> set[str]:
+    ids: set[str] = set()
+    for member in cohort.members:
+        for value in (member.isolate_id, member.dataset_id):
+            text = str(value or "").strip()
+            if text:
+                ids.add(text)
+    return ids
+
+
+def cohort_run_ids(cohort: Cohort) -> set[str]:
+    return {
+        str(member.run_id).strip()
+        for member in cohort.members
+        if str(member.run_id or "").strip()
+    }
+
+
+def run_belongs_to_cohort(
+    home: Path, cohort: Cohort, run_id: str, *, require_all_strains: bool = False
+) -> bool:
+    """Whether a run exists and lies within the frozen cohort member scope."""
+    from bacmap.store import runs as runs_store
+
+    run = runs_store.read_run(run_id, Path(home) / "runs.sqlite")
+    if run is None:
+        return False
+    member_ids = cohort_member_ids(cohort)
+    if not require_all_strains and run_id in cohort_run_ids(cohort):
+        return True
+    if not run.strain_ids:
+        return False
+    return all(
+        _strain_in_member_ids(Path(home), sid, member_ids)
+        for sid in run.strain_ids
     )
 
 
@@ -1062,7 +1231,7 @@ class ResearchObjectStore:
             raise KeyError(f"no such study: {study_id}")
         return _row_to_study(row)
 
-    def _validate_cohort_members(self, members: list[CohortMember]) -> None:
+    def _validate_cohort_members(self, members: list[CohortMember]) -> None:  # noqa: C901
         from bacmap.store import runs as runs_store
 
         if not members:
@@ -1072,7 +1241,8 @@ class ResearchObjectStore:
         duplicate_isolates: list[str] = []
         duplicate_datasets: list[str] = []
         missing_runs: list[str] = []
-        checked_runs: dict[str, bool] = {}
+        mismatched_members: list[str] = []
+        checked_runs: dict[str, object | None] = {}
         for member in members:
             isolate_id = member.isolate_id.strip()
             if not isolate_id:
@@ -1086,12 +1256,25 @@ class ResearchObjectStore:
                 seen_datasets.add(member.dataset_id)
             if member.run_id:
                 if member.run_id not in checked_runs:
-                    checked_runs[member.run_id] = (
-                        runs_store.read_run(member.run_id, self.home / "runs.sqlite")
-                        is not None
+                    checked_runs[member.run_id] = runs_store.read_run(
+                        member.run_id, self.home / "runs.sqlite"
                     )
-                if not checked_runs[member.run_id]:
+                run = checked_runs[member.run_id]
+                if run is None:
                     missing_runs.append(member.run_id)
+                else:
+                    run_strains = list(getattr(run, "strain_ids", []) or [])
+                    member_ids = {
+                        value.strip()
+                        for value in (member.isolate_id, member.dataset_id)
+                        if value and value.strip()
+                    }
+                    if not any(
+                        _strain_in_member_ids(self.home, strain_id, member_ids)
+                        for strain_id in run_strains
+                    ):
+                        label = member.isolate_id or member.dataset_id
+                        mismatched_members.append(f"{label} not in run {member.run_id}")
         problems: list[str] = []
         if duplicate_isolates:
             problems.append(
@@ -1105,6 +1288,11 @@ class ResearchObjectStore:
             )
         if missing_runs:
             problems.append("missing run: " + ", ".join(dict.fromkeys(missing_runs)))
+        if mismatched_members:
+            problems.append(
+                "cohort member/run mismatch: "
+                + ", ".join(dict.fromkeys(mismatched_members))
+            )
         if problems:
             raise ValueError("; ".join(problems))
 
@@ -1150,34 +1338,48 @@ class ResearchObjectStore:
             raise KeyError(f"no such cohort: {cohort_id}")
         return _row_to_cohort(row)
 
-    def list_cohorts(self, study_id: str | None = None, limit: int = 100) -> list[Cohort]:
+    def list_cohorts(
+        self, study_id: str | None = None, limit: int | None = 100
+    ) -> list[Cohort]:
         if study_id:
-            rows = self._conn.execute(
-                "SELECT * FROM cohorts WHERE study_id = ? ORDER BY created_at DESC LIMIT ?",
-                (study_id, max(1, min(limit, 200))),
-            ).fetchall()
+            sql = "SELECT * FROM cohorts WHERE study_id = ? ORDER BY created_at DESC"
+            args: list[object] = [study_id]
         else:
-            rows = self._conn.execute(
-                "SELECT * FROM cohorts ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
-            ).fetchall()
+            sql = "SELECT * FROM cohorts ORDER BY created_at DESC"
+            args = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, min(limit, 200)))
+        rows = self._conn.execute(sql, args).fetchall()
         return [_row_to_cohort(r) for r in rows]
 
     def freeze_cohort(self, cohort_id: str, actor: str) -> Cohort:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).freeze_cohort(
+                    cohort_id, actor
+                )
         c = self.get_cohort(cohort_id)
         if c.status is CohortStatus.FROZEN:
             raise ValueError(f"cohort {cohort_id} is already frozen")
         self._validate_cohort_members(c.members)
-        members = sorted(
-            (m.model_dump(mode="json") for m in c.members),
-            key=lambda m: (m["isolate_id"], m["dataset_id"], m["run_id"]),
+        snapshot = compute_cohort_snapshot_hash(c.study_id, c.rules, list(c.members))
+        cur = self._conn.execute(
+            "UPDATE cohorts SET status = ?, snapshot_hash = ?, updated_at = ?"
+            " WHERE cohort_id = ? AND status = ?",
+            (
+                CohortStatus.FROZEN.value,
+                snapshot,
+                _now(),
+                cohort_id,
+                CohortStatus.DRAFT.value,
+            ),
         )
-        snapshot = _hash({"study_id": c.study_id, "rules": c.rules, "members": members})
-        now = _now()
-        self._conn.execute(
-            "UPDATE cohorts SET status = ?, snapshot_hash = ?, updated_at = ? WHERE cohort_id = ?",
-            (CohortStatus.FROZEN.value, snapshot, now, cohort_id),
-        )
+        if cur.rowcount != 1:
+            fresh = self.get_cohort(cohort_id)
+            if fresh.status is CohortStatus.FROZEN:
+                raise ValueError(f"cohort {cohort_id} is already frozen")
+            raise ValueError(f"cohort {cohort_id} was modified concurrently")
         self._ledger("cohort", cohort_id, "cohort.frozen", actor, {"snapshot_hash": snapshot})
         return self.get_cohort(cohort_id)
 
@@ -1211,21 +1413,27 @@ class ResearchObjectStore:
             raise KeyError(f"no such analysis plan: {plan_id}")
         return _row_to_plan(row)
 
-    def list_plans(self, study_id: str | None = None, limit: int = 100) -> list[AnalysisPlan]:
+    def list_plans(
+        self, study_id: str | None = None, limit: int | None = 100
+    ) -> list[AnalysisPlan]:
         if study_id:
-            rows = self._conn.execute(
-                "SELECT * FROM analysis_plans WHERE study_id = ?"
-                " ORDER BY created_at DESC LIMIT ?",
-                (study_id, max(1, min(limit, 200))),
-            ).fetchall()
+            sql = "SELECT * FROM analysis_plans WHERE study_id = ? ORDER BY created_at DESC"
+            args: list[object] = [study_id]
         else:
-            rows = self._conn.execute(
-                "SELECT * FROM analysis_plans ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
-            ).fetchall()
+            sql = "SELECT * FROM analysis_plans ORDER BY created_at DESC"
+            args = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, min(limit, 200)))
+        rows = self._conn.execute(sql, args).fetchall()
         return [_row_to_plan(r) for r in rows]
 
     def update_plan(self, plan_id: str, spec: dict, actor: str) -> AnalysisPlan:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).update_plan(
+                    plan_id, spec, actor
+                )
         plan = self.get_plan(plan_id)
         if plan.status is not PlanStatus.DRAFT:
             raise ValueError(f"only draft plans can be edited: {plan_id}")
@@ -1233,23 +1441,52 @@ class ResearchObjectStore:
         plan_hash = compute_plan_hash(
             plan.study_id, plan.cohort_id, cohort.snapshot_hash, spec
         )
-        self._conn.execute(
+        cur = self._conn.execute(
             "UPDATE analysis_plans SET spec_json = ?, plan_hash = ?, updated_at = ?"
-            " WHERE plan_id = ?",
-            (json.dumps(spec, ensure_ascii=False), plan_hash, _now(), plan_id),
+            " WHERE plan_id = ? AND status = ?",
+            (
+                json.dumps(spec, ensure_ascii=False),
+                plan_hash,
+                _now(),
+                plan_id,
+                PlanStatus.DRAFT.value,
+            ),
         )
+        if cur.rowcount != 1:
+            fresh = self.get_plan(plan_id)
+            if fresh.status is not PlanStatus.DRAFT:
+                raise ValueError(f"only draft plans can be edited: {plan_id}")
+            raise ValueError(f"plan {plan_id} was modified concurrently")
         self._ledger("plan", plan_id, "plan.updated", actor, {"spec": spec})
         return self.get_plan(plan_id)
 
     def freeze_plan(self, plan_id: str, actor: str) -> AnalysisPlan:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).freeze_plan(
+                    plan_id, actor
+                )
         p = self.get_plan(plan_id)
         if p.status is PlanStatus.FROZEN:
             raise ValueError(f"plan {plan_id} is already frozen")
-        now = _now()
-        self._conn.execute(
-            "UPDATE analysis_plans SET status = ?, updated_at = ? WHERE plan_id = ?",
-            (PlanStatus.FROZEN.value, now, plan_id),
+        cohort = self.get_cohort(p.cohort_id)
+        expected_hash = compute_plan_hash(
+            p.study_id, p.cohort_id, cohort.snapshot_hash, p.spec
         )
+        if expected_hash != p.plan_hash:
+            raise ValueError(
+                f"plan {plan_id} hash does not match the frozen cohort snapshot"
+            )
+        cur = self._conn.execute(
+            "UPDATE analysis_plans SET status = ?, updated_at = ?"
+            " WHERE plan_id = ? AND status = ?",
+            (PlanStatus.FROZEN.value, _now(), plan_id, PlanStatus.DRAFT.value),
+        )
+        if cur.rowcount != 1:
+            fresh = self.get_plan(plan_id)
+            if fresh.status is PlanStatus.FROZEN:
+                raise ValueError(f"plan {plan_id} is already frozen")
+            raise ValueError(f"plan {plan_id} was modified concurrently")
         self._ledger("plan", plan_id, "plan.frozen", actor, {"plan_hash": p.plan_hash})
         return self.get_plan(plan_id)
 
@@ -1307,9 +1544,11 @@ class ResearchObjectStore:
         source: str = "manual",
         actor: str = "",
     ) -> Reference:
+        from bacmap.research.reference_format import normalize_pmid
         from bacmap.research.references import normalize_doi
 
         normalized_doi = normalize_doi(doi) if doi.strip() else ""
+        normalized_pmid = normalize_pmid(pmid) if pmid.strip() else ""
         now = _now()
         try:
             self._conn.execute(
@@ -1319,7 +1558,7 @@ class ResearchObjectStore:
                 (
                     reference_id,
                     normalized_doi,
-                    pmid.strip(),
+                    normalized_pmid,
                     title.strip(),
                     authors.strip(),
                     journal.strip(),
@@ -1361,13 +1600,51 @@ class ResearchObjectStore:
             if row is not None:
                 return _row_to_reference(row)
         if pmid.strip():
+            from bacmap.research.reference_format import normalize_pmid
+
+            try:
+                pmid_key = normalize_pmid(pmid)
+            except ValueError:
+                pmid_key = pmid.strip()
             row = self._conn.execute(
                 "SELECT * FROM research_references WHERE pmid = ?",
-                (pmid.strip(),),
+                (pmid_key,),
             ).fetchone()
             if row is not None:
                 return _row_to_reference(row)
         return None
+
+    def update_reference_identifiers(
+        self,
+        reference_id: str,
+        *,
+        doi: str = "",
+        pmid: str = "",
+        actor: str = "",
+    ) -> Reference:
+        existing = self.get_reference(reference_id)
+        new_doi = existing.doi or doi
+        new_pmid = existing.pmid or pmid
+        if new_doi == existing.doi and new_pmid == existing.pmid:
+            return existing
+        try:
+            self._conn.execute(
+                "UPDATE research_references SET doi = ?, pmid = ?, updated_at = ?"
+                " WHERE reference_id = ?",
+                (new_doi, new_pmid, _now(), reference_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                "reference DOI/PMID conflicts with another record"
+            ) from exc
+        self._ledger(
+            "reference",
+            reference_id,
+            "reference.identifiers_updated",
+            actor,
+            {"doi": new_doi, "pmid": new_pmid},
+        )
+        return self.get_reference(reference_id)
 
     def list_references(
         self, query: str = "", limit: int = 100
@@ -1398,10 +1675,17 @@ class ResearchObjectStore:
         role: str,
         actor: str,
     ) -> ClaimReferenceLink:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).link_claim_reference(
+                    claim_id, reference_id, role, actor
+                )
         claim = self.get_claim(claim_id)
         self.get_reference(reference_id)
-        if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
-            raise ValueError("claim is approved_for_export; citations are locked")
+        if claim.status in {ClaimStatus.APPROVED_FOR_EXPORT, ClaimStatus.REJECTED}:
+            raise ValueError(
+                f"claim is {claim.status.value}; citations are locked"
+            )
         self._conn.execute(
             "INSERT INTO research_claim_references (claim_id, reference_id, role,"
             " added_by, added_at) VALUES (?,?,?,?,?)"
@@ -1427,9 +1711,16 @@ class ResearchObjectStore:
         return _row_to_claim_reference(row)
 
     def unlink_claim_reference(self, claim_id: str, reference_id: str) -> bool:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).unlink_claim_reference(
+                    claim_id, reference_id
+                )
         claim = self.get_claim(claim_id)
-        if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
-            raise ValueError("claim is approved_for_export; citations are locked")
+        if claim.status in {ClaimStatus.APPROVED_FOR_EXPORT, ClaimStatus.REJECTED}:
+            raise ValueError(
+                f"claim is {claim.status.value}; citations are locked"
+            )
         cur = self._conn.execute(
             "DELETE FROM research_claim_references"
             " WHERE claim_id = ? AND reference_id = ?",
@@ -1477,20 +1768,30 @@ class ResearchObjectStore:
             raise KeyError(f"no such claim: {claim_id}")
         return _row_to_claim(row)
 
-    def list_claims(self, study_id: str | None = None, limit: int = 100) -> list[Claim]:
+    def list_claims(
+        self, study_id: str | None = None, limit: int | None = 100
+    ) -> list[Claim]:
         if study_id:
-            rows = self._conn.execute(
-                "SELECT * FROM claims WHERE study_id = ? ORDER BY created_at DESC LIMIT ?",
-                (study_id, max(1, min(limit, 200))),
-            ).fetchall()
+            sql = (
+                "SELECT * FROM claims WHERE study_id = ?"
+                " ORDER BY created_at DESC"
+            )
+            args: list[object] = [study_id]
         else:
-            rows = self._conn.execute(
-                "SELECT * FROM claims ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
-            ).fetchall()
+            sql = "SELECT * FROM claims ORDER BY created_at DESC"
+            args = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, min(limit, 200)))
+        rows = self._conn.execute(sql, args).fetchall()
         return [_row_to_claim(r) for r in rows]
 
     def review_claim(self, claim_id: str, decision: str, message: str, actor: str) -> Claim:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).review_claim(
+                    claim_id, decision, message, actor
+                )
         mapping = {
             "support": ClaimStatus.SUPPORTED,
             "challenge": ClaimStatus.CHALLENGED,
@@ -1510,13 +1811,31 @@ class ResearchObjectStore:
             )
         from bacmap.research.claims import validate_claim
 
-        validate_claim(claim, decision)
+        validate_claim(claim, decision, home=self.home)
         now = _now()
-        self._conn.execute(
+        cur = self._conn.execute(
             "UPDATE claims SET status = ?, reviewed_by = ?, reviewed_at = ?, message = ?,"
-            " updated_at = ? WHERE claim_id = ?",
-            (mapping[decision].value, actor, now, message, now, claim_id),
+            " updated_at = ? WHERE claim_id = ? AND status = ?",
+            (
+                mapping[decision].value,
+                actor,
+                now,
+                message,
+                now,
+                claim_id,
+                claim.status.value,
+            ),
         )
+        if cur.rowcount != 1:
+            fresh = self.get_claim(claim_id)
+            if fresh.status in {ClaimStatus.REJECTED, ClaimStatus.APPROVED_FOR_EXPORT}:
+                raise ValueError(
+                    f"claim {claim_id} is {fresh.status.value}; "
+                    "terminal claims cannot change state"
+                )
+            raise ValueError(
+                f"claim {claim_id} changed concurrently to {fresh.status.value}"
+            )
         self._ledger("claim", claim_id, f"claim.{decision}", actor, {"message": message})
         return self.get_claim(claim_id)
 
@@ -1556,7 +1875,8 @@ class ResearchObjectStore:
         return _row_to_experiment(row)
 
     def list_experiments(
-        self, study_id: str | None = None, plan_id: str | None = None, limit: int = 100
+        self, study_id: str | None = None, plan_id: str | None = None,
+        limit: int | None = 100,
     ) -> list[Experiment]:
         clauses: list[str] = []
         args: list[object] = []
@@ -1567,19 +1887,28 @@ class ResearchObjectStore:
             clauses.append("plan_id = ?")
             args.append(plan_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        args.append(max(1, min(limit, 200)))
-        rows = self._conn.execute(
-            f"SELECT * FROM experiments{where} ORDER BY created_at DESC LIMIT ?",  # noqa: S608
-            args,
-        ).fetchall()
+        sql = f"SELECT * FROM experiments{where} ORDER BY created_at DESC"  # noqa: S608
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, min(limit, 200)))
+        rows = self._conn.execute(sql, args).fetchall()
         return [_row_to_experiment(r) for r in rows]
 
-    def list_sessions_by_study(self, study_id: str, limit: int = 200) -> list[AnalysisSession]:
-        rows = self._conn.execute(
-            "SELECT * FROM analysis_sessions WHERE study_id = ?"
-            " ORDER BY created_at DESC LIMIT ?",
-            (study_id, max(1, min(limit, 500))),
-        ).fetchall()
+    def list_sessions_by_study(
+        self, study_id: str, limit: int | None = 200
+    ) -> list[AnalysisSession]:
+        if limit is None:
+            rows = self._conn.execute(
+                "SELECT * FROM analysis_sessions WHERE study_id = ?"
+                " ORDER BY created_at DESC",
+                (study_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM analysis_sessions WHERE study_id = ?"
+                " ORDER BY created_at DESC LIMIT ?",
+                (study_id, max(1, min(limit, 500))),
+            ).fetchall()
         return [_row_to_session(r) for r in rows]
 
     def add_edge(
@@ -1610,6 +1939,11 @@ class ResearchObjectStore:
         reason: str,
         actor: str,
     ) -> EvidenceEdge:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).ensure_edge(
+                    src_type, src_id, edge_type, dst_type, dst_id, reason, actor
+                )
         row = self._conn.execute(
             "SELECT * FROM evidence_edges WHERE src_type=? AND src_id=? AND"
             " edge_type=? AND dst_type=? AND dst_id=?",
@@ -1630,7 +1964,8 @@ class ResearchObjectStore:
         return [_row_to_edge(row) for row in rows]
 
     def list_ledger(
-        self, object_type: str | None = None, object_id: str | None = None, limit: int = 200
+        self, object_type: str | None = None, object_id: str | None = None,
+        limit: int | None = 200,
     ) -> list[dict]:
         clauses: list[str] = []
         args: list[object] = []
@@ -1641,11 +1976,11 @@ class ResearchObjectStore:
             clauses.append("object_id = ?")
             args.append(object_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        args.append(max(1, min(limit, 500)))
-        rows = self._conn.execute(
-            f"SELECT * FROM research_ledger{where} ORDER BY seq DESC LIMIT ?",  # noqa: S608
-            args,
-        ).fetchall()
+        sql = f"SELECT * FROM research_ledger{where} ORDER BY seq DESC"  # noqa: S608
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, min(limit, 500)))
+        rows = self._conn.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
 
     def list_edges(self, src_type: str, src_id: str) -> list[EvidenceEdge]:
@@ -1839,6 +2174,17 @@ class ResearchObjectStore:
         return None if row is None else _row_to_checklist_review(row)
 
     def save_checklist_review(self, review: ChecklistReview) -> ChecklistReview:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).save_checklist_review(
+                    review
+                )
+        existing = self.get_checklist_review(review.study_id)
+        if existing is not None and existing.status is ChecklistReviewStatus.SIGNED:
+            raise ValueError(
+                f"checklist for study {review.study_id} is signed; "
+                "reset before editing"
+            )
         self._conn.execute(
             "INSERT OR REPLACE INTO checklist_reviews"
             " (study_id, overrides_json, status, reviewed_by, reviewed_at, note, updated_at)"
@@ -1869,6 +2215,11 @@ class ResearchObjectStore:
         return updated
 
     def delete_checklist_review(self, study_id: str, actor: str = "") -> None:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).delete_checklist_review(
+                    study_id, actor
+                )
         self._conn.execute(
             "DELETE FROM checklist_reviews WHERE study_id = ?", (study_id,)
         )
@@ -1915,15 +2266,18 @@ class ResearchObjectStore:
         return _row_to_analysis(row)
 
     def list_analyses(
-        self, study_id: str, analysis_type: str | None = None, limit: int = 100
+        self, study_id: str, analysis_type: str | None = None,
+        limit: int | None = 100,
     ) -> list[AnalysisRecord]:
         sql = "SELECT * FROM research_analyses WHERE study_id = ?"
         params: list[object] = [study_id]
         if analysis_type:
             sql += " AND analysis_type = ?"
             params.append(analysis_type)
-        sql += " ORDER BY created_at DESC LIMIT ?"
-        params.append(max(1, min(limit, 500)))
+        sql += " ORDER BY created_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, min(limit, 500)))
         rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_analysis(row) for row in rows]
 

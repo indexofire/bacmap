@@ -1,8 +1,9 @@
 import { nextTick } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import { hasFullAccess, refreshAuth } from './composables/useAuth'
+import { consolePath, consoleRootPath } from './lib/navigation'
 
-const routerBase = window.__BACMAP_ROUTER_BASE__ || '/console/'
+const routerBase = consoleRootPath()
 
 const router = createRouter({
   history: createWebHistory(routerBase),
@@ -276,10 +277,10 @@ router.beforeEach(async (to) => {
   // 两者都具备完整权限；accounts/personal 模式必须由显式角色匹配路由。
   if (hasFullAccess(status)) return true
   if (!status.authenticated) {
-    return { path: '/login', query: { next: `/console${to.fullPath}` } }
+    return { path: '/login', query: { next: consolePath(to.fullPath) } }
   }
   if (!status.role || !roles.includes(status.role)) {
-    return { path: '/' }
+    return { path: '/', query: { denied: '1' } }
   }
   return true
 })
@@ -301,7 +302,7 @@ router.onError((error, to) => {
   } catch {
     // sessionStorage 不可用时直接重载（浏览器仍能拿到新壳）。
   }
-  window.location.assign(`${window.location.origin}/console/`)
+  window.location.assign(consoleRootPath())
 })
 
 router.afterEach((to) => {

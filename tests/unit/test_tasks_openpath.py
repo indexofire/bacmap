@@ -87,7 +87,12 @@ class TestMineWorkflow:
 
     @pytest.fixture
     def engine(self, tmp_path: Path):
-        eng._run_sandbox = lambda spec: _FakeSandboxResult(0)
+        def _produce(spec):
+            # 沙箱产物必须在执行期落盘（审批时按执行期 manifest 精确复检）。
+            (spec.workspace / "result.txt").write_text("finding", encoding="utf-8")
+            return _FakeSandboxResult(0)
+
+        eng._run_sandbox = _produce
         e = eng.DbosTaskEngine(tmp_path)
         yield e
         eng.shutdown_dbos()
@@ -108,8 +113,6 @@ class TestMineWorkflow:
         assert "unsigned" in (st.message or "")
 
         ws = tmp_path / "workspaces" / tid
-        ws.mkdir(parents=True, exist_ok=True)
-        (ws / "result.txt").write_text("finding", encoding="utf-8")
         assert (ws / "result.txt").exists()
 
         engine.approve(
@@ -125,7 +128,8 @@ class TestMineWorkflow:
         assert final.state == TaskState.SUCCEEDED, f"msg={final.message}"
 
     def test_mine_gate_rejects_empty(self, engine, tmp_path):
-        """V11⑤ 反面：签字时产物为空 → 门拒绝。"""
+        """V11⑤ 反面：执行期无产物、签字时仍为空 → 门拒绝。"""
+        eng._run_sandbox = lambda spec: _FakeSandboxResult(0)
         tid = engine.submit(TaskType.MINE, {"script": "pass"}, "analyst")
         st = self._wait(engine, tid)
         assert st.state == TaskState.AWAITING_APPROVAL

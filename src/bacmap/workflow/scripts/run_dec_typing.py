@@ -3,8 +3,10 @@
 调 `gspec screen --db eco_dec` + `gspec typing -f json`，把
 ``gspec.typing_result/1`` 原样写入 `--out`（供报告与运行记录溯源）。
 
-**gspec 缺失不静默**：写 `status="skipped"` + reason；screen/typing 失败写
-`status="failed"` + stage/error。判定失败不影响其余步骤（`pathotype` 归一为 N/A）。
+**gspec 缺失不静默**：写 `status="skipped"` + reason；screen/typing 执行失败写
+`status="failed"` + stage/error/returncode 并以非零退出让 Snakemake 重试或失败。
+数据库未安装写 `status="unavailable"`、无表型 scheme 写 `status="no_scheme"`
+（均为能力未就绪，退出 0）；判定失败不再伪装成正常任务。
 """
 
 from __future__ import annotations
@@ -15,18 +17,31 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 
-def _write_failure(out: Path, *, stage: str, db: str, error: str) -> int:
-    out.write_text(
-        json.dumps(
-            {"status": "failed", "stage": stage, "db": db, "error": error},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return 0
+def _write_payload(out: Path, payload: dict[str, Any]) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _write_failure(
+    out: Path,
+    *,
+    stage: str,
+    db: str,
+    error: str,
+    returncode: int | None = None,
+) -> int:
+    payload: dict[str, Any] = {
+        "status": "failed",
+        "stage": stage,
+        "db": db,
+        "error": error,
+    }
+    payload["returncode"] = returncode
+    _write_payload(out, payload)
+    return 1
 
 
 def _run_error(exc: BaseException, timeout: int) -> str:
@@ -40,16 +55,36 @@ def _run_error(exc: BaseException, timeout: int) -> str:
     return f"{type(exc).__name__}: {exc}"[-500:]
 
 
+def _gspec_error(text: str | None) -> tuple[str, str] | None:
+    if not text:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("schema") == "gspec.error/1":
+            return str(payload.get("code", "")), str(payload.get("message", ""))
+    return None
+
+
+def _nonready_status(code: str) -> str | None:
+    if code == "DATABASE_NOT_FOUND":
+        return "unavailable"
+    if code == "TYPING_NO_SCHEME":
+        return "no_scheme"
+    return None
+
+
 def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> int:
     gspec = shutil.which("gspec")
     if gspec is None:
-        out.write_text(
-            json.dumps(
-                {"status": "skipped", "reason": "gspec not found in PATH", "db": db},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        _write_payload(
+            out,
+            {"status": "skipped", "reason": "gspec not found in PATH", "db": db},
         )
         return 0
 
@@ -63,13 +98,37 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
             timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        return _write_failure(out, stage="screen", db=db, error=_run_error(exc, timeout))
+        return _write_failure(
+            out, stage="screen", db=db, error=_run_error(exc, timeout)
+        )
     if screen_proc.returncode != 0 or not screen.is_file():
+        code, message = (
+            _gspec_error(screen_proc.stdout)
+            or _gspec_error(screen_proc.stderr)
+            or ("", "")
+        )
+        nonready = _nonready_status(code)
+        if nonready is not None:
+            _write_payload(
+                out,
+                {
+                    "status": nonready,
+                    "stage": "screen",
+                    "db": db,
+                    "error": message or code,
+                    "returncode": screen_proc.returncode,
+                },
+            )
+            return 0
+        detail = (message or screen_proc.stderr or "").strip()
+        if not detail:
+            detail = f"gspec screen exited with {screen_proc.returncode}"
         return _write_failure(
             out,
             stage="screen",
             db=db,
-            error=(screen_proc.stderr or "")[-500:],
+            error=detail[-500:],
+            returncode=screen_proc.returncode,
         )
 
     try:
@@ -80,23 +139,68 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
             timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        return _write_failure(out, stage="typing", db=db, error=_run_error(exc, timeout))
-    if typing_proc.returncode != 0:
+        return _write_failure(
+            out, stage="typing", db=db, error=_run_error(exc, timeout)
+        )
+    code, message = (
+        _gspec_error(typing_proc.stdout)
+        or _gspec_error(typing_proc.stderr)
+        or ("", "")
+    )
+    nonready = _nonready_status(code)
+    if nonready is not None:
+        _write_payload(
+            out,
+            {
+                "status": nonready,
+                "stage": "typing",
+                "db": db,
+                "error": message or code,
+                "returncode": typing_proc.returncode,
+            },
+        )
+        return 0
+    if code:
         return _write_failure(
             out,
             stage="typing",
             db=db,
-            error=(typing_proc.stderr or "")[-500:],
+            error=(message or code)[-500:],
+            returncode=typing_proc.returncode,
+        )
+    if typing_proc.returncode != 0:
+        detail = (typing_proc.stderr or "").strip()
+        if not detail:
+            detail = f"gspec typing exited with {typing_proc.returncode}"
+        return _write_failure(
+            out,
+            stage="typing",
+            db=db,
+            error=detail[-500:],
+            returncode=typing_proc.returncode,
         )
     try:
         payload = json.loads(typing_proc.stdout)
     except ValueError:
-        return _write_failure(out, stage="typing", db=db, error="non-JSON output")
+        return _write_failure(
+            out,
+            stage="typing",
+            db=db,
+            error="non-JSON output",
+            returncode=typing_proc.returncode,
+        )
+    if not isinstance(payload, dict):
+        return _write_failure(
+            out,
+            stage="typing",
+            db=db,
+            error="typing result is not a JSON object",
+            returncode=typing_proc.returncode,
+        )
 
-    if isinstance(payload, dict):
-        payload["status"] = "ran"
-        payload["screen_tsv"] = str(screen)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload["status"] = "ran"
+    payload["screen_tsv"] = str(screen)
+    _write_payload(out, payload)
     return 0
 
 

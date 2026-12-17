@@ -9,9 +9,10 @@
 - ``data/bacmap.sqlite`` → ``data_migrations()``（菌株元数据、检验结果）
 - ``data/knowledge.sqlite`` → ``knowledge_migrations()``（文献知识库 + FTS5 触发器）
 
-DDL 的唯一来源仍是各 store 模块（本模块只做**文件级**汇总，避免复制粘贴漂移）；
-延迟导入避免循环依赖。只追加，不修改已发布的迁移；旧库由基线迁移
-（``CREATE … IF NOT EXISTS``）无损纳管并自动备份。
+已发布迁移（``data_migrations()`` / ``knowledge_migrations()``）以不可变字面量
+快照冻结在本模块，避免未来修改 store 模块的 DDL 常量时悄悄改写历史迁移：
+只追加新迁移，不修改已发布语句；旧库由基线迁移（``CREATE … IF NOT EXISTS``）
+无损纳管并自动备份。``STRAIN_INDEX_DDL`` 仍供 GOM 迁移 2 与索引服务共用。
 """
 
 from __future__ import annotations
@@ -58,175 +59,336 @@ STRAIN_INDEX_DDL = (
 
 
 def data_migrations() -> tuple[Migration, ...]:
-    """data/bacmap.sqlite 的清单：菌株元数据与检验结果共用同一文件。"""
-    from bacmap.store.chat import (
-        CHAT_AUTO_INTERPRET_DDL,
-        CHAT_INDEXES,
-        CHAT_MESSAGES_DDL,
-        CHAT_SESSIONS_DDL,
-    )
-    from bacmap.store.import_jobs import (
-        IMPORT_JOB_DDL,
-        IMPORT_JOB_INDEXES,
-        IMPORT_JOB_V7,
-    )
-    from bacmap.store.isolates import ISOLATES_DDL
-    from bacmap.store.lab_results import DDL_STATEMENTS as LAB_DDL
-    from bacmap.store.library_metadata import DDL_STATEMENTS as LIBRARY_META_DDL
-    from bacmap.store.specimen_metadata import DDL_STATEMENTS as SPECIMEN_META_DDL
-    from bacmap.store.specimens import SPECIMENS_DDL
-    from bacmap.store.strain_metadata import DDL_STATEMENTS as META_DDL
-    from bacmap.store.users import (
-        ACCOUNT_INDEXES,
-        API_TOKENS_DDL,
-        SESSIONS_DDL,
-        USERS_DDL,
-    )
+    """data/bacmap.sqlite 的清单：菌株元数据与检验结果共用同一文件。
 
-    return (
-        Migration(1, "baseline: strain metadata, lab results", (*META_DDL, *LAB_DDL)),
-        Migration(2, "isolates: biological entity + lineage", (ISOLATES_DDL,)),
-        Migration(
-            3,
-            "specimens: sample entity + isolate specimen link (legacy shadow 1:1)",
-            (
-                SPECIMENS_DDL,
-                "ALTER TABLE isolates ADD COLUMN specimen_id TEXT",
-                "CREATE INDEX IF NOT EXISTS idx_isolates_specimen"
-                " ON isolates(specimen_id)",
-                # 影子样本：旧库里每株 isolate 生成一个同名样本（1:1，origin=legacy），
-                # 查询/报表行为与迁移前完全一致；真实样本编号后续可导入覆盖关联。
-                "INSERT OR IGNORE INTO specimens"
-                " (specimen_id, origin, note, created_at, updated_at)"
-                " SELECT isolate_id, 'legacy',"
-                " 'shadow specimen migrated 1:1 (v1.10.27)',"
-                " created_at, updated_at FROM isolates"
-                " WHERE isolate_id NOT IN (SELECT specimen_id FROM specimens)",
-                "UPDATE isolates SET specimen_id = isolate_id"
-                " WHERE specimen_id IS NULL",
-            ),
+    已发布迁移（1–11）以不可变字面量快照冻结；只允许追加新迁移，禁止改写
+    历史语句，也不得再引用模块内可变的 DDL 常量。
+    """
+    return _FROZEN_DATA_MIGRATIONS
+
+
+_FROZEN_DATA_MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        1,
+        'baseline: strain metadata, lab results',
+        (
+            'CREATE TABLE IF NOT EXISTS strain_metadata (\n     '
+            '   strain_id       TEXT PRIMARY KEY,\n        sampl'
+            'e_id       TEXT NOT NULL,\n        submitting_lab  '
+            'TEXT,\n        submit_date     TEXT,\n        receiv'
+            'er        TEXT,\n        patient_id      TEXT,\n    '
+            '    patient_name    TEXT,\n        patient_age     '
+            'INTEGER,\n        patient_gender  TEXT,\n        pat'
+            'ient_phone   TEXT,\n        isolation_date  TEXT,\n '
+            '       province        TEXT,\n        city         '
+            '   TEXT,\n        district        TEXT,\n        fac'
+            'ility        TEXT,\n        sample_source   TEXT,\n '
+            '       sample_type     TEXT,\n        food_category'
+            '   TEXT,\n        food_name       TEXT,\n        col'
+            'lection_date TEXT,\n        symptoms        TEXT,\n '
+            '       onset_date      TEXT,\n        diagnosis    '
+            '   TEXT,\n        outcome         TEXT,\n        hos'
+            'pital        TEXT,\n        outbreak_id     TEXT,\n '
+            '       cluster_note    TEXT,\n        extra        '
+            '   TEXT,\n        created_at      TEXT NOT NULL,\n  '
+            '      updated_at      TEXT\n    )',
+            'CREATE INDEX IF NOT EXISTS idx_meta_sample_id ON s'
+            'train_metadata(sample_id)',
+            'CREATE INDEX IF NOT EXISTS idx_meta_outbreak ON st'
+            'rain_metadata(outbreak_id)',
+            'CREATE INDEX IF NOT EXISTS idx_meta_isolation_date'
+            ' ON strain_metadata(isolation_date)',
+            'CREATE INDEX IF NOT EXISTS idx_meta_province ON strain_metadata(province)',
+            'CREATE TABLE IF NOT EXISTS lab_results (\n        i'
+            'd               TEXT PRIMARY KEY,\n        strain_i'
+            'd        TEXT NOT NULL,\n        category         T'
+            'EXT NOT NULL,\n        test_name        TEXT NOT NU'
+            'LL,\n        method           TEXT,\n        result '
+            '          TEXT NOT NULL,\n        unit             '
+            'TEXT,\n        interpretation   TEXT,\n        stand'
+            'ard         TEXT,\n        tested_date      TEXT,\n '
+            '       tested_by        TEXT,\n        lab         '
+            '     TEXT,\n        notes            TEXT,\n        '
+            'extra            TEXT,\n        created_at       TE'
+            'XT NOT NULL\n    )',
+            'CREATE INDEX IF NOT EXISTS idx_lab_strain ON lab_results(strain_id)',
+            'CREATE INDEX IF NOT EXISTS idx_lab_strain_cat ON l'
+            'ab_results(strain_id, category)',
+            'CREATE INDEX IF NOT EXISTS idx_lab_category ON lab_results(category)',
         ),
-        Migration(
-            4,
-            "accounts: users, sessions, API tokens; specimen/isolate ownership",
-            (
-                USERS_DDL,
-                SESSIONS_DDL,
-                API_TOKENS_DDL,
-                *ACCOUNT_INDEXES,
-                "ALTER TABLE specimens ADD COLUMN owner_user_id TEXT",
-                "ALTER TABLE isolates ADD COLUMN owner_user_id TEXT",
-                "CREATE INDEX IF NOT EXISTS idx_specimens_owner"
-                " ON specimens(owner_user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_isolates_owner"
-                " ON isolates(owner_user_id)",
-            ),
+    ),
+    Migration(
+        2,
+        'isolates: biological entity + lineage',
+        (
+            '\nCREATE TABLE IF NOT EXISTS isolates (\n    isolate'
+            '_id  TEXT PRIMARY KEY,\n    lineage_id  TEXT,\n    p'
+            'assage     INTEGER,\n    created_at  TEXT NOT NULL,'
+            '\n    updated_at  TEXT NOT NULL\n)\n',
         ),
-        Migration(
-            5,
-            "wet-lab layers: specimen/library metadata; lab subject",
-            (
-                *SPECIMEN_META_DDL,
-                *LIBRARY_META_DDL,
-                "ALTER TABLE lab_results ADD COLUMN subject_type TEXT NOT NULL"
-                " DEFAULT 'isolate'",
-                "ALTER TABLE lab_results ADD COLUMN subject_id TEXT",
-                "UPDATE lab_results SET subject_id = strain_id"
-                " WHERE subject_id IS NULL",
-                "CREATE INDEX IF NOT EXISTS idx_lab_subject"
-                " ON lab_results(subject_type, subject_id)",
-            ),
+    ),
+    Migration(
+        3,
+        'specimens: sample entity + isolate specimen link (legacy shadow 1:1)',
+        (
+            '\nCREATE TABLE IF NOT EXISTS specimens (\n    specim'
+            'en_id TEXT PRIMARY KEY,\n    origin      TEXT NOT N'
+            "ULL DEFAULT '',\n    note        TEXT NOT NULL DEFA"
+            "ULT '',\n    created_at  TEXT NOT NULL,\n    updated"
+            '_at  TEXT NOT NULL\n)\n',
+            'ALTER TABLE isolates ADD COLUMN specimen_id TEXT',
+            'CREATE INDEX IF NOT EXISTS idx_isolates_specimen ON isolates(specimen_id)',
+            'INSERT OR IGNORE INTO specimens (specimen_id, orig'
+            'in, note, created_at, updated_at) SELECT isolate_i'
+            "d, 'legacy', 'shadow specimen migrated 1:1 (v1.10."
+            "27)', created_at, updated_at FROM isolates WHERE i"
+            'solate_id NOT IN (SELECT specimen_id FROM specimen'
+            's)',
+            'UPDATE isolates SET specimen_id = isolate_id WHERE specimen_id IS NULL',
         ),
-        Migration(
-            6,
-            "import proposals: uploaded files awaiting analyst/admin review",
-            (IMPORT_JOB_DDL, *IMPORT_JOB_INDEXES),
+    ),
+    Migration(
+        4,
+        'accounts: users, sessions, API tokens; specimen/isolate ownership',
+        (
+            '\nCREATE TABLE IF NOT EXISTS users (\n    user_id   '
+            '   TEXT PRIMARY KEY,\n    username     TEXT NOT NUL'
+            'L UNIQUE COLLATE NOCASE,\n    password_hash TEXT NO'
+            'T NULL,\n    role         TEXT NOT NULL CHECK (role'
+            " IN ('admin','analyst','researcher','user')),\n    "
+            "display_name TEXT NOT NULL DEFAULT '',\n    disable"
+            'd     INTEGER NOT NULL DEFAULT 0,\n    created_at  '
+            ' TEXT NOT NULL,\n    updated_at   TEXT NOT NULL\n)\n',
+            '\nCREATE TABLE IF NOT EXISTS web_sessions (\n    ses'
+            'sion_hash TEXT PRIMARY KEY,\n    user_id      TEXT '
+            'NOT NULL,\n    created_at   TEXT NOT NULL,\n    expi'
+            'res_at   TEXT NOT NULL,\n    last_seen_at TEXT NOT '
+            "NULL,\n    client_ip    TEXT NOT NULL DEFAULT '',\n "
+            "   user_agent   TEXT NOT NULL DEFAULT ''\n)\n",
+            '\nCREATE TABLE IF NOT EXISTS api_tokens (\n    token'
+            '_hash   TEXT PRIMARY KEY,\n    user_id      TEXT NO'
+            "T NULL,\n    name         TEXT NOT NULL DEFAULT '',"
+            '\n    created_at   TEXT NOT NULL,\n    last_used_at '
+            "TEXT NOT NULL DEFAULT '',\n    expires_at   TEXT NO"
+            "T NULL DEFAULT '',\n    revoked_at   TEXT NOT NULL "
+            "DEFAULT ''\n)\n",
+            'CREATE INDEX IF NOT EXISTS idx_sessions_user ON web_sessions(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_tokens_user ON api_tokens(user_id)',
+            'ALTER TABLE specimens ADD COLUMN owner_user_id TEXT',
+            'ALTER TABLE isolates ADD COLUMN owner_user_id TEXT',
+            'CREATE INDEX IF NOT EXISTS idx_specimens_owner ON specimens(owner_user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_isolates_owner ON isolates(owner_user_id)',
         ),
-        Migration(
-            7,
-            "wet-lab edit proposals: kind/payload/target/base version",
-            IMPORT_JOB_V7,
+    ),
+    Migration(
+        5,
+        'wet-lab layers: specimen/library metadata; lab subject',
+        (
+            'CREATE TABLE IF NOT EXISTS specimen_metadata (\n   '
+            '     specimen_id TEXT PRIMARY KEY,\n        data_js'
+            "on   TEXT NOT NULL DEFAULT '{}',\n        created_a"
+            't  TEXT NOT NULL,\n        updated_at  TEXT NOT NUL'
+            'L\n    )',
+            'CREATE TABLE IF NOT EXISTS library_metadata (\n    '
+            '    library_id TEXT PRIMARY KEY,\n        specimen_'
+            'id TEXT,\n        isolate_id  TEXT,\n        data_js'
+            "on   TEXT NOT NULL DEFAULT '{}',\n        created_a"
+            't  TEXT NOT NULL,\n        updated_at  TEXT NOT NUL'
+            'L\n    )',
+            'CREATE INDEX IF NOT EXISTS idx_library_meta_specim'
+            'en ON library_metadata(specimen_id)',
+            'CREATE INDEX IF NOT EXISTS idx_library_meta_isolat'
+            'e ON library_metadata(isolate_id)',
+            'ALTER TABLE lab_results ADD COLUMN subject_type TE'
+            "XT NOT NULL DEFAULT 'isolate'",
+            'ALTER TABLE lab_results ADD COLUMN subject_id TEXT',
+            'UPDATE lab_results SET subject_id = strain_id WHERE subject_id IS NULL',
+            'CREATE INDEX IF NOT EXISTS idx_lab_subject ON lab_'
+            'results(subject_type, subject_id)',
         ),
-        Migration(
-            8,
-            "web console chat: sessions + messages",
-            (CHAT_SESSIONS_DDL, CHAT_MESSAGES_DDL, *CHAT_INDEXES),
+    ),
+    Migration(
+        6,
+        'import proposals: uploaded files awaiting analyst/admin review',
+        (
+            '\nCREATE TABLE IF NOT EXISTS import_jobs (\n    job_'
+            'id       TEXT PRIMARY KEY,\n    filename     TEXT N'
+            'OT NULL,\n    file_sha256  TEXT NOT NULL,\n    file_'
+            'path    TEXT NOT NULL,\n    status       TEXT NOT N'
+            'ULL,\n    created_by   TEXT NOT NULL,\n    created_a'
+            't   TEXT NOT NULL,\n    updated_at   TEXT NOT NULL,'
+            "\n    reviewed_by  TEXT NOT NULL DEFAULT '',\n    re"
+            "viewed_at  TEXT NOT NULL DEFAULT '',\n    review_no"
+            "te  TEXT NOT NULL DEFAULT '',\n    task_id      TEX"
+            "T NOT NULL DEFAULT '',\n    sheet_args   TEXT NOT N"
+            "ULL DEFAULT '{}',\n    summary_json TEXT NOT NULL D"
+            "EFAULT '{}',\n    errors_json  TEXT NOT NULL DEFAUL"
+            "T '[]'\n)\n",
+            'CREATE INDEX IF NOT EXISTS idx_import_jobs_status '
+            'ON import_jobs(status, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_import_jobs_creator'
+            ' ON import_jobs(created_by, created_at)',
         ),
-        Migration(
-            9,
-            "chat milestone auto-interpretation dedupe",
-            (CHAT_AUTO_INTERPRET_DDL,),
+    ),
+    Migration(
+        7,
+        'wet-lab edit proposals: kind/payload/target/base version',
+        (
+            "ALTER TABLE import_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'import'",
+            "ALTER TABLE import_jobs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE import_jobs ADD COLUMN target_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE import_jobs ADD COLUMN target_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE import_jobs ADD COLUMN base_version TEXT NOT NULL DEFAULT ''",
+            'CREATE INDEX IF NOT EXISTS idx_import_jobs_target '
+            'ON import_jobs(target_type, target_id, status)',
         ),
-        Migration(
-            10,
-            "accounts: researcher role (users table rebuild)",
-            (
-                """CREATE TABLE users_v10 (
-                    user_id      TEXT PRIMARY KEY,
-                    username     TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    password_hash TEXT NOT NULL,
-                    role         TEXT NOT NULL CHECK (
-                        role IN ('admin','analyst','researcher','user')
-                    ),
-                    display_name TEXT NOT NULL DEFAULT '',
-                    disabled     INTEGER NOT NULL DEFAULT 0,
-                    created_at   TEXT NOT NULL,
-                    updated_at   TEXT NOT NULL
-                )""",
-                "INSERT INTO users_v10 (user_id, username, password_hash, role,"
-                " display_name, disabled, created_at, updated_at)"
-                " SELECT user_id, username, password_hash, role, display_name, disabled,"
-                " created_at, updated_at FROM users",
-                "DROP TABLE users",
-                "ALTER TABLE users_v10 RENAME TO users",
-            ),
+    ),
+    Migration(
+        8,
+        'web console chat: sessions + messages',
+        (
+            '\nCREATE TABLE IF NOT EXISTS chat_sessions (\n    se'
+            'ssion_id     TEXT PRIMARY KEY,\n    owner_user_id  '
+            'TEXT NOT NULL,\n    title          TEXT NOT NULL DE'
+            "FAULT '',\n    backend_id     TEXT NOT NULL DEFAULT"
+            " 'builtin',\n    linked_tasks   TEXT NOT NULL DEFAU"
+            "LT '[]',\n    created_at     TEXT NOT NULL,\n    upd"
+            'ated_at     TEXT NOT NULL\n)\n',
+            '\nCREATE TABLE IF NOT EXISTS chat_messages (\n    me'
+            'ssage_id     TEXT PRIMARY KEY,\n    session_id     '
+            'TEXT NOT NULL,\n    role           TEXT NOT NULL CH'
+            "ECK (role IN ('user', 'assistant', 'system')),\n   "
+            " content        TEXT NOT NULL DEFAULT '',\n    thin"
+            "king       TEXT NOT NULL DEFAULT '',\n    tool_call"
+            "s     TEXT NOT NULL DEFAULT '[]',\n    cards       "
+            "   TEXT NOT NULL DEFAULT '[]',\n    backend_id     "
+            "TEXT NOT NULL DEFAULT '',\n    created_at     TEXT "
+            'NOT NULL\n)\n',
+            'CREATE INDEX IF NOT EXISTS idx_chat_sessions_owner'
+            ' ON chat_sessions(owner_user_id, updated_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_chat_messages_sessi'
+            'on ON chat_messages(session_id, created_at ASC)',
         ),
-        Migration(
-            11,
-            "chat session task links table; api token unique ids",
-            (
-                """CREATE TABLE IF NOT EXISTS chat_session_tasks (
-                    session_id TEXT NOT NULL
-                        REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
-                    task_id    TEXT NOT NULL,
-                    PRIMARY KEY (session_id, task_id)
-                )""",
-                "CREATE INDEX IF NOT EXISTS idx_chat_session_tasks_task"
-                " ON chat_session_tasks(task_id)",
-                # 把旧 linked_tasks JSON 列迁到规范化的关联表（坏 JSON 视为空）。
-                """INSERT OR IGNORE INTO chat_session_tasks (session_id, task_id)
-                   SELECT s.session_id, CAST(j.value AS TEXT)
-                   FROM chat_sessions AS s
-                   JOIN json_each(CASE
-                       WHEN json_valid(s.linked_tasks)
-                        AND json_type(s.linked_tasks) = 'array'
-                       THEN s.linked_tasks ELSE '[]' END) AS j
-                   WHERE typeof(j.value) = 'text'
-                     AND CAST(j.value AS TEXT) != ''""",
-                "ALTER TABLE api_tokens ADD COLUMN token_id TEXT NOT NULL DEFAULT ''",
-                # 旧令牌沿用完整 hash 作为稳定唯一 id（截断前缀会碰撞/误撤销）。
-                "UPDATE api_tokens SET token_id = token_hash WHERE token_id = ''",
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_token_id"
-                " ON api_tokens(token_id)",
-            ),
+    ),
+    Migration(
+        9,
+        'chat milestone auto-interpretation dedupe',
+        (
+            '\nCREATE TABLE IF NOT EXISTS chat_auto_interpretati'
+            'ons (\n    session_id     TEXT NOT NULL,\n    task_i'
+            'd        TEXT NOT NULL,\n    milestone      TEXT NO'
+            'T NULL,\n    created_at     TEXT NOT NULL,\n    PRIM'
+            'ARY KEY (session_id, task_id, milestone)\n)\n',
         ),
-    )
+    ),
+    Migration(
+        10,
+        'accounts: researcher role (users table rebuild)',
+        (
+            'CREATE TABLE users_v10 (\n                    user_'
+            'id      TEXT PRIMARY KEY,\n                    user'
+            'name     TEXT NOT NULL UNIQUE COLLATE NOCASE,\n    '
+            '                password_hash TEXT NOT NULL,\n     '
+            '               role         TEXT NOT NULL CHECK (\n'
+            "                        role IN ('admin','analyst'"
+            ",'researcher','user')\n                    ),\n     "
+            '               display_name TEXT NOT NULL DEFAULT '
+            "'',\n                    disabled     INTEGER NOT N"
+            'ULL DEFAULT 0,\n                    created_at   TE'
+            'XT NOT NULL,\n                    updated_at   TEXT'
+            ' NOT NULL\n                )',
+            'INSERT INTO users_v10 (user_id, username, password'
+            '_hash, role, display_name, disabled, created_at, u'
+            'pdated_at) SELECT user_id, username, password_hash'
+            ', role, display_name, disabled, created_at, update'
+            'd_at FROM users',
+            'DROP TABLE users',
+            'ALTER TABLE users_v10 RENAME TO users',
+        ),
+    ),
+    Migration(
+        11,
+        'chat session task links table; api token unique ids',
+        (
+            'CREATE TABLE IF NOT EXISTS chat_session_tasks (\n  '
+            '                  session_id TEXT NOT NULL\n       '
+            '                 REFERENCES chat_sessions(session_'
+            'id) ON DELETE CASCADE,\n                    task_id'
+            '    TEXT NOT NULL,\n                    PRIMARY KEY'
+            ' (session_id, task_id)\n                )',
+            'CREATE INDEX IF NOT EXISTS idx_chat_session_tasks_'
+            'task ON chat_session_tasks(task_id)',
+            'INSERT OR IGNORE INTO chat_session_tasks (session_'
+            'id, task_id)\n                   SELECT s.session_i'
+            'd, CAST(j.value AS TEXT)\n                   FROM c'
+            'hat_sessions AS s\n                   JOIN json_eac'
+            'h(CASE\n                       WHEN json_valid(s.li'
+            'nked_tasks)\n                        AND json_type('
+            "s.linked_tasks) = 'array'\n                       T"
+            "HEN s.linked_tasks ELSE '[]' END) AS j\n           "
+            "        WHERE typeof(j.value) = 'text'\n           "
+            "          AND CAST(j.value AS TEXT) != ''",
+            "ALTER TABLE api_tokens ADD COLUMN token_id TEXT NOT NULL DEFAULT ''",
+            "UPDATE api_tokens SET token_id = token_hash WHERE token_id = ''",
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_t'
+            'oken_id ON api_tokens(token_id)',
+        ),
+    ),
+)
 
 
 def knowledge_migrations() -> tuple[Migration, ...]:
     """data/knowledge.sqlite 的清单（触发器是单条语句，经 execute 逐条执行）。"""
-    from bacmap.store.knowledge import DDL_STATEMENTS
+    return _FROZEN_KNOWLEDGE_MIGRATIONS
 
-    return (
-        Migration(1, "baseline: knowledge entries + fts", DDL_STATEMENTS),
-        # 遗留库（version 0 且已有 entries、但无/陈旧 FTS）纳管后必须重建索引，
-        # 否则条目在库里但全文检索永远为空。
-        Migration(
-            2,
-            "knowledge fts rebuild for legacy entries",
-            ("INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",),
+
+_FROZEN_KNOWLEDGE_MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        1,
+        'baseline: knowledge entries + fts',
+        (
+            'CREATE TABLE IF NOT EXISTS knowledge_entries (\n   '
+            '     id INTEGER PRIMARY KEY AUTOINCREMENT,\n       '
+            " kind TEXT NOT NULL DEFAULT 'literature',\n        "
+            'title TEXT NOT NULL,\n        authors TEXT,\n       '
+            ' year INTEGER,\n        source TEXT,\n        identi'
+            'fier TEXT,\n        content TEXT,\n        imported_'
+            'by TEXT,\n        imported_at TEXT NOT NULL,\n      '
+            '  approved_by TEXT,\n        task_id TEXT\n    )',
+            'CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts U'
+            'SING fts5(\n        title, authors, content, identi'
+            "fier,\n        content='knowledge_entries', content"
+            "_rowid='id'\n    )",
+            'CREATE TRIGGER IF NOT EXISTS knowledge_fts_ai AFTE'
+            'R INSERT ON knowledge_entries BEGIN\n        INSERT'
+            ' INTO knowledge_fts(rowid, title, authors, content'
+            ', identifier)\n        VALUES (new.id, new.title, n'
+            'ew.authors, new.content, new.identifier);\n    END',
+            'CREATE TRIGGER IF NOT EXISTS knowledge_fts_ad AFTE'
+            'R DELETE ON knowledge_entries BEGIN\n        INSERT'
+            ' INTO knowledge_fts(knowledge_fts, rowid, title, a'
+            "uthors, content, identifier)\n        VALUES ('dele"
+            "te', old.id, old.title, old.authors, old.content, "
+            'old.identifier);\n    END',
+            'CREATE TRIGGER IF NOT EXISTS knowledge_fts_au AFTE'
+            'R UPDATE ON knowledge_entries BEGIN\n        INSERT'
+            ' INTO knowledge_fts(knowledge_fts, rowid, title, a'
+            "uthors, content, identifier)\n        VALUES ('dele"
+            "te', old.id, old.title, old.authors, old.content, "
+            'old.identifier);\n        INSERT INTO knowledge_fts'
+            '(rowid, title, authors, content, identifier)\n     '
+            '   VALUES (new.id, new.title, new.authors, new.con'
+            'tent, new.identifier);\n    END',
         ),
-    )
+    ),
+    Migration(
+        2,
+        'knowledge fts rebuild for legacy entries',
+        (
+            "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')",
+        ),
+    ),
+)
 
 
 def pending_migrations(
@@ -240,6 +402,11 @@ def pending_migrations(
 
     current = schema_version(path)
     latest = len(migrations)
+    if current < 0:
+        raise MigrationError(
+            f"{path.name} schema version {current} is invalid (negative); "
+            "refusing to inspect a corrupted version marker"
+        )
     if current > latest:
         raise MigrationError(
             f"{path.name} schema version {current} is newer than this bacmap "

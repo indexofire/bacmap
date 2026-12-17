@@ -91,16 +91,106 @@ def sha256_file(path: Path) -> str:
 
 
 def _count_rows(path: Path) -> int:
-    """Count data rows: JSON array length, or CSV lines minus the header."""
-    if path.suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return len(data) if isinstance(data, list) else 1
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        return max(0, sum(1 for _ in fh) - 1)
+    """Count semantic data rows: JSON array length or CSV/TSV records.
+
+    CSV/TSV uses the csv module so quoted embedded newlines count as one record
+    and blank lines are ignored. Corrupt JSON raises ValueError (callers convert
+    it into a structured check failure).
+    """
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"invalid JSON: {exc}") from exc
+        if isinstance(data, list):
+            return len(data)
+        return 1
+    delimiter = "\t" if suffix in {".tsv", ".tab"} else ","
+    with path.open(encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.reader(fh, delimiter=delimiter)
+        header = next(reader, None)
+        if header is None:
+            return 0
+        rows = 0
+        for row in reader:
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            rows += 1
+        return rows
+
+
+def _check_benchmark_file(
+    root_resolved: Path, rel: str, spec: object
+) -> tuple[dict, Path | None]:
+    rel_path = Path(rel)
+    entry: dict[str, object] = {
+        "file": rel,
+        "exists": False,
+        "ok": False,
+    }
+    if not rel or rel_path.is_absolute() or ".." in rel_path.parts:
+        entry["error"] = "unsafe manifest path"
+        return entry, None
+    if not isinstance(spec, dict):
+        entry["error"] = "invalid file spec"
+        return entry, None
+    resolved = (root_resolved / rel_path).resolve()
+    if not resolved.is_relative_to(root_resolved):
+        entry["error"] = "path escapes benchmark root"
+        return entry, None
+    exists = resolved.is_file()
+    entry["exists"] = exists
+    if not exists:
+        entry["error"] = "file missing"
+        return entry, resolved
+    actual = sha256_file(resolved)
+    expected = str(spec.get("sha256") or "").strip().lower()
+    entry["sha256"] = actual
+    entry["sha256_ok"] = bool(expected) and actual == expected
+    if spec.get("min_rows") is not None:
+        try:
+            min_rows = int(spec["min_rows"])
+        except (TypeError, ValueError):
+            min_rows = -1
+        try:
+            rows = _count_rows(resolved)
+        except (OSError, ValueError) as exc:
+            entry["rows_ok"] = False
+            entry["error"] = f"row count failed: {exc}"
+        else:
+            entry["rows"] = rows
+            entry["rows_ok"] = min_rows >= 0 and rows >= min_rows
+    else:
+        entry["rows_ok"] = True
+    entry["ok"] = bool(entry["sha256_ok"] and entry["rows_ok"])
+    return entry, resolved
+
+
+def _find_extra_files(
+    root_resolved: Path, manifest_resolved: Path, declared_paths: set[Path]
+) -> list[str]:
+    extra_files: list[str] = []
+    if not root_resolved.is_dir():
+        return extra_files
+    for candidate in sorted(root_resolved.rglob("*")):
+        try:
+            if not candidate.is_file():
+                continue
+            resolved_candidate = candidate.resolve()
+            rel_text = candidate.relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        if resolved_candidate == manifest_resolved:
+            continue
+        if resolved_candidate in declared_paths:
+            continue
+        extra_files.append(rel_text)
+    return extra_files
 
 
 def verify_benchmark_dir(root: Path | str, manifest_path: Path | str | None = None) -> dict:
-    """校验本地基准快照：文件存在、SHA-256、最小行数。
+    """校验本地基准快照：文件存在、SHA-256、最小行数、无清单外文件。
 
     manifest 缺失时返回 ``available=False``；校验失败返回 ``ok=False`` 并保留逐项
     ``checks``，便于 CI/运维定位，而不是静默使用被替换的数据。
@@ -117,7 +207,7 @@ def verify_benchmark_dir(root: Path | str, manifest_path: Path | str | None = No
         }
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return {
             "dataset": root.name,
             "available": True,
@@ -134,53 +224,37 @@ def verify_benchmark_dir(root: Path | str, manifest_path: Path | str | None = No
             "checks": [],
         }
     root_resolved = root.resolve()
+    manifest_resolved = manifest.resolve()
     checks: list[dict] = []
+    declared_paths: set[Path] = set()
     for rel, spec in data["files"].items():
-        rel_text = str(rel)
-        rel_path = Path(rel_text)
-        entry: dict[str, object] = {
-            "file": rel_text,
-            "exists": False,
-            "ok": False,
-        }
-        if not rel_text or rel_path.is_absolute() or ".." in rel_path.parts:
-            entry["error"] = "unsafe manifest path"
-            checks.append(entry)
-            continue
-        path = root / rel_path
-        resolved = path.resolve()
-        if not resolved.is_relative_to(root_resolved):
-            entry["error"] = "path escapes benchmark root"
-            checks.append(entry)
-            continue
-        exists = resolved.is_file()
-        entry["exists"] = exists
-        if exists and isinstance(spec, dict):
-            actual = sha256_file(resolved)
-            expected = str(spec.get("sha256") or "").strip().lower()
-            entry["sha256"] = actual
-            entry["sha256_ok"] = bool(expected) and actual == expected
-            if spec.get("min_rows") is not None:
-                try:
-                    min_rows = int(spec["min_rows"])
-                except (TypeError, ValueError):
-                    min_rows = -1
-                rows = _count_rows(resolved)
-                entry["rows"] = rows
-                entry["rows_ok"] = min_rows >= 0 and rows >= min_rows
-            else:
-                entry["rows_ok"] = True
-            entry["ok"] = bool(entry["sha256_ok"] and entry["rows_ok"])
-        elif exists:
-            entry["error"] = "invalid file spec"
+        entry, declared = _check_benchmark_file(root_resolved, str(rel), spec)
         checks.append(entry)
-    return {
+        if declared is not None:
+            declared_paths.add(declared)
+    extra_files = _find_extra_files(root_resolved, manifest_resolved, declared_paths)
+    diagnostics = [f"extra file not listed in manifest: {rel}" for rel in extra_files]
+    for rel in extra_files:
+        checks.append(
+            {
+                "file": rel,
+                "exists": True,
+                "extra": True,
+                "ok": False,
+                "error": "file not listed in manifest",
+            }
+        )
+    result: dict = {
         "dataset": data.get("dataset", root.name),
         "version": data.get("version", ""),
         "available": True,
-        "ok": bool(checks) and all(c["ok"] for c in checks),
+        "ok": bool(checks) and all(c["ok"] for c in checks) and not extra_files,
         "checks": checks,
+        "extra_files": extra_files,
     }
+    if diagnostics:
+        result["diagnostics"] = diagnostics
+    return result
 
 
 def _bvbrc_stratum(row: dict[str, str]) -> str:
@@ -276,10 +350,12 @@ def run_bvbrc_amr_benchmark(data_dir: Path | str) -> dict:
     verification = (
         verify_benchmark_dir(root) if (root / "manifest.json").is_file() else None
     )
+    integrity_ok = True if verification is None else bool(verification.get("ok"))
     return {
         "suite": "bvbrc-amr-real",
         "available": True,
-        "passed": all(r["pass"] for r in results),
+        "passed": all(r["pass"] for r in results) and integrity_ok,
+        "integrity_ok": integrity_ok,
         "n_labels": len(labels),
         "n_excluded_intermediate": intermediate,
         "multiplicity": "Benjamini-Hochberg FDR across targets",

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,14 @@ from typing import Any
 
 from bacmap.research.store import RESEARCH_MIGRATIONS, research_db_path
 from bacmap.store.migrations import migrate
+
+
+class ArtifactCorruptionError(ValueError):
+    """Content-addressed artifact failed path/hash/JSON integrity verification."""
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant is not allowed: {value}")
 
 
 def _now() -> str:
@@ -109,6 +118,12 @@ class DagStore:
             (artifact_id,),
         ).fetchone()
         return int(row["data_class"]) if row is not None else None
+
+    def artifact_metadata(self, artifact_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM dag_artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     # ---- nodes --------------------------------------------------------
 
@@ -211,28 +226,36 @@ class DagStore:
         data_class: int = 2,
     ) -> str:
         payload = json.dumps(
-            {"type": type_, "value": value}, sort_keys=True, ensure_ascii=False
+            {"type": type_, "value": value},
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
         ).encode()
         digest = hashlib.sha256(payload).hexdigest()
         artifact_id = f"sha256:{digest}"
         path = self.artifacts_dir / digest[:2] / f"{digest}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         existing: bytes | None = None
-        if path.is_file():
-            try:
+        try:
+            file_stat = path.lstat()
+            if stat.S_ISREG(file_stat.st_mode):
                 existing = path.read_bytes()
-            except OSError:
-                # Unreadable/corrupt cached file is rewritten atomically below.
-                existing = None
+        except OSError:
+            # Missing/unreadable/corrupt cached file is rewritten atomically below.
+            existing = None
         if existing != payload:
             # Atomic replace also repairs a crash-truncated/corrupt cached file.
             _atomic_write_bytes(path, payload)
         now = _now()
         with self._conn:
             self._conn.execute(
-                "INSERT OR IGNORE INTO dag_artifacts (artifact_id, type, sha256, path,"
+                "INSERT INTO dag_artifacts (artifact_id, type, sha256, path,"
                 " producer_task, producer_node, data_class, size_bytes, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(artifact_id) DO UPDATE SET"
+                " data_class = CASE"
+                "   WHEN excluded.data_class > dag_artifacts.data_class"
+                "   THEN excluded.data_class ELSE dag_artifacts.data_class END",
                 (
                     artifact_id,
                     type_,
@@ -247,14 +270,89 @@ class DagStore:
             )
         return artifact_id
 
+    def _verified_artifact_path(self, relative_path: str) -> Path:
+        """Resolve a stored artifact path without escaping ``artifacts/`` or symlinks."""
+        raw = Path(relative_path)
+        if raw.is_absolute() or not raw.parts or ".." in raw.parts:
+            raise ArtifactCorruptionError(
+                f"artifact path escapes the artifact store: {relative_path!r}"
+            )
+        current = self.home
+        for part in raw.parts:
+            current = current / part
+            try:
+                entry = current.lstat()
+            except OSError as exc:
+                raise ArtifactCorruptionError(
+                    f"artifact file is missing or unreadable: {relative_path!r}"
+                ) from exc
+            if stat.S_ISLNK(entry.st_mode):
+                raise ArtifactCorruptionError(
+                    f"artifact path traverses a symlink: {relative_path!r}"
+                )
+        try:
+            resolved = current.resolve(strict=True)
+        except OSError as exc:
+            raise ArtifactCorruptionError(
+                f"artifact path cannot be resolved: {relative_path!r}"
+            ) from exc
+        artifacts_root = self.artifacts_dir.resolve()
+        if not resolved.is_relative_to(artifacts_root):
+            raise ArtifactCorruptionError(
+                f"artifact path escapes artifacts directory: {relative_path!r}"
+            )
+        if not stat.S_ISREG(current.lstat().st_mode):
+            raise ArtifactCorruptionError(
+                f"artifact path is not a regular file: {relative_path!r}"
+            )
+        return current
+
+    @staticmethod
+    def _read_regular_file(path: Path) -> bytes:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise ArtifactCorruptionError(f"artifact file cannot be opened: {path}") from exc
+        try:
+            file_stat = os.fstat(fd)
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise ArtifactCorruptionError(f"artifact is not a regular file: {path}")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                return handle.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
     def load_artifact(self, artifact_id: str) -> dict[str, Any]:
         row = self._conn.execute(
-            "SELECT path FROM dag_artifacts WHERE artifact_id = ?", (artifact_id,)
+            "SELECT path, sha256 FROM dag_artifacts WHERE artifact_id = ?",
+            (artifact_id,),
         ).fetchone()
         if row is None:
             raise KeyError(f"no such artifact: {artifact_id}")
-        path = self.home / str(row["path"])
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        path = self._verified_artifact_path(str(row["path"]))
+        data = self._read_regular_file(path)
+        digest = hashlib.sha256(data).hexdigest()
+        expected = str(row["sha256"])
+        if digest != expected or artifact_id != f"sha256:{digest}":
+            raise ArtifactCorruptionError(
+                f"artifact content hash mismatch for {artifact_id}:"
+                f" expected {expected}, got {digest}"
+            )
+        try:
+            loaded = json.loads(
+                data.decode("utf-8"), parse_constant=_reject_json_constant
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ArtifactCorruptionError(
+                f"artifact {artifact_id} is not valid strict JSON: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise ArtifactCorruptionError(
+                f"artifact {artifact_id} payload is not a JSON object"
+            )
         return dict(loaded)
 
     def gc(self, *, keep_days: int = 0, dry_run: bool = True) -> dict[str, Any]:
@@ -290,7 +388,10 @@ class DagStore:
                 self._conn.execute(
                     "DELETE FROM dag_artifacts WHERE artifact_id = ?", (row["artifact_id"],)
                 )
-                path = self.home / str(row["path"])
+                try:
+                    path = self._verified_artifact_path(str(row["path"]))
+                except ArtifactCorruptionError:
+                    continue
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
             self._conn.commit()

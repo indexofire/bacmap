@@ -96,7 +96,11 @@ def _tolerate_legacy_mlst_fixture(steps: dict[str, Any], verification: Any) -> b
 
 
 def evaluate_analysis_claims(
-    interpretation_text: str, summary: dict[str, Any], sample_id: str
+    interpretation_text: str,
+    summary: dict[str, Any],
+    sample_id: str,
+    *,
+    allow_legacy_fixture: bool = False,
 ) -> GateResult:
     """分析结论门：解读文本 vs 管线事实（Source of Truth）。
 
@@ -168,9 +172,14 @@ def evaluate_analysis_claims(
             },
             evaluated_at=now,
         )
-    if not verification.passed and not _tolerate_legacy_mlst_fixture(
-        steps, verification
-    ):
+    # 生产门 fail-closed：旧 salmonella_2 夹具兼容只能由显式调用方（测试/迁移）
+    # 打开 allow_legacy_fixture，在线任务摘要绝不豁免确定性校验失败。
+    legacy_ok = bool(
+        allow_legacy_fixture
+        and not verification.passed
+        and _tolerate_legacy_mlst_fixture(steps, verification)
+    )
+    if not verification.passed and not legacy_ok:
         failed_checks = [
             {"name": check.name, "message": check.message}
             for check in verification.checks
@@ -266,7 +275,7 @@ def _record_list(value: Any) -> list[dict[str, Any]]:
     return [r for r in value if isinstance(r, dict)]
 
 
-def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:
+def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:  # noqa: C901
     """特征库发布门（ADR-07/19）：纳入菌株逐项检查 + D4 泄漏防御。
 
     检查：非空候选、无重复菌株、物种可规范化、分离日期/地区/来源齐备、
@@ -320,6 +329,12 @@ def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:
             problems.append(f"d4_leak:{sid}:{leaked}")
     if not strains:
         problems.append("empty_candidate")
+    if isinstance(candidate, dict) and candidate.get("schema") == "baseline_candidate/2":
+        from bacmap.store import baseline
+
+        for problem in baseline.recheck_candidate(candidate):
+            if problem not in problems:
+                problems.append(problem)
     details = {
         "n_strains": len(strains),
         "n_excluded": len(excluded) if isinstance(excluded, list) else 0,

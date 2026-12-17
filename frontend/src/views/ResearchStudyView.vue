@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import LongId from '../components/LongId.vue'
@@ -17,6 +17,7 @@ import { fmtTime, jsonText, shortId } from '../lib/format'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { EVIDENCE_LEVEL_OPTIONS } from '../lib/research'
+import { RUN_PAGE_LIMIT, scanRuns } from '../lib/runs'
 
 const route = useRoute()
 const router = useRouter()
@@ -30,9 +31,22 @@ const claims = ref<ResearchClaim[]>([])
 const experiments = ref<ResearchExperiment[]>([])
 const readiness = ref<ResearchReadiness | null>(null)
 const runs = ref<RunRow[]>([])
+const runCache = ref<Record<string, RunRow>>({})
+const runsTotal = ref(0)
+const runsLoaded = ref(0)
+const runsHasMore = ref(false)
+const runsLoading = ref(false)
+const runsError = ref('')
+const runsProgress = ref('')
+const runsTruncated = ref(false)
+const STUDY_LIST_LIMIT = 200
+const RUN_SEARCH_MATCH_LIMIT = 50
+let runSearchTimer: ReturnType<typeof setTimeout> | undefined
+let runRequestSeq = 0
 const loading = ref(true)
 const busy = ref('')
 const error = ref('')
+const sectionErrors = ref<Record<string, string>>({})
 const notice = ref('')
 const cohortForm = ref({ name: '', run_ids: [] as string[] })
 const runQuery = ref('')
@@ -53,50 +67,146 @@ const claimForm = ref({
   evidence: '{}',
 })
 const reviewDecisions = ref<Record<string, string>>({})
-const filteredRuns = computed(() => {
-  const q = runQuery.value.trim().toLowerCase()
-  const complete = runs.value.filter((run) => run.usable !== false)
-  const rows = q
-    ? complete.filter((run) =>
-        [
-          run.run_id,
-          run.task_id ?? '',
-          run.started_at ?? '',
-          ...(run.strain_ids ?? []),
-        ]
-          .join(' ')
-          .toLowerCase()
-          .includes(q),
-      )
-    : complete
-  return rows.slice(0, 50)
+const filteredRuns = computed(() => runs.value)
+
+function rememberRuns(items: RunRow[]) {
+  if (!items.length) return
+  const next = { ...runCache.value }
+  for (const item of items) next[item.run_id] = item
+  runCache.value = next
+}
+
+async function loadRunsInitial() {
+  const seq = ++runRequestSeq
+  runsLoading.value = true
+  runsError.value = ''
+  runsProgress.value = ''
+  runsTruncated.value = false
+  try {
+    const page = await api.runsPage(0, RUN_PAGE_LIMIT, 'started_at', 'desc')
+    if (seq !== runRequestSeq) return
+    rememberRuns(page.items)
+    runs.value = page.items.filter((run) => run.usable !== false)
+    runsTotal.value = page.total
+    runsLoaded.value = page.items.length
+    runsHasMore.value = page.items.length > 0 && runsLoaded.value < page.total
+  } catch (err) {
+    if (seq !== runRequestSeq) return
+    runsError.value = err instanceof Error ? err.message : '加载运行记录失败'
+  } finally {
+    if (seq === runRequestSeq) runsLoading.value = false
+  }
+}
+
+async function loadMoreRuns() {
+  if (runsLoading.value || runQuery.value.trim() || !runsHasMore.value) return
+  const seq = ++runRequestSeq
+  runsLoading.value = true
+  runsError.value = ''
+  try {
+    const page = await api.runsPage(runsLoaded.value, RUN_PAGE_LIMIT, 'started_at', 'desc')
+    if (seq !== runRequestSeq) return
+    rememberRuns(page.items)
+    const known = new Set(runs.value.map((run) => run.run_id))
+    const more = page.items
+      .filter((run) => run.usable !== false)
+      .filter((run) => !known.has(run.run_id))
+    runs.value = [...runs.value, ...more]
+    runsTotal.value = page.total
+    runsLoaded.value += page.items.length
+    runsHasMore.value = page.items.length > 0 && runsLoaded.value < page.total
+  } catch (err) {
+    if (seq !== runRequestSeq) return
+    runsError.value = err instanceof Error ? err.message : '加载更多运行记录失败'
+  } finally {
+    if (seq === runRequestSeq) runsLoading.value = false
+  }
+}
+
+async function searchRunsAll() {
+  const q = runQuery.value.trim()
+  if (!q) {
+    await loadRunsInitial()
+    return
+  }
+  const seq = ++runRequestSeq
+  runsLoading.value = true
+  runsError.value = ''
+  runsProgress.value = '正在搜索全部运行记录…'
+  runsTruncated.value = false
+  try {
+    const result = await scanRuns({
+      query: q,
+      includeIncomplete: false,
+      maxMatches: RUN_SEARCH_MATCH_LIMIT,
+      isCancelled: () => seq !== runRequestSeq,
+      onPage: (loaded, total) => {
+        if (seq === runRequestSeq) runsProgress.value = `正在搜索全部运行记录… ${loaded}/${total}`
+      },
+    })
+    if (seq !== runRequestSeq) return
+    rememberRuns(result.items)
+    runs.value = result.items
+    runsTotal.value = result.total
+    runsLoaded.value = result.scanned
+    runsHasMore.value = false
+    runsTruncated.value = result.truncated
+    runsProgress.value = ''
+  } catch (err) {
+    if (seq !== runRequestSeq) return
+    runsError.value = err instanceof Error ? err.message : '搜索运行记录失败'
+    runsProgress.value = ''
+  } finally {
+    if (seq === runRequestSeq) runsLoading.value = false
+  }
+}
+
+watch(runQuery, () => {
+  if (runSearchTimer) clearTimeout(runSearchTimer)
+  runSearchTimer = setTimeout(() => {
+    runSearchTimer = undefined
+    if (runQuery.value.trim()) void searchRunsAll()
+    else void loadRunsInitial()
+  }, 250)
+})
+
+onBeforeUnmount(() => {
+  if (runSearchTimer) clearTimeout(runSearchTimer)
+  runRequestSeq += 1
 })
 
 async function load() {
   loading.value = true
   error.value = ''
-  try {
-    const [s, co, pl, cl, ex, rd, rn] = await Promise.all([
-      api.getResearchStudy(id),
-      api.listResearchCohorts(id, 100),
-      api.listResearchPlans(id, 100),
-      api.listResearchClaims(id, 100),
-      api.listResearchExperiments(id, 100),
-      api.researchReadiness(id).catch(() => null),
-      api.listRuns(100),
-    ])
-    study.value = s
-    cohorts.value = co
-    plans.value = pl
-    claims.value = cl
-    experiments.value = ex
-    readiness.value = rd
-    runs.value = rn
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载 Study 失败'
-  } finally {
-    loading.value = false
-  }
+  const results = await Promise.allSettled([
+    api.getResearchStudy(id),
+    api.listResearchCohorts(id, STUDY_LIST_LIMIT),
+    api.listResearchPlans(id, STUDY_LIST_LIMIT),
+    api.listResearchClaims(id, STUDY_LIST_LIMIT),
+    api.listResearchExperiments(id, STUDY_LIST_LIMIT),
+    api.researchReadiness(id),
+    loadRunsInitial(),
+  ])
+  const errors: Record<string, string> = {}
+  const [studyRes, cohortsRes, plansRes, claimsRes, expRes, readinessRes] = results
+  if (studyRes.status === 'fulfilled') study.value = studyRes.value
+  else errors.study = studyRes.reason instanceof Error ? studyRes.reason.message : '加载 Study 失败'
+  if (cohortsRes.status === 'fulfilled') cohorts.value = cohortsRes.value
+  else errors.cohorts = '队列加载失败'
+  if (plansRes.status === 'fulfilled') plans.value = plansRes.value
+  else errors.plans = '分析计划加载失败'
+  if (claimsRes.status === 'fulfilled') claims.value = claimsRes.value
+  else errors.claims = '断言加载失败'
+  if (expRes.status === 'fulfilled') experiments.value = expRes.value
+  else errors.experiments = 'Experiment 加载失败'
+  if (readinessRes.status === 'fulfilled') readiness.value = readinessRes.value
+  else readiness.value = null
+  sectionErrors.value = errors
+  const entries = Object.entries(errors)
+  error.value = entries.length
+    ? `部分 Study 数据加载失败：${entries.map(([key, detail]) => `${key}（${detail}）`).join('；')}`
+    : ''
+  loading.value = false
 }
 
 function parseObject(text: string, label: string): Record<string, unknown> {
@@ -126,16 +236,15 @@ async function act(name: string, fn: () => Promise<void>) {
 
 async function createCohort() {
   await act('cohort-create', async () => {
-    const selected = new Set(cohortForm.value.run_ids)
-    const members = runs.value
-      .filter((run) => selected.has(run.run_id))
-      .flatMap((run) =>
-        run.strain_ids.map((strain) => ({
-          isolate_id: strain,
-          dataset_id: strain,
-          run_id: run.run_id,
-        })),
-      )
+    const members = cohortForm.value.run_ids.flatMap((runId) => {
+      const run = runCache.value[runId]
+      if (!run) return []
+      return run.strain_ids.map((strain) => ({
+        isolate_id: strain,
+        dataset_id: strain,
+        run_id: run.run_id,
+      }))
+    })
     if (!members.length) throw new Error('请至少选择一个 run / 成员')
     await api.createResearchCohort({
       study_id: id,
@@ -326,7 +435,17 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
+    <div v-if="error" class="form-error" style="margin-bottom: 16px" role="alert">
+      {{ error }}
+      <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+    </div>
+    <p
+      v-if="!loading && [cohorts.length, plans.length, claims.length, experiments.length].some((n) => n >= STUDY_LIST_LIMIT)"
+      class="card__hint"
+      style="margin-bottom: 12px"
+    >
+      部分列表（队列/计划/断言/Experiment）仅显示最近 {{ STUDY_LIST_LIMIT }} 条（服务端上限）。
+    </p>
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="study">
@@ -429,10 +548,37 @@ onMounted(() => {
                     </span>
                     <code class="run-checklist__id">{{ shortId(run.run_id, 16) }}</code>
                   </label>
-                  <p v-if="!filteredRuns.length" class="card__hint" style="padding: 10px">
-                    没有匹配的运行记录。
+                  <p v-if="runsLoading || runsProgress" class="card__hint" style="padding: 10px" role="status">
+                    <span v-if="runsLoading" class="spinner" />
+                    {{ runsProgress || (runQuery.trim() ? '正在搜索…' : '加载运行记录…') }}
+                  </p>
+                  <p v-else-if="!filteredRuns.length" class="card__hint" style="padding: 10px">
+                    {{
+                      runQuery.trim()
+                        ? '全部运行记录中没有匹配项；换个关键词试试。'
+                        : '还没有可用的运行记录。'
+                    }}
                   </p>
                 </div>
+                <p v-if="runsError" class="form-error" style="margin: 6px 0" role="alert">
+                  {{ runsError }}
+                  <button class="btn btn--ghost btn--sm" type="button" @click="runQuery.trim() ? searchRunsAll() : loadRunsInitial()">
+                    重试
+                  </button>
+                </p>
+                <p v-if="!runQuery.trim() && runsHasMore" class="field__hint">
+                  已读取最近 {{ runsLoaded }} / 共 {{ runsTotal }} 条（仅显示已完成 run）。
+                  <button class="link-btn" type="button" :disabled="runsLoading" @click="loadMoreRuns">
+                    加载更多
+                  </button>
+                  也可输入关键词搜索全部运行记录。
+                </p>
+                <p v-else-if="!runQuery.trim() && runsLoaded < runsTotal" class="field__hint">
+                  当前显示最近 {{ runsLoaded }} / 共 {{ runsTotal }} 条（仅显示已完成 run）；输入关键词可搜索全部运行记录。
+                </p>
+                <p v-if="runQuery.trim() && runsTruncated" class="field__hint">
+                  匹配超过 {{ RUN_SEARCH_MATCH_LIMIT }} 条，仅显示前 {{ RUN_SEARCH_MATCH_LIMIT }} 条；请细化关键词。
+                </p>
                 <p class="field__hint">仅列出已完成 run；选中 run 的全部 strain 会作为成员写入队列；已选 {{ cohortForm.run_ids.length }} 个 run。</p>
               </div>
               <div class="form__actions">

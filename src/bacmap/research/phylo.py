@@ -14,8 +14,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import shutil
 import subprocess
+from datetime import date
 from html import escape
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 PROFILE_SCHEMA: Literal["bacmap.phylo_profile/1"] = "bacmap.phylo_profile/1"
 PLAN_SCHEMA: Literal["bacmap.phylo_plan/1"] = "bacmap.phylo_plan/1"
 XML_SCHEMA: Literal["bacmap.phylo_xml/1"] = "bacmap.phylo_xml/1"
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 Goal = Literal["ml", "bayesian"]
 ClockModel = Literal["strict", "relaxed_lognormal", "random_local", ""]
@@ -96,13 +99,33 @@ def _read_dates(path: Path | None) -> dict[str, str]:
     if not path.is_file():
         raise PhyloError(f"dates file not found: {path}")
     dates: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith("#"):
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
+        line = raw_line.strip("\r\n").strip(" ")
         parts = line.split("\t") if "\t" in line else line.split()
-        if len(parts) < 2:
-            raise PhyloError(f"dates line needs taxon and date: {line!r}")
-        dates[parts[0].strip()] = parts[1].strip()
+        if len(parts) != 2:
+            raise PhyloError(
+                f"dates line needs exactly taxon and date: {raw_line!r}"
+            )
+        taxon = parts[0].strip()
+        date_text = parts[1].strip()
+        if not taxon:
+            raise PhyloError(f"dates line has an empty taxon: {raw_line!r}")
+        if not date_text:
+            raise PhyloError(f"dates line has an empty date: {raw_line!r}")
+        if taxon in dates:
+            raise PhyloError(f"duplicate dates taxon: {taxon}")
+        if not _ISO_DATE_RE.fullmatch(date_text):
+            raise PhyloError(
+                f"dates value must be ISO YYYY-MM-DD: {raw_line!r}"
+            )
+        try:
+            normalized = date.fromisoformat(date_text).isoformat()
+        except ValueError as exc:
+            raise PhyloError(f"invalid calendar date in dates file: {raw_line!r}") from exc
+        dates[taxon] = normalized
     return dates
 
 
@@ -127,6 +150,8 @@ class AlignmentProfile(BaseModel):
     has_dates: bool = False
     date_min: str = ""
     date_max: str = ""
+    dates: dict[str, str] = Field(default_factory=dict)
+    dates_sha256: str = ""
     partitions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -182,6 +207,12 @@ def profile_alignment(
     unknown = sorted(set(date_map) - set(taxa))
     if unknown:
         raise PhyloError(f"dates reference unknown taxa: {', '.join(unknown)}")
+    missing_dates = sorted(set(taxa) - set(date_map))
+    if date_map and missing_dates:
+        raise PhyloError(
+            "dates file must cover all alignment taxa; missing: "
+            + ", ".join(missing_dates)
+        )
     warnings: list[str] = []
     if n_taxa < 4:
         warnings.append("fewer than 4 taxa: tree inference is underpowered")
@@ -206,6 +237,8 @@ def profile_alignment(
         has_dates=bool(date_map),
         date_min=min(date_map.values()) if date_map else "",
         date_max=max(date_map.values()) if date_map else "",
+        dates=date_map,
+        dates_sha256=_sha256_text(_canonical(date_map)) if date_map else "",
         partitions=list(partitions or []),
         warnings=warnings,
     )
@@ -306,19 +339,23 @@ def recommend_plan(profile: AlignmentProfile, goal: Goal = "bayesian") -> PhyloP
     return plan
 
 
-def validate_plan(plan: PhyloPlan, profile: AlignmentProfile) -> list[str]:
-    """Return human-readable issues; an empty list means the plan is structurally valid."""
+def _plan_field_issues(plan: PhyloPlan) -> list[str]:
+    """Parameter-range/structural checks independent of the alignment profile."""
     issues: list[str] = []
-    if plan.profile_sha256 != profile.sha256():
-        issues.append("plan was built from a different alignment profile")
     if plan.analysis == "ml":
         if plan.tool != "iqtree":
             issues.append("ML analysis must use iqtree")
         if plan.bootstrap < 0 or plan.bootstrap > 100_000:
             issues.append("bootstrap must be between 0 and 100000")
+        if plan.chain_length or plan.burn_in or plan.sampling_every:
+            issues.append(
+                "ML analysis must not set BEAST2 chain_length/burn_in/sampling_every"
+            )
     else:
         if plan.tool != "beast2":
             issues.append("Bayesian analysis must use beast2")
+        if plan.bootstrap != 0:
+            issues.append("Bayesian analysis must use bootstrap=0")
         if plan.chain_length < 1_000_000:
             issues.append("BEAST2 chain_length must be >= 1000000")
         if plan.burn_in < 0 or plan.burn_in >= plan.chain_length:
@@ -329,22 +366,110 @@ def validate_plan(plan: PhyloPlan, profile: AlignmentProfile) -> list[str]:
             issues.append("Bayesian analysis requires a clock model")
         if not plan.tree_prior:
             issues.append("Bayesian analysis requires a tree prior")
-    if plan.outgroup and plan.outgroup not in profile.taxa:
-        issues.append(f"outgroup {plan.outgroup!r} is not in the alignment")
     if plan.partitions not in {"none", "by_gene", "by_codon"}:
         issues.append("partitions must be none, by_gene or by_codon")
+    if len(set(plan.rate_heterogeneity)) != len(plan.rate_heterogeneity):
+        issues.append("rate_heterogeneity must not contain duplicates")
     return issues
 
 
-def render_iqtree_command(plan: PhyloPlan, alignment: str | Path, prefix: str) -> list[str]:
+def _template_support_issues(plan: PhyloPlan) -> list[str]:
+    """Fields a plan can express in its type but the target template cannot."""
+    issues: list[str] = []
+    if plan.analysis == "ml":
+        if plan.partitions != "none":
+            issues.append(
+                f"IQ-TREE template v1 does not support partitions={plan.partitions!r};"
+                " only 'none' is implemented"
+            )
+        if plan.clock_model:
+            issues.append("IQ-TREE template does not use clock_model; must be empty")
+        if plan.tree_prior:
+            issues.append("IQ-TREE template does not use tree_prior; must be empty")
+    else:
+        if plan.clock_model and plan.clock_model != "strict":
+            issues.append(
+                "BEAST2 template v1 supports only clock_model='strict'; use the mine path"
+                " for relaxed clocks"
+            )
+        if plan.tree_prior and plan.tree_prior != "coalescent":
+            issues.append(
+                "BEAST2 template v1 supports only tree_prior='coalescent' (constant"
+                " coalescent prior); use the mine path for birth-death or Yule priors"
+            )
+        if plan.partitions != "none":
+            issues.append(
+                "BEAST2 template v1 supports only partitions='none'"
+                " (unpartitioned alignments)"
+            )
+        if plan.rate_heterogeneity not in ([], ["+G"]):
+            issues.append(
+                "BEAST2 template v1 supports only rate_heterogeneity=[] or ['+G'];"
+                " no +I or combined heterogeneity"
+            )
+        if plan.substitution_model not in {"HKY", "GTR"}:
+            issues.append(
+                f"BEAST2 template does not support substitution model"
+                f" {plan.substitution_model!r} (HKY or GTR only)"
+            )
+        if plan.outgroup:
+            issues.append("BEAST2 template v1 does not support outgroup rooting")
+    return issues
+
+
+def validate_plan(plan: PhyloPlan, profile: AlignmentProfile) -> list[str]:
+    """Return human-readable issues; an empty list means the plan is structurally valid."""
+    issues: list[str] = []
+    issues.extend(_plan_field_issues(plan))
+    issues.extend(_template_support_issues(plan))
+    if plan.profile_sha256 != profile.sha256():
+        issues.append("plan was built from a different alignment profile")
+    if plan.analysis == "bayesian" and plan.tool == "beast2" and profile.has_dates:
+        issues.append(
+            "BEAST2 template v1 does not support tip dates from a dated profile;"
+            " use custom XML via the mine path"
+        )
+    if plan.outgroup and plan.outgroup not in profile.taxa:
+        issues.append(f"outgroup {plan.outgroup!r} is not in the alignment")
+    return list(dict.fromkeys(issues))
+
+
+def render_iqtree_command(
+    plan: PhyloPlan,
+    alignment: str | Path,
+    prefix: str,
+    profile: AlignmentProfile | None = None,
+) -> list[str]:
     if plan.tool != "iqtree":
         raise PhyloError("render_iqtree_command requires an iqtree plan")
+    support_issues = _template_support_issues(plan)
+    if support_issues:
+        raise UnsupportedPlanError("; ".join(support_issues))
+    field_issues = _plan_field_issues(plan)
+    if field_issues:
+        raise PhyloError("invalid plan: " + "; ".join(field_issues))
+    if profile is not None:
+        issues = validate_plan(plan, profile)
+        if issues:
+            raise PhyloError("invalid plan: " + "; ".join(issues))
+        taxa = set(profile.taxa)
+    else:
+        taxa = set()
+        if plan.outgroup:
+            taxa = set(_read_fasta(Path(alignment).expanduser()))
+    if plan.outgroup and plan.outgroup not in taxa:
+        raise PhyloError(f"outgroup {plan.outgroup!r} is not in the alignment")
+    model: str = plan.substitution_model
+    if "+I" in plan.rate_heterogeneity:
+        model += "+I"
+    if "+G" in plan.rate_heterogeneity:
+        model += "+G"
     cmd = [
         "iqtree2",
         "-s",
         str(Path(alignment).expanduser().resolve()),
         "-m",
-        plan.substitution_model,
+        model,
         "-B",
         str(plan.bootstrap),
         "-T",
@@ -462,10 +587,26 @@ def render_beast2_xml(
             "path for birth-death or Yule priors"
         )
     if plan.partitions != "none":
-        raise UnsupportedPlanError("BEAST2 template v1 supports only unpartitioned alignments")
+        raise UnsupportedPlanError(
+            "BEAST2 template v1 supports only partitions='none' (unpartitioned alignments)"
+        )
     if plan.rate_heterogeneity not in ([], ["+G"]):
         raise UnsupportedPlanError(
             "BEAST2 template v1 supports no rate heterogeneity or +G only"
+        )
+    if plan.substitution_model not in {"HKY", "GTR"}:
+        raise UnsupportedPlanError(
+            f"BEAST2 template does not support substitution model"
+            f" {plan.substitution_model!r}"
+        )
+    if plan.outgroup:
+        raise UnsupportedPlanError(
+            "BEAST2 template v1 does not support outgroup rooting"
+        )
+    if profile.has_dates:
+        raise UnsupportedPlanError(
+            "BEAST2 template v1 does not support tip dates from a dated profile;"
+            " use custom XML via the mine path"
         )
     issues = validate_plan(plan, profile)
     if issues:
@@ -552,6 +693,8 @@ def render_beast2_xml(
     )
     xml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <beast version="2.7" namespace="{namespace}">
+  <!-- bacmap metadata: seed={plan.seed} burn_in={plan.burn_in} -->
+  <!-- frequency_model=uniform-fixed-0.25 -->
   <data id="alignment" name="alignment">
 {_beast_sequences(records)}
   </data>
@@ -652,5 +795,8 @@ def render_beast2_xml(
         "plan_sha256": plan.sha256(),
         "alignment_sha256": profile.alignment_sha256,
         "template": "beast2-strict-coalescent-v1",
+        "seed": plan.seed,
+        "burn_in": plan.burn_in,
+        "frequency_model": "uniform-fixed-0.25",
         "validation": validation,
     }

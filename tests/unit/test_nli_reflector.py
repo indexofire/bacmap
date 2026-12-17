@@ -318,15 +318,15 @@ class TestNegationHandling:
         r = reflect("非常罕见的沙门菌感染", _salmonella_facts())
         assert r.contradicted_count == 0
 
-    def test_negated_backfilled_nonfamily_gene(self):
-        """非家族事实基因的否定式提及 → verdict CONTRADICTED，但不进 rate 分母。"""
+    def test_negated_backfilled_nonfamily_gene_triggers_review(self):
+        """非家族事实基因的否定式回填矛盾必须计入分子并触发人审。"""
         facts = _facts("SAM-A", amr_genes=("marA",))
         r = reflect("未检出 marA", facts)
         assert any(
             v.verdict is Verdict.CONTRADICTED and v.claim.value == "marA" for v in r.verdicts
         )
-        assert r.contradicted_count == 0
-        assert r.needs_human_review is False
+        assert r.contradicted_count == 1
+        assert r.needs_human_review is True
 
 
 class TestAmrNormalizationShared:

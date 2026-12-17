@@ -5,7 +5,43 @@
 
 ## [Unreleased]
 
-- 暂无。
+### ADR-04 工具契约类型化落地（冻结修订 v1.10.94）
+
+- 删除手写 `tools/schemas.py`，新增 `tools/models.py`：26 个注册工具全部声明严格 pydantic 输入模型
+  （`extra="forbid"`，保留/补齐枚举、数组、范围、默认值与说明），JSON Schema 由模型生成，MCP 与
+  内置 chat 统一使用模型校验参数，未知字段和非法枚举值在 SDK/工具边界被拒绝。
+- 每个 `ToolSpec` 声明 `input_model` 与返回统一 `ToolResult(ok,data,error,evidence)` 的
+  `typed_handler`；`tools/typed.py` 适配既有实现并提取 GOM/文件证据引用，MCP/chat 不再直接调用
+  legacy handler；保留 legacy wire payload 兼容层与模块级 JSON 字符串辅助函数。
+- 注册表导入期自检强制输入模型、描述与元数据完整性；工具版本升至 0.2.0；补充 typed 契约、
+  非法输入与 ToolResult 回归测试。迁移成本：无数据库迁移，只影响 MCP/chat 参数严格校验。
+- 文档、冻结修订 `v1.10.94`、证据 §10.94（本地日志与 `docs/concepts/frozen-evidence*.md` 镜像）
+  同步；测试基线 3512 → 3514（+2）。
+
+### 二次第一性原理审计修复（冻结修订 v1.10.93）
+
+- **安全/数据边界**：`bio_diagnose` 改级 D2 并限制 `log_path` 在受控 Snakemake 日志目录、
+  输出脱敏路径；LLM 网关发送时按分类结果再次执行数据分级/端点策略并通过 Harness 子进程
+  环境/工作目录隔离；MCP `task_status`/`task_result` 校验任务归属，`bacmap_record_data`
+  使用标准主体，本地计划确认展示完整计划参数/脚本/路径/输入指纹并校验计划所有者且只在
+  stdio 注册，HTTP 拒绝非回环绑定，capabilities 返回只读/写入/本地确认可用性。
+- **核心/任务/工作流**：物种规范名与无血清型方案判定、gmlst JSON `call_type`、NLI 矛盾率/
+  全名/规范化、cgMLST 低覆盖/closest、gspec/AMR 严格 schema、资源预检与 AMRFinderPlus 选择
+  一致；所有工作流取消/暂停守卫、typed submit、确定性 task_id 冲突拒绝、审批意图与幂等发布、
+  reanalyze 冷产物展开/压缩、record 批次原子/幂等与 CAS、DAG 缓存 data_class 与受影响菌株事件。
+- **存储/Web/前端**：run manifest 跨源校验、索引确定性重建/归属全量对账、baseline 发布门
+  QC 复核与 baseline migration 2（source_task_id 幂等）、data/knowledge 迁移字面量冻结、
+  research migration 19（热点命中 subject 唯一）、账户撤销线性化、聊天最新窗口/游标、
+  知识库中文 FTS；Web SSE 重鉴权、统一 API 错误包裹、前端游标/等待登录/聊天状态机/分页/
+  空态修复与静态控制台重建。
+- **研究/文献/热点/CLI**：统计 Fisher/MH/外部验证/advstats 失败产物、研究范围/data_class/
+  Claim 证据与状态 CAS、热点增量匹配/失效/迁移 19、报告/导出哈希与 Markdown 防注入、
+  参考文献规范/BibTeX-RIS/DOI-PMID/在线查询 SSRF、DAG 产物数据级别/图/报告/系统发育字段、
+  角色/沙箱镜像/路径/网络策略、计划器约束；CLI/TUI 备份纳入 `research/`/`artifacts/`/
+  tool_selection、恢复清单校验、终端转义与签批。
+- 迁移成本：research 18→19、baseline 1→2（新增列与唯一索引），无破坏性 schema 变更。
+  文档、冻结修订 `v1.10.93`、证据 §10.93（含 `docs/concepts/frozen-evidence*.md` 镜像）
+  同步；测试基线 3081 → 3512（+431，含 P0/P1 回归与跨模块集成/治理测试）。
 
 ## [0.1.12] - 2026-12-16
 

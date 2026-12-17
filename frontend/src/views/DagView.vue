@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import CopyButton from '../components/CopyButton.vue'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -19,6 +20,8 @@ const view = ref<DagView | null>(null)
 const loading = ref(true)
 const error = ref('')
 const busy = ref('')
+const actionError = ref('')
+const pendingConfirm = ref<'' | 'reject' | 'cancel'>('')
 const approver = ref('')
 const signature = ref('')
 const preview = ref<{ row: DagArtifactRow; type: string; value: unknown } | null>(null)
@@ -95,7 +98,23 @@ function schedule() {
   }
 }
 
+function requestAction(action: 'reject' | 'cancel') {
+  actionError.value = ''
+  if (action === 'reject' && !signature.value.trim()) {
+    actionError.value = '签名为必填项，请填写后再拒绝。'
+    return
+  }
+  if (busy.value) return
+  pendingConfirm.value = action
+}
+
 async function act(action: 'resume' | 'cancel' | 'approve' | 'reject') {
+  if (busy.value) return
+  if ((action === 'approve' || action === 'reject') && !signature.value.trim()) {
+    actionError.value = '签名为必填项，请填写后再提交审核。'
+    return
+  }
+  actionError.value = ''
   busy.value = action
   try {
     if (action === 'resume') {
@@ -118,9 +137,11 @@ async function act(action: 'resume' | 'cancel' | 'approve' | 'reject') {
       window.setTimeout(() => load(true), 1500)
     }
   } catch (exc) {
-    toast.err(transportError(exc))
+    actionError.value = transportError(exc)
+    toast.err(actionError.value)
   } finally {
     busy.value = ''
+    pendingConfirm.value = ''
   }
 }
 
@@ -223,7 +244,7 @@ onBeforeUnmount(() => {
           class="btn btn--ghost"
           type="button"
           :disabled="!!busy"
-          @click="act('cancel')"
+          @click="requestAction('cancel')"
         ><Icon name="x" />
           取消
         </button>
@@ -243,11 +264,13 @@ onBeforeUnmount(() => {
           本计划包含自写脚本或镜像构建节点。批准后工作流会从暂停处继续。
         </p>
         <div class="inline-actions" style="flex-wrap: wrap">
-          <input v-model="approver" class="input" placeholder="审核人" style="max-width: 180px" />
+          <input v-model="approver" class="input" placeholder="审核人（可选）" style="max-width: 180px" />
           <input
             v-model="signature"
             class="input"
-            placeholder="签名（可选）"
+            placeholder="签名（必填）"
+            aria-label="审核签名（必填）"
+            required
             style="max-width: 240px"
           />
           <button class="btn" type="button" :disabled="!!busy" @click="act('approve')"><Icon name="check" />
@@ -257,11 +280,12 @@ onBeforeUnmount(() => {
             class="btn btn--ghost"
             type="button"
             :disabled="!!busy"
-            @click="act('reject')"
+            @click="requestAction('reject')"
           ><Icon name="ban" />
             拒绝
           </button>
         </div>
+        <p v-if="actionError" class="form-error" role="alert" style="margin-top: 10px">{{ actionError }}</p>
       </div>
 
       <div class="card card--pad" style="margin-bottom: 16px">
@@ -386,6 +410,27 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="pendingConfirm === 'reject'"
+      title="确认拒绝代码审核？"
+      message="拒绝会终止该工作流，已生成的产物不会继续发布。"
+      confirm-label="确认拒绝"
+      danger
+      :busy="!!busy"
+      @confirm="act('reject')"
+      @cancel="pendingConfirm = ''"
+    />
+    <ConfirmDialog
+      :open="pendingConfirm === 'cancel'"
+      title="确认取消该运行？"
+      message="取消后任务会停止且不能恢复。"
+      confirm-label="确认取消"
+      danger
+      :busy="!!busy"
+      @confirm="act('cancel')"
+      @cancel="pendingConfirm = ''"
+    />
   </div>
 </template>
 

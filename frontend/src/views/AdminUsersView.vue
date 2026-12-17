@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import SortableTh from '../components/SortableTh.vue'
@@ -40,6 +41,10 @@ const selected = ref<UserRow | null>(null)
 const tokens = ref<Array<Record<string, unknown>>>([])
 const tokenName = ref('')
 const newToken = ref('')
+const resetTarget = ref<UserRow | null>(null)
+const newPassword = ref('')
+const resetBusy = ref(false)
+const resetError = ref('')
 
 async function load() {
   loading.value = true
@@ -98,14 +103,30 @@ async function toggleDisabled(user: UserRow) {
   }
 }
 
-async function resetPassword(user: UserRow) {
-  const value = window.prompt(`为 ${user.username} 设置新密码（至少 8 位）`)
-  if (!value) return
+function resetPassword(user: UserRow) {
+  resetTarget.value = user
+  newPassword.value = ''
+  resetError.value = ''
+}
+
+async function confirmResetPassword() {
+  const user = resetTarget.value
+  if (!user || resetBusy.value) return
+  if (newPassword.value.length < 8) {
+    resetError.value = '新密码至少 8 位'
+    return
+  }
+  resetBusy.value = true
+  resetError.value = ''
   try {
-    await api.resetUserPassword(user.user_id, value)
+    await api.resetUserPassword(user.user_id, newPassword.value)
     message.value = `${user.username} 的密码已重置`
+    resetTarget.value = null
+    newPassword.value = ''
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '重置失败'
+    resetError.value = err instanceof Error ? err.message : '重置失败'
+  } finally {
+    resetBusy.value = false
   }
 }
 
@@ -308,5 +329,23 @@ onMounted(() => void load())
       </ul>
       <p v-else class="card__hint">还没有令牌。</p>
     </section>
+    <ConfirmDialog
+      :open="!!resetTarget"
+      :title="`重置 ${resetTarget?.username || ''} 的密码？`"
+      message="设置新的登录密码；旧密码将立即失效。"
+      confirm-label="重置密码"
+      :busy="resetBusy"
+      :detail="resetError"
+      show-reason
+      reason-single-line
+      reason-input-type="password"
+      reason-required
+      :reason-min-length="8"
+      reason-label="新密码（至少 8 位）"
+      reason-placeholder="输入至少 8 位新密码"
+      v-model:reason="newPassword"
+      @confirm="confirmResetPassword"
+      @cancel="resetTarget = null"
+    />
   </div>
 </template>

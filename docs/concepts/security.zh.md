@@ -94,10 +94,11 @@ MCP elicitation 与 harness 工具审批由客户端/模型作答。因此 bacma
 ### MCP HTTP
 
 - Bearer 令牌为必需（`BACMAP_MCP_TOKEN` 或 `--token-env`）。
-- 绑定到回环地址或 unix socket。
+- 只允许绑定回环地址（`127.0.0.1`、`::1`、`localhost`）或 unix socket（`--uds`）；任何非回环
+  `--host` 启动都会被直接拒绝（ADR-12），不再只是警告。
 - 通过 allowed hosts 做 DNS 重绑定防护；MCP SDK 传输层安全。
 - stdio 会话以操作系统用户作为操作者（`mcp-stdio:<profile>:<user>`）；HTTP 使用
-  `mcp-http:<profile>`。
+  `mcp-http:<profile>`。`bacmap_record_data` 与直接任务提交共用同一服务端主体。
 
 ## 6. 脱敏与最小权限
 
@@ -105,8 +106,9 @@ MCP elicitation 与 harness 工具审批由客户端/模型作答。因此 bacma
   D2 数据），而是返回脱敏后的失败块：`{kind, suggested_fix, recovery_commands}`。
 - `bacmap_task_result` 在 cloud 下返回门计数，而不是逐样本结论。
 - 工具处理器在意外失败时只返回异常**类型**，不返回消息/路径。
-- 计划的读取/修订限于创建该计划的客户端。
-- 任务取消限于同一客户端提交的任务（直接提交或经其自己的计划提交）。
+- 计划的读取、修订与本机确认限于创建该计划的客户端；本机弹窗在人工点击前展示完整计划参数
+  （含脚本/草稿、路径与输入指纹），且只在 stdio 传输注册。
+- 任务状态、结果、取消、回调监听与通知均限于同一客户端提交的任务（直接提交或经其自己的计划提交）。
 
 ## 7. 威胁模型
 

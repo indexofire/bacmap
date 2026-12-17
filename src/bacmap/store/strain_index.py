@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -98,10 +99,16 @@ class StrainGenotypeIndex:
         n_card: int = 0,
         n_vfdb: int = 0,
         n_plasmid: int = 0,
-        owner_user_id: str = "",
+        owner_user_id: str | None = None,
         prelim: bool = False,
     ) -> None:
+        """写入/更新特征索引行。
+
+        ``owner_user_id=None`` 表示调用方未提供归属（冲突时保留既有值）；
+        显式传入字符串（含空串）则按调用方给出的权威投影更新/清空。
+        """
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()  # noqa: UP017
+        owner_provided = 1 if owner_user_id is not None else 0
         try:
             self._conn.execute(
                 """INSERT INTO strain_genotype_index
@@ -142,9 +149,9 @@ class StrainGenotypeIndex:
                      n_card=excluded.n_card,
                      n_vfdb=excluded.n_vfdb,
                      n_plasmid=excluded.n_plasmid,
-                     owner_user_id=COALESCE(
-                         excluded.owner_user_id, strain_genotype_index.owner_user_id
-                     ),
+                     owner_user_id=CASE WHEN ?
+                         THEN excluded.owner_user_id
+                         ELSE strain_genotype_index.owner_user_id END,
                      prelim=excluded.prelim""",
                 (
                     strain_id,
@@ -169,6 +176,7 @@ class StrainGenotypeIndex:
                     int(n_plasmid),
                     owner_user_id or None,
                     1 if prelim else 0,
+                    owner_provided,
                 ),
             )
             self._replace_genes_no_commit(strain_id, amr_genes)
@@ -327,6 +335,20 @@ class StrainGenotypeIndex:
         self._attach_genes(items)
         return items, total
 
+    _BACKFILL_CLEARABLE: ClassVar[frozenset[str]] = frozenset(
+        {
+            "specimen_id",
+            "isolate_id",
+            "genome_size",
+            "contigs",
+            "gc_pct",
+            "n_card",
+            "n_vfdb",
+            "n_plasmid",
+            "owner_user_id",
+        }
+    )
+
     def backfill_metadata(
         self,
         *,
@@ -336,35 +358,87 @@ class StrainGenotypeIndex:
         genome_size: int | None = None,
         contigs: int | None = None,
         gc_pct: float | None = None,
-        n_card: int = 0,
-        n_vfdb: int = 0,
-        n_plasmid: int = 0,
+        n_card: int | None = None,
+        n_vfdb: int | None = None,
+        n_plasmid: int | None = None,
         owner_user_id: str = "",
+        clear_fields: Iterable[str] | None = None,
     ) -> bool:
-        """只更新结果目录新增列，保留 object_id/分型/analysis_date 等既有字段。
+        """增量补全结果目录新增列，绝不用空默认值覆盖既有值。
 
         用于 v1.10.49 升级：旧索引行已有 GOM 关联，不能用 ``--force`` 全量重写。
+        非空/非 None/非 0 的显式值会更新对应列；空值保留既有值；只有
+        ``clear_fields`` 显式列出的字段才会被清空为 NULL。
         """
-        cur = self._conn.execute(
+        clear = {str(name) for name in (clear_fields or ())}
+        unknown = sorted(clear - self._BACKFILL_CLEARABLE)
+        if unknown:
+            raise ValueError(f"unknown clear_fields: {unknown}")
+        row = self._conn.execute(
+            "SELECT * FROM strain_genotype_index WHERE strain_id = ?", (strain_id,)
+        ).fetchone()
+        if row is None:
+            return False
+
+        def _merge_text(field: str, incoming: str) -> str | None:
+            if field in clear:
+                return None
+            if incoming:
+                return incoming
+            return row[field]
+
+        def _merge_number(field: str, incoming: int | float | None) -> Any:
+            if field in clear:
+                return None
+            if incoming is not None:
+                return incoming
+            return row[field]
+
+        def _merge_count(field: str, incoming: int | None) -> Any:
+            if field in clear:
+                return None
+            existing = row[field]
+            if incoming is None:
+                return existing
+            # 0 在旧调用约定里是"未提供"的空默认；保留既有非零计数，
+            # 仅当旧值为 NULL 时补 0。显式清空/置零走 clear_fields 或 SQL。
+            if incoming == 0 and existing not in (None, 0):
+                return existing
+            return int(incoming)
+
+        resolved_isolate = isolate_id
+        if (
+            resolved_isolate
+            and resolved_isolate == strain_id
+            and row["isolate_id"]
+            and str(row["isolate_id"]) != resolved_isolate
+            and "isolate_id" not in clear
+        ):
+            # catalog.library_identity 在映射缺失时的遗留默认 isolate=sample_id：
+            # 不得把已关联的菌株身份覆盖回样本 ID。
+            resolved_isolate = ""
+
+        values = (
+            _merge_text("specimen_id", specimen_id),
+            _merge_text("isolate_id", resolved_isolate),
+            _merge_number("genome_size", genome_size),
+            _merge_number("contigs", contigs),
+            _merge_number("gc_pct", gc_pct),
+            _merge_count("n_card", n_card),
+            _merge_count("n_vfdb", n_vfdb),
+            _merge_count("n_plasmid", n_plasmid),
+            _merge_text("owner_user_id", owner_user_id),
+            datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),  # noqa: UP017
+            strain_id,
+        )
+        self._conn.execute(
             "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?,"
             " genome_size = ?, contigs = ?, gc_pct = ?, n_card = ?, n_vfdb = ?,"
             " n_plasmid = ?, owner_user_id = ?, updated_at = ? WHERE strain_id = ?",
-            (
-                specimen_id or None,
-                isolate_id or None,
-                genome_size,
-                contigs,
-                gc_pct,
-                int(n_card),
-                int(n_vfdb),
-                int(n_plasmid),
-                owner_user_id or None,
-                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),  # noqa: UP017
-                strain_id,
-            ),
+            values,
         )
         self._conn.commit()
-        return cur.rowcount > 0
+        return True
 
     def _resolve_owner_for_identity(
         self, specimen_id: str, isolate_id: str
@@ -400,71 +474,113 @@ class StrainGenotypeIndex:
         return specimen_owner or isolate_owner or ""
 
     def sync_owners_from_data_db(self) -> int:
-        """把 data 库中已认领（claim_owner）的归属同步到仍无主的索引行。
+        """全量对账 data 库身份链归属到索引投影（更新/转移/清空）。
 
-        普通用户认领无主 specimen/isolate 时 ownership.claim_owner 只更新
-        data 库；若不回填 denormalized owner_user_id，列表/检索/物种页依旧
-        按 NULL 过滤，认领者看不到自己的数据。
+        - data 库不存在：无法判定，保持既有值不变；
+        - 身份行存在：specimen.owner_user_id > isolate.owner_user_id > 空（明确无主，
+          旧值必须清空）；
+        - 身份行已不存在（删除/孤儿）：视为明确无主并清空索引里的陈旧 owner；
+        - 无 specimen_id/isolate_id 的行（无法由身份链判定）保持既有值。
+
+        denormalized 索引 owner 只是缓存，不构成授权权威源。
         """
         data_db = self._db_path.parent / "data" / "bacmap.sqlite"
         if not data_db.is_file():
             return 0
-        rows = self._conn.execute(
-            "SELECT strain_id, specimen_id, isolate_id FROM strain_genotype_index"
-            " WHERE owner_user_id IS NULL"
-        ).fetchall()
-        if not rows:
-            return 0
-        specimen_ids = sorted(
-            {str(r["specimen_id"]) for r in rows if r["specimen_id"]}
-        )
-        isolate_ids = sorted(
-            {str(r["isolate_id"]) for r in rows if r["isolate_id"]}
-        )
-        if not specimen_ids and not isolate_ids:
-            return 0
-        specimen_owners: dict[str, str] = {}
-        isolate_owners: dict[str, str] = {}
-        with closing(
-            sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=10)
-        ) as conn:
-            conn.row_factory = sqlite3.Row
-            for chunk in _chunked(specimen_ids):
-                marks = ",".join("?" for _ in chunk)
-                for row in conn.execute(
-                    "SELECT specimen_id, owner_user_id FROM specimens"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
-                    f" WHERE specimen_id IN ({marks})",
-                    tuple(chunk),
-                ):
-                    owner = str(row["owner_user_id"] or "")
-                    if owner:
-                        specimen_owners[str(row["specimen_id"])] = owner
-            for chunk in _chunked(isolate_ids):
-                marks = ",".join("?" for _ in chunk)
-                for row in conn.execute(
-                    "SELECT isolate_id, owner_user_id FROM isolates"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
-                    f" WHERE isolate_id IN ({marks})",
-                    tuple(chunk),
-                ):
-                    owner = str(row["owner_user_id"] or "")
-                    if owner:
-                        isolate_owners[str(row["isolate_id"])] = owner
-        changed = 0
-        for row in rows:
-            owner = specimen_owners.get(
-                str(row["specimen_id"] or ""), ""
-            ) or isolate_owners.get(str(row["isolate_id"] or ""), "")
-            if not owner:
-                continue
-            cur = self._conn.execute(
-                "UPDATE strain_genotype_index SET owner_user_id = ?"
-                " WHERE strain_id = ? AND owner_user_id IS NULL",
-                (owner, row["strain_id"]),
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                "SELECT strain_id, specimen_id, isolate_id, owner_user_id"
+                " FROM strain_genotype_index"
+            ).fetchall()
+            if not rows:
+                self._conn.commit()
+                return 0
+            specimen_ids = sorted(
+                {str(r["specimen_id"]) for r in rows if r["specimen_id"]}
             )
-            changed += int(cur.rowcount)
-        if changed:
+            isolate_ids = sorted(
+                {str(r["isolate_id"]) for r in rows if r["isolate_id"]}
+            )
+            if not specimen_ids and not isolate_ids:
+                self._conn.commit()
+                return 0
+            specimen_rows: dict[str, str] = {}
+            # isolate_id -> (specimen_id, owner_user_id)
+            isolate_rows: dict[str, tuple[str, str]] = {}
+            with closing(
+                sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=10)
+            ) as conn:
+                conn.row_factory = sqlite3.Row
+                for chunk in _chunked(specimen_ids):
+                    marks = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        "SELECT specimen_id, owner_user_id FROM specimens"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
+                        f" WHERE specimen_id IN ({marks})",
+                        tuple(chunk),
+                    ):
+                        specimen_rows[str(row["specimen_id"])] = str(
+                            row["owner_user_id"] or ""
+                        )
+                for chunk in _chunked(isolate_ids):
+                    marks = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        "SELECT isolate_id, specimen_id, owner_user_id FROM isolates"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
+                        f" WHERE isolate_id IN ({marks})",
+                        tuple(chunk),
+                    ):
+                        isolate_rows[str(row["isolate_id"])] = (
+                            str(row["specimen_id"] or ""),
+                            str(row["owner_user_id"] or ""),
+                        )
+            changed = 0
+            for row in rows:
+                specimen_id = str(row["specimen_id"] or "")
+                isolate_id = str(row["isolate_id"] or "")
+                if not specimen_id and not isolate_id:
+                    continue
+                iso_entry = isolate_rows.get(isolate_id) if isolate_id else None
+                # 以 isolate→specimen 身份链为准；specimen 被删除/解绑后索引里
+                # 残留的旧 specimen_id 必须同步清掉（不误伤无身份行的历史数据）。
+                effective_specimen = (
+                    iso_entry[0] if iso_entry is not None else specimen_id
+                )
+                spec_owner = (
+                    specimen_rows.get(effective_specimen)
+                    if effective_specimen
+                    else None
+                )
+                iso_owner = iso_entry[1] if iso_entry is not None else None
+                if spec_owner is None and iso_owner is None:
+                    resolved: str | None = None
+                else:
+                    resolved = (
+                        (spec_owner or "") or (iso_owner or "") or None
+                    )
+                existing = str(row["owner_user_id"] or "") or None
+                if (
+                    iso_entry is None
+                    and not isolate_id
+                    and effective_specimen
+                    and effective_specimen not in specimen_rows
+                ):
+                    # 样本直入（无 isolate）行：specimen 已删除，清掉陈旧关联。
+                    effective_specimen = ""
+                next_specimen = effective_specimen or None
+                existing_specimen = specimen_id or None
+                if existing == resolved and existing_specimen == next_specimen:
+                    continue
+                self._conn.execute(
+                    "UPDATE strain_genotype_index SET specimen_id = ?, owner_user_id = ?"
+                    " WHERE strain_id = ?",
+                    (next_specimen, resolved, row["strain_id"]),
+                )
+                changed += 1
             self._conn.commit()
-        return changed
+            return changed
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def set_identity(
         self,
@@ -902,8 +1018,24 @@ class StrainGenotypeIndex:
         object_id: str,
         analysis_date: str,
         pipeline_version: str,
+        metrics: dict[str, Any] | None = None,
+        specimen_id: str | None = None,
+        isolate_id: str | None = None,
+        owner_user_id: str | None = None,
+        owner_authoritative: bool = False,
     ) -> None:
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()  # noqa: UP017
+        metrics = metrics or {}
+        genes = extracted["amr_genes"]
+        n_card = sum(
+            1 for g in genes if gene_database_category(str(g.get("database", ""))) == "amr"
+        )
+        n_vfdb = sum(
+            1
+            for g in genes
+            if gene_database_category(str(g.get("database", ""))) == "virulence"
+        )
+        n_plasmid = len(extracted.get("plasmid_types") or [])
         self._conn.execute(
             """INSERT INTO strain_genotype_index
                (strain_id, organism, species, serotype, serotype_method,
@@ -911,8 +1043,8 @@ class StrainGenotypeIndex:
                 analysis_date, pipeline_version, updated_at,
                 specimen_id, isolate_id, genome_size, contigs, gc_pct,
                 n_card, n_vfdb, n_plasmid, owner_user_id, prelim)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL,
-                       NULL, 0, 0, 0, NULL, 0)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, 0)
                ON CONFLICT(strain_id) DO UPDATE SET
                  organism=excluded.organism,
                  species=excluded.species,
@@ -924,7 +1056,42 @@ class StrainGenotypeIndex:
                  object_id=excluded.object_id,
                  analysis_date=excluded.analysis_date,
                  pipeline_version=excluded.pipeline_version,
-                 updated_at=excluded.updated_at""",
+                 updated_at=excluded.updated_at,
+                 specimen_id=COALESCE(
+                     NULLIF(excluded.specimen_id, ''),
+                     strain_genotype_index.specimen_id
+                 ),
+                 isolate_id=COALESCE(
+                     NULLIF(excluded.isolate_id, ''),
+                     strain_genotype_index.isolate_id
+                 ),
+                 genome_size=COALESCE(
+                     excluded.genome_size, strain_genotype_index.genome_size
+                 ),
+                 contigs=COALESCE(
+                     excluded.contigs, strain_genotype_index.contigs
+                 ),
+                 gc_pct=COALESCE(
+                     excluded.gc_pct, strain_genotype_index.gc_pct
+                 ),
+                 n_card=CASE
+                     WHEN strain_genotype_index.n_card IS NOT NULL
+                      AND strain_genotype_index.n_card != 0
+                     THEN strain_genotype_index.n_card
+                     ELSE excluded.n_card END,
+                 n_vfdb=CASE
+                     WHEN strain_genotype_index.n_vfdb IS NOT NULL
+                      AND strain_genotype_index.n_vfdb != 0
+                     THEN strain_genotype_index.n_vfdb
+                     ELSE excluded.n_vfdb END,
+                 n_plasmid=CASE
+                     WHEN strain_genotype_index.n_plasmid IS NOT NULL
+                      AND strain_genotype_index.n_plasmid != 0
+                     THEN strain_genotype_index.n_plasmid
+                     ELSE excluded.n_plasmid END,
+                 owner_user_id=CASE WHEN ?
+                     THEN excluded.owner_user_id
+                     ELSE strain_genotype_index.owner_user_id END""",
             (
                 strain_id,
                 organism,
@@ -938,14 +1105,168 @@ class StrainGenotypeIndex:
                 analysis_date,
                 pipeline_version,
                 now,
+                specimen_id or None,
+                isolate_id or None,
+                metrics.get("genome_size"),
+                metrics.get("contigs"),
+                metrics.get("gc_pct"),
+                int(n_card),
+                int(n_vfdb),
+                int(n_plasmid),
+                owner_user_id or None,
+                1 if owner_authoritative else 0,
             ),
         )
-        self._replace_genes_no_commit(strain_id, extracted["amr_genes"])
+        self._replace_genes_no_commit(strain_id, genes)
+
+    def _run_started_at_map(self) -> dict[str, str]:
+        runs_db = self._db_path.parent / "runs.sqlite"
+        if not runs_db.is_file():
+            return {}
+        try:
+            with closing(
+                sqlite3.connect(f"file:{runs_db}?mode=ro", uri=True, timeout=10)
+            ) as conn:
+                rows = conn.execute(
+                    "SELECT run_id, started_at FROM analysis_runs"
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        return {str(r[0]): str(r[1] or "") for r in rows}
+
+    @staticmethod
+    def _genotype_view_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        """兼容完整 summary-only payload：顶层扁平分型缺失时从 summary.steps 回退。"""
+        summary = payload.get("summary")
+        steps = summary.get("steps") if isinstance(summary, dict) else None
+        if not isinstance(steps, dict):
+            return payload
+        view = dict(payload)
+        if not view.get("species_verdict"):
+            sp = steps.get("species")
+            if isinstance(sp, dict):
+                view["species_verdict"] = sp.get("verdict") or sp.get("species") or ""
+            elif sp:
+                view["species_verdict"] = str(sp)
+        if not view.get("serotype"):
+            view["serotype"] = steps.get("serotype") or {}
+        if not view.get("mlst"):
+            view["mlst"] = steps.get("mlst") or ""
+        if not view.get("amr"):
+            view["amr"] = steps.get("amr") or {}
+        if not view.get("dec"):
+            view["dec"] = steps.get("dec") or {}
+        if not view.get("plasmid"):
+            view["plasmid"] = steps.get("plasmid") or {}
+        return view
+
+    @staticmethod
+    def _summary_metrics_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        summary = payload.get("summary")
+        steps: Any = None
+        if isinstance(summary, dict):
+            raw_steps = summary.get("steps")
+            if isinstance(raw_steps, dict):
+                steps = raw_steps
+            elif summary:
+                steps = summary
+        elif isinstance(payload.get("steps"), dict):
+            steps = payload["steps"]
+        if not isinstance(steps, dict):
+            return {}
+        from bacmap.core.analysis.assembly_qc import summary_metrics
+
+        try:
+            metrics = summary_metrics(steps)
+        except (TypeError, ValueError):
+            return {}
+        return {
+            "genome_size": metrics.get("genome_size"),
+            "contigs": metrics.get("contigs"),
+            "gc_pct": metrics.get("gc_pct"),
+        }
+
+    def _resolve_rebuild_identity(
+        self,
+        strain_id: str,
+        existing: sqlite3.Row | None,
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """从 samples.tsv/data 库身份链还原身份与 owner。
+
+        返回 ``(specimen_id, isolate_id, owner_user_id, owner_authoritative)``。
+        data 库不存在时 owner 不可判定，保留既有行值。
+        """
+        home = self._db_path.parent
+        existing_specimen = (
+            str(existing["specimen_id"] or "") if existing is not None else ""
+        )
+        existing_isolate = (
+            str(existing["isolate_id"] or "") if existing is not None else ""
+        )
+        existing_owner = (
+            str(existing["owner_user_id"] or "") if existing is not None else ""
+        )
+        specimen_id = existing_specimen
+        isolate_id = existing_isolate
+        try:
+            from bacmap.store.catalog import identity_index
+
+            identity_map = identity_index(home)
+        except (OSError, sqlite3.Error, ValueError):
+            identity_map = {}
+        mapped = identity_map.get(strain_id)
+        if mapped is not None:
+            if str(mapped.get("isolate_id") or ""):
+                isolate_id = str(mapped["isolate_id"])
+            if str(mapped.get("specimen_id") or ""):
+                specimen_id = str(mapped["specimen_id"])
+        if not isolate_id and not specimen_id:
+            isolate_id = strain_id
+
+        data_db = home / "data" / "bacmap.sqlite"
+        if not data_db.is_file():
+            return (
+                specimen_id or None,
+                isolate_id or None,
+                existing_owner or None,
+                False,
+            )
+        iso_owner = ""
+        spec_owner = ""
+        with closing(
+            sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=10)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            if isolate_id:
+                row = conn.execute(
+                    "SELECT specimen_id, owner_user_id FROM isolates"
+                    " WHERE isolate_id = ?",
+                    (isolate_id,),
+                ).fetchone()
+                if row is not None:
+                    if not specimen_id and row["specimen_id"]:
+                        specimen_id = str(row["specimen_id"])
+                    iso_owner = str(row["owner_user_id"] or "")
+            if specimen_id:
+                row = conn.execute(
+                    "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
+                    (specimen_id,),
+                ).fetchone()
+                if row is not None:
+                    spec_owner = str(row["owner_user_id"] or "")
+        owner = (spec_owner or iso_owner) or None
+        return specimen_id or None, isolate_id or None, owner, True
 
     def rebuild_from_gom(self, gom_conn: sqlite3.Connection) -> int:
+        """从 GOM 单样本分析对象确定性重建结果投影（单事务、幂等）。
+
+        每个 strain 只取运行开始时间（runs.sqlite started_at，回退对象 created_at）
+        最新的一条；重建补齐组装指标/基因计数/身份与 owner，并保留既有行中无法
+        由 GOM 推导的字段（如非零历史计数）。旧索引行不在 GOM 中则删除。
+        """
         rows = gom_conn.execute(
             """SELECT g.object_id, g.strain_id, g.organism, g.payload_json,
-                      g.created_at, g.pipeline_version
+                      g.created_at, g.pipeline_version, g.version
                FROM genome_objects g
                INNER JOIN (
                    SELECT object_id, MAX(version) AS max_v
@@ -954,39 +1275,85 @@ class StrainGenotypeIndex:
                ) latest ON g.object_id = latest.object_id
                         AND g.version = latest.max_v
                WHERE g.object_type = 'analysis'
-                 AND g.strain_id NOT LIKE 'cohort:%'"""
+                 AND g.strain_id NOT LIKE 'cohort:%'
+               ORDER BY g.strain_id ASC, g.object_id ASC, g.version ASC"""
         ).fetchall()
+        started_map = self._run_started_at_map()
 
-        parsed: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+        selected: dict[str, tuple[tuple[Any, ...], sqlite3.Row, dict[str, Any], str]] = {}
         for row in rows:
             payload = json.loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                continue
+            strain_id = str(row["strain_id"])
+            if not strain_id or strain_id.startswith("cohort:"):
+                continue
             # 仅纳入单样本分析对象；逐样本 cgmlst_profile / 队列对象（可能同 strain_id）
             # 不得污染特征索引。
             if payload.get("analysis_type") not in (None, "sample_analysis"):
                 continue
-            parsed.append((row, _extract_genotype(payload)))
+            run_id = str(payload.get("run_id") or "")
+            summary = payload.get("summary")
+            if not run_id and isinstance(summary, dict):
+                run_id = str(summary.get("run_id") or "")
+            started_at = started_map.get(run_id, "") if run_id else ""
+            if not started_at:
+                started_at = str(
+                    payload.get("run_started_at")
+                    or payload.get("started_at")
+                    or ""
+                )
+            created_at = str(row["created_at"] or "")
+            effective = started_at or created_at
+            sort_key = (
+                _parse_iso_epoch(effective),
+                effective,
+                run_id,
+                str(row["object_id"]),
+                int(row["version"]),
+            )
+            current = selected.get(strain_id)
+            if current is None or sort_key > current[0]:
+                analysis_date = started_at or created_at
+                selected[strain_id] = (sort_key, row, payload, analysis_date)
 
-        kept: set[str] = set()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            for row, extracted in parsed:
-                strain_id = str(row["strain_id"])
+            kept: set[str] = set()
+            for strain_id in sorted(selected):
+                _key, row, payload, analysis_date = selected[strain_id]
                 kept.add(strain_id)
+                extracted = _extract_genotype(
+                    self._genotype_view_from_payload(payload)
+                )
+                metrics = self._summary_metrics_from_payload(payload)
+                existing = self._conn.execute(
+                    "SELECT * FROM strain_genotype_index WHERE strain_id = ?",
+                    (strain_id,),
+                ).fetchone()
+                specimen_id, isolate_id, owner, owner_auth = (
+                    self._resolve_rebuild_identity(strain_id, existing)
+                )
                 self._upsert_genotype_preserve_metadata_no_commit(
                     strain_id=strain_id,
                     organism=row["organism"] or "",
                     extracted=extracted,
                     object_id=row["object_id"],
-                    analysis_date=row["created_at"],
+                    analysis_date=analysis_date,
                     pipeline_version=row["pipeline_version"] or "",
+                    metrics=metrics,
+                    specimen_id=specimen_id,
+                    isolate_id=isolate_id,
+                    owner_user_id=owner,
+                    owner_authoritative=owner_auth,
                 )
-            existing = {
+            existing_ids = {
                 str(r[0])
                 for r in self._conn.execute(
                     "SELECT strain_id FROM strain_genotype_index"
                 ).fetchall()
             }
-            for stale in sorted(existing - kept):
+            for stale in sorted(existing_ids - kept):
                 self._conn.execute(
                     "DELETE FROM strain_amr_genes WHERE strain_id = ?", (stale,)
                 )
@@ -997,7 +1364,7 @@ class StrainGenotypeIndex:
         except BaseException:
             self._conn.rollback()
             raise
-        return len(parsed)
+        return len(selected)
 
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
@@ -1010,6 +1377,19 @@ class StrainGenotypeIndex:
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.close()
+
+
+def _parse_iso_epoch(value: Any) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return float("-inf")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return float("-inf")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
 
 
 def _extract_serotype(payload: dict[str, Any]) -> tuple[str, str]:

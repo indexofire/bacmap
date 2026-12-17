@@ -17,8 +17,8 @@ bacmap start mcp --transport http --host 127.0.0.1 --port 8765
 # 客户端：http://127.0.0.1:8765/mcp，Authorization: Bearer <token>
 ```
 
-HTTP 在没有 token 时拒绝启动。DNS 重绑定防护只允许已配置的主机
-（默认回环）。
+HTTP 在没有 token 时拒绝启动，并拒绝非回环 `--host`（只能绑定 `127.0.0.1`、`::1`、
+`localhost`，或改用 `--uds`）。DNS 重绑定防护只允许已配置的主机（默认回环）。
 
 `--read-only` 移除任务/计划/记录的写工具；只保留读/计算与 capabilities。
 
@@ -53,12 +53,18 @@ bacmap start mcp --profile local-trusted  # 要求 [mcp] allow_local_trusted = t
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",
-  "plannable_task_types": ["analyze", "curate", "mine", "write", "research"],
+  "read_only": true,
+  "write_paths_available": false,
+  "local_confirmation_available": false,
+  "plannable_task_types": ["analyze", "reanalyze", "curate", "mine", "write", "research"],
   "recommended_write_path": "bacmap_create_plan -> user confirms in bacmap CLI/Web -> bacmap_get_plan -> bacmap_task_status",
   "long_running": "explicit task handles; callback_url or bacmap_task_notifications long-poll",
   "tasks_extension": "unsupported_by_sdk"
 }
 ```
+
+`read_only` 为 true 表示以 `--read-only` 启动（无写入/计划工具）；`local_confirmation_available`
+仅在非只读的 stdio 实例上为 true。
 
 ### 3.2 计划
 
@@ -67,7 +73,7 @@ bacmap start mcp --profile local-trusted  # 要求 [mcp] allow_local_trusted = t
 | `bacmap_create_plan` | `tasks: PlannableTask[]`、`rationale?: string` | 含 `plan_id`、`version`、`state`、`plan_hash`、`confirm_url`、`next_step` 的计划 |
 | `bacmap_revise_plan` | `plan_id`、`tasks`、`rationale?` | 新版本；旧版本被取代 |
 | `bacmap_get_plan` | `plan_id`、`version?` | 计划状态、任务、哈希、`task_ids` |
-| `bacmap_confirm_plan_locally` | `plan_id`、`version` | 打开本地对话框（仅 stdio）；点击即确认 |
+| `bacmap_confirm_plan_locally` | `plan_id`、`version` | 仅 stdio；打开本地对话框展示完整计划参数/理由/输入指纹，仅创建计划的客户端可用；点击即确认 |
 
 任务形状：
 
@@ -94,8 +100,8 @@ bacmap start mcp --profile local-trusted  # 要求 [mcp] allow_local_trusted = t
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `bacmap_submit_task` | `task_type`（`analyze`/`curate`）、`samples?`、`scope?`、`callback_url?` | 兼容性直接提交；可选 loopback 回调，接收 step/进度/终态 POST |
-| `bacmap_task_status` | `task_id` | 状态、步骤、消息（cloud 下脱敏）、failure 块 |
-| `bacmap_task_result` | `task_id` | `finished`、`run_id`、门/计数 |
+| `bacmap_task_status` | `task_id` | 状态、步骤、消息（cloud 下脱敏）、failure 块；仅限本客户端任务 |
+| `bacmap_task_result` | `task_id` | `finished`、`run_id`、门/计数；仅限本客户端任务 |
 | `bacmap_task_cancel` | `task_id` | 仅限本客户端提交的任务或其自己的计划 |
 | `bacmap_task_watch` | `task_id`、`callback_url` | 为已提交任务注册回调（同样归属校验） |
 | `bacmap_task_notifications` | `after?`、`task_id?`、`plan_id?`、`wait_seconds?` | 持久 outbox 轮询；`wait_seconds` 0–30 长轮询下一条事件 |
@@ -144,8 +150,8 @@ JSON 只含 D1 元数据——`task_id`、`kind`（`submitted|step|progress|fini
  "isolates":["A03-ISO-01"],"datasets":["A03-ISO-01__ilm__20261012"]}
 ```
 
-调用返回 `{"task_id": "...", "kind": "...", "state": "running"}`。随后用
-`bacmap_task_status` 跟踪。
+调用以与其他任务提交相同的服务端主体返回 `{"task_id": "...", "kind": "...", "state": "running"}`；
+随后用 `bacmap_task_status` 跟踪。
 
 ### 3.5 Research Workbench（P1）
 

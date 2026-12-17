@@ -49,7 +49,9 @@ class TestCollapseBinomial:
         assert collapse_binomial("not_Salmonella") == "not_Salmonella"
 
     def test_unmatched_passthrough(self):
-        assert collapse_binomial("Escherichia coli") == "Escherichia coli"
+        # Registered NCBI binomials share the canonical vocabulary; truly
+        # unrecognized strings pass through for clear error messages.
+        assert collapse_binomial("Escherichia coli") == "E. coli"
         assert collapse_binomial("ambiguous") == "ambiguous"
 
 
@@ -59,7 +61,8 @@ class TestGsideCommonPathogens:
     def test_underscore_labels_normalized(self):
         assert canonical_from_verdict("Klebsiella_pneumoniae") == "Klebsiella pneumoniae"
         assert canonical_from_verdict("Acinetobacter_baumannii") == "Acinetobacter baumannii"
-        assert canonical_from_verdict("Vibrio_cholerae_O1") == "Vibrio cholerae O1"
+        # All VCH labels collapse to the same species-level canonical token.
+        assert canonical_from_verdict("Vibrio_cholerae_O1") == "Vibrio cholerae"
 
     def test_known_four_still_canonical(self):
         assert canonical_from_verdict("Salmonella_enterica") == SALMONELLA

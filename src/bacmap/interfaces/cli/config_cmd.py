@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -36,7 +37,7 @@ def _destination(args: argparse.Namespace) -> Path:
 
 
 def _emit(data: Any, as_json: bool) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2) if as_json else data)
+    safe_print(json.dumps(data, ensure_ascii=False, indent=2) if as_json else data)
 
 
 def config_init(args: argparse.Namespace) -> None:
@@ -65,16 +66,16 @@ def config_init(args: argparse.Namespace) -> None:
             True,
         )
         return
-    print(T(f"Created {dest}", f"已创建 {dest}"))
+    safe_print(T(f"Created {dest}", f"已创建 {dest}"))
     if args.project:
-        print(
+        safe_print(
             T(
                 f'set before use: export BACMAP_CONFIG="{dest}"',
                 f'使用前设置：export BACMAP_CONFIG="{dest}"',
             )
         )
     elif args.user:
-        print(
+        safe_print(
             T(
                 "This path takes effect automatically when BACMAP_CONFIG is unset"
                 " and $BACMAP_HOME/config.toml does not exist.",
@@ -82,7 +83,7 @@ def config_init(args: argparse.Namespace) -> None:
             )
         )
     else:
-        print(
+        safe_print(
             T(
                 "bacmap reads this path automatically;"
                 " use BACMAP_CONFIG to point to another file explicitly.",
@@ -111,8 +112,8 @@ def config_path_cmd(args: argparse.Namespace) -> None:
             if active.is_file()
             else T("not found (using defaults)", "不存在（使用默认值）")
         )
-        print(f"{active}  {state}")
-        print(T(f"template: {_template_path()}", f"模板：{_template_path()}"))
+        safe_print(f"{active}  {state}")
+        safe_print(T(f"template: {_template_path()}", f"模板：{_template_path()}"))
 
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:

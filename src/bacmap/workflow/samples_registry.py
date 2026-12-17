@@ -351,6 +351,142 @@ def _guard_collision(
             )
 
 
+_MODALITY_FIELDS = ("R1", "R2", "longread", "assembly")
+
+
+def _record_checksum(record: dict[str, str]) -> str:
+    """Composite content checksum covering every non-empty input modality."""
+    paths = [
+        Path(str(record.get(field) or ""))
+        for field in _MODALITY_FIELDS
+        if str(record.get(field) or "").strip()
+    ]
+    return _checksum(paths) if paths else ""
+
+
+def _same_path_or_content(old_path: str, new_path: str) -> bool:
+    try:
+        old_p = Path(old_path).expanduser()
+        new_p = Path(new_path).expanduser()
+        if old_p.resolve() == new_p.resolve():
+            return True
+        if old_p.is_file() and new_p.is_file():
+            return _sha256_file(old_p) == _sha256_file(new_p)
+    except OSError:
+        return False
+    return False
+
+
+def _legacy_checksum_matches(record: dict[str, str], stored: str) -> bool:
+    """Whether ``stored`` validates at least one legacy modality subset.
+
+    Older releases wrote only R1+R2 (or only the single registering modality)
+    into ``checksum`` even for hybrid samples.  Those rows are accepted and
+    upgraded to the composite checksum on the next merge, while genuinely
+    inconsistent stored checksums still fail closed.
+    """
+    full = _record_checksum(record)
+    if not stored or stored == full:
+        return True
+    subsets: list[list[str]] = []
+    for field in _MODALITY_FIELDS:
+        if str(record.get(field) or "").strip():
+            subsets.append([field])
+    if record.get("R1") and record.get("R2"):
+        subsets.append(["R1", "R2"])
+    for fields in subsets:
+        paths = [Path(str(record[field])) for field in fields]
+        if stored == _checksum(paths):
+            return True
+    return False
+
+
+def _merge_registration(
+    row: list[str],
+    header: list[str],
+    *,
+    dataset_id: str,
+    incoming: dict[str, str],
+    isolate: str = "",
+    platform: str = "",
+) -> str:
+    """Merge incoming input modalities into an existing samples.tsv row.
+
+    Every modality is checked before replacement: an already-present modality
+    may only be reused when it resolves to the same physical file or carries
+    identical content; changed content always raises ``ValueError``.  Adding a
+    previously empty modality (for example a long read to a short-read row, or
+    short reads to a long-read-only row) is allowed; the stored composite
+    checksum is recomputed across all populated modalities.
+    """
+    record = {
+        col: str(row[idx]) if idx < len(row) else ""
+        for idx, col in enumerate(header)
+    }
+    old_sum = str(record.get("checksum") or "").strip()
+    if old_sum and not _legacy_checksum_matches(record, old_sum):
+        old_paths = [record[field] for field in _MODALITY_FIELDS if record.get(field)]
+        raise ValueError(
+            f"dataset id collision: {dataset_id!r} existing input files no longer "
+            f"match the recorded checksum (existing paths: {old_paths}). "
+            "Rename the file or use a distinct dataset id."
+        )
+
+    old = {field: str(record.get(field) or "").strip() for field in _MODALITY_FIELDS}
+    merged = dict(old)
+    for field, raw_new in incoming.items():
+        if field not in _MODALITY_FIELDS:
+            continue
+        new_path = str(raw_new or "").strip()
+        if not new_path:
+            continue
+        old_path = merged.get(field, "")
+        if old_path:
+            if _same_path_or_content(old_path, new_path):
+                continue
+            raise ValueError(
+                f"dataset id collision: {dataset_id!r} already registered "
+                f"{field} with different content (existing: {old_path}; new: {new_path}). "
+                f"Rename the file or use a distinct dataset id, e.g. "
+                f"{dataset_id}__<platform>__<yyyymmdd>."
+            )
+        merged[field] = new_path
+
+    merged_sum = _record_checksum(merged)
+    if old_sum and merged_sum != old_sum:
+        # A checksum change is only legal when a new modality was actually added;
+        # replacement of an existing modality was rejected above.
+        added = any(merged[field] and not old[field] for field in _MODALITY_FIELDS)
+        if not added:
+            raise ValueError(
+                f"dataset id collision: {dataset_id!r} merged content differs from "
+                f"recorded checksum (existing paths unchanged)."
+            )
+
+    for field in _MODALITY_FIELDS:
+        record[field] = merged.get(field, "")
+    record["checksum"] = merged_sum
+
+    old_isolate = str(record.get("isolate") or "").strip()
+    if isolate and (not old_isolate or old_isolate == "unknown"):
+        record["isolate"] = isolate
+    elif isolate and old_isolate and old_isolate != isolate:
+        # Isolate identity is immutable after first registration: keep the
+        # first non-empty assignment rather than silently rewriting lineage.
+        pass
+
+    old_platform = str(record.get("platform") or "").strip()
+    if platform and (not old_platform or old_platform == "unknown"):
+        record["platform"] = platform
+    # Existing known platform wins over later heuristic detection.
+
+    if len(row) < len(header):
+        row.extend([""] * (len(header) - len(row)))
+    for idx, col in enumerate(header):
+        row[idx] = str(record.get(col, ""))
+    return merged_sum
+
+
 def _ensure_isolates(
     home: Path,
     rows: list[list[str]],
@@ -755,11 +891,15 @@ def register_fastas(
                 }
             )
             continue
-        sum_ = _checksum([fa])
         row = _existing(rows, header, sid)
         if row is not None:
-            _guard_collision(
-                row, header, dataset_id=sid, checksum=sum_, new_path=str(fa.resolve())
+            _merge_registration(
+                row,
+                header,
+                dataset_id=sid,
+                incoming={"assembly": str(fa.resolve())},
+                isolate=isolate,
+                platform=platform,
             )
             samples.append(sid)
             continue
@@ -784,8 +924,9 @@ def register_fastas(
             "assembly": str(fa.resolve()),
             "isolate": isolate,
             "platform": platform,
-            "checksum": sum_,
+            "checksum": "",
         }
+        record["checksum"] = _record_checksum(record)
         rows.append([record.get(col, "") for col in header])
         samples.append(sid)
         added += 1
@@ -839,13 +980,18 @@ def register_fastqs_dir(
         if r2 is None:
             skipped.append({"file": str(r1), "reason": "单端 reads（管线需双端配对）"})
             continue
-        sum_ = _checksum([r1, r2])
         row = _existing(rows, header, sid)
         if row is not None:
-            _guard_collision(
-                row, header, dataset_id=sid, checksum=sum_, new_path=str(r1.resolve())
+            _merge_registration(
+                row,
+                header,
+                dataset_id=sid,
+                incoming={"R1": str(r1.resolve()), "R2": str(r2.resolve())},
+                isolate=isolate,
+                platform=platform,
             )
-            samples.append(sid)
+            if sid not in samples:
+                samples.append(sid)
             continue
         record = {
             "sample": sid,
@@ -856,10 +1002,12 @@ def register_fastqs_dir(
             "assembly": "",
             "isolate": isolate,
             "platform": platform,
-            "checksum": sum_,
+            "checksum": "",
         }
+        record["checksum"] = _record_checksum(record)
         rows.append([record.get(col, "") for col in header])
-        samples.append(sid)
+        if sid not in samples:
+            samples.append(sid)
         added += 1
 
     # 长读登记（PLAN #4：_scan_unpaired_longreads 已在上方调用）
@@ -871,14 +1019,20 @@ def register_fastqs_dir(
             skipped.append({"file": str(lr_path), "reason": f"非法 dataset id {sid!r}"})
             continue
         detected_platforms[sid] = lr_platform
-        sum_ = _checksum([lr_path])
         row = _existing(rows, header, sid)
         if row is not None:
-            # 已有短读记录 → 填充 longread 列（混合组装 unicycler 路径）
-            lr_idx = header.index("longread") if "longread" in header else -1
-            if lr_idx >= 0:
-                row[lr_idx] = str(lr_path.resolve())
-            samples.append(sid)
+            # 已有短读记录 → 合并 longread（混合组装 unicycler 路径），同步
+            # 复合 checksum 并校验内容冲突。
+            _merge_registration(
+                row,
+                header,
+                dataset_id=sid,
+                incoming={"longread": str(lr_path.resolve())},
+                isolate=isolate,
+                platform=lr_platform,
+            )
+            if sid not in samples:
+                samples.append(sid)
             continue
         # 纯长读样本（flye 路径）
         record = {
@@ -890,10 +1044,12 @@ def register_fastqs_dir(
             "assembly": "",
             "isolate": isolate,
             "platform": lr_platform,
-            "checksum": sum_,
+            "checksum": "",
         }
+        record["checksum"] = _record_checksum(record)
         rows.append([record.get(col, "") for col in header])
-        samples.append(sid)
+        if sid not in samples:
+            samples.append(sid)
         added += 1
 
     _save_table(tsv, header, rows)

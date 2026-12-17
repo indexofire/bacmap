@@ -7,27 +7,30 @@ import json
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
 def _emit(data: Any, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     from rich.console import Console
     from rich.table import Table
+
+    from bacmap.interfaces.cli.terminal import escape_rich
 
     c = Console()
     if isinstance(data, list):
         table = Table(show_lines=False)
         cols = list(data[0].keys()) if data else []
         for col in cols:
-            table.add_column(col)
+            table.add_column(escape_rich(col))
         for row in data:
-            table.add_row(*(str(row.get(col, "")) for col in cols))
+            table.add_row(*(escape_rich(row.get(col, "")) for col in cols))
         c.print(table)
         return
-    c.print(json.dumps(data, ensure_ascii=False, indent=2))
+    safe_print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def run_compact(args: argparse.Namespace) -> None:
@@ -39,7 +42,7 @@ def run_compact(args: argparse.Namespace) -> None:
         raise SystemExit(f"run directory not found: {run_dir}")
     result = compact_run_artifacts(run_dir)
     mb = result["bytes_saved"] / 2**20
-    print(
+    safe_print(
         T(
             f"compacted {result['files']} files, freed {mb:.1f} MiB "
             f"(restore with: bacmap run expand {args.run_id})",
@@ -70,7 +73,7 @@ def run_purge(args: argparse.Namespace) -> None:
         return
     mb = result["bytes"] / 2**20
     if result["dry_run"]:
-        print(
+        safe_print(
             T(
                 f"would purge {result['files']} files ({mb:.1f} MiB)"
                 f" from run {result['run_id']}",
@@ -78,7 +81,7 @@ def run_purge(args: argparse.Namespace) -> None:
             )
         )
     elif result["purged"]:
-        print(
+        safe_print(
             T(
                 f"purged {result['files']} files ({mb:.1f} MiB);"
                 " run record and GOM objects kept",
@@ -87,14 +90,14 @@ def run_purge(args: argparse.Namespace) -> None:
             )
         )
     elif result["already_purged"]:
-        print(
+        safe_print(
             T(
                 f"artifacts already purged at {result['purged_at']}",
                 f"产物此前已清理（{result['purged_at']}）",
             )
         )
     else:
-        print(T("no artifacts found", "未找到产物目录"))
+        safe_print(T("no artifacts found", "未找到产物目录"))
 
 
 def run_expand(args: argparse.Namespace) -> None:
@@ -104,7 +107,7 @@ def run_expand(args: argparse.Namespace) -> None:
     if not run_dir.is_dir():
         raise SystemExit(f"run directory not found: {run_dir}")
     count = expand_run_artifacts(run_dir)
-    print(T(f"restored {count} files", f"已恢复 {count} 个文件"))
+    safe_print(T(f"restored {count} files", f"已恢复 {count} 个文件"))
 
 
 def run_ls(args: argparse.Namespace) -> None:
@@ -114,12 +117,12 @@ def run_ls(args: argparse.Namespace) -> None:
         _emit(rows, True)
         return
     for r in rows:
-        print(
+        safe_print(
             f"{r['run_id'][:16]}  {r['workflow']:<10} {','.join(r['strain_ids'])[:24]:<24} "
             f"{r['started_at'][:19]}  {r.get('baseline_version') or '-'}"
         )
     if not rows:
-        print(T("(no run records yet)", "（暂无运行记录）"))
+        safe_print(T("(no run records yet)", "（暂无运行记录）"))
 
 
 def run_show(args: argparse.Namespace) -> None:
@@ -153,14 +156,14 @@ def run_compare(args: argparse.Namespace) -> None:
         else T("Different provenance", "来源不同")
     )
     changed = ', '.join(data['changed_categories']) or T("none", "无")
-    print(
+    safe_print(
         T(
             f"{verdict}; changed categories: {changed}",
             f"{verdict}；变化类别：{changed}",
         )
     )
     for d in data["diffs"]:
-        print(f"  [{d['category']}] {d['field']}: {d['a']!r} → {d['b']!r}")
+        safe_print(f"  [{d['category']}] {d['field']}: {d['a']!r} → {d['b']!r}")
 
 
 def gom_ls(args: argparse.Namespace) -> None:
@@ -172,12 +175,12 @@ def gom_ls(args: argparse.Namespace) -> None:
         return
     for o in rows:
         keys = ",".join(o["payload_keys"])[:40]
-        print(
+        safe_print(
             f"{o['object_id'][:20]:<20} v{o['version']:<3} {o['object_type']:<10} "
             f"{o.get('strain_id') or '-':<12} {o['created_at'][:19]}  {keys}"
         )
     if not rows:
-        print(T("(no objects yet)", "（暂无对象）"))
+        safe_print(T("(no objects yet)", "（暂无对象）"))
 
 
 def gom_show(args: argparse.Namespace) -> None:

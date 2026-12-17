@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.store.personal import create_personal, personal_status
 
@@ -31,7 +32,7 @@ def run_init(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 {
                     "status": "rotated" if rotate else "created",
@@ -44,10 +45,10 @@ def run_init(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(T("personal access key created", "个人模式访问密钥已创建"))
-    print(f"  {T('user', '用户')}: {access.username} (admin)")
-    print(f"  {T('key', '密钥')}: {key}")
-    print(
+    safe_print(T("personal access key created", "个人模式访问密钥已创建"))
+    safe_print(f"  {T('user', '用户')}: {access.username} (admin)")
+    safe_print(f"  {T('key', '密钥')}: {key}")
+    safe_print(
         T(
             "Store it now; it is not shown again. Start with BACMAP_WEB_AUTH=personal.",
             "请立即保存；此密钥不会再次显示。启动时设置 BACMAP_WEB_AUTH=personal。",
@@ -58,21 +59,21 @@ def run_init(args: argparse.Namespace) -> None:
 def run_status(args: argparse.Namespace) -> None:
     payload = personal_status(Path(args.home))
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     if not payload["ready"]:
-        print(
+        safe_print(
             T(
                 "personal mode is not initialized; run: bacmap personal init",
                 "个人模式尚未初始化；请执行：bacmap personal init",
             )
         )
         return
-    print(T("personal mode initialized", "个人模式已初始化"))
-    print(f"  {T('user', '用户')}: {payload['username']} (admin)")
-    print(f"  {T('created', '创建时间')}: {payload['created_at']}")
+    safe_print(T("personal mode initialized", "个人模式已初始化"))
+    safe_print(f"  {T('user', '用户')}: {payload['username']} (admin)")
+    safe_print(f"  {T('created', '创建时间')}: {payload['created_at']}")
     if payload["rotated_at"]:
-        print(f"  {T('rotated', '轮换时间')}: {payload['rotated_at']}")
+        safe_print(f"  {T('rotated', '轮换时间')}: {payload['rotated_at']}")
 
 
 def run_rotate(args: argparse.Namespace) -> None:

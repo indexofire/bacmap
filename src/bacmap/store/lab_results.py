@@ -112,9 +112,24 @@ class LabResultService:
         subject_type = str(kwargs.pop("subject_type", "isolate") or "isolate")
         if subject_type not in {"isolate", "specimen"}:
             raise ValueError("subject_type must be 'isolate' or 'specimen'")
+        strain_id = str(strain_id or "")
         subject_id = str(kwargs.pop("subject_id", "") or strain_id)
-        if subject_type == "isolate" and subject_id != strain_id:
-            raise ValueError("isolate lab result subject_id must equal strain_id")
+        if not subject_id:
+            raise ValueError("lab result requires a non-empty subject_id")
+        if subject_type == "isolate":
+            if subject_id != strain_id:
+                raise ValueError(
+                    "isolate lab result subject_id must equal strain_id"
+                )
+        else:
+            # specimen 级结果的 legacy strain_id 列也必须与 subject_id 同一实体，
+            # 避免同一行里出现两个不同的身份键。
+            if not strain_id:
+                strain_id = subject_id
+            elif subject_id != strain_id:
+                raise ValueError(
+                    "specimen lab result subject_id must equal strain_id"
+                )
 
         core_fields = {
             "id": result_id,

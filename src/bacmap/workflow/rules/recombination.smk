@@ -25,4 +25,4 @@ rule recombination_detect:
         "mkdir -p {params.workdir:q} && "
         "{params.python:q} {params.py_script:q} --alignment {input.alignment:q} "
         "--out {output.result:q} --workdir {params.workdir:q} --threads {threads} "
-        "--seed {params.seed}"
+        "--seed {params.seed:q}"

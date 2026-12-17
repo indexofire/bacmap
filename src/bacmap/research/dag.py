@@ -216,6 +216,17 @@ def _check_data_class(dag: ResearchDag, specs: dict[str, OperatorSpec]) -> list[
                 f"node {node.id}: operator needs D{spec.data_class},"
                 f" plan declares D{dag.data_class}"
             )
+        for port, ref in node.inputs.items():
+            src_id, _, _src_port = ref.partition(".")
+            src_spec = specs.get(src_id)
+            if src_spec is None:
+                continue
+            if src_spec.data_class > spec.data_class:
+                problems.append(
+                    f"node {node.id}.{port}: data class violation: input from"
+                    f" {src_id} carries D{src_spec.data_class}, but operator"
+                    f" accepts at most D{spec.data_class}"
+                )
     return problems
 
 

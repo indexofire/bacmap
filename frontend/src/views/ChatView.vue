@@ -81,6 +81,16 @@ async function remove(id: string) {
         <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">
           还没有会话。点「新对话」提问，例如「查看最近的分析任务状态」。
         </p>
+        <button
+          v-if="chat.sessionsHasMore.value"
+          class="btn btn--ghost btn--sm chat-page__more"
+          type="button"
+          :disabled="chat.sessionsLoading.value"
+          @click="chat.loadMoreSessions()"
+        >
+          <Icon name="chevron-down" :size="12" />
+          {{ chat.sessionsLoading.value ? '加载中…' : '加载更多会话' }}
+        </button>
       </aside>
       <main class="chat-page__main">
         <div v-if="!chat.config.value" class="chat-page__off">
@@ -194,6 +204,10 @@ async function remove(id: string) {
 }
 .chat-page__session-del--confirm {
   color: var(--st-fail-text);
+}
+.chat-page__more {
+  margin: 8px 12px;
+  justify-content: center;
 }
 .chat-page__empty {
   padding: var(--sp-2);

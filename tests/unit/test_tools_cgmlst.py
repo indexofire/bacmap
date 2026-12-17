@@ -191,8 +191,8 @@ class TestCgmlstTracebackRegistration:
     def test_bio_cgmlst_tuple_in_registry(self):
         matches = [t for t in _TOOL_REGISTRY if t[0] == "bio_cgmlst"]
         assert len(matches) == 1, "bio_cgmlst should appear exactly once"
-        _, schema, handler = matches[0]
-        assert schema["name"] == "bio_cgmlst"
+        _, model, handler = matches[0]
+        assert model.__name__ == "BioCgmlstInput"
         assert callable(handler)
         assert handler is tools_services.cgmlst_traceback
 
@@ -208,9 +208,10 @@ class TestCgmlstTracebackRegistration:
         assert len(_TOOL_REGISTRY) == 26
 
     def test_schema_has_required_sample_id(self):
-        schema = next(s for n, s, _ in _TOOL_REGISTRY if n == "bio_cgmlst")
-        assert schema["parameters"]["required"] == ["sample_id"]
-        assert "sample_id" in schema["parameters"]["properties"]
+        model = next(m for n, m, _ in _TOOL_REGISTRY if n == "bio_cgmlst")
+        schema = model.model_json_schema()
+        assert schema["required"] == ["sample_id"]
+        assert "sample_id" in schema["properties"]
 
     def test_traversal_sample_id_is_rejected(self, monkeypatch):
         called: list[str] = []

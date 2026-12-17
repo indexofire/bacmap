@@ -42,6 +42,7 @@ class BackendInfo(BaseModel):
     protocol: str
     available: bool
     reason: str = ""
+    supports_attachments: bool = True
 
 
 class ChatAttachment(BaseModel):

@@ -43,7 +43,12 @@ def fetch_gspec_catalog(
         return {}
     cmd = [executable, "db", "list", "--json"]
     if datadir:
-        cmd += ["--datadir", datadir]
+        # READ helpers must never cause gspec to create a directory: only pass
+        # an already-existing directory, never an arbitrary caller path.
+        directory = Path(datadir).expanduser()
+        if not directory.is_dir():
+            return {}
+        cmd += ["--datadir", str(directory.resolve())]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -169,13 +174,12 @@ def options_payload(
 
 
 class ToolSelectionOptionsInput(BaseModel):
-    """Typed input for ``bio_tool_selection_options`` (no hidden ``home``)."""
+    """Typed input for ``bio_tool_selection_options`` (no hidden ``home``/``datadir``)."""
 
     model_config = ConfigDict(extra="ignore")
 
     tool: str = "all"
     species: str = ""
-    datadir: str = ""
     selection_path: str = ""
     include_remote_schemes: bool = True
 
@@ -199,6 +203,22 @@ def _restrict_selection_path(raw: str) -> str:
     return str(candidate)
 
 
+def _portable_selection_path(raw: str) -> str:
+    """Never return a host-absolute path in a D0 tool response."""
+    if not raw:
+        return ""
+    try:
+        home = Path(_config.BACMAP_HOME).expanduser().resolve()
+        resolved = Path(raw).expanduser().resolve()
+    except OSError:
+        return Path(raw).name
+    if resolved == home:
+        return "$BACMAP_HOME"
+    if resolved.is_relative_to(home):
+        return "$BACMAP_HOME/" + resolved.relative_to(home).as_posix()
+    return resolved.name
+
+
 @tool_handler
 def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
     """Agent tool: list species defaults + live gspec/gmlst catalogs.
@@ -215,10 +235,13 @@ def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
     payload = options_payload(
         tool=params.tool,
         species=params.species,
-        datadir=params.datadir,
         selection_path=selection_path,
         include_remote_schemes=params.include_remote_schemes,
     )
+    if isinstance(payload, dict):
+        payload["selection_path"] = _portable_selection_path(
+            str(payload.get("selection_path", ""))
+        )
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 

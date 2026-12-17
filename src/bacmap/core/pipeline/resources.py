@@ -153,35 +153,93 @@ def _annotation_enabled(annotation: bool, config: dict[str, Any], env: Mapping[s
     return annotation and configured and environment not in _TRUTHY_OFF
 
 
-def _gmlst_cache_roots(env: Mapping[str, str]) -> list[Path]:
-    if env.get("GMLST_CACHE_DIR"):
-        # gmlst 的解析顺序：显式环境变量优先于 env.sh / CONDA_PREFIX。
-        return [Path(env["GMLST_CACHE_DIR"]).expanduser()]
-    roots: list[Path] = []
+def _env_home(env: Mapping[str, str]) -> Path:
+    raw = str(env.get("HOME") or "").strip()
+    return Path(raw).expanduser() if raw else Path.home()
 
-    def add(path: Path) -> None:
-        if path not in roots:
-            roots.append(path)
 
-    # gmlst 的 entrypoint 会读取 ~/.config/gmlst/env.sh；这里解析同一个事实来源，
-    # 避免预检与实际运行看到两个不同的缓存位置。
-    candidates = (
-        Path.home() / ".config" / "gmlst" / "env.sh",
-        Path.home() / ".gmlst" / "env.sh",
+def _xdg_data_home(env: Mapping[str, str]) -> Path:
+    raw = str(env.get("XDG_DATA_HOME") or "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            return candidate
+    return _env_home(env) / ".local" / "share"
+
+
+def _gspec_datadir(env: Mapping[str, str]) -> Path:
+    """Mirror gspec/paths.py datadir precedence: GSPEC_DATADIR > XDG > default."""
+    explicit = str(env.get("GSPEC_DATADIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return _xdg_data_home(env) / "gspec" / "db"
+
+
+def _gmlst_env_sh_cache_dir(home: Path) -> Path | None:
+    pattern = re.compile(
+        r'''^\s*export\s+GMLST_CACHE_DIR=(?:"([^"]+)"|'([^']+)'|(\S+))'''
     )
-    for candidate in candidates:
+    value: Path | None = None
+    for candidate in (
+        home / ".config" / "gmlst" / "env.sh",
+        home / ".gmlst" / "env.sh",
+    ):
         try:
             text = candidate.read_text(encoding="utf-8")
         except OSError:
             continue
-        pattern = r'^export\s+GMLST_CACHE_DIR=(?:"([^"]+)"|\'([^\']+)\'|(\S+))'
-        match = re.search(pattern, text, re.MULTILINE)
-        if match:
-            add(Path(next(value for value in match.groups() if value)).expanduser())
-    add(Path.home() / ".cache" / "gmlst")
-    add(Path.home() / ".local" / "share" / "gmlst")
-    if env.get("CONDA_PREFIX"):
-        add(Path(env["CONDA_PREFIX"]) / "share" / "gmlst")
+        for match in pattern.finditer(text):
+            token = next(group for group in match.groups() if group)
+            value = Path(token).expanduser()
+    return value
+
+
+def _gmlst_cache_roots(env: Mapping[str, str]) -> list[Path]:
+    """Mirror gmlst 0.6.4 cache-root resolution.
+
+    Precedence: explicit ``GMLST_CACHE_DIR`` (or env.sh export) >
+    ``$XDG_DATA_HOME/gmlst`` (default ``~/.local/share/gmlst``). Legacy caches
+    (``$CONDA_PREFIX/share/gmlst``, ``$VIRTUAL_ENV/.cache/gmlst``,
+    ``~/.cache/gmlst``) are only consulted when the shared root is still empty,
+    matching gmlst's one-time migration behaviour.
+    """
+    explicit = str(env.get("GMLST_CACHE_DIR") or "").strip()
+    if explicit:
+        return [Path(explicit).expanduser()]
+    home = _env_home(env)
+    # Read ~/.config/gmlst/env.sh only when the caller supplied a HOME
+    # identity (real process env or an explicit test/deployment home); an
+    # isolated env mapping without HOME must not inherit the host's env.sh.
+    env_sh_dir = _gmlst_env_sh_cache_dir(home) if "HOME" in env else None
+    if env_sh_dir is not None:
+        return [env_sh_dir]
+    xdg_raw = str(env.get("XDG_DATA_HOME") or "").strip()
+    if xdg_raw:
+        default_root = Path(xdg_raw).expanduser() / "gmlst"
+    else:
+        default_root = home / ".local" / "share" / "gmlst"
+
+    def has_data(path: Path) -> bool:
+        try:
+            return path.is_dir() and any(path.iterdir())
+        except OSError:
+            return False
+
+    if has_data(default_root):
+        return [default_root]
+
+    legacy: list[Path] = []
+    conda_prefix = str(env.get("CONDA_PREFIX") or "").strip()
+    if conda_prefix:
+        legacy.append(Path(conda_prefix) / "share" / "gmlst")
+    venv = str(env.get("VIRTUAL_ENV") or "").strip()
+    if venv:
+        legacy.append(Path(venv) / ".cache" / "gmlst")
+    legacy.append(home / ".cache" / "gmlst")
+    roots = [default_root]
+    for path in legacy:
+        if path not in roots:
+            roots.append(path)
     return roots
 
 
@@ -194,16 +252,42 @@ def _gmlst_scheme_path(scheme: str, roots: list[Path]) -> Path | None:
     return None
 
 
-def _amrfinder_db(base: Path) -> Path | None:
+def _natural_version_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    parts = re.split(r"(\d+)", name)
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in parts
+        if part
+    )
+
+
+def resolve_amrfinder_db(base: Path) -> Path | None:
+    """Single deterministic AMRFinderPlus database resolver.
+
+    Valid version subdirectories are ranked by natural version order
+    (``2024.9`` < ``2024.10``) and only directories containing ``AMR_CDS.fa``
+    are eligible. If no valid version directory exists, a directly populated
+    ``base/AMR_CDS.fa`` is used; incomplete subdirectories are ignored.
+    """
+    base = Path(base)
+    if base.is_dir():
+        valid_versions = [
+            path
+            for path in base.iterdir()
+            if path.is_dir() and (path / "AMR_CDS.fa").is_file()
+        ]
+        if valid_versions:
+            return max(
+                valid_versions,
+                key=lambda path: (_natural_version_key(path.name), path.name),
+            )
     if (base / "AMR_CDS.fa").is_file():
         return base
-    if not base.is_dir():
-        return None
-    versions = sorted(
-        path for path in base.iterdir()
-        if path.is_dir() and (path / "AMR_CDS.fa").is_file()
-    )
-    return versions[-1] if versions else None
+    return None
+
+
+def _amrfinder_db(base: Path) -> Path | None:
+    return resolve_amrfinder_db(base)
 
 
 def _samples_tsv_path(home: Path) -> Path:
@@ -356,10 +440,14 @@ def preflight_resources(  # noqa: C901
     # ---- 注释（可选阶段） ------------------------------------------------
     if wants("annotation") and _annotation_enabled(annotation, config, env):
         tools = config.get("tools", {}).get("annotation", {}) or {}
+        refs_root_raw = str(env.get("BACMAP_REFS_DIR") or "").strip()
+        refs_root = (
+            _resolve_path(refs_root_raw, home) if refs_root_raw else home / "refs"
+        )
         bakta = _resolve_path(
             env.get("BACMAP_BAKTA_DB")
             or tools.get("bakta", {}).get("db")
-            or home / "refs" / "bakta" / "db-light",
+            or refs_root / "bakta" / "db-light",
             home,
         )
         checked.append(_status(
@@ -372,7 +460,7 @@ def preflight_resources(  # noqa: C901
         eggnog = _resolve_path(
             env.get("BACMAP_EGGNOG_DATA_DIR")
             or tools.get("eggnog", {}).get("data_dir")
-            or home / "refs" / "eggnog",
+            or refs_root / "eggnog",
             home,
         )
         checked.append(_status(
@@ -392,8 +480,7 @@ def preflight_resources(  # noqa: C901
 
     # ---- gmlst 方案 / gspec 库 / AMR ------------------------------------
     roots = _gmlst_cache_roots(env)
-    gspec_default = Path.home() / ".local" / "share" / "gspec" / "db"
-    gspec_dir = Path(env.get("GSPEC_DATADIR", gspec_default)).expanduser()
+    gspec_dir = _gspec_datadir(env)
     amr_raw = env.get("BACMAP_AMRFINDER_DB") or home / "data" / "db" / "amrfinderplus"
     amr_base = _resolve_path(amr_raw, home)
     amr_db = _amrfinder_db(amr_base)

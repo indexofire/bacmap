@@ -48,29 +48,61 @@ class Candidate(BaseModel):
     ci_high: float | None = None
     p_value: float | None = None
     q_value: float | None = None
+    q_underflow: bool = False
     n: int = 0
     score: float = 0.0
     reason: str = ""
 
 
+def _count(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"table cell {label!r} must be a non-negative integer, got {value!r}"
+        )
+    if value < 0:
+        raise ValueError(
+            f"table cell {label!r} must be a non-negative integer, got {value!r}"
+        )
+    return value
+
+
 def _table(case: dict[str, Any]) -> tuple[int, int, int, int]:
     raw = case.get("table")
     if isinstance(raw, dict):
-        return (
-            int(raw.get("gene_pos_resistant", raw.get("a")) or 0),
-            int(raw.get("gene_pos_susceptible", raw.get("b")) or 0),
-            int(raw.get("gene_neg_resistant", raw.get("c")) or 0),
-            int(raw.get("gene_neg_susceptible", raw.get("d")) or 0),
+        long_keys = (
+            "gene_pos_resistant",
+            "gene_pos_susceptible",
+            "gene_neg_resistant",
+            "gene_neg_susceptible",
         )
-    if isinstance(raw, (list, tuple)) and len(raw) == 4:
-        values = tuple(int(x) for x in raw)
-        return values[0], values[1], values[2], values[3]
-    return (
-        int(case.get("a") or 0),
-        int(case.get("b") or 0),
-        int(case.get("c") or 0),
-        int(case.get("d") or 0),
-    )
+        short_keys = ("a", "b", "c", "d")
+        if all(key in raw for key in long_keys):
+            keys = long_keys
+        elif all(key in raw for key in short_keys):
+            keys = short_keys
+        else:
+            raise ValueError(
+                "case.table must provide all four counts "
+                "(gene_pos_resistant/gene_pos_susceptible/gene_neg_resistant/"
+                "gene_neg_susceptible or a/b/c/d)"
+            )
+        values = [_count(raw[key], key) for key in keys]
+    elif isinstance(raw, (list, tuple)):
+        if len(raw) != 4:
+            raise ValueError("case.table must contain exactly four counts")
+        values = [
+            _count(value, label)
+            for value, label in zip(raw, ("a", "b", "c", "d"), strict=True)
+        ]
+    elif raw is None:
+        if not all(key in case for key in ("a", "b", "c", "d")):
+            raise ValueError("case.table is required (four non-negative integer counts)")
+        values = [_count(case[key], key) for key in ("a", "b", "c", "d")]
+    else:
+        raise ValueError(
+            f"case.table must be a four-cell list/tuple or object, got {type(raw).__name__}"
+        )
+    return values[0], values[1], values[2], values[3]
 
 
 def _effect_weight(odds_ratio: float | None) -> float:
@@ -80,10 +112,16 @@ def _effect_weight(odds_ratio: float | None) -> float:
 
 
 def score_candidate(q_value: float | None, odds_ratio: float | None, n: int) -> float:
-    """Rank by evidence strength × effect size, with a mild sample-size term."""
-    if q_value is None or q_value <= 0 or q_value > 1:
+    """Rank by evidence strength × effect size, with a mild sample-size term.
+
+    A q-value that underflowed to exactly 0.0 is treated as the strongest
+    possible signal (strictly above every positive IEEE-754 double), rather than
+    being scored as zero and sorted last.
+    """
+    if q_value is None or not math.isfinite(q_value) or q_value < 0.0 or q_value > 1.0:
         return 0.0
-    return (-math.log10(q_value)) * _effect_weight(odds_ratio) * math.log1p(max(n, 0))
+    negative_log10_q = 324.0 if q_value == 0.0 else -math.log10(q_value)
+    return negative_log10_q * _effect_weight(odds_ratio) * math.log1p(max(n, 0))
 
 
 def explore_candidates(
@@ -98,7 +136,7 @@ def explore_candidates(
     budget = budget or ExploreBudget()
     tested: list[dict] = []
     stopped_by_max_tests = False
-    for case in cases:
+    for index, case in enumerate(cases):
         exposure = str(case.get("exposure", "")).strip()
         outcome = str(case.get("outcome", "")).strip()
         if not exposure or not outcome:
@@ -106,7 +144,13 @@ def explore_candidates(
         if len(tested) >= budget.max_tests:
             stopped_by_max_tests = True
             break
-        stat = associate_counts(*_table(case))
+        try:
+            table = _table(case)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid table in case #{index} ({exposure} -> {outcome}): {exc}"
+            ) from exc
+        stat = associate_counts(*table)
         tested.append(
             {
                 "exposure": exposure,
@@ -137,6 +181,7 @@ def explore_candidates(
                 ci_high=stat.ci_high,
                 p_value=stat.p_value,
                 q_value=q_value,
+                q_underflow=bool(q_value == 0.0),
                 n=stat.n,
                 score=score_candidate(q_value, stat.odds_ratio, stat.n),
                 reason="screening association; needs independent confirmation",

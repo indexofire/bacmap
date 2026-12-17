@@ -10,6 +10,7 @@ import LoginDialog from './LoginDialog.vue'
 import CommandPalette from './CommandPalette.vue'
 import { api } from '../api'
 import { appUrl } from '../lib/format'
+import { consoleLoginPath } from '../lib/navigation'
 import type { AgentEmbedLink } from '../types'
 import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
@@ -243,7 +244,7 @@ async function logout() {
   } catch {
     // 会话已过期时登出也会失败；无论如何回到登录页。
   }
-  window.location.assign('/console/login')
+  window.location.assign(consoleLoginPath())
 }
 
 </script>

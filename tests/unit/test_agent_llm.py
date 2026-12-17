@@ -60,9 +60,12 @@ def _make_config(
     routing: dict[str, str] | None = None,
     ai_max: int = 4,
 ) -> LlmConfig:
+    base_url = (
+        "https://api.example.invalid/v1" if location == "cloud" else "http://x/v1"
+    )
     return LlmConfig(
         endpoints={
-            "e": LlmEndpoint(name="e", base_url="http://x/v1", model="m", location=location)
+            "e": LlmEndpoint(name="e", base_url=base_url, model="m", location=location)
         },
         routing={"p": "e"} if routing is None else routing,
         policy=DataPolicy(
@@ -80,6 +83,7 @@ class TestCredentials:
 
         key_file = tmp_path / "opencode-go.key"
         key_file.write_text("  sk-from-file \n", encoding="utf-8")
+        key_file.chmod(0o600)
         monkeypatch.setenv("BACMAP_TEST_KEY", "sk-from-env")
         ep = LlmEndpoint(
             name="e",
@@ -306,7 +310,7 @@ min_free_ram_gb_for_heavy_steps = 24
             """
 [llm.endpoints.x]
 location = "cloud"
-base_url = "http://x/v1"
+base_url = "https://api.example.invalid/v1"
 model = "m"
 
 [llm.data_policy]
@@ -465,6 +469,26 @@ class TestGateway:
         assert agent.calls == 1
 
 
+def _gate_summary() -> dict[str, object]:
+    return {
+        "sample": "SAM-001",
+        "steps": {
+            "species": {"verdict": "Salmonella", "markers": {"invA": "positive"}},
+            "mlst": (
+                "FILE\tSCHEME\tST\taroC\tdnaN\themD\thisD\tpurE\tsucA\tthrA\n"
+                "contigs\tsalmonella_2\t19\t2\t7\t12\t9\t5\t9\t3"
+            ),
+            "serotype": {"sistr": "Typhimurium", "serogroup": "B"},
+            "amr": {
+                "abricate_card": [{"GENE": "blaCTX-M-15"}, {"GENE": "tet(A)"}],
+                "abricate_vfdb": [{"GENE": "ssrA"}],
+            },
+            "plasmid": {"plasmidfinder": [{"GENE": "IncFIB"}]},
+            "dec": {},
+        },
+    }
+
+
 class TestInterpretation:
     def test_generate_returns_output(self):
         from bacmap.agent.interpret import InterpretationOutput, generate_interpretation
@@ -475,7 +499,7 @@ class TestInterpretation:
         gw = LlmGateway(
             _make_config(), agent_factory=lambda ep, ot, _i=None: _FakeAgent(output=want)
         )
-        summary = {"sample": "SAM-001", "steps": {"species": {"verdict": "Salmonella"}}}
+        summary = _gate_summary()
         out = generate_interpretation(summary, "SAM-001", gw)
         assert out is not None
         assert "沙门菌" in out.interpretation_text
@@ -523,7 +547,7 @@ class TestInterpretation:
             _make_config(location="local"),
             agent_factory=lambda ep, ot, _i=None: _FakeAgent(output=want),
         )
-        out = generate_interpretation({"steps": {}}, "SAM-1", gw)
+        out = generate_interpretation(_gate_summary(), "SAM-1", gw)
         assert out is not None and out.interpretation_text == "本地解读"
 
 

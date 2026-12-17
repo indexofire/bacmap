@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
@@ -10,7 +10,10 @@ import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { useAuth } from '../composables/useAuth'
 import type { IsolateRow, SpecimenRow } from '../types'
+import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
+const route = useRoute()
 const router = useRouter()
 
 type SortKey =
@@ -22,20 +25,51 @@ type SortKey =
   | 'last_analysis'
   | 'origin'
   | 'note'
-const { sort, order, changeSort } = useTableSort<SortKey>(
+const SORT_KEYS: SortKey[] = [
+  'specimen_id',
+  'species',
+  'sample_type',
+  'n_isolates',
+  'n_results',
+  'last_analysis',
+  'origin',
+  'note',
+]
+function parseSortKey(value: unknown): SortKey | null {
+  const raw = firstQuery(value)
+  return (SORT_KEYS as string[]).includes(raw) ? (raw as SortKey) : null
+}
+function parseOrder(value: unknown): 'asc' | 'desc' | null {
+  const raw = firstQuery(value)
+  return raw === 'asc' || raw === 'desc' ? raw : null
+}
+function normalizeLimit(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 50
+}
+const { sort, order, changeSort: applySort } = useTableSort<SortKey>(
   'bacmap-specimens-sort',
   'specimen_id',
 )
+const routeSort = parseSortKey(route.query.sort)
+if (routeSort) sort.value = routeSort
+const routeOrder = parseOrder(route.query.order)
+if (routeOrder) order.value = routeOrder
+else if (routeSort) order.value = 'asc'
 const rows = ref<SpecimenRow[]>([])
 const isolates = ref<IsolateRow[]>([])
+const isolatesLoading = ref(false)
+const isolatesError = ref('')
+const requestGuard = useLatestRequest()
+const isolatesGuard = useLatestRequest()
 const loading = ref(true)
 const error = ref('')
-const query = ref('')
-const offset = ref(0)
-const limit = ref(50)
+const query = ref(firstQuery(route.query.q))
+const offset = ref(intQuery(route.query.offset, 0, 0))
+const limit = ref(normalizeLimit(intQuery(route.query.limit, 50, 1)))
 const total = ref(0)
 const drawerOpen = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined
+let applyingRoute = false
 
 const { auth, hasPermission } = useAuth()
 const canWrite = computed(() => hasPermission('record.write'))
@@ -53,51 +87,163 @@ function goRow(event: Event, path: string) {
   void router.push(path)
 }
 
-async function load() {
-  loading.value = true
-  error.value = ''
-  try {
-    const [specimens, isolatesRows] = await Promise.all([
-      api.specimensPage(
-        offset.value,
-        limit.value,
-        query.value.trim(),
-        sort.value,
-        order.value,
-      ),
-      api.listIsolates(2000),
-    ])
-    rows.value = specimens.items
-    total.value = specimens.total
-    isolates.value = isolatesRows
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载样本失败'
-  } finally {
-    loading.value = false
+interface SpecimensQueryState {
+  query: string
+  offset: number
+  limit: number
+  sort: SortKey
+  order: 'asc' | 'desc'
+}
+
+function buildQueryFromState(): Record<string, string> {
+  const next: Record<string, string> = { sort: sort.value, order: order.value }
+  if (query.value.trim()) next.q = query.value.trim()
+  if (offset.value > 0) next.offset = String(offset.value)
+  if (limit.value !== 50) next.limit = String(limit.value)
+  return next
+}
+
+function stateFromRoute(): SpecimensQueryState {
+  return {
+    query: firstQuery(route.query.q),
+    offset: intQuery(route.query.offset, 0, 0),
+    limit: normalizeLimit(intQuery(route.query.limit, 50, 1)),
+    sort: parseSortKey(route.query.sort) ?? 'specimen_id',
+    order: parseOrder(route.query.order) ?? 'asc',
   }
 }
 
-watch([sort, order], () => {
-  offset.value = 0
-  void load()
-})
+function writeRoute() {
+  const next = buildQueryFromState()
+  const current: Record<string, string> = {}
+  for (const key of Object.keys(next)) {
+    const value = firstQuery(route.query[key], '')
+    if (value !== '') current[key] = value
+  }
+  if (sameStringRecord(next, current)) return
+  void router.replace({ query: next })
+}
 
-watch(query, () => {
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => {
-    offset.value = 0
+async function load() {
+  const params = {
+    offset: offset.value,
+    limit: limit.value,
+    query: query.value.trim(),
+    sort: sort.value,
+    order: order.value,
+  }
+  const token = requestGuard.next()
+  loading.value = true
+  error.value = ''
+  try {
+    const page = await api.specimensPage(
+      params.offset,
+      params.limit,
+      params.query,
+      params.sort,
+      params.order,
+    )
+    if (!requestGuard.isCurrent(token)) return
+    rows.value = page.items
+    total.value = page.total
+    if (params.offset >= page.total && page.total > 0) {
+      offset.value = Math.max(0, Math.floor((page.total - 1) / params.limit) * params.limit)
+      writeRoute()
+      await load()
+      return
+    }
+  } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
+    error.value = err instanceof Error ? err.message : '加载样本失败'
+  } finally {
+    if (requestGuard.isCurrent(token)) loading.value = false
+  }
+}
+
+async function loadIsolates() {
+  const token = isolatesGuard.next()
+  isolatesLoading.value = true
+  isolatesError.value = ''
+  try {
+    const items = await api.listIsolates(2000)
+    if (!isolatesGuard.isCurrent(token)) return
+    isolates.value = items
+  } catch (err) {
+    if (!isolatesGuard.isCurrent(token)) return
+    isolatesError.value = err instanceof Error ? err.message : '加载菌株选择列表失败'
+  } finally {
+    if (isolatesGuard.isCurrent(token)) isolatesLoading.value = false
+  }
+}
+
+function reloadAll() {
+  void load()
+  void loadIsolates()
+}
+
+function stateMatchesRoute(): boolean {
+  const current = stateFromRoute()
+  return (
+    current.query === query.value &&
+    current.offset === offset.value &&
+    current.limit === limit.value &&
+    current.sort === sort.value &&
+    current.order === order.value
+  )
+}
+
+function applyRoute() {
+  const current = stateFromRoute()
+  applyingRoute = true
+  query.value = current.query
+  offset.value = current.offset
+  limit.value = current.limit
+  sort.value = current.sort
+  order.value = current.order
+  applyingRoute = false
+}
+
+watch(
+  query,
+  () => {
+    if (applyingRoute) return
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      offset.value = 0
+      writeRoute()
+      void load()
+    }, 250)
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => route.query,
+  () => {
+    if (stateMatchesRoute()) return
+    applyRoute()
     void load()
-  }, 250)
-})
+  },
+)
 
 function changePage(value: number) {
   offset.value = value
+  writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
-  limit.value = value
+  limit.value = normalizeLimit(value)
   offset.value = 0
+  writeRoute()
+  void load()
+}
+
+function changeSort(key: SortKey) {
+  applySort(key)
+  offset.value = 0
+  writeRoute()
   void load()
 }
 
@@ -133,7 +279,11 @@ function showCol(key: string): boolean {
   return !hiddenKeys.value.has(key)
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  writeRoute()
+  void load()
+  void loadIsolates()
+})
 onBeforeUnmount(() => {
   if (timer) clearTimeout(timer)
 })
@@ -176,6 +326,10 @@ onBeforeUnmount(() => {
         <span class="filter-spacer" />
         <span class="card__hint">{{ total }} 份</span>
       </div>
+      <p v-if="isolatesError" class="card__hint" style="padding: 0 16px 8px">
+        菌株选择列表加载失败：{{ isolatesError }}
+        <button class="link-btn" type="button" :disabled="isolatesLoading" @click="loadIsolates">重试</button>
+      </p>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
@@ -298,7 +452,7 @@ onBeforeUnmount(() => {
       :can-write="canWrite"
       :can-propose="canPropose"
       @close="drawerOpen = false"
-      @done="load()"
+      @done="reloadAll()"
     />
   </div>
 </template>

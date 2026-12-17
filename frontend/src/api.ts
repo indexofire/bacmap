@@ -1,4 +1,10 @@
 import { appUrl } from './lib/format'
+import {
+  consoleBase,
+  consoleLoginPath,
+  consoleRootPath,
+  safeNextPath,
+} from './lib/navigation'
 import type {
   AuthStatus,
   Capabilities,
@@ -77,12 +83,15 @@ export function csrfToken(): string {
  */
 export function handleUnauthorized(path = ''): void {
   if (path === '/auth/login' || path.startsWith('/auth/login?')) return
-  const onLoginPage = window.location.pathname.startsWith('/console/login')
+  const loginPath = consoleLoginPath()
+  const onLoginPage =
+    window.location.pathname === loginPath || window.location.pathname === `${loginPath}/`
   if (onLoginPage) return
   const raw = window.location.pathname + window.location.search
-  const safe = raw.startsWith('/console/login') ? '/console/' : raw
-  const next = encodeURIComponent(safe.length > 512 ? '/console/' : safe)
-  window.location.assign(appUrl(`/console/login?next=${next}`))
+  const safe = safeNextPath(raw, consoleRootPath())
+  const next = encodeURIComponent(safe.length > 512 ? consoleRootPath() : safe)
+  const loginUrl = `${consoleBase()}/login?next=${next}`
+  window.location.assign(appUrl(loginUrl))
 }
 
 export async function readResponseBody(response: Response): Promise<unknown> {
@@ -93,6 +102,48 @@ export async function readResponseBody(response: Response): Promise<unknown> {
   } catch {
     return text
   }
+}
+
+function formatErrorPart(item: unknown): string {
+  if (item === null || item === undefined) return ''
+  if (typeof item === 'string') return item.trim()
+  if (typeof item === 'number' || typeof item === 'boolean') return String(item)
+  if (Array.isArray(item)) {
+    return item.map((entry) => formatErrorPart(entry)).filter(Boolean).join('；')
+  }
+  if (typeof item === 'object') {
+    const row = item as Record<string, unknown>
+    const loc = Array.isArray(row.loc)
+      ? row.loc
+          .filter((part) => part !== 'body' && part !== 'query' && part !== 'path')
+          .map((part) => String(part))
+          .join('.')
+      : ''
+    const msg =
+      typeof row.msg === 'string'
+        ? row.msg
+        : typeof row.message === 'string'
+          ? row.message
+          : typeof row.error === 'string'
+            ? row.error
+            : ''
+    if (msg) return loc ? `${loc}: ${msg}` : msg
+    try {
+      return JSON.stringify(row)
+    } catch {
+      return ''
+    }
+  }
+  return String(item)
+}
+
+function formatErrorDetail(detail: unknown): string {
+  if (detail === null || detail === undefined) return ''
+  if (typeof detail === 'string') return detail.trim()
+  if (Array.isArray(detail)) {
+    return detail.map((item) => formatErrorPart(item)).filter(Boolean).join('；')
+  }
+  return formatErrorPart(detail)
 }
 
 export function parseApiError(
@@ -106,13 +157,25 @@ export function parseApiError(
       ? (body as Record<string, unknown>)
       : {}
   const code = String(record.code ?? 'http_error')
-  const message = String(
-    record.error ?? record.detail ?? statusText ?? (fallback || '请求失败'),
-  )
-  const details = Array.isArray(record.details)
-    ? `：${record.details.map((item) => String(item)).join('；')}`
-    : ''
-  return new ApiError(status, code, (message || fallback || '请求失败') + details)
+  let message = ''
+  if (typeof record.error === 'string' && record.error.trim()) {
+    message = record.error.trim()
+  } else if (record.detail !== undefined && record.detail !== null) {
+    message = formatErrorDetail(record.detail)
+  } else if (typeof record.message === 'string' && record.message.trim()) {
+    message = record.message.trim()
+  } else if (typeof body === 'string' && body.trim() && body.length <= 300) {
+    message = body.trim()
+  }
+  if (!message) message = (statusText || fallback || '请求失败').trim()
+  const detailsValue = record.details
+  const details = Array.isArray(detailsValue)
+    ? detailsValue.map((item) => formatErrorPart(item)).filter(Boolean)
+    : typeof detailsValue === 'string' && detailsValue.trim()
+      ? [detailsValue.trim()]
+      : []
+  const suffix = details.length ? `：${details.join('；')}` : ''
+  return new ApiError(status, code, (message || fallback || '请求失败') + suffix)
 }
 
 async function parseResponse<T>(
@@ -160,9 +223,9 @@ function json(body: unknown): RequestInit {
 
 export const api = {
   authStatus: () => request<AuthStatus>('/auth/status'),
-  login: (token: string, next = '/console/') =>
+  login: (token: string, next = consoleRootPath()) =>
     request<{ ok: boolean; next: string }>('/auth/login', json({ token, next })),
-  loginAccount: (username: string, password: string, next = '/console/') =>
+  loginAccount: (username: string, password: string, next = consoleRootPath()) =>
     request<{ ok: boolean; next: string }>(
       '/auth/login',
       json({ username, password, next }),

@@ -35,7 +35,7 @@ from bacmap.research.operators.spec import (
 )
 from bacmap.research.packages import ResearchPackageService
 from bacmap.research.service import ResearchObjectService
-from bacmap.research.store import ResearchStore
+from bacmap.research.store import ResearchObjectStore, ResearchStore
 from bacmap.tasks.engine import dag_engine
 
 STAT = StatResult(
@@ -157,14 +157,17 @@ def test_package_rejects_claim_evidence_linked_to_d3_session(tmp_path: Path) -> 
             data_class=3,
             created_by="t",
         )
-    objects.create_claim(
-        study.study_id,
-        "observation",
-        "linked D3 evidence",
-        "E1",
-        {"session_id": "rs-d3-other"},
-        "t",
-    )
+    from bacmap.research.models import ClaimType, EvidenceLevel
+
+    with ResearchObjectStore(tmp_path) as store:
+        store.create_claim(
+            study.study_id,
+            ClaimType.OBSERVATION,
+            "linked D3 evidence",
+            EvidenceLevel.E1,
+            {"session_id": "rs-d3-other"},
+            "t",
+        )
     with pytest.raises(ValueError, match=r"references session rs-d3-other.*exceeds D2"):
         reporting.build_submission_package(tmp_path, study.study_id, tmp_path / "out")
 

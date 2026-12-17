@@ -9,7 +9,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from bacmap.research.claims import validate_claim
+from bacmap.research.claims import (
+    claim_max_data_class,
+    session_effective_data_class,
+    validate_claim,
+)
 from bacmap.research.models import (
     AnalysisPlan,
     AnalysisSession,
@@ -21,14 +25,22 @@ from bacmap.research.models import (
     PlanStatus,
     Study,
 )
-from bacmap.research.store import ResearchObjectStore
+from bacmap.research.store import (
+    ResearchObjectStore,
+    compute_cohort_snapshot_hash,
+    compute_plan_hash,
+    run_belongs_to_cohort,
+)
+from bacmap.store import runs as runs_store
 
 
 def _gate(gate_id: str, title: str, blockers: list[str]) -> dict:
     return {"id": gate_id, "title": title, "ok": not blockers, "blockers": blockers}
 
 
-def _gate_g0(cohorts: list[Cohort], plans: list[AnalysisPlan]) -> dict:
+def _gate_g0(
+    study: Study, cohorts: list[Cohort], plans: list[AnalysisPlan]
+) -> dict:
     blockers: list[str] = []
     frozen_cohorts = [c for c in cohorts if c.status is CohortStatus.FROZEN]
     frozen_plans = [p for p in plans if p.status is PlanStatus.FROZEN]
@@ -36,15 +48,48 @@ def _gate_g0(cohorts: list[Cohort], plans: list[AnalysisPlan]) -> dict:
         blockers.append("no frozen cohort")
     if not frozen_plans:
         blockers.append("no frozen analysis plan")
+    cohort_by_id = {c.cohort_id: c for c in cohorts}
+    for cohort in frozen_cohorts:
+        if cohort.study_id != study.study_id:
+            blockers.append(
+                f"cohort {cohort.cohort_id} belongs to study {cohort.study_id}, "
+                f"not {study.study_id}"
+            )
+        expected_snapshot = compute_cohort_snapshot_hash(
+            cohort.study_id, cohort.rules, list(cohort.members)
+        )
+        if expected_snapshot != cohort.snapshot_hash:
+            blockers.append(
+                f"cohort {cohort.cohort_id} snapshot hash does not match its members"
+            )
     for plan in frozen_plans:
+        if plan.study_id != study.study_id:
+            blockers.append(
+                f"plan {plan.plan_id} belongs to study {plan.study_id}, "
+                f"not {study.study_id}"
+            )
         if len(plan.plan_hash) != 64:
             blockers.append(f"plan {plan.plan_id} has no valid hash")
-        if not any(c.cohort_id == plan.cohort_id for c in frozen_cohorts):
+        plan_cohort = cohort_by_id.get(plan.cohort_id)
+        if plan_cohort is None or plan_cohort.status is not CohortStatus.FROZEN:
             blockers.append(f"plan {plan.plan_id} references a non-frozen cohort")
+            continue
+        if plan_cohort.study_id != plan.study_id:
+            blockers.append(
+                f"plan {plan.plan_id} cohort {plan_cohort.cohort_id} belongs to "
+                f"study {plan_cohort.study_id}, not {plan.study_id}"
+            )
+        expected_hash = compute_plan_hash(
+            plan.study_id, plan.cohort_id, plan_cohort.snapshot_hash, plan.spec
+        )
+        if expected_hash != plan.plan_hash:
+            blockers.append(
+                f"plan {plan.plan_id} hash does not match the frozen cohort snapshot"
+            )
     return _gate("G0", "frozen provenance", blockers)
 
 
-def _gate_g1(claims: list[Claim]) -> dict:
+def _gate_g1(home: Path | str, claims: list[Claim]) -> dict:
     blockers: list[str] = []
     usable = [
         c for c in claims
@@ -55,56 +100,149 @@ def _gate_g1(claims: list[Claim]) -> dict:
     unresolved = [c.claim_id for c in claims if c.status is ClaimStatus.CHALLENGED]
     if unresolved:
         blockers.append(f"challenged claims unresolved: {', '.join(unresolved)}")
-    for claim in claims:
-        if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
-            try:
-                validate_claim(claim, "approve")
-            except ValueError as exc:
-                blockers.append(f"claim {claim.claim_id}: {exc}")
+    for claim in usable:
+        decision = (
+            "approve"
+            if claim.status is ClaimStatus.APPROVED_FOR_EXPORT
+            else "support"
+        )
+        try:
+            validate_claim(claim, decision, home=home)
+        except (ValueError, KeyError) as exc:
+            blockers.append(f"claim {claim.claim_id}: {exc}")
     return _gate("G1", "claim level and wording", blockers)
 
 
-def _gate_g2(study: Study, sessions: list[AnalysisSession]) -> dict:
+def _gate_g2(
+    home: Path | str,
+    study: Study,
+    sessions: list[AnalysisSession],
+    claims: list[Claim],
+) -> dict:
     blockers: list[str] = []
     if study.data_class > 2:
         blockers.append(f"study data_class=D{study.data_class} exceeds D2")
     for session in sessions:
-        if session.data_class > 2:
-            blockers.append(f"session {session.session_id} data_class=D{session.data_class}")
+        effective_class = session_effective_data_class(home, session)
+        if effective_class > 2:
+            blockers.append(
+                f"session {session.session_id} data_class=D{effective_class}"
+            )
+    for claim in claims:
+        try:
+            max_class = claim_max_data_class(home, claim)
+        except KeyError:
+            continue
+        if max_class > 2:
+            blockers.append(
+                f"claim {claim.claim_id} evidence data_class=D{max_class} exceeds D2"
+            )
     return _gate("G2", "data boundary D0–D2", blockers)
 
 
-def _gate_g3(plans: list[AnalysisPlan], experiments: list[Experiment]) -> dict:
+def _gate_g3(
+    home: Path | str,
+    study: Study,
+    cohorts: list[Cohort],
+    plans: list[AnalysisPlan],
+    experiments: list[Experiment],
+    sessions: list[AnalysisSession],
+) -> dict:
     blockers: list[str] = []
     frozen_plans = [p for p in plans if p.status is PlanStatus.FROZEN]
-    executed = [e for e in experiments if e.status.value in {"success", "negative"}]
+    executed = [
+        e for e in experiments if e.status.value in {"success", "negative"}
+    ]
     if not executed:
         blockers.append("no successful/negative experiment recorded")
-    hashes = {p.plan_id: p.plan_hash for p in frozen_plans}
+    cohort_by_id = {c.cohort_id: c for c in cohorts}
+    plan_by_id = {p.plan_id: p for p in frozen_plans}
     for experiment in experiments:
-        expected = hashes.get(experiment.plan_id)
-        if expected is None:
-            blockers.append(f"experiment {experiment.experiment_id} uses a non-frozen plan")
-        elif experiment.plan_hash != expected:
-            blockers.append(f"experiment {experiment.experiment_id} plan hash does not match")
+        plan = plan_by_id.get(experiment.plan_id)
+        if plan is None:
+            blockers.append(
+                f"experiment {experiment.experiment_id} uses a non-frozen plan"
+            )
+            continue
+        if experiment.study_id != study.study_id or plan.study_id != study.study_id:
+            blockers.append(
+                f"experiment {experiment.experiment_id} does not belong to study "
+                f"{study.study_id}"
+            )
+        cohort = cohort_by_id.get(plan.cohort_id)
+        expected_hash: str | None = None
+        if cohort is None or cohort.status is not CohortStatus.FROZEN:
+            blockers.append(
+                f"experiment {experiment.experiment_id} plan {plan.plan_id} "
+                "references a non-frozen cohort"
+            )
+        else:
+            expected_hash = compute_plan_hash(
+                plan.study_id, plan.cohort_id, cohort.snapshot_hash, plan.spec
+            )
+            if expected_hash != plan.plan_hash:
+                blockers.append(
+                    f"plan {plan.plan_id} hash does not match the frozen cohort snapshot"
+                )
+        if expected_hash is not None and experiment.plan_hash != expected_hash:
+            blockers.append(
+                f"experiment {experiment.experiment_id} plan hash does not match"
+            )
         if experiment.status.value in {"success", "negative"} and not experiment.run_ids:
             blockers.append(f"experiment {experiment.experiment_id} has no run_ids")
+        for run_id in experiment.run_ids:
+            run = runs_store.read_run(run_id, Path(home) / "runs.sqlite")
+            if run is None:
+                blockers.append(
+                    f"experiment {experiment.experiment_id} references "
+                    f"missing run {run_id}"
+                )
+            elif (
+                cohort is not None
+                and cohort.status is CohortStatus.FROZEN
+                and not run_belongs_to_cohort(
+                    Path(home), cohort, run_id, require_all_strains=False
+                )
+            ):
+                blockers.append(
+                    f"experiment {experiment.experiment_id} run {run_id} "
+                    f"is outside frozen cohort {cohort.cohort_id}"
+                )
+        if experiment.status.value in {"success", "negative"}:
+            linked_sessions = [
+                session
+                for session in sessions
+                if session.plan_id == plan.plan_id
+                and session.study_id == study.study_id
+            ]
+            if experiment.run_ids:
+                linked_sessions = [
+                    session
+                    for session in linked_sessions
+                    if session.run_id in experiment.run_ids
+                    or bool(set(session.run_ids) & set(experiment.run_ids))
+                ]
+            if not linked_sessions:
+                blockers.append(
+                    f"experiment {experiment.experiment_id} has no linked research "
+                    f"session from plan {plan.plan_id}"
+                )
     return _gate("G3", "reproducible execution", blockers)
 
 
 def publication_readiness(home: Path | str, study_id: str) -> dict[str, Any]:
     with ResearchObjectStore(home) as store:
         study = store.get_study(study_id)
-        cohorts = store.list_cohorts(study_id)
-        plans = store.list_plans(study_id)
-        claims = store.list_claims(study_id)
-        experiments = store.list_experiments(study_id)
-        sessions = store.list_sessions_by_study(study_id)
+        cohorts = store.list_cohorts(study_id, limit=None)
+        plans = store.list_plans(study_id, limit=None)
+        claims = store.list_claims(study_id, limit=None)
+        experiments = store.list_experiments(study_id, limit=None)
+        sessions = store.list_sessions_by_study(study_id, limit=None)
     gates = [
-        _gate_g0(cohorts, plans),
-        _gate_g1(claims),
-        _gate_g2(study, sessions),
-        _gate_g3(plans, experiments),
+        _gate_g0(study, cohorts, plans),
+        _gate_g1(home, claims),
+        _gate_g2(home, study, sessions, claims),
+        _gate_g3(home, study, cohorts, plans, experiments, sessions),
     ]
     from bacmap.config import debug_mode
 

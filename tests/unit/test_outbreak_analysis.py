@@ -80,12 +80,13 @@ class TestStatInputValidation:
         with pytest.raises(ValueError, match="non-negative"):
             associate_counts(-1, 2, 3, 4)
 
-    def test_large_n_approximation_is_disclosed(self):
+    def test_large_n_uses_fisher_exact_without_approximation_switch(self):
         from bacmap.research.stats import associate_counts
 
         stat = associate_counts(1000, 1000, 1000, 1000)
         assert stat.odds_ratio == pytest.approx(1.0)
-        assert any("normal approximation" in d for d in stat.diagnostics)
+        assert stat.p_value == pytest.approx(1.0)
+        assert not any("normal approximation" in d for d in stat.diagnostics)
 
 
 class TestSensitivity:
@@ -123,12 +124,14 @@ class TestRealBenchmarkSensitivity:
         (tmp_path / "labels.csv").write_text(
             "genome_id,phenotype,isolation_source\n"
             "G1,Resistant,blood\nG2,Resistant,blood\n"
-            "G3,Susceptible,urine\nG4,Susceptible,urine\n",
+            "G3,Susceptible,blood\nG4,Susceptible,blood\n"
+            "G5,Resistant,urine\nG6,Resistant,urine\n"
+            "G7,Susceptible,urine\nG8,Susceptible,urine\n",
             encoding="utf-8",
         )
         (tmp_path / "genes.csv").write_text(
             "genome_id,gene,product\n"
-            "G1,KPC-2,KPC family\nG2,KPC-2,KPC family\n",
+            "G1,KPC-2,KPC family\nG5,KPC-2,KPC family\n",
             encoding="utf-8",
         )
         out = run_bvbrc_amr_benchmark(tmp_path)

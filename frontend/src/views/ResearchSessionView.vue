@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import LongId from '../components/LongId.vue'
 import { api } from '../api'
@@ -8,6 +9,7 @@ import type { ResearchArtifact, ResearchLedgerEntry, ResearchSessionView } from 
 import { appUrl, fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
 import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 import { EVIDENCE_LEVEL_OPTIONS } from '../lib/research'
+import { useToast } from '../composables/useToast'
 
 const ARTIFACT_LABELS: Record<string, string> = {
   figure: '图',
@@ -33,6 +35,9 @@ const view = ref<ResearchSessionView | null>(null)
 const ledger = ref<ResearchLedgerEntry[]>([])
 const loading = ref(true)
 const error = ref('')
+const ledgerError = ref('')
+const ledgerLoading = ref(false)
+const toast = useToast()
 const claimOpen = ref(false)
 const claimBusy = ref(false)
 const claimError = ref('')
@@ -81,7 +86,7 @@ async function createClaim() {
     })
     claimOpen.value = false
     claimError.value = ''
-    window.alert(`Claim 草案已创建：${claim.claim_id}`)
+    toast.ok(`Claim 草案已创建：${claim.claim_id}`)
   } catch (err) {
     claimError.value = err instanceof Error ? err.message : '创建 Claim 草案失败'
   } finally {
@@ -201,16 +206,33 @@ function artifactLink(kind: string): string | null {
   return null
 }
 
+async function loadLedger() {
+  ledgerLoading.value = true
+  ledgerError.value = ''
+  try {
+    ledger.value = await api.getResearchLedger(id)
+  } catch (err) {
+    ledgerError.value = err instanceof Error ? err.message : '加载证据链 ledger 失败'
+  } finally {
+    ledgerLoading.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [sessionView, ledgerItems] = await Promise.all([
+    const [sessionResult] = await Promise.allSettled([
       api.getResearchSession(id),
-      api.getResearchLedger(id),
+      loadLedger(),
     ])
+    if (sessionResult.status === 'rejected') {
+      error.value =
+        sessionResult.reason instanceof Error ? sessionResult.reason.message : '加载研究会话失败'
+      return
+    }
+    const sessionView = sessionResult.value
     view.value = sessionView
-    ledger.value = ledgerItems
     const current = sessionView.session
     const crumbs: Crumb[] = [{ label: '研究', to: '/research' }]
     if (current?.study_id) {
@@ -223,8 +245,6 @@ async function load() {
       label: current ? `${current.gene} × ${current.test_name}` : shortId(id, 18),
     })
     breadcrumbs.set(crumbs)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载研究会话失败'
   } finally {
     loading.value = false
   }
@@ -314,6 +334,15 @@ onMounted(() => {
       </div>
     </section>
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
+    <div v-else-if="!view" class="card card--pad">
+      <EmptyState
+        title="无法加载研究会话"
+        :hint="error || '会话不存在或无权访问。'"
+        icon="alert-circle"
+      >
+        <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+      </EmptyState>
+    </div>
 
     <template v-else-if="view && session">
       <div class="detail-grid">
@@ -439,7 +468,14 @@ onMounted(() => {
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">证据链</h2><span class="card__hint">{{ ledger.length }} 条</span></div>
+            <div class="card__head">
+              <h2 class="card__title">证据链</h2>
+              <span class="card__hint">{{ ledgerLoading ? '加载中…' : `${ledger.length} 条` }}</span>
+            </div>
+            <div v-if="ledgerError" class="form-error" style="margin: 12px 16px" role="alert">
+              {{ ledgerError }}
+              <button class="btn btn--ghost btn--sm" type="button" @click="loadLedger">重试</button>
+            </div>
             <div v-if="ledger.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>事件</th><th>对象</th><th>操作者</th><th>时间</th></tr></thead>
@@ -453,7 +489,9 @@ onMounted(() => {
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有 ledger 记录。</p>
+            <p v-else-if="!ledgerError && !ledgerLoading" class="muted" style="padding: 20px">
+              还没有 ledger 记录。
+            </p>
           </section>
         </div>
 

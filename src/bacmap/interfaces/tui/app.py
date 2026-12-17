@@ -15,9 +15,8 @@ v1.6（ADR-21）：对话交互已外置到外部 Harness（Hermes / Pi / DSH，
 from __future__ import annotations
 
 import contextlib
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
-from rich.markup import escape as _esc
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -97,8 +96,26 @@ class _CommandInput(Input):
         await super()._on_key(event)
 
 
-def _default_signature() -> str:
-    """签批默认签名：单工作站形态取系统用户名（挖掘门 signed_by 证据）。"""
+def _esc(value: Any) -> str:
+    """Escape untrusted text for Textual markup and neutralise terminal controls.
+
+    Every ``[`` is backslash-escaped (not only tags Rich recognises) because
+    Textual's markup tokenizer treats arbitrary ``[key=value]`` text as a tag
+    and raises ``MarkupError`` instead of displaying it literally.
+    """
+    from bacmap.interfaces.cli.terminal import sanitize_terminal_text
+
+    return sanitize_terminal_text(value).replace("[", "\\[")
+
+
+def _clean(value: Any) -> str:
+    from bacmap.interfaces.cli.terminal import sanitize_terminal_text
+
+    return sanitize_terminal_text(value)
+
+
+def _default_approver() -> str:
+    """签批默认审批人：单工作站形态取系统用户名。"""
     import getpass
 
     with contextlib.suppress(OSError):
@@ -106,12 +123,30 @@ def _default_signature() -> str:
     return "tui-operator"
 
 
+def _default_signature(
+    *,
+    task_id: str = "",
+    object_hash: str = "",
+    approver: str | None = None,
+    timestamp: Any = None,
+) -> str:
+    """结构化签批签名：绑定 task_id、对象哈希、审批人与 UTC 时间戳（ADR-07）。"""
+    from bacmap.interfaces.cli.approval import make_approval_signature
+
+    return make_approval_signature(
+        task_id=task_id,
+        object_hash=object_hash,
+        approver=approver or _default_approver(),
+        timestamp=timestamp,
+    )
+
+
 _HELP = (
     "[b #3fb950]bacmap 任务台[/]\n"
     "  本界面只做任务/样本查看与签批；对话与计划请用外部 Harness（Hermes / Pi / DSH）经 MCP，"
     "计划在 `bacmap plan` 或 Web /plans 确认。\n"
     "  斜杠命令：/help /clear /tasks /samples /search <kw> /result <样本> /model "
-    "/approve <ID> [签名] /analyze <样本> /curate [scope] /quit\n"
+    "/approve <ID> [审批人] /analyze <样本> /curate [scope] /quit\n"
     "  Leader（Ctrl+G）：i 输入框 · l 任务 · s 样本 · m 端点 · t 主题 · a 签批选中任务 · "
     "h 帮助 · q 退出\n"
     "  其它：Enter 执行命令 · Ctrl+Y 确认签批 · Ctrl+B 侧栏 · Ctrl+R 刷新 · Ctrl+L 清屏"
@@ -148,12 +183,13 @@ class BacmapTUI(App[None]):
     def __init__(self, engine: Any) -> None:
         super().__init__()
         self.engine = engine
-        self._pending_approval: dict[str, str] | None = None  # 待签批任务（Leader a）
+        self._pending_approval: dict[str, Any] | None = None  # 待签批任务（Leader a）
         self._leader = False
         self._focus_before_leader: Any = None
         self._sidebar_wanted = True  # 用户的侧栏意图（宽终端时生效）
         self._task_states: dict[str, str] = {}  # 上次渲染看到的任务状态（失败回显去重）
         self._tasks_seeded = False  # 首次渲染只登记、不回显历史失败
+        self._tasks_cache: dict[str, dict[str, Any]] = {}
 
     # -- 布局 ---------------------------------------------------------------
 
@@ -208,7 +244,7 @@ class BacmapTUI(App[None]):
             status = endpoint_status(self.engine)
         except Exception as exc:
             status = f"检查失败（{type(exc).__name__}）"
-        self.call_from_thread(self._logline, f"[#8b949e]LLM 端点：{status}[/]")
+        self.call_from_thread(self._logline, f"[#8b949e]LLM 端点：{_esc(status)}[/]")
         self.call_from_thread(setattr, self, "sub_title", f"LLM · {status}")
 
     @work(thread=True, exclusive=True)
@@ -228,11 +264,12 @@ class BacmapTUI(App[None]):
         table = self.query_one("#tasks-table", DataTable)
         prev = self._selected_key(table)
         table.clear()
+        self._tasks_cache = {str(t["task_id"]): dict(t) for t in tasks}
         for t in tasks:
             table.add_row(
-                Text(str(t["task_id"])[:10]),
-                Text(str(t["state"])),
-                Text(str(t.get("current_step") or "")),
+                Text(_clean(str(t["task_id"])[:10])),
+                Text(_clean(str(t["state"]))),
+                Text(_clean(str(t.get("current_step") or ""))),
                 key=str(t["task_id"]),
             )
         self._restore_selection(table, prev)
@@ -268,9 +305,9 @@ class BacmapTUI(App[None]):
         table.clear()
         for r in rows:
             table.add_row(
-                Text(str(r["sample_id"])),
-                Text(str(r["verdict"])),
-                Text(str(r["st"])),
+                Text(_clean(str(r["sample_id"]))),
+                Text(_clean(str(r["verdict"]))),
+                Text(_clean(str(r["st"]))),
                 key=r["sample_id"],
             )
         self._restore_selection(table, prev)
@@ -379,6 +416,54 @@ class BacmapTUI(App[None]):
         self._pending_approval = None
         self._approve(pending)
 
+    def _prepare_approval(self, raw_id: str, *, approver: str | None = None) -> None:
+        """Build a bound approval object, show its summary, wait for Ctrl+Y."""
+        from datetime import UTC, datetime
+
+        from bacmap.interfaces.cli.approval import (
+            approval_summary_lines,
+            describe_task_snapshot,
+            load_task_snapshot,
+            make_approval_signature,
+            task_object_hash,
+        )
+
+        lookup_id = raw_id
+        if raw_id not in self._tasks_cache:
+            matches = [key for key in self._tasks_cache if key.startswith(raw_id)]
+            if len(matches) == 1:
+                lookup_id = matches[0]
+        snapshot = load_task_snapshot(
+            self.engine, lookup_id, fallback=self._tasks_cache.get(lookup_id)
+        )
+        object_hash = task_object_hash(snapshot)
+        who = approver or _default_approver()
+        at = datetime.now(UTC)
+        signature = make_approval_signature(
+            task_id=lookup_id,
+            object_hash=object_hash,
+            approver=who,
+            timestamp=at,
+        )
+        self._pending_approval = {
+            "task_id": raw_id,
+            "lookup_id": lookup_id,
+            "signature": signature,
+            "approver": who,
+            "decision": "approve",
+            "object_hash": object_hash,
+            "timestamp": at.isoformat(),
+            "snapshot": snapshot,
+        }
+        for line in approval_summary_lines(snapshot, signature=signature):
+            self._logline(f"[#8b949e]签批确认 · {_esc(line)}[/]")
+        info = describe_task_snapshot(snapshot)
+        self._set_hint(
+            f"签批 {_esc(raw_id[:12])} · 样本={_esc(info['samples'])}"
+            f" · 门结论={_esc(info['gate_verdict'])}"
+            f" · 对象哈希 {object_hash[:12]}：Ctrl+Y 确认 · Esc 取消"
+        )
+
     def action_approve_task(self) -> None:
         """签批任务表选中项：Leader a 进入待签批，Ctrl+Y 确认（两步防误签）。"""
         table = self.query_one("#tasks-table", DataTable)
@@ -386,34 +471,82 @@ class BacmapTUI(App[None]):
         if not tid:
             self._set_hint("请先在任务表选中一行")
             return
-        self._pending_approval = {"task_id": tid, "signature": _default_signature()}
-        self._pending_approval["decision"] = "approve"
-        self._set_hint(
-            f"签批 {tid[:10]} · 签名 {self._pending_approval['signature']}：Ctrl+Y 确认 · Esc 取消"
-        )
+        self._prepare_approval(tid)
 
     @work(thread=True, exclusive=False)
-    def _approve(self, pending: dict[str, str]) -> None:
+    def _approve(self, pending: dict[str, Any]) -> None:
         from datetime import UTC, datetime
 
+        from bacmap.interfaces.cli.approval import (
+            load_task_snapshot,
+            make_approval_signature,
+            task_object_hash,
+        )
         from bacmap.tasks.spec import Approval, TaskId
 
         try:
-            raw_id = pending["task_id"]
+            raw_id = str(pending["task_id"])
             try:
                 resolved = self.engine.resolve_task_id(raw_id)
                 task_id = TaskId(str(resolved))
             except KeyError:
                 # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
                 task_id = TaskId(raw_id)
+            fallback = pending.get("snapshot")
+            snapshot = load_task_snapshot(
+                self.engine,
+                str(task_id),
+                fallback=fallback if isinstance(fallback, dict) else None,
+            )
+            snapshot["task_id"] = str(task_id)
+            current_hash = task_object_hash(snapshot)
+            pending_snapshot = pending.get("snapshot")
+            meaningful = isinstance(pending_snapshot, dict) and bool(
+                pending_snapshot.get("task_type")
+                or pending_snapshot.get("state")
+                or pending_snapshot.get("params")
+            )
+            if meaningful and pending.get("object_hash") != current_hash:
+                raise ValueError(
+                    "approval object changed since it was displayed; "
+                    "审批对象已变更，请重新确认"
+                )
+            timestamp = pending.get("timestamp") or datetime.now(UTC).isoformat()
+            try:
+                at_value = (
+                    timestamp
+                    if isinstance(timestamp, datetime)
+                    else datetime.fromisoformat(str(timestamp))
+                )
+            except ValueError:
+                at_value = datetime.now(UTC)
+            approver = str(
+                pending.get("approver")
+                or pending.get("signature")
+                or _default_approver()
+            )
+            signature = make_approval_signature(
+                task_id=str(task_id),
+                object_hash=current_hash,
+                approver=approver,
+                timestamp=at_value,
+            )
+            decision: Literal["approve", "reject"] = (
+                "reject"
+                if str(pending.get("decision") or "approve") == "reject"
+                else "approve"
+            )
             approval = Approval(
-                approver=pending["signature"],
-                decision="approve",
-                signature=pending["signature"],
-                at=datetime.now(UTC),
+                approver=approver,
+                decision=decision,
+                signature=signature,
+                at=at_value,
             )
             self.engine.approve(task_id, approval)
-            msg = f"[green]已签批 {_esc(str(task_id)[:10])}[/green]"
+            msg = (
+                f"[green]已签批 {_esc(str(task_id)[:10])} · "
+                f"签名 {_esc(signature)}[/green]"
+            )
         except (KeyError, ValueError) as exc:
             msg = f"[#f85149]签批失败：{_esc(str(exc))}[/]"
         self.call_from_thread(self._logline, msg)
@@ -528,15 +661,14 @@ class BacmapTUI(App[None]):
         self.call_from_thread(self._logline, "\n".join(lines))
 
     def _slash_approve(self, arg: str) -> None:
-        """``/approve [任务ID短前缀] [签名]``——无参时签批任务表选中项。"""
+        """``/approve [任务ID短前缀] [审批人]``——无参时签批任务表选中项。"""
         parts = arg.split()
         if not parts:
             self.action_approve_task()
             return
         raw = parts[0]
-        sig = parts[1] if len(parts) > 1 else _default_signature()
-        self._pending_approval = {"task_id": raw, "signature": sig, "decision": "approve"}
-        self._set_hint(f"签批 {raw[:12]} · 签名 {sig}：Ctrl+Y 确认 · Esc 取消")
+        approver = parts[1] if len(parts) > 1 else None
+        self._prepare_approval(raw, approver=approver)
 
     @work(thread=True, exclusive=False)
     def _slash_search(self, query: str) -> None:
@@ -550,6 +682,10 @@ class BacmapTUI(App[None]):
     def _slash_submit(self, task_type: str, arg: str) -> None:
         import json
 
+        from bacmap.interfaces.cli.submission import (
+            validate_scope_object,
+            validate_task_params,
+        )
         from bacmap.tasks.spec import TaskType
 
         params: dict[str, Any] = {}
@@ -559,13 +695,28 @@ class BacmapTUI(App[None]):
                 self.call_from_thread(self._logline, "[#f85149]用法：/analyze <样本ID>[/]")
                 return
             params["samples"] = samples
-        elif arg:
-            try:
-                params["scope"] = json.loads(arg)
-            except ValueError:
-                self.call_from_thread(self._logline, "[#f85149]scope 不是合法 JSON[/]")
-                return
+        elif task_type == "curate":
+            if arg:
+                try:
+                    raw_scope = json.loads(arg)
+                except ValueError:
+                    self.call_from_thread(self._logline, "[#f85149]scope 不是合法 JSON[/]")
+                    return
+                try:
+                    params["scope"] = validate_scope_object(raw_scope)
+                except ValueError:
+                    self.call_from_thread(
+                        self._logline,
+                        "[#f85149]scope 必须是 JSON 对象（scope must be a JSON object）[/]",
+                    )
+                    return
+        else:
+            self.call_from_thread(
+                self._logline, f"[#f85149]不支持的任务类型：{_esc(task_type)}[/]"
+            )
+            return
         try:
+            validate_task_params(task_type, params)
             tid = self.engine.submit(TaskType(task_type), params, "tui")
             msg = f"[green]已提交 {_esc(task_type)}：{_esc(tid)}[/green]"
         except (ValueError, NotImplementedError) as exc:

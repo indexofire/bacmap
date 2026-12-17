@@ -36,9 +36,24 @@ def test_research_object_lifecycle_via_cli(tmp_path: Path, monkeypatch, capsys):
     assert code == 0
     study_id = json.loads(out)["study_id"]
 
+    import sqlite3
+
+    from bacmap.store import runs
+
+    wf = tmp_path / "workflows" / "bacmap"
+    (wf / "config").mkdir(parents=True, exist_ok=True)
+    (wf / "config" / "config.yaml").write_text("threads: 2\n", encoding="utf-8")
+    run = runs.create_run(
+        "bacmap", wf, ["I1"], db_path=tmp_path / "runs.sqlite", task_id="task-1"
+    )
+    with sqlite3.connect(tmp_path / "runs.sqlite") as conn:
+        conn.execute(
+            "UPDATE analysis_runs SET run_id = ? WHERE run_id = ?",
+            ("run-1", run.run_id),
+        )
     members = tmp_path / "members.json"
     members.write_text(
-        json.dumps([{"isolate_id": "I1"}]), encoding="utf-8"
+        json.dumps([{"isolate_id": "I1", "run_id": "run-1"}]), encoding="utf-8"
     )
     code, out, _ = _run(
         monkeypatch, capsys,
@@ -78,6 +93,24 @@ def test_research_object_lifecycle_via_cli(tmp_path: Path, monkeypatch, capsys):
         ["research", "plan", "freeze", plan_id, "--home", home, "--json"],
     )
 
+    from bacmap.research.models import CreateSessionRequest, ResearchProfile
+    from bacmap.research.service import ResearchService
+
+    ResearchService(tmp_path).create_session(
+        CreateSessionRequest(
+            analysis_type="association",
+            spec={
+                "cohort_id": cohort_id,
+                "exposures": ["blaNDM"],
+                "outcomes": ["meropenem"],
+            },
+            profile=ResearchProfile.RESEARCH,
+            study_id=study_id,
+            cohort_id=cohort_id,
+            plan_id=plan_id,
+        ),
+        actor="t",
+    )
     code, out, _ = _run(
         monkeypatch, capsys,
         ["research", "experiment", "record", "--plan", plan_id, "--status", "success",
@@ -651,6 +684,9 @@ def test_claim_from_session_cli(
     tmp_path: Path, monkeypatch, capsys, association_session_home
 ):
     session_id = association_session_home.session_id
+    from bacmap.research.service import ResearchService
+
+    ResearchService(tmp_path).review_session(session_id, actor="t")
     code, out, _ = _run(
         monkeypatch,
         capsys,

@@ -115,6 +115,110 @@ def _error_message(stderr: str, stdout: str, fallback: str) -> str:
     return text[-2000:]
 
 
+def _validate_output(
+    output: Path,
+    *,
+    expected_samples: list[str] | None = None,
+    require_exact_samples: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate gmlst JSON output schema and (for batches) sample coverage.
+
+    Returns ``(payload, "")`` on success or ``(None, error)`` on corruption /
+    truncation / missing or failed sample rows.
+    """
+    if not output.is_file():
+        return None, f"output file missing: {output}"
+    try:
+        text = output.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"cannot read output {output}: {exc}"
+    if not text.strip():
+        return None, f"output file is empty: {output}"
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        return None, f"invalid JSON output {output}: {exc}"
+    if not isinstance(payload, dict):
+        return None, f"output JSON is not an object: {output}"
+    if payload.get("schema_version") != _SCHEMA_VERSION:
+        return None, (
+            f"unexpected schema_version {payload.get('schema_version')!r}; "
+            f"expected {_SCHEMA_VERSION!r}"
+        )
+    data = payload.get("data")
+    if not isinstance(data, list) or not data:
+        return None, "output JSON has no data rows"
+    rows = [row for row in data if isinstance(row, dict)]
+    if len(rows) != len(data):
+        return None, "output JSON data contains non-object rows"
+    for row in rows:
+        status = str(row.get("status") or "").upper()
+        if status in {"FAILED", "ERROR"} or str(row.get("error") or "").strip():
+            sample = str(row.get("sample_id") or "?")
+            detail = str(row.get("error") or status)
+            return None, f"sample {sample} failed: {detail}"
+    if expected_samples is not None:
+        seen: list[str] = []
+        for row in rows:
+            sid = str(row.get("sample_id") or "").strip()
+            if not sid:
+                return None, "output row is missing sample_id"
+            if sid in seen:
+                return None, f"duplicate output row for sample {sid}"
+            seen.append(sid)
+        expected = [str(sample) for sample in expected_samples]
+        missing = [sample for sample in expected if sample not in seen]
+        extra = [sample for sample in seen if sample not in expected]
+        if missing or extra or require_exact_samples:
+            if missing:
+                return None, f"missing result rows for samples: {', '.join(missing)}"
+            if extra:
+                return None, f"unexpected result rows for samples: {', '.join(extra)}"
+            if require_exact_samples and len(seen) != len(expected):
+                return None, (
+                    f"expected {len(expected)} result rows, got {len(seen)}"
+                )
+    return payload, ""
+
+
+def _write_validation_failure(
+    output: Path,
+    *,
+    samples: list[str],
+    scheme: str,
+    sample_id: str,
+    error: str,
+) -> int:
+    if len(samples) > 1 or (samples and not sample_id):
+        _write_json(
+            output,
+            _batch_envelope(
+                samples,
+                scheme,
+                "FAILED",
+                stage="typing",
+                error=error,
+                returncode=0,
+            ),
+        )
+        label = f"scheme {scheme}"
+    else:
+        _write_json(
+            output,
+            _single_envelope(
+                sample_id or (samples[0] if samples else ""),
+                scheme,
+                "FAILED",
+                stage="typing",
+                error=error,
+                returncode=0,
+            ),
+        )
+        label = f"sample {sample_id or (samples[0] if samples else '')}"
+    print(f"gmlst typing validation failed for {label}: {error}", file=sys.stderr)
+    return 1
+
+
 def run_mlst(
     contigs: list[str],
     output: Path,
@@ -156,6 +260,15 @@ def run_mlst(
         )
         print(f"gmlst typing mlst failed for {sample_id}: {message}", file=sys.stderr)
         return 1
+    _payload, validation_error = _validate_output(output)
+    if validation_error:
+        return _write_validation_failure(
+            output,
+            samples=[sample_id],
+            scheme=scheme,
+            sample_id=sample_id,
+            error=validation_error,
+        )
     return 0
 
 
@@ -201,6 +314,15 @@ def run_tgmlst(
         )
         print(f"gmlst typing tgmlst failed for {sample_id}: {message}", file=sys.stderr)
         return 1
+    _payload, validation_error = _validate_output(output)
+    if validation_error:
+        return _write_validation_failure(
+            output,
+            samples=[sample_id],
+            scheme="tgmlst",
+            sample_id=sample_id,
+            error=validation_error,
+        )
     return 0
 
 
@@ -264,6 +386,31 @@ def run_cgmlst_batch(
                 )
             )
             message = _error_message(stderr, stdout, fallback)
+            _write_json(
+                output,
+                _batch_envelope(
+                    samples,
+                    scheme,
+                    "FAILED",
+                    stage="typing",
+                    error=message,
+                    returncode=rc,
+                ),
+            )
+            print(
+                f"gmlst typing cgmlst failed for scheme {scheme}: {message}",
+                file=sys.stderr,
+            )
+            return 1
+        _payload, validation_error = _validate_output(
+            output,
+            expected_samples=list(samples),
+            require_exact_samples=True,
+        )
+        if validation_error:
+            # Replace the corrupted/truncated product with an explicit failure
+            # envelope so downstream split/ingest cannot treat it as success.
+            message = f"invalid cgmlst batch output: {validation_error}"
             _write_json(
                 output,
                 _batch_envelope(

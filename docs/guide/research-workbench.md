@@ -442,7 +442,7 @@ P1 reuses existing components:
 - `research.sqlite` for research objects;
 - existing Web/API/MCP/CLI/DBOS boundaries.
 
-It does not change GOM, Snakemake, DBOS or the five task types.
+It does not change GOM, Snakemake, DBOS or the task types.
 
 ## 10. Publication figures
 

@@ -7,7 +7,9 @@ DOI/PMID 标识符（D0/D1），不发送任何本地菌株、样本、化验或
 - DOI → Crossref ``api.crossref.org``
 - PMID → NCBI E-utilities esummary，失败时回退 Europe PMC search
 
-标识符严格校验后才拼入固定 URL，避免任意 URL/SSRF。网络失败/超时抛
+标识符严格校验后才拼入固定 URL，避免任意 URL/SSRF。开关、DataPolicy、HTTPS/
+主机/端口/重定向校验都集中在最底层 ``_http_json`` 与 ``_fetch_gated``，直接调用
+``lookup_*``/``_http_json`` 也必须 fail-closed。网络失败/超时抛
 ``LiteratureLookupError``，由接口层映射为 502；禁用时抛 ``LiteratureDisabledError``。
 """
 
@@ -19,10 +21,12 @@ import re
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 from bacmap import __version__
+from bacmap.research.reference_format import normalize_pmid, sanitize_inline
 from bacmap.research.references import ReferenceService, normalize_doi
 from bacmap.tools.spec import DataClass
 
@@ -37,11 +41,13 @@ EUROPEPMC_URL = (
 )
 USER_AGENT = f"bacmap/{__version__} (literature lookup; https://github.com/omacom/bacmap)"
 TIMEOUT_S = 15.0
-_PMID_RE = re.compile(r"^\d{1,9}$")
 _ALLOWED_LOOKUP_HOSTS = frozenset(
     {"api.crossref.org", "eutils.ncbi.nlm.nih.gov", "www.ebi.ac.uk"}
 )
 _LITERATURE_DATA_CLASS = DataClass.D1
+_LOOKUP_HOME: ContextVar[Path | str | None] = ContextVar(
+    "bacmap_literature_lookup_home", default=None
+)
 
 JsonFetcher = Callable[[str, float], dict[str, Any]]
 
@@ -51,7 +57,7 @@ class LiteratureLookupError(RuntimeError):
 
 
 class LiteratureDisabledError(PermissionError):
-    """在线文献查询未显式开启。"""
+    """在线文献查询未显式开启或被数据策略禁止。"""
 
 
 def literature_online_enabled() -> bool:
@@ -63,11 +69,21 @@ def literature_online_enabled() -> bool:
     }
 
 
-def normalize_pmid(value: str) -> str:
-    text = value.strip()
-    if not _PMID_RE.match(text):
-        raise ValueError("invalid PMID")
-    return text
+def _coerce_data_class(value: Any, *, label: str) -> DataClass:
+    if isinstance(value, DataClass):
+        return value
+    if isinstance(value, str):
+        name = value.strip().upper()
+        if name in DataClass.__members__:
+            return DataClass[name]
+    elif isinstance(value, int) and not isinstance(value, bool):
+        try:
+            return DataClass(value)
+        except ValueError:
+            pass
+    raise LiteratureDisabledError(
+        f"invalid literature data policy value for {label}: {value!r}"
+    )
 
 
 def _policy_ceiling(home: Path | str | None) -> DataClass:
@@ -78,26 +94,14 @@ def _policy_ceiling(home: Path | str | None) -> DataClass:
     policy = llm.get("data_policy") if isinstance(llm, dict) else None
     if not isinstance(policy, dict):
         policy = {}
-
-    def _parse(key: str, default: DataClass) -> DataClass:
-        value = policy.get(key, default)
-        if isinstance(value, DataClass):
-            return value
-        if isinstance(value, str):
-            name = value.strip().upper()
-            if name in DataClass.__members__:
-                return DataClass[name]
-        elif isinstance(value, int) and not isinstance(value, bool):
-            try:
-                return DataClass(value)
-            except ValueError:
-                pass
-        raise LiteratureDisabledError(
-            f"invalid literature data policy value for {key}: {value!r}"
-        )
-
-    cloud_limit = _parse("cloud_max_data_class", DataClass.D1)
-    ai_limit = _parse("ai_max_data_class", DataClass.D4)
+    cloud_limit = _coerce_data_class(
+        policy.get("cloud_max_data_class", DataClass.D1),
+        label="cloud_max_data_class",
+    )
+    ai_limit = _coerce_data_class(
+        policy.get("ai_max_data_class", DataClass.D4),
+        label="ai_max_data_class",
+    )
     return min(cloud_limit, ai_limit)
 
 
@@ -109,6 +113,36 @@ def check_literature_data_policy(home: Path | str | None = None) -> None:
             "online literature lookup denied by data policy: payload "
             f"{_LITERATURE_DATA_CLASS.name} exceeds configured limit {ceiling.name}"
         )
+
+
+def literature_online_available(
+    policy: DataClass | str | int | Path | None = None,
+    *,
+    home: Path | str | None = None,
+) -> bool:
+    """Effective availability: opt-in switch AND DataPolicy allows D1 egress."""
+    if not literature_online_enabled():
+        return False
+    if isinstance(policy, Path):
+        home = home if home is not None else policy
+        policy = None
+    try:
+        ceiling = (
+            _coerce_data_class(policy, label="policy")
+            if policy is not None
+            else _policy_ceiling(home)
+        )
+    except LiteratureDisabledError:
+        return False
+    return ceiling >= _LITERATURE_DATA_CLASS
+
+
+def _ensure_online_allowed(home: Path | str | None = None) -> None:
+    if not literature_online_enabled():
+        raise LiteratureDisabledError(
+            "online literature lookup is disabled; set BACMAP_LITERATURE_ONLINE=1"
+        )
+    check_literature_data_policy(home)
 
 
 def _validate_lookup_url(url: str, *, expected_host: str | None = None) -> str:
@@ -153,7 +187,14 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _http_json(url: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
+def _http_json(
+    url: str,
+    timeout: float = TIMEOUT_S,
+    *,
+    home: Path | str | None = None,
+) -> dict[str, Any]:
+    active_home = home if home is not None else _LOOKUP_HOME.get()
+    _ensure_online_allowed(active_home)
     initial_host = _validate_lookup_url(url)
     request = urllib.request.Request(  # noqa: S310 — URL 由固定模板 + 校验后的 DOI/PMID 组成
         url,
@@ -178,6 +219,20 @@ def _http_json(url: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
     return data
 
 
+def _fetch_gated(
+    fetch: JsonFetcher,
+    url: str,
+    timeout: float,
+    home: Path | str | None,
+) -> dict[str, Any]:
+    _ensure_online_allowed(home)
+    token = _LOOKUP_HOME.set(home)
+    try:
+        return fetch(url, timeout)
+    finally:
+        _LOOKUP_HOME.reset(token)
+
+
 def _normalize_optional_doi(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
@@ -190,7 +245,7 @@ def _normalize_optional_doi(value: Any) -> str:
 
 def _strip_markup(value: Any) -> str:
     text = str(value if value is not None else "")
-    return re.sub(r"<[^>]+>", "", text).replace("&amp;", "&").strip()
+    return sanitize_inline(re.sub(r"<[^>]+>", "", text).replace("&amp;", "&"))
 
 
 def _crossref_metadata(payload: dict[str, Any], doi: str) -> dict[str, Any]:
@@ -205,9 +260,9 @@ def _crossref_metadata(payload: dict[str, Any], doi: str) -> dict[str, Any]:
     for author in message.get("author") or []:
         if not isinstance(author, dict):
             continue
-        family = str(author.get("family") or "").strip()
-        given = str(author.get("given") or "").strip()
-        name = " ".join(part for part in (family, given) if part) or str(
+        family = sanitize_inline(author.get("family") or "")
+        given = sanitize_inline(author.get("given") or "")
+        name = " ".join(part for part in (family, given) if part) or sanitize_inline(
             author.get("name") or ""
         )
         if name:
@@ -247,9 +302,9 @@ def lookup_doi(
     home: Path | str | None = None,
 ) -> dict[str, Any]:
     normalized = normalize_doi(doi)
-    check_literature_data_policy(home)
     fetch = fetcher or _http_json
-    payload = fetch(CROSSREF_URL.format(doi=urllib.parse.quote(normalized, safe="")), TIMEOUT_S)
+    url = CROSSREF_URL.format(doi=urllib.parse.quote(normalized, safe=""))
+    payload = _fetch_gated(fetch, url, TIMEOUT_S, home)
     return _crossref_metadata(payload, normalized)
 
 
@@ -264,9 +319,10 @@ def _pubmed_metadata(payload: dict[str, Any], pmid: str) -> dict[str, Any] | Non
     if not title:
         return None
     authors = [
-        str(author.get("name") or "").strip()
+        net_name
         for author in entry.get("authors") or []
-        if isinstance(author, dict) and str(author.get("name") or "").strip()
+        if isinstance(author, dict)
+        and (net_name := sanitize_inline(author.get("name") or ""))
     ]
     year: int | None = None
     match = re.search(r"\d{4}", str(entry.get("pubdate") or entry.get("epubdate") or ""))
@@ -280,7 +336,9 @@ def _pubmed_metadata(payload: dict[str, Any], pmid: str) -> dict[str, Any] | Non
     return {
         "title": title,
         "authors": "; ".join(authors),
-        "journal": str(entry.get("fulljournalname") or entry.get("source") or ""),
+        "journal": sanitize_inline(
+            entry.get("fulljournalname") or entry.get("source") or ""
+        ),
         "year": year,
         "doi": doi,
         "pmid": pmid,
@@ -309,8 +367,8 @@ def _europepmc_metadata(payload: dict[str, Any], pmid: str) -> dict[str, Any] | 
         year = int(match.group(0))
     return {
         "title": title,
-        "authors": str(record.get("authorString") or ""),
-        "journal": str(record.get("journalTitle") or ""),
+        "authors": sanitize_inline(record.get("authorString") or ""),
+        "journal": sanitize_inline(record.get("journalTitle") or ""),
         "year": year,
         "doi": _normalize_optional_doi(record.get("doi")),
         "pmid": pmid,
@@ -327,16 +385,19 @@ def lookup_pmid(
     home: Path | str | None = None,
 ) -> dict[str, Any]:
     normalized = normalize_pmid(pmid)
-    check_literature_data_policy(home)
     fetch = fetcher or _http_json
     try:
-        payload = fetch(PUBMED_URL.format(pmid=normalized), TIMEOUT_S)
+        payload = _fetch_gated(
+            fetch, PUBMED_URL.format(pmid=normalized), TIMEOUT_S, home
+        )
         metadata = _pubmed_metadata(payload, normalized)
     except LiteratureLookupError:
         metadata = None
     if metadata is not None:
         return metadata
-    fallback = fetch(EUROPEPMC_URL.format(pmid=normalized), TIMEOUT_S)
+    fallback = _fetch_gated(
+        fetch, EUROPEPMC_URL.format(pmid=normalized), TIMEOUT_S, home
+    )
     metadata = _europepmc_metadata(fallback, normalized)
     if metadata is None:
         raise LiteratureLookupError(f"no metadata found for PMID {normalized}")
@@ -365,11 +426,7 @@ def import_reference_lookup(
     actor: str = "cli",
     fetcher: JsonFetcher | None = None,
 ) -> dict[str, Any]:
-    if not literature_online_enabled():
-        raise LiteratureDisabledError(
-            "online literature lookup is disabled; set BACMAP_LITERATURE_ONLINE=1"
-        )
-    check_literature_data_policy(home)
+    _ensure_online_allowed(home)
     metadata = lookup_reference(doi=doi, pmid=pmid, fetcher=fetcher, home=home)
     result = ReferenceService(home).add_reference(**metadata, actor=actor)
     return {**result, "lookup": metadata}

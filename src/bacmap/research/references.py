@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.research.models import ClaimReferenceLink, ClaimStatus, Reference
-from bacmap.research.store import ResearchObjectStore
+from bacmap.research.store import ResearchObjectStore, research_transaction
 
 REFERENCE_ROLES = frozenset({"supporting", "contrasting", "method", "background"})
 
@@ -72,12 +72,31 @@ class ReferenceService:
             raise ValueError("reference title is required")
         if year is not None and not 0 <= year <= 3000:
             raise ValueError("reference year is out of range")
+        from bacmap.research.reference_format import normalize_pmid
+
         raw_doi = doi.strip()
         doi = normalize_doi(raw_doi) if raw_doi else ""
-        pmid = pmid.strip()
+        pmid = normalize_pmid(pmid) if pmid.strip() else ""
         with ResearchObjectStore(self.home) as store:
-            existing = store.find_reference(doi=doi, pmid=pmid)
+            doi_match = store.find_reference(doi=doi) if doi else None
+            pmid_match = store.find_reference(pmid=pmid) if pmid else None
+            if (
+                doi_match is not None
+                and pmid_match is not None
+                and doi_match.reference_id != pmid_match.reference_id
+            ):
+                raise ValueError(
+                    "conflicting DOI/PMID reference identifiers"
+                )
+            existing = doi_match or pmid_match
             if existing is not None:
+                if (doi and not existing.doi) or (pmid and not existing.pmid):
+                    existing = store.update_reference_identifiers(
+                        existing.reference_id,
+                        doi=doi,
+                        pmid=pmid,
+                        actor=actor,
+                    )
                 return {**existing.model_dump(mode="json"), "deduplicated": True}
             reference = store.add_reference(
                 f"ref-{uuid.uuid4().hex[:12]}",
@@ -114,40 +133,50 @@ class ReferenceService:
     ) -> ClaimReferenceLink:
         if role not in REFERENCE_ROLES:
             raise ValueError(f"unknown reference role: {role}")
-        with ResearchObjectStore(self.home) as store:
-            claim = store.get_claim(claim_id)
-            if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
-                raise ValueError(
-                    "claim is approved_for_export; citations are locked"
+        with research_transaction(self.home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(self.home, conn=conn) as store:
+                claim = store.get_claim(claim_id)
+                if claim.status in {
+                    ClaimStatus.APPROVED_FOR_EXPORT,
+                    ClaimStatus.REJECTED,
+                }:
+                    raise ValueError(
+                        f"claim is {claim.status.value}; citations are locked"
+                    )
+                link = store.link_claim_reference(
+                    claim_id, reference_id, role, actor
                 )
-            link = store.link_claim_reference(claim_id, reference_id, role, actor)
-            store._ledger(
-                "claim",
-                claim_id,
-                "claim.reference_linked",
-                actor,
-                {"reference_id": reference_id, "role": role},
-            )
+                store._ledger(
+                    "claim",
+                    claim_id,
+                    "claim.reference_linked",
+                    actor,
+                    {"reference_id": reference_id, "role": role},
+                )
         return link
 
     def unlink_from_claim(
         self, claim_id: str, reference_id: str, *, actor: str = "cli"
     ) -> bool:
-        with ResearchObjectStore(self.home) as store:
-            claim = store.get_claim(claim_id)
-            if claim.status is ClaimStatus.APPROVED_FOR_EXPORT:
-                raise ValueError(
-                    "claim is approved_for_export; citations are locked"
-                )
-            removed = store.unlink_claim_reference(claim_id, reference_id)
-            if removed:
-                store._ledger(
-                    "claim",
-                    claim_id,
-                    "claim.reference_unlinked",
-                    actor,
-                    {"reference_id": reference_id},
-                )
+        with research_transaction(self.home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(self.home, conn=conn) as store:
+                claim = store.get_claim(claim_id)
+                if claim.status in {
+                    ClaimStatus.APPROVED_FOR_EXPORT,
+                    ClaimStatus.REJECTED,
+                }:
+                    raise ValueError(
+                        f"claim is {claim.status.value}; citations are locked"
+                    )
+                removed = store.unlink_claim_reference(claim_id, reference_id)
+                if removed:
+                    store._ledger(
+                        "claim",
+                        claim_id,
+                        "claim.reference_unlinked",
+                        actor,
+                        {"reference_id": reference_id},
+                    )
         return removed
 
     def claim_references(self, claim_id: str) -> list[dict[str, Any]]:
@@ -158,8 +187,10 @@ class ReferenceService:
             for link in links:
                 try:
                     reference = store.get_reference(link.reference_id)
-                except KeyError:
-                    continue
+                except KeyError as exc:
+                    raise KeyError(
+                        f"linked reference {link.reference_id} is missing"
+                    ) from exc
                 rows.append(
                     {
                         **reference.model_dump(mode="json"),

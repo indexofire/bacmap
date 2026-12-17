@@ -16,8 +16,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,154 @@ from bacmap.research.operators import OperatorContext, OperatorError, get_operat
 from bacmap.tasks.engine.dag_runner import run_sandbox
 
 logger = logging.getLogger(__name__)
+
+# DAG 缓存保留策略（可被环境/测试覆盖）：TTL 秒数（0=不按时间过期）与 LRU 条目上限。
+CACHE_TTL_SECONDS = float(os.environ.get("BACMAP_DAG_CACHE_TTL_S", str(30 * 86400)))
+CACHE_MAX_ENTRIES = int(os.environ.get("BACMAP_DAG_CACHE_MAX_ENTRIES", "2048"))
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _prune_cache_rows(
+    home: Path,
+    *,
+    ttl_seconds: float | None = None,
+    max_entries: int | None = None,
+) -> int:
+    """删除过期/超限的 ``dag_cache`` 行；返回删除行数（GC 产物由 store.gc 处理）。"""
+    ttl = CACHE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+    cap = CACHE_MAX_ENTRIES if max_entries is None else int(max_entries)
+    db = home / "research.sqlite"
+    if not db.is_file():
+        return 0
+    try:
+        with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dag_cache'"
+            ).fetchone()
+            if table is None:
+                return 0
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                removed = 0
+                rows = conn.execute(
+                    "SELECT cache_key, created_at, last_hit_at FROM dag_cache"
+                ).fetchall()
+                now = datetime.now(UTC)
+                expired_ids: list[str] = []
+                for row in rows:
+                    if ttl <= 0:
+                        continue
+                    last = _parse_ts(row["last_hit_at"]) or _parse_ts(
+                        row["created_at"]
+                    )
+                    if last is not None and last < now - timedelta(seconds=ttl):
+                        expired_ids.append(str(row["cache_key"]))
+                for key in expired_ids:
+                    removed += conn.execute(
+                        "DELETE FROM dag_cache WHERE cache_key = ?", (key,)
+                    ).rowcount
+                if cap >= 0:
+                    count = int(
+                        conn.execute("SELECT COUNT(*) FROM dag_cache").fetchone()[0]
+                    )
+                    if count > cap:
+                        excess = count - cap
+                        victims = conn.execute(
+                            "SELECT cache_key FROM dag_cache ORDER BY"
+                            " COALESCE(last_hit_at, created_at) ASC, rowid ASC LIMIT ?",
+                            (excess,),
+                        ).fetchall()
+                        for row in victims:
+                            removed += conn.execute(
+                                "DELETE FROM dag_cache WHERE cache_key = ?",
+                                (row["cache_key"],),
+                            ).rowcount
+                conn.execute("COMMIT")
+                return removed
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+    except sqlite3.Error:
+        logger.warning("dag cache prune failed", exc_info=True)
+        return 0
+
+
+def purge_dag_cache(
+    home: Path,
+    *,
+    ttl_seconds: float | None = None,
+    max_entries: int | None = None,
+    gc_artifacts: bool = False,
+) -> dict[str, Any]:
+    """回收过期/LRU DAG 缓存行；``gc_artifacts`` 时同时清理无引用产物。"""
+    removed = _prune_cache_rows(
+        home, ttl_seconds=ttl_seconds, max_entries=max_entries
+    )
+    gc_result: dict[str, Any] | None = None
+    if gc_artifacts and removed:
+        with DagStore(home) as store:
+            gc_result = store.gc(keep_days=0, dry_run=False)
+    return {"cache_entries_removed": removed, "gc": gc_result}
+
+
+def _cache_lookup_ttl(home: Path, store: DagStore, key: str) -> dict[str, str] | None:
+    """带 TTL 的缓存读取：过期条目先驱逐再按未命中执行。"""
+    db = store.db
+    if CACHE_TTL_SECONDS > 0 and db.is_file():
+        try:
+            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT created_at, last_hit_at FROM dag_cache WHERE cache_key = ?",
+                    (key,),
+                ).fetchone()
+            if row is not None:
+                last = _parse_ts(row["last_hit_at"]) or _parse_ts(row["created_at"])
+                if last is not None and last < datetime.now(UTC) - timedelta(
+                    seconds=CACHE_TTL_SECONDS
+                ):
+                    with closing(
+                        sqlite3.connect(db, timeout=30, isolation_level=None)
+                    ) as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute(
+                            "DELETE FROM dag_cache WHERE cache_key = ?", (key,)
+                        )
+                        conn.execute("COMMIT")
+                    return None
+        except sqlite3.Error:
+            logger.warning("dag cache TTL check failed; falling back to store", exc_info=True)
+    return store.cache_get(key)
+
+
+def _upgrade_artifact_data_class(
+    store: DagStore, artifact_id: str, data_class: int
+) -> None:
+    """同内容产物再次生产时取最高 data_class（不降低既有级别/生产者）。"""
+    db = store.db
+    if not db.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE dag_artifacts SET data_class = ?"
+                " WHERE artifact_id = ? AND data_class < ?",
+                (int(data_class), artifact_id, int(data_class)),
+            )
+            conn.execute("COMMIT")
+    except sqlite3.Error:
+        logger.warning(
+            "dag artifact data_class upgrade failed for %s", artifact_id, exc_info=True
+        )
 
 
 def _now_state(home: Path, task_id: str) -> str:
@@ -45,6 +195,32 @@ def _now_state(home: Path, task_id: str) -> str:
 
 def _stopped(home: Path, task_id: str) -> bool:
     return _now_state(home, task_id) in {"paused", "cancelled", "failed"}
+
+
+def _stop_envelope(home: Path, task_id: str, store: DagStore) -> dict[str, Any] | None:
+    state = _now_state(home, task_id)
+    if state not in {"paused", "cancelled", "failed"}:
+        return None
+    if state == "cancelled":
+        store.set_run_state(task_id, "cancelled")
+        return {
+            "status": "CANCELLED",
+            "message": "task cancelled",
+            "nodes": store.node_rows(task_id),
+        }
+    if state == "failed":
+        store.set_run_state(task_id, "failed")
+        return {
+            "status": "FAILED",
+            "message": "task failed",
+            "nodes": store.node_rows(task_id),
+        }
+    store.set_run_state(task_id, "paused")
+    return {
+        "status": "PAUSED",
+        "message": "task paused",
+        "nodes": store.node_rows(task_id),
+    }
 
 
 def _completed_nodes(home: Path, task_id: str) -> list[str]:
@@ -99,7 +275,7 @@ def _first_code_node(dag: ResearchDag) -> str | None:
     return None
 
 
-def execute_node(payload: dict[str, Any]) -> dict[str, Any]:
+def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
     """执行单个 DAG 节点（可单独测试；不依赖 DBOS）。"""
     home = Path(str(payload["home"]))
     task_id = str(payload["task_id"])
@@ -134,6 +310,19 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:
             store.mark_failed(task_id, node_id, message)
             return {"status": "failed", "error": message}
 
+        input_artifact_classes: dict[str, int] = {}
+        for artifact_id in sorted(set(input_artifacts.values())):
+            artifact_class = store.artifact_data_class(artifact_id)
+            if artifact_class is not None:
+                if artifact_class > data_class:
+                    message = (
+                        f"data class violation: input artifact {artifact_id} carries"
+                        f" D{artifact_class}, plan allows D{data_class}"
+                    )
+                    store.mark_failed(task_id, node_id, message)
+                    return {"status": "failed", "error": message}
+                input_artifact_classes[artifact_id] = artifact_class
+
         inputs: dict[str, Any] = {}
         try:
             for port, artifact_id in input_artifacts.items():
@@ -152,13 +341,18 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:
                     "op": op_ref,
                     "params": validated.model_dump(mode="json"),
                     "inputs": input_artifacts,
+                    "input_data_classes": input_artifact_classes,
+                    "data_class": data_class,
                 },
                 sort_keys=True,
             ).encode()
         ).hexdigest()
         if op.spec.determinism == "deterministic" and not payload.get("no_cache"):
-            cached = store.cache_get(cache_key)
+            cached = _cache_lookup_ttl(home, store, cache_key)
             if cached:
+                for cached_id in cached.values():
+                    if str(cached_id):
+                        _upgrade_artifact_data_class(store, str(cached_id), data_class)
                 store.mark_succeeded(task_id, node_id, cached, cache_hit=True)
                 return {"status": "succeeded", "outputs": cached, "cache_hit": True}
         ctx = OperatorContext(
@@ -198,9 +392,13 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:
             )
             for port in spec.outputs
         }
+        for artifact_id in outputs.values():
+            # 内容寻址产物共享行：同内容由更高数据级别任务生产时元数据取最高级别。
+            _upgrade_artifact_data_class(store, str(artifact_id), data_class)
         store.mark_succeeded(task_id, node_id, outputs)
         if op.spec.determinism == "deterministic":
             store.cache_put(cache_key, op_ref, outputs)
+            _prune_cache_rows(home)
         return {"status": "succeeded", "outputs": outputs, "cache_hit": False}
     finally:
         store.close()
@@ -234,13 +432,9 @@ def _run_parallel(
         pending = [node for node in wave if node.id not in completed]
         if not pending:
             continue
-        if _stopped(home, task_id):
-            store.set_run_state(task_id, "paused")
-            return {
-                "status": "PAUSED",
-                "message": "task paused",
-                "nodes": store.node_rows(task_id),
-            }
+        stopped = _stop_envelope(home, task_id, store)
+        if stopped is not None:
+            return stopped
         payloads = []
         for node in pending:
             record_step(home, task_id, f"dag:{node.id}")
@@ -276,6 +470,9 @@ def _run_parallel(
                         ),
                         "nodes": store.node_rows(task_id),
                     }
+        stopped = _stop_envelope(home, task_id, store)
+        if stopped is not None:
+            return stopped
         if any(node.id in dag.checkpoints for node in pending):
             store.set_run_state(task_id, "paused")
             return {
@@ -284,6 +481,9 @@ def _run_parallel(
                 "nodes": store.node_rows(task_id),
                 "artifacts": store.list_artifacts(task_id),
             }
+    stopped = _stop_envelope(home, task_id, store)
+    if stopped is not None:
+        return stopped
     store.set_run_state(task_id, "succeeded")
     return {
         "status": "SUCCEEDED",
@@ -305,6 +505,9 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
     store = DagStore(home)
     try:
         store.ensure_run(task_id, dag.plan_hash(), dag.data_class)
+        # 过期缓存先驱逐并回收仅被缓存引用的无主产物。
+        if _prune_cache_rows(home):
+            store.gc(keep_days=0, dry_run=False)
         completed = set(_completed_nodes(home, task_id))
         from bacmap.research.config import load_research_config
 
@@ -327,13 +530,9 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
         for node in dag.linear_order():
             if node.id in completed:
                 continue
-            if _stopped(home, task_id):
-                store.set_run_state(task_id, "paused")
-                return {
-                    "status": "PAUSED",
-                    "message": "task paused",
-                    "nodes": store.node_rows(task_id),
-                }
+            stopped = _stop_envelope(home, task_id, store)
+            if stopped is not None:
+                return stopped
             record_step(home, task_id, f"dag:{node.id}")
             inputs = _resolve_inputs(store, task_id, node)
             if inputs is None:
@@ -366,6 +565,9 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
                     "nodes": store.node_rows(task_id),
                     "artifacts": store.list_artifacts(task_id),
                 }
+        stopped = _stop_envelope(home, task_id, store)
+        if stopped is not None:
+            return stopped
         store.set_run_state(task_id, "succeeded")
         return {
             "status": "SUCCEEDED",

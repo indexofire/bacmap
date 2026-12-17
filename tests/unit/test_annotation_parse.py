@@ -145,7 +145,7 @@ def test_parse_bakta_v5_stats_still_win():
     parsed = parse_bakta(BAKTA)
     assert parsed["stats"]["trna"] == 20
     assert parsed["stats"]["pseudogenes"] == 0
-    assert parsed["stats"]["coding_density"] == 0.88
+    assert parsed["stats"]["coding_density"] == 88.0  # v5 0-1 ratio → percent
 
 
 def test_parse_eggnog_skips_comments_and_normalises_dash():

@@ -13,6 +13,7 @@
 # 数据库准备：scripts/setup_annotation_dbs.py（见 scripts/README.md）。
 
 import os
+import shlex
 from pathlib import Path
 
 # v1.10.19 修复：annotation 段嵌在 config 的 `tools:` 下（与 quast 同级），
@@ -24,14 +25,22 @@ _ANN_ENABLED = bool(_ANN.get("enabled", True)) and os.environ.get(
 _BAKTA_CFG = _ANN.get("bakta", {}) or {}
 _EGGNOG_CFG = _ANN.get("eggnog", {}) or {}
 _QUAST_CFG = config.get("tools", {}).get("quast", {}) or {}
-_REFS_ROOT = Path(os.environ.get("BACMAP_REFS_DIR", str(PROJECT_ROOT / "refs")))
+def _resolve_path(raw: str) -> str:
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return str(path)
 
-BAKTA_DB = (
+
+_REFS_RAW = Path(os.environ.get("BACMAP_REFS_DIR", str(PROJECT_ROOT / "refs"))).expanduser()
+_REFS_ROOT = _REFS_RAW if _REFS_RAW.is_absolute() else PROJECT_ROOT / _REFS_RAW
+
+BAKTA_DB = _resolve_path(
     os.environ.get("BACMAP_BAKTA_DB")
     or _BAKTA_CFG.get("db")
     or str(_REFS_ROOT / "bakta" / "db-light")
 )
-EGGNOG_DATA_DIR = (
+EGGNOG_DATA_DIR = _resolve_path(
     os.environ.get("BACMAP_EGGNOG_DATA_DIR")
     or _EGGNOG_CFG.get("data_dir")
     or str(_REFS_ROOT / "eggnog")
@@ -46,8 +55,11 @@ EGGNOG_MODE = str(_EGGNOG_CFG.get("mode", "diamond") or "diamond").strip()
 #             覆盖好的物种注释损失极小）
 #   usemem:  diamond 库常驻内存（批量分析时省去重复读盘，需 ~10G 空闲内存）
 _EGGNOG_SENSMODE_RAW = str(_EGGNOG_CFG.get("sensmode", "") or "").strip()
-EGGNOG_SENSMODE = (
-    f"--sensmode {_EGGNOG_SENSMODE_RAW}" if _EGGNOG_SENSMODE_RAW else ""
+EGGNOG_SENSMODE_ARGS = (
+    f"--sensmode {shlex.quote(_EGGNOG_SENSMODE_RAW)}" if _EGGNOG_SENSMODE_RAW else ""
+)
+EGGNOG_TAX_SCOPE_ARGS = (
+    f"--tax_scope {shlex.quote(EGGNOG_TAX_SCOPE)}" if EGGNOG_TAX_SCOPE else ""
 )
 # iterate=false → --dmnd_iterate no；默认（true）交给 emapper 自身默认（迭代开）
 EGGNOG_ITERATE_FLAG = "" if _EGGNOG_CFG.get("iterate", True) else "--dmnd_iterate no"
@@ -62,13 +74,14 @@ rule assembly_qc_quast:
         report = str(WORKDIR) + "/{sample}/assembly/quast/report.tsv",
         transposed = str(WORKDIR) + "/{sample}/assembly/quast/transposed_report.tsv"
     threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("default_mb")
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/quast",
         min_contig = int(_QUAST_CFG.get("min_contig", 500)),
     shell:
         "rm -rf {params.outdir:q} && mkdir -p {params.outdir:q} && "
         "quast.py -t {threads} -o {params.outdir:q} --no-html --silent "
-        "--min-contig {params.min_contig} {input.contigs:q}"
+        "--min-contig {params.min_contig:q} {input.contigs:q}"
 
 
 rule assembly_contig_stats:
@@ -82,6 +95,7 @@ rule assembly_contig_stats:
     output:
         stats = str(WORKDIR) + "/{sample}/assembly/contig_stats.tsv"
     threads: 1
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "seqkit fx2tab -n -l -g -H {input.contigs:q} > {output.stats:q}"
 
@@ -114,7 +128,7 @@ if _ANN_ENABLED:
             "exit 2; fi; "
             "mkdir -p {params.outdir:q} && "
             "bakta --db \"$DB\" --output {params.outdir:q} --prefix {wildcards.sample:q} "
-            "--threads {threads} --min-contig-length {params.min_contig_length} "
+            "--threads {threads} --min-contig-length {params.min_contig_length:q} "
             "{params.skip_plot} --force {input.contigs:q}"
 
     rule eggnog_annotate:
@@ -128,9 +142,9 @@ if _ANN_ENABLED:
         params:
             outdir = str(WORKDIR) + "/{sample}/annotation/eggnog",
             data_dir = EGGNOG_DATA_DIR,
-            tax_scope = f"--tax_scope {EGGNOG_TAX_SCOPE}" if EGGNOG_TAX_SCOPE else "",
+            tax_scope = EGGNOG_TAX_SCOPE_ARGS,
             mode = EGGNOG_MODE,
-            sensmode = EGGNOG_SENSMODE,
+            sensmode = EGGNOG_SENSMODE_ARGS,
             iterate = EGGNOG_ITERATE_FLAG,
             usemem = EGGNOG_USEMEM,
         shell:
@@ -153,6 +167,7 @@ if _ANN_ENABLED:
             eggnog = str(WORKDIR) + "/{sample}/annotation/eggnog/{sample}.emapper.annotations",
         output:
             annotation = str(WORKDIR) + "/{sample}/annotation/annotation.json"
+        resources: mem_mb=_mem_mb("default_mb")
         script:
             "../scripts/merge_annotation.py"
 
@@ -164,6 +179,7 @@ else:
             contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
         output:
             annotation = str(WORKDIR) + "/{sample}/annotation/annotation.json"
+        resources: mem_mb=_mem_mb("default_mb")
         run:
             import json
             from pathlib import Path

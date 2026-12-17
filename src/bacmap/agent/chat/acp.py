@@ -51,11 +51,14 @@ from bacmap.agent.chat.external import (
     format_prompt_with_context,
     resolve_external_command,
 )
+from bacmap.agent.chat.isolation import build_external_env, resolve_external_workdir
 from bacmap.agent.chat.types import ChatRunContext
 
 logger = logging.getLogger(__name__)
 
 _HANDSHAKE_TIMEOUT = 30.0
+_PROMPT_TIMEOUT = 300.0
+_CLEANUP_TIMEOUT = 2.0
 
 
 def _content_text(content: Any) -> str:
@@ -69,6 +72,26 @@ def _content_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(_content_text(block) for block in content)
     return ""
+
+
+def _proc_dead(proc: Any) -> bool:
+    """Detect exited/zombie processes even before asyncio updates returncode."""
+    if proc is None or proc.returncode is not None:
+        return True
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    try:
+        stat = (proc_root / str(proc.pid) / "stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        state = stat.rsplit(")", 1)[1].split()[0]
+    except (IndexError, ValueError):
+        return False
+    return state == "Z"
 
 
 class AcpEventTranslator:
@@ -235,11 +258,20 @@ def _decide_permission(params: dict[str, Any], auto_approve: bool) -> dict[str, 
 class _AcpProcess:
     """一个长驻 ACP stdio 子进程 + 其 acp 会话。"""
 
-    def __init__(self, cmd: list[str], cwd: Path) -> None:
+    def __init__(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.cmd = cmd
         self.cwd = cwd
+        self.env = env or {}
         self.proc: asyncio.subprocess.Process | None = None
         self.acp_session_id = ""
+        self.broken = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._next_id = 0
 
     def _alloc_id(self) -> int:
@@ -247,12 +279,14 @@ class _AcpProcess:
         return self._next_id
 
     async def start(self, auto_approve: bool) -> None:
+        self._loop = asyncio.get_running_loop()
         self.proc = await asyncio.create_subprocess_exec(
             *self.cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=str(self.cwd),
+            env=self.env,
             start_new_session=True,
         )
         try:
@@ -312,13 +346,23 @@ class _AcpProcess:
     async def _roundtrip(
         self, method: str, params: dict[str, Any], auto_approve: bool
     ) -> dict[str, Any]:
-        """握手期请求-响应：读到匹配 id 的响应为止，期间应答服务器请求。"""
+        """握手期请求-响应：读到匹配 id 的响应为止（总时限，不逐行重置）。"""
         req_id = self._alloc_id()
         self._write(
             {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _HANDSHAKE_TIMEOUT
         while True:
-            msg = await asyncio.wait_for(self._readline(), timeout=_HANDSHAKE_TIMEOUT)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"ACP {method} 握手超时")
+            try:
+                msg = await asyncio.wait_for(
+                    self._readline(), timeout=remaining
+                )
+            except TimeoutError as exc:
+                raise TimeoutError(f"ACP {method} 握手超时") from exc
             if msg is None:
                 raise RuntimeError(f"ACP 子进程在 {method} 期间退出")
             if "id" in msg and "method" in msg:
@@ -331,6 +375,7 @@ class _AcpProcess:
                 return result if isinstance(result, dict) else {}
 
     async def kill(self) -> None:
+        self.broken = True
         proc = self.proc
         self.proc = None
         if proc is None or proc.returncode is not None:
@@ -345,6 +390,12 @@ class _AcpProcess:
         else:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._loop is not None and self._loop is not running_loop:
+            return
         with contextlib.suppress(TimeoutError, ProcessLookupError):
             await asyncio.wait_for(proc.wait(), timeout=5.0)
 
@@ -418,24 +469,44 @@ class AcpStdioBackend:
 
     @staticmethod
     def _dead(entry: _PoolEntry) -> bool:
-        proc = entry.process.proc
-        return proc is None or proc.returncode is not None
+        process = entry.process
+        proc = process.proc
+        if process.broken or _proc_dead(proc):
+            return True
+        if proc is None:
+            return True
+        stdout = proc.stdout
+        at_eof = getattr(stdout, "at_eof", None)
+        return bool(callable(at_eof) and at_eof())
 
-    async def _acquire(self, ctx: ChatRunContext) -> tuple[tuple[str, str, Any], _PoolEntry]:
+    async def _acquire(
+        self, ctx: ChatRunContext
+    ) -> tuple[tuple[str, str, Any], _PoolEntry, bool]:
         key = (self._cfg.id, ctx.session_id, asyncio.get_running_loop())
         async with _acp_pool_lock(key):
             entry = _ACP_POOL.get(key)
             if entry is not None and self._dead(entry):
                 _ACP_POOL.pop(key, None)
+                await entry.process.kill()
                 entry = None
+            fresh = False
             if entry is None:
                 cmd = resolve_external_command(self._cfg)
-                cwd = Path(self._cfg.workdir) if self._cfg.workdir else self._home
-                process = _AcpProcess(cmd, cwd)
+                cwd = resolve_external_workdir(
+                    self._home, self._cfg, session_id=ctx.session_id
+                )
+                env = build_external_env(self._cfg, cwd)
+                process = _AcpProcess(cmd, cwd, env=env)
                 await process.start(self._cfg.auto_approve_permissions)
                 entry = _PoolEntry(process)
                 _ACP_POOL[key] = entry
-            return key, entry
+                fresh = True
+            return key, entry, fresh
+
+    async def _drop_entry(self, key: tuple[str, str, Any], entry: _PoolEntry) -> None:
+        if _ACP_POOL.get(key) is entry:
+            _ACP_POOL.pop(key, None)
+        await entry.process.kill()
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncGenerator[AgUiEvent, None]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
@@ -447,26 +518,52 @@ class AcpStdioBackend:
                 "role": ctx.actor.role,
             }
         )
+        retried = False
         while True:
             try:
-                key, entry = await self._acquire(ctx)
+                key, entry, fresh = await self._acquire(ctx)
             except Exception as exc:
                 yield RunErrorEvent(message=f"外部后端启动失败: {exc}")
                 return
+            retry_error: RunErrorEvent | None = None
             async with entry.lock:
                 if self._dead(entry):
-                    _ACP_POOL.pop(key, None)
+                    await self._drop_entry(key, entry)
                     continue
-                prompt_stream = self._prompt(ctx, entry.process)
+                prompt_stream = self._prompt(ctx, entry.process, fresh=fresh)
+                emitted = False
                 try:
                     async for event in prompt_stream:
+                        if (
+                            isinstance(event, RunErrorEvent)
+                            and not emitted
+                            and not fresh
+                            and entry.process.broken
+                            and not retried
+                        ):
+                            retry_error = event
+                            continue
+                        emitted = True
                         yield event
                 finally:
                     await prompt_stream.aclose()
-                return
+                    if (
+                        entry.process.broken
+                        or entry.process.proc is None
+                        or self._dead(entry)
+                    ):
+                        await self._drop_entry(key, entry)
+            if retry_error is not None:
+                retried = True
+                continue
+            return
 
     async def _prompt(
-        self, ctx: ChatRunContext, process: _AcpProcess
+        self,
+        ctx: ChatRunContext,
+        process: _AcpProcess,
+        *,
+        fresh: bool = True,
     ) -> AsyncGenerator[AgUiEvent, None]:
         translator = AcpEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         req_id = process._alloc_id()
@@ -479,7 +576,12 @@ class AcpStdioBackend:
                     "params": {
                         "sessionId": process.acp_session_id,
                         "prompt": [
-                            {"type": "text", "text": format_prompt_with_context(ctx)}
+                            {
+                                "type": "text",
+                                "text": format_prompt_with_context(
+                                    ctx, include_history=fresh
+                                ),
+                            }
                         ],
                     },
                 }
@@ -518,16 +620,36 @@ class AcpStdioBackend:
         translator: AcpEventTranslator,
         ctx: ChatRunContext | None = None,
     ) -> AsyncGenerator[AgUiEvent, None]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PROMPT_TIMEOUT
         while True:
-            msg = await process._readline()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                process.broken = True
+                yield RunErrorEvent(message="外部智能体响应超时")
+                return
+            try:
+                msg = await asyncio.wait_for(
+                    process._readline(), timeout=remaining
+                )
+            except TimeoutError:
+                process.broken = True
+                yield RunErrorEvent(message="外部智能体响应超时")
+                return
             if msg is None:
-                # 子进程死亡：从池中剔除由 _acquire 下次判定，向上报错
+                # 子进程死亡/关闭 stdout：标记并从池中剔除（run_stream finally）
+                process.broken = True
                 yield RunErrorEvent(message="外部智能体进程意外退出")
                 return
             if "id" in msg and "method" in msg:
-                process._answer_server_request(
-                    msg, self._cfg.auto_approve_permissions
-                )
+                try:
+                    process._answer_server_request(
+                        msg, self._cfg.auto_approve_permissions
+                    )
+                except (BrokenPipeError, RuntimeError, OSError) as exc:
+                    process.broken = True
+                    yield RunErrorEvent(message=f"ACP 进程不可用: {exc}")
+                    return
                 continue
             method = str(msg.get("method") or "")
             if method == "session/update":
@@ -539,6 +661,7 @@ class AcpStdioBackend:
                 continue
             if msg.get("id") == req_id:
                 if "error" in msg:
+                    process.broken = True
                     error = msg["error"]
                     note = (
                         error.get("message", str(error))
@@ -594,21 +717,34 @@ class AcpHttpBackend:
                 "role": ctx.actor.role,
             }
         )
+        try:
+            workdir = resolve_external_workdir(
+                self._home, self._cfg, session_id=ctx.session_id
+            )
+        except ValueError as exc:
+            yield RunErrorEvent(message=f"外部后端配置无效: {exc}")
+            return
         timeout = httpx.Timeout(300.0, connect=10.0)
         async with httpx.AsyncClient(
             timeout=timeout, transport=self._transport
         ) as client:
-            stream = self._run_http(ctx, client)
+            stream = self._run_http(ctx, client, workdir)
             try:
                 async for event in stream:
                     yield event
             except httpx.HTTPError as exc:
                 yield RunErrorEvent(message=f"外部后端 HTTP 错误: {exc}")
             finally:
-                await stream.aclose()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        stream.aclose(), timeout=_CLEANUP_TIMEOUT
+                    )
 
     async def _run_http(
-        self, ctx: ChatRunContext, client: httpx.AsyncClient
+        self,
+        ctx: ChatRunContext,
+        client: httpx.AsyncClient,
+        workdir: Path,
     ) -> AsyncGenerator[AgUiEvent, None]:
         conn_id = ""
         try:
@@ -639,19 +775,35 @@ class AcpHttpBackend:
         stream_task = asyncio.create_task(
             self._pump_stream(client, headers, queue)
         )
-        session_stream = self._run_session(ctx, client, headers, queue)
+        session_stream = self._run_session(ctx, client, headers, queue, workdir)
         try:
             try:
                 async for event in session_stream:
                     yield event
             finally:
-                await session_stream.aclose()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        session_stream.aclose(), timeout=_CLEANUP_TIMEOUT
+                    )
         finally:
             stream_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await stream_task
-            with contextlib.suppress(httpx.HTTPError):
-                await client.delete(self._post_url, headers=headers)
+            with contextlib.suppress(
+                asyncio.CancelledError, Exception
+            ):
+                await asyncio.wait_for(stream_task, timeout=_CLEANUP_TIMEOUT)
+            try:
+                await asyncio.wait_for(
+                    client.delete(
+                        self._post_url,
+                        headers=headers,
+                        timeout=httpx.Timeout(
+                            _CLEANUP_TIMEOUT, connect=_CLEANUP_TIMEOUT
+                        ),
+                    ),
+                    timeout=_CLEANUP_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.debug("ACP HTTP session DELETE failed: %s", exc)
 
     async def _pump_stream(
         self,
@@ -740,17 +892,23 @@ class AcpHttpBackend:
         session_id: str,
     ) -> None:
         try:
-            resp = await client.post(
-                self._post_url,
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": {"sessionId": session_id},
-                },
+            resp = await asyncio.wait_for(
+                client.post(
+                    self._post_url,
+                    headers=headers,
+                    timeout=httpx.Timeout(
+                        _CLEANUP_TIMEOUT, connect=_CLEANUP_TIMEOUT
+                    ),
+                    json={
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": session_id},
+                    },
+                ),
+                timeout=_CLEANUP_TIMEOUT,
             )
             resp.raise_for_status()
-        except httpx.HTTPError as exc:
+        except Exception as exc:
             logger.warning("ACP HTTP session/cancel failed: %s", exc)
 
     async def _wait_result(
@@ -760,15 +918,30 @@ class AcpHttpBackend:
         *,
         client: httpx.AsyncClient | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
-        """握手阶段：消费 SSE 队列直到 req_id 响应到达，返回 result 或 None。"""
+        """握手阶段：总时限内消费 SSE 队列直到 req_id 响应到达。"""
+        loop = asyncio.get_running_loop()
+        limit = _HANDSHAKE_TIMEOUT if timeout is None else timeout
+        deadline = loop.time() + limit
         while True:
-            msg = await queue.get()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except TimeoutError:
+                return None
             if msg is None:
                 return None
             if "id" in msg and "method" in msg:
                 if client is not None and headers is not None:
-                    await self._answer_http_server_request(client, headers, msg)
+                    try:
+                        await self._answer_http_server_request(
+                            client, headers, msg
+                        )
+                    except httpx.HTTPError:
+                        return None
                 continue
             if msg.get("id") == req_id:
                 if "error" in msg:
@@ -782,11 +955,12 @@ class AcpHttpBackend:
         client: httpx.AsyncClient,
         headers: dict[str, str],
         queue: asyncio.Queue[dict[str, Any] | None],
+        workdir: Path,
     ) -> AsyncGenerator[AgUiEvent, None]:
         try:
             await self._post_rpc(
                 client, headers, 2, "session/new",
-                {"cwd": str(self._home), "mcpServers": []},
+                {"cwd": str(workdir), "mcpServers": []},
             )
         except httpx.HTTPError as exc:
             yield RunErrorEvent(message=f"ACP session/new 失败: {exc}")
@@ -805,7 +979,12 @@ class AcpHttpBackend:
                 {
                     "sessionId": acp_session_id,
                     "prompt": [
-                        {"type": "text", "text": format_prompt_with_context(ctx)}
+                        {
+                            "type": "text",
+                            "text": format_prompt_with_context(
+                                ctx, include_history=True
+                            ),
+                        }
                     ],
                 },
             )
@@ -824,7 +1003,10 @@ class AcpHttpBackend:
                     done = True
                 yield event
         finally:
-            await events.aclose()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    events.aclose(), timeout=_CLEANUP_TIMEOUT
+                )
             if not done:
                 await self._send_cancel(client, headers, acp_session_id)
 
@@ -840,13 +1022,27 @@ class AcpHttpBackend:
     ) -> AsyncGenerator[AgUiEvent, None]:
         """消费 SSE 队列：翻译 update、应答服务器请求，直到 prompt 响应。"""
         del acp_session_id
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PROMPT_TIMEOUT
         while True:
-            msg = await queue.get()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                yield RunErrorEvent(message="外部后端响应超时")
+                return
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except TimeoutError:
+                yield RunErrorEvent(message="外部后端响应超时")
+                return
             if msg is None:
                 yield RunErrorEvent(message="外部后端 SSE 流中断")
                 return
             if "id" in msg and "method" in msg:
-                await self._answer_http_server_request(client, headers, msg)
+                try:
+                    await self._answer_http_server_request(client, headers, msg)
+                except httpx.HTTPError as exc:
+                    yield RunErrorEvent(message=f"外部后端 HTTP 错误: {exc}")
+                    return
                 continue
             method = str(msg.get("method") or "")
             if method == "session/update":

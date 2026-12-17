@@ -1068,6 +1068,9 @@ class TestHotspotAPI:
         home, client = accounts
         association = association_session_factory(home, cohort_name="c")
         session_id = association.session_id
+        from bacmap.research.service import ResearchService
+
+        ResearchService(home).review_session(session_id, actor="t")
 
         _login(client, "analyst", "analyst-pass")
         claim = client.post(

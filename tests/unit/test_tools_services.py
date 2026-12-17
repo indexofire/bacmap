@@ -154,7 +154,7 @@ class TestAddMetadata:
         fresh_db = tmp_path / "fresh.sqlite"
         monkeypatch.setattr(tools_services, "_DEFAULT_DB_PATH", fresh_db)
         r = _parse(
-            tools.add_metadata(
+            tools_services.add_metadata(
                 {
                     "strain_id": "SAM-NEW",
                     "data": {"province": "Guangdong", "patient_name": "Carol"},
@@ -168,7 +168,7 @@ class TestAddMetadata:
 
     def test_update_existing(self, populated_db):
         r = _parse(
-            tools.add_metadata(
+            tools_services.add_metadata(
                 {
                     "strain_id": "SAM-001",
                     "data": {"province": "Shenzhen"},
@@ -183,15 +183,15 @@ class TestAddMetadata:
             assert meta.province == "Shenzhen"
 
     def test_missing_strain_id(self, populated_db):
-        r = _parse(tools.add_metadata({"data": {"province": "X"}}))
+        r = _parse(tools_services.add_metadata({"data": {"province": "X"}}))
         assert "strain_id" in r["error"]
 
     def test_missing_data(self, populated_db):
-        r = _parse(tools.add_metadata({"strain_id": "SAM-001"}))
+        r = _parse(tools_services.add_metadata({"strain_id": "SAM-001"}))
         assert "data" in r["error"]
 
     def test_invalid_data_type(self, populated_db):
-        r = _parse(tools.add_metadata({"strain_id": "SAM-001", "data": "not a dict"}))
+        r = _parse(tools_services.add_metadata({"strain_id": "SAM-001", "data": "not a dict"}))
         assert "data" in r["error"]
 
 
@@ -250,7 +250,7 @@ class TestAddLabResult:
         monkeypatch.setattr(tools_services, "_DEFAULT_DB_PATH", db)
 
         r = _parse(
-            tools.add_lab_result(
+            tools_services.add_lab_result(
                 {
                     "strain_id": "SAM-X",
                     "category": "ast",
@@ -270,7 +270,7 @@ class TestAddLabResult:
 
     def test_add_to_populated_db(self, populated_db):
         r = _parse(
-            tools.add_lab_result(
+            tools_services.add_lab_result(
                 {
                     "strain_id": "SAM-001",
                     "category": "biochemical",
@@ -284,11 +284,11 @@ class TestAddLabResult:
 
     def test_missing_required_fields(self, populated_db):
         # All four of strain_id, category, test_name, result are required.
-        r = _parse(tools.add_lab_result({"strain_id": "SAM-001"}))
+        r = _parse(tools_services.add_lab_result({"strain_id": "SAM-001"}))
         assert "required" in r["error"]
 
         r = _parse(
-            tools.add_lab_result(
+            tools_services.add_lab_result(
                 {
                     "strain_id": "SAM-001",
                     "category": "ast",

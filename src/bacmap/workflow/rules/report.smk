@@ -6,28 +6,50 @@
 
 
 from bacmap.core.analysis.routing import report_inputs as _routing_report_inputs  # noqa: E402
+from bacmap.core.pathogen_registry import get_workflow_tables  # noqa: E402
+
+_REPORT_RECOMB_GROUPS = set(get_workflow_tables().recombination_groups)
 
 
 def _report_inputs(wc):
     """该样本适用的步骤产物（按 registry 路由；不适用者不进入 DAG）。
 
     assembly 直入样本（无 reads）不依赖 fastp 产物（v1.4.33）。
+
+    The core routing dict is augmented inside the workflow with targets whose
+    availability depends on the effective Plan / cohort state:
+    - per-sample cgMLST profile when an effective cgmlst/wgmlst scheme exists
+      (independent of ``run_cgmlst_cohort``);
+    - cohort recombination JSON for active SNP groups whose registry plan has
+      ``recombination: true``.
     """
-    return _routing_report_inputs(
+    files = _routing_report_inputs(
         wc.sample,
         SAMPLES_DF.loc[wc.sample, "species"],
         str(WORKDIR),
         has_qc=wc.sample in READS_SAMPLES,
         selection=TOOL_SELECTION,
     )
+    if _CGMLST_SAMPLE_SCHEME.get(wc.sample, ""):
+        files["cgmlst"] = f"{WORKDIR}/{wc.sample}/typing/cgmlst.json"
+    for _group, _members in _GROUP_SAMPLES.items():
+        if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
+            files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
+            break
+    return files
 
 
 def _prelim_inputs(wc):
-    """v1.10.23 流式首屏：同 _report_inputs 但**不含注释**——分钟级完成，
-    供引擎生成初步 summary/报告（web 先看到分型与 AMR 结果；注释后升级）。
+    """v1.10.23 流式首屏：同 _report_inputs 但**不含注释/cgMLST/重组**——
+    分钟级完成，供引擎生成初步 summary/报告（web 先看到分型与 AMR 结果；
+    注释/cgMLST/重组在最终 summary 阶段升级）。
     """
     files = _report_inputs(wc)
-    return {k: v for k, v in files.items() if k != "annotation"}
+    return {
+        k: v
+        for k, v in files.items()
+        if k not in {"annotation", "cgmlst", "recombination"}
+    }
 
 
 rule report_summary_prelim:
@@ -37,6 +59,7 @@ rule report_summary_prelim:
         database_preflight=str(WORKDIR) + "/.database_preflight.json",
     output:
         summary = str(WORKDIR) + "/{sample}/report/{sample}_summary.prelim.json"
+    resources: mem_mb=_mem_mb("default_mb")
     script:
         "../scripts/collect_summary.py"
 
@@ -47,5 +70,6 @@ rule report_summary:
         database_preflight=str(WORKDIR) + "/.database_preflight.json",
     output:
         summary = str(WORKDIR) + "/{sample}/report/{sample}_summary.json"
+    resources: mem_mb=_mem_mb("default_mb")
     script:
         "../scripts/collect_summary.py"

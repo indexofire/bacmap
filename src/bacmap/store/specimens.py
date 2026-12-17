@@ -108,31 +108,34 @@ class SpecimenService:
         默认只允许删除**空样本**（无关联菌株）；``force=True`` 先把关联菌株的
         ``specimen_id`` 置空（不删菌株/测序数据）再删除。返回
         ``{"deleted": bool, "unlinked_isolates": n}``。
+
+        存在性、关联检查、解绑、依赖层清理与条件删除全部在同一
+        ``BEGIN IMMEDIATE`` 事务内完成，避免检查后并发插入关联留下悬空引用。
         """
-        row = self.get(specimen_id)
-        if row is None:
-            return {"deleted": False, "unlinked_isolates": 0}
-        linked = self._conn.execute(
-            "SELECT COUNT(*) FROM isolates WHERE specimen_id = ?", (specimen_id,)
-        ).fetchone()[0]
-        if linked and not force:
-            raise ValueError(
-                f"specimen {specimen_id!r} has {linked} linked isolate(s); "
-                "reassign them first or use force to unlink"
-            )
-        # autocommit 连接（isolation_level=None）：解绑 + 清理依赖层 + 删除必须包进
-        # 显式事务——否则中途崩溃会留下"菌株已解绑但样本仍存在"或孤儿元数据/化验。
-        unlinked = 0
-        self._conn.execute("BEGIN")
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
+            row = self.get(specimen_id)
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                return {"deleted": False, "unlinked_isolates": 0}
+            row_linked = self._conn.execute(
+                "SELECT COUNT(*) FROM isolates WHERE specimen_id = ?", (specimen_id,)
+            ).fetchone()
+            linked = int(row_linked[0]) if row_linked else 0
+            if linked and not force:
+                raise ValueError(
+                    f"specimen {specimen_id!r} has {linked} linked isolate(s); "
+                    "reassign them first or use force to unlink"
+                )
+            unlinked = 0
             if linked:
                 now = datetime.now(UTC).isoformat()
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE isolates SET specimen_id = NULL, updated_at = ?"
                     " WHERE specimen_id = ?",
                     (now, specimen_id),
                 )
-                unlinked = int(linked)
+                unlinked = int(cur.rowcount)
             self._conn.execute(
                 "DELETE FROM specimen_metadata WHERE specimen_id = ?", (specimen_id,)
             )
@@ -145,10 +148,15 @@ class SpecimenService:
                 "UPDATE library_metadata SET specimen_id = NULL WHERE specimen_id = ?",
                 (specimen_id,),
             )
-            self._conn.execute("DELETE FROM specimens WHERE specimen_id = ?", (specimen_id,))
+            cur = self._conn.execute(
+                "DELETE FROM specimens WHERE specimen_id = ?", (specimen_id,)
+            )
+            if cur.rowcount <= 0:
+                raise RuntimeError(f"specimen {specimen_id!r} vanished during delete")
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return {"deleted": True, "unlinked_isolates": unlinked}
 

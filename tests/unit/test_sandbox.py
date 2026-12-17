@@ -21,9 +21,23 @@ from bacmap.agent.sandbox import (
 
 def _spec(tmp_path: Path) -> SandboxSpec:
     ws = tmp_path / "ws"
-    ws.mkdir()
+    ws.mkdir(exist_ok=True)
     return SandboxSpec(
         image="docker://alpine:3",
+        command=["python", "script.py"],
+        workspace=ws,
+        readonly_mounts={"/data/gom-export": "/gom"},
+        allowed_readonly_roots=(Path("/data/gom-export"),),
+    )
+
+
+def _local_spec(tmp_path: Path) -> SandboxSpec:
+    sif = tmp_path / "tool.sif"
+    sif.write_bytes(b"sif")
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return SandboxSpec(
+        image=str(sif),
         command=["python", "script.py"],
         workspace=ws,
         readonly_mounts={"/data/gom-export": "/gom"},
@@ -36,17 +50,23 @@ def _no_debug_mode(monkeypatch):
     """v1.10.24：沙箱测试对本地 [debug] enabled 配置免疫（debug 下无后端
     时回退透传，refuse 断言随环境漂移）。"""
     monkeypatch.setattr("bacmap.config.debug_mode", lambda: False)
+    monkeypatch.setattr("bacmap.agent.sandbox._verify_local_image", lambda runner, spec: None)
 
 
 class TestCommandBuilding:
     def test_apptainer_cmd(self, tmp_path: Path):
-        cmd = ApptainerRunner().build_cmd(_spec(tmp_path))
+        spec = _local_spec(tmp_path)
+        cmd = ApptainerRunner().build_cmd(spec)
         assert cmd[:6] == [
             "apptainer", "exec", "--containall", "--cleanenv", "--network", "none",
         ]
         assert f"{tmp_path}/ws:/workspace" in cmd
         assert "/data/gom-export:/gom:ro" in cmd
         assert cmd[-2:] == ["python", "script.py"]
+        assert "docker://" not in " ".join(cmd)
+        assert str(tmp_path / "tool.sif") in cmd
+        with pytest.raises(ValueError, match="local SIF"):
+            ApptainerRunner().build_cmd(_spec(tmp_path))
 
     def test_podman_cmd(self, tmp_path: Path):
         cmd = PodmanRunner().build_cmd(_spec(tmp_path))
@@ -59,7 +79,7 @@ class TestCommandBuilding:
         with pytest.raises(ValueError, match="image"):
             SandboxSpec(image="", command=["x"], workspace=tmp_path)
         with pytest.raises(ValueError, match="workspace"):
-            SandboxSpec(image="i", command=["x"], workspace=tmp_path / "nope")
+            SandboxSpec(image="docker://alpine:3", command=["x"], workspace=tmp_path / "nope")
 
 
 class TestPodmanFallbacks:
@@ -101,7 +121,7 @@ class TestPodmanFallbacks:
         monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: "podman")
         monkeypatch.setattr("bacmap.agent.sandbox._run", fake_run)
         ex = SandboxExecutor(runners=[_Runner()])
-        result = ex.run(SandboxSpec(image="i", command=["x"], workspace=tmp_path))
+        result = ex.run(SandboxSpec(image="docker://alpine:3", command=["x"], workspace=tmp_path))
         assert result.returncode == 0
         assert calls[0][0] == "podman"
         assert calls[1][:2] == ["podman", "--cgroup-manager=cgroupfs"]
@@ -122,7 +142,7 @@ class TestPodmanFallbacks:
         monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: "podman")
         monkeypatch.setattr("bacmap.agent.sandbox._run", fake_run)
         SandboxExecutor(runners=[_Runner()]).run(
-            SandboxSpec(image="i", command=["x"], workspace=tmp_path)
+            SandboxSpec(image="docker://alpine:3", command=["x"], workspace=tmp_path)
         )
         assert captured["env"]["USER"] == getpass.getuser()
         assert captured["env"]["LOGNAME"] == getpass.getuser()
@@ -136,9 +156,11 @@ class TestImageNormalization:
         assert "alpine:3" in cmd
         assert "docker://alpine:3" not in cmd
 
-    def test_apptainer_keeps_docker_prefix(self, tmp_path: Path):
-        cmd = ApptainerRunner().build_cmd(_spec(tmp_path))
-        assert "docker://alpine:3" in cmd
+    def test_apptainer_requires_local_sif_not_remote_uri(self, tmp_path: Path):
+        spec = _local_spec(tmp_path)
+        cmd = ApptainerRunner().build_cmd(spec)
+        assert "docker://alpine:3" not in cmd
+        assert str(tmp_path / "tool.sif") in cmd
 
     def test_container_runner_base_interface(self):
         assert ContainerRunner().backend_name == "container"
@@ -178,7 +200,7 @@ class TestFallbackChain:
         monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: None)
         monkeypatch.setenv("BACMAP_ALLOW_UNSANDBOXED", "1")
         ex = SandboxExecutor(allow_unsandboxed=True)
-        result = ex.run(SandboxSpec(image="i", command=["echo", "hi"], workspace=tmp_path))
+        result = ex.run(SandboxSpec(image="docker://alpine:3", command=["echo", "hi"], workspace=tmp_path))
         assert result.returncode == 0
         assert result.backend == "direct"
 
@@ -193,7 +215,7 @@ class TestFallbackChain:
 
         monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: b == "fake" or None)
         ex = SandboxExecutor(runners=[_FakeRunner()])  # type: ignore[list-item]
-        result = ex.run(SandboxSpec(image="i", command=["x"], workspace=tmp_path))
+        result = ex.run(SandboxSpec(image="docker://alpine:3", command=["x"], workspace=tmp_path))
         assert result.backend == "fake"
         assert calls == ["fake"]
 
@@ -203,7 +225,7 @@ class TestFallbackChain:
         强制 direct 后端：宿主机装有 docker/apptainer 时不得真调容器（测试密闭性）。"""
         monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: None)
         result = SandboxExecutor(allow_unsandboxed=True, timeout=1).run(
-            SandboxSpec(image="i", command=["sleep", "5"], workspace=tmp_path)
+            SandboxSpec(image="docker://alpine:3", command=["sleep", "5"], workspace=tmp_path)
         )
         assert result.returncode != 0
         assert "timeout" in result.stderr.lower()
@@ -255,7 +277,7 @@ class TestContainerWorkdirAndPassthrough:
     """容器内工作目录 + 直通解释器映射（否则沙箱执行必然失败）。"""
 
     def test_apptainer_sets_workdir(self, tmp_path: Path):
-        cmd = ApptainerRunner().build_cmd(_spec(tmp_path))
+        cmd = ApptainerRunner().build_cmd(_local_spec(tmp_path))
         assert "--pwd" in cmd and cmd[cmd.index("--pwd") + 1] == "/workspace"
 
     def test_podman_sets_workdir(self, tmp_path: Path):
@@ -276,6 +298,6 @@ class TestContainerWorkdirAndPassthrough:
 
         monkeypatch.setattr(sb, "_run", fake_run)
         sb.SandboxExecutor(allow_unsandboxed=True).run(
-            sb.SandboxSpec(image="i", command=["python", "script.py"], workspace=tmp_path)
+            sb.SandboxSpec(image="docker://alpine:3", command=["python", "script.py"], workspace=tmp_path)
         )
         assert captured["cmd"][0] == sys.executable

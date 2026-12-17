@@ -6,8 +6,9 @@
   `bacmap start mcp|web|tui|console`；各界面保留自己的参数；
 - **`stop` / `restart`**，后台 Web 守护进程（`bacmap start web -D`）的生命周期管理；
 - **命令**，执行一次操作后退出：`overview`、`task`、`plan`、`record`、`run`、
-  `gom`、`isolate`、`sample`、`search`、`user`、`selection`、`doctor`、`backup`、`restore`、
-  `results`、`events`。
+  `gom`、`config`、`imports`、`isolate`、`specimen`、`sample`、`search`、`user`、`personal`、
+  `selection`、`research`、`agent`、`stats`、`detect`、`species`、`reference`、`database`、
+  `doctor`、`backup`、`restore`、`results`、`events`、`ops`、`completion`、`update`。
 
 `--version` 打印程序版本。
 
@@ -56,6 +57,8 @@ bacmap start mcp [--home H] [--read-only] [--profile {cloud,local-trusted}]
 ```
 
 - 默认使用 stdio；HTTP 为 Streamable HTTP，且要求 bearer token。
+- HTTP 只绑定回环地址（`127.0.0.1`、`::1`、`localhost`）或 unix socket（`--uds`）；
+  任何非回环 `--host` 启动时直接拒绝（ADR-12）。
 - `--read-only` 移除任务/计划的写工具。
 - `local-trusted` 要求 `[mcp] allow_local_trusted = true`。
 

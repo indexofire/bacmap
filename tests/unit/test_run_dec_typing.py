@@ -74,7 +74,7 @@ class TestRunDecTyping:
         monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/gspec")
         monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: _Proc(2, err="no hits"))
         out = tmp_path / "pathotype.json"
-        assert mod.run(tmp_path / "c.fasta", out, tmp_path / "wd", db="eco_dec", timeout=60) == 0
+        assert mod.run(tmp_path / "c.fasta", out, tmp_path / "wd", db="eco_dec", timeout=60) == 1
         data = json.loads(out.read_text())
         assert data["status"] == "failed" and data["stage"] == "screen"
 
@@ -90,5 +90,5 @@ class TestRunDecTyping:
 
         monkeypatch.setattr(mod.subprocess, "run", fake_run)
         out = tmp_path / "pathotype.json"
-        assert mod.run(tmp_path / "c.fasta", out, tmp_path / "wd", db="eco_dec", timeout=60) == 0
+        assert mod.run(tmp_path / "c.fasta", out, tmp_path / "wd", db="eco_dec", timeout=60) == 1
         assert json.loads(out.read_text())["stage"] == "typing"

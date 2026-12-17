@@ -14,6 +14,7 @@ import argparse
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -24,9 +25,9 @@ def run_stats(args: argparse.Namespace) -> None:
     if args.json:
         import json
 
-        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(stats, ensure_ascii=False, indent=2))
         return
-    print(stats_markdown(stats))
+    safe_print(stats_markdown(stats))
 
 
 def run_detect(args: argparse.Namespace) -> None:
@@ -39,15 +40,15 @@ def run_detect(args: argparse.Namespace) -> None:
     if args.json:
         import json
 
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    print(f"{result['directory']}: platform={result['platform']} ({result['n_files']} files)")
+    safe_print(f"{result['directory']}: platform={result['platform']} ({result['n_files']} files)")
     for f in result["files"]:
-        print(
+        safe_print(
             f"  {f['file']:<40} median={f['median_len']:>6} p10={f['p10_len']:>6} "
             f"p90={f['p90_len']:>6} max={f['max_len']:>7} -> {f['vote']}"
         )
-    print(f"  note: {result['note']}")
+    safe_print(f"  note: {result['note']}")
 
 
 def run_species_ls(args: argparse.Namespace) -> None:
@@ -76,10 +77,12 @@ def run_species_ls(args: argparse.Namespace) -> None:
     if args.json:
         import json
 
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
     from rich import box
     from rich.table import Table
+
+    from bacmap.interfaces.cli.terminal import escape_rich
 
     table = Table(
         title=T(f"Species registry ({len(rows)})", f"物种注册表（{len(rows)}）"),
@@ -89,8 +92,11 @@ def run_species_ls(args: argparse.Namespace) -> None:
         table.add_column(col)
     for r in rows:
         table.add_row(
-            str(r["code"]), str(r["display_name"]), str(",".join(r["gside_labels"])),
-            str(r["mlst_scheme"]), str(r["snp_group"]),
+            escape_rich(r["code"]),
+            escape_rich(r["display_name"]),
+            escape_rich(",".join(r["gside_labels"])),
+            escape_rich(r["mlst_scheme"]),
+            escape_rich(r["snp_group"]),
         )
     from bacmap.interfaces.cli.main import _console
 
@@ -105,7 +111,7 @@ def run_species_resolve(args: argparse.Namespace) -> None:
         raise SystemExit(T(f"unknown species: {args.name}", f"未知物种：{args.name}"))
     import json
 
-    print(json.dumps({"input": args.name, "code": code}, ensure_ascii=False))
+    safe_print(json.dumps({"input": args.name, "code": code}, ensure_ascii=False))
 
 
 def run_database_status(args: argparse.Namespace) -> None:
@@ -135,28 +141,28 @@ def run_database_status(args: argparse.Namespace) -> None:
     report = preflight_resources(home, samples, annotation=args.annotation)
     payload = report.as_dict()
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         state = "ok" if report.ok else "missing"
-        print(T(f"database preflight: {state}", f"数据库预检：{state}"))
+        safe_print(T(f"database preflight: {state}", f"数据库预检：{state}"))
         for item in report.checked:
             mark = "OK" if item.present else "MISSING"
-            print(f"  [{mark:<7}] {item.name:<28} {item.path}")
+            safe_print(f"  [{mark:<7}] {item.name:<28} {item.path}")
         for item in report.skipped:
-            print(T(f"  [SKIP   ] {item.name}: {item.detail}", f"  [跳过   ] {item.name}：{item.detail}"))
+            safe_print(T(f"  [SKIP   ] {item.name}: {item.detail}", f"  [跳过   ] {item.name}：{item.detail}"))
         if report.decisions:
-            print(T("  typing schemes available but not enabled:", "  有可用但未启用的分型方案："))
+            safe_print(T("  typing schemes available but not enabled:", "  有可用但未启用的分型方案："))
             for item in report.decisions:
                 mark = "cached" if item.present else "remote"
-                print(f"  [{mark:<7}] {item.name:<28} {item.install}")
+                safe_print(f"  [{mark:<7}] {item.name:<28} {item.install}")
                 if item.detail:
-                    print(f"            {item.detail}")
+                    safe_print(f"            {item.detail}")
         if report.warning:
-            print(report.warning)
+            safe_print(report.warning)
         if not report.ok:
-            print(T("install:", "安装："))
+            safe_print(T("install:", "安装："))
             for item in report.missing:
-                print(f"  {item.install}")
+                safe_print(f"  {item.install}")
     if not report.ok:
         raise SystemExit(1)
 
@@ -171,15 +177,15 @@ def run_reference_ls(args: argparse.Namespace) -> None:
     try:
         payload = _json.loads(raw)
     except ValueError:
-        print(raw)
+        safe_print(raw)
         return
     if args.json:
-        print(_json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(_json.dumps(payload, ensure_ascii=False, indent=2))
         return
     for g in payload.get("groups", []):
         status = "present" if g.get("present") else "missing"
-        print(f"  {g.get('group', '')!s:<16} {g.get('version', '-') or '-'!s:<10} {status}")
-    print(str(payload.get("hint", "")))
+        safe_print(f"  {g.get('group', '')!s:<16} {g.get('version', '-') or '-'!s:<10} {status}")
+    safe_print(str(payload.get("hint", "")))
 
 
 _BASH_COMPLETION = """\
@@ -229,9 +235,9 @@ compdef _bacmap bacmap
 
 def run_completion(args: argparse.Namespace) -> None:
     if args.shell == "bash":
-        print(_BASH_COMPLETION)
+        safe_print(_BASH_COMPLETION)
     elif args.shell == "zsh":
-        print(_ZSH_COMPLETION)
+        safe_print(_ZSH_COMPLETION)
     else:
         raise SystemExit(f"unsupported shell: {args.shell}")
 

@@ -187,46 +187,45 @@ class StrainMetadataService:
     def upsert(
         self, strain_id: str, data: dict[str, Any], *, replace: bool = False
     ) -> StrainMeta:
-        existing = self.get(strain_id)
-        existing_extra = existing.extra if existing else {}
-
-        if replace:
-            # 全量替换：未给出的核心列清空，extra 不保留旧键。
-            core: dict[str, Any] = {
-                column: None
-                for column in _CORE_COLUMNS
-                if column not in ("strain_id", "sample_id")
-            }
-            core.update(
-                {k: v for k, v in data.items() if k in _CORE_COLUMNS}
-            )
-            if not core.get("sample_id"):
-                core["sample_id"] = (
-                    (existing.sample_id if existing else "") or strain_id
-                )
-            extra = {
-                k: v
-                for k, v in data.items()
-                if k not in _CORE_COLUMNS
-                and k not in ("created_at", "updated_at", "strain_id", "sample_id", "extra")
-            }
-            merged_extra = extra
-        else:
-            core, extra = self._split_core_extra(data)
-            merged_extra = {**existing_extra, **extra}
-
-        now = datetime.now(UTC).isoformat()
-        core["strain_id"] = strain_id
-        core["extra"] = json.dumps(merged_extra, ensure_ascii=False) if merged_extra else None
-        core["updated_at"] = now
-
-        existing = self._conn.execute(
-            "SELECT 1 FROM strain_metadata WHERE strain_id = ?", (strain_id,)
-        ).fetchone()
-
-        self._conn.execute("BEGIN")
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            if existing:
+            existing = self.get(strain_id)
+            existing_extra = existing.extra if existing else {}
+
+            if replace:
+                # 全量替换：未给出的核心列清空，extra 不保留旧键。
+                core: dict[str, Any] = {
+                    column: None
+                    for column in _CORE_COLUMNS
+                    if column not in ("strain_id", "sample_id")
+                }
+                core.update(
+                    {k: v for k, v in data.items() if k in _CORE_COLUMNS}
+                )
+                if not core.get("sample_id"):
+                    core["sample_id"] = (
+                        (existing.sample_id if existing else "") or strain_id
+                    )
+                extra = {
+                    k: v
+                    for k, v in data.items()
+                    if k not in _CORE_COLUMNS
+                    and k
+                    not in ("created_at", "updated_at", "strain_id", "sample_id", "extra")
+                }
+                merged_extra = extra
+            else:
+                core, extra = self._split_core_extra(data)
+                merged_extra = {**existing_extra, **extra}
+
+            now = datetime.now(UTC).isoformat()
+            core["strain_id"] = strain_id
+            core["extra"] = (
+                json.dumps(merged_extra, ensure_ascii=False) if merged_extra else None
+            )
+            core["updated_at"] = now
+
+            if existing is not None:
                 sets = ", ".join(f"{k} = ?" for k in core)
                 values = [*core.values(), strain_id]
                 self._conn.execute(f"UPDATE strain_metadata SET {sets} WHERE strain_id = ?", values)  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
@@ -242,8 +241,9 @@ class StrainMetadataService:
                     list(core.values()),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
         result = self.get(strain_id)
@@ -292,7 +292,12 @@ class StrainMetadataService:
                 if not isinstance(k, str) or not k or "\x00" in k:
                     raise ValueError(f"invalid extra search key: {k!r}")
                 escaped = k.replace("\\", "\\\\").replace('"', '\\"')
-                conditions.append("json_extract(extra, ?) = ?")
+                # 历史/外部损坏的 extra 不是合法 JSON：短路保护避免整次查询
+                # 抛 sqlite3.OperationalError: malformed JSON。
+                conditions.append(
+                    "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                    " THEN json_extract(extra, ?) ELSE NULL END = ?"
+                )
                 params.append(f'$."{escaped}"')
                 params.append(v)
 

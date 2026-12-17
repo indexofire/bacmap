@@ -176,22 +176,16 @@ class TestRunnerSubprocess:
     def test_run_builds_correct_command(self, tmp_path: Path, monkeypatch):
         recorded: dict = {}
 
-        def fake_run(
-            cmd, cwd=None, timeout=None, text=None, capture_output=None, env=None,
-            start_new_session=False,
-        ):
+        def fake_group(cmd, *, cwd=None, env=None, timeout=None):
+            import subprocess as _sp
+
             recorded["cmd"] = cmd
             recorded["cwd"] = cwd
-            recorded["start_new_session"] = start_new_session
             recorded["env"] = env
+            recorded["timeout"] = timeout
+            return _sp.CompletedProcess(cmd, 0, "", ""), False
 
-            class P:
-                returncode = 0
-                stdout = ""
-                stderr = ""
-            return P()
-
-        monkeypatch.setattr(wf_runner.subprocess, "run", fake_run)
+        monkeypatch.setattr(wf_runner, "_run_process_group", fake_group)
         r = wf_runner.WorkflowRunner(deployed_dir=tmp_path)
         r.run(
             ["results/S/report/s.json"], cores=4,
@@ -210,9 +204,8 @@ class TestRunnerSubprocess:
         assert cmd.index("results/S/report/s.json") < cmd.index("--config")
         assert cmd[cmd.index("--config") + 1 :] == ["threads=4"]
         assert recorded["cwd"] == str(tmp_path)
-        # 独立进程组：取消时按 runs/<task_id> 定位组后 killpg，
-        # 不波及同机同名生信进程
-        assert recorded["start_new_session"] is True
+        # 独立进程组由 workflow.proc.run_process_group 管理（超时整组清理）
+        assert recorded["timeout"] == 7200
         assert recorded["env"]["BACMAP_ANNOTATION_ENABLED"] == "0"
 
 

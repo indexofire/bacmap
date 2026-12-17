@@ -122,10 +122,13 @@ class TestAMRVerification:
         result = v.verify_amr_genes(["blaTEM-1", "tet(A)", "sul1"])
         assert result.passed is True
 
-    def test_empty_list_passes(self):
+    def test_empty_list_without_completed_panel_fails(self):
         v = DeterministicVerifier()
         result = v.verify_amr_genes([])
-        assert result.passed is True
+        assert result.passed is False
+        # A completed panel status is required for an empty-gene negative pass.
+        ok = v.verify_amr_genes([], panel_state={"completed": ["card"], "failed": {}})
+        assert ok.passed is True
 
     def test_suspicious_gene_flagged(self):
         v = DeterministicVerifier()
@@ -170,7 +173,8 @@ class TestVerifyAll:
         summary = {
             "steps": {
                 "species": {"species": "Shigella flexneri", "confidence": "high"},
-                "mlst": "FILE\tSCHEME\tST\ncontigs\tecoli_1\t1025",
+                "mlst": "FILE\tSCHEME\tST\tadk\tfumC\tgyrB\ticd\tmdh\tpurA\trecA\n"
+                "contigs\tecoli_1\t1025\t1\t2\t3\t4\t5\t6\t7",
                 "serotype": {
                     "sistr": "N/A",
                     "sistr_status": "not_applicable",

@@ -45,6 +45,21 @@ def test_standardized_mean_difference():
 
 
 def _study_with_objects(home: Path):
+    import sqlite3
+
+    from bacmap.store import runs
+
+    wf = home / "workflows" / "bacmap"
+    (wf / "config").mkdir(parents=True, exist_ok=True)
+    (wf / "config" / "config.yaml").write_text("threads: 2\n", encoding="utf-8")
+    run = runs.create_run(
+        "bacmap", wf, ["I1"], db_path=home / "runs.sqlite", task_id="task-1"
+    )
+    with sqlite3.connect(home / "runs.sqlite") as conn:
+        conn.execute(
+            "UPDATE analysis_runs SET run_id = ? WHERE run_id = ?",
+            ("run-1", run.run_id),
+        )
     svc = ResearchObjectService(home)
     study = svc.create_study("Does gene X associate with resistance?", "KPN", 2, "t")
     cohort = svc.create_cohort(

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import KeyValueEditor from './KeyValueEditor.vue'
 import { api } from '../api'
 import type { LabResultRow } from '../types'
-import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { waitForTask } from '../lib/tasks'
 
 const props = defineProps<{
   subjectType: 'isolate' | 'specimen'
@@ -32,10 +33,14 @@ const extra = ref<Record<string, unknown>>(
 )
 const busy = ref(false)
 const error = ref('')
+const notice = ref('')
+const pendingTaskId = ref('')
 
 async function submit() {
+  if (busy.value || pendingTaskId.value) return
   busy.value = true
   error.value = ''
+  notice.value = ''
   try {
     const payload = {
       ...form.value,
@@ -61,8 +66,15 @@ async function submit() {
           ...payload,
           strain_id: props.subjectType === 'isolate' ? props.subjectId : '',
         })
-    requireSucceeded(await waitForTask(result.task_id))
-    emit('saved', result.task_id)
+    const waited = await waitForTask(result.task_id)
+    if (waited.outcome === 'succeeded') {
+      emit('saved', result.task_id)
+    } else if (waited.outcome === 'pending') {
+      pendingTaskId.value = waited.taskId
+      notice.value = waited.reason
+    } else {
+      throw new Error(waited.reason)
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存化验结果失败'
   } finally {
@@ -129,8 +141,14 @@ async function submit() {
         <KeyValueEditor v-model="extra" :disabled="busy" />
       </div>
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+      <p v-if="notice" class="card__hint" role="status">
+        {{ notice }}
+        <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
+          查看任务 {{ pendingTaskId.slice(0, 12) }}
+        </RouterLink>
+      </p>
       <div class="form__actions">
-        <button class="btn btn--primary" type="submit" :disabled="busy">
+        <button class="btn btn--primary" type="submit" :disabled="busy || !!pendingTaskId">
           <span v-if="busy" class="spinner" />
           <Icon v-else name="check" />
           {{ proposal ? '提交修改提案' : '保存化验结果' }}

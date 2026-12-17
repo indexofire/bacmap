@@ -35,9 +35,11 @@ from ..analysis.species_canon import (
     ECOLI,
     SALMONELLA,
     SHIGELLA,
+    UNKNOWN,
     VPARA,
     canonical_from_verdict,
 )
+from ..pathogen_registry import load_registry
 from .nli_types import (
     DEFAULT_CONTRADICTION_THRESHOLD,
     AtomicClaim,
@@ -51,12 +53,70 @@ from .nli_types import (
 logger = logging.getLogger(__name__)
 
 
-_SPECIES_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"Salmonella|沙门氏?菌"), SALMONELLA),
-    (re.compile(r"V\.?\s*parahaemolyticus|副溶血性弧菌"), VPARA),
-    (re.compile(r"Shigella|志贺氏?菌"), SHIGELLA),
-    (re.compile(r"E\.?\s*coli|大肠埃希菌|大肠杆菌"), ECOLI),
-)
+def _build_species_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Build text → canonical species patterns from registry vocabulary.
+
+    The canonical values come from :func:`canonical_from_verdict`, so NLI
+    claims and ``StrainFacts.species`` share one vocabulary. Full Latin names
+    (``Escherichia coli`` / ``Vibrio parahaemolyticus`` / registry labels
+    with spaces) and Chinese display names are covered; unregistered strings
+    are never turned into claims.
+    """
+    patterns: list[tuple[re.Pattern[str], str]] = [
+        (
+            re.compile(r"Salmonella(?:\s+enterica)?|沙门氏?菌", re.IGNORECASE),
+            SALMONELLA,
+        ),
+        (
+            re.compile(
+                r"(?:V\.?\s*|Vibrio\s+)parahaemolyticus|副溶血性弧菌",
+                re.IGNORECASE,
+            ),
+            VPARA,
+        ),
+        (re.compile(r"Shigella|志贺氏?菌", re.IGNORECASE), SHIGELLA),
+        (
+            re.compile(
+                r"E\.?\s*coli|Escherichia\s+coli|大肠埃希菌|大肠杆菌",
+                re.IGNORECASE,
+            ),
+            ECOLI,
+        ),
+    ]
+    covered = {"SAL", "SHI", "ECO", "VPA"}
+    reg = load_registry()
+    for code, spec in sorted(reg.pathogens.items()):
+        if code in covered:
+            continue
+        canonical = canonical_from_verdict(code)
+        if canonical == UNKNOWN:
+            continue
+        aliases: set[str] = {canonical}
+        for label in spec.gside_labels:
+            aliases.add(label)
+            aliases.add(label.replace("_", " "))
+        if spec.display_name:
+            aliases.add(spec.display_name)
+        alternation = "|".join(
+            re.escape(alias)
+            for alias in sorted(aliases, key=lambda item: (-len(item), item))
+            if alias
+        )
+        if not alternation:
+            continue
+        patterns.append(
+            (
+                re.compile(
+                    rf"(?<![A-Za-z])(?:{alternation})(?![A-Za-z])",
+                    re.IGNORECASE,
+                ),
+                canonical,
+            )
+        )
+    return tuple(patterns)
+
+
+_SPECIES_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = _build_species_patterns()
 
 _ST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bST[-\s]*(?:型\s*)?(?:为|:|：)?\s*(\d+)"),
@@ -239,9 +299,11 @@ def _compare(claim: AtomicClaim, facts: StrainFacts) -> Verdict:
     """ENTAILED iff (claim 与 facts 匹配) != claim.negated。"""
     match claim.claim_type:
         case ClaimType.SPECIES:
-            if facts.species == "unknown":
+            fact_species = canonical_from_verdict(facts.species)
+            if fact_species == UNKNOWN:
                 return Verdict.UNVERIFIABLE
-            matches = claim.value == facts.species
+            claim_species = canonical_from_verdict(claim.value)
+            matches = claim_species == fact_species
         case ClaimType.MLST_ST:
             if not facts.mlst_st:
                 return Verdict.UNVERIFIABLE
@@ -286,9 +348,10 @@ def reflect(
 ) -> ReflectionResult:
     """Layer 3 主入口：分解 claims → 逐条比对 → 汇总 contradiction rate。
 
-    contradiction_rate 只对 decomposed（文本提取）claims 计算；佐证回填
-    （facts 基因在文本中的提及，含否定式——文本否认管线检出的基因构成
-    矛盾 verdict）单列 corroborated_count，不进分母（评审 A3：防稀释）。
+    contradiction_rate 的分母包含 decomposed（文本提取）claims 与回填的
+    **矛盾** claim（文本否认管线检出的毒力/质粒/耐药基因也属于可判定矛盾，
+    必须计入分子并触发人审）；佐证回填（facts 基因在文本中的肯定提及）单列
+    corroborated_count，不进分母（评审 A3：防佐证稀释已有矛盾）。
     """
     decomposed = decompose_claims(text)
     decomposed_verdicts = tuple(
@@ -315,17 +378,30 @@ def reflect(
         ClaimVerdict(c, _compare(c, facts), _evidence(c, facts)) for c in backfilled
     )
     corroborated = sum(1 for v in backfilled_verdicts if v.verdict is Verdict.ENTAILED)
+    backfilled_contradicted = [
+        v for v in backfilled_verdicts if v.verdict is Verdict.CONTRADICTED
+    ]
 
-    verifiable = [v for v in decomposed_verdicts if v.verdict is not Verdict.UNVERIFIABLE]
-    contradicted = [v for v in verifiable if v.verdict is Verdict.CONTRADICTED]
-    rate = len(contradicted) / len(verifiable) if verifiable else 0.0
+    decomposed_verifiable = [
+        v for v in decomposed_verdicts if v.verdict is not Verdict.UNVERIFIABLE
+    ]
+    decomposed_contradicted = [
+        v for v in decomposed_verifiable if v.verdict is Verdict.CONTRADICTED
+    ]
+    contradicted_count = len(decomposed_contradicted) + len(backfilled_contradicted)
+    verifiable_count = len(decomposed_verifiable) + len(backfilled_contradicted)
+    rate = (
+        min(1.0, contradicted_count / verifiable_count)
+        if verifiable_count
+        else 0.0
+    )
 
     return ReflectionResult(
         verdicts=decomposed_verdicts + backfilled_verdicts,
-        verifiable_count=len(verifiable),
-        contradicted_count=len(contradicted),
+        verifiable_count=verifiable_count,
+        contradicted_count=contradicted_count,
         contradiction_rate=rate,
-        needs_human_review=bool(verifiable) and rate > threshold,
+        needs_human_review=contradicted_count > 0 and rate > threshold,
         threshold=threshold,
         corroborated_count=corroborated,
     )
@@ -349,28 +425,17 @@ def record_reflection_event(
     from bacmap.store.genome_object_service import (
         GenomeObjectService,
         GOMValidationError,
-        ObjectType,
     )
 
     try:
         with GenomeObjectService(db_path) as gos:
             # P3-2+：优先挂到该样本的 sample_analysis ANALYSIS 对象（单样本结果版本），
-            # 取其 created_at 最新一条保证确定性；无标记时回退任一 ANALYSIS 对象。
-            target = None
-            for obj in gos.list_by_type(ObjectType.ANALYSIS):
-                if obj.strain_id != sample_id:
-                    continue
-                if obj.payload.get("analysis_type") != "sample_analysis":
-                    continue
-                if target is None or obj.created_at > target.created_at:
-                    target = obj
+            # 精确按 strain_id 查询，不受全局对象数量/分页影响。
+            target = gos.latest_analysis_for_strain(
+                sample_id, analysis_type="sample_analysis", fallback_any=True
+            )
             if target is None:
-                for obj in gos.list_by_type(ObjectType.ANALYSIS):
-                    if obj.strain_id == sample_id and (
-                        target is None or obj.created_at > target.created_at
-                    ):
-                        target = obj
-            if target is None:
+                logger.info("record_reflection_event: no ANALYSIS object for %s", sample_id)
                 return False
             gos.log_event(
                 target.object_id,
@@ -412,20 +477,11 @@ def latest_review_flag(db_path: Path, sample_id: str) -> dict[str, Any] | None:
     from bacmap.store.genome_object_service import (
         GenomeObjectService,
         GOMValidationError,
-        ObjectType,
     )
 
     try:
         with GenomeObjectService(db_path) as gos:
-            latest = None
-            for obj in gos.list_by_type(ObjectType.ANALYSIS):
-                if obj.strain_id != sample_id:
-                    continue
-                for ev in gos.list_events(obj.object_id):
-                    if ev.event_type == "nli_reflected" and (
-                        latest is None or ev.timestamp > latest.timestamp
-                    ):
-                        latest = ev
+            latest = gos.latest_event_for_strain(sample_id, "nli_reflected")
             if latest is None:
                 return None
             return {"timestamp": latest.timestamp.isoformat(), **latest.event_payload}

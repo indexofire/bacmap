@@ -64,6 +64,40 @@ IMPORT_JOB_V7 = (
     " ON import_jobs(target_type, target_id, status)",
 )
 
+# 不可信提案/上传元数据的边界（store 层兜底，Web 路由按需映射为 400/409）。
+_MAX_ID_CHARS = 128
+_MAX_NAME_CHARS = 512
+_MAX_SHA_CHARS = 128
+_MAX_VERSION_CHARS = 256
+_MAX_FILE_PATH_CHARS = 4096
+_MAX_PAYLOAD_ROWS = 5000
+_MAX_META_JSON_BYTES = 1024 * 1024
+_MAX_PAYLOAD_JSON_BYTES = 8 * 1024 * 1024
+
+
+def _check_text(name: str, value: Any, max_chars: int, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if not allow_empty and not value.strip():
+        raise ValueError(f"{name} must not be empty")
+    if len(value) > max_chars:
+        raise ValueError(f"{name} is too long (max {max_chars} characters)")
+    return value
+
+
+def _check_json(
+    name: str, value: Any, expected: type, max_bytes: int
+) -> str:
+    if not isinstance(value, expected):
+        raise ValueError(f"{name} has invalid type")
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} is not JSON-serializable: {exc}") from exc
+    if len(text.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{name} exceeds {max_bytes} bytes")
+    return text
+
 
 class ImportJobService:
     def __init__(self, db_path: Path | str) -> None:
@@ -113,6 +147,78 @@ class ImportJobService:
             "errors": _json(str(row["errors_json"] or "[]"), [], list),
         }
 
+    def _validate_create(
+        self,
+        *,
+        job_id: str,
+        filename: str,
+        file_sha256: str,
+        file_path: Path | str | None,
+        created_by: str,
+        sheet_args: dict[str, Any],
+        summary: dict[str, Any],
+        errors: list[str],
+        kind: str,
+        payload_rows: list[dict[str, Any]],
+        target_type: str,
+        target_id: str,
+        base_version: str,
+    ) -> tuple[str, str, str, str]:
+        if kind not in {"import", "edit"}:
+            raise ValueError(f"invalid import job kind: {kind!r}")
+        if target_type not in {"", "specimen", "isolate", "library", "lab"}:
+            raise ValueError(f"invalid target_type: {target_type!r}")
+        _check_text("job_id", job_id, _MAX_ID_CHARS)
+        _check_text("filename", filename, _MAX_NAME_CHARS)
+        _check_text("file_sha256", file_sha256, _MAX_SHA_CHARS, allow_empty=True)
+        _check_text("created_by", created_by, _MAX_ID_CHARS)
+        _check_text("target_type", target_type, 32, allow_empty=True)
+        _check_text("target_id", target_id, _MAX_ID_CHARS, allow_empty=True)
+        _check_text("base_version", base_version, _MAX_VERSION_CHARS, allow_empty=True)
+        path_text = str(file_path) if file_path else ""
+        _check_text("file_path", path_text, _MAX_FILE_PATH_CHARS, allow_empty=True)
+        if kind == "import":
+            if target_type or target_id or base_version or payload_rows:
+                raise ValueError("import job cannot carry a target or edit payload")
+        else:
+            if not target_type or not target_id:
+                raise ValueError("edit proposal requires target_type and target_id")
+            if not payload_rows:
+                raise ValueError("edit proposal requires a payload")
+        if len(payload_rows) > _MAX_PAYLOAD_ROWS:
+            raise ValueError(f"payload has too many rows (max {_MAX_PAYLOAD_ROWS})")
+        if not isinstance(errors, list) or any(
+            not isinstance(item, str) for item in errors
+        ):
+            raise ValueError("errors must be a list of strings")
+        sheet_text = _check_json(
+            "sheet_args", sheet_args, dict, _MAX_META_JSON_BYTES
+        )
+        summary_text = _check_json("summary", summary, dict, _MAX_META_JSON_BYTES)
+        errors_text = _check_json("errors", errors, list, _MAX_META_JSON_BYTES)
+        payload_text = _check_json(
+            "payload", payload_rows, list, _MAX_PAYLOAD_JSON_BYTES
+        )
+        return sheet_text, summary_text, errors_text, payload_text
+
+    @staticmethod
+    def _summary_operation(row: sqlite3.Row) -> str:
+        try:
+            summary = json.loads(str(row["summary_json"] or "{}"))
+        except ValueError:
+            summary = {}
+        operation = (
+            str(summary.get("operation") or "") if isinstance(summary, dict) else ""
+        )
+        if not operation:
+            try:
+                payload = json.loads(str(row["payload_json"] or "[]"))
+            except ValueError:
+                payload = []
+            if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                operation = str(payload[0].get("kind") or "")
+        return operation
+
     def create(
         self,
         *,
@@ -130,10 +236,6 @@ class ImportJobService:
         target_id: str = "",
         base_version: str = "",
     ) -> dict[str, Any]:
-        if kind not in {"import", "edit"}:
-            raise ValueError(f"invalid import job kind: {kind!r}")
-        if target_type not in {"", "specimen", "isolate", "library", "lab"}:
-            raise ValueError(f"invalid target_type: {target_type!r}")
         if payload is None:
             payload_rows: list[dict[str, Any]] = []
         else:
@@ -142,40 +244,76 @@ class ImportJobService:
             ):
                 raise ValueError("payload must be a list of objects")
             payload_rows = payload
-        if kind == "import":
-            if target_type or target_id or base_version or payload_rows:
-                raise ValueError("import job cannot carry a target or edit payload")
-        else:
-            if not target_type or not target_id:
-                raise ValueError("edit proposal requires target_type and target_id")
-            if not payload_rows:
-                raise ValueError("edit proposal requires a payload")
-        now = datetime.now(UTC).isoformat()
-        self._conn.execute(
-            "INSERT INTO import_jobs"
-            " (job_id, filename, file_sha256, file_path, status, created_by,"
-            "  created_at, updated_at, sheet_args, summary_json, errors_json,"
-            "  kind, payload_json, target_type, target_id, base_version)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                job_id,
-                filename,
-                file_sha256,
-                str(file_path) if file_path else "",
-                "pending_review",
-                created_by,
-                now,
-                now,
-                json.dumps(sheet_args, ensure_ascii=False),
-                json.dumps(summary, ensure_ascii=False),
-                json.dumps(errors, ensure_ascii=False),
-                kind,
-                json.dumps(payload_rows, ensure_ascii=False),
-                target_type,
-                target_id,
-                base_version,
-            ),
+        (
+            sheet_text,
+            summary_text,
+            errors_text,
+            payload_text,
+        ) = self._validate_create(
+            job_id=job_id,
+            filename=filename,
+            file_sha256=file_sha256,
+            file_path=file_path,
+            created_by=created_by,
+            sheet_args=sheet_args,
+            summary=summary,
+            errors=errors,
+            kind=kind,
+            payload_rows=payload_rows,
+            target_type=target_type,
+            target_id=target_id,
+            base_version=base_version,
         )
+        now = datetime.now(UTC).isoformat()
+        operation = str(
+            summary.get("operation")
+            or (payload_rows[0].get("kind") if payload_rows else "")
+            or ""
+        )
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if kind == "edit" and operation != "lab_result":
+                pending = self._conn.execute(
+                    "SELECT * FROM import_jobs WHERE target_type = ?"
+                    " AND target_id = ? AND status = 'pending_review'",
+                    (target_type, target_id),
+                ).fetchall()
+                for row in pending:
+                    if self._summary_operation(row) == operation:
+                        raise ValueError(
+                            "a pending proposal already exists for this target: "
+                            + str(row["job_id"])
+                        )
+            self._conn.execute(
+                "INSERT INTO import_jobs"
+                " (job_id, filename, file_sha256, file_path, status, created_by,"
+                "  created_at, updated_at, sheet_args, summary_json, errors_json,"
+                "  kind, payload_json, target_type, target_id, base_version)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    job_id,
+                    filename,
+                    file_sha256,
+                    str(file_path) if file_path else "",
+                    "pending_review",
+                    created_by,
+                    now,
+                    now,
+                    sheet_text,
+                    summary_text,
+                    errors_text,
+                    kind,
+                    payload_text,
+                    target_type,
+                    target_id,
+                    base_version,
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
         job = self.get(job_id)
         if job is None:  # pragma: no cover
             raise RuntimeError("created import job cannot be read back")

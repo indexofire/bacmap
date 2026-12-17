@@ -98,9 +98,28 @@ class TestToolExposure:
         props = schema.get("properties", {})
         assert "params" in props
         assert "$ref" in props["params"]  # SDK 以 $defs/$ref 包装模型参数
-        inner = schema["$defs"]["bio_seq_statsInput"]["properties"]
+        inner = schema["$defs"]["BioSeqStatsInput"]["properties"]
         assert "file" in inner
-        assert "file" in schema["$defs"]["bio_seq_statsInput"].get("required", [])
+        assert "file" in schema["$defs"]["BioSeqStatsInput"].get("required", [])
+        assert schema["$defs"]["BioSeqStatsInput"]["additionalProperties"] is False
+        # enum constraints must survive legacy schema -> pydantic conversion.
+        assert "fasta" in json.dumps(inner["format"]) and "fastq" in json.dumps(
+            inner["format"]
+        )
+        with pytest.raises(Exception, match=r"(?i)literal|enum|format|input"):
+            asyncio.run(
+                server.call_tool(
+                    "bio_seq_stats",
+                    {"params": {"file": "/tmp/not-read.fa", "format": "bogus"}},
+                )
+            )
+        with pytest.raises(Exception, match=r"(?i)extra|unexpected|input"):
+            asyncio.run(
+                server.call_tool(
+                    "bio_seq_stats",
+                    {"params": {"file": "/tmp/not-read.fa", "unexpected": 1}},
+                )
+            )
 
 
 class TestReadToolRoundtrip:
@@ -125,7 +144,10 @@ def _sal_summary() -> dict:
         "sample": "SAM-001",
         "steps": {
             "species": {"verdict": "Salmonella"},
-            "mlst": "FILE\tSCHEME\tST\taroC\ncontigs\tsalmonella_2\t19\t2",
+            "mlst": (
+                "FILE\tSCHEME\tST\taroC\tdnaN\themD\thisD\tpurE\tsucA\tthrA\n"
+                "contigs\tsalmonella_2\t19\t2\t7\t12\t9\t5\t9\t3"
+            ),
             "serotype": {"sistr": "Typhimurium"},
             "amr": {"abricate_card": [{"GENE": "blaCTX-M-15"}]},
             "qc": {"after_filtering": {"total_reads": 1000}},
@@ -524,13 +546,21 @@ class TestTaskControlTools:
     def test_cloud_status_withholds_message(self, engine):
         from bacmap.tasks.spec import TaskState, TaskType
 
-        tid = engine.submit(TaskType.ANALYZE, {"samples": ["S1"]}, "x")
-        engine._update_state(tid, TaskState.FAILED, "snakemake failed on S1 at /home/x")
-        cloud = _call(build_server(engine), "bacmap_task_status", {"task_id": tid})
+        cloud_actor = mcp_server.DEFAULT_PROFILE.actor
+        cloud_tid = engine.submit(TaskType.ANALYZE, {"samples": ["S1"]}, cloud_actor)
+        engine._update_state(cloud_tid, TaskState.FAILED, "snakemake failed on S1 at /home/x")
+        cloud = _call(build_server(engine), "bacmap_task_status", {"task_id": cloud_tid})
         assert cloud["state"] == "failed" and cloud["message"] == ""
         assert cloud["message_withheld"] is True
-        trusted = _call(build_server(engine, TRUSTED), "bacmap_task_status", {"task_id": tid})
+        trusted_tid = engine.submit(TaskType.ANALYZE, {"samples": ["S1"]}, TRUSTED.actor)
+        engine._update_state(trusted_tid, TaskState.FAILED, "snakemake failed on S1 at /home/x")
+        trusted = _call(
+            build_server(engine, TRUSTED), "bacmap_task_status", {"task_id": trusted_tid}
+        )
         assert "S1" in trusted["message"]
+        # 跨客户端读取任务状态必须被拒绝。
+        foreign = _call(build_server(engine), "bacmap_task_status", {"task_id": trusted_tid})
+        assert foreign["code"] == "forbidden"
 
 
 class TestTaskResultTool:
@@ -548,24 +578,25 @@ class TestTaskResultTool:
         yield e
         eng.shutdown_dbos()
 
-    def _finished(self, engine):
+    def _finished(self, engine, actor):
         from bacmap.tasks.spec import TaskType
 
-        tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-001"]}, "x")
+        tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-001"]}, actor)
         deadline = time.time() + 30
         while time.time() < deadline and engine.status(tid).state.value == "running":
             time.sleep(0.2)
         return tid
 
     def test_trusted_gets_per_sample_verdicts(self, engine):
-        tid = self._finished(engine)
+        tid = self._finished(engine, TRUSTED.actor)
         out = _call(build_server(engine, TRUSTED), "bacmap_task_result", {"task_id": tid})
         assert out["run_id"] == "mcp-run-9"
         assert set(out["gates"]) == {"SAM-001"}
         assert "/" not in json.dumps(out["gates"])
 
     def test_cloud_gets_counts_only(self, engine):
-        tid = self._finished(engine)
+        actor = mcp_server.DEFAULT_PROFILE.actor
+        tid = self._finished(engine, actor)
         out = _call(build_server(engine), "bacmap_task_result", {"task_id": tid})
         assert "gates" not in out and sum(out["gate_counts"].values()) == 1
         assert "SAM-001" not in json.dumps(out)
@@ -573,6 +604,11 @@ class TestTaskResultTool:
     def test_unfinished_or_unknown(self, engine):
         out = _call(build_server(engine, TRUSTED), "bacmap_task_result", {"task_id": "nope"})
         assert out["code"] == "not_found"
+
+    def test_foreign_task_result_forbidden(self, engine):
+        tid = self._finished(engine, "cli:someone")
+        out = _call(build_server(engine, TRUSTED), "bacmap_task_result", {"task_id": tid})
+        assert out["code"] == "forbidden"
 
 
 class TestCapabilitiesTool:
@@ -649,7 +685,8 @@ class TestRedactedFailure:
         monkeypatch.setattr(task_engine.DBOS, "start_workflow", lambda wf, p: None)
         engine = eng.DbosTaskEngine(tmp_path)
         try:
-            tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-1"]}, "x")
+            actor = mcp_server.DEFAULT_PROFILE.actor
+            tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-1"]}, actor)
             engine._update_state(
                 tid,
                 TaskState.FAILED,
@@ -659,8 +696,14 @@ class TestRedactedFailure:
             assert out["message"] == "" and out["message_withheld"] is True
             assert out["failure"]["kind"] == "sandbox_unavailable"
             assert "SAM-1" not in json.dumps(out["failure"], ensure_ascii=False)
+            trusted_tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-1"]}, TRUSTED.actor)
+            engine._update_state(
+                trusted_tid,
+                TaskState.FAILED,
+                "snakemake 退出码 1：no apptainer/podman on PATH（sample SAM-1 at /home/x）",
+            )
             trusted = _call(
-                build_server(engine, TRUSTED), "bacmap_task_status", {"task_id": tid}
+                build_server(engine, TRUSTED), "bacmap_task_status", {"task_id": trusted_tid}
             )
             assert "SAM-1" in trusted["message"]
         finally:
@@ -673,7 +716,8 @@ class TestRedactedFailure:
         monkeypatch.setattr(task_engine.DBOS, "start_workflow", lambda wf, p: None)
         engine = eng.DbosTaskEngine(tmp_path)
         try:
-            tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-1"]}, "x")
+            actor = mcp_server.DEFAULT_PROFILE.actor
+            tid = engine.submit(TaskType.ANALYZE, {"samples": ["SAM-1"]}, actor)
             engine._update_state(tid, TaskState.SUCCEEDED)
             out = _call(build_server(engine), "bacmap_task_status", {"task_id": tid})
             assert out["failure"] is None
@@ -753,11 +797,13 @@ class TestConfirmationChannels:
         )
         server = build_server(engine, http_profile)
         plan = self._create(server)
-        out = _call(
-            server, "bacmap_confirm_plan_locally",
-            {"plan_id": plan["plan_id"], "version": 1},
-        )
-        assert out["code"] == "forbidden"
+        # 本地确认工具只在 stdio 注册；HTTP 工具面不应出现该工具。
+        assert "bacmap_confirm_plan_locally" not in _list_tool_names(server)
+        with pytest.raises(Exception, match=r"(?i)unknown tool|not found"):
+            _call(
+                server, "bacmap_confirm_plan_locally",
+                {"plan_id": plan["plan_id"], "version": 1},
+            )
 
     def test_auto_confirm_policy(self, engine, tmp_path: Path):
         (tmp_path / "config.toml").write_text(

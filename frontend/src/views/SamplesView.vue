@@ -9,6 +9,8 @@ import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { SampleRow, SpeciesSummary } from '../types'
 import { displaySpecies } from '../lib/format'
+import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
@@ -17,13 +19,14 @@ const filtersOpen = ref(false)
 const speciesOptions = ref<SpeciesSummary[]>([])
 const loading = ref(true)
 const error = ref('')
-const query = ref(String(route.query.q ?? ''))
-const species = ref(String(route.query.species ?? ''))
-const serotype = ref(String(route.query.serotype ?? ''))
-const st = ref(String(route.query.mlst_st ?? ''))
-const gene = ref(String(route.query.amr_gene ?? ''))
-const offset = ref(0)
-const limit = ref(50)
+const requestGuard = useLatestRequest()
+const query = ref(firstQuery(route.query.q))
+const species = ref(firstQuery(route.query.species))
+const serotype = ref(firstQuery(route.query.serotype))
+const st = ref(firstQuery(route.query.mlst_st))
+const gene = ref(firstQuery(route.query.amr_gene))
+const offset = ref(intQuery(route.query.offset, 0, 0))
+const limit = ref(normalizeLimit(intQuery(route.query.limit, 50, 1)))
 const total = ref(0)
 // 结果集只有一个物种时不再逐行重复物种名（数据全量在浏览器内，可安全判定）
 const activeFilterCount = computed(
@@ -49,6 +52,30 @@ type SortKey =
   | 'n_vfdb'
   | 'n_plasmid'
   | 'analysis_date'
+const SORT_KEYS: SortKey[] = [
+  'sample_id',
+  'species',
+  'genome_size',
+  'contigs',
+  'gc_pct',
+  'st',
+  'serovar',
+  'n_card',
+  'n_vfdb',
+  'n_plasmid',
+  'analysis_date',
+]
+function parseSortKey(value: unknown): SortKey | null {
+  const raw = firstQuery(value)
+  return (SORT_KEYS as string[]).includes(raw) ? (raw as SortKey) : null
+}
+function parseOrder(value: unknown): 'asc' | 'desc' | null {
+  const raw = firstQuery(value)
+  return raw === 'asc' || raw === 'desc' ? raw : null
+}
+function normalizeLimit(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 50
+}
 const SORT_STORAGE = 'bacmap-samples-sort'
 const storedSort = (() => {
   try {
@@ -60,8 +87,12 @@ const storedSort = (() => {
     return null
   }
 })()
-const sort = ref<SortKey>(storedSort?.key ?? 'sample_id')
-const order = ref<'asc' | 'desc'>(storedSort?.order ?? 'asc')
+const initialSortFromRoute = parseSortKey(route.query.sort)
+const sort = ref<SortKey>(initialSortFromRoute ?? storedSort?.key ?? 'sample_id')
+const order = ref<'asc' | 'desc'>(
+  parseOrder(route.query.order) ??
+    (initialSortFromRoute ? 'asc' : storedSort?.order ?? 'asc'),
+)
 
 function rememberSort() {
   try {
@@ -171,69 +202,154 @@ function showCol(key: string): boolean {
   return visibleColumns.value.some((c) => c.key === key)
 }
 
-async function load() {
-  loading.value = true
-  error.value = ''
-  try {
-    const page = await api.samplesPage({
-      offset: offset.value,
-      limit: limit.value,
-      sort: sort.value,
-      order: order.value,
-      q: query.value.trim(),
-      species: species.value,
-      serotype: serotype.value.trim(),
-      mlst_st: st.value.trim(),
-      amr_gene: gene.value.trim(),
-    })
-    rows.value = page.items
-    total.value = page.total
-    indexed.value = page.indexed !== false
-    if (offset.value >= page.total && page.total > 0) {
-      offset.value = 0
-      await load()
-    }
-    syncQuery()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载样本失败'
-  } finally {
-    loading.value = false
-  }
+interface SamplesQueryState {
+  query: string
+  species: string
+  serotype: string
+  st: string
+  gene: string
+  offset: number
+  limit: number
+  sort: SortKey
+  order: 'asc' | 'desc'
 }
 
-function syncQuery() {
-  const next: Record<string, string> = {}
+function buildQueryFromState(): Record<string, string> {
+  const next: Record<string, string> = {
+    sort: sort.value,
+    order: order.value,
+  }
   if (query.value.trim()) next.q = query.value.trim()
   if (species.value) next.species = species.value
   if (serotype.value.trim()) next.serotype = serotype.value.trim()
   if (st.value.trim()) next.mlst_st = st.value.trim()
   if (gene.value.trim()) next.amr_gene = gene.value.trim()
+  if (offset.value > 0) next.offset = String(offset.value)
+  if (limit.value !== 50) next.limit = String(limit.value)
+  return next
+}
+
+function stateFromRoute(): SamplesQueryState {
+  const routeSort = parseSortKey(route.query.sort)
+  return {
+    query: firstQuery(route.query.q),
+    species: firstQuery(route.query.species),
+    serotype: firstQuery(route.query.serotype),
+    st: firstQuery(route.query.mlst_st),
+    gene: firstQuery(route.query.amr_gene),
+    offset: intQuery(route.query.offset, 0, 0),
+    limit: normalizeLimit(intQuery(route.query.limit, 50, 1)),
+    sort: routeSort ?? storedSort?.key ?? 'sample_id',
+    order: parseOrder(route.query.order) ?? (routeSort ? 'asc' : storedSort?.order ?? 'asc'),
+  }
+}
+
+function writeRoute() {
+  const next = buildQueryFromState()
+  const current: Record<string, string> = {}
+  for (const key of Object.keys(next)) {
+    const value = firstQuery(route.query[key], '')
+    if (value !== '') current[key] = value
+  }
+  if (sameStringRecord(next, current)) return
   void router.replace({ query: next })
+}
+
+async function load() {
+  const params = {
+    offset: offset.value,
+    limit: limit.value,
+    sort: sort.value,
+    order: order.value,
+    q: query.value.trim(),
+    species: species.value,
+    serotype: serotype.value.trim(),
+    mlst_st: st.value.trim(),
+    amr_gene: gene.value.trim(),
+  }
+  const token = requestGuard.next()
+  loading.value = true
+  error.value = ''
+  try {
+    const page = await api.samplesPage(params)
+    if (!requestGuard.isCurrent(token)) return
+    rows.value = page.items
+    total.value = page.total
+    indexed.value = page.indexed !== false
+    if (params.offset >= page.total && page.total > 0) {
+      const clamped = Math.max(0, Math.floor((page.total - 1) / params.limit) * params.limit)
+      offset.value = clamped
+      writeRoute()
+      await load()
+      return
+    }
+  } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
+    error.value = err instanceof Error ? err.message : '加载样本失败'
+  } finally {
+    if (requestGuard.isCurrent(token)) loading.value = false
+  }
+}
+
+let applyingRoute = false
+
+function stateMatchesRoute(): boolean {
+  const current = stateFromRoute()
+  return (
+    current.query === query.value &&
+    current.species === species.value &&
+    current.serotype === serotype.value &&
+    current.st === st.value &&
+    current.gene === gene.value &&
+    current.offset === offset.value &&
+    current.limit === limit.value &&
+    current.sort === sort.value &&
+    current.order === order.value
+  )
+}
+
+function applyRoute() {
+  const current = stateFromRoute()
+  applyingRoute = true
+  query.value = current.query
+  species.value = current.species
+  serotype.value = current.serotype
+  st.value = current.st
+  gene.value = current.gene
+  offset.value = current.offset
+  limit.value = current.limit
+  sort.value = current.sort
+  order.value = current.order
+  applyingRoute = false
 }
 
 function scheduleLoad() {
   if (timer) clearTimeout(timer)
   timer = setTimeout(() => {
+    timer = undefined
     offset.value = 0
+    writeRoute()
     void load()
   }, 250)
 }
 
-watch([query, species, serotype, st, gene], scheduleLoad)
 watch(
-  () => route.query.species,
-  (value) => {
-    const next = String(value ?? '')
-    if (next !== species.value) {
-      species.value = next
-      offset.value = 0
-    }
+  [query, species, serotype, st, gene],
+  () => {
+    if (applyingRoute) return
+    scheduleLoad()
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => route.query,
+  () => {
+    if (stateMatchesRoute()) return
+    applyRoute()
+    void load()
   },
 )
-watch([sort, order], () => {
-  offset.value = 0
-  void load()
-})
 
 async function loadSpecies() {
   try {
@@ -246,12 +362,14 @@ async function loadSpecies() {
 
 function changePage(value: number) {
   offset.value = value
+  writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
-  limit.value = value
+  limit.value = normalizeLimit(value)
   offset.value = 0
+  writeRoute()
   void load()
 }
 
@@ -263,6 +381,9 @@ function changeSort(key: SortKey) {
     order.value = 'asc'
   }
   rememberSort()
+  offset.value = 0
+  writeRoute()
+  void load()
 }
 
 function ariaSort(key: SortKey): 'ascending' | 'descending' | 'none' {
@@ -276,11 +397,18 @@ function sortArrow(key: SortKey): string {
 }
 
 function resetFilters() {
+  if (timer) clearTimeout(timer)
+  timer = undefined
+  applyingRoute = true
   query.value = ''
   species.value = ''
   serotype.value = ''
   st.value = ''
   gene.value = ''
+  offset.value = 0
+  applyingRoute = false
+  writeRoute()
+  void load()
 }
 
 function formatBases(value: number | null): string {
@@ -302,6 +430,7 @@ function formatDate(value?: string): string {
 
 onMounted(() => {
   void loadSpecies()
+  writeRoute()
   void load()
 })
 onBeforeUnmount(() => {

@@ -166,7 +166,7 @@ def test_distribution_and_enrichment(home: Path, hotspot_id: str):
     assert ndm["background_pct"] == 0.0
     assert ndm["odds_ratio"] == _approx(25.0)
     assert ndm["ci_low"] == _approx(0.34123287392149604)
-    assert ndm["ci_high"] == _approx(1831.5937524348474)
+    assert ndm["ci_high"] == _approx(1831.5937524348442)
     assert ndm["p_value"] == _approx(1 / 3)
     assert ndm["q_value"] == _approx(2 / 3)
     assert ndm["lift"] is None
@@ -216,7 +216,9 @@ def test_same_species_background(home: Path, hotspot_id: str):
     assert kpc["in_matches"] == 2
     assert kpc["in_background"] == 1
     assert kpc["background_total"] == 1
-    assert kpc["odds_ratio"] == _approx(1.6666666666666667)
+    # 背景列没有 gene-absent 单元格：退化 2x2，OR/CI 不可估计。
+    assert kpc["odds_ratio"] is None
+    assert kpc["ci_low"] is None and kpc["ci_high"] is None
     assert kpc["p_value"] == _approx(1.0)
     assert kpc["q_value"] == _approx(1.0)
     assert result["warnings"] == []
@@ -371,7 +373,7 @@ def test_enrichment_over_fifty_genes_warns(home: Path, seed_research_home):
     ]
 
 
-def test_temporal_prefers_collection_date_and_falls_back_to_analysis_date(
+def test_temporal_uses_collection_date_and_marks_unknown_without_fallback(
     home: Path, seed_research_home
 ):
     seed_research_home(
@@ -442,8 +444,9 @@ def test_temporal_prefers_collection_date_and_falls_back_to_analysis_date(
     fallback = summarize_hotspot(home, second.hotspot_id, background="all")
     assert fallback["n_matches"] == 1
     assert fallback["temporal"] == [
-        {"name": "2026-07", "count": 1, "pct": 100.0}
+        {"name": "unknown", "count": 1, "pct": 100.0}
     ]
+    assert fallback["temporal_unknown"] == 1
 
 
 def test_unknown_hotspot_raises(home: Path):

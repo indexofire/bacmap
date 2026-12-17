@@ -12,6 +12,7 @@ import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import type { AssemblyContigStats, GvixbLink, RunRow, SampleDetail } from '../types'
 import SpeciesName from '../components/SpeciesName.vue'
 import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
+import { findRun } from '../lib/runs'
 
 const MAX_GENE_CHIPS = 24
 
@@ -22,6 +23,7 @@ const taskEvents = useTaskEvents()
 const data = ref<SampleDetail | null>(null)
 const latestRun = ref<RunRow | null>(null)
 const runsLoaded = ref(false)
+const runsError = ref('')
 const loading = ref(true)
 const error = ref('')
 const expandedGeneGroups = ref<Record<string, boolean>>({})
@@ -222,18 +224,26 @@ function toggleGeneGroup(key: string) {
   }
 }
 
+async function loadLatestRun() {
+  runsLoaded.value = false
+  runsError.value = ''
+  try {
+    // 运行记录没有 strain 过滤参数：逐页扫描（按开始时间最新优先）直到命中。
+    latestRun.value = await findRun((run) => runStrainIds(run).includes(id))
+  } catch (err) {
+    latestRun.value = null
+    runsError.value = err instanceof Error ? err.message : '加载关联运行记录失败'
+  } finally {
+    runsLoaded.value = true
+  }
+}
+
 async function load() {
   loading.value = true
   error.value = ''
-  runsLoaded.value = false
   try {
-    const [sample, runs] = await Promise.all([
-      api.getSample(id),
-      api.listRuns(100).catch(() => [] as RunRow[]),
-    ])
+    const [sample] = await Promise.all([api.getSample(id), loadLatestRun()])
     data.value = sample
-    latestRun.value = runs.find((run) => runStrainIds(run).includes(id)) ?? null
-    runsLoaded.value = true
     if (route.query.tab === 'report' && hasAnyReport.value) {
       // 旧深链（?tab=report）继续可用：直接切到内嵌报告页签。
       activeTab.value = 'report'
@@ -381,9 +391,13 @@ onMounted(() => {
                 <dd class="mono">{{ digest.n_virulence ?? digest.n_vfdb }}</dd>
               </div>
               <div class="statuslist__row"><dt>质粒（PlasmidFinder）</dt><dd class="mono">{{ digest.n_plasmid }}</dd></div>
-              <div v-if="runsLoaded" class="statuslist__row">
+              <div v-if="runsLoaded || runsError" class="statuslist__row">
                 <dt>最近运行</dt>
-                <dd v-if="latestRun">
+                <dd v-if="runsError" class="form-error" role="alert">
+                  加载失败：{{ runsError }}
+                  <button class="btn btn--ghost btn--sm" type="button" @click="loadLatestRun">重试</button>
+                </dd>
+                <dd v-else-if="latestRun">
                   <RouterLink
                     class="link-cell"
                     :to="`/runs/${encodeURIComponent(latestRun.run_id)}`"

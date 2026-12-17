@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap.tasks.spec import TaskType
 
@@ -28,6 +28,7 @@ _TIERS = frozenset({"T0", "T1", "T2"})
 _DATA_CLASSES = frozenset({"D0", "D1", "D2", "D3", "D4"})
 _TASK_TYPES = frozenset(t.value for t in TaskType)
 _LOCATIONS = frozenset({"local", "lan", "cloud"})
+_TRUST_LAYERS = frozenset({"L1", "L2", "L3"})
 _SAFE_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _PLACEHOLDER_RE = re.compile(r"^\$\{([A-Z][A-Z0-9_]*)\}$")
 
@@ -40,6 +41,8 @@ class RoleDef(BaseModel):
     策略方法在调用点强制（越权抛 PermissionError/ValueError）。
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     task_types: list[str]
     min_model_tier: str = "T1"
@@ -49,6 +52,15 @@ class RoleDef(BaseModel):
     tools: list[str] = Field(default_factory=list)
     fs_scope: dict[str, list[str]] = Field(default_factory=dict)
     network: bool = False
+
+    @field_validator("trust_layer")
+    @classmethod
+    def _valid_trust_layer(cls, v: str) -> str:
+        if v not in _TRUST_LAYERS:
+            raise ValueError(
+                f"trust_layer must be one of {sorted(_TRUST_LAYERS)}, got {v!r}"
+            )
+        return v
 
     @field_validator("min_model_tier")
     @classmethod
@@ -111,11 +123,23 @@ class RoleDef(BaseModel):
             raise PermissionError(f"role {self.name!r} forbids network access")
 
     def resolve_fs_scope(
-        self, placeholders: Mapping[str, Path | str]
+        self,
+        placeholders: Mapping[str, Path | str],
+        *,
+        mode: str | None = None,
     ) -> dict[str, tuple[Path, ...]]:
-        """Resolve role fs_scope entries (``${GOM_EXPORT}`` etc.) to absolute paths."""
+        """Resolve role fs_scope entries (``${GOM_EXPORT}`` etc.) to absolute paths.
+
+        ``mode`` restricts resolution to one scope (``"read"``/``"write"``) so a
+        missing write placeholder never blocks resolving the read scope (e.g.
+        ``role_allowed_roots`` for curator/literature).
+        """
+        if mode is not None and mode not in {"read", "write"}:
+            raise ValueError(f"invalid fs_scope mode: {mode!r}")
+        modes = [mode] if mode is not None else list(self.fs_scope)
         resolved: dict[str, tuple[Path, ...]] = {}
-        for mode, entries in self.fs_scope.items():
+        for mode_name in modes:
+            entries = self.fs_scope.get(mode_name, [])
             paths: list[Path] = []
             for entry in entries:
                 match = _PLACEHOLDER_RE.fullmatch(entry)
@@ -133,7 +157,7 @@ class RoleDef(BaseModel):
                         f"fs_scope path must be absolute for role {self.name!r}: {entry!r}"
                     )
                 paths.append(candidate.resolve())
-            resolved[mode] = tuple(paths)
+            resolved[mode_name] = tuple(paths)
         return resolved
 
     def ensure_fs_scope_path(
@@ -144,7 +168,7 @@ class RoleDef(BaseModel):
     ) -> Path:
         if mode not in {"read", "write"}:
             raise ValueError(f"invalid fs_scope mode: {mode!r}")
-        roots = self.resolve_fs_scope(placeholders).get(mode, ())
+        roots = self.resolve_fs_scope(placeholders, mode=mode).get(mode, ())
         resolved = Path(path).expanduser().resolve()
         if not any(resolved == root or root in resolved.parents for root in roots):
             raise PermissionError(
@@ -184,15 +208,38 @@ def _split_skill_frontmatter(text: str) -> tuple[dict[str, object], str]:
     return {}, text
 
 
+def _checked_skill_text(role: str) -> str:
+    """Read SKILL.md and enforce frontmatter identity/version consistency."""
+    path = _SKILLS_DIR / role / "SKILL.md"
+    if not path.is_file():
+        raise FileNotFoundError(f"SKILL.md not found for role {role!r}: {path}")
+    text = path.read_text(encoding="utf-8")
+    meta, _body = _split_skill_frontmatter(text)
+    name = meta.get("name")
+    if name != role:
+        raise ValueError(
+            f"SKILL name mismatch: role {role!r}, SKILL.md has {name!r}"
+        )
+    version = meta.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"SKILL.md frontmatter missing version for role {role!r}")
+    metadata = meta.get("metadata")
+    if isinstance(metadata, dict) and "version" in metadata:
+        meta_version = metadata.get("version")
+        if str(meta_version) != version:
+            raise ValueError(
+                f"SKILL metadata.version mismatch for role {role!r}: "
+                f"{meta_version!r} != {version!r}"
+            )
+    return text
+
+
 def skill_markdown(role: str) -> str:
     """SKILL.md 原文（含 frontmatter；agentskills.io 格式，供 MCP skill:// 资源分发）。"""
     _check_role_name(role)
     if role not in list_roles():
         raise FileNotFoundError(f"SKILL.md not found for role {role!r}")
-    path = _SKILLS_DIR / role / "SKILL.md"
-    if not path.is_file():
-        raise FileNotFoundError(f"SKILL.md not found for role {role!r}: {path}")
-    return path.read_text(encoding="utf-8")
+    return _checked_skill_text(role)
 
 
 def load_skill(role: str) -> str:
@@ -217,12 +264,43 @@ def load_role_def(role: str) -> RoleDef:
         raise ValueError(
             f"role manifest name mismatch: requested {role!r}, manifest has {rd.name!r}"
         )
+    # Role manifest and SKILL.md must stay paired and agree on identity/version.
+    _checked_skill_text(role)
     return rd
 
 
 def list_roles() -> list[str]:
-    """skills/ 下已交付说明书全部角色名。"""
-    return sorted(p.parent.name for p in _SKILLS_DIR.glob("*/SKILL.md"))
+    """Role names from the single source of truth (``roles/*.role.yaml``).
+
+    A manifest without ``skills/<role>/SKILL.md`` (or an orphan skill without a
+    manifest) is a catalog inconsistency and fails fast rather than surfacing as
+    a distant runtime error.
+    """
+    manifest_names = sorted(
+        p.name[: -len(".role.yaml")] for p in _ROLES_DIR.glob("*.role.yaml")
+    )
+    skill_names = {p.parent.name for p in _SKILLS_DIR.glob("*/SKILL.md")}
+    missing_skills = sorted(set(manifest_names) - skill_names)
+    missing_roles = sorted(skill_names - set(manifest_names))
+    if missing_skills or missing_roles:
+        parts: list[str] = []
+        if missing_skills:
+            parts.append(f"missing SKILL.md for role(s): {', '.join(missing_skills)}")
+        if missing_roles:
+            parts.append(
+                f"missing role manifest for skill(s): {', '.join(missing_roles)}"
+            )
+        raise ValueError("role catalog inconsistent: " + "; ".join(parts))
+    return manifest_names
+
+
+def validate_role_catalog() -> list[str]:
+    """Load every role manifest + SKILL.md and verify cross-file consistency."""
+    roles = list_roles()
+    for role in roles:
+        load_role_def(role)
+        load_skill(role)
+    return roles
 
 
 def check_tool_allowed(role: str, tool_name: str) -> None:
@@ -239,9 +317,12 @@ def check_network_allowed(role: str, *, requested: bool = True) -> None:
 
 
 def resolve_fs_scope(
-    role: str, placeholders: Mapping[str, Path | str]
+    role: str,
+    placeholders: Mapping[str, Path | str],
+    *,
+    mode: str | None = None,
 ) -> dict[str, tuple[Path, ...]]:
-    return load_role_def(role).resolve_fs_scope(placeholders)
+    return load_role_def(role).resolve_fs_scope(placeholders, mode=mode)
 
 
 def build_system_prompt(role: str, *, audience: str = "internal") -> str:

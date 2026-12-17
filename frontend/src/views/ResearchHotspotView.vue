@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import LongId from '../components/LongId.vue'
@@ -40,6 +41,47 @@ const matchOffset = ref(0)
 const matchLimit = ref(50)
 const matchesLoading = ref(false)
 const matchesError = ref('')
+const confirmState = ref<{
+  title: string
+  message: string
+  confirmLabel: string
+  danger: boolean
+  run: () => Promise<void>
+} | null>(null)
+const confirmBusy = ref(false)
+const confirmError = ref('')
+
+function askConfirm(
+  title: string,
+  message: string,
+  confirmLabel: string,
+  run: () => Promise<void>,
+  danger = true,
+) {
+  confirmError.value = ''
+  confirmState.value = { title, message, confirmLabel, danger, run }
+}
+
+function cancelConfirm() {
+  if (confirmBusy.value) return
+  confirmState.value = null
+  confirmError.value = ''
+}
+
+async function runConfirm() {
+  const state = confirmState.value
+  if (!state || confirmBusy.value) return
+  confirmBusy.value = true
+  confirmError.value = ''
+  try {
+    await state.run()
+    confirmState.value = null
+  } catch (err) {
+    confirmError.value = err instanceof Error ? err.message : '操作失败'
+  } finally {
+    confirmBusy.value = false
+  }
+}
 
 const queryerForm = ref({
   name: '',
@@ -132,11 +174,14 @@ async function load() {
   try {
     detail.value = await api.getResearchHotspot(hotspotId)
   } catch (err) {
+    detail.value = null
     error.value = err instanceof Error ? err.message : '加载研究热点失败'
-  } finally {
     loading.value = false
+    // 详情 404/失败时不请求依赖详情存在的接口，避免继续渲染空热点页。
+    return
   }
-  await Promise.all([loadMatches(), loadMining(), loadReports()])
+  loading.value = false
+  await Promise.allSettled([loadMatches(), loadMining(), loadReports()])
 }
 
 async function previewQuery() {
@@ -217,17 +262,22 @@ async function toggleQueryer(queryer: ResearchQueryer) {
   }
 }
 
-async function deleteQueryer(queryer: ResearchQueryer) {
-  if (!window.confirm(`删除查询器「${queryer.name || queryer.queryer_id}」及其命中记录？`)) return
-  busy.value = true
-  try {
-    await api.deleteResearchQueryer(queryer.queryer_id)
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '删除查询器失败'
-  } finally {
-    busy.value = false
-  }
+function deleteQueryer(queryer: ResearchQueryer) {
+  if (!canManage.value) return
+  askConfirm(
+    '删除查询器？',
+    `删除查询器「${queryer.name || queryer.queryer_id}」及其命中记录？该操作不可撤销。`,
+    '删除查询器',
+    async () => {
+      busy.value = true
+      try {
+        await api.deleteResearchQueryer(queryer.queryer_id)
+        await load()
+      } finally {
+        busy.value = false
+      }
+    },
+  )
 }
 
 async function scanHotspot() {
@@ -257,35 +307,46 @@ async function markSeen() {
   }
 }
 
-async function dismiss(match: ResearchHotspotMatch) {
-  busy.value = true
-  try {
-    await api.dismissResearchMatch(match.match_id)
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '忽略命中失败'
-  } finally {
-    busy.value = false
-  }
+function dismiss(match: ResearchHotspotMatch) {
+  if (!canManage.value) return
+  askConfirm(
+    '忽略该命中？',
+    `忽略命中 ${match.subject_id} 后，该条匹配会从默认列表隐藏（全局生效）。`,
+    '忽略命中',
+    async () => {
+      busy.value = true
+      try {
+        await api.dismissResearchMatch(match.match_id)
+        await load()
+      } finally {
+        busy.value = false
+      }
+    },
+  )
 }
 
-async function promote() {
-  if (!window.confirm('把当前命中集提升为 Study + Cohort？')) return
-  busy.value = true
-  error.value = ''
-  try {
-    const result = await api.promoteResearchHotspot(hotspotId, {})
-    toast.ok(
-      result.plan
-        ? `已创建 Study、Cohort 与计划草案（${result.members} 个成员）`
-        : `已创建 Study 与 Cohort（${result.members} 个成员）`,
-    )
-    await router.push(`/research/studies/${result.study.study_id}`)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '提升为 Study 失败'
-  } finally {
-    busy.value = false
-  }
+function promote() {
+  if (!canMine.value) return
+  askConfirm(
+    '提升为 Study + Cohort？',
+    '会把当前命中集创建为新的 Study 与 Cohort（如适用还会生成计划草案）。',
+    '提升为 Study',
+    async () => {
+      busy.value = true
+      try {
+        const result = await api.promoteResearchHotspot(hotspotId, {})
+        toast.ok(
+          result.plan
+            ? `已创建 Study、Cohort 与计划草案（${result.members} 个成员）`
+            : `已创建 Study 与 Cohort（${result.members} 个成员）`,
+        )
+        await router.push(`/research/studies/${result.study.study_id}`)
+      } finally {
+        busy.value = false
+      }
+    },
+    false,
+  )
 }
 
 function summaryOf(match: ResearchHotspotMatch): Record<string, unknown> {
@@ -450,11 +511,11 @@ onMounted(() => void load())
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" /> 刷新
         </button>
-        <button class="btn btn--ghost" type="button" :disabled="busy" @click="markSeen">
+        <button v-if="detail" class="btn btn--ghost" type="button" :disabled="busy" @click="markSeen">
           <Icon name="check" /> 全部已读
         </button>
         <button
-          v-if="canMine"
+          v-if="detail && canMine"
           class="btn btn--ghost"
           type="button"
           :disabled="busy"
@@ -463,7 +524,7 @@ onMounted(() => void load())
           <Icon name="search" /> 重新扫描
         </button>
         <button
-          v-if="canMine"
+          v-if="detail && canMine"
           class="btn btn--ghost"
           type="button"
           @click="openClaim"
@@ -471,7 +532,7 @@ onMounted(() => void load())
           <Icon name="file-text" /> 创建 Claim 草案
         </button>
         <button
-          v-if="canMine"
+          v-if="detail && canMine"
           class="btn btn--ghost"
           type="button"
           :disabled="reportBusy"
@@ -491,7 +552,7 @@ onMounted(() => void load())
           <Icon name="download" /> 下载报告
         </a>
         <button
-          v-if="canMine"
+          v-if="detail && canMine"
           class="btn btn--primary"
           type="button"
           :disabled="busy || !(hotspot?.match_count ?? matchTotal)"
@@ -507,7 +568,7 @@ onMounted(() => void load())
 
     <div v-if="loading" class="card"><div class="card__body"><div class="skeleton" style="height: 240px" /></div></div>
 
-    <template v-else>
+    <template v-else-if="detail && hotspot">
       <section class="card" style="margin-bottom: 16px">
         <div class="card__body">
           <h2 class="card__title">查询器</h2>
@@ -864,7 +925,7 @@ onMounted(() => void load())
                   <th>摘要</th>
                   <th>命中时间</th>
                   <th>状态</th>
-                  <th>操作</th>
+                  <th v-if="canManage">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -888,7 +949,7 @@ onMounted(() => void load())
                     <span v-if="match.seen_at" class="muted">已读</span>
                     <span v-else class="nav-link__count nav-link__count--alert">新</span>
                   </td>
-                  <td data-label="操作">
+                  <td v-if="canManage" data-label="操作">
                     <button class="btn btn--ghost btn--sm" type="button" :disabled="busy" @click="dismiss(match)">
                       忽略
                     </button>
@@ -914,6 +975,27 @@ onMounted(() => void load())
         />
       </section>
     </template>
+    <div v-else class="card card--pad">
+      <EmptyState
+        title="无法加载研究热点"
+        :hint="error || '热点不存在或无权访问。'"
+        icon="alert-circle"
+      >
+        <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+      </EmptyState>
+    </div>
+
+    <ConfirmDialog
+      :open="!!confirmState"
+      :title="confirmState?.title || ''"
+      :message="confirmState?.message || ''"
+      :confirm-label="confirmState?.confirmLabel || '确定'"
+      :danger="confirmState?.danger ?? true"
+      :busy="confirmBusy"
+      :detail="confirmError"
+      @confirm="runConfirm"
+      @cancel="cancelConfirm"
+    />
   </div>
 </template>
 

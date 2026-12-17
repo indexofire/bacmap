@@ -38,7 +38,10 @@ def _sal_summary() -> dict:
         "sample": "SAM-001",
         "steps": {
             "species": {"verdict": "Salmonella"},
-            "mlst": "FILE\tSCHEME\tST\taroC\ncontigs\tsalmonella_2\t19\t2",
+            "mlst": (
+                "FILE\tSCHEME\tST\taroC\tdnaN\themD\thisD\tpurE\tsucA\tthrA\n"
+                "contigs\tsalmonella_2\t19\t2\t7\t12\t9\t5\t9\t3"
+            ),
             "serotype": {"sistr": "Typhimurium"},
             "amr": {"abricate_card": [{"GENE": "blaCTX-M-15"}]},
             "dec": {},

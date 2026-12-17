@@ -19,6 +19,7 @@ _REGISTRY = load_registry()
 # MG1655 — same species taxonomically; groups come from pathogens.yaml)
 # ──────────────────────────────────────────────────────────────
 _SPECIES_GROUPS = get_workflow_tables().snp_groups
+_SNP_RECOMB_GROUPS = set(get_workflow_tables().recombination_groups)
 
 # Derive per-group sample lists (≥2 samples required for joint calling)。
 # samples.tsv 的 species 值可为码/标签/显示名（registry 归一）。
@@ -125,6 +126,7 @@ rule snp_matrix:
     params:
         script = str(PROJECT_ROOT / "workflows/bacmap/scripts/generate_snp_matrix.py"),
         python = sys.executable
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.fasta:q}) && "
         "{params.python:q} {params.script:q} {input.vcfgz:q} {output.fasta:q}"
@@ -143,13 +145,14 @@ rule phylo_tree:
         group_outdir = str(WORKDIR) + "/snp/{group}",
         pixi = _PIXI,
         prefix = "core_{group}",
+        seed = int(config.get("iqtree_seed", 42)),
         boot_flags = lambda wc: "-bb 1000 -alrt 1000" if len(_GROUP_SAMPLES.get(wc.group, [])) >= 4 else ""
     threads: _thread_cap(config["threads"])
     resources: mem_mb=_mem_mb("iqtree_mb")
     shell:
         "export PATH={params.pixi:q}:$PATH && "
         "cd {params.group_outdir:q} && "
-        "iqtree -s core_snps.fasta -m GTR -seed {config[iqtree_seed]} {params.boot_flags} "
+        "iqtree -s core_snps.fasta -m GTR -seed {params.seed:q} {params.boot_flags} "
         "-nt {threads} -pre {params.prefix:q} && "
         "cp {params.prefix:q}.treefile {output.tree:q} && "
         "cp {params.prefix:q}.iqtree {output.report:q}"
@@ -161,9 +164,15 @@ rule phylo_tree:
 rule snp_summary:
     input:
         tree = str(WORKDIR) + "/snp/{group}/core.treefile",
-        fasta = str(WORKDIR) + "/snp/{group}/core_snps.fasta"
+        fasta = str(WORKDIR) + "/snp/{group}/core_snps.fasta",
+        recombination = lambda wc: (
+            str(WORKDIR) + f"/snp/{wc.group}/recombination.json"
+            if wc.group in _SNP_RECOMB_GROUPS
+            else []
+        ),
     output:
         summary = str(WORKDIR) + "/snp/{group}/snp_summary.json"
+    resources: mem_mb=_mem_mb("default_mb")
     params:
         script = str(PROJECT_ROOT / "workflows/bacmap/scripts/generate_snp_summary.py"),
         python = sys.executable,

@@ -160,7 +160,7 @@ class TestSandboxScope:
     def test_mounts_require_allowlist(self, tmp_path: Path):
         with pytest.raises(ValueError, match="allowed_readonly_roots"):
             SandboxSpec(
-                image="i",
+                image="docker://alpine:3",
                 command=["x"],
                 workspace=self._ws(tmp_path),
                 readonly_mounts={"/etc/passwd": "/x"},
@@ -169,7 +169,7 @@ class TestSandboxScope:
     def test_mount_outside_allowlist_rejected(self, tmp_path: Path):
         with pytest.raises(ValueError, match="越权"):
             SandboxSpec(
-                image="i",
+                image="docker://alpine:3",
                 command=["x"],
                 workspace=self._ws(tmp_path),
                 readonly_mounts={"/etc/passwd": "/x"},
@@ -180,7 +180,7 @@ class TestSandboxScope:
         allowed = tmp_path / "allowed"
         allowed.mkdir()
         spec = SandboxSpec(
-            image="i",
+            image="docker://alpine:3",
             command=["x"],
             workspace=self._ws(tmp_path),
             readonly_mounts={str(allowed): "/data"},

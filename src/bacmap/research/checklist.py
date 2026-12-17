@@ -11,7 +11,7 @@ from bacmap.research.models import (
     ChecklistReview,
     ChecklistReviewStatus,
 )
-from bacmap.research.store import ResearchObjectStore
+from bacmap.research.store import ResearchObjectStore, research_transaction
 
 
 def _apply(
@@ -82,13 +82,14 @@ class ChecklistService:
             note=note,
             updated_at=datetime.now(UTC).isoformat(),
         )
-        with ResearchObjectStore(self.home) as store:
-            saved = store.save_checklist_review(review)
-            store.ensure_edge(
-                "checklist", study_id, "CHECKLIST_OF", "study", study_id,
-                f"checklist status={saved.status.value}", actor,
-            )
-            return saved
+        with research_transaction(self.home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(self.home, conn=conn) as store:
+                saved = store.save_checklist_review(review)
+                store.ensure_edge(
+                    "checklist", study_id, "CHECKLIST_OF", "study", study_id,
+                    f"checklist status={saved.status.value}", actor,
+                )
+                return saved
 
     def sign(
         self,
@@ -117,13 +118,14 @@ class ChecklistService:
             note=note,
             updated_at=now,
         )
-        with ResearchObjectStore(self.home) as store:
-            saved = store.save_checklist_review(review)
-            store.ensure_edge(
-                "checklist", study_id, "CHECKLIST_OF", "study", study_id,
-                f"checklist status={saved.status.value}", actor,
-            )
-            return saved
+        with research_transaction(self.home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(self.home, conn=conn) as store:
+                saved = store.save_checklist_review(review)
+                store.ensure_edge(
+                    "checklist", study_id, "CHECKLIST_OF", "study", study_id,
+                    f"checklist status={saved.status.value}", actor,
+                )
+                return saved
 
     def reset(self, study_id: str, *, actor: str = "web") -> None:
         with ResearchObjectStore(self.home) as store:

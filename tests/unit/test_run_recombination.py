@@ -70,7 +70,7 @@ class TestRunRecombination:
         )
         out = tmp_path / "recombination.json"
         assert (
-            mod.run(tmp_path / "a.fasta", out, tmp_path / "wd", threads=1, seed=1, timeout=60) == 0
+            mod.run(tmp_path / "a.fasta", out, tmp_path / "wd", threads=1, seed=1, timeout=60) != 0
         )
         data = json.loads(out.read_text())
         assert data["status"] == "failed"
@@ -88,6 +88,6 @@ class TestRunRecombination:
         monkeypatch.setattr(mod.subprocess, "run", boom)
         out = tmp_path / "recombination.json"
         assert (
-            mod.run(tmp_path / "a.fasta", out, tmp_path / "wd", threads=1, seed=1, timeout=1) == 0
+            mod.run(tmp_path / "a.fasta", out, tmp_path / "wd", threads=1, seed=1, timeout=1) != 0
         )
         assert json.loads(out.read_text())["status"] == "failed"

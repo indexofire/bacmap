@@ -12,11 +12,12 @@ from typing import Any
 
 from bacmap.agent import harnesses, roledef
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
 def _emit(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
 def run_list(args: argparse.Namespace) -> None:
@@ -25,7 +26,7 @@ def run_list(args: argparse.Namespace) -> None:
         _emit([h.model_dump(mode="json") for h in items])
         return
     for h in items:
-        print(f"{h.name:<10} {h.display_name:<24} {h.config_format:<5} {h.notes}")
+        safe_print(f"{h.name:<10} {h.display_name:<24} {h.config_format:<5} {h.notes}")
 
 
 def run_export(args: argparse.Namespace) -> None:
@@ -33,10 +34,10 @@ def run_export(args: argparse.Namespace) -> None:
     if args.format == "skill":
         if not args.role:
             raise SystemExit("--format skill requires --role")
-        print(harnesses.export_skill(args.role), end="")
+        safe_print(harnesses.export_skill(args.role), end="")
         return
     if args.format == "mcp-config":
-        print(harnesses.mcp_config_example(spec), end="")
+        safe_print(harnesses.mcp_config_example(spec), end="")
         return
     text = harnesses.instructions_markdown(spec, inline_roles=args.inline_role or None)
     if args.json:
@@ -48,7 +49,7 @@ def run_export(args: argparse.Namespace) -> None:
             }
         )
         return
-    print(text, end="")
+    safe_print(text, end="")
 
 
 def run_install(args: argparse.Namespace) -> None:
@@ -69,28 +70,30 @@ def run_install(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result.model_dump(mode="json", by_alias=True))
         return
-    print(
+    safe_print(
         T(
             f"installed {result.harness} guidance → {result.instructions}",
             f"已安装 {result.harness} 指导文件 → {result.instructions}",
         )
     )
-    print(f"  manifest: {result.manifest}")
+    safe_print(f"  manifest: {result.manifest}")
     for path in result.skills:
-        print(f"  skill: {path}")
+        safe_print(f"  skill: {path}")
 
 
 def run_doctor(args: argparse.Namespace) -> None:
     result = harnesses.doctor(args.target)
     if args.json:
         _emit(result.model_dump(mode="json", by_alias=True))
-        return
-    state = "ok" if result.ok else "FAILED"
-    print(f"agent adapter: {state}  ({result.base})")
-    for warning in result.warnings:
-        print(f"  warning: {warning}")
-    for error in result.errors:
-        print(f"  error: {error}")
+    else:
+        state = "ok" if result.ok else "FAILED"
+        safe_print(f"agent adapter: {state}  ({result.base})")
+        for warning in result.warnings:
+            safe_print(f"  warning: {warning}")
+        for error in result.errors:
+            safe_print(f"  error: {error}")
+    if not result.ok:
+        raise SystemExit(1)
 
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:

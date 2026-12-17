@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import CopyButton from '../components/CopyButton.vue'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -11,6 +12,8 @@ import { fmtDuration, fmtTime, jsonText, runDuration, shortId, stepLabel, submit
 import { failureReason } from '../lib/tasks'
 import { usePolling } from '../composables/usePolling'
 import { useTaskEvents } from '../composables/useTaskEvents'
+import { useEventFeed } from '../composables/useEventFeed'
+import { findRun } from '../lib/runs'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
@@ -23,7 +26,14 @@ const { hasPermission } = useAuth()
 const id = String(route.params.id)
 
 const task = ref<TaskRow | null>(null)
-const events = ref<TaskEvent[]>([])
+const {
+  visibleEvents,
+  total: eventTotal,
+  hasMoreOlder,
+  loadOlder,
+  refresh: refreshEvents,
+} = useEventFeed({ taskId: id, displayLimit: 200 })
+const eventError = ref('')
 const run = ref<RunRow | null>(null)
 const loading = ref(true)
 const error = ref('')
@@ -34,6 +44,7 @@ const signature = ref('')
 const comment = ref('')
 const submitting = ref(false)
 const actionError = ref('')
+const pendingConfirm = ref<'' | 'approval-reject' | 'task-cancel'>('')
 
 const canApprove = computed(() => hasPermission('task.approve'))
 const terminal = ['succeeded', 'failed', 'cancelled']
@@ -303,8 +314,8 @@ const submitterActor = computed(() => {
 
 async function loadRun(taskId: string) {
   try {
-    const runs = await api.listRuns(100)
-    run.value = runs.find((row) => row.task_id === taskId) ?? null
+    // 运行记录接口没有 task_id 过滤：逐页扫描至匹配（最新优先）而不是只看最近 100 条。
+    run.value = await findRun((row) => row.task_id === taskId)
   } catch {
     run.value = null
   }
@@ -313,14 +324,21 @@ async function loadRun(taskId: string) {
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [taskData, eventData] = await Promise.all([
+    const [taskResult, eventResult] = await Promise.allSettled([
       api.getTask(id),
-      api.listEvents({ task_id: id, limit: 100 }),
+      refreshEvents(),
     ])
+    if (taskResult.status === 'rejected') throw taskResult.reason
+    const taskData = taskResult.value
     task.value = taskData
-    events.value = eventData.events.slice().reverse()
-    // 步级结果事件喂入共享 store：轮询间隙到达的步骤即时点亮渐进面板。
-    taskEvents.ingest(eventData.events)
+    if (eventResult.status === 'fulfilled') {
+      // 步级结果事件喂入共享 store：轮询间隙到达的步骤即时点亮渐进面板。
+      taskEvents.ingest(eventResult.value)
+      eventError.value = ''
+    } else {
+      eventError.value =
+        eventResult.reason instanceof Error ? eventResult.reason.message : '加载事件失败'
+    }
     if (terminal.includes(taskData.state)) {
       await loadRun(taskData.task_id)
     } else {
@@ -336,24 +354,17 @@ async function load(silent = false) {
 
 usePolling(() => load(true), 2000, () => active.value)
 
-async function approve() {
-  if (!task.value) return
-  if (!canApprove.value) {
-    actionError.value = '当前账号无权审批该任务'
-    return
-  }
-  if (!approver.value.trim() || !signature.value.trim()) {
-    actionError.value = '审批人和签名不能为空'
-    return
-  }
+function validateApproval(): string {
+  if (!task.value) return '任务尚未加载'
+  if (!canApprove.value) return '当前账号无权审批该任务'
+  if (!approver.value.trim() || !signature.value.trim()) return '审批人和签名不能为空'
+  if (!decision.value) return '请选择审批决定'
+  return ''
+}
+
+async function submitApproval() {
   const choice = decision.value
-  if (!choice) {
-    actionError.value = '请选择审批决定'
-    return
-  }
-  if (choice === 'reject' && !window.confirm('拒绝会终止该任务，结果不会发布。确定拒绝？')) {
-    return
-  }
+  if (!task.value || !choice) return
   submitting.value = true
   actionError.value = ''
   try {
@@ -364,24 +375,46 @@ async function approve() {
       comment: comment.value.trim() || undefined,
     })
     toast.ok(choice === 'approve' ? '审批通过，任务继续执行' : '已拒绝该任务')
+    pendingConfirm.value = ''
     await load(true)
   } catch (err) {
+    pendingConfirm.value = ''
     actionError.value = err instanceof Error ? err.message : '审批失败'
   } finally {
     submitting.value = false
   }
 }
 
-async function cancelTask() {
+function approve() {
+  const problem = validateApproval()
+  if (problem) {
+    actionError.value = problem
+    return
+  }
+  if (decision.value === 'reject') {
+    actionError.value = ''
+    pendingConfirm.value = 'approval-reject'
+    return
+  }
+  void submitApproval()
+}
+
+function cancelTask() {
   if (!task.value) return
-  if (!window.confirm('取消后任务会停止，且不能恢复。确定取消？')) return
+  pendingConfirm.value = 'task-cancel'
+}
+
+async function confirmCancelTask() {
+  if (!task.value) return
   submitting.value = true
   actionError.value = ''
   try {
     task.value = await api.cancelTask(id)
     toast.ok('任务已取消')
+    pendingConfirm.value = ''
     await load(true)
   } catch (err) {
+    pendingConfirm.value = ''
     actionError.value = err instanceof Error ? err.message : '取消失败'
   } finally {
     submitting.value = false
@@ -685,11 +718,16 @@ onMounted(() => {
           <section class="card">
             <div class="card__head">
               <h2 class="card__title">事件时间线</h2>
-              <span class="card__hint">{{ events.length }} 条</span>
+              <span class="card__hint">{{ eventTotal }} 条</span>
             </div>
-            <div v-if="events.length" class="timeline">
+            <p v-if="eventError" class="form-error" style="margin: 0 16px 12px">{{ eventError }}</p>
+            <p v-if="hasMoreOlder" class="card__hint" style="margin: 0 16px 8px">
+              仅显示最近 {{ visibleEvents.length }} 条（共 {{ eventTotal }} 条，按最新排序）
+              <button class="link-btn" type="button" @click="loadOlder">加载更早</button>
+            </p>
+            <div v-if="visibleEvents.length" class="timeline">
               <div
-                v-for="event in events"
+                v-for="event in visibleEvents"
                 :key="event.seq"
                 class="timeline__item"
                 :class="eventTone(event.type, event.payload) && `timeline__item--${eventTone(event.type, event.payload)}`"
@@ -842,5 +880,26 @@ onMounted(() => {
         </div>
       </div>
     </template>
+
+    <ConfirmDialog
+      :open="pendingConfirm === 'approval-reject'"
+      title="确认拒绝该审批？"
+      message="拒绝会终止该任务，结果不会发布。"
+      confirm-label="确认拒绝"
+      danger
+      :busy="submitting"
+      @confirm="submitApproval"
+      @cancel="pendingConfirm = ''"
+    />
+    <ConfirmDialog
+      :open="pendingConfirm === 'task-cancel'"
+      title="确认取消任务？"
+      message="取消后任务会停止，且不能恢复。"
+      confirm-label="确认取消"
+      danger
+      :busy="submitting"
+      @confirm="confirmCancelTask"
+      @cancel="pendingConfirm = ''"
+    />
   </div>
 </template>

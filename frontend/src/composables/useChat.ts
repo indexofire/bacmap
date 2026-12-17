@@ -19,9 +19,13 @@ import type {
 const config = ref<ChatCapabilities | null>(null)
 const drawerOpen = ref(localStorage.getItem('bacmap-chat-drawer') === '1')
 const sessions = ref<ChatSession[]>([])
+const sessionsLoading = ref(false)
+const sessionsHasMore = ref(false)
+const SESSION_PAGE_SIZE = 50
 const activeSessionId = ref('')
 const messages = ref<ChatMessage[]>([])
 const streaming = ref(false)
+const sessionCreating = ref(false)
 const queueWaiting = ref(false)
 const runtimeMeta = ref<{
   endpoint?: string
@@ -35,6 +39,10 @@ const loadingSession = ref(false)
 
 let initialized = false
 let controller: AbortController | null = null
+/** Bumped on every user-initiated session switch/new so late responses are ignored. */
+let sessionGeneration = 0
+let ensureSessionPromise: Promise<string | null> | null = null
+let sessionsRequestGeneration = 0
 
 function persistDrawer() {
   localStorage.setItem('bacmap-chat-drawer', drawerOpen.value ? '1' : '0')
@@ -109,35 +117,85 @@ async function init(cap?: ChatCapabilities) {
 
 async function refreshSessions() {
   if (!config.value?.enabled) return
+  const token = ++sessionsRequestGeneration
+  sessionsLoading.value = true
   try {
-    const body = await api.listChatSessions()
+    const body = await api.listChatSessions(SESSION_PAGE_SIZE, 0)
+    if (token !== sessionsRequestGeneration) return
     sessions.value = body.items
+    sessionsHasMore.value = body.items.length >= SESSION_PAGE_SIZE
   } catch {
     // 会话列表失败不打断控制台。
+  } finally {
+    if (token === sessionsRequestGeneration) sessionsLoading.value = false
   }
 }
 
-async function selectSession(id: string) {
-  if (!id || loadingSession.value) return
+async function loadMoreSessions() {
+  if (!config.value?.enabled || sessionsLoading.value || !sessionsHasMore.value) return
+  const token = ++sessionsRequestGeneration
+  sessionsLoading.value = true
+  try {
+    const offset = sessions.value.length
+    const body = await api.listChatSessions(SESSION_PAGE_SIZE, offset)
+    if (token !== sessionsRequestGeneration) return
+    const known = new Set(sessions.value.map((item) => item.session_id))
+    sessions.value = [
+      ...sessions.value,
+      ...body.items.filter((item) => !known.has(item.session_id)),
+    ]
+    sessionsHasMore.value = body.items.length >= SESSION_PAGE_SIZE
+  } catch (exc) {
+    if (token === sessionsRequestGeneration) {
+      error.value = exc instanceof Error ? exc.message : '加载更多会话失败'
+    }
+  } finally {
+    if (token === sessionsRequestGeneration) sessionsLoading.value = false
+  }
+}
+
+async function selectSession(id: string): Promise<boolean> {
+  if (!id) return false
+  if (streaming.value) {
+    error.value = '回复仍在生成，请先停止或等待完成后再切换会话。'
+    return false
+  }
+  const generation = ++sessionGeneration
+  ensureSessionPromise = null
   activeSessionId.value = id
-  loadingSession.value = true
+  messages.value = []
   error.value = ''
+  loadingSession.value = true
   try {
     const body = await api.getChatSession(id)
+    if (generation !== sessionGeneration || activeSessionId.value !== id) return false
     messages.value = body.messages
     if (body.session.backend_id) selectedBackendId.value = body.session.backend_id
+    return true
   } catch (exc) {
+    if (generation !== sessionGeneration || activeSessionId.value !== id) return false
     error.value = exc instanceof Error ? exc.message : String(exc)
     messages.value = []
+    activeSessionId.value = ''
+    return false
   } finally {
-    loadingSession.value = false
+    if (generation === sessionGeneration) loadingSession.value = false
   }
 }
 
-function newSession() {
+function newSession(): boolean {
+  if (streaming.value) {
+    error.value = '回复仍在生成，请先停止或等待完成后再新建对话。'
+    return false
+  }
+  sessionGeneration += 1
+  ensureSessionPromise = null
   activeSessionId.value = ''
   messages.value = []
   error.value = ''
+  loadingSession.value = false
+  queueWaiting.value = false
+  return true
 }
 
 async function renameSession(id: string, title: string) {
@@ -151,6 +209,10 @@ async function renameSession(id: string, title: string) {
 }
 
 async function removeSession(id: string) {
+  if (streaming.value && activeSessionId.value === id) {
+    error.value = '回复仍在生成，请先停止后再删除该会话。'
+    return
+  }
   try {
     await api.deleteChatSession(id)
     sessions.value = sessions.value.filter((s) => s.session_id !== id)
@@ -162,18 +224,23 @@ async function removeSession(id: string) {
 
 async function setBackend(id: string) {
   selectedBackendId.value = id
-  if (!activeSessionId.value) return
+  const sessionId = activeSessionId.value
+  if (!sessionId) return
   try {
-    await api.updateChatSession(activeSessionId.value, { backend_id: id })
+    await api.updateChatSession(sessionId, { backend_id: id })
   } catch {
     // 后端偏好写失败不影响对话。
   }
 }
 
-function localMessage(role: ChatMessage['role'], content: string): ChatMessage {
+function localMessage(
+  role: ChatMessage['role'],
+  content: string,
+  sessionId: string,
+): ChatMessage {
   return {
     message_id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    session_id: activeSessionId.value,
+    session_id: sessionId,
     role,
     content,
     thinking: '',
@@ -288,73 +355,104 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
 
 async function ensureSession(): Promise<string | null> {
   if (activeSessionId.value) return activeSessionId.value
-  try {
-    const session = await api.createChatSession({ backend_id: selectedBackendId.value })
-    activeSessionId.value = session.session_id
-    await refreshSessions()
-    return session.session_id
-  } catch (exc) {
-    error.value = exc instanceof Error ? exc.message : String(exc)
-    return null
-  }
+  if (ensureSessionPromise) return ensureSessionPromise
+  const generation = sessionGeneration
+  sessionCreating.value = true
+  ensureSessionPromise = (async () => {
+    try {
+      const session = await api.createChatSession({ backend_id: selectedBackendId.value })
+      if (generation === sessionGeneration) {
+        activeSessionId.value = session.session_id
+      }
+      await refreshSessions()
+      if (generation !== sessionGeneration) return null
+      return session.session_id
+    } catch (exc) {
+      error.value = exc instanceof Error ? exc.message : String(exc)
+      return null
+    } finally {
+      sessionCreating.value = false
+      ensureSessionPromise = null
+    }
+  })()
+  return ensureSessionPromise
 }
 
+/**
+ * Send one chat message. Returns `true` once the local message/draft was
+ * committed (even if the stream later errors), `false` when nothing could be
+ * started so the composer can restore the user's draft/attachments.
+ */
 async function sendMessage(
   text: string,
   pageContext: ChatPageContext | null,
   attachments: ChatAttachmentUpload[] = [],
-) {
+): Promise<boolean> {
   const content = text.trim()
-  if ((!content && !attachments.length) || streaming.value) return
-  error.value = ''
-  const sessionId = await ensureSession()
-  if (!sessionId) return
-  const names = attachments.map((item) => item.filename).join('、')
-  const display = content || `请分析附件：${names}`
-  messages.value.push(
-    localMessage('user', names ? `${display}\n\n附件：${names}` : display),
-  )
-  const draft = localMessage('assistant', '')
-  draft.streaming = true
-  draft.backend_id = selectedBackendId.value
-  messages.value.push(draft)
-
+  if ((!content && !attachments.length) || streaming.value) return false
+  if (loadingSession.value) {
+    error.value = '正在加载会话，请稍候再发送。'
+    return false
+  }
+  // Lock synchronously before any await so rapid double submits cannot create
+  // two sessions or two concurrent streams.
   streaming.value = true
   queueWaiting.value = false
-  controller = new AbortController()
-  let aborted = false
+  error.value = ''
+  const localController = new AbortController()
+  controller = localController
+  let accepted = false
+  let runSessionId = ''
+  let draft: ChatMessage | null = null
   try {
+    const sessionId = await ensureSession()
+    if (!sessionId) return false
+    if (localController.signal.aborted) return false
+    runSessionId = sessionId
+    const names = attachments.map((item) => item.filename).join('、')
+    const display = content || `请分析附件：${names}`
+    messages.value.push(
+      localMessage('user', names ? `${display}\n\n附件：${names}` : display, runSessionId),
+    )
+    draft = localMessage('assistant', '', runSessionId)
+    draft.streaming = true
+    draft.backend_id = selectedBackendId.value
+    messages.value.push(draft)
+    accepted = true
+    const currentDraft = draft
     await streamChatRun({
-      sessionId: activeSessionId.value,
+      sessionId: runSessionId,
       message: display,
       backendId: selectedBackendId.value,
       pageContext: includePageContext.value ? pageContext : null,
       attachmentIds: attachments.map((item) => item.attachment_id),
-      signal: controller.signal,
-      onEvent: (ev) => applyEvent(ev, draft),
+      signal: localController.signal,
+      onEvent: (ev) => applyEvent(ev, currentDraft),
     })
   } catch (exc) {
     if (exc instanceof DOMException && exc.name === 'AbortError') {
-      aborted = true
+      // 用户主动停止：保留已收到的内容。
     } else {
       error.value = exc instanceof Error ? exc.message : String(exc)
     }
   } finally {
+    if (draft) draft.streaming = false
+    if (controller === localController) controller = null
     streaming.value = false
     queueWaiting.value = false
-    controller = null
-    draft.streaming = false
     void refreshSessions()
-    if (!aborted && activeSessionId.value) {
+    if (accepted && runSessionId) {
       // 与服务端持久化对齐（真实 message_id / tool_calls / cards）。
+      // 只更新发起请求时绑定的会话，防止切换后覆盖其它会话。
       try {
-        const body = await api.getChatSession(activeSessionId.value)
-        messages.value = body.messages
+        const body = await api.getChatSession(runSessionId)
+        if (activeSessionId.value === runSessionId) messages.value = body.messages
       } catch {
         // 保留本地草稿，不打断。
       }
     }
   }
+  return accepted
 }
 
 function stopStreaming() {
@@ -393,9 +491,12 @@ export function useChat() {
     config,
     drawerOpen,
     sessions,
+    sessionsLoading,
+    sessionsHasMore,
     activeSessionId,
     messages,
     streaming,
+    sessionCreating,
     queueWaiting,
     runtimeMeta,
     selectedBackendId,
@@ -407,6 +508,7 @@ export function useChat() {
     pageContextFromRoute,
     init,
     refreshSessions,
+    loadMoreSessions,
     selectSession,
     newSession,
     ensureSession,

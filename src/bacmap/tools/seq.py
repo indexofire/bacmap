@@ -1,7 +1,7 @@
 """Python-only sequence tool handlers.
 
 Covers bio_seq_stats, bio_seq_ops, bio_fastq_qc, bio_seq_convert. These use
-Biopython and degrade gracefully if Biopython is not installed (lazy install).
+Biopython and return an explicit error if Biopython is not installed.
 All handlers return JSON strings. Errors are {"error": "..."}.
 """
 
@@ -22,6 +22,10 @@ from ._common import (
     tool_handler,
 )
 
+_BIOPYTHON_ERROR = (
+    "Biopython is required but not installed in this environment (run `pixi install`)."
+)
+
 
 @tool_handler
 def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
@@ -33,7 +37,7 @@ def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
     bins = args.get("histogram_bins", 20)
 
     if not _ensure_biopython():
-        return json.dumps({"error": "Biopython is required. Run: pip install biopython"})
+        return json.dumps({"error": _BIOPYTHON_ERROR})
 
     try:
         from Bio import SeqIO
@@ -180,7 +184,7 @@ def _get_sequence(args: dict[str, Any]) -> tuple[str, str]:
     if not os.path.isfile(path):
         return "", f"File not found: {path}"
     if not _ensure_biopython():
-        return "", "Biopython required for file input."
+        return "", _BIOPYTHON_ERROR
     from Bio import SeqIO
 
     rid = args.get("record_id")
@@ -203,7 +207,7 @@ def _seq_translate(args: dict[str, Any]) -> str:
     if err:
         return json.dumps({"error": err})
     if not _ensure_biopython():
-        return json.dumps({"error": "Biopython required for translation."})
+        return json.dumps({"error": _BIOPYTHON_ERROR})
     from Bio.Seq import Seq
 
     frame = args.get("frame", 0)
@@ -399,7 +403,7 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
     if not files:
         return json.dumps({"error": "Provide at least one FASTQ 'files' path."})
     if not _ensure_biopython():
-        return json.dumps({"error": "Biopython required. Run: pip install biopython"})
+        return json.dumps({"error": _BIOPYTHON_ERROR})
 
     sample_reads = args.get("sample_reads", 100000)
     report: dict[str, Any] = {"files": [], "summary": {}}
@@ -554,7 +558,7 @@ def seq_convert(args: dict[str, Any], **kwargs: Any) -> str:
         return json.dumps({"error": "Provide 'output_file'."})
     outp = _resolve_path(out_arg)
     if not _ensure_biopython():
-        return json.dumps({"error": "Biopython required. Run: pip install biopython"})
+        return json.dumps({"error": _BIOPYTHON_ERROR})
 
     in_fmt = _detect_format(inp)
     bio_out = _BIO_FORMAT_MAP.get(out_fmt, out_fmt)

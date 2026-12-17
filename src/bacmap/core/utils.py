@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,12 @@ _GENE_NAME_FIELDS = (
 
 def gene_rows_names(rows: Any) -> list[str]:
     """Extract gene symbols from abricate/gspec/AMRFinder row shapes."""
+    if isinstance(rows, dict):
+        for key in ("hits", "rows", "results", "genes"):
+            nested = rows.get(key)
+            if isinstance(nested, list):
+                return gene_rows_names(nested)
+        return []
     if not isinstance(rows, list):
         return []
     out: list[str] = []
@@ -51,6 +58,116 @@ def summary_amr_genes(amr: Any) -> list[str]:
     for key in ("abricate_card", "amrfinderplus", "gspec_ncbi"):
         out.extend(gene_rows_names(amr.get(key)))
     return list(dict.fromkeys(out))
+
+
+_AMR_SUCCESS_STATUSES = frozenset(
+    {"ok", "completed", "complete", "ran", "success", "succeeded", "done", "passed"}
+)
+
+
+def _panel_result_state(value: Any) -> tuple[str, str]:
+    """Classify one panel result entry as completed / failed / unknown."""
+    if isinstance(value, str):
+        status = value.strip().lower()
+        if not status:
+            return "unknown", ""
+        return ("completed" if status in _AMR_SUCCESS_STATUSES else "failed"), status
+    if isinstance(value, list):
+        return "completed", ""
+    if isinstance(value, dict):
+        status = str(
+            value.get("status") or value.get("state") or value.get("parse_status") or ""
+        ).strip().lower()
+        if status:
+            if status in _AMR_SUCCESS_STATUSES:
+                return "completed", status
+            return "failed", status
+        if value.get("error"):
+            return "failed", "error"
+        for key in ("hits", "rows", "genes", "results"):
+            if key in value:
+                return "completed", ""
+        return "unknown", ""
+    return "unknown", ""
+
+
+def _record_panel_state(
+    completed: set[str],
+    failed: dict[str, str],
+    unknown: set[str],
+    name: str,
+    outcome: str,
+    status: str,
+) -> None:
+    if outcome == "completed":
+        completed.add(name)
+        failed.pop(name, None)
+        unknown.discard(name)
+    elif outcome == "failed":
+        failed[name] = status or "failed"
+        completed.discard(name)
+        unknown.discard(name)
+    elif name not in completed and name not in failed:
+        unknown.add(name)
+
+
+def _record_panel_mapping(
+    completed: set[str],
+    failed: dict[str, str],
+    unknown: set[str],
+    mapping: Any,
+) -> None:
+    if not isinstance(mapping, dict):
+        return
+    for panel, value in mapping.items():
+        outcome, status = _panel_result_state(value)
+        _record_panel_state(completed, failed, unknown, str(panel), outcome, status)
+
+
+def _record_legacy_panels(
+    completed: set[str],
+    failed: dict[str, str],
+    unknown: set[str],
+    amr: dict[str, Any],
+) -> None:
+    for key in ("abricate_card", "amrfinderplus", "gspec_ncbi"):
+        value = amr.get(key)
+        if isinstance(value, list):
+            outcome = "completed" if value else "unknown"
+            _record_panel_state(completed, failed, unknown, key, outcome, "")
+        elif value is not None:
+            outcome, status = _panel_result_state(value)
+            _record_panel_state(completed, failed, unknown, key, outcome, status)
+
+
+def summary_amr_panel_state(amr: Any) -> dict[str, Any]:
+    """Per-panel completion/failure provenance for ``steps.amr``.
+
+    Legacy bare empty lists (``abricate_card: []``) are *not* treated as proof
+    of a completed panel; an empty gene list only verifies when at least one
+    panel explicitly completed and no panel failed.
+    """
+    state: dict[str, Any] = {"completed": [], "failed": {}, "unknown": []}
+    if not isinstance(amr, dict):
+        return state
+    completed: set[str] = set()
+    failed: dict[str, str] = {}
+    unknown: set[str] = set()
+    _record_panel_mapping(completed, failed, unknown, amr.get("databases"))
+    _record_legacy_panels(completed, failed, unknown, amr)
+    for mapping_key in ("panel_status", "panel_states", "database_status"):
+        _record_panel_mapping(completed, failed, unknown, amr.get(mapping_key))
+    top_status = amr.get("status")
+    if isinstance(top_status, (str, dict)):
+        outcome, status = _panel_result_state(top_status)
+        _record_panel_state(completed, failed, unknown, "amr", outcome, status)
+    if amr.get("errors"):
+        failed.setdefault("errors", "error")
+    return {
+        "completed": sorted(completed),
+        "failed": dict(sorted(failed.items())),
+        "unknown": sorted(unknown),
+    }
 
 
 def summary_virulence_genes(virulence_step: Any, amr: Any = None) -> list[str]:
@@ -102,23 +219,67 @@ def sha256_file(path: Path) -> str:
 _MLST_META_COLUMNS = frozenset({"file", "scheme", "st"})
 
 
+def is_exact_mlst_allele(value: Any) -> bool:
+    """True only for an exact integer MLST allele value (not ``~7``/``3?``)."""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, int):
+        return value >= 0
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and text.isascii() and text.isdigit()
+    return False
+
+
+def _exact_allele_text(value: Any) -> str | None:
+    if not is_exact_mlst_allele(value):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    return value.strip()
+
+
 def _mlst_from_native(payload: dict[str, Any]) -> dict[str, Any]:
-    """gmlst ``typing mlst --format json`` → 归一结构（st/scheme/alleles）。"""
+    """gmlst ``typing mlst --format json`` → 归一结构。
+
+    Preserves every locus call, its raw ``call_type`` and the missing-loci
+    list. Only ``exact`` calls carrying an integer allele id are exposed as
+    present alleles; ``closest``/``partial``/``novel``/``missing`` calls stay
+    in ``alleles`` as ``None`` and in ``missing_loci`` so downstream gates can
+    never mistake a partial profile for a complete one.
+    """
     rows = payload.get("data")
     row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
     raw_calls = row.get("allele_calls")
     calls: dict[str, Any] = raw_calls if isinstance(raw_calls, dict) else {}
-    alleles: dict[str, str] = {}
+    alleles: dict[str, str | None] = {}
+    call_types: dict[str, str] = {}
+    missing_loci: list[str] = []
     for locus, call in calls.items():
+        key = str(locus).lower()
         if not isinstance(call, dict):
+            alleles[key] = None
+            call_types[key] = ""
+            missing_loci.append(key)
             continue
+        call_type = str(call.get("call_type") or "").strip().lower()
+        call_types[key] = call_type
         allele_id = call.get("allele_id")
-        if allele_id not in (None, ""):
-            alleles[str(locus).lower()] = str(allele_id)
+        # Legacy payloads omitted call_type: accept an exact integer allele.
+        # Any explicit non-exact call_type is never present, even with a
+        # numeric allele_id (gmlst emits the closest allele for "closest").
+        present = call_type in {"", "exact"} and is_exact_mlst_allele(allele_id)
+        if present:
+            alleles[key] = _exact_allele_text(allele_id)
+        else:
+            alleles[key] = None
+            missing_loci.append(key)
     result: dict[str, Any] = {
         "st": "N/A" if row.get("st") in (None, "") else str(row.get("st")),
         "scheme": str(row.get("scheme") or ""),
         "alleles": alleles,
+        "call_types": call_types,
+        "missing_loci": missing_loci,
     }
     for key in ("score", "status"):
         if row.get(key) is not None:
@@ -164,18 +325,32 @@ def parse_mlst(value: Any) -> dict[str, Any]:
         if isinstance(value.get("data"), list):
             return _mlst_from_native(value)
         raw_alleles = value.get("alleles")
-        alleles: dict[str, str] = {}
+        alleles: dict[str, str | None] = {}
         if isinstance(raw_alleles, dict):
             for locus, allele in raw_alleles.items():
                 key = str(locus).lower()
                 if key not in _MLST_META_COLUMNS:
-                    alleles[key] = str(allele)
+                    if allele is None:
+                        alleles[key] = None
+                    elif isinstance(allele, str):
+                        alleles[key] = allele
+                    else:
+                        alleles[key] = str(allele)
         st = value.get("st")
         result: dict[str, Any] = {
             "st": "N/A" if st in (None, "") else str(st),
             "scheme": str(value.get("scheme") or ""),
             "alleles": alleles,
         }
+        raw_call_types = value.get("call_types")
+        if isinstance(raw_call_types, dict):
+            result["call_types"] = {
+                str(locus).lower(): str(call_type).strip().lower()
+                for locus, call_type in raw_call_types.items()
+            }
+        missing_loci = value.get("missing_loci")
+        if isinstance(missing_loci, list):
+            result["missing_loci"] = [str(locus).lower() for locus in missing_loci]
         for key in ("score", "status"):
             if value.get(key) is not None:
                 result[key] = value[key]
@@ -229,28 +404,105 @@ def parse_abricate_tsv(tsv_text: str) -> list[dict[str, str]]:
     return rows
 
 
-def parse_gspec_report(json_text: str) -> list[dict[str, str]]:
-    """Parse a ``gspec screen --format json`` report into abricate-shaped rows.
+@dataclass(frozen=True)
+class GspecReportParseResult:
+    """Typed outcome of parsing a ``gspec.report/1`` document."""
 
-    v1.10.19：screen 规则以 JSON 为主输出（保留 schema/工具版本/参数等
-    provenance）。为使报告、collect_summary 与 NLI 事实提取等既有消费方
-    零改动，这里把 hits 映射回 abricate 列名（GENE / %IDENTITY / …），
-    数值统一转字符串（下游本就按字符串渲染/转义）。
-    旧运行目录的 TSV 由 ``load_screen_hits`` 回退处理。
+    status: str = "ok"
+    rows: list[dict[str, str]] = field(default_factory=list)
+    error: str = ""
+    schema: str = ""
+    code: str = ""
+
+
+class GspecReportError(ValueError):
+    """Raised when a gspec JSON report is malformed or an error envelope."""
+
+    def __init__(self, message: str, *, code: str = "", schema: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.schema = schema
+
+
+_KNOWN_GSPEC_REPORT_SCHEMAS = frozenset({"gspec.report/1", "gspec.screen/1"})
+
+
+def parse_gspec_report_result(json_text: str) -> GspecReportParseResult:
+    """Parse a gspec screen report into rows + explicit typed status.
+
+    Empty input is an empty result; malformed JSON, non-report schemas,
+    ``gspec.error/1`` envelopes and malformed ``files``/``hits`` structures
+    return ``status="error"`` (never an empty list that looks like a negative
+    screen).
     """
-    if not json_text:
-        return []
+    if not json_text or not json_text.strip():
+        return GspecReportParseResult(status="ok", rows=[])
     try:
         report = json.loads(json_text)
-    except json.JSONDecodeError:
-        return []
+    except json.JSONDecodeError as exc:
+        return GspecReportParseResult(
+            status="error",
+            error=f"invalid gspec report JSON: {exc}",
+            code="INVALID_JSON",
+        )
+    if not isinstance(report, dict):
+        return GspecReportParseResult(
+            status="error",
+            error="gspec report root must be a JSON object",
+            code="INVALID_ROOT",
+        )
+    schema = str(report.get("schema") or "")
+    if schema == "gspec.error/1":
+        code = str(report.get("code") or "")
+        message = str(report.get("message") or report.get("error") or "gspec error")
+        return GspecReportParseResult(
+            status="error",
+            error=f"gspec error envelope ({code or 'unknown'}): {message}",
+            schema=schema,
+            code=code or "GSPEC_ERROR",
+        )
+    if schema not in _KNOWN_GSPEC_REPORT_SCHEMAS:
+        return GspecReportParseResult(
+            status="error",
+            error=f"unsupported or missing gspec report schema: {schema!r}",
+            schema=schema,
+            code="UNSUPPORTED_SCHEMA",
+        )
+    files_raw = report.get("files")
+    if not isinstance(files_raw, list):
+        return GspecReportParseResult(
+            status="error",
+            error="malformed gspec report: 'files' must be a list",
+            schema=schema,
+            code="MALFORMED_FILES",
+        )
     rows: list[dict[str, str]] = []
-    for f in report.get("files", []) if isinstance(report, dict) else []:
+    for f in files_raw:
         if not isinstance(f, dict):
+            return GspecReportParseResult(
+                status="error",
+                error="malformed gspec report: file entry must be an object",
+                schema=schema,
+                code="MALFORMED_FILE_ENTRY",
+            )
+        hits_raw = f.get("hits")
+        if hits_raw is None:
             continue
-        for hit in f.get("hits", []) or []:
+        if not isinstance(hits_raw, list):
+            return GspecReportParseResult(
+                status="error",
+                error="malformed gspec report: file 'hits' must be a list or null",
+                schema=schema,
+                code="MALFORMED_HITS",
+            )
+        for hit in hits_raw:
             if not isinstance(hit, dict):
-                continue
+                return GspecReportParseResult(
+                    status="error",
+                    error="malformed gspec report: hit entry must be an object",
+                    schema=schema,
+                    code="MALFORMED_HIT",
+                )
             rows.append(
                 {
                     "#FILE": str(hit.get("file", f.get("file", "")) or ""),
@@ -270,7 +522,26 @@ def parse_gspec_report(json_text: str) -> list[dict[str, str]]:
                     "RESISTANCE": str(hit.get("resistance", "")),
                 }
             )
-    return rows
+    return GspecReportParseResult(status="ok", rows=rows, schema=schema)
+
+
+def parse_gspec_report(json_text: str) -> list[dict[str, str]]:
+    """Parse a ``gspec screen --format json`` report into abricate-shaped rows.
+
+    v1.10.19：screen 规则以 JSON 为主输出（保留 schema/工具版本/参数等
+    provenance）。为使报告、collect_summary 与 NLI 事实提取等既有消费方
+    零改动，这里把 hits 映射回 abricate 列名（GENE / %IDENTITY / …），
+    数值统一转字符串（下游本就按字符串渲染/转义）。
+    旧运行目录的 TSV 由 ``load_screen_hits`` 回退处理。
+
+    Raises:
+        GspecReportError: malformed report / unsupported schema / error
+            envelope / malformed ``files`` structure (never silently empty).
+    """
+    result = parse_gspec_report_result(json_text)
+    if result.status != "ok":
+        raise GspecReportError(result.error, code=result.code, schema=result.schema)
+    return result.rows
 
 
 def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
@@ -279,18 +550,32 @@ def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
     ``kind`` 为 ``card`` / ``vfdb`` / ``plasmidfinder``；JSON 布局
     ``gspec/<kind>.json``（v1.10.19+），TSV 布局 ``amr/abricate_<kind>.tsv``
     （或 plasmid 的 ``plasmid/abricate_plasmidfinder.tsv``）供旧运行目录
-    兼容。两者都缺 → 空列表。
+    兼容。合法空报告返回 ``[]``（不回退旧 TSV）；非空但无效 JSON 若存在
+    旧 TSV 则回退，否则抛出 :class:`GspecReportError`（不静默当阴性）。
     """
     root = Path(sample_dir)
+    json_error: GspecReportError | None = None
     # v1.10.72：通用面板写入 gspec/panels/<kind>.json；旧固定三库路径保留回退。
     for json_path in (
         root / "gspec" / "panels" / f"{kind}.json",
         root / "gspec" / f"{kind}.json",
     ):
-        if json_path.is_file():
-            rows = parse_gspec_report(json_path.read_text(encoding="utf-8"))
-            if rows or json_path.stat().st_size > 0:
-                return rows
+        if not json_path.is_file():
+            continue
+        try:
+            text = json_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            json_error = GspecReportError(
+                f"cannot read gspec report {json_path}: {exc}", code="IO_ERROR"
+            )
+            continue
+        if not text.strip():
+            continue
+        try:
+            return parse_gspec_report(text)
+        except GspecReportError as exc:
+            json_error = exc
+            continue
     tsv_candidates = (
         [root / "plasmid" / "abricate_plasmidfinder.tsv"]
         if kind == "plasmidfinder"
@@ -298,7 +583,14 @@ def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
     )
     for tsv_path in tsv_candidates:
         if tsv_path.is_file():
-            return parse_abricate_tsv(tsv_path.read_text(encoding="utf-8"))
+            try:
+                return parse_abricate_tsv(tsv_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError) as exc:
+                if json_error is not None:
+                    raise json_error from exc
+                raise
+    if json_error is not None:
+        raise json_error
     return []
 
 
@@ -377,11 +669,12 @@ def _cgmlst_header_indices(header: list[str]) -> tuple[int, int, int]:
 def _cgmlst_call_from_json(call: dict[str, Any]) -> tuple[int | None, str]:
     """gmlst JSON 的单个位点调用 → (等位基因号, 类别)。
 
-    优先用 ``call_type``（exact/novel/partial/missing），无法判定时回退到
-    等位基因标记语法（``23*``/``~23``/``15?``/``1,2``/``-``）。
+    优先用 ``call_type``（exact/closest/novel/partial/missing/ambiguous），
+    无法判定时回退到等位基因标记语法（``23*``/``~23``/``15?``/``1,2``/``-``）。
+    ``closest`` 携带的是最接近的参考等位基因，不是 exact call。
     """
     allele_id = call.get("allele_id")
-    call_type = str(call.get("call_type") or "").lower()
+    call_type = str(call.get("call_type") or "").strip().lower()
     allele_ids = call.get("allele_ids")
     if isinstance(allele_ids, list) and len(set(str(a) for a in allele_ids)) > 1:
         return None, "ambiguous"
@@ -389,10 +682,17 @@ def _cgmlst_call_from_json(call: dict[str, Any]) -> tuple[int | None, str]:
         try:
             return int(str(allele_id).rstrip("*")), "called"
         except ValueError:
-            pass
-    if call_type in {"novel", "new"}:
+            marker = str(allele_id)
+            return _classify_cgmlst_allele(marker)
+    if call_type in {"novel", "new", "closest"}:
         return None, "novel"
     if call_type in {"partial", "missing"}:
+        return None, "missing"
+    if call_type == "ambiguous":
+        return None, "ambiguous"
+    if call_type:
+        # Unknown explicit call_type: fail closed rather than treating a
+        # numeric fallback allele as a called locus.
         return None, "missing"
     marker = str(allele_id) if allele_id not in (None, "") else "-"
     return _classify_cgmlst_allele(marker)

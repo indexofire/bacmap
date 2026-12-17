@@ -80,6 +80,19 @@ def _backup(db_path: Path, current: int) -> Path:
     return target
 
 
+def _validate_current_version(db_path: Path, current: int, latest: int) -> None:
+    if current < 0:
+        raise MigrationError(
+            f"{db_path.name} schema version {current} is invalid (negative); "
+            "refusing to migrate a corrupted version marker"
+        )
+    if current > latest:
+        raise MigrationError(
+            f"{db_path.name} schema version {current} is newer than this bacmap "
+            f"(knows up to {latest}); refusing to open"
+        )
+
+
 def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
     """把 ``db_path`` 迁移到最新版本，返回迁移后的版本号。"""
     latest = _validate(migrations)
@@ -87,27 +100,18 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
     conn = sqlite3.connect(db_path, isolation_level=None)
     try:
         current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if current > latest:
-            raise MigrationError(
-                f"{db_path.name} schema version {current} is newer than this bacmap "
-                f"(knows up to {latest}); refusing to open"
-            )
+        _validate_current_version(db_path, current, latest)
         if current == latest:
             return current
         # 先取写锁再复核版本/做备份：多进程同时启动时只有第一个进程执行
         # 备份与迁移，其余进程等锁释放后看到最新版本直接返回。
         conn.execute("BEGIN IMMEDIATE")
-        current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if current > latest:
-            conn.execute("ROLLBACK")
-            raise MigrationError(
-                f"{db_path.name} schema version {current} is newer than this bacmap "
-                f"(knows up to {latest}); refusing to open"
-            )
-        if current == latest:
-            conn.execute("COMMIT")
-            return current
         try:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            _validate_current_version(db_path, current, latest)
+            if current == latest:
+                conn.execute("COMMIT")
+                return current
             if _has_tables(conn):
                 _backup(db_path, current)
             for m in migrations[current:]:
@@ -115,8 +119,9 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
                     conn.execute(stmt)
             conn.execute(f"PRAGMA user_version = {latest:d}")
             conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         return latest
     finally:

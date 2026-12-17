@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -26,13 +27,13 @@ def run_ls(args: argparse.Namespace) -> None:
     with _service(args.home) as svc:
         rows = svc.list(args.limit)
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
     if not rows:
-        print(T("no specimens registered", "暂无样本登记"))
+        safe_print(T("no specimens registered", "暂无样本登记"))
         return
     for r in rows:
-        print(
+        safe_print(
             f"{r['specimen_id']:<28} isolates={r['n_isolates']:<4}"
             f" origin={r['origin'] or '-'}"
         )
@@ -48,13 +49,13 @@ def run_show(args: argparse.Namespace) -> None:
         )
     payload = {**row, "isolates": isolates}
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
-    print(f"specimen : {row['specimen_id']}")
-    print(f"origin   : {row['origin'] or '-'}")
-    print(f"isolates : {len(isolates)}")
+    safe_print(f"specimen : {row['specimen_id']}")
+    safe_print(f"origin   : {row['origin'] or '-'}")
+    safe_print(f"isolates : {len(isolates)}")
     for iso in isolates:
-        print(f"  - {iso['isolate_id']}")
+        safe_print(f"  - {iso['isolate_id']}")
 
 
 def _read_assignments(path: Path, by: str) -> dict[str, str]:
@@ -107,9 +108,9 @@ def run_import(args: argparse.Namespace) -> None:
     else:
         result = assign_specimens(Path(args.home), mapping, by=args.by)
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    print(
+    safe_print(
         T(
             f"assigned {result['updated']} row(s) across"
             f" {len(result['specimens'])} specimen(s)",
@@ -117,7 +118,7 @@ def run_import(args: argparse.Namespace) -> None:
         )
     )
     if result.get("missing"):
-        print(
+        safe_print(
             T(
                 f"not found: {', '.join(result['missing'])}",
                 f"未找到：{', '.join(result['missing'])}",
@@ -148,10 +149,10 @@ def run_assign(args: argparse.Namespace) -> None:
             )
         )
     if args.json:
-        print(json.dumps(results, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(results, ensure_ascii=False, indent=2))
         return
     for r in results:
-        print(
+        safe_print(
             T(
                 f"{r['by']}: assigned {r['updated']} row(s)"
                 + (f"; not found: {', '.join(r['missing'])}" if r.get("missing") else ""),
@@ -166,17 +167,17 @@ def run_backfill(args: argparse.Namespace) -> None:
 
     result = backfill_same_name_specimens(Path(args.home), dry_run=args.dry_run)
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if result.get("dry_run"):
-        print(
+        safe_print(
             T(
                 f"{result['candidates']} isolate(s) would be linked to same-name specimens",
                 f"将把 {result['candidates']} 株菌株关联到同名样本（dry-run，未写入）",
             )
         )
     else:
-        print(
+        safe_print(
             T(
                 f"linked {result['linked']} isolate(s); created {result['created']}"
                 f" specimen(s); updated {result['updated_tsv_rows']} samples.tsv row(s)",
@@ -185,7 +186,7 @@ def run_backfill(args: argparse.Namespace) -> None:
             )
         )
     if result.get("skipped_invalid"):
-        print(
+        safe_print(
             T(
                 f"skipped invalid ids: {', '.join(result['skipped_invalid'])}",
                 f"已跳过非法编号：{', '.join(result['skipped_invalid'])}",
@@ -205,9 +206,9 @@ def run_delete(args: argparse.Namespace) -> None:
             T(f"specimen not found: {args.specimen_id}", f"样本不存在：{args.specimen_id}")
         )
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    print(
+    safe_print(
         T(
             f"deleted specimen {result['specimen_id']}"
             + (
@@ -259,11 +260,11 @@ def run_assign_owner(args: argparse.Namespace) -> None:
         with StrainGenotypeIndex(gom_db) as index:
             updated = index.set_owner(owner, specimen_id=args.specimen_id)
     if args.json:
-        print(json.dumps(
+        safe_print(json.dumps(
             {"specimen_id": args.specimen_id, "owner_user_id": owner,
              "index_rows": updated}, ensure_ascii=False, indent=2))
         return
-    print(T(
+    safe_print(T(
         f"specimen {args.specimen_id} owner={owner or '-'} (index rows: {updated})",
         f"样本 {args.specimen_id} 归属={owner or '无主'}（索引行：{updated}）",
     ))

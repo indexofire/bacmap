@@ -1,9 +1,12 @@
 """Service-backed tool handlers.
 
-Covers bio_query_metadata, bio_add_metadata, bio_query_lab_results,
-bio_add_lab_result, bio_snp_tree, bio_search_samples, bio_describe_schema,
-bio_cgmlst, bio_compare_runs. These talk to the SQLite GOM/runs databases and baseline
-store (lazy imports). All handlers return JSON strings. Errors are {"error": "..."}.
+Covers bio_query_metadata, bio_query_lab_results, bio_snp_tree,
+bio_search_samples, bio_describe_schema, bio_cgmlst, bio_compare_runs.
+These talk to the SQLite GOM/runs databases and baseline store (lazy imports).
+Also retains the retired, unregistered legacy write helpers (``add_metadata`` /
+``add_lab_result``); they are deliberately not exported from ``bacmap.tools``
+or registered in any MCP/chat surface — writes go through the task/plan layer.
+All handlers return JSON strings. Errors are {"error": "..."}.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from bacmap.config import BACMAP_HOME as _BACMAP_HOME
 from bacmap.config import DATA_DIR as _DATA_DIR
 from bacmap.config import DEPLOYED_WORKFLOWS_DIR as _DEPLOYED_WORKFLOWS_DIR
 from bacmap.config import GOM_DB as _GOM_DB
@@ -124,6 +128,8 @@ def query_metadata(args: dict[str, Any], **kwargs: Any) -> str:
             {"count": len(results), "results": [m.to_dict() for m in results]},
             ensure_ascii=False,
         )
+# Retired legacy write handler: kept only for direct service tests; never
+# registered in bacmap.tools/MCP/chat (writes go through the task layer).
 @tool_handler
 def add_metadata(args: dict[str, Any], **kwargs: Any) -> str:
     """Add or update strain background metadata."""
@@ -185,6 +191,8 @@ def query_lab_results(args: dict[str, Any], **kwargs: Any) -> str:
             {"count": len(results), "results": [r.to_dict() for r in results]},
             ensure_ascii=False,
         )
+# Retired legacy write handler: kept only for direct service tests; never
+# registered in bacmap.tools/MCP/chat (writes go through the task layer).
 @tool_handler
 def add_lab_result(args: dict[str, Any], **kwargs: Any) -> str:
     """Record a wet lab experiment result."""
@@ -724,6 +732,23 @@ def _reference_manifest_path() -> Path:
     return Path(__file__).resolve().parents[1] / "workflow" / "config" / _REFERENCE_MANIFEST
 
 
+def _portable_path(path: Path) -> str:
+    """Return a host-path-free display path for D0 tool responses."""
+    try:
+        resolved = path.expanduser().resolve()
+        home = Path(_BACMAP_HOME).expanduser().resolve()
+    except OSError:
+        return path.name
+    if resolved == home:
+        return "$BACMAP_HOME"
+    if resolved.is_relative_to(home):
+        return "$BACMAP_HOME/" + resolved.relative_to(home).as_posix()
+    package_root = Path(__file__).resolve().parents[1]
+    if resolved.is_relative_to(package_root):
+        return resolved.relative_to(package_root).as_posix()
+    return path.name
+
+
 @tool_handler
 def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
     """列出参考基因组清单与供给状态（供智能体判断 SNP cohort 就绪度）。"""
@@ -732,14 +757,17 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
     wanted = str(args.get("group", "")).strip()
     manifest_path = _reference_manifest_path()
     genomes_dir = _DATA_DIR / "reference" / "genomes"
+    manifest_display = _portable_path(manifest_path)
     if not manifest_path.is_file():
         return json.dumps(
-            {"error": f"reference manifest not found: {manifest_path}"}, ensure_ascii=False
+            {"error": f"reference manifest not found: {manifest_display}"}, ensure_ascii=False
         )
     try:
         manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
     except (OSError, ValueError) as exc:
-        return json.dumps({"error": f"manifest parse failed: {exc}"}, ensure_ascii=False)
+        return json.dumps(
+            {"error": f"manifest parse failed: {type(exc).__name__}"}, ensure_ascii=False
+        )
 
     registered: dict[str, dict[str, Any]] = {}
     refs_manifest = _REFS_DIR / "manifest.json"
@@ -761,7 +789,7 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
         genomes.append(
             {
                 "group": group,
-                "out": str(out_path),
+                "out": _portable_path(out_path),
                 "organism": spec.get("organism", ""),
                 "accessions": [str(a) for a in (spec.get("accessions") or [])],
                 "version": spec.get("version", ""),
@@ -770,14 +798,17 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
                 "registered_checksum": rec.get("checksum", ""),
             }
         )
+    genomes_display = _portable_path(genomes_dir)
+    refs_display = _portable_path(_REFS_DIR)
     fetch_command = (
         "python workflows/bacmap/scripts/fetch_reference_genomes.py "
-        f"--manifest {manifest_path} --out-dir {genomes_dir} --refs-dir {_REFS_DIR}"
+        f"--manifest {manifest_display} --out-dir {genomes_display} "
+        f"--refs-dir {refs_display}"
     )
     return json.dumps(
         {
-            "manifest": str(manifest_path),
-            "genomes_dir": str(genomes_dir),
+            "manifest": manifest_display,
+            "genomes_dir": genomes_display,
             "n_total": len(genomes),
             "n_present": sum(1 for g in genomes if g["present"]),
             "genomes": genomes,

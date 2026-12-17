@@ -4,7 +4,9 @@
 重组剔除后的比对/树；把摘要写成 JSON 供报告与运行记录消费。
 
 **工具缺失不静默**：`run_gubbins.py` 不在 PATH 时写 `status="skipped"` +
-`reason`（判定不受影响），规则仍产出 `--out`。
+`reason`（判定不受影响）。执行失败/超时写 `status="failed"` +
+`stage`/`error`/`returncode` 并以非零退出。每次运行前清空工作目录，避免
+失败重跑引用上一次残留的 GFF/树。
 
 用法：
     python run_recombination.py --alignment core_snps.fasta --out recombination.json \
@@ -19,8 +21,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 _GUBBINS = "run_gubbins.py"
+
+
+def _write_payload(out: Path, payload: dict[str, Any]) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _gubbins_version(runner: str) -> str:
@@ -44,24 +52,48 @@ def _count_predictions(gff: Path) -> int:
     return n
 
 
+def _reset_workdir(workdir: Path) -> None:
+    """Remove prior Gubbins artifacts; failures must never see stale outputs."""
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_failure(
+    out: Path,
+    *,
+    stage: str,
+    error: str,
+    returncode: int | None = None,
+    version: str = "",
+) -> int:
+    payload: dict[str, Any] = {
+        "tool": "gubbins",
+        "status": "failed",
+        "stage": stage,
+        "error": error,
+    }
+    if version:
+        payload["version"] = version
+    payload["returncode"] = returncode
+    _write_payload(out, payload)
+    return 1
+
+
 def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, timeout: int) -> int:
     runner = shutil.which(_GUBBINS) or shutil.which("gubbins")
     if runner is None:
-        out.write_text(
-            json.dumps(
-                {
-                    "tool": "gubbins",
-                    "status": "skipped",
-                    "reason": f"{_GUBBINS} not found in PATH（安装：pixi run -e recomb gubbins）",
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        _write_payload(
+            out,
+            {
+                "tool": "gubbins",
+                "status": "skipped",
+                "reason": f"{_GUBBINS} not found in PATH（安装：pixi run -e recomb gubbins）",
+            },
         )
         return 0
 
-    workdir.mkdir(parents=True, exist_ok=True)
+    _reset_workdir(workdir)
     prefix = workdir / "gubbins"
     cmd = [
         runner,
@@ -73,33 +105,50 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
         "--seed",
         str(seed),
     ]
+    version = _gubbins_version(runner)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        out.write_text(
-            json.dumps(
-                {"tool": "gubbins", "status": "failed", "error": f"timeout after {timeout}s"},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+    except subprocess.TimeoutExpired as exc:
+        captured = exc.stderr or exc.stdout or ""
+        if isinstance(captured, bytes):
+            captured = captured.decode("utf-8", errors="replace")
+        tail = str(captured).strip()[-500:]
+        message = f"timeout after {timeout}s" + (f": {tail}" if tail else "")
+        return _write_failure(
+            out, stage="run", error=message, version=version
         )
-        return 0
+    except OSError as exc:
+        return _write_failure(
+            out,
+            stage="run",
+            error=f"{type(exc).__name__}: {exc}"[-500:],
+            version=version,
+        )
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip()
+        if not detail:
+            detail = f"gubbins exited with {proc.returncode}"
+        return _write_failure(
+            out,
+            stage="run",
+            error=detail[-500:],
+            returncode=proc.returncode,
+            version=version,
+        )
 
     gff = Path(f"{prefix}.recombination_predictions.gff")
     tree = Path(f"{prefix}.node_labelled.final_tree.tre")
     payload = {
         "tool": "gubbins",
-        "version": _gubbins_version(runner),
-        "status": "ran" if proc.returncode == 0 else "failed",
+        "version": version,
+        "status": "ran",
         "returncode": proc.returncode,
         "n_recombinations": _count_predictions(gff),
         "recombination_predictions": str(gff) if gff.is_file() else None,
         "final_tree": str(tree) if tree.is_file() else None,
     }
-    if proc.returncode != 0:
-        payload["error"] = (proc.stderr or "").strip()[-500:]
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_payload(out, payload)
     return 0
 
 

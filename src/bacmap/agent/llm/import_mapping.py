@@ -230,28 +230,58 @@ def _column_stats(values: list[Any]) -> dict[str, Any]:
     }
 
 
-def _layer_payload(
-    layer: str, rows: list[dict[str, Any]], *, include_values: bool
-) -> dict[str, Any]:
-    if not rows:
-        return {"rows": 0, "columns": [], "per_column": {}}
+def _layer_columns(rows: list[dict[str, Any]]) -> list[str]:
     columns: list[str] = []
     for row in rows:
         for key in row:
             if key not in columns:
                 columns.append(key)
-    per_column = {
-        name: _column_stats([row.get(name) for row in rows]) for name in columns
+    return columns
+
+
+def _column_aliases(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Map original source column names to opaque placeholders (for remote LLMs)."""
+    return {
+        name: f"column_{index + 1}"
+        for index, name in enumerate(_layer_columns(rows))
     }
+
+
+def _layer_payload(
+    layer: str,
+    rows: list[dict[str, Any]],
+    *,
+    include_values: bool,
+    redact_columns: bool = False,
+) -> dict[str, Any]:
+    if not rows:
+        return {"rows": 0, "columns": [], "per_column": {}}
+    columns = _layer_columns(rows)
+    aliases = _column_aliases(rows) if redact_columns else {}
+    display_columns = [aliases.get(name, name) for name in columns]
+    per_column = {
+        aliases.get(name, name): _column_stats([row.get(name) for row in rows])
+        for name in columns
+    }
+    known_source = set(_LAYER_FIELDS.get(layer, []))
+    known = [
+        aliases.get(name, name) for name in columns if name in known_source
+    ]
     payload: dict[str, Any] = {
         "rows": len(rows),
-        "columns": columns,
-        "known": [c for c in columns if c in _LAYER_FIELDS.get(layer, [])],
+        "columns": display_columns,
+        "known": known,
         "per_column": per_column,
     }
     if include_values:
         payload["samples"] = {
-            name: [v for v in (_safe_value(row.get(name)) for row in rows[:MAX_SAMPLE_ROWS]) if v]
+            aliases.get(name, name): [
+                v
+                for v in (
+                    _safe_value(row.get(name)) for row in rows[:MAX_SAMPLE_ROWS]
+                )
+                if v
+            ]
             for name in columns
         }
     return payload
@@ -330,7 +360,16 @@ def _serialize_mapping_payload(
     return json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
+def build_mapping_prompt(
+    record: BatchRecord,
+    *,
+    include_values: bool,
+    redact_columns: bool | None = None,
+) -> str:
+    # 任何不含原始值（云端点/低上限降级）的请求都默认脱敏源表头，避免
+    # 自定义列名里的患者姓名/电话/样本 ID 随“schema D1”外发。
+    if redact_columns is None:
+        redact_columns = not include_values
     layers = _layer_rows(record)
     target_catalog = {
         layer: fields
@@ -342,16 +381,27 @@ def build_mapping_prompt(record: BatchRecord, *, include_values: bool) -> str:
         "target_fields": target_catalog,
         "truncated": False,
         "layers": {
-            layer: _layer_payload(layer, rows, include_values=include_values)
+            layer: _layer_payload(
+                layer,
+                rows,
+                include_values=include_values,
+                redact_columns=redact_columns,
+            )
             for layer, rows in layers.items()
             if rows
         },
     }
-    sample_note = (
-        "已附带最多 3 行截断样例值（本地/局域网端点，D4）；这些值仅用于判断列含义。"
-        if include_values
-        else "未附带任何原始值，只有列名与聚合统计（D1）；不要臆测具体值。"
-    )
+    if include_values:
+        sample_note = (
+            "已附带最多 3 行截断样例值（本地/局域网端点，D4）；这些值仅用于判断列含义。"
+        )
+    elif redact_columns:
+        sample_note = (
+            "未附带任何原始值，源列名已替换为无语义占位符（column_1…），只保留"
+            "聚合统计（D1）；source_column 必须原样使用输入中的占位列名。"
+        )
+    else:
+        sample_note = "未附带任何原始值，只有列名与聚合统计（D1）；不要臆测具体值。"
     payload_text = _serialize_mapping_payload(payload)
     return f"""你是湿实验表格字段映射顾问。请检查下列已解析的导入批次，指出哪些列
 应映射到目标字段、哪些应保留为自定义扩展列（extra）、哪些建议忽略。
@@ -384,7 +434,12 @@ def advise_import_mapping(
         and config.policy.ai_max_data_class >= DataClass.D4
     )
     data_class = DataClass.D4 if raw_allowed else DataClass.D1
-    prompt = build_mapping_prompt(record, include_values=raw_allowed)
+    redact_columns = not raw_allowed
+    prompt = build_mapping_prompt(
+        record,
+        include_values=raw_allowed,
+        redact_columns=redact_columns,
+    )
     try:
         output = gateway.structured(
             purpose="import_mapping",
@@ -398,7 +453,12 @@ def advise_import_mapping(
         # 运行期策略更严（例如端点/角色/调试开关变化）：退回 schema-only D1。
         raw_allowed = False
         data_class = DataClass.D1
-        prompt = build_mapping_prompt(record, include_values=False)
+        redact_columns = True
+        prompt = build_mapping_prompt(
+            record,
+            include_values=False,
+            redact_columns=True,
+        )
         output = gateway.structured(
             purpose="import_mapping",
             prompt=prompt,
@@ -410,19 +470,33 @@ def advise_import_mapping(
         if isinstance(output, ImportMappingAdvice)
         else ImportMappingAdvice.model_validate(output)
     )
+    reverse_aliases: dict[str, dict[str, str]] = {}
+    if redact_columns:
+        layers = _layer_rows(record)
+        for layer, rows in layers.items():
+            if rows:
+                reverse_aliases[layer] = {
+                    placeholder: original
+                    for original, placeholder in _column_aliases(rows).items()
+                }
     # 模型输出不可信：截断长度/条数，前端只读展示，绝不回写解析器。
+    mapped_columns = []
+    for item in advice.columns[:200]:
+        source = item.source_column
+        if redact_columns:
+            source = reverse_aliases.get(item.layer, {}).get(source, source)
+        mapped_columns.append(
+            item.model_copy(
+                update={
+                    "source_column": source[:200],
+                    "suggested_field": item.suggested_field[:120],
+                    "reason": item.reason[:200],
+                }
+            )
+        )
     advice = advice.model_copy(
         update={
-            "columns": [
-                item.model_copy(
-                    update={
-                        "source_column": item.source_column[:200],
-                        "suggested_field": item.suggested_field[:120],
-                        "reason": item.reason[:200],
-                    }
-                )
-                for item in advice.columns[:200]
-            ],
+            "columns": mapped_columns,
             "warnings": [item[:300] for item in advice.warnings[:20]],
             "notes": advice.notes[:500],
         }

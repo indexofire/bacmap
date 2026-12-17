@@ -18,6 +18,7 @@ from pathlib import Path
 
 from bacmap.config import BACMAP_HOME, WORKFLOWS_DIR
 from bacmap.core._pkg import pkg_dir
+from bacmap.workflow.proc import run_process_group as _run_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,35 @@ def _env_with_src() -> dict[str, str]:
     return env
 
 
+def _run_group_checked(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout: int | None,
+    timeout_label: str = "WorkflowRunner",
+) -> subprocess.CompletedProcess[str]:
+    """Run in a new process group and turn timeouts into explicit results.
+
+    On timeout the whole group (Snakemake + bash + external tools) receives
+    SIGTERM then SIGKILL; partial output is retained and the returned process
+    has a non-zero return code plus a clear timeout diagnostic.
+    """
+    completed, timed_out = _run_process_group(
+        cmd, cwd=cwd, env=env, timeout=timeout
+    )
+    if timed_out:
+        message = f"{timeout_label} timed out after {timeout}s; process group terminated"
+        stderr = (completed.stderr or "").rstrip()
+        return subprocess.CompletedProcess(
+            completed.args,
+            124,
+            completed.stdout or "",
+            (stderr + "\n" if stderr else "") + message + "\n",
+        )
+    return completed
+
+
 class WorkflowRunner:
     """Snakemake CLI 的唯一调用口（ADR-02：仅本模块可调 Snakemake）。"""
 
@@ -169,16 +199,12 @@ class WorkflowRunner:
         env = _env_with_src()
         if env_overrides:
             env.update(env_overrides)
-        return subprocess.run(
+        return _run_group_checked(
             cmd,
             cwd=str(self.dir),
-            timeout=timeout or self.timeout,
-            text=True,
-            capture_output=True,
             env=env,
-            # 独立进程组：取消任务时可对整个组定向发信号（task_engine 按
-            # runs/<task_id> 定位组后 killpg），不波及同机同名生信进程。
-            start_new_session=True,
+            timeout=timeout or self.timeout,
+            timeout_label="WorkflowRunner.run",
         )
 
     def dry_run(
@@ -195,6 +221,10 @@ class WorkflowRunner:
         ]
         if targets:
             cmd += targets
-        return subprocess.run(
-            cmd, cwd=str(self.dir), text=True, capture_output=True, timeout=300, env=_env_with_src()
+        return _run_group_checked(
+            cmd,
+            cwd=str(self.dir),
+            env=_env_with_src(),
+            timeout=300,
+            timeout_label="WorkflowRunner.dry_run",
         )

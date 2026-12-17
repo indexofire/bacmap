@@ -56,12 +56,21 @@ DDL_STATEMENTS = (
 
 
 _FTS_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+")
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _PMID_NORM_RE = re.compile(r"(?i)^pmid[:\s]*(\d{6,9})$")
 
 _FIELDS = (
     "id, kind, title, authors, year, source, identifier, content,"
     " imported_by, imported_at, approved_by, task_id"
 )
+_FIELDS_E = (
+    "e.id, e.kind, e.title, e.authors, e.year, e.source, e.identifier, e.content,"
+    " e.imported_by, e.imported_at, e.approved_by, e.task_id"
+)
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class KnowledgeStore:
@@ -151,22 +160,67 @@ class KnowledgeStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
-        """FTS5 全文检索（含未审核条目，结果带 approved 标记供调用方判断）。
-
-        任意用户输入安全：分词后逐词加引号（FTS5 短语语法），
-        AND/OR/括号/未闭合引号等语法字符不再触发 fts5 syntax error。
-        """
-        match = " ".join(f'"{tok}"' for tok in _FTS_TOKEN_RE.findall(query))
-        if not match:
-            return []
+    def rebuild_fts(self) -> None:
+        """重建 FTS5 索引（旧库/修复后校验用；幂等）。"""
         with self._conn() as conn:
-            rows = conn.execute(
-                f"SELECT {_FIELDS} FROM knowledge_entries"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
-                " WHERE id IN (SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ?)"
-                " ORDER BY id LIMIT ?",
-                (match, limit),
-            ).fetchall()
+            conn.execute(
+                "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')"
+            )
+
+    def search(
+        self, query: str, limit: int = 20, *, approved_only: bool = False
+    ) -> list[dict[str, Any]]:
+        """全文检索（默认含未审核条目，结果带 approved_by 供调用方判断）。
+
+        ASCII/拉丁词走 FTS5 MATCH 并按 bm25 相关性排序；含 CJK 的查询使用
+        参数化 LIKE 子串匹配（当前 unicode61 分词器无法命中中文子串，完整
+        trigram 迁移需 schema.py 的编号迁移配合）。任意用户输入安全。
+        """
+        raw = str(query or "")
+        tokens = _FTS_TOKEN_RE.findall(raw)
+        if not tokens:
+            return []
+        capped = max(1, int(limit))
+        with self._conn() as conn:
+            if _CJK_RE.search(raw):
+                conditions: list[str] = []
+                params: list[Any] = []
+                for tok in tokens:
+                    like = f"%{_escape_like(tok)}%"
+                    conditions.append(
+                        "(e.title LIKE ? ESCAPE '\\'"
+                        " OR e.authors LIKE ? ESCAPE '\\'"
+                        " OR e.content LIKE ? ESCAPE '\\'"
+                        " OR e.identifier LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like, like, like, like])
+                approved = " AND e.approved_by IS NOT NULL" if approved_only else ""
+                first = f"%{_escape_like(tokens[0])}%"
+                sql = (
+                    f"SELECT {_FIELDS_E} FROM knowledge_entries e"  # noqa: S608
+                    f" WHERE {' AND '.join(conditions)}{approved}"
+                    " ORDER BY CASE"
+                    " WHEN e.title LIKE ? ESCAPE '\\' THEN 0"
+                    " WHEN e.authors LIKE ? ESCAPE '\\' THEN 1"
+                    " WHEN e.content LIKE ? ESCAPE '\\' THEN 2"
+                    " ELSE 3 END, e.id ASC LIMIT ?"
+                )
+                rows = conn.execute(
+                    sql, (*params, first, first, first, capped)
+                ).fetchall()
+            else:
+                match = " ".join(f'"{tok}"' for tok in tokens)
+                approved_e = (
+                    " AND e.approved_by IS NOT NULL" if approved_only else ""
+                )
+                rows = conn.execute(
+                    f"SELECT {_FIELDS_E} FROM knowledge_entries e"  # noqa: S608
+                    " JOIN knowledge_fts ON knowledge_fts.rowid = e.id"
+                    " WHERE knowledge_fts MATCH ?"
+                    f"{approved_e}"
+                    " ORDER BY bm25(knowledge_fts) ASC, e.id ASC LIMIT ?",
+                    (match, capped),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def known_citations(self) -> list[str]:

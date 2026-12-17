@@ -77,7 +77,11 @@ def _config(
             "mapper": LlmEndpoint(
                 name="mapper",
                 location=location,
-                base_url="http://127.0.0.1:9/v1",
+                base_url=(
+                    "https://api.example.invalid/v1"
+                    if location == "cloud"
+                    else "http://127.0.0.1:9/v1"
+                ),
                 model="test",
             )
         },

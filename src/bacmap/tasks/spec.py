@@ -113,6 +113,31 @@ CREATE TABLE task_watches (
 )
 """
 
+# 版本 5（v1.10.x audit P1）：终态冻结时间、不可变任务产物清单、审批落库意图。
+TASKS_FINISHED_AT_DDL = "ALTER TABLE tasks ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''"
+TASK_MANIFESTS_DDL = """
+CREATE TABLE IF NOT EXISTS task_manifests (
+    task_id       TEXT PRIMARY KEY,
+    manifest_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+)
+"""
+APPROVAL_FINALIZATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS approval_finalizations (
+    task_id         TEXT PRIMARY KEY,
+    task_type       TEXT NOT NULL,
+    approver        TEXT NOT NULL,
+    signature       TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'pending',
+    release_version INTEGER,
+    error           TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+)
+"""
+
 TASKS_MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline: tasks + approvals", (TASKS_DDL, APPROVALS_DDL)),
     Migration(
@@ -139,6 +164,17 @@ TASKS_MIGRATIONS: tuple[Migration, ...] = (
             " ON task_notifications (task_id, seq)",
             "CREATE INDEX idx_task_watches_target"
             " ON task_watches (scope, target_id)",
+        ),
+    ),
+    Migration(
+        5,
+        "task lifecycle: finished_at, artifact manifests, approval finalization intents",
+        (
+            TASKS_FINISHED_AT_DDL,
+            TASK_MANIFESTS_DDL,
+            APPROVAL_FINALIZATIONS_DDL,
+            "CREATE INDEX IF NOT EXISTS idx_approval_finalizations_status"
+            " ON approval_finalizations(status)",
         ),
     ),
 )

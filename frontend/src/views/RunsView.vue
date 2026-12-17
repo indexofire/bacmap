@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
@@ -18,6 +19,7 @@ const refreshing = ref(false)
 const error = ref('')
 const notice = ref('')
 const purging = ref('')
+const confirmRun = ref<RunRow | null>(null)
 const offset = ref(0)
 const limit = ref(50)
 type SortKey = 'run_id' | 'workflow' | 'task_id' | 'started_at' | 'finished_at'
@@ -63,13 +65,15 @@ async function load(initial = false) {
   }
 }
 
-async function purgeRun(run: RunRow) {
-  const ok = window.confirm(
-    `清理运行 ${run.run_id.slice(0, 16)} 的物理产物？\n\n`
-      + '运行记录、run_manifest 哈希与 GOM 分析对象保留；'
-      + '若它仍是某些样本的最新结果，服务端会拒绝。',
-  )
-  if (!ok) return
+function purgeRun(run: RunRow) {
+  if (purging.value) return
+  confirmRun.value = run
+}
+
+async function confirmPurgeRun() {
+  const run = confirmRun.value
+  if (!run) return
+  confirmRun.value = null
   purging.value = run.run_id
   error.value = ''
   notice.value = ''
@@ -214,5 +218,16 @@ onMounted(() => void load(true))
         @update:limit="changeLimit"
       />
     </section>
+
+    <ConfirmDialog
+      :open="!!confirmRun"
+      :title="`清理运行 ${confirmRun?.run_id.slice(0, 16) || ''} 的物理产物？`"
+      message="运行记录、run_manifest 哈希与 GOM 分析对象保留；若它仍是某些样本的最新结果，服务端会拒绝。"
+      confirm-label="清理产物"
+      danger
+      :busy="!!purging"
+      @confirm="confirmPurgeRun"
+      @cancel="confirmRun = null"
+    />
   </div>
 </template>

@@ -16,6 +16,7 @@ from typing import Any
 from bacmap.application.errors import ApplicationError
 from bacmap.application.plans import PlanRecord, PlanService
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -75,23 +76,27 @@ def _as_json(rec: PlanRecord) -> dict[str, Any]:
 
 def _print(rec: PlanRecord) -> None:
     from rich.console import Console
-    from rich.markup import escape
+
+    from bacmap.interfaces.cli.terminal import escape_rich, sanitize_terminal_text
+    from bacmap.interfaces.cli.terminal import escape_rich as escape
 
     c = Console()
     c.print(
-        f"[bold]plan {rec.plan_id}[/bold]  v{rec.version}  state={rec.state.value}  "
-        f"hash={rec.short_hash}"
+        f"[bold]plan {escape_rich(rec.plan_id)}[/bold]  v{rec.version}  "
+        f"state={rec.state.value}  hash={escape_rich(rec.short_hash)}"
     )
-    c.print(f"  created by {escape(rec.created_by)} at {rec.created_at}")
+    c.print(
+        f"  created by {escape(rec.created_by)} at {sanitize_terminal_text(rec.created_at)}"
+    )
     if rec.rationale:
         c.print(f"  rationale: {escape(rec.rationale)}")
     for i, task in enumerate(rec.tasks):
         params = json.dumps(task.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
         c.print(f"  [{i}] {escape(params)}")
     for path, fp in rec.inputs.items():
-        c.print(f"  input {escape(path)} → {fp[:32]}…")
+        c.print(f"  input {escape(path)} → {escape(fp[:32])}…")
     if rec.task_ids:
-        c.print(f"  tasks: {', '.join(rec.task_ids)}")
+        c.print(f"  tasks: {escape(', '.join(rec.task_ids))}")
     if rec.message:
         c.print(f"  message: {escape(rec.message)}")
 
@@ -99,11 +104,11 @@ def _print(rec: PlanRecord) -> None:
 def run_ls(args: argparse.Namespace) -> None:
     plans = _run(lambda: _service(args).list_plans(args.limit))
     if args.json:
-        print(json.dumps([_as_json(p) for p in plans], ensure_ascii=False, indent=2))
+        safe_print(json.dumps([_as_json(p) for p in plans], ensure_ascii=False, indent=2))
         return
     for p in plans:
         kinds = ",".join(t.task_type for t in p.tasks)
-        print(f"{p.plan_id}  v{p.version}  {p.state.value:<22} {kinds:<16} {p.updated_at}")
+        safe_print(f"{p.plan_id}  v{p.version}  {p.state.value:<22} {kinds:<16} {p.updated_at}")
 
 
 def run_show(args: argparse.Namespace) -> None:
@@ -116,16 +121,16 @@ def run_show(args: argparse.Namespace) -> None:
 
         svg = render_plan_svg(rec.tasks, rec.plan_id, rec.state.value)
         Path(args.diagram).expanduser().write_text(svg, encoding="utf-8")
-        print(T(
+        safe_print(T(
             f"diagram written to {args.diagram}",
             f"流程图已写入 {args.diagram}",
         ))
     if args.json:
-        print(json.dumps(_as_json(rec), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(_as_json(rec), ensure_ascii=False, indent=2))
         return
     _print(rec)
     if rec.state.value == "awaiting_confirmation":
-        print(
+        safe_print(
             T(
                 f"\nConfirm: bacmap plan confirm {rec.plan_id} --version {rec.version} "
                 f"--hash {rec.short_hash}",
@@ -155,11 +160,12 @@ def run_confirm(args: argparse.Namespace) -> None:
             raise SystemExit(T("Cancelled", "已取消"))
         expected = rec.plan_hash
     out = _run(lambda: service.confirm(plan_id, rec.version, expected, _actor()))
+    failed = out.state.value == "failed"
     if args.json:
-        print(json.dumps(_as_json(out), ensure_ascii=False, indent=2))
-        return
-    _print(out)
-    if out.state.value == "failed":
+        safe_print(json.dumps(_as_json(out), ensure_ascii=False, indent=2))
+    else:
+        _print(out)
+    if failed:
         raise SystemExit(1)
 
 
@@ -167,7 +173,7 @@ def run_reject(args: argparse.Namespace) -> None:
     service = _service(args)
     plan_id = _run(lambda: _resolve_plan_id(service, args.plan_id))
     out = _run(lambda: service.reject(plan_id, args.version, args.reason, _actor()))
-    print(
+    safe_print(
         T(
             f"plan {out.plan_id} v{out.version} rejected",
             f"plan {out.plan_id} v{out.version} 已拒绝",

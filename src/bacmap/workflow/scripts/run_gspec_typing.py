@@ -142,22 +142,61 @@ def _route(species_json: Path) -> tuple[str, str, str]:
 
 
 def _effective_databases(
-    species_json: Path | None, selection_path: Path | None, sample: str
+    species_json: Path | None,
+    selection_path: Path | None,
+    sample: str,
+    declared_species: str = "",
 ) -> tuple[list[str], dict[str, str], bool]:
     """Return (databases, species block, routed).
 
     ``routed=False`` means "no species verdict available, use --databases";
     ``routed=True`` with an empty list means "verdict available but no
     species-specific databases" (low confidence / unknown / user override).
+
+    Workflow runs pass the declared (validated) samples.tsv species code as
+    ``declared_species``: that is the same decision used by the DAG/routing
+    and preflight, so gspec cannot silently route to a different species than
+    MLST/cgMLST/report when gside's runtime verdict disagrees.
     """
-    if species_json is None or not species_json.is_file():
-        return [], {}, False
+    from bacmap.core.pathogen_registry import resolve_species
+    from bacmap.core.species_codes import UNK
     from bacmap.core.tool_selection import load_selection
 
+    declared_code = resolve_species(declared_species) if declared_species else None
+    if species_json is None or not species_json.is_file():
+        if declared_code and declared_code != UNK:
+            species_block = {
+                "verdict": "", "code": declared_code,
+                "confidence": "", "source": "declared",
+            }
+            selection = load_selection(selection_path)
+            return (
+                selection.effective_gspec_databases(declared_code, sample=sample),
+                species_block,
+                True,
+            )
+        return [], {}, False
     code, verdict, confidence = _route(species_json)
-    species_block = {"verdict": verdict, "code": code, "confidence": confidence}
+    if declared_code and declared_code != UNK:
+        effective_code = declared_code
+        source = "declared"
+    else:
+        effective_code = code
+        source = "verdict"
+    species_block = {
+        "verdict": verdict,
+        "code": effective_code,
+        "confidence": confidence,
+        "source": source,
+    }
+    if declared_code and declared_code != UNK and code != declared_code:
+        species_block["verdict_code"] = code
     selection = load_selection(selection_path)
-    return selection.effective_gspec_databases(code, sample=sample), species_block, True
+    return (
+        selection.effective_gspec_databases(effective_code, sample=sample),
+        species_block,
+        True,
+    )
 
 
 def _screen_tsv_genes(path: Path) -> list[str]:
@@ -169,12 +208,18 @@ def _screen_tsv_genes(path: Path) -> list[str]:
     from bacmap.core.utils import parse_abricate_tsv, parse_gspec_report
 
     try:
-        if path.suffix == ".json":
-            rows = parse_gspec_report(path.read_text(encoding="utf-8"))
-        else:
-            rows = parse_abricate_tsv(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return []
+    if path.suffix == ".json":
+        try:
+            rows = parse_gspec_report(text)
+        except ValueError:
+            if not text.lstrip().startswith("#"):
+                return []
+            rows = parse_abricate_tsv(text)
+    else:
+        rows = parse_abricate_tsv(text)
     seen: list[str] = []
     for row in rows:
         gene = str(row.get("GENE", "")).strip()
@@ -191,12 +236,20 @@ def _derive_typing_tsv(screen_json: Path) -> Path | None:
     """
     import tempfile
 
-    from bacmap.core.utils import parse_gspec_report
+    from bacmap.core.utils import parse_abricate_tsv, parse_gspec_report
 
     try:
-        rows = parse_gspec_report(screen_json.read_text(encoding="utf-8"))
+        text = screen_json.read_text(encoding="utf-8")
     except OSError:
         return None
+    try:
+        rows = parse_gspec_report(text)
+    except ValueError:
+        # Legacy run directories may still carry an abricate-style TSV screen
+        # product; anything else is malformed and must fail the stage.
+        if not text.lstrip().startswith("#"):
+            return None
+        rows = parse_abricate_tsv(text)
     header = [
         "#FILE", "SEQUENCE", "START", "END", "STRAND", "GENE", "COVERAGE",
         "COVERAGE_MAP", "GAPS", "%COVERAGE", "%IDENTITY", "DATABASE",
@@ -332,22 +385,28 @@ def _screen_and_type(
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             return {"kind": "cluster", "status": "failed", "stage": "screen",
-                    "error": _run_error(exc, timeout)}
+                    "error": _run_error(exc, timeout), "returncode": None}
         if sp.returncode != 0 or not screen_json.is_file():
             code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
             if code == "DATABASE_NOT_FOUND":
                 return {"kind": "cluster", "status": "unavailable",
-                        "error": message or f"database {db} not installed"}
+                        "error": message or f"database {db} not installed",
+                        "returncode": sp.returncode}
+            detail = (message or sp.stderr or "").strip()
+            if not detail:
+                detail = f"gspec screen exited with {sp.returncode}"
             return {"kind": "cluster", "status": "failed", "stage": "screen",
-                    "error": (message or sp.stderr or "")[-500:]}
+                    "error": detail[-500:], "returncode": sp.returncode}
         try:
             document = json.loads(screen_json.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             return {"kind": "cluster", "status": "failed", "stage": "screen",
-                    "error": f"invalid cluster JSON: {exc}"}
+                    "error": f"invalid cluster JSON: {exc}",
+                    "returncode": sp.returncode}
         if not isinstance(document, dict):
             return {"kind": "cluster", "status": "failed", "stage": "screen",
-                    "error": "cluster JSON is not an object"}
+                    "error": "cluster JSON is not an object",
+                    "returncode": sp.returncode}
         return _cluster_result(document)
 
     # v1.10.21：gene 库 screen 以 JSON 为结果产物（gspec.report/1，含工具
@@ -364,7 +423,7 @@ def _screen_and_type(
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"kind": "gene", "status": "failed", "stage": "screen",
-                "error": _run_error(exc, timeout)}
+                "error": _run_error(exc, timeout), "returncode": None}
     if sp.returncode != 0 or not screen_json.is_file():
         code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
         if code == "DATABASE_NOT_FOUND":
@@ -389,7 +448,7 @@ def _screen_and_type(
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             return {"kind": "gene", "status": "failed", "stage": "typing",
-                    "error": _run_error(exc, timeout)}
+                    "error": _run_error(exc, timeout), "returncode": None}
         payload: dict[str, Any] = {}
         if tp.stdout.strip():
             try:
@@ -415,7 +474,12 @@ def _screen_and_type(
                 status = "unavailable"
             else:
                 status = "failed"
-            out: dict[str, Any] = {"kind": "gene", "status": status, "error": message or code}
+            out: dict[str, Any] = {
+                "kind": "gene",
+                "status": status,
+                "error": message or code,
+                "returncode": tp.returncode,
+            }
             if status == "failed":
                 out["stage"] = "typing"
             if status == "no_scheme":
@@ -425,14 +489,17 @@ def _screen_and_type(
             return out
         if tp.returncode != 0:
             return {"kind": "gene", "status": "failed", "stage": "typing",
-                    "error": (tp.stderr or "")[-500:]}
+                    "error": (tp.stderr or "").strip()[-500:] or
+                    f"gspec typing exited with {tp.returncode}",
+                    "returncode": tp.returncode}
         if not payload:
             return {"kind": "gene", "status": "failed", "stage": "typing",
-                    "error": "non-JSON output"}
+                    "error": "non-JSON output", "returncode": tp.returncode}
         schemes = _phenotypes(payload)
         if not schemes:
             return {"kind": "gene", "status": "failed", "stage": "typing",
-                    "error": "no phenotypes in typing result"}
+                    "error": "no phenotypes in typing result",
+                    "returncode": tp.returncode}
         return {
             "kind": "gene",
             "status": "ran",
@@ -457,8 +524,11 @@ def run(
     selection_path: Path | None = None,
     threads: int = 1,
     datadir: str = "",
+    declared_species: str = "",
 ) -> int:
-    dbs, species_block, routed = _effective_databases(species_json, selection_path, sample)
+    dbs, species_block, routed = _effective_databases(
+        species_json, selection_path, sample, declared_species
+    )
     if not routed:
         dbs = list(databases)
     dbs = [d for d in dbs if d and d not in _HANDLED_ELSEWHERE]
@@ -505,13 +575,23 @@ def run(
         )
         for db in dbs
     }
-    status = "ran" if any(r["status"] == "ran" for r in results.values()) else "empty"
+    statuses = {str(r.get("status") or "") for r in results.values()}
+    if "failed" in statuses:
+        status = "failed"
+    elif "ran" in statuses:
+        status = "ran"
+    elif statuses == {"no_scheme"}:
+        status = "no_scheme"
+    elif "unavailable" in statuses and not (statuses - {"unavailable", "no_scheme"}):
+        status = "unavailable"
+    else:
+        status = "empty"
     out.write_text(
         json.dumps({**payload, "status": status, "databases": results},
                    ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    return 0
+    return 1 if status == "failed" else 0
 
 
 def main() -> int:
@@ -523,6 +603,7 @@ def main() -> int:
     ap.add_argument("--species", default="", help="gside species_id.json（工作流路径）")
     ap.add_argument("--sample", default="", help="样本 ID（单样本覆盖）")
     ap.add_argument("--selection", default="", help="tool_selection.yaml 路径")
+    ap.add_argument("--declared-species", default="", help="samples.tsv 声明的物种（与 DAG 路由一致）")
     ap.add_argument("--datadir", default="", help="gspec datadir")
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=600)
@@ -538,6 +619,7 @@ def main() -> int:
         selection_path=Path(args.selection) if args.selection else None,
         threads=args.threads,
         datadir=args.datadir,
+        declared_species=args.declared_species,
     )
 
 

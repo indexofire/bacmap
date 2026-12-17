@@ -30,6 +30,7 @@ const attachInput = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 let creatingSession = false
+let manualSessionSwitch = false
 let uploadGeneration = 0
 // 抽屉被拖窄（或窄屏）时，会话/后端两个下拉挤不下：收进「…」弹层
 const root = ref<HTMLElement | null>(null)
@@ -126,9 +127,11 @@ watch(
 watch(
   () => chat.activeSessionId.value,
   (nextId, previousId) => {
+    const explicit = manualSessionSwitch
+    manualSessionSwitch = false
     // 首次上传/发送时 ensureSession 会从「新对话」创建会话；这不是用户切换会话，
-    // 保留输入与附件。其余会话变化（侧栏切换/新对话）清空组件本地草稿。
-    if (!(creatingSession && !previousId && nextId)) {
+    // 保留输入与附件。其余显式切换（侧栏/新对话）清空组件本地草稿。
+    if (explicit || !((creatingSession || chat.sessionCreating.value) && !previousId && nextId)) {
       input.value = ''
       attachments.value = []
       uploadGeneration += 1
@@ -158,13 +161,24 @@ async function ensureComposerSession(): Promise<string | null> {
   }
 }
 
-function submit() {
+async function submit() {
   const text = input.value
   if ((!text.trim() && !attachments.value.length) || chat.streaming.value || uploading.value) return
-  const files = attachments.value
+  const files = attachments.value.slice()
   input.value = ''
   attachments.value = []
-  void chat.sendMessage(text, pageContext.value, files)
+  const accepted = await chat.sendMessage(text, pageContext.value, files)
+  if (!accepted) {
+    // 提交未能启动（例如创建会话失败）：回填用户输入与已上传附件。
+    if (!input.value) input.value = text
+    if (files.length) {
+      const known = new Set(attachments.value.map((item) => item.attachment_id))
+      attachments.value = [
+        ...attachments.value,
+        ...files.filter((item) => !known.has(item.attachment_id)),
+      ]
+    }
+  }
 }
 
 function pickAttachment() {
@@ -225,10 +239,35 @@ function switchMode() {
   }
 }
 
+
+function pickSession(id: string) {
+  if (!id) {
+    startNewSession()
+    return
+  }
+  manualSessionSwitch = true
+  const before = chat.activeSessionId.value
+  void chat.selectSession(id)
+  if (chat.activeSessionId.value === before) manualSessionSwitch = false
+}
+
+function startNewSession() {
+  if (chat.activeSessionId.value === '') {
+    chat.newSession()
+    input.value = ''
+    attachments.value = []
+    uploadGeneration += 1
+    uploading.value = false
+    return
+  }
+  manualSessionSwitch = true
+  const ok = chat.newSession()
+  if (!ok) manualSessionSwitch = false
+}
+
 function onSessionPick(event: Event) {
   const id = (event.target as HTMLSelectElement).value
-  if (id) void chat.selectSession(id)
-  else chat.newSession()
+  pickSession(id)
 }
 
 function backendLabel(id: string): string {
@@ -258,6 +297,17 @@ function backendLabel(id: string): string {
           {{ s.title || '未命名会话' }}
         </option>
       </select>
+      <button
+        v-if="mode === 'drawer' && !narrow && chat.sessionsHasMore.value"
+        class="icon-btn"
+        type="button"
+        :disabled="chat.sessionsLoading.value"
+        title="加载更多会话"
+        aria-label="加载更多会话"
+        @click="chat.loadMoreSessions()"
+      >
+        <Icon name="chevron-down" :size="14" />
+      </button>
       <select
         v-if="multiBackend && !narrow"
         class="input ws__backend"
@@ -313,7 +363,7 @@ function backendLabel(id: string): string {
             type="button"
             class="ws__more-item"
             :class="{ 'is-active': !chat.activeSessionId.value }"
-            @click="chat.newSession(); moreOpen = false"
+            @click="startNewSession(); moreOpen = false"
           >
             新对话
           </button>
@@ -324,9 +374,18 @@ function backendLabel(id: string): string {
             class="ws__more-item"
             :class="{ 'is-active': chat.activeSessionId.value === s.session_id }"
             :title="s.title || '未命名会话'"
-            @click="chat.selectSession(s.session_id); moreOpen = false"
+            @click="pickSession(s.session_id); moreOpen = false"
           >
             {{ s.title || '未命名会话' }}
+          </button>
+          <button
+            v-if="chat.sessionsHasMore.value"
+            type="button"
+            class="ws__more-item muted"
+            :disabled="chat.sessionsLoading.value"
+            @click="chat.loadMoreSessions()"
+          >
+            {{ chat.sessionsLoading.value ? '加载中…' : '加载更多会话' }}
           </button>
         </div>
         <div v-if="chat.runtimeMeta.value?.endpoint" class="ws__more-meta mono">
@@ -335,7 +394,7 @@ function backendLabel(id: string): string {
       </div>
 
       <span class="ws__spacer" />
-      <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="chat.newSession()">
+      <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="startNewSession()">
         <Icon name="plus" />
       </button>
       <button

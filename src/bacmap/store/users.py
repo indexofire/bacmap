@@ -57,6 +57,14 @@ class User:
         return self.display_name or self.username
 
 
+@dataclass(frozen=True)
+class _AuthSnapshot:
+    """authenticate 时读到的凭据版本快照（password hash + 单调 updated_at）。"""
+
+    password_hash: str
+    updated_at: str
+
+
 USERS_DDL = """
 CREATE TABLE IF NOT EXISTS users (
     user_id      TEXT PRIMARY KEY,
@@ -103,6 +111,21 @@ ACCOUNT_INDEXES = (
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _next_stamp(previous: str | None = None) -> str:
+    """生成严格大于 previous 的 ISO 时间戳，作为 credentials/state fencing 版本。"""
+    now = datetime.now(UTC)
+    if previous:
+        try:
+            old = datetime.fromisoformat(previous)
+            if old.tzinfo is None:
+                old = old.replace(tzinfo=UTC)
+            if now <= old:
+                now = old + timedelta(microseconds=1)
+        except ValueError:
+            pass
+    return now.isoformat()
 
 
 def _scrypt(password: str, salt: bytes) -> bytes:
@@ -186,8 +209,10 @@ class UserService:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 30000")
+        self._auth_snapshots: dict[str, _AuthSnapshot] = {}
 
     def close(self) -> None:
+        self._auth_snapshots.clear()
         self._conn.close()
 
     def __enter__(self) -> UserService:
@@ -284,9 +309,10 @@ class UserService:
                 and role_value != Role.ADMIN.value
             ):
                 self._guard_last_admin(user)
+            new_updated = _next_stamp(user.updated_at)
             cur = self._conn.execute(
                 "UPDATE users SET role = ?, updated_at = ? WHERE user_id = ?",
-                (role_value, _now(), user_id),
+                (role_value, new_updated, user_id),
             )
             if cur.rowcount == 0:
                 raise KeyError(user_id)
@@ -302,9 +328,10 @@ class UserService:
             user = _row_to_user(row)
             if disabled and not user.disabled:
                 self._guard_last_admin(user)
+            new_updated = _next_stamp(user.updated_at)
             cur = self._conn.execute(
                 "UPDATE users SET disabled = ?, updated_at = ? WHERE user_id = ?",
-                (1 if disabled else 0, _now(), user_id),
+                (1 if disabled else 0, new_updated, user_id),
             )
             if cur.rowcount == 0:
                 raise KeyError(user_id)
@@ -317,9 +344,14 @@ class UserService:
         encoded = hash_password(password)
         # 改密与旧会话/令牌作废在同一 IMMEDIATE 事务内提交，不留中间态。
         with self._immediate():
+            row = self._conn.execute(
+                "SELECT updated_at FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(user_id)
             cur = self._conn.execute(
                 "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
-                (encoded, _now(), user_id),
+                (encoded, _next_stamp(str(row["updated_at"] or "")), user_id),
             )
             if cur.rowcount == 0:
                 raise KeyError(user_id)
@@ -327,22 +359,61 @@ class UserService:
             self._revoke_user_tokens_in_tx(user_id)
 
     def authenticate(self, username: str, password: str) -> User | None:
-        user = self.get_by_username(username)
-        if user is None:
-            # 未知用户名也跑一次 scrypt，降低按响应时间枚举用户名的可能。
+        try:
+            value = validate_username(username)
+        except ValueError:
             verify_password(password, _DUMMY_HASH)
             return None
         try:
-            encoded = self._conn.execute(
-                "SELECT password_hash FROM users WHERE user_id = ?", (user.user_id,)
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE username = ?", (value,)
             ).fetchone()
         except sqlite3.Error:
             return None
-        if encoded is None or not verify_password(password, str(encoded[0])):
+        if row is None:
+            # 未知用户名也跑一次 scrypt，降低按响应时间枚举用户名的可能。
+            verify_password(password, _DUMMY_HASH)
             return None
-        if user.disabled:
+        encoded = str(row["password_hash"] or "")
+        if not verify_password(password, encoded):
             return None
+        if bool(row["disabled"]):
+            return None
+        user = _row_to_user(row)
+        self._auth_snapshots[user.user_id] = _AuthSnapshot(
+            password_hash=encoded,
+            updated_at=str(row["updated_at"] or ""),
+        )
         return user
+
+    def _check_issuance_in_tx(self, user_id: str) -> sqlite3.Row:
+        """在 BEGIN IMMEDIATE 内复核账户状态与登录时的凭据版本快照。
+
+        改密/禁用/启用都会推进 ``updated_at``（单调 fence），因此即使状态在
+        authenticate 的慢 scrypt 之后被改回，快照不一致也会拒绝签发新凭据。
+        """
+        row = self._conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        snapshot = self._auth_snapshots.pop(user_id, None)
+        if row is None:
+            if snapshot is not None:
+                raise ValueError(
+                    "account credentials changed during sign-in; please retry"
+                )
+            raise ValueError("account is not available")
+        if snapshot is not None:
+            if (
+                bool(row["disabled"])
+                or str(row["password_hash"] or "") != snapshot.password_hash
+                or str(row["updated_at"] or "") != snapshot.updated_at
+            ):
+                raise ValueError(
+                    "account credentials changed during sign-in; please retry"
+                )
+        elif bool(row["disabled"]):
+            raise ValueError("account is not available")
+        return row
 
     def _guard_last_admin(self, user: User) -> None:
         if user.role is Role.ADMIN and self.count_admins() <= 1:
@@ -368,27 +439,27 @@ class UserService:
         client_ip: str = "",
         user_agent: str = "",
     ) -> str:
-        user = self.get(user_id)
-        if user is None or user.disabled:
-            raise ValueError("account is not available")
         token = secrets.token_urlsafe(32)
-        now = datetime.now(UTC)
-        self._conn.execute(
-            "INSERT INTO web_sessions"
-            " (session_hash, user_id, created_at, expires_at, last_seen_at,"
-            "  client_ip, user_agent)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (
-                self._session_hash(token),
-                user_id,
-                now.isoformat(),
-                (now + timedelta(seconds=max(60, ttl_s))).isoformat(),
-                now.isoformat(),
-                client_ip[:128],
-                user_agent[:400],
-            ),
-        )
-        self._conn.commit()
+        # 与 set_disabled/set_password 的 REPLACE/撤销事务线性化：状态检查与
+        # 插入必须在同一 BEGIN IMMEDIATE 写事务中完成。
+        with self._immediate():
+            self._check_issuance_in_tx(user_id)
+            now = datetime.now(UTC)
+            self._conn.execute(
+                "INSERT INTO web_sessions"
+                " (session_hash, user_id, created_at, expires_at, last_seen_at,"
+                "  client_ip, user_agent)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    self._session_hash(token),
+                    user_id,
+                    now.isoformat(),
+                    (now + timedelta(seconds=max(60, ttl_s))).isoformat(),
+                    now.isoformat(),
+                    client_ip[:128],
+                    user_agent[:400],
+                ),
+            )
         return token
 
     def resolve_session(self, token: str) -> tuple[User, str] | None:
@@ -461,36 +532,39 @@ class UserService:
     def create_api_token(
         self, user_id: str, name: str = "", *, expires_days: int = 0
     ) -> str:
-        user = self.get(user_id)
-        if user is None or user.disabled:
-            raise ValueError("account is not available")
         token = "bm_" + secrets.token_urlsafe(32)
-        now = datetime.now(UTC)
-        expires = (
-            (now + timedelta(days=expires_days)).isoformat() if expires_days > 0 else ""
-        )
-        for _ in range(5):
-            token_id = "tk_" + secrets.token_hex(12)
-            try:
-                self._conn.execute(
-                    "INSERT INTO api_tokens"
-                    " (token_hash, token_id, user_id, name, created_at, last_used_at,"
-                    "  expires_at, revoked_at) VALUES (?,?,?,?,?,?,?, '')",
-                    (
-                        self._token_hash(token),
-                        token_id,
-                        user_id,
-                        name.strip()[:120],
-                        now.isoformat(),
-                        "",
-                        expires,
-                    ),
-                )
-                return token
-            except sqlite3.IntegrityError:
-                # token_id 碰撞（极低概率）或同一明文重复——重试新 id/明文。
-                token = "bm_" + secrets.token_urlsafe(32)
-        raise RuntimeError("failed to allocate a unique API token id")
+        with self._immediate():
+            self._check_issuance_in_tx(user_id)
+            now = datetime.now(UTC)
+            expires = (
+                (now + timedelta(days=expires_days)).isoformat()
+                if expires_days > 0
+                else ""
+            )
+            for _ in range(5):
+                token_id = "tk_" + secrets.token_hex(12)
+                try:
+                    self._conn.execute(
+                        "INSERT INTO api_tokens"
+                        " (token_hash, token_id, user_id, name, created_at, last_used_at,"
+                        "  expires_at, revoked_at) VALUES (?,?,?,?,?,?,?, '')",
+                        (
+                            self._token_hash(token),
+                            token_id,
+                            user_id,
+                            name.strip()[:120],
+                            now.isoformat(),
+                            "",
+                            expires,
+                        ),
+                    )
+                    break
+                except sqlite3.IntegrityError:
+                    # token_id 碰撞（极低概率）或同一明文重复——重试新 id/明文。
+                    token = "bm_" + secrets.token_urlsafe(32)
+            else:
+                raise RuntimeError("failed to allocate a unique API token id")
+        return token
 
     def resolve_api_token(self, token: str) -> User | None:
         if not token:
@@ -541,7 +615,7 @@ class UserService:
             return False
         cur = self._conn.execute(
             "UPDATE api_tokens SET revoked_at = ?"
-            " WHERE user_id = ? AND token_id = ?",
+            " WHERE user_id = ? AND token_id = ? AND revoked_at = ''",
             (_now(), user_id, token_id),
         )
         self._conn.commit()

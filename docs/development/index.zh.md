@@ -14,7 +14,7 @@ pixi shell
 回退到没有 DBOS 的 Python）。
 
 ```bash
-pixi run -e dev test          # pytest；当前基线 2607 passed
+pixi run -e dev test          # pytest；当前基线 3514 passed
 pixi run -e dev lint          # ruff（src + tests）
 pixi run -e dev typecheck     # 对 src/bacmap 跑 mypy
 pixi run -e dev contracts     # import-linter（6 条契约）
@@ -92,23 +92,23 @@ core ← store ← tools ← workflow ← tasks ← application ← interfaces
 
 ## 5. 新增工具
 
-1. 在 `tools/schemas.py` 中添加 JSON schema。
-2. 用 `@tool_handler` 实现处理器（错误会变成 `{"error": "<type>"}`）。
-3. 在 `tools/registry.py` 中注册，并标明 `effect`、`trust_layer` 与 `output_data_class`。
+1. 在 `tools/models.py` 中添加严格 pydantic 输入模型（`extra="forbid"`），并在
+   `TOOL_DESCRIPTIONS` 中登记工具描述；MCP/chat 的 JSON Schema 由模型生成。
+2. 实现处理器：类型化路径返回统一 `ToolResult` 信封（`ok/data/error/evidence`）；
+   legacy dict→JSON 辅助函数保留 JSON 字符串，由 `tools/typed.py` 包装。
+3. 在 `tools/registry.py` 中注册，并标明 `effect`、`trust_layer`、`output_data_class` 与输入模型。
    写工具不得直接注册进 MCP。
-4. 为正常路径、无效输入与数据分级行为添加测试。
+4. 为正常路径、无效输入（枚举/未知字段）、类型化 `ToolResult` 信封与数据分级行为添加测试。
 5. 更新[工具注册表](../reference/tools.zh.md)；若可见性变化，也更新 MCP 文档。
 
 ```python
-# tools/schemas.py
-MY_TOOL = {
-    "name": "bio_my_tool",
-    "description": "...",
-    "parameters": {"type": "object", "properties": {...}, "required": [...]},
-}
+# tools/models.py
+class BioMyToolInput(ToolInput):          # extra="forbid"
+    target: str
+    mode: Literal["fast", "full"] = "fast"
 
 # tools/registry.py
-("bio_my_tool", schemas.MY_TOOL, my_module.my_tool),
+("bio_my_tool", models.BioMyToolInput, my_module.my_tool),
 "bio_my_tool": (TrustLayer.L2, Effect.COMPUTE, DataClass.D3, False),
 ```
 
@@ -149,9 +149,9 @@ dev/               仅本地的调研笔记/脚本（不入库）
 ## 9. 版本管理
 
 - 程序版本：`pyproject.toml` / `pixi.toml`（当前 0.1.12），仅在明确发布决定后更改。
-- 冻结设计修订：`docs/concepts/frozen-design.zh.md` 中的标题与修订表（v1.10.92），
+- 冻结设计修订：`docs/concepts/frozen-design.zh.md` 中的标题与修订表（v1.10.94），
   独立于程序版本。
-- 测试基线：`AGENTS.md` 规则 7（当前 3081）。
+- 测试基线：`AGENTS.md` 规则 7（当前 3514）。
 
 ## 10. 提交清单
 

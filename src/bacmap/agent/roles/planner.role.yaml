@@ -1,0 +1,13 @@
+# 研究计划器（把自然语言问题编译成研究 DAG 草案；只提案、不确认、不执行）
+# 冻结设计 §4.4 角色清单格式；权限由本文件决定（SKILL.md 只是指导）
+name: planner
+task_types: [research]
+min_model_tier: T2
+allowed_locations: [local, lan]
+max_data_class: D2
+trust_layer: L2
+tools: []
+fs_scope:
+  read: []
+  write: []
+network: false

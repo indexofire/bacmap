@@ -51,6 +51,18 @@ def _valid_candidate() -> dict:
                     "city": "Shenzhen",
                     "sample_source": "food",
                 },
+                "checks": {
+                    "analysis_ok": True,
+                    "qc_ok": True,
+                    "metadata_ok": True,
+                },
+                "qc": {
+                    "ok": True,
+                    "status": "passed",
+                    "source": "reads",
+                    "passed_filter_reads": 1000,
+                    "total_reads": 1000,
+                },
             }
         ],
         "excluded": [],

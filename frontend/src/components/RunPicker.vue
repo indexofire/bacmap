@@ -1,41 +1,179 @@
 <script setup lang="ts">
-/** 运行记录选择器：按 run ID、样本 ID 或日期搜索，避免让用户背 32 位 ID。 */
-import { computed, ref } from 'vue'
+/** 运行记录选择器：服务端分页浏览最近记录，并按关键词翻页扫描全部 run。 */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import { api } from '../api'
 import { fmtTime, shortId } from '../lib/format'
+import { RUN_PAGE_LIMIT, scanRuns } from '../lib/runs'
 import type { RunRow } from '../types'
 
-const props = defineProps<{ modelValue: string; runs: RunRow[] }>()
+const props = defineProps<{ modelValue: string; excludeRunId?: string }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
+const SEARCH_MATCH_LIMIT = 50
 const query = ref('')
 const open = ref(false)
 const includeIncomplete = ref(false)
+const runs = ref<RunRow[]>([])
+const runCache = ref<Record<string, RunRow>>({})
+const fetchedSelected = ref<RunRow | null>(null)
+const total = ref(0)
+const loadedCount = ref(0)
+const loading = ref(false)
+const error = ref('')
+const hadMore = ref(false)
+const searchTruncated = ref(false)
+const scanProgress = ref('')
+let timer: ReturnType<typeof setTimeout> | undefined
+let requestSeq = 0
 
-const selected = computed(() => props.runs.find((run) => run.run_id === props.modelValue))
+const isSearching = computed(() => query.value.trim().length > 0)
 
-const candidates = computed(() =>
-  includeIncomplete.value ? props.runs : props.runs.filter((run) => run.usable !== false),
+const selected = computed<RunRow | null>(() => {
+  if (!props.modelValue) return null
+  return (
+    runs.value.find((run) => run.run_id === props.modelValue) ??
+    runCache.value[props.modelValue] ??
+    fetchedSelected.value
+  )
+})
+
+function normalizeRuns(items: RunRow[]): RunRow[] {
+  return items.filter((run) => run.run_id !== props.excludeRunId)
+}
+
+function remember(items: RunRow[]) {
+  if (!items.length) return
+  const next = { ...runCache.value }
+  for (const item of items) next[item.run_id] = item
+  runCache.value = next
+}
+
+async function fetchSelected(id: string) {
+  if (!id || runCache.value[id] || runs.value.some((run) => run.run_id === id)) return
+  try {
+    const run = await api.getRun(id)
+    remember([run])
+    if (props.modelValue === id) fetchedSelected.value = run
+  } catch {
+    // 已选 run 不在当前列表时仍允许清除选择。
+  }
+}
+
+watch(
+  () => props.modelValue,
+  (id) => {
+    if (id) void fetchSelected(id)
+    else fetchedSelected.value = null
+  },
+  { immediate: true },
 )
 
-const filtered = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  const rows = q
-    ? candidates.value.filter((run) => {
-        const haystack = [
-          run.run_id,
-          run.task_id ?? '',
-          run.workflow ?? '',
-          run.task_state ?? '',
-          run.started_at ?? '',
-          ...(run.strain_ids ?? []),
-        ]
-          .join(' ')
-          .toLowerCase()
-        return haystack.includes(q)
-      })
-    : candidates.value
-  return rows.slice(0, 50)
+async function loadInitial() {
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  searchTruncated.value = false
+  scanProgress.value = ''
+  try {
+    const page = await api.runsPage(0, RUN_PAGE_LIMIT, 'started_at', 'desc')
+    if (seq !== requestSeq) return
+    remember(page.items)
+    const candidates = includeIncomplete.value
+      ? page.items
+      : page.items.filter((run) => run.usable !== false)
+    runs.value = normalizeRuns(candidates)
+    total.value = page.total
+    loadedCount.value = page.items.length
+    hadMore.value = page.items.length > 0 && page.items.length < page.total
+  } catch (err) {
+    if (seq !== requestSeq) return
+    error.value = err instanceof Error ? err.message : '加载运行记录失败'
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+async function loadMore() {
+  if (loading.value || isSearching.value || !hadMore.value) return
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  try {
+    const page = await api.runsPage(loadedCount.value, RUN_PAGE_LIMIT, 'started_at', 'desc')
+    if (seq !== requestSeq) return
+    remember(page.items)
+    const candidates = includeIncomplete.value
+      ? page.items
+      : page.items.filter((run) => run.usable !== false)
+    const known = new Set(runs.value.map((run) => run.run_id))
+    runs.value = [...runs.value, ...normalizeRuns(candidates).filter((run) => !known.has(run.run_id))]
+    total.value = page.total
+    loadedCount.value += page.items.length
+    hadMore.value = page.items.length > 0 && loadedCount.value < page.total
+  } catch (err) {
+    if (seq !== requestSeq) return
+    error.value = err instanceof Error ? err.message : '加载更多运行记录失败'
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+async function searchAll() {
+  const q = query.value.trim()
+  if (!q) {
+    await loadInitial()
+    return
+  }
+  const seq = ++requestSeq
+  loading.value = true
+  error.value = ''
+  hadMore.value = false
+  searchTruncated.value = false
+  scanProgress.value = '正在搜索全部运行记录…'
+  try {
+    const result = await scanRuns({
+      query: q,
+      includeIncomplete: includeIncomplete.value,
+      maxMatches: SEARCH_MATCH_LIMIT,
+      isCancelled: () => seq !== requestSeq,
+      onPage: (loaded, all) => {
+        if (seq === requestSeq) scanProgress.value = `正在搜索全部运行记录… ${loaded}/${all}`
+      },
+    })
+    if (seq !== requestSeq) return
+    remember(result.items)
+    runs.value = normalizeRuns(result.items)
+    total.value = result.total
+    loadedCount.value = result.scanned
+    searchTruncated.value = result.truncated
+    scanProgress.value = ''
+  } catch (err) {
+    if (seq !== requestSeq) return
+    error.value = err instanceof Error ? err.message : '搜索运行记录失败'
+    scanProgress.value = ''
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+function scheduleReload() {
+  if (timer) clearTimeout(timer)
+  timer = setTimeout(() => {
+    timer = undefined
+    if (!open.value) return
+    if (isSearching.value) void searchAll()
+    else void loadInitial()
+  }, 250)
+}
+
+watch([query, includeIncomplete], () => {
+  if (!open.value) return
+  scheduleReload()
+})
+
+watch(open, (value) => {
+  if (value) scheduleReload()
 })
 
 function label(run: RunRow): string {
@@ -60,6 +198,11 @@ function clear(): void {
   emit('update:modelValue', '')
   open.value = true
 }
+
+onBeforeUnmount(() => {
+  if (timer) clearTimeout(timer)
+  requestSeq += 1
+})
 </script>
 
 <template>
@@ -84,6 +227,15 @@ function clear(): void {
         <Icon name="x" :size="13" />
       </button>
     </div>
+    <div v-else-if="modelValue" class="run-picker__selected">
+      <button type="button" class="run-picker__current" @click="open = !open">
+        <span class="run-picker__samples mono">已选择运行 {{ shortId(modelValue, 18) }}</span>
+        <Icon :name="open ? 'chevron-up' : 'chevron-down'" :size="14" />
+      </button>
+      <button type="button" class="run-picker__clear" title="清除选择" @click="clear">
+        <Icon name="x" :size="13" />
+      </button>
+    </div>
     <button v-else type="button" class="run-picker__empty" @click="open = !open">
       <Icon name="search" :size="14" />
       选择运行记录（可按样本编号搜索）
@@ -96,7 +248,7 @@ function clear(): void {
         <input
           v-model="query"
           type="search"
-          placeholder="搜索 run ID、样本编号或日期…"
+          placeholder="搜索 run ID、样本编号或日期（扫描全部 run）"
           autofocus
         />
       </label>
@@ -104,9 +256,21 @@ function clear(): void {
         <input v-model="includeIncomplete" type="checkbox" />
         显示失败/未完成 run（仅供排查或重分析）
       </label>
+      <p v-if="loading || scanProgress" class="card__hint" style="padding: 0 10px 8px" role="status">
+        <span v-if="loading" class="spinner" />
+        {{ scanProgress || (isSearching ? '正在搜索…' : '加载中…') }}
+      </p>
+      <p v-if="error" class="form-error" style="margin: 0 10px 8px" role="alert">
+        {{ error }}
+        <button
+          class="btn btn--ghost btn--sm"
+          type="button"
+          @click="isSearching ? searchAll() : loadInitial()"
+        >重试</button>
+      </p>
       <div class="run-picker__list">
         <button
-          v-for="run in filtered"
+          v-for="run in runs"
           :key="run.run_id"
           type="button"
           class="run-picker__row"
@@ -125,8 +289,25 @@ function clear(): void {
             <span v-else-if="run.task_id" class="muted">task {{ shortId(run.task_id, 10) }}</span>
           </span>
         </button>
-        <p v-if="!filtered.length" class="card__hint" style="padding: 12px">
-          没有匹配的运行记录；换个样本编号或日期试试。
+        <p v-if="!loading && !error && !runs.length" class="card__hint" style="padding: 12px">
+          {{
+            isSearching
+              ? '全部运行记录中没有匹配项；换个样本编号或日期试试。'
+              : '还没有可用的运行记录。'
+          }}
+        </p>
+        <div v-if="!isSearching && hadMore" class="card__hint" style="padding: 8px 10px">
+          已显示最近 {{ loadedCount }} / 共 {{ total }} 条
+          <button class="link-btn" type="button" :disabled="loading" @click="loadMore">加载更多</button>
+        </div>
+        <p v-else-if="!isSearching && loadedCount < total" class="card__hint" style="padding: 8px 10px">
+          当前显示最近 {{ loadedCount }} / 共 {{ total }} 条；输入关键词可搜索全部运行记录。
+        </p>
+        <p v-if="isSearching && searchTruncated" class="card__hint" style="padding: 8px 10px">
+          匹配超过 {{ SEARCH_MATCH_LIMIT }} 条，仅显示前 {{ SEARCH_MATCH_LIMIT }} 条；请细化关键词。
+        </p>
+        <p v-else-if="isSearching && !searchTruncated && runs.length" class="card__hint" style="padding: 8px 10px">
+          已扫描全部 {{ total }} 条运行记录。
         </p>
       </div>
     </div>

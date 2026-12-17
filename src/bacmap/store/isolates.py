@@ -74,39 +74,93 @@ class IsolateService:
         """
         auto_lineage, auto_passage, _ = parse_isolate_identity(isolate_id)
         now = datetime.now(UTC).isoformat()
-        if specimen_id and owner_user_id:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             existing = self.get(isolate_id)
             if existing is not None:
-                existing_owner = str(existing.get("owner_user_id") or "")
-                if existing_owner and existing_owner != str(owner_user_id):
+                if specimen_id and owner_user_id:
+                    existing_owner = str(existing.get("owner_user_id") or "")
+                    if existing_owner and existing_owner != str(owner_user_id):
+                        raise ValueError(
+                            f"isolate {isolate_id!r} belongs to another user; "
+                            "cannot link it to a specimen"
+                        )
+                self._conn.execute("COMMIT")
+                return
+            if specimen_id and owner_user_id:
+                parent = self._conn.execute(
+                    "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
+                    (specimen_id,),
+                ).fetchone()
+                if (
+                    parent is not None
+                    and str(parent[0] or "")
+                    and str(parent[0]) != str(owner_user_id)
+                ):
                     raise ValueError(
-                        f"isolate {isolate_id!r} belongs to another user; "
-                        "cannot link it to a specimen"
+                        f"specimen {specimen_id!r} belongs to another user; "
+                        "cannot create isolate under it"
                     )
-        self._conn.execute(
-            "INSERT OR IGNORE INTO isolates"
-            " (isolate_id, lineage_id, passage, specimen_id, created_at, updated_at,"
-            "  owner_user_id)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (
-                isolate_id,
-                lineage_id if lineage_id is not None else auto_lineage,
-                passage if passage is not None else auto_passage,
-                specimen_id or None,
-                now,
-                now,
-                owner_user_id or None,
-            ),
-        )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO isolates"
+                " (isolate_id, lineage_id, passage, specimen_id, created_at, updated_at,"
+                "  owner_user_id)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    isolate_id,
+                    lineage_id if lineage_id is not None else auto_lineage,
+                    passage if passage is not None else auto_passage,
+                    specimen_id or None,
+                    now,
+                    now,
+                    owner_user_id or None,
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def set_specimen(self, isolate_id: str, specimen_id: str) -> bool:
-        """显式设置菌株所属样本；返回是否命中该菌株。"""
+        """显式设置菌株所属样本；返回是否命中该菌株。
+
+        与样本删除同一写锁下复核目标存在性：并发删除样本后不得把菌株重新
+        指向已删除的 specimen_id（历史遗留的悬空重绑链仍允许迁移修复）。
+        """
         now = datetime.now(UTC).isoformat()
-        cur = self._conn.execute(
-            "UPDATE isolates SET specimen_id = ?, updated_at = ? WHERE isolate_id = ?",
-            (specimen_id, now, isolate_id),
-        )
-        return cur.rowcount > 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT specimen_id FROM isolates WHERE isolate_id = ?", (isolate_id,)
+            ).fetchone()
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                return False
+            target = self._conn.execute(
+                "SELECT 1 FROM specimens WHERE specimen_id = ?", (specimen_id,)
+            ).fetchone()
+            if target is None:
+                current = str(row[0] or "")
+                legacy_dangling = False
+                if current and current != specimen_id:
+                    old = self._conn.execute(
+                        "SELECT 1 FROM specimens WHERE specimen_id = ?", (current,)
+                    ).fetchone()
+                    legacy_dangling = old is None
+                if not legacy_dangling:
+                    self._conn.execute("ROLLBACK")
+                    return False
+            cur = self._conn.execute(
+                "UPDATE isolates SET specimen_id = ?, updated_at = ? WHERE isolate_id = ?",
+                (specimen_id, now, isolate_id),
+            )
+            self._conn.execute("COMMIT")
+            return cur.rowcount > 0
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def set_owner(self, isolate_id: str, owner_user_id: str | None) -> bool:
         """显式改菌株归属；返回是否命中该菌株。"""
@@ -144,13 +198,14 @@ class IsolateService:
         删除时在同一事务内清掉 ``library_metadata.isolate_id`` 悬空链接，避免
         只存在于 library_metadata 的引用在菌株删除后变成孤儿。
         """
-        exists = self._conn.execute(
-            "SELECT 1 FROM isolates WHERE isolate_id = ?", (isolate_id,)
-        ).fetchone()
-        if exists is None:
-            return False
-        self._conn.execute("BEGIN")
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
+            exists = self._conn.execute(
+                "SELECT 1 FROM isolates WHERE isolate_id = ?", (isolate_id,)
+            ).fetchone()
+            if exists is None:
+                self._conn.execute("ROLLBACK")
+                return False
             self._conn.execute(
                 "UPDATE library_metadata SET isolate_id = NULL WHERE isolate_id = ?",
                 (isolate_id,),
@@ -158,12 +213,14 @@ class IsolateService:
             cur = self._conn.execute(
                 "DELETE FROM isolates WHERE isolate_id = ?", (isolate_id,)
             )
-            deleted = cur.rowcount > 0
+            if cur.rowcount <= 0:
+                raise RuntimeError(f"isolate {isolate_id!r} vanished during delete")
             self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
-        return deleted
+        return True
 
     def count(
         self, *, query: str = "", owner_user_id: str | None = None

@@ -32,7 +32,7 @@ Verify with:
 
 ```bash
 pixi run -e dev contracts
-# Contracts: 5 kept, 0 broken.
+# Contracts: 6 kept, 0 broken.
 ```
 
 ## 2. Component map

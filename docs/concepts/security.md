@@ -105,10 +105,12 @@ deliberately unsupported. The container, not an allow-list, is the security boun
 ### MCP HTTP
 
 - Bearer token is mandatory (`BACMAP_MCP_TOKEN` or `--token-env`).
-- Bound to loopback by default; a non-loopback bind still requires the bearer token and should sit behind a tunnel/firewall.
+- Bind is restricted to loopback (`127.0.0.1`, `::1`, `localhost`) or a unix socket (`--uds`);
+  starting with any non-loopback `--host` is refused (ADR-12), not merely warned about.
 - DNS-rebinding protection via allowed hosts; MCP SDK transport security.
 - stdio sessions use the OS user as actor (`mcp-stdio:<profile>:<user>`); HTTP uses
-  `mcp-http:<profile>`.
+  `mcp-http:<profile>`. `bacmap_record_data` and direct task submissions share the same
+  server-determined actor.
 
 ## 6. Redaction and least privilege
 
@@ -117,8 +119,11 @@ deliberately unsupported. The container, not an allow-list, is the security boun
   `{kind, suggested_fix, recovery_commands}`.
 - `bacmap_task_result` returns gate counts instead of per-sample verdicts under cloud.
 - Tool handlers return only the exception **type** on unexpected failures, not the message/path.
-- Plan read/revise is limited to the client that created the plan.
-- Task cancellation is limited to tasks the same client submitted (directly or via its own plan).
+- Plan read, revise and local confirmation are limited to the client that created the plan; the
+  local dialog shows the full plan parameters (including scripts/drafts, paths and input
+  fingerprints) before the human click, and is registered on stdio transports only.
+- Task status, result, cancellation, watch and notifications are limited to tasks the same client
+  submitted (directly or via its own plan).
 
 ## 7. Threat model
 

@@ -317,7 +317,10 @@ class TestApproval:
                 await pilot.pause()
                 assert calls and calls[0][0] == "task-abc123def456"
                 assert calls[0][2] == "approve"
-                assert calls[0][1] == calls[0][3]  # approver = signature（默认签名）
+                assert calls[0][1] != calls[0][3]  # approver 是人名，signature 是结构化绑定
+                assert "bacmap-approval/v1" in calls[0][3]
+                assert "task-abc123def456" in calls[0][3]
+                assert "object_sha256=" in calls[0][3] and ";at=" in calls[0][3]
 
         asyncio.run(_run())
 
@@ -358,7 +361,10 @@ class TestApproval:
                 await pilot.pause()
                 assert app._pending_approval is not None
                 assert app._pending_approval["task_id"] == "93d8fd57"
-                assert app._pending_approval["signature"] == "张三"
+                assert app._pending_approval["approver"] == "张三"
+                assert "bacmap-approval/v1" in app._pending_approval["signature"]
+                assert "object_sha256=" in app._pending_approval["signature"]
+                assert ";at=" in app._pending_approval["signature"]
 
         asyncio.run(_run())
 

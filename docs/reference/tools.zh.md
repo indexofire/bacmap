@@ -1,9 +1,9 @@
 # bacmap 工具参考
 
 
-`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 26 个已注册工具；它们当前都处于 0.1.0 版本。
+`bacmap.tools.registry` 中的工具注册表是 bacmap 能力的唯一目录。每个条目是一个 `ToolSpec`，包含名称、版本、描述、效果与信任层。单一事实来源同时供给 MCP 服务器与调用工具处理器的各接口。本页记录全部 26 个已注册工具；它们当前都处于 0.2.0 版本；每个工具声明严格 pydantic `input_model`（JSON Schema 由此生成并提供给 MCP/chat），并由类型化处理器返回 `ToolResult` 信封。
 
-每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 16 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes`、`bio_diagnose` 与 `bio_describe_schema`；计划/任务/能力工具另行注册），而 `local-trusted`（管理员显式选择加入）暴露全部 16 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
+每个工具都带有一种效果标签。`read` 工具查询已存储的结果。`compute` 工具运行分析或包装外部二进制程序，但不写入持久状态。`write` 工具会修改 GOM 或数据库，因此它们从不直接注册进 MCP。MCP 服务器暴露 16 个读/计算工具，以及任务工具 `bacmap_submit_task`、`bacmap_task_status`、`bacmap_task_result` 与 `bacmap_task_cancel`（v1.5.2），以及只读数据库预检 `bacmap_database_status`（v1.10.38），计划工具 `bacmap_create_plan`、`bacmap_revise_plan` 与 `bacmap_get_plan`，`bacmap_record_data`（仅 local-trusted，v1.8.4），以及 `bacmap_confirm_plan_locally`（仅 stdio 对话框，v1.9.0）。任务只能通过任务提交，或在 bacmap CLI/Web 中确认的计划进入引擎；不存在由模型确认的工具。在只读模式（`bacmap start mcp --read-only`）下，连任务工具也不会注册。从 v1.5 起，每个 MCP 实例还会按其 **Profile** 裁剪（ADR-12/16）：默认的 `cloud` Profile 只暴露输出数据分级不高于 `cloud_max_data_class` 的读/算工具（默认 D1，因此只有 `bio_list_reference_genomes`、`bio_describe_schema` 与 `bio_tool_selection_options`；计划/任务/能力工具另行注册；`bio_diagnose` 来自日志并分级为 D2，D1 下不注册），而 `local-trusted`（管理员显式选择加入）暴露全部 16 个读/算工具。见[智能体与计划](../guide/agent-plans.zh.md)。
 
 信任层标记调用层拥有多少自主权：L1 是固定流水线，只能调用，不能改写；L2 是在沙箱中受控探索，并有人工复核；L3 是门之后的自由对话。26 个工具分为 11 个读、5 个计算与 10 个写。十个写工具是 `bio_analyze_pathogen`、`bio_generate_report`、`bio_align`、`bio_samtools`、`bio_variant`、`bio_seq_ops`、`bio_fastq_qc`、`bio_seq_convert`、`bio_blast` 与 `bio_verify_result`。湿实验元数据/化验结果写入只经 Web/CLI 记录路径与任务层；已下线的 `bio_add_metadata`/`bio_add_lab_result` 注册项不再暴露。`bio_align`/`bio_samtools`/`bio_variant` 向调用方指定的输出路径落盘，并把原样 `extra_args` 拼进比对器/samtools/bcftools 命令行；`bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast` 接受输出/报告路径；`bio_verify_result` 在传入解读文本时把 NLI 反射写入 GOM 审计库。因此它们都归为写工具，不经 MCP 暴露，也不进入内置对话的工具面。
 
@@ -64,7 +64,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_align
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 将测序读段比对到参考基因组。包装 BWA-MEM（短读长 DNA）、minimap2（长读长、RNA-seq）或 STAR（RNA-seq 剪接感知）。需要安装相应工具。首次使用时为参考基因组建立索引。默认产出排序并建索引的 BAM。下游 SAM/BAM 操作请使用 bio_samtools。
 
@@ -80,7 +80,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_analyze_pathogen
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L1`
 
 运行完整的病原菌分析流水线（QC、组装、经 gside 做物种鉴定、经 gmlst 做 MLST/cgMLST、经 gspec 做筛查/血清分型、AMR/毒力/质粒、报告）。物种路由是自动的，并遵循病原体注册表。返回结果摘要。流水线指引与故障排查请阅读 MCP 提示词 bacmap_role_analyst。
 
@@ -91,7 +91,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_blast
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 针对用户提供的目标 FASTA 文件运行本地 BLAST 搜索（makeblastdb+blastn/blastp；需要安装 blast+ CLI）。远程模式已禁用：序列数据（D3）不得离开本地网络（ADR-16），`mode=remote` 会返回错误。用于序列鉴定与同源发现。
 
@@ -108,7 +108,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_cgmlst
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`compute` | 信任层：`L1`
 
 将单个样本的 cgMLST 等位基因谱型对照本地参考库进行追溯（EnteroBase HierCC 约定、Hamming 等位基因距离、任一侧缺失则排除）。返回最近的 top-N 参考株、每个物种的判定（outbreak/related/unrelated/undetermined）、所应用的阈值，以及任何注意事项（例如 S. sonnei 的 HC5/HC10 不可靠、V. parahaemolyticus 为 UNVERIFIED）。当用户询问两个菌株实体是否属于同一暴发簇，或需要为样本找到最近的参考株时，用于高分辨率溯源。要求已运行并入库 cgMLST 分型（bio_analyze_pathogen 覆盖此项）；若尚无谱型，请先调用 bio_analyze_pathogen。cgMLST 阈值解读请阅读 MCP 提示词 bacmap_role_analyst。
 
@@ -118,7 +118,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_compare_runs
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`compute` | 信任层：`L1`
 
 把同一样本的两次分析运行相互比较（ADR-18）。它逐字段比较运行记录——已解析参数、参考数据库、工具版本、环境锁、输入文件哈希与工作流提交——并比较每次运行的结果摘要，然后把差异归因到某一类（parameters / databases / tools / inputs / workflow）。返回判定：`IDENTICAL`（来源与结果均一致）、`DIFF_ATTRIBUTED`（来源不同，差异已归因）或 `NOT_REPRODUCIBLE`（来源相同但结果不同——提示存在不可复现的运行）。用于回答“为什么同一样本得到不同结果”，或确认可复现性。
 
@@ -130,7 +130,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_describe_schema
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 返回本地 GOM SQLite 的表/列结构与结果目录布局。只返回结构、不含行数据，因此分级为 `D0`，在包括默认 cloud Profile（D1）在内的所有 MCP Profile 中都可用。适合在编写 mine 脚本的只读 SQL 之前调用，或当智能体需要知道有哪些列时使用。
 
@@ -140,18 +140,18 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_diagnose
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
-通过解析 Snakemake 日志诊断流水线故障。返回错误类型、根因、受影响的规则与建议的恢复命令。当分析失败或用户报告流水线错误时使用。处理 OOM、锁冲突、工具缺失、数据库缺失、输入文件缺失、磁盘已满与 Snakemake 版本问题。
+通过解析受控的 Snakemake 日志或显式 stderr 文本诊断流水线故障。返回错误类型、根因、受影响的规则与建议的恢复命令。当分析失败或用户报告流水线错误时使用。处理 OOM、锁冲突、工具缺失、数据库缺失、输入文件缺失、磁盘已满与 Snakemake 版本问题。输出分级为 D2（可能源自日志）；显式 `log_path` 限于配置的 Snakemake 日志目录，宿主路径会被脱敏，默认 cloud Profile 不暴露本工具。
 
 **参数**
 
-- `log_path`：`string`。Snakemake 日志文件的路径。省略时自动读取最新日志。
-- `stderr_text`：`string`。要诊断的原始 stderr 文本（作为 log_path 的替代）。
+- `log_path`：`string`。配置的工作流日志目录内的 Snakemake 日志文件路径。省略时自动读取最新日志。
+- `stderr_text`：`string`。要诊断的原始 stderr 文本（作为 log_path 的替代；≤64 KiB）。
 
 ### bio_fastq_qc
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 对 FASTQ 文件做质量控制：逐碱基质量统计、接头污染检查、重复率估计与长度分布。输出紧凑的 JSON 报告。需要完整图形化报告时可通过 shell 使用 FastQC，但本工具无需外部工具即可快速分诊。
 
@@ -164,7 +164,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_gene_scan
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`compute` | 信任层：`L1`
 
 将组装好的 contig 对照基因数据库（card/vfdb/ecoh/plasmidfinder/resfinder）扫描，以检测 AMR、毒力、血清型或质粒基因。返回包含基因列表、一致度、覆盖度的 JSON。支持一次调用扫描多个数据库。AMR 基因的临床意义（ESBL/碳青霉烯酶/AmpC）请阅读 MCP 提示词 bacmap_role_analyst。
 
@@ -177,7 +177,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_generate_report
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L1`
 
 生成包含全部结果、验证器输出与证据链的 HTML 报告。返回文件路径。每个 analyze 任务结束时本就会自动生成报告；使用本工具可按需重新生成。注意：效果为 `write`（工具会在 `results/` 下写入 HTML/PDF 文件），因此它**不通过 MCP 暴露**——请改为通过 CLI/TUI/Web 的任务页面重新生成（冻结规则 5：MCP 只暴露读/计算工具）。
 
@@ -187,7 +187,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_get_result
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 获取已完成样本的分析摘要。返回物种类型（Salmonella/E.coli/Shigella）、MLST ST、血清型、ipaH 状态、DEC 致病型、AMR/毒力/质粒基因计数。结果解读请阅读 MCP 提示词 bacmap_role_analyst。
 
@@ -197,7 +197,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_inspect_dataset
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 列出或查看为沙箱访问注册的数据集——用户提供的本地路径，由 `mine` 任务的 `input_paths` 以零拷贝方式携带 SHA256 注册。不带 `dataset_id` 时列出所有已注册数据集；带 `dataset_id` 时返回文件清单、清单 SHA256 与沙箱挂载点。`mine` 任务会把这些数据集以只读方式挂载；工作区 `context.json` 把每个 `dataset_id` 映射到沙箱内路径。
 
@@ -208,7 +208,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_list_reference_genomes
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 列出 accession 清单（`workflow/config/reference_accessions.yaml`）中的参考基因组及其就绪状态：每个 cohort 组的 NCBI accession、预期输出文件、是否已取回、是否已登记到 `refs/manifest.json`，以及在联网工作站上应执行的确切取回命令。用于 SNP/cgMLST 队列运行之前，或当用户询问如何添加或刷新参考基因组时。
 
@@ -218,14 +218,14 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_list_samples
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 列出所有样本及其分析状态。
 
 **参数**：无
 ### bio_query_lab_results
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L3`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L3`
 
 查询样本的湿实验检测结果（AST 药敏、经典血清学、生化试验、PCR）。支持按样本、类别、test_name、result 与 interpretation 过滤。当用户询问表型结果、抗生素耐药检测或血清学发现时使用。
 
@@ -239,7 +239,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_query_metadata
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L3`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L3`
 
 从 strain_metadata 表查询菌株背景元数据（患者信息、分离详情、暴发关联）。支持按 province、outbreak_id、sample_source 与日期范围过滤。当用户询问样本背景、流行病学信息或暴发调查时使用。
 
@@ -254,7 +254,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_review_flags
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 列出 GOM 中 Layer 3 NLI Reflector 的审计事件（nli_reflected）：哪些样本被 AI 解读自检标记，以及矛盾率、阈值与被反驳的主张。这是供人工复核的回读界面。当用户询问哪些样本需要复核、AI 判断错在哪里，或需要追溯某个被标记样本的审计轨迹时使用。
 
@@ -264,7 +264,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_samtools
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 包装常见的 samtools 操作：sort、index、view（过滤/区域）、depth、flagstat、mpileup、faidx、idxstats。需要安装 samtools。用于任何 SAM/BAM 文件操作。
 
@@ -279,7 +279,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_search_samples
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L3`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L3`
 
 在所有已入库的样本结果中搜索，按血清型、MLST ST、AMR 基因、物种或自由文本关键词查找菌株。支持多字段 AND 查询（例如 serotype=Typhimurium AND amr_gene=blaCTX-M-15）。用于溯源：'find all strains with same serotype' 或 'which strains carry gene X'。
 
@@ -294,7 +294,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_seq_convert
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 在格式之间转换序列文件：FASTA、FASTQ、GenBank、EMBL、NEXUS、PhylIP、Stockholm、Clustal、GFF。在运行需要特定输入格式的工具之前很有用。
 
@@ -306,7 +306,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_seq_ops
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 执行序列操作：反向互补、翻译、GC-skew、基序搜索、ORF 查找、限制性位点检测、k-mer 计数。可作用于序列字符串，或已加载文件中的记录 ID。用于不调用比对工具的临时序列分析。
 
@@ -325,7 +325,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_seq_stats
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`compute` | 信任层：`L2`
 
 计算序列文件（FASTA、FASTQ 或 GenBank）的统计信息。返回计数（记录数、总碱基数）、长度分布（min/max/mean/N50）与 GC 含量。对 FASTQ 还会给出逐碱基质量分数与 Q-score 分布。任何测序分析的第一步都可用它来了解输入数据。
 
@@ -337,7 +337,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_snp_tree
 
-版本 `v0.1.0` | 效果：`compute` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`compute` | 信任层：`L1`
 
 获取队列级 SNP 系统发育树与两两距离矩阵。返回 Newick 树字符串、样本列表、SNP 位点数、缺失率与所有两两 SNP 距离。当用户询问遗传相关性、暴发簇、系统发育关系或样本间 SNP 距离时使用。SNP 距离解读阈值（0-5=暴发，6-15=可能相关）请阅读 MCP 提示词 bacmap_role_analyst。
 
@@ -345,7 +345,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_tool_selection_options
 
-版本 `v0.1.0` | 效果：`read` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`read` | 信任层：`L1`
 
 列出 gspec 与 gmlst 可按物种使用的参考数据，并应用用户的 `tool_selection.yaml` 覆盖层：gspec 库（kind、typing、installed、license、default/selected 标记）与 gmlst 分型模式/scheme（scheme_type、compute_type、downloaded、provider、default/selected 标记）。在提议 `tool_selection.yaml` 前使用；绝不臆造库名或 scheme 名。只读——写入选择仍由本地 CLI（`bacmap selection select`）或经确认的任务完成。
 
@@ -358,7 +358,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_variant
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L2`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L2`
 
 检出或操作变异。操作：'mpileup_call'（从 BAM 执行 bcftools mpileup+call）、'filter'（按质量/深度执行 bcftools filter）、'query'（用 bcftools query 提取字段）、'annotate'（添加 VCF 注释）、'consensus'（用 bcftools consensus 把变异应用到参考序列）。需要 bcftools 和/或 samtools。
 
@@ -374,7 +374,7 @@ MCP 客户端把单个 JSON 对象作为工具参数传入（形状与下文的 
 
 ### bio_verify_result
 
-版本 `v0.1.0` | 效果：`write` | 信任层：`L1`
+版本 `v0.2.0` | 效果：`write` | 信任层：`L1`
 
 对结果运行确定性验证。检查物种、MLST、血清型、AMR。标记关键耐药（CTX-M/NDM/KPC/mcr-1）以供人工复核。可选传入 interpretation_text（你对样本的解读草稿），以同时运行 Layer 3 NLI Reflector：文本中的主张会对照样本事实检查，矛盾率高时会标记 NEEDS_HUMAN_REVIEW。传入解读文本时会把反射结果写入 GOM 审计库，因此该工具分类为 `write`，不经 MCP 暴露。了解验证规则请阅读 MCP 提示词 bacmap_role_analyst。
 

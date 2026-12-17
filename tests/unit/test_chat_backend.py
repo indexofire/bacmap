@@ -215,7 +215,11 @@ def _llm_config(
 ) -> LlmConfig:
     ep = LlmEndpoint(
         name="test-ep",
-        base_url="http://127.0.0.1:9/v1",
+        base_url=(
+            "https://api.example.invalid/v1"
+            if location == "cloud"
+            else "http://127.0.0.1:9/v1"
+        ),
         model="test-model",
         location=location,  # type: ignore[arg-type]
     )
@@ -467,7 +471,7 @@ class TestBuiltinBackend:
         assert "bio_query_metadata" not in names
         assert "bio_seq_stats" not in names
         assert "bio_list_samples" not in names
-        assert "bio_diagnose" in names
+        assert "bio_diagnose" not in names  # D2 log diagnostics stay local
         assert "bio_list_reference_genomes" in names
 
     def test_local_endpoint_keeps_d2_tools(self, tmp_path):
@@ -603,10 +607,12 @@ class TestGaxisChatTools:
         backend, _, actor = _backend(tmp_path / "home", _never_called)
         _ep, ceiling = backend.resolve_chat_endpoint()
         names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
-        assert "bacmap_chart_render_chart_from_data" in names
-        assert "bacmap_chart_render_figure_recipe" in names
+        assert "bacmap_chart_health" in names
+        assert "bacmap_chart_search_chart_assets" in names
         assert "bacmap_chart_amr_summary" in names
-        # 长任务走 plan/task，不阻塞聊天
+        # 有副作用/沙箱执行/联网的 gaxis 工具不进入聊天工具面
+        assert "bacmap_chart_render_chart_from_data" not in names
+        assert "bacmap_chart_render_figure_recipe" not in names
         assert "bacmap_chart_ingest_paper" not in names
         assert "bacmap_chart_reproduce_chart_code" not in names
 
@@ -784,7 +790,8 @@ def test_cloud_d3_requires_debug_double_switch(tmp_path, monkeypatch):
     monkeypatch.setenv("BACMAP_GAXIS_URL", "http://127.0.0.1:1/mcp")
     monkeypatch.setenv("BACMAP_GAXIS_TOKEN", "test")
     names = {t.name for t in backend._build_tools(_ctx(actor), ceiling, [])}
-    assert "bacmap_chart_render_chart_from_data" in names
+    assert "bacmap_chart_health" in names
+    assert "bacmap_chart_render_chart_from_data" not in names
 
 
 def test_chat_history_is_filtered_by_data_policy(tmp_path):

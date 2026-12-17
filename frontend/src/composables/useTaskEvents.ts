@@ -31,6 +31,8 @@ const progress = reactive<Record<string, Record<string, StepEntry>>>({})
 const states = reactive<Record<string, string>>({})
 /** subject（样本/组）→ 最近出现该主体的 taskId（样本页反查运行中任务用） */
 const subjectIndex = reactive<Record<string, string>>({})
+/** taskId → 上次已读取事件的 seq 游标（增量 backfill 用） */
+const taskCursors: Record<string, number> = {}
 const streaming = ref(false)
 
 /** 展示顺序与中文标签（与后端 step_watch.STEP_SPECS 对齐）。 */
@@ -106,31 +108,67 @@ function evictIfNeeded(): void {
   for (const key of terminalFirst.slice(0, keys.length - MAX_TRACKED_TASKS)) {
     delete progress[key]
     delete states[key]
+    delete taskCursors[key]
     for (const [subject, taskId] of Object.entries(subjectIndex)) {
       if (taskId === key) delete subjectIndex[subject]
     }
   }
 }
 
-/** 拉取某任务的历史步级事件补齐 store（进入页面/会话时调用）。 */
+const EVENT_PAGE_LIMIT = 200
+
+/**
+ * 拉取某任务的历史步级事件补齐 store（进入页面/会话时调用）。
+ *
+ * `/api/v1/events?after=` 是升序分页，after=0 返回最老一页；这里必须沿着
+ * last_seq 连续翻页直到取完，不能固定 limit=200 只看最老一页（长任务会截断）。
+ * 后续调用从上次游标增量读取。
+ */
 async function backfill(taskId: string): Promise<void> {
   if (!taskId) return
+  let cursor = taskCursors[taskId] ?? 0
   try {
-    const body = await api.listEvents({ task_id: taskId, limit: 200 })
-    ingest(body.events)
+    for (let page = 0; page < 200; page += 1) {
+      const body = await api.listEvents({
+        task_id: taskId,
+        after: cursor,
+        limit: EVENT_PAGE_LIMIT,
+      })
+      if (body.events.length) {
+        ingest(body.events)
+        const lastSeq = Number(body.events[body.events.length - 1]?.seq ?? cursor)
+        cursor = Math.max(cursor, Number(body.last_seq ?? 0), lastSeq)
+        taskCursors[taskId] = cursor
+        if (body.events.length < EVENT_PAGE_LIMIT) break
+      } else {
+        if (Number(body.last_seq ?? 0) > cursor) {
+          cursor = Number(body.last_seq)
+          taskCursors[taskId] = cursor
+        }
+        break
+      }
+    }
   } catch {
-    // 事件接口不可用时静默——详情页自身的轮询会覆盖。
+    // 事件接口不可用时静默——详情页自身的轮询会覆盖；保留已推进的游标。
+    taskCursors[taskId] = cursor
   }
 }
 
 /**
- * 样本页反查：运行中的分析还没有运行记录链接，扫描近期事件里该样本的
+ * 样本页反查：运行中的分析还没有运行记录链接，扫描**最新**可见事件里该样本的
  * 步级产物（Role.USER 由服务端自动限定为自己提交的任务），找到后整量回填。
+ * 后端事件接口按 seq 升序且没有倒序/主体过滤参数，因此先用 max_seq 定位尾部
+ * 窗口（最近 500 个 seq），再按 task_id 使用游标回填任务历史。
  */
 async function backfillSample(sampleId: string): Promise<void> {
   if (!sampleId) return
   try {
-    const body = await api.listEvents({ limit: 200 })
+    const meta = await api.listEvents({ limit: 1 })
+    const maxSeq = Number(meta.max_seq ?? 0)
+    if (!Number.isFinite(maxSeq) || maxSeq <= 0) return
+    const tailLimit = 500
+    const after = Math.max(0, maxSeq - tailLimit)
+    const body = await api.listEvents({ after, limit: tailLimit })
     ingest(body.events)
     const taskId = subjectIndex[sampleId]
     if (taskId) await backfill(taskId)

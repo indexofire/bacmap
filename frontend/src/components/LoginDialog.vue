@@ -9,6 +9,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
 import type { AuthStatus } from '../types'
+import { consoleRootPath, safeNextPath } from '../lib/navigation'
 
 const props = defineProps<{ open: boolean; auth: AuthStatus | null }>()
 const emit = defineEmits<{ close: []; done: [] }>()
@@ -58,12 +59,15 @@ async function submit() {
   if (!canSubmit.value) return
   busy.value = true
   error.value = ''
-  const next = `${window.location.pathname}${window.location.search}`
+  const next = safeNextPath(
+    `${window.location.pathname}${window.location.search}`,
+    consoleRootPath(),
+  )
   try {
     const result = isAccounts.value
       ? await api.loginAccount(username.value.trim(), password.value, next)
       : await api.login(token.value.trim(), next)
-    window.location.assign(result.next || next)
+    window.location.assign(safeNextPath(result.next, next))
     emit('done')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '登录失败'

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap import __version__
 
@@ -34,15 +34,15 @@ class FigureStyle(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    width_mm: float = 180.0
-    height_mm: float = 120.0
-    dpi: int = 300
+    width_mm: float = Field(default=180.0, ge=40.0, le=600.0)
+    height_mm: float = Field(default=120.0, ge=30.0, le=600.0)
+    dpi: int = Field(default=300, ge=300, le=1200)
     formats: list[str] = Field(default_factory=lambda: ["pdf", "svg", "png"])
     font_family: str = "Arial"
-    font_size_pt: float = 8.0
+    font_size_pt: float = Field(default=8.0, ge=4.0, le=36.0)
     palette: str = "colorblind-safe"
     palette_colors: list[str] = Field(default_factory=list)
-    line_width_pt: float = 0.75
+    line_width_pt: float = Field(default=0.75, ge=0.1, le=5.0)
     journal: str = ""
     panel_layout: str = "single"
     reference_note: str = Field(
@@ -52,6 +52,16 @@ class FigureStyle(BaseModel):
             "The agent extracts a brief; the image itself is not stored or redistributed."
         ),
     )
+
+    @field_validator("formats")
+    @classmethod
+    def _valid_formats(cls, value: list[str]) -> list[str]:
+        normalized = [str(item).strip().lower() for item in value]
+        if not normalized or any(item not in {"pdf", "svg", "png"} for item in normalized):
+            raise ValueError("formats must be a non-empty subset of pdf/svg/png")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("formats must not contain duplicates")
+        return normalized
 
 
 class FigureSource(BaseModel):

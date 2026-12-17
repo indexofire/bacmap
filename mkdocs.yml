@@ -122,6 +122,7 @@ nav:
       - Accounts & Multi-user: concepts/accounts.md
       - Glossary: concepts/glossary.md
       - Frozen Design: concepts/frozen-design.md
+      - Frozen Evidence: concepts/frozen-evidence.md
   - Operations:
       - operations/index.md
       - Health and retention: operations/health.md

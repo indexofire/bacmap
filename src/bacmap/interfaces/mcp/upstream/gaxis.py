@@ -25,15 +25,18 @@ import json
 import logging
 import re
 import socket
+import types as _types
+from functools import reduce
 from ipaddress import ip_address
-from typing import Any
+from operator import or_
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from gaxis.client import DEFAULT_URL, GaxisClient
 from gaxis.errors import GaxisError
 from gaxis.models.tools import TOOL_SPECS, ToolSpec
 from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, Field, create_model
 
 from bacmap.interfaces.mcp.profiles import ProfileSpec
 from bacmap.tools.spec import DataClass
@@ -41,25 +44,233 @@ from bacmap.tools.spec import DataClass
 _logger = logging.getLogger(__name__)
 
 RANK = {"D0": 0, "D1": 1, "D2": 2, "D3": 3, "D4": 4}
-JSON_TYPES: dict[str, Any] = {
-    "string": str,
-    "number": float,
-    "integer": int,
-    "boolean": bool,
-    "array": list,
-    "object": dict,
-}
+
+
+def is_exposable_spec(spec: Any) -> bool:
+    """Fail-closed: only side-effect-free, offline specs may be exposed."""
+    side_effects = getattr(spec, "side_effects", None)
+    needs_network = getattr(spec, "needs_network", None)
+    if not isinstance(side_effects, (list, tuple, set)) or side_effects:
+        return False
+    return needs_network is False
+
+
+def _schema_options(node: dict[str, Any]) -> list[dict[str, Any]] | None:
+    for key in ("anyOf", "oneOf"):
+        raw = node.get(key)
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    return None
+
+
+def _field_constraints(schema: dict[str, Any]) -> dict[str, Any]:
+    source = dict(schema)
+    options = _schema_options(schema)
+    if options:
+        for option in options:
+            if option.get("type") == "null":
+                continue
+            for key, value in option.items():
+                if key not in ("type", "title", "description", "default") and key not in source:
+                    source[key] = value
+    mapping = {
+        "exclusiveMinimum": "gt",
+        "minimum": "ge",
+        "exclusiveMaximum": "lt",
+        "maximum": "le",
+        "minLength": "min_length",
+        "maxLength": "max_length",
+        "minItems": "min_length",
+        "maxItems": "max_length",
+        "pattern": "pattern",
+    }
+    constraints: dict[str, Any] = {}
+    for src_key, field_key in mapping.items():
+        value = source.get(src_key)
+        if value is not None:
+            constraints[field_key] = value
+    return constraints
+
+
+def _schema_to_type(  # noqa: C901
+    node: dict[str, Any],
+    defs: dict[str, Any],
+    *,
+    hint: str,
+    cache: dict[str, Any],
+    building: frozenset[str] = frozenset(),
+) -> Any:
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        if not ref.startswith("#/$defs/"):
+            return Any
+        def_name = ref.rsplit("/", 1)[-1]
+        if def_name in cache:
+            return cache[def_name]
+        if def_name in building:
+            return Any
+        target = defs.get(def_name)
+        if not isinstance(target, dict):
+            return Any
+        result = _schema_to_type(
+            target,
+            defs,
+            hint=def_name,
+            cache=cache,
+            building=building | {def_name},
+        )
+        cache[def_name] = result
+        return result
+
+    options = _schema_options(node)
+    if options is not None:
+        variants: list[Any] = []
+        nullable = False
+        base = {
+            key: value
+            for key, value in node.items()
+            if key not in ("anyOf", "oneOf", "default")
+        }
+        for option in options:
+            if option.get("type") == "null":
+                nullable = True
+                continue
+            merged = {**base, **option}
+            variant = _schema_to_type(
+                merged, defs, hint=hint, cache=cache, building=building
+            )
+            if variant not in variants:
+                variants.append(variant)
+        if not variants:
+            result_type: Any = Any
+        elif len(variants) == 1:
+            result_type = variants[0]
+        else:
+            result_type = reduce(or_, variants)
+        if nullable:
+            result_type = result_type | None
+        return result_type
+
+    if "const" in node:
+        return Literal[node["const"]]
+    enum = node.get("enum")
+    if isinstance(enum, list) and enum:
+        if all(isinstance(item, (str, int, float, bool, type(None))) for item in enum):
+            return Literal[tuple(enum)]
+        return Any
+
+    raw_type = node.get("type")
+    if isinstance(raw_type, list):
+        nullable = "null" in raw_type
+        variants = [
+            _schema_to_type(
+                {**node, "type": item},
+                defs,
+                hint=hint,
+                cache=cache,
+                building=building,
+            )
+            for item in raw_type
+            if item != "null"
+        ]
+        if not variants:
+            result_type = type(None) if nullable else Any
+        elif len(variants) == 1:
+            result_type = variants[0]
+        else:
+            result_type = reduce(or_, variants)
+        if nullable and result_type is not type(None):
+            result_type = result_type | None
+        return result_type
+
+    json_type = raw_type if isinstance(raw_type, str) else None
+    if json_type is None and isinstance(node.get("properties"), dict):
+        json_type = "object"
+
+    if json_type == "string":
+        return str
+    if json_type == "number":
+        return float
+    if json_type == "integer":
+        return int
+    if json_type == "boolean":
+        return bool
+    if json_type == "null":
+        return type(None)
+    if json_type == "array":
+        items = node.get("items")
+        if isinstance(items, dict):
+            item_type = _schema_to_type(
+                items, defs, hint=f"{hint}_item", cache=cache, building=building
+            )
+        else:
+            item_type = Any
+        return _types.GenericAlias(list, (item_type,))
+    if json_type == "object":
+        properties = node.get("properties")
+        if isinstance(properties, dict) and properties:
+            required = {
+                str(name) for name in (node.get("required") or []) if isinstance(name, str)
+            }
+            fields: dict[str, Any] = {}
+            for prop_name, prop_schema in properties.items():
+                if not isinstance(prop_name, str) or not isinstance(prop_schema, dict):
+                    continue
+                field_type = _schema_to_type(
+                    prop_schema,
+                    defs,
+                    hint=f"{hint}_{prop_name}",
+                    cache=cache,
+                    building=building,
+                )
+                constraints = _field_constraints(prop_schema)
+                description = prop_schema.get("description")
+                if prop_name in required:
+                    default: Any = ...
+                elif "default" in prop_schema:
+                    default = prop_schema.get("default")
+                else:
+                    default = None
+                    field_type = field_type | None
+                if isinstance(description, str) and description:
+                    constraints["description"] = description
+                fields[prop_name] = (field_type, Field(default, **constraints))
+            model_name = re.sub(r"\W", "_", hint) or "GaxisInput"
+            model = create_model(model_name, **fields)
+            doc = node.get("description")
+            if isinstance(doc, str) and doc:
+                model.__doc__ = doc
+            return model
+        additional = node.get("additionalProperties")
+        if isinstance(additional, dict):
+            value_type = _schema_to_type(
+                additional,
+                defs,
+                hint=f"{hint}_value",
+                cache=cache,
+                building=building,
+            )
+            return _types.GenericAlias(dict, (str, value_type))
+        return dict[str, Any]
+    return Any
 
 
 def _input_model(spec: ToolSpec) -> type[BaseModel]:
-    """JSON Schema -> pydantic model, so the MCP SDK can rebuild the same schema."""
-    properties = spec.input_schema.get("properties", {}) or {}
-    required = set(spec.input_schema.get("required", []) or [])
-    fields: dict[str, Any] = {}
-    for name, prop in properties.items():
-        base = JSON_TYPES.get(str(prop.get("type", "string")), str)
-        fields[name] = (base, ...) if name in required else (base | None, prop.get("default"))
-    return create_model(f"{re.sub(r'\\W', '_', spec.name)}Input", **fields)
+    """JSON Schema -> pydantic model preserving types, enums, bounds and docs."""
+    schema = spec.input_schema if isinstance(spec.input_schema, dict) else {}
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        defs = {}
+    cache: dict[str, Any] = {}
+    model = _schema_to_type(
+        schema,
+        defs,
+        hint=f"{re.sub(r'\\W', '_', spec.name)}Input",
+        cache=cache,
+    )
+    if isinstance(model, type) and issubclass(model, BaseModel):
+        return model
+    return create_model(f"{re.sub(r'\\W', '_', spec.name)}Input")
 
 
 def build_upstream(profile: ProfileSpec) -> GaxisUpstream | None:
@@ -134,10 +345,11 @@ class GaxisUpstream:
             raise ValueError(f"unknown data class {max_data_class!r}")
 
     def visible_specs(self) -> list[ToolSpec]:
-        ceiling = RANK[self.max_data_class]
-        return [spec for spec in TOOL_SPECS if RANK[str(spec.data_class)] <= ceiling]
+        return [spec for spec in TOOL_SPECS if self.allows(spec)]
 
     def allows(self, spec: ToolSpec) -> bool:
+        if not is_exposable_spec(spec):
+            return False
         return RANK[str(spec.data_class)] <= RANK[self.max_data_class]
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
@@ -146,7 +358,16 @@ class GaxisUpstream:
         spec = next((s for s in TOOL_SPECS if s.name == upstream_name), None)
         if spec is None:
             return json.dumps({"error": f"unknown gaxis tool {upstream_name!r}"})
-        if not self.allows(spec):
+        if not is_exposable_spec(spec):
+            return json.dumps(
+                {
+                    "error": (
+                        f"{spec.name} is not exposed through MCP "
+                        "(it has side effects or needs network access)"
+                    )
+                }
+            )
+        if RANK[str(spec.data_class)] > RANK[self.max_data_class]:
             return json.dumps(
                 {
                     "error": (
@@ -190,9 +411,14 @@ class GaxisUpstream:
         handler.__doc__ = f"[gaxis/{spec.data_class}] {spec.summary}"
         return handler
 
-    def register(self, server: MCPServer) -> list[str]:
+    def register(
+        self, server: MCPServer, *, specs: list[ToolSpec] | None = None
+    ) -> list[str]:
         registered: list[str] = []
-        for spec in self.visible_specs():
+        candidates = self.visible_specs() if specs is None else specs
+        for spec in candidates:
+            if not self.allows(spec):
+                continue
             tool_name = f"{self.prefix}{spec.name}"
             description = f"[gaxis/{spec.data_class}] {spec.summary}"
             server.tool(name=tool_name, description=description)(self._handler(spec, tool_name))

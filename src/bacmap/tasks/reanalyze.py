@@ -7,6 +7,7 @@ summary/report，再用 Snakemake 只重建这些目标。旧 run 保持不可�
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -15,7 +16,7 @@ from typing import Any
 
 from bacmap.core.pipeline.stages import StageSpec, get_stage
 from bacmap.store import runs as runs_store
-from bacmap.store.results_layout import run_results_dir
+from bacmap.store.results_layout import expand_run_artifacts, run_results_dir
 
 
 class ReanalyzeError(ValueError):
@@ -138,6 +139,20 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _annotation_preserved(target: Path, sample: str) -> bool:
+    """判断快照后该样本是否保有未选中的真实注释产物（不是 disabled 占位）。"""
+    path = target / sample / "annotation" / "annotation.json"
+    if not path.is_file():
+        return False
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if isinstance(loaded, dict) and str(loaded.get("status") or "") == "disabled":
+        return False
+    return bool(loaded)
+
+
 def prepare_reanalysis(
     home: Path,
     samples: list[str],
@@ -145,8 +160,15 @@ def prepare_reanalysis(
     task_id: str,
     base_run_id: str = "",
 ) -> dict[str, Any]:
-    """快照 base run 并删除选中阶段/summary/report；返回 base 与新目录。"""
+    """快照 base run 并删除选中阶段/summary/report；返回 base 与新目录。
+
+    冷产物压缩兼容：base run 的 ``annotation.json.gz`` / ``bakta/*.gz`` 等
+    在新 run 目录内解压为独立明文副本（不会写穿 base 的硬链接），避免
+    partial reanalyze 仅补跑 mlst/amr 时 Snakemake 把未选中的 annotation
+    判定为缺失并用 disabled 占位覆盖 summary。
+    """
     stages: list[StageSpec] = [get_stage(step) for step in steps]
+    stage_names = [stage.name for stage in stages]
     base = resolve_base_run(home, samples, base_run_id)
     target = run_results_dir(home, task_id)
     snapshot_run(base["run_dir"], target)
@@ -160,7 +182,22 @@ def prepare_reanalysis(
         _remove(target / sample / "report" / f"{sample}_summary.json")
         _remove(target / sample / "report" / f"{sample}_summary.prelim.json")
         _remove(target / sample / "report" / f"{sample}_report.html")
-    return {"base": base, "run_dir": target, "stages": [stage.name for stage in stages]}
+    expanded = 0
+    annotation_preserved = "annotation" in stage_names
+    if "annotation" not in stage_names:
+        # 需要保留未选阶段产物：把所有冷产物在 target 内解压成独立明文副本。
+        # base run 的 .gz 仍保留（unlink 的只是 target 中的硬链接条目）。
+        expanded = expand_run_artifacts(target, samples)
+        annotation_preserved = any(
+            _annotation_preserved(target, sample) for sample in samples
+        )
+    return {
+        "base": base,
+        "run_dir": target,
+        "stages": stage_names,
+        "expanded_cold_artifacts": expanded,
+        "annotation_preserved": annotation_preserved,
+    }
 
 
 def reanalysis_targets(run_dir: Path, samples: list[str], steps: list[str]) -> list[str]:

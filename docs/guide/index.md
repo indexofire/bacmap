@@ -14,7 +14,7 @@
 
     ---
 
-    The five task types, parameters, states and the four gates.
+    The seven task types, parameters, states and the four gates.
 
     [Tasks & gates](tasks.md)
 

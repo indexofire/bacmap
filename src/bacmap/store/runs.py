@@ -16,7 +16,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -258,6 +258,7 @@ def create_run(
     finished_at: datetime | None = None,
     base_run_id: str = "",
     reanalysis_steps: list[str] | None = None,
+    baseline_version: str | None = None,
 ) -> AnalysisRun:
     """登记一次运行记录。
 
@@ -322,12 +323,16 @@ def create_run(
         nondeterministic_steps=nondeterministic,
         ref_databases=load_ref_databases(refs_dir or REFS_DIR),
         host={"hostname": _hostname()},
+        baseline_version=baseline_version,
         base_run_id=base_run_id,
         reanalysis_steps=list(reanalysis_steps or []),
     )
     lock = env_lock_path()
     if lock is not None:
         run.env_lock_sha256 = file_sha256(lock)
+    # 运行对象保留候选哈希（便于显式 write_manifest 调用），但数据库在
+    # finalize_run 封存前不落 manifest_sha256：避免"库里有哈希、磁盘无 manifest"
+    # 的崩溃中间态被误认为完整封存。
     run.manifest_sha256 = compute_manifest_sha256(run)
 
     target = Path(db_path or (BACMAP_HOME / "runs.sqlite"))
@@ -337,8 +342,9 @@ def create_run(
             "INSERT INTO analysis_runs (run_id, task_id, strain_ids, workflow, workflow_commit,"
             " workflow_dirty, started_at, finished_at, resolved_config, config_sha256,"
             " ref_databases, tool_versions, env_lock_sha256, input_files, seeds,"
-            " nondeterministic_steps, host, manifest_sha256, base_run_id, reanalysis_steps)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " nondeterministic_steps, host, manifest_sha256, base_run_id, reanalysis_steps,"
+            " baseline_version)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run.run_id, run.task_id, json.dumps(run.strain_ids), run.workflow,
                 run.workflow_commit, int(run.workflow_dirty),
@@ -349,25 +355,60 @@ def create_run(
                 json.dumps(run.tool_versions), run.env_lock_sha256,
                 json.dumps(run.input_files), json.dumps(run.seeds),
                 json.dumps(run.nondeterministic_steps), json.dumps(run.host),
-                run.manifest_sha256, run.base_run_id, json.dumps(run.reanalysis_steps),
+                "", run.base_run_id, json.dumps(run.reanalysis_steps),
+                run.baseline_version,
             ),
         )
     return run
 
 
-def finish_run(run: AnalysisRun, db_path: Path | None = None) -> None:
+def finish_run(
+    run: AnalysisRun, db_path: Path | None = None, runs_root: Path | None = None
+) -> None:
+    """补齐结束时间，但不绕过封存：已封存记录保持原 finished_at/manifest。
+
+    未封存（manifest_sha256 为空）只更新 finished_at；历史库中若已有哈希則走
+    ``finalize_run`` 同步重写 manifest，避免数据库与文件漂移。
+    """
     from bacmap.config import BACMAP_HOME
 
+    target = Path(db_path or (BACMAP_HOME / "runs.sqlite"))
+    with closing(sqlite3.connect(target)) as conn, conn:
+        row = conn.execute(
+            "SELECT finished_at, manifest_sha256 FROM analysis_runs WHERE run_id = ?",
+            (run.run_id,),
+        ).fetchone()
+    if row is None:
+        return
+    existing_finished = row[0]
+    existing_hash = str(row[1] or "")
+    if existing_finished:
+        run.finished_at = datetime.fromisoformat(str(existing_finished))
+        run.manifest_sha256 = existing_hash
+        return
+    if existing_hash:
+        sealed = finalize_run(
+            run.run_id, target, Path(runs_root or target.parent / "runs")
+        )
+        if sealed is not None:
+            run.finished_at = sealed.finished_at
+            run.manifest_sha256 = sealed.manifest_sha256
+        return
     run.finished_at = datetime.now(UTC)
-    with closing(sqlite3.connect(db_path or (BACMAP_HOME / "runs.sqlite"))) as conn, conn:
+    with closing(sqlite3.connect(target)) as conn, conn:
         conn.execute(
-            "UPDATE analysis_runs SET finished_at = ? WHERE run_id = ? AND finished_at IS NULL",
+            "UPDATE analysis_runs SET finished_at = ?"
+            " WHERE run_id = ? AND finished_at IS NULL AND manifest_sha256 = ''",
             (run.finished_at.isoformat(), run.run_id),
         )
 
 
 def mark_ingested(run_id: str, db_path: Path) -> None:
-    """标记运行记录已入库 GOM（ADR-18 的 ``ingested_at``）；幂等，不覆盖首次时间。"""
+    """标记运行记录已入库 GOM（ADR-18 的 ``ingested_at``）；幂等，不覆盖首次时间。
+
+    ``ingested_at`` 属于可变生命周期字段，不进入 manifest 封存载荷；因此入库后
+    无需改写 run_manifest.json 或 manifest_sha256，数据库行与 manifest 仍一致。
+    """
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             "UPDATE analysis_runs SET ingested_at = ?"
@@ -433,23 +474,162 @@ def count_runs(db_path: Path) -> int:
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
-def _task_state(home: Path, task_id: str) -> str | None:
+def _task_state(home: Path, task_id: str) -> str:
+    """读取任务状态；任务库/任务行缺失或不可读一律 fail-closed 抛 ValueError。"""
     db = home / "tasks.sqlite"
     if not db.exists():
-        return None
+        raise ValueError(
+            f"cannot read task state for {task_id} from {db}:"
+            " tasks database is missing; refusing to purge artifacts"
+        )
     try:
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
     except sqlite3.Error as exc:
-        # "没有任务行" 与 "任务库读不出来" 必须区分：后者不能当作 inactive
-        # 放行删除正在运行的产物（fail closed）。
+        # "没有任务行" 与 "任务库读不出来" 必须区分：两者都不能放行删除
+        # 可能仍在运行的产物（fail closed）。
         raise ValueError(
             f"cannot read task state for {task_id} from {db}: {exc};"
             " refusing to purge artifacts"
         ) from exc
-    return str(row[0]) if row else None
+    if row is None:
+        raise ValueError(
+            f"cannot read task state for {task_id} from {db}:"
+            " task row is missing; refusing to purge artifacts"
+        )
+    return str(row[0])
+
+
+def _ensure_task_exclusive(db_path: Path, run_id: str, task_id: str) -> None:
+    """同一 task_id 只允许一条运行记录，防止共享产物目录被误删。"""
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT run_id FROM analysis_runs WHERE task_id = ?", (task_id,)
+        ).fetchall()
+    run_ids = [str(r[0]) for r in rows]
+    if run_ids != [run_id]:
+        raise ValueError(
+            f"task_id {task_id!r} is shared by {len(run_ids)} run record(s)"
+            f" ({', '.join(run_ids[:5])}); refusing to purge shared artifacts"
+        )
+
+
+def _gom_run_dir_references(home: Path, run_dir: Path) -> list[str]:
+    """GOM file_artifacts 中指向 run_dir 的引用（存在则拒绝清理）。"""
+    gom_db = home / "gom.sqlite"
+    if not gom_db.is_file():
+        return []
+    run_resolved = run_dir.resolve()
+    try:
+        with closing(
+            sqlite3.connect(f"file:{gom_db}?mode=ro", uri=True, timeout=10)
+        ) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'file_artifacts'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            rows = conn.execute(
+                "SELECT artifact_id, object_id, version, file_path FROM file_artifacts"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError(
+            f"cannot inspect GOM file_artifacts for {run_dir}: {exc};"
+            " refusing to purge artifacts"
+        ) from exc
+    refs: list[str] = []
+    for artifact_id, object_id, version, raw_path in rows:
+        path = Path(str(raw_path or ""))
+        if not str(path):
+            continue
+        if not path.is_absolute():
+            path = home / path
+        try:
+            resolved = path.resolve(strict=False)
+        except OSError:
+            continue
+        if resolved == run_resolved or run_resolved in resolved.parents:
+            refs.append(
+                f"gom_artifact:{artifact_id}({object_id} v{version})"
+            )
+    return refs
+
+
+def _walk_json_strings(value: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            out.append(str(k))
+            out.extend(_walk_json_strings(v))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            out.extend(_walk_json_strings(item))
+    return out
+
+
+def _baseline_run_dir_references(
+    home: Path, run_id: str, run_dir: Path
+) -> list[str]:
+    """baseline 候选/已发布 manifest 对 run_id 或 run_dir 的引用（存在则拒绝）。"""
+    db = home / "baseline.sqlite"
+    if not db.is_file():
+        return []
+    run_abs = str(run_dir.resolve())
+    try:
+        run_rel = str(run_dir.resolve().relative_to(home.resolve()))
+    except (OSError, ValueError):
+        run_rel = ""
+    refs: list[str] = []
+    try:
+        with closing(
+            sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        ) as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            sources: list[tuple[str, Any]] = []
+            if "baseline_candidates" in tables:
+                for task_id, raw in conn.execute(
+                    "SELECT task_id, manifest_json FROM baseline_candidates"
+                ):
+                    sources.append((f"baseline_candidate:{task_id}", raw))
+            if "baseline_releases" in tables:
+                for version, raw in conn.execute(
+                    "SELECT version, manifest_json FROM baseline_releases"
+                ):
+                    sources.append((f"baseline_release:{version}", raw))
+    except sqlite3.Error as exc:
+        raise ValueError(
+            f"cannot inspect baseline references for {run_dir}: {exc};"
+            " refusing to purge artifacts"
+        ) from exc
+    for label, raw in sources:
+        try:
+            payload = json.loads(str(raw or "{}"))
+        except (TypeError, ValueError):
+            payload = {"raw": str(raw or "")}
+        for text in _walk_json_strings(payload):
+            if text == run_id:
+                refs.append(label)
+                break
+            if (run_abs and run_abs in text) or (run_rel and run_rel in text):
+                refs.append(label)
+                break
+    return refs
+
+
+def _run_dir_references(home: Path, run_id: str, run_dir: Path) -> list[str]:
+    refs = _gom_run_dir_references(home, run_dir)
+    refs.extend(_baseline_run_dir_references(home, run_id, run_dir))
+    return refs
 
 
 def _latest_alias_names(home: Path, run_dir: Path) -> list[str]:
@@ -498,10 +678,16 @@ def _purge_quarantined(
     size: int,
     note: str,
 ) -> None:
-    """原子移出可见路径 → 复核别名 → 先写审计 → 再删物理文件。"""
+    """两阶段清理：移出可见路径 → 复核引用 → 事务内写审计 → rmtree → 提交审计。
+
+    审计 INSERT 与 rmtree 同处一个未提交的 IMMEDIATE 事务：rmtree 失败时事务
+    回滚（不留下"已完成"审计），产物恢复原路径；只有 rmtree 成功才提交审计。
+    若进程在两者之间崩溃，quarantine 目录仍在原处供人工恢复。
+    """
     quarantine = run_dir.with_name(f".{run_dir.name}.purging-{uuid4().hex}")
     run_dir.rename(quarantine)
     restored = False
+    conn: sqlite3.Connection | None = None
     try:
         late_links = _latest_alias_names(home, run_dir)
         if late_links:
@@ -514,28 +700,45 @@ def _purge_quarantined(
                 f"run is the latest result for {len(late_links)} sample(s)"
                 f" ({preview}); run a newer analysis before purging artifacts"
             )
-        # 审计记录先于物理删除落库：审计写入失败时产物原样恢复、绝无无记录删除。
-        migrate(db_path, RUNS_MIGRATIONS)
-        with closing(sqlite3.connect(db_path)) as conn, conn:
-            conn.execute(
-                "INSERT INTO run_artifact_purges"
-                " (purge_id, run_id, task_id, purged_at, actor, files, bytes, note)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    uuid4().hex,
-                    run_id,
-                    task_id,
-                    datetime.now(UTC).isoformat(),
-                    actor,
-                    files,
-                    size,
-                    note,
-                ),
-            )
-        shutil.rmtree(quarantine)
-    except BaseException:
-        if not restored and quarantine.exists() and not run_dir.exists():
+        late_refs = _run_dir_references(home, run_id, run_dir)
+        if late_refs:
             quarantine.rename(run_dir)
+            restored = True
+            raise ValueError(
+                "run artifacts are still referenced by "
+                f"{', '.join(late_refs[:5])}; refusing to purge artifacts"
+            )
+        migrate(db_path, RUNS_MIGRATIONS)
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO run_artifact_purges"
+            " (purge_id, run_id, task_id, purged_at, actor, files, bytes, note)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                uuid4().hex,
+                run_id,
+                task_id,
+                datetime.now(UTC).isoformat(),
+                actor,
+                files,
+                size,
+                note,
+            ),
+        )
+        shutil.rmtree(quarantine)
+        conn.commit()
+        conn.close()
+        conn = None
+    except BaseException:
+        if conn is not None:
+            with suppress(sqlite3.Error):
+                conn.rollback()
+            with suppress(sqlite3.Error):
+                conn.close()
+        if not restored and quarantine.exists() and not run_dir.exists():
+            with suppress(OSError):
+                quarantine.rename(run_dir)
         raise
 
 
@@ -571,6 +774,8 @@ def purge_run_artifacts(
         raise ValueError(f"run {run_id!r} has no task_id; there are no artifacts to purge")
     if not _TASK_ID_RE.fullmatch(task_id):
         raise ValueError(f"invalid task id on run {run_id!r}: {task_id!r}")
+
+    _ensure_task_exclusive(db_path, run_id, task_id)
 
     run_dir = run_results_dir(home, task_id)
     if run_dir.is_symlink():
@@ -618,6 +823,12 @@ def purge_run_artifacts(
         raise ValueError(
             f"run is the latest result for {len(latest_links)} sample(s)"
             f" ({preview}); run a newer analysis before purging artifacts"
+        )
+    refs = _run_dir_references(home, run_id, run_dir)
+    if refs:
+        raise ValueError(
+            "run artifacts are still referenced by "
+            f"{', '.join(refs[:5])}; refusing to purge artifacts"
         )
     if dry_run:
         return result
@@ -696,6 +907,7 @@ def finalize_run(run_id: str, db_path: Path, runs_root: Path) -> AnalysisRun | N
     """封存运行记录：补 finished_at、重算 manifest_sha256、落盘 run_manifest.json。
 
     表与文件内容一致（ADR-18 §4.6）：先写文件再用其哈希回写表，两者同源。
+    ``ingested_at`` 是可变生命周期字段，不进入封存载荷。
     """
     run = read_run(run_id, db_path)
     if run is None:
@@ -704,18 +916,61 @@ def finalize_run(run_id: str, db_path: Path, runs_root: Path) -> AnalysisRun | N
         run.finished_at = datetime.now(UTC)
     run.manifest_sha256 = compute_manifest_sha256(run)
     write_manifest(run, runs_root)
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute(
-            "UPDATE analysis_runs SET finished_at = ?, manifest_sha256 = ? WHERE run_id = ?",
-            (run.finished_at.isoformat(), run.manifest_sha256, run.run_id),
-        )
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "UPDATE analysis_runs SET finished_at = ?, manifest_sha256 = ?"
+                " WHERE run_id = ?",
+                (run.finished_at.isoformat(), run.manifest_sha256, run.run_id),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return run
 
 
+def set_baseline_version(
+    run_id: str, baseline_version: str | None, db_path: Path
+) -> bool:
+    """在封存前受控写入 ``baseline_version``（已封存记录拒绝修改）。"""
+    migrate(Path(db_path), RUNS_MIGRATIONS)
+    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT manifest_sha256 FROM analysis_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            if str(row[0] or ""):
+                conn.rollback()
+                raise ValueError(
+                    f"run {run_id!r} is already sealed; baseline_version is immutable"
+                )
+            conn.execute(
+                "UPDATE analysis_runs SET baseline_version = ? WHERE run_id = ?",
+                (baseline_version, run_id),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return True
+
+
 def manifest_payload(run: AnalysisRun) -> dict[str, Any]:
-    """manifest 的规范载荷：运行记录全部字段，去掉 ``manifest_sha256`` 自身。"""
+    """manifest 的规范载荷：不可变/封存字段，去掉哈希自身与生命周期字段。
+
+    ``ingested_at`` 在运行封存后由 ``mark_ingested`` 写入，属于可变生命周期
+    字段，不纳入封存载荷（否则入库即必然与数据库行漂移）。
+    """
     data = run.model_dump(mode="json")
     data.pop("manifest_sha256", None)
+    data.pop("ingested_at", None)
     return data
 
 
@@ -749,8 +1004,67 @@ def write_manifest(run: AnalysisRun, runs_root: Path) -> Path:
     return path
 
 
-def verify_run_manifest(run_id: str, runs_root: Path) -> bool:
-    """复算 manifest 自校验哈希；缺失或损坏返回 False。"""
+def _verify_db_matches_manifest(
+    run_id: str, db_path: Path, payload: dict[str, Any], claimed: str
+) -> bool:
+    if not db_path.is_file():
+        return False
+    try:
+        with closing(
+            sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM analysis_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return False
+    try:
+        db_run = _row_to_run(row)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not db_run.manifest_sha256 or not hmac.compare_digest(
+        str(db_run.manifest_sha256), claimed
+    ):
+        return False
+    if db_run.finished_at is None:
+        return False
+    if payload.get("finished_at") is None:
+        return False
+    manifest_cmp = {k: v for k, v in payload.items() if k != "ingested_at"}
+    db_cmp = manifest_payload(db_run)
+    try:
+        return _canonical_json(manifest_cmp) == _canonical_json(db_cmp)
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_run_manifest(
+    run_id: str,
+    db_path: Path | None = None,
+    runs_root: Path | None = None,
+) -> bool:
+    """复算 manifest 自校验哈希；可选比对数据库行，缺失/损坏/漂移返回 False。
+
+    支持两种调用方式：
+    - ``verify_run_manifest(run_id, db_path, runs_root)``：同时验证文件自哈希、
+      数据库行与 manifest 内容一致（含哈希/finished_at/封存状态）；
+    - ``verify_run_manifest(run_id, runs_root)``（兼容）：仅验证文件自哈希。
+    """
+    if runs_root is None:
+        if db_path is None:
+            return False
+        candidate = Path(db_path)
+        if candidate.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+            runs_root = candidate.parent / "runs"
+        else:
+            runs_root = candidate
+            db_path = None
+    else:
+        db_path = Path(db_path) if db_path is not None else None
+    runs_root = Path(runs_root)
     path = runs_root / run_id / "run_manifest.json"
     if not path.is_file():
         return False
@@ -763,7 +1077,12 @@ def verify_run_manifest(run_id: str, runs_root: Path) -> bool:
     claimed = payload.pop("manifest_sha256", None)
     if not isinstance(claimed, str):
         return False
-    return hmac.compare_digest(claimed, hashlib.sha256(_canonical_json(payload)).hexdigest())
+    recomputed = hashlib.sha256(_canonical_json(payload)).hexdigest()
+    if not hmac.compare_digest(claimed, recomputed):
+        return False
+    if db_path is not None:
+        return _verify_db_matches_manifest(run_id, db_path, payload, claimed)
+    return True
 
 
 def _hostname() -> str:
@@ -782,6 +1101,9 @@ _PROVENANCE_DIMS: dict[str, tuple[str, ...]] = {
     "tools": ("tool_versions", "env_lock_sha256"),
     "inputs": ("input_files",),
     "workflow": ("workflow_commit", "workflow_dirty"),
+    "baseline": ("baseline_version",),
+    "reanalysis": ("base_run_id", "reanalysis_steps"),
+    "determinism": ("nondeterministic_steps",),
 }
 
 

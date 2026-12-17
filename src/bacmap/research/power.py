@@ -24,6 +24,7 @@ from statistics import NormalDist
 from typing import Any
 
 from bacmap.research.models import ResearchError, StatResult
+from bacmap.research.stats import two_by_two_estimate
 from bacmap.research.store import ResearchStore
 
 POWER_SCHEMA = "bacmap.power_two_proportions/1"
@@ -253,8 +254,11 @@ def power_from_stat(
 
 
 def _ln_or_variance(a: int, b: int, c: int, d: int) -> float:
-    aa, bb, cc, dd = (a + 0.5, b + 0.5, c + 0.5, d + 0.5)
-    return 1 / aa + 1 / bb + 1 / cc + 1 / dd
+    """Woolf variance of ln(OR), corrected only when a zero cell is present."""
+    estimate = two_by_two_estimate(a, b, c, d)
+    if estimate["degenerate"] or estimate["ln_or_variance"] is None:
+        raise ValueError("degenerate 2x2 table: odds ratio variance is undefined")
+    return float(estimate["ln_or_variance"])
 
 
 def external_validation(
@@ -262,6 +266,8 @@ def external_validation(
 ) -> dict:
     """Woolf 齐性检验：推导与验证队列的 OR 是否一致（χ², df=1）。
 
+    非零格队列直接使用原始 OR 与 Woolf 方差；仅存在零格时施加
+    Haldane–Anscombe 0.5 校正，并在诊断中明确；全零行/列（OR 不可辨）拒绝。
     结论只回答"两队列估计是否可合并/一致"，不把验证队列的显著性当作
     复现成功——验证队列自身可能把握度不足（配 ``power`` 字段辅助解读）。
     """
@@ -269,26 +275,38 @@ def external_validation(
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
     z_alpha = _Z.inv_cdf(1 - alpha / 2)
     strata: list[dict[str, Any]] = []
+    diagnostics: list[str] = []
     for label, stat in (("derivation", derivation), ("validation", validation)):
         a = stat.table.get("gene_pos_resistant", 0)
         b = stat.table.get("gene_pos_susceptible", 0)
         c = stat.table.get("gene_neg_resistant", 0)
         d = stat.table.get("gene_neg_susceptible", 0)
         if min(a, b, c, d) < 0 or a + b + c + d == 0:
-            raise ValueError(f"{label} table is invalid")
-        aa, bb, cc, dd = (a + 0.5, b + 0.5, c + 0.5, d + 0.5)  # Haldane-Anscombe
-        ln_or = math.log((aa * dd) / (bb * cc))
-        var = _ln_or_variance(a, b, c, d)
-        se = math.sqrt(var)
+            raise ValueError(f"{label} table is invalid or degenerate")
+        estimate = two_by_two_estimate(a, b, c, d, z=z_alpha)
+        if estimate["degenerate"] or estimate["odds_ratio"] is None:
+            raise ValueError(
+                f"{label} table is degenerate (empty row/column); "
+                "odds ratio is not estimable"
+            )
+        odds_ratio = float(estimate["odds_ratio"])
+        var = float(estimate["ln_or_variance"])
+        ln_or = math.log(odds_ratio)
+        corrected = bool(estimate["correction_applied"])
+        if corrected:
+            diagnostics.append(
+                f"{label}: zero cell(s); Haldane-Anscombe 0.5 correction applied to OR/CI"
+            )
         strata.append(
             {
                 "cohort": label,
                 "n": stat.n,
-                "odds_ratio": math.exp(ln_or),
-                "ci_low": math.exp(ln_or - z_alpha * se),
-                "ci_high": math.exp(ln_or + z_alpha * se),
+                "odds_ratio": odds_ratio,
+                "ci_low": estimate["ci_low"],
+                "ci_high": estimate["ci_high"],
                 "weight": 1 / var,
                 "ln_or": ln_or,
+                "corrected": corrected,
             }
         )
     weights = [s["weight"] for s in strata]
@@ -303,13 +321,17 @@ def external_validation(
     consistent = p_value >= alpha
     return {
         "schema": VALIDATION_SCHEMA,
-        "method": "Woolf test of homogeneity (Q, chi-square df=1, 0.5 correction)",
+        "method": (
+            "Woolf test of homogeneity (Q, chi-square df=1; "
+            "Haldane-Anscombe 0.5 only for zero-cell cohorts)"
+        ),
         "alpha": alpha,
         "cohorts": strata,
         "pooled_odds_ratio": math.exp(ln_pooled),
         "q_statistic": q_stat,
         "p_value": p_value,
         "consistent": consistent,
+        "diagnostics": diagnostics,
         "interpretation": (
             "estimates are homogeneous (may be pooled; the validation cohort does not "
             "contradict the derivation association)"

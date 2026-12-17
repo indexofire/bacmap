@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,6 +20,8 @@ from gaxis.client import GaxisClient
 from gaxis.models.recipe import RenderFigureRecipeRequest
 
 from bacmap.config import BACMAP_HOME
+
+logger = logging.getLogger(__name__)
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -34,18 +37,89 @@ def _resolve_run_dir(home: Path, run_id: str) -> Path:
     return run_dir
 
 
-def _resolve_under(home: Path, raw: str, *, label: str, must_exist: bool = False) -> Path:
-    """Confine a caller-provided path to the BACMAP_HOME tree."""
+def _resolve_out_dir(home: Path, raw: Any, *, run_id: str) -> Path:
+    """Confine outputs to ``<home>/results/figures`` (never runs/config/data)."""
+    figures_root = (home / "results" / "figures").resolve()
+    if raw is None or not str(raw).strip():
+        if not RUN_ID_RE.fullmatch(run_id):
+            raise ValueError(f"invalid run_id: {run_id!r}")
+        candidate = figures_root / run_id
+    else:
+        candidate = Path(str(raw)).expanduser()
+        if not candidate.is_absolute():
+            raise ValueError(
+                "out_dir must be an absolute path inside BACMAP_HOME/results/figures"
+            )
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(figures_root):
+        raise ValueError("out_dir must be inside BACMAP_HOME/results/figures")
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError("out_dir must be a directory")
+    return resolved
+
+
+def _resolve_input_file(home: Path, raw: str, *, label: str) -> Path:
+    """Confine read-only tree inputs to uploads/results CSV files."""
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
         raise ValueError(f"{label} must be an absolute path")
-    root = home.resolve()
     resolved = candidate.resolve()
-    if not resolved.is_relative_to(root) or resolved == root:
-        raise ValueError(f"{label} must be inside BACMAP_HOME")
-    if must_exist and not resolved.is_file():
+    allowed_roots = ((home / "uploads").resolve(), (home / "results").resolve())
+    if not any(
+        resolved.is_relative_to(root) and resolved != root for root in allowed_roots
+    ):
+        raise ValueError(f"{label} must be inside BACMAP_HOME/uploads or BACMAP_HOME/results")
+    if resolved.suffix.lower() != ".csv":
+        raise ValueError(f"{label} must be a .csv file")
+    if not resolved.is_file():
         raise FileNotFoundError(f"{label} not found: {raw}")
     return resolved
+
+
+class _OutDirTracker:
+    """Best-effort rollback of files created inside the figure output root."""
+
+    _SUBDIRS = ("export", "tree", "figure")
+
+    def __init__(self, out_dir: Path, *, stop_at: Path) -> None:
+        self.out_dir = out_dir
+        self.stop_at = stop_at
+        self.existed = out_dir.exists()
+        self._preexisting_children = {
+            name: (out_dir / name).exists() for name in self._SUBDIRS
+        }
+        self._created_parents: list[Path] = []
+
+    def prepare(self) -> None:
+        if self.existed:
+            return
+        missing: list[Path] = []
+        parent = self.out_dir.parent
+        while parent != self.stop_at and not parent.exists():
+            missing.append(parent)
+            if parent.parent == parent:
+                break
+            parent = parent.parent
+        self._created_parents = missing
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def cleanup(self) -> None:
+        if not self.existed:
+            shutil.rmtree(self.out_dir, ignore_errors=True)
+            for parent in self._created_parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+            return
+        for name, existed in self._preexisting_children.items():
+            if existed:
+                continue
+            path = self.out_dir / name
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.exists():
+                path.unlink(missing_ok=True)
 
 
 def _find_tree(run_dir: Path) -> Path | None:
@@ -145,12 +219,17 @@ def _convert_tree(tree: Path, out_dir: Path, metadata: Path | None = None) -> Pa
     ]
     if metadata is not None:
         command += ["--metadata", str(metadata)]
-    completed = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gaxis newick-to-table timed out after {exc.timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"gaxis CLI failed: {exc}") from exc
     if completed.returncode != 0:
         raise RuntimeError((completed.stderr or completed.stdout)[-300:])
     matches = sorted(out_dir.glob("*/tree_edges.csv"))
@@ -187,75 +266,91 @@ def _export_run(run_id: str, out_dir: Path, *, home: Path | None = None) -> Path
     return path
 
 
-async def _render(args: dict[str, Any], home: Path | None = None) -> str:
+async def _render(args: dict[str, Any], home: Path | None = None) -> str:  # noqa: C901
     token = os.environ.get("BACMAP_GAXIS_TOKEN", "") or os.environ.get("GAXIS_MCP_TOKEN", "")
     url = os.environ.get("BACMAP_GAXIS_URL", "")
     if not token or not url:
         return json.dumps({"error": "BACMAP_GAXIS_URL/TOKEN not configured"})
     run_id = str(args.get("run_id") or "")
     root = Path(home).resolve() if home is not None else Path(BACMAP_HOME).resolve()
+    tracker: _OutDirTracker | None = None
+    completed = False
     try:
-        if args.get("out_dir"):
-            out_dir = _resolve_under(
-                root, str(args["out_dir"]), label="out_dir"
-            )
-        else:
-            out_dir = root / "results" / "figures" / run_id
-        tree_edges = args.get("tree_edges_path")
-        if tree_edges is not None:
+        run_dir = _resolve_run_dir(root, run_id)
+        out_dir = _resolve_out_dir(root, args.get("out_dir"), run_id=run_id)
+        raw_tree = args.get("tree_edges_path")
+        tree_edges: str | None = None
+        if raw_tree is not None:
             tree_edges = str(
-                _resolve_under(
-                    root,
-                    str(tree_edges),
-                    label="tree_edges_path",
-                    must_exist=True,
-                )
+                _resolve_input_file(root, str(raw_tree), label="tree_edges_path")
             )
+        tracker = _OutDirTracker(out_dir, stop_at=root)
+        tracker.prepare()
         data_path = _export_run(run_id, out_dir / "export", home=root)
     except (OSError, ValueError) as exc:
+        if tracker is not None:
+            tracker.cleanup()
         return json.dumps({"error": str(exc)})
-    recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
-    inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
-    if tree_edges is None:
-        run_dir = _resolve_run_dir(root, run_id)
-        tree = _find_tree(run_dir)
-        if tree is not None:
-            metadata = _export_metadata(run_dir, out_dir / "tree")
-            try:
-                converted = _convert_tree(tree, out_dir / "tree", metadata)
-            except (OSError, RuntimeError) as exc:
-                return json.dumps({"error": f"tree conversion failed: {exc}"})
-            inputs["tree_edges"] = str(converted)
-            annotation = str(args.get("tree_annotation") or "auto")
-            try:
-                recipe_id = _select_tree_recipe(metadata, annotation)
-            except ValueError as exc:
-                return json.dumps({"error": str(exc)})
-    try:
-        async with GaxisClient(url, token=token, timeout_s=900) as client:
-            result = await client.render_figure_recipe(
-                RenderFigureRecipeRequest(
-                    recipe_id=recipe_id,
-                    data_path=str(data_path),
-                    out_dir=str(out_dir / "figure"),
-                    run_analysis=True,
-                    inputs=inputs,
-                    analysis_params={
-                        "min_prevalence": float(args.get("min_prevalence", 0.3)),
-                        "min_support": int(args.get("min_support", 2)),
-                    },
-                )
-            )
+    except subprocess.TimeoutExpired as exc:
+        if tracker is not None:
+            tracker.cleanup()
+        return json.dumps({"error": f"AMR figure timed out after {exc.timeout}s"})
     except Exception as exc:
-        return json.dumps({"error": f"gaxis upstream failed: {exc}"})
-    return json.dumps(
-        {
-            "figure_id": result.figure_id,
-            "kind": result.kind,
-            "analysis_run_id": result.analysis_run_id,
-            "outputs": [output.path for output in result.outputs],
-            "panels": result.panels,
-            "lint_ok": result.lint.ok,
-            "out_dir": str(out_dir),
-        }
-    )
+        if tracker is not None:
+            tracker.cleanup()
+        logger.exception("AMR figure preparation failed")
+        return json.dumps({"error": f"AMR figure render failed: {exc}"})
+    try:
+        recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
+        inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
+        if tree_edges is None:
+            tree = _find_tree(run_dir)
+            if tree is not None:
+                metadata = _export_metadata(run_dir, out_dir / "tree")
+                try:
+                    converted = _convert_tree(tree, out_dir / "tree", metadata)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    return json.dumps({"error": f"tree conversion failed: {exc}"})
+                inputs["tree_edges"] = str(converted)
+                annotation = str(args.get("tree_annotation") or "auto")
+                try:
+                    recipe_id = _select_tree_recipe(metadata, annotation)
+                except ValueError as exc:
+                    return json.dumps({"error": str(exc)})
+        try:
+            async with GaxisClient(url, token=token, timeout_s=900) as client:
+                result = await client.render_figure_recipe(
+                    RenderFigureRecipeRequest(
+                        recipe_id=recipe_id,
+                        data_path=str(data_path),
+                        out_dir=str(out_dir / "figure"),
+                        run_analysis=True,
+                        inputs=inputs,
+                        analysis_params={
+                            "min_prevalence": float(args.get("min_prevalence", 0.3)),
+                            "min_support": int(args.get("min_support", 2)),
+                        },
+                    )
+                )
+        except Exception as exc:
+            return json.dumps({"error": f"gaxis upstream failed: {exc}"})
+        completed = True
+        return json.dumps(
+            {
+                "figure_id": result.figure_id,
+                "kind": result.kind,
+                "analysis_run_id": result.analysis_run_id,
+                "outputs": [output.path for output in result.outputs],
+                "panels": result.panels,
+                "lint_ok": result.lint.ok,
+                "out_dir": str(out_dir),
+            }
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return json.dumps({"error": f"AMR figure render failed: {exc}"})
+    except Exception as exc:
+        logger.exception("AMR figure render failed")
+        return json.dumps({"error": f"AMR figure render failed: {exc}"})
+    finally:
+        if not completed and tracker is not None:
+            tracker.cleanup()

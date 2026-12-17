@@ -11,6 +11,7 @@ import { fmtRelative, fmtTime, shortId } from '../lib/format'
 import { planIntent } from '../lib/plans'
 
 const router = useRouter()
+const LIST_LIMIT = 200
 const plans = ref<PlanRecord[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
@@ -88,7 +89,7 @@ async function load(initial = false) {
   else refreshing.value = true
   error.value = ''
   try {
-    plans.value = await api.listPlans(100)
+    plans.value = await api.listPlans(LIST_LIMIT)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载计划失败'
   } finally {
@@ -163,6 +164,9 @@ onMounted(() => void load(true))
         </label>
       </div>
 
+      <p v-if="!loading && plans.length >= LIST_LIMIT" class="card__hint" style="padding: 10px 16px 0; margin: 0">
+        仅显示最近 {{ LIST_LIMIT }} 条计划（服务端计划列表上限，更早版本可通过计划链接或待办入口访问）。
+      </p>
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 200px" /></div>
 
       <ul v-else-if="filtered.length" class="planlist">

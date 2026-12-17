@@ -41,28 +41,47 @@ def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float
     if subject_length <= 0:
         return 0.0, 0.0
 
-    intervals: list[tuple[int, int]] = []
-    total_aln = 0.0
-    id_sum = 0.0
+    interval_hits: list[tuple[tuple[int, int], Hit]] = []
     for h in hits:
         interval = _half_open_interval(h)
         if interval is None:
             continue
-        intervals.append(interval)
-        aln = float(h.alignment_length)
-        total_aln += aln
-        id_sum += h.identity * aln
+        interval_hits.append((interval, h))
 
-    if not intervals:
+    if not interval_hits:
         return 0.0, 0.0
 
-    intervals.sort()
+    # Sort by coordinates so overlapping HSPs are clipped deterministically:
+    # only bases not already covered by an earlier interval contribute to the
+    # identity average (overlap must not be double-weighted).
+    interval_hits.sort(key=lambda item: (item[0][0], item[0][1]))
     merged: list[tuple[int, int]] = []
-    for s, e in intervals:
+    total_aln = 0.0
+    id_sum = 0.0
+    for (s, e), h in interval_hits:
+        span = e - s
+        if span <= 0:
+            continue
+        aln = float(h.alignment_length)
+        if aln <= 0:
+            continue
+        uncovered = e - s
+        for covered_start, covered_end in merged:
+            overlap = min(e, covered_end) - max(s, covered_start)
+            if overlap > 0:
+                uncovered -= overlap
+        uncovered = max(0, uncovered)
+        fraction = uncovered / span
+        weight = aln * fraction
+        total_aln += weight
+        id_sum += h.identity * weight
         if not merged or s > merged[-1][1]:
             merged.append((s, e))
         else:
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+
+    if not merged:
+        return 0.0, 0.0
 
     covered = sum(e - s for s, e in merged)
     coverage = min((covered / subject_length) * 100.0, 100.0)
@@ -94,8 +113,16 @@ def classify_allele(
     """4-tier allele classification: (label, score).
 
     Returns ("exact", 90) / ("novel", 63) / ("partial", 18) / ("missing", 0).
+    Exact calls must satisfy both the exact baseline thresholds and the
+    caller's custom thresholds; out-of-range thresholds are rejected.
     """
-    if identity >= 99.99 and coverage >= 99.9 and min_identity <= 99.99:
+    if not 0.0 <= min_identity <= 100.0:
+        raise ValueError(f"min_identity must be within [0, 100], got {min_identity!r}")
+    if not 0.0 <= min_coverage <= 100.0:
+        raise ValueError(f"min_coverage must be within [0, 100], got {min_coverage!r}")
+    exact_identity = max(99.99, min_identity)
+    exact_coverage = max(99.9, min_coverage)
+    if identity >= exact_identity and coverage >= exact_coverage:
         return "exact", 90
     if coverage >= min_coverage and identity >= min_identity:
         return "novel", 63

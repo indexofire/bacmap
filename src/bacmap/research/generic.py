@@ -78,7 +78,11 @@ def _dedupe(values: list[str]) -> list[str]:
 
 
 def _cohort_refs(
-    home: Path, cohort_id: str, *, conn: sqlite3.Connection | None = None
+    home: Path,
+    cohort_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+    expected_study_id: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from bacmap.research.store import ResearchObjectStore
 
@@ -87,6 +91,11 @@ def _cohort_refs(
             cohort = store.get_cohort(cohort_id)
         except KeyError as exc:
             raise ResearchError("not_found", f"no such cohort: {cohort_id}") from exc
+        if expected_study_id and cohort.study_id != expected_study_id:
+            raise ResearchError(
+                "validation_error",
+                f"cohort {cohort_id} does not belong to study {expected_study_id}",
+            )
     if not cohort.members:
         raise ResearchError("validation_error", f"cohort {cohort_id} has no members")
     refs: list[dict[str, Any]] = []
@@ -115,6 +124,9 @@ def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dic
     from bacmap.store.catalog import library_identity
 
     refs: list[dict[str, Any]] = []
+    seen_members: set[str] = set()
+    duplicates: list[str] = []
+    duplicate_count = 0
     for run_id in run_ids:
         run = runs.read_run(run_id, home / "runs.sqlite")
         if run is None:
@@ -122,6 +134,12 @@ def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dic
         for strain_id in run.strain_ids:
             identity = library_identity(home, str(strain_id))
             isolate = str(identity.get("isolate_id") or "")
+            canonical = isolate or str(strain_id)
+            if canonical in seen_members:
+                duplicate_count += 1
+                duplicates.append(canonical)
+                continue
+            seen_members.add(canonical)
             refs.append(
                 {
                     "label": isolate or str(strain_id),
@@ -129,7 +147,11 @@ def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dic
                     "run_id": run_id,
                 }
             )
-    return refs, {"run_ids": run_ids, "n_members": len(refs)}
+    scope: dict[str, Any] = {"run_ids": run_ids, "n_members": len(refs)}
+    if duplicates:
+        scope["duplicate_members"] = sorted(set(duplicates))
+        scope["n_duplicates"] = duplicate_count
+    return refs, scope
 
 
 def _resolve_scope(
@@ -139,9 +161,59 @@ def _resolve_scope(
     *,
     conn: sqlite3.Connection | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    cohort_id = str(spec.get("cohort_id") or getattr(request, "cohort_id", "") or "").strip()
+    spec_study = str(spec.get("study_id") or "").strip()
+    request_study = str(getattr(request, "study_id", "") or "").strip()
+    if spec_study and request_study and spec_study != request_study:
+        raise ResearchError(
+            "validation_error",
+            f"spec study_id {spec_study} does not match request study_id "
+            f"{request_study}",
+        )
+    expected_study_id = spec_study or request_study
+    spec_cohort = str(spec.get("cohort_id") or "").strip()
+    request_cohort = str(getattr(request, "cohort_id", "") or "").strip()
+    if spec_cohort and request_cohort and spec_cohort != request_cohort:
+        raise ResearchError(
+            "validation_error",
+            f"spec cohort_id {spec_cohort} does not match request cohort_id "
+            f"{request_cohort}",
+        )
+    cohort_id = spec_cohort or request_cohort
+    spec_plan = str(spec.get("plan_id") or "").strip()
+    request_plan = str(getattr(request, "plan_id", "") or "").strip()
+    if spec_plan and request_plan and spec_plan != request_plan:
+        raise ResearchError(
+            "validation_error",
+            f"spec plan_id {spec_plan} does not match request plan_id "
+            f"{request_plan}",
+        )
+    plan_id = spec_plan or request_plan
+    if plan_id:
+        from bacmap.research.store import ResearchObjectStore
+
+        with ResearchObjectStore(home, conn=conn) as store:
+            try:
+                plan = store.get_plan(plan_id)
+            except KeyError as exc:
+                raise ResearchError("not_found", f"no such plan: {plan_id}") from exc
+        if expected_study_id and plan.study_id != expected_study_id:
+            raise ResearchError(
+                "validation_error",
+                f"plan {plan_id} does not belong to study {expected_study_id}",
+            )
+        if cohort_id and plan.cohort_id != cohort_id:
+            raise ResearchError(
+                "validation_error",
+                f"plan {plan_id} references cohort {plan.cohort_id}, not {cohort_id}",
+            )
+        if not cohort_id:
+            cohort_id = plan.cohort_id
+        if not expected_study_id:
+            expected_study_id = plan.study_id
     if cohort_id:
-        return _cohort_refs(home, cohort_id, conn=conn)
+        return _cohort_refs(
+            home, cohort_id, conn=conn, expected_study_id=expected_study_id
+        )
     run_ids = spec.get("run_ids")
     if not isinstance(run_ids, list) or not run_ids:
         run_ids = getattr(request, "run_ids", []) or []
@@ -364,14 +436,20 @@ def _normalise_features(raw: Any, *, kind: str) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or not raw:
         raise ResearchError("validation_error", f"at least one {kind} is required")
     out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
     for item in raw:
         if isinstance(item, str):
             name = item.strip()
             if not name:
                 continue
+            kind_name = "gene" if kind == "exposure" else "test"
+            key = (kind_name, name.casefold(), "")
+            if key in seen:
+                continue
+            seen.add(key)
             out.append(
                 {
-                    "kind": "gene" if kind == "exposure" else "test",
+                    "kind": kind_name,
                     "name": name,
                     "value": "",
                     "label": "",
@@ -386,6 +464,10 @@ def _normalise_features(raw: Any, *, kind: str) -> list[dict[str, Any]]:
         label = str(item.get("label") or "").strip()
         if not name and not value:
             raise ResearchError("validation_error", f"{kind} entry needs a name/value")
+        key = (feature_kind.casefold(), name.casefold(), value.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
         out.append(
             {
                 "kind": feature_kind,
@@ -428,6 +510,11 @@ def analyze_association(  # noqa: C901 — 多暴露 × 多结局的显式循环
     outcomes = _normalise_features(spec.get("outcomes"), kind="outcome")
     refs, scope = _resolve_scope(home, spec, request, conn=conn)
     diagnostics: list[str] = []
+    if scope.get("duplicate_members"):
+        diagnostics.append(
+            f"{scope.get('n_duplicates', 0)} duplicate member(s) across overlapping "
+            f"runs were counted once: {', '.join(scope['duplicate_members'])}"
+        )
     if not refs:
         raise ResearchError("validation_error", "data scope contains no strain members")
 

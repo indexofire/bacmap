@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from bacmap.core.species_codes import species_code
 
@@ -52,6 +52,24 @@ _ZERO_COMPARABLE_CAVEAT = (
 _SCHEME_MISMATCH_CAVEAT = (
     "ignored reference profiles from a different cgMLST scheme"
 )
+DEFAULT_MIN_COMPARABLE_LOCI = 5
+DEFAULT_MIN_COMPARABLE_RATIO = 0.5
+_SEROTYPE_FALLBACK_CAVEAT = (
+    "no serotype-specific cgMLST threshold matched for {serotype}; "
+    "using species threshold {key}"
+)
+
+
+def _low_comparable_caveat(
+    n_comparable: int,
+    min_loci: int,
+    ratio: float,
+    min_ratio: float,
+) -> str:
+    return (
+        f"insufficient comparable loci ({n_comparable} < {min_loci} or "
+        f"ratio {ratio:.2f} < {min_ratio:.2f}); distance is uninformative"
+    )
 
 # 物种键归一：统一折叠到三字母码（全系统同一词表；见 core/species_codes.py）。
 # 历史上这里维护过一张别名表（escherichiacoli→ecoli 等），迁码后删除——别名税就此消失。
@@ -70,7 +88,7 @@ class Verdict(StrEnum):
     UNDETERMINED = "undetermined"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class CgmlstThresholds:
     """Per-species allele-distance thresholds (loaded from config.yaml).
 
@@ -90,11 +108,49 @@ class CgmlstThresholds:
             only; the current verdict logic does not introduce a separate
             CLONAL tier (kept as an informational field for downstream skill /
             report rendering).
+        serotype_specific: Optional per-serotype outbreak thresholds
+            (e.g. E. coli O157:H7 = 16).
+        min_comparable_loci: Minimum comparable-locus count required before a
+            numeric distance can drive OUTBREAK / RELATED.
+        min_comparable_ratio: Minimum comparable-locus fraction (relative to
+            the larger of both profiles' total/called loci).
     """
 
     outbreak_allele_dist: int | None
     related_allele_dist: int | None
     clonal_allele_dist: int | None = None
+
+    _serotype_specific: ClassVar[dict[str, int]]
+    _min_comparable_loci: ClassVar[int]
+    _min_comparable_ratio: ClassVar[float]
+
+    def __init__(
+        self,
+        outbreak_allele_dist: int | None,
+        related_allele_dist: int | None,
+        clonal_allele_dist: int | None = None,
+        serotype_specific: dict[str, int] | None = None,
+        min_comparable_loci: int = DEFAULT_MIN_COMPARABLE_LOCI,
+        min_comparable_ratio: float = DEFAULT_MIN_COMPARABLE_RATIO,
+    ) -> None:
+        object.__setattr__(self, "outbreak_allele_dist", outbreak_allele_dist)
+        object.__setattr__(self, "related_allele_dist", related_allele_dist)
+        object.__setattr__(self, "clonal_allele_dist", clonal_allele_dist)
+        object.__setattr__(self, "_serotype_specific", dict(serotype_specific or {}))
+        object.__setattr__(self, "_min_comparable_loci", int(min_comparable_loci))
+        object.__setattr__(self, "_min_comparable_ratio", float(min_comparable_ratio))
+
+    @property
+    def serotype_specific(self) -> dict[str, int]:
+        return self._serotype_specific
+
+    @property
+    def min_comparable_loci(self) -> int:
+        return self._min_comparable_loci
+
+    @property
+    def min_comparable_ratio(self) -> float:
+        return self._min_comparable_ratio
 
 
 @dataclass(frozen=True)
@@ -141,6 +197,12 @@ class ProjectionResult:
     species: str = ""
     caveats: list[str] = field(default_factory=list)
     n_comparable_loci: int = 0
+    # Audit metadata for the thresholds actually applied. ``threshold_key`` is
+    # the species code, or ``<CODE>:<serotype>`` when a serotype-specific
+    # outbreak threshold matched; the comparability thresholds are echoed too.
+    threshold_key: str = ""
+    min_comparable_loci: int = 0
+    min_comparable_ratio: float = 0.0
 
 
 def _hamming_with_comparable(
@@ -185,12 +247,53 @@ def _normalize_species_key(species: str) -> str:
     return species_code(species)
 
 
+def _select_thresholds(
+    thresholds: CgmlstThresholds,
+    species: str,
+    serotype: str,
+) -> tuple[CgmlstThresholds, str, str | None]:
+    """Apply an optional serotype-specific outbreak threshold.
+
+    Returns ``(effective_thresholds, threshold_key, fallback_caveat)``.
+    Species-level related distance is retained; only the outbreak boundary is
+    overridden by the published serotype-specific value.
+    """
+    species_key = _normalize_species_key(species)
+    threshold_key = species_key
+    serotype_token = str(serotype or "").strip().upper()
+    if not serotype_token:
+        return thresholds, threshold_key, None
+    lookup = {
+        str(key).strip().upper(): value
+        for key, value in (thresholds.serotype_specific or {}).items()
+    }
+    if serotype_token in lookup:
+        effective = CgmlstThresholds(
+            outbreak_allele_dist=lookup[serotype_token],
+            related_allele_dist=thresholds.related_allele_dist,
+            clonal_allele_dist=thresholds.clonal_allele_dist,
+            serotype_specific=thresholds.serotype_specific,
+            min_comparable_loci=thresholds.min_comparable_loci,
+            min_comparable_ratio=thresholds.min_comparable_ratio,
+        )
+        return effective, f"{species_key}:{serotype_token}", None
+    return (
+        thresholds,
+        threshold_key,
+        _SEROTYPE_FALLBACK_CAVEAT.format(
+            serotype=serotype_token, key=threshold_key
+        ),
+    )
+
+
 def project_sample(
     profile: CgmlstProfile,
     reference: list[CgmlstProfile],
     thresholds: CgmlstThresholds,
     species: str,
     top_n: int = 10,
+    *,
+    serotype: str = "",
 ) -> ProjectionResult:
     """Project a query profile against a reference library + assign a verdict.
 
@@ -203,6 +306,8 @@ def project_sample(
             an audit label on the result.
         top_n: Maximum number of nearest references to return. Defaults to 10
             (the ``cgmlst.projection.top_n`` config default).
+        serotype: Optional serotype string (e.g. ``"O157:H7"``) selecting a
+            serotype-specific outbreak threshold when configured.
 
     Returns:
         A populated ``ProjectionResult``. ``nearest`` is sorted ascending by
@@ -217,14 +322,21 @@ def project_sample(
           query will appear at distance 0.
         * A query with 0 called loci yields ``Verdict.UNDETERMINED`` regardless
           of thresholds (the all-zero distances would be a false OUTBREAK).
-        * Zero comparable loci against the nearest reference (including a
-          different cgMLST scheme) also yields ``Verdict.UNDETERMINED`` with a
-          caveat rather than a zero-distance false OUTBREAK.
+        * Zero comparable loci (or fewer than the configured minimum
+          comparable-locus count/ratio) against the nearest reference also
+          yields ``Verdict.UNDETERMINED`` with a caveat rather than a
+          zero-distance false OUTBREAK.
         * Thresholds with both fields ``None`` yield ``Verdict.UNDETERMINED``
           and the "no published threshold" caveat (V. parahaemolyticus case).
     """
     if not reference:
         raise ValueError("project_sample requires at least one reference profile")
+
+    effective_thresholds, threshold_key, serotype_caveat = _select_thresholds(
+        thresholds, species, serotype
+    )
+    min_loci = max(0, int(effective_thresholds.min_comparable_loci))
+    min_ratio = max(0.0, min(1.0, float(effective_thresholds.min_comparable_ratio)))
 
     # A reference profile from another scheme is not comparable even if locus
     # names happen to collide. Ignore those candidates and record a caveat.
@@ -241,10 +353,17 @@ def project_sample(
 
     matches: list[NearestMatch] = []
     comparable_by_id: dict[str, int] = {}
+    called_by_id: dict[str, int] = {}
+    total_by_id: dict[str, int] = {}
     for ref in candidates:
         dist, comp = _hamming_with_comparable(profile.alleles, ref.alleles)
         matches.append(NearestMatch(sample_id=ref.sample_id, distance=dist))
         comparable_by_id[ref.sample_id] = comp
+        ref_called = ref.n_called or sum(
+            1 for value in ref.alleles.values() if value is not None
+        )
+        called_by_id[ref.sample_id] = ref_called
+        total_by_id[ref.sample_id] = ref.n_total or len(ref.alleles)
 
     # Deterministic ordering: distance ascending, then sample id alphabetically
     # so ties (common among outbreak-level near-identical profiles) are stable.
@@ -254,11 +373,18 @@ def project_sample(
     caveats: list[str] = []
     if scheme_mismatch:
         caveats.append(_SCHEME_MISMATCH_CAVEAT)
+    if serotype_caveat:
+        caveats.append(serotype_caveat)
+
+    query_n_called = profile.n_called or sum(
+        1 for value in profile.alleles.values() if value is not None
+    )
+    query_n_total = profile.n_total or len(profile.alleles)
 
     if not matches:
         # Every reference belonged to a different scheme: nothing comparable.
         caveats.append(
-            _ZERO_CALLED_CAVEAT if profile.n_called == 0 else _ZERO_COMPARABLE_CAVEAT
+            _ZERO_CALLED_CAVEAT if query_n_called == 0 else _ZERO_COMPARABLE_CAVEAT
         )
         if _is_ssonnei(species):
             caveats.append(_S_SONNEI_CAVEAT)
@@ -266,22 +392,35 @@ def project_sample(
             sample_id=profile.sample_id,
             nearest=[],
             verdict=Verdict.UNDETERMINED,
-            threshold_used=thresholds,
+            threshold_used=effective_thresholds,
             species=species,
             caveats=caveats,
             n_comparable_loci=0,
+            threshold_key=threshold_key,
+            min_comparable_loci=min_loci,
+            min_comparable_ratio=min_ratio,
         )
 
+    nearest_id = matches[0].sample_id
     min_dist = matches[0].distance
     # n_comparable_loci is reported against the actual minimum-distance
     # reference (the distance that drives the verdict), independent of top_n.
-    n_comparable = comparable_by_id.get(matches[0].sample_id, 0)
+    n_comparable = comparable_by_id.get(nearest_id, 0)
+    comparability_denominator = max(
+        query_n_called,
+        called_by_id.get(nearest_id, 0),
+        query_n_total,
+        total_by_id.get(nearest_id, 0),
+        1,
+    )
+    comparability_ratio = n_comparable / comparability_denominator
 
     has_any_threshold = (
-        thresholds.outbreak_allele_dist is not None or thresholds.related_allele_dist is not None
+        effective_thresholds.outbreak_allele_dist is not None
+        or effective_thresholds.related_allele_dist is not None
     )
 
-    if profile.n_called == 0:
+    if query_n_called == 0:
         # Every reference distance is 0 (no comparable loci) -> a naive
         # threshold comparison would falsely flag this as OUTBREAK.
         verdict = Verdict.UNDETERMINED
@@ -296,9 +435,18 @@ def project_sample(
         # (Achtman 2022); no numeric outbreak/related threshold ships.
         verdict = Verdict.UNDETERMINED
         caveats.append(_NO_THRESHOLD_CAVEAT)
+    elif n_comparable < min_loci or comparability_ratio < min_ratio:
+        # Sparse overlap (partial assembly / sparse reference) can coincide on
+        # a handful of alleles; do not turn that into OUTBREAK/RELATED.
+        verdict = Verdict.UNDETERMINED
+        caveats.append(
+            _low_comparable_caveat(
+                n_comparable, min_loci, comparability_ratio, min_ratio
+            )
+        )
     else:
-        outbreak = thresholds.outbreak_allele_dist
-        related = thresholds.related_allele_dist
+        outbreak = effective_thresholds.outbreak_allele_dist
+        related = effective_thresholds.related_allele_dist
         if outbreak is not None and min_dist <= outbreak:
             verdict = Verdict.OUTBREAK
         elif related is not None and min_dist <= related:
@@ -313,10 +461,13 @@ def project_sample(
         sample_id=profile.sample_id,
         nearest=nearest,
         verdict=verdict,
-        threshold_used=thresholds,
+        threshold_used=effective_thresholds,
         species=species,
         caveats=caveats,
         n_comparable_loci=n_comparable,
+        threshold_key=threshold_key,
+        min_comparable_loci=min_loci,
+        min_comparable_ratio=min_ratio,
     )
 
 
@@ -357,8 +508,14 @@ def load_thresholds_from_config(config_path: Path, species: str) -> CgmlstThresh
         ) from e
 
     cfg: Any = yaml.safe_load(config_path.read_text()) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     species_key = _normalize_species_key(species)
-    species_cfg_raw: Any = cfg.get("cgmlst", {}).get("thresholds", {}).get(species_key)
+    cgmlst_cfg = cfg.get("cgmlst")
+    cgmlst_cfg = cgmlst_cfg if isinstance(cgmlst_cfg, dict) else {}
+    thresholds_cfg = cgmlst_cfg.get("thresholds")
+    thresholds_cfg = thresholds_cfg if isinstance(thresholds_cfg, dict) else {}
+    species_cfg_raw: Any = thresholds_cfg.get(species_key)
     if not isinstance(species_cfg_raw, dict):
         raise ValueError(
             f"no cgmlst.thresholds.{species_key} block in {config_path} "
@@ -371,15 +528,88 @@ def load_thresholds_from_config(config_path: Path, species: str) -> CgmlstThresh
             return None
         # YAML loads ints natively; reject non-ints defensively so a stray
         # string in the config fails loudly rather than silently coercing.
-        if not isinstance(value, int):
+        if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(
                 f"cgmlst.thresholds.{species_key}.{key} must be int or null, "
                 f"got {type(value).__name__}={value!r}"
             )
         return value
 
+    serotype_specific = _parse_serotype_specific(
+        species_key, species_cfg_raw.get("serotype_specific")
+    )
+    projection_cfg = cgmlst_cfg.get("projection")
+    projection_cfg = projection_cfg if isinstance(projection_cfg, dict) else {}
+    min_loci, min_ratio = _parse_comparability(
+        species_key, species_cfg_raw, projection_cfg
+    )
+
     return CgmlstThresholds(
         outbreak_allele_dist=_opt_int("outbreak_allele_dist"),
         related_allele_dist=_opt_int("related_allele_dist"),
         clonal_allele_dist=_opt_int("clonal_allele_dist"),
+        serotype_specific=serotype_specific,
+        min_comparable_loci=min_loci,
+        min_comparable_ratio=min_ratio,
     )
+
+
+def _parse_serotype_specific(species_key: str, raw: object) -> dict[str, int]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"cgmlst.thresholds.{species_key}.serotype_specific must be a mapping, "
+            f"got {type(raw).__name__}={raw!r}"
+        )
+    out: dict[str, int] = {}
+    for raw_serotype, raw_distance in raw.items():
+        serotype_name = str(raw_serotype).strip()
+        if not serotype_name:
+            raise ValueError(
+                f"cgmlst.thresholds.{species_key}.serotype_specific has an empty key"
+            )
+        if isinstance(raw_distance, bool) or not isinstance(raw_distance, int):
+            raise ValueError(
+                f"cgmlst.thresholds.{species_key}.serotype_specific."
+                f"{serotype_name!r} must be int, got "
+                f"{type(raw_distance).__name__}={raw_distance!r}"
+            )
+        if raw_distance < 0:
+            raise ValueError(
+                f"cgmlst.thresholds.{species_key}.serotype_specific."
+                f"{serotype_name!r} must be >= 0, got {raw_distance!r}"
+            )
+        out[serotype_name.upper()] = raw_distance
+    return out
+
+
+def _parse_comparability(
+    species_key: str,
+    species_cfg: dict[str, object],
+    projection_cfg: dict[str, object],
+) -> tuple[int, float]:
+    def _optional(key: str, default: object) -> object:
+        if key in species_cfg:
+            return species_cfg[key]
+        if key in projection_cfg:
+            return projection_cfg[key]
+        return default
+
+    min_loci_raw = _optional("min_comparable_loci", DEFAULT_MIN_COMPARABLE_LOCI)
+    if isinstance(min_loci_raw, bool) or not isinstance(min_loci_raw, int) or min_loci_raw < 0:
+        raise ValueError(
+            f"cgmlst.{species_key}.min_comparable_loci must be a non-negative int, "
+            f"got {min_loci_raw!r}"
+        )
+    min_ratio_raw = _optional("min_comparable_ratio", DEFAULT_MIN_COMPARABLE_RATIO)
+    if (
+        isinstance(min_ratio_raw, bool)
+        or not isinstance(min_ratio_raw, (int, float))
+        or not 0.0 <= float(min_ratio_raw) <= 1.0
+    ):
+        raise ValueError(
+            f"cgmlst.{species_key}.min_comparable_ratio must be a number in [0, 1], "
+            f"got {min_ratio_raw!r}"
+        )
+    return min_loci_raw, float(min_ratio_raw)

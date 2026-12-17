@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.research import phylo, recipes, regression, reporting
 from bacmap.research.analyses import ResearchAnalysisService
@@ -37,7 +38,7 @@ def _service(args: argparse.Namespace) -> ResearchService:
 
 
 def _emit(data: Any, as_json: bool) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    safe_print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def run_ls(args: argparse.Namespace) -> None:
@@ -46,7 +47,7 @@ def run_ls(args: argparse.Namespace) -> None:
         _emit([s.model_dump(mode="json") for s in sessions], True)
         return
     for s in sessions:
-        print(f"{s.session_id}  {s.status.value:<16} {s.gene} × {s.test_name}  run={s.run_id}")
+        safe_print(f"{s.session_id}  {s.status.value:<16} {s.gene} × {s.test_name}  run={s.run_id}")
 
 
 def run_show(args: argparse.Namespace) -> None:
@@ -58,14 +59,14 @@ def run_show(args: argparse.Namespace) -> None:
         _emit(view.model_dump(mode="json"), True)
         return
     s = view.session
-    print(f"{s.session_id}  {s.status.value}  {s.label}")
-    print(f"  run={s.run_id}  gene={s.gene}  test={s.test_name}  profile={s.profile.value}")
+    safe_print(f"{s.session_id}  {s.status.value}  {s.label}")
+    safe_print(f"  run={s.run_id}  gene={s.gene}  test={s.test_name}  profile={s.profile.value}")
     if view.stat:
-        print(f"  n={view.stat.n}  OR={view.stat.odds_ratio}  p={view.stat.p_value}")
+        safe_print(f"  n={view.stat.n}  OR={view.stat.odds_ratio}  p={view.stat.p_value}")
         for k, v in view.stat.table.items():
-            print(f"    {k}={v}")
+            safe_print(f"    {k}={v}")
     for a in view.artifacts:
-        print(f"  {a.kind.value}: {a.path}")
+        safe_print(f"  {a.kind.value}: {a.path}")
 
 
 def run_create(args: argparse.Namespace) -> None:
@@ -98,9 +99,9 @@ def run_create(args: argparse.Namespace) -> None:
         f"Created {view.session.session_id} ({view.session.status.value} / {view.session.label})",
         f"已创建 {view.session.session_id}（{view.session.status.value} / {view.session.label}）",
     )
-    print(message)
+    safe_print(message)
     for a in view.artifacts:
-        print(f"  {a.kind.value}: {a.path}")
+        safe_print(f"  {a.kind.value}: {a.path}")
 
 
 def run_artifact(args: argparse.Namespace) -> None:
@@ -108,7 +109,7 @@ def run_artifact(args: argparse.Namespace) -> None:
         path = _service(args).read_artifact(args.session_id, args.kind)
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    print(path.read_text(encoding="utf-8"))
+    safe_print(path.read_text(encoding="utf-8"))
 
 
 def _runtime_status(recipe: recipes.FigureRecipe) -> dict[str, object]:
@@ -142,14 +143,14 @@ def _runtime_status(recipe: recipes.FigureRecipe) -> dict[str, object]:
 def run_figure_runtimes(args: argparse.Namespace) -> None:
     items = [_runtime_status(recipe) for recipe in recipes.list_recipes()]
     if args.json:
-        print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
         return
     for item in items:
         runtime = item["runtime"]
         if not isinstance(runtime, dict):
             continue
         state = "ok" if item["available"] else "missing"
-        print(
+        safe_print(
             f"{item['recipe_id']:<18} {runtime.get('kind', ''):<10} "
             f"{runtime.get('image') or runtime.get('environment') or '-':<24} "
             f"{state:<8} {item['backend']}"
@@ -159,7 +160,7 @@ def run_figure_runtimes(args: argparse.Namespace) -> None:
 def run_figure_recipes(args: argparse.Namespace) -> None:
     items = recipes.list_recipes(executable_only=args.executable_only)
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 [recipe.model_dump(mode="json") for recipe in items],
                 ensure_ascii=False,
@@ -168,7 +169,7 @@ def run_figure_recipes(args: argparse.Namespace) -> None:
         )
         return
     for recipe in items:
-        print(
+        safe_print(
             f"{recipe.recipe_id:<18} {recipe.version:<8} {recipe.language:<7} "
             f"{recipe.status:<11} {recipe.title}"
         )
@@ -179,7 +180,11 @@ def run_figure_spec(args: argparse.Namespace) -> None:
         spec = _service(args).figure_spec(args.session_id)
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    print(json.dumps(spec.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2))
+    safe_print(
+        json.dumps(
+            spec.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
+        )
+    )
 
 
 def run_figure_draft(args: argparse.Namespace) -> None:
@@ -190,16 +195,16 @@ def run_figure_draft(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(draft, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(draft, ensure_ascii=False, indent=2))
         return
-    print(f"draft: {draft['path']}")
-    print(f"  sha256: {draft['sha256']}")
+    safe_print(f"draft: {draft['path']}")
+    safe_print(f"  sha256: {draft['sha256']}")
 
 
 def run_figure_drafts(args: argparse.Namespace) -> None:
     items = _service(args).list_drafts(args.session_id)
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 [item.model_dump(mode="json") for item in items],
                 ensure_ascii=False,
@@ -208,7 +213,7 @@ def run_figure_drafts(args: argparse.Namespace) -> None:
         )
         return
     for item in items:
-        print(
+        safe_print(
             f"{item.draft_id}  {item.status.value:<8} {item.sha256[:12]}…  "
             f"{item.note or ''}"
         )
@@ -222,9 +227,9 @@ def run_figure_feedback(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(f"{draft.draft_id}  feedback saved")
+    safe_print(f"{draft.draft_id}  feedback saved")
 
 
 def run_figure_finalize(args: argparse.Namespace) -> None:
@@ -238,7 +243,7 @@ def run_figure_finalize(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 artifact.model_dump(mode="json", by_alias=True),
                 ensure_ascii=False,
@@ -246,7 +251,7 @@ def run_figure_finalize(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(f"finalized {artifact.output}  recipe={artifact.recipe_id}")
+    safe_print(f"finalized {artifact.output}  recipe={artifact.recipe_id}")
 
 
 def run_figure_reject(args: argparse.Namespace) -> None:
@@ -257,9 +262,9 @@ def run_figure_reject(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(f"{draft.draft_id}  {draft.status.value}")
+    safe_print(f"{draft.draft_id}  {draft.status.value}")
 
 
 def run_figure_attach(args: argparse.Namespace) -> None:
@@ -276,7 +281,7 @@ def run_figure_attach(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 artifact.model_dump(mode="json", by_alias=True),
                 ensure_ascii=False,
@@ -284,16 +289,16 @@ def run_figure_attach(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(
+    safe_print(
         T(
             f"attached {artifact.output} ({artifact.renderer})",
             f"已登记图片 {artifact.output}（{artifact.renderer}）",
         )
     )
-    print(f"  output_sha256: {artifact.output_sha256}")
-    print(f"  spec_sha256:   {artifact.spec_sha256}")
+    safe_print(f"  output_sha256: {artifact.output_sha256}")
+    safe_print(f"  spec_sha256:   {artifact.spec_sha256}")
     if artifact.code_sha256:
-        print(f"  code_sha256:   {artifact.code_sha256}")
+        safe_print(f"  code_sha256:   {artifact.code_sha256}")
 
 
 def run_figure_render(args: argparse.Namespace) -> None:
@@ -306,27 +311,27 @@ def run_figure_render(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
         return
-    print(
+    safe_print(
         T(
             f"rendered {result['path']} ({result['recipe_id']}, deterministic)",
             f"已渲染 {result['path']}（{result['recipe_id']}，确定性）",
         )
     )
-    print(f"  sha256:       {result['sha256']}")
-    print(f"  spec_sha256:  {result['spec_sha256']}")
+    safe_print(f"  sha256:       {result['sha256']}")
+    safe_print(f"  spec_sha256:  {result['spec_sha256']}")
 
 
 def run_figure_template(args: argparse.Namespace) -> None:
     from bacmap.research import figure_template
 
     if not args.output:
-        print(figure_template.render_template(), end="")
+        safe_print(figure_template.render_template(), end="")
         return
     path = figure_template.write_template(args.output)
     if args.json:
         _emit({"path": str(path)}, True)
         return
-    print(
+    safe_print(
         T(
             f"wrote B-tier figure template: {path}",
             f"已写出 B 档图片脚本模板：{path}",
@@ -354,7 +359,7 @@ def run_phylo_profile(args: argparse.Namespace) -> None:
     except phylo.PhyloError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 profile.model_dump(mode="json", by_alias=True),
                 ensure_ascii=False,
@@ -362,13 +367,13 @@ def run_phylo_profile(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(
+    safe_print(
         f"{profile.n_taxa} taxa × {profile.n_sites} sites; "
         f"variable={profile.variable_sites} informative={profile.informative_sites}; "
         f"missing={profile.missing_pct:.2f}%"
     )
     for warning in profile.warnings:
-        print(f"  warning: {warning}")
+        safe_print(f"  warning: {warning}")
 
 
 def run_phylo_plan(args: argparse.Namespace) -> None:
@@ -378,7 +383,7 @@ def run_phylo_plan(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 plan.model_dump(mode="json", by_alias=True),
                 ensure_ascii=False,
@@ -386,13 +391,13 @@ def run_phylo_plan(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(f"{plan.plan_id}  {plan.analysis}  {plan.tool}")
-    print(
+    safe_print(f"{plan.plan_id}  {plan.analysis}  {plan.tool}")
+    safe_print(
         f"  model={plan.substitution_model} "
         f"clock={plan.clock_model or '-'} prior={plan.tree_prior or '-'}"
     )
-    print(f"  chain={plan.chain_length} burn_in={plan.burn_in} sampling={plan.sampling_every}")
-    print(f"  rationale: {plan.rationale}")
+    safe_print(f"  chain={plan.chain_length} burn_in={plan.burn_in} sampling={plan.sampling_every}")
+    safe_print(f"  rationale: {plan.rationale}")
 
 
 def run_phylo_validate(args: argparse.Namespace) -> None:
@@ -404,11 +409,11 @@ def run_phylo_validate(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
     payload = {"ok": not issues, "issues": issues}
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    print("ok" if not issues else "INVALID")
-    for issue in issues:
-        print(f"  - {issue}")
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        safe_print("ok" if not issues else "INVALID")
+        for issue in issues:
+            safe_print(f"  - {issue}")
     if issues:
         raise SystemExit(1)
 
@@ -423,14 +428,19 @@ def run_phylo_xml(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
-    print(f"wrote {result['xml']}  sha256={result['xml_sha256']}")
+        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        safe_print(f"wrote {result['xml']}  sha256={result['xml_sha256']}")
+        validation = result.get("validation", {})
+        if isinstance(validation, dict) and validation.get("requested"):
+            safe_print(f"  beast -validate: {'ok' if validation.get('ok') else 'FAILED'}")
     validation = result.get("validation", {})
-    if isinstance(validation, dict) and validation.get("requested"):
-        print(f"  beast -validate: {'ok' if validation.get('ok') else 'FAILED'}")
-        if not validation.get("ok"):
-            raise SystemExit(1)
+    if (
+        isinstance(validation, dict)
+        and validation.get("requested")
+        and not validation.get("ok")
+    ):
+        raise SystemExit(1)
 
 
 def run_phylo_iqtree(args: argparse.Namespace) -> None:
@@ -440,9 +450,9 @@ def run_phylo_iqtree(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps({"command": cmd}, ensure_ascii=False, indent=2))
+        safe_print(json.dumps({"command": cmd}, ensure_ascii=False, indent=2))
         return
-    print(" ".join(cmd))
+    safe_print(" ".join(cmd))
 
 
 def _maybe_save_analysis(
@@ -485,9 +495,9 @@ def run_analysis_save(args: argparse.Namespace) -> None:
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(f"{record.analysis_id}  {record.analysis_type}  {record.result_sha256[:16]}…")
+    safe_print(f"{record.analysis_id}  {record.analysis_type}  {record.result_sha256[:16]}…")
 
 
 def run_analysis_list(args: argparse.Namespace) -> None:
@@ -495,7 +505,7 @@ def run_analysis_list(args: argparse.Namespace) -> None:
         args.study_id, args.type or None, args.limit
     )
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 [item.model_dump(mode="json") for item in items],
                 ensure_ascii=False,
@@ -504,7 +514,7 @@ def run_analysis_list(args: argparse.Namespace) -> None:
         )
         return
     for item in items:
-        print(f"{item.analysis_id}  {item.analysis_type:<14} {item.title}")
+        safe_print(f"{item.analysis_id}  {item.analysis_type:<14} {item.title}")
 
 
 def run_analysis_show(args: argparse.Namespace) -> None:
@@ -514,7 +524,7 @@ def run_analysis_show(args: argparse.Namespace) -> None:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    safe_print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
 
 
 def run_stats_logistic(args: argparse.Namespace) -> None:
@@ -544,9 +554,9 @@ def run_stats_logistic(args: argparse.Namespace) -> None:
     if saved is not None:
         payload["analysis"] = saved
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
-    print(f"n={result.n} events={result.events} dropped={dropped}")
+    safe_print(f"n={result.n} events={result.events} dropped={dropped}")
     for name, beta, odds, low, high, p in zip(
         result.feature_names,
         result.coefficients,
@@ -556,9 +566,9 @@ def run_stats_logistic(args: argparse.Namespace) -> None:
         result.p_values,
         strict=True,
     ):
-        print(f"  {name:<20} beta={beta:+.4f} OR={odds:.3f} ({low:.3f}-{high:.3f}) p={p:.4g}")
+        safe_print(f"  {name:<20} beta={beta:+.4f} OR={odds:.3f} ({low:.3f}-{high:.3f}) p={p:.4g}")
     for warning in result.warnings:
-        print(f"  warning: {warning}")
+        safe_print(f"  warning: {warning}")
 
 
 def run_stats_power(args: argparse.Namespace) -> None:
@@ -583,26 +593,29 @@ def run_stats_power(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     if "achieved power" in payload["method"]:
-        print(f"achieved power = {payload['power']:.3f} (n1={payload['n1']}, n2={payload['n2']})")
+        safe_print(
+            f"achieved power = {payload['power']:.3f} "
+            f"(n1={payload['n1']}, n2={payload['n2']})"
+        )
     else:
-        print(
+        safe_print(
             f"n1={payload['n1']}  n2={payload['n2']}  total={payload['n_total']}"
             f"  (p1={payload['p1']:g}, p2={payload['p2']:g}, alpha={payload['alpha']:g},"
             f" power={payload['power']:g})"
         )
     observed = payload.get("observed")
     if observed:
-        print(
+        safe_print(
             f"  design input from session {payload.get('design_input_from_session')}: "
             f"observed p1={observed['p1_resistant_given_gene_pos']:.3f}, "
             f"p2={observed['p2_resistant_given_gene_neg']:.3f}, "
             f"current-n power={observed['achieved_power_at_current_n']:.3f}"
         )
     for note in payload.get("caution", []):
-        print(f"  caution: {note}")
+        safe_print(f"  caution: {note}")
 
 
 def run_stats_validate(args: argparse.Namespace) -> None:
@@ -617,14 +630,14 @@ def run_stats_validate(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     verdict = "consistent" if payload["consistent"] else "HETEROGENEOUS"
     q, p = payload["q_statistic"], payload["p_value"]
-    print(f"external validation: {verdict} (Q={q:.3f}, p={p:.3g})")
-    print(f"  pooled OR = {payload['pooled_odds_ratio']:.3f}")
+    safe_print(f"external validation: {verdict} (Q={q:.3f}, p={p:.3g})")
+    safe_print(f"  pooled OR = {payload['pooled_odds_ratio']:.3f}")
     for cohort in payload["cohorts"]:
-        print(
+        safe_print(
             f"  {cohort['cohort']:<12} OR={cohort['odds_ratio']:.3f}"
             f" ({cohort['ci_low']:.3f}-{cohort['ci_high']:.3f}) n={cohort['n']}"
         )
@@ -655,11 +668,11 @@ def run_advstats_render(args: argparse.Namespace) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(script, encoding="utf-8")
         if args.json:
-            print(json.dumps({"path": str(target)}, ensure_ascii=False))
+            safe_print(json.dumps({"path": str(target)}, ensure_ascii=False))
         else:
-            print(f"wrote {target}")
+            safe_print(f"wrote {target}")
     else:
-        print(script, end="")
+        safe_print(script, end="")
 
 
 def run_package(args: argparse.Namespace) -> None:
@@ -670,7 +683,7 @@ def run_package(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 package.model_dump(mode="json", by_alias=True),
                 ensure_ascii=False,
@@ -678,12 +691,12 @@ def run_package(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(f"package: {package.output_dir}")
-    print(f"  checklist: {package.checklist.met} met, {package.checklist.partial} partial, "
+    safe_print(f"package: {package.output_dir}")
+    safe_print(f"  checklist: {package.checklist.met} met, {package.checklist.partial} partial, "
           f"{package.checklist.missing} missing")
-    print(f"  files: {len(package.files)}")
+    safe_print(f"  files: {len(package.files)}")
     for blocker in package.blockers:
-        print(f"  blocker: {blocker}")
+        safe_print(f"  blocker: {blocker}")
 
 
 def _request_service(args: argparse.Namespace) -> ResearchRequestService:
@@ -708,15 +721,15 @@ def run_request_create(args: argparse.Namespace) -> None:
     except (ValueError, ResearchError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(f"{request.request_id}  {request.status.value}  {request.question}")
+    safe_print(f"{request.request_id}  {request.status.value}  {request.question}")
 
 
 def run_request_list(args: argparse.Namespace) -> None:
     items = _request_service(args).list_requests(status=args.status or None, limit=args.limit)
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 [item.model_dump(mode="json") for item in items],
                 ensure_ascii=False,
@@ -725,7 +738,10 @@ def run_request_list(args: argparse.Namespace) -> None:
         )
         return
     for item in items:
-        print(f"{item.request_id}  {item.status.value:<10} {item.analysis:<12} {item.question}")
+        safe_print(
+            f"{item.request_id}  {item.status.value:<10} "
+            f"{item.analysis:<12} {item.question}"
+        )
 
 
 def run_request_show(args: argparse.Namespace) -> None:
@@ -733,7 +749,7 @@ def run_request_show(args: argparse.Namespace) -> None:
         request = _request_service(args).get_request(args.request_id)
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
 
 
 def run_request_approve(args: argparse.Namespace) -> None:
@@ -748,9 +764,9 @@ def run_request_approve(args: argparse.Namespace) -> None:
     except (ValueError, ResearchError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(
+    safe_print(
         f"{request.request_id}  {request.status.value}  study={request.study_id} "
         f"cohort={request.cohort_id} plan={request.plan_id} session={request.session_id}"
     )
@@ -764,9 +780,9 @@ def run_request_reject(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return
-    print(f"{request.request_id}  {request.status.value}")
+    safe_print(f"{request.request_id}  {request.status.value}")
 
 
 def run_evidence(args: argparse.Namespace) -> None:
@@ -775,7 +791,7 @@ def run_evidence(args: argparse.Namespace) -> None:
     with ResearchObjectStore(Path(args.home)) as store:
         edges = store.list_edges_for_id(args.identifier)
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 [edge.model_dump(mode="json") for edge in edges],
                 ensure_ascii=False,
@@ -784,7 +800,7 @@ def run_evidence(args: argparse.Namespace) -> None:
         )
         return
     for edge in edges:
-        print(
+        safe_print(
             f"{edge.src_type}:{edge.src_id} --{edge.edge_type}--> "
             f"{edge.dst_type}:{edge.dst_id}  {edge.reason}"
         )
@@ -840,7 +856,7 @@ def run_study_create(args: argparse.Namespace) -> None:
     if args.json:
         _emit(study.model_dump(mode="json"), True)
     else:
-        print(f"{study.study_id}  {study.status.value}  {study.question}")
+        safe_print(f"{study.study_id}  {study.status.value}  {study.question}")
 
 
 def run_study_ls(args: argparse.Namespace) -> None:
@@ -849,7 +865,7 @@ def run_study_ls(args: argparse.Namespace) -> None:
         _emit([s.model_dump(mode="json") for s in studies], True)
         return
     for s in studies:
-        print(f"{s.study_id}  {s.status.value:<8} D{s.data_class}  {s.question}")
+        safe_print(f"{s.study_id}  {s.status.value:<8} D{s.data_class}  {s.question}")
 
 
 def run_study_show(args: argparse.Namespace) -> None:
@@ -860,9 +876,9 @@ def run_study_show(args: argparse.Namespace) -> None:
     if args.json:
         _emit(study.model_dump(mode="json"), True)
     else:
-        print(f"{study.study_id}  {study.status.value}  D{study.data_class}")
-        print(f"  question: {study.question}")
-        print(f"  scope: {study.pathogen_scope or '-'}")
+        safe_print(f"{study.study_id}  {study.status.value}  D{study.data_class}")
+        safe_print(f"  question: {study.question}")
+        safe_print(f"  scope: {study.pathogen_scope or '-'}")
 
 
 def run_cohort_create(args: argparse.Namespace) -> None:
@@ -879,7 +895,7 @@ def run_cohort_create(args: argparse.Namespace) -> None:
     if args.json:
         _emit(cohort.model_dump(mode="json"), True)
     else:
-        print(f"{cohort.cohort_id}  {cohort.status.value}  members={len(cohort.members)}")
+        safe_print(f"{cohort.cohort_id}  {cohort.status.value}  members={len(cohort.members)}")
 
 
 def run_cohort_preview(args: argparse.Namespace) -> None:
@@ -902,7 +918,7 @@ def run_cohort_freeze(args: argparse.Namespace) -> None:
     if args.json:
         _emit(cohort.model_dump(mode="json"), True)
     else:
-        print(f"{cohort.cohort_id}  frozen  {cohort.snapshot_hash}")
+        safe_print(f"{cohort.cohort_id}  frozen  {cohort.snapshot_hash}")
 
 
 def run_cohort_ls(args: argparse.Namespace) -> None:
@@ -914,7 +930,7 @@ def run_cohort_ls(args: argparse.Namespace) -> None:
         _emit([c.model_dump(mode="json") for c in items], True)
         return
     for c in items:
-        print(f"{c.cohort_id}  {c.status.value:<6} members={len(c.members)}  {c.name}")
+        safe_print(f"{c.cohort_id}  {c.status.value:<6} members={len(c.members)}  {c.name}")
 
 
 def run_plan_create(args: argparse.Namespace) -> None:
@@ -930,7 +946,7 @@ def run_plan_create(args: argparse.Namespace) -> None:
     if args.json:
         _emit(plan.model_dump(mode="json"), True)
     else:
-        print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
+        safe_print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
 
 
 def run_plan_update(args: argparse.Namespace) -> None:
@@ -943,7 +959,7 @@ def run_plan_update(args: argparse.Namespace) -> None:
     if args.json:
         _emit(plan.model_dump(mode="json"), True)
     else:
-        print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
+        safe_print(f"{plan.plan_id}  {plan.status.value}  {plan.plan_hash}")
 
 
 def run_plan_freeze(args: argparse.Namespace) -> None:
@@ -954,7 +970,7 @@ def run_plan_freeze(args: argparse.Namespace) -> None:
     if args.json:
         _emit(plan.model_dump(mode="json"), True)
     else:
-        print(f"{plan.plan_id}  frozen  {plan.plan_hash}")
+        safe_print(f"{plan.plan_id}  frozen  {plan.plan_hash}")
 
 
 def run_plan_run(args: argparse.Namespace) -> None:
@@ -965,9 +981,9 @@ def run_plan_run(args: argparse.Namespace) -> None:
     if args.json:
         _emit(view.model_dump(mode="json"), True)
     else:
-        print(f"{view.session.session_id}  {view.session.status.value}")
+        safe_print(f"{view.session.session_id}  {view.session.status.value}")
         if view.stat:
-            print(f"  n={view.stat.n}  OR={view.stat.odds_ratio}  p={view.stat.p_value}")
+            safe_print(f"  n={view.stat.n}  OR={view.stat.odds_ratio}  p={view.stat.p_value}")
 
 
 def run_claim_export(args: argparse.Namespace) -> None:
@@ -985,8 +1001,8 @@ def run_claim_export(args: argparse.Namespace) -> None:
     if args.json:
         _emit(payload, True)
     else:
-        print(f"{payload['export_id']}  {payload['sha256']}")
-        print(payload.get("out") or payload["path"])
+        safe_print(f"{payload['export_id']}  {payload['sha256']}")
+        safe_print(payload.get("out") or payload["path"])
 
 
 def run_claim_exports(args: argparse.Namespace) -> None:
@@ -1000,7 +1016,7 @@ def run_claim_exports(args: argparse.Namespace) -> None:
         _emit(items, True)
         return
     for item in items:
-        print(f"{item['export_id']}  {item['created_at']}  {item['sha256'][:12]}")
+        safe_print(f"{item['export_id']}  {item['created_at']}  {item['sha256'][:12]}")
 
 
 def run_claim_show(args: argparse.Namespace) -> None:
@@ -1012,16 +1028,16 @@ def run_claim_show(args: argparse.Namespace) -> None:
         _emit(context, True)
         return
     claim = context["claim"]
-    print(f"{claim['claim_id']}  {claim['status']}  {claim['evidence_level']}")
-    print(f"  {claim['wording']}")
+    safe_print(f"{claim['claim_id']}  {claim['status']}  {claim['evidence_level']}")
+    safe_print(f"  {claim['wording']}")
     report = context.get("report")
     session = context.get("session")
     if report:
-        print(f"  report: {report['report_id']}  {report['sha256']}")
+        safe_print(f"  report: {report['report_id']}  {report['sha256']}")
     if session:
-        print(f"  session: {session['session']['session_id']}")
+        safe_print(f"  session: {session['session']['session_id']}")
     for edge in context["edges"]:
-        print(
+        safe_print(
             f"  edge: {edge['edge_type']} -> "
             f"{edge['dst_type']}:{edge['dst_id']}"
         )
@@ -1037,7 +1053,7 @@ def run_claim_from_session(args: argparse.Namespace) -> None:
     if args.json:
         _emit(claim.model_dump(mode="json"), True)
     else:
-        print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
+        safe_print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
 
 
 def run_claim_create(args: argparse.Namespace) -> None:
@@ -1055,7 +1071,7 @@ def run_claim_create(args: argparse.Namespace) -> None:
     if args.json:
         _emit(claim.model_dump(mode="json"), True)
     else:
-        print(f"{claim.claim_id}  {claim.claim_type.value}  {claim.evidence_level.value}"
+        safe_print(f"{claim.claim_id}  {claim.claim_type.value}  {claim.evidence_level.value}"
               f"  {claim.status.value}")
 
 
@@ -1069,7 +1085,7 @@ def run_claim_review(args: argparse.Namespace) -> None:
     if args.json:
         _emit(claim.model_dump(mode="json"), True)
     else:
-        print(f"{claim.claim_id}  {claim.status.value}")
+        safe_print(f"{claim.claim_id}  {claim.status.value}")
 
 
 def run_claim_ls(args: argparse.Namespace) -> None:
@@ -1081,7 +1097,7 @@ def run_claim_ls(args: argparse.Namespace) -> None:
         _emit([c.model_dump(mode="json") for c in items], True)
         return
     for c in items:
-        print(f"{c.claim_id}  {c.claim_type.value:<12} {c.evidence_level.value}"
+        safe_print(f"{c.claim_id}  {c.claim_type.value:<12} {c.evidence_level.value}"
               f"  {c.status.value:<20} {c.wording}")
 
 
@@ -1100,7 +1116,7 @@ def run_experiment_record(args: argparse.Namespace) -> None:
     if args.json:
         _emit(exp.model_dump(mode="json"), True)
     else:
-        print(f"{exp.experiment_id}  {exp.status.value}  plan={exp.plan_id}")
+        safe_print(f"{exp.experiment_id}  {exp.status.value}  plan={exp.plan_id}")
 
 
 def run_experiment_ls(args: argparse.Namespace) -> None:
@@ -1109,7 +1125,7 @@ def run_experiment_ls(args: argparse.Namespace) -> None:
         _emit([e.model_dump(mode="json") for e in items], True)
         return
     for e in items:
-        print(f"{e.experiment_id}  {e.status.value:<9} plan={e.plan_id}"
+        safe_print(f"{e.experiment_id}  {e.status.value:<9} plan={e.plan_id}"
               f"  runs={','.join(e.run_ids) or '-'}")
 
 
@@ -1121,11 +1137,11 @@ def run_publication(args: argparse.Namespace) -> None:
     if args.json:
         _emit(out, True)
         return
-    print(f"{out['study_id']}  ready={str(out['ready']).lower()}")
+    safe_print(f"{out['study_id']}  ready={str(out['ready']).lower()}")
     for gate in out["gates"]:
-        print(f"  {gate['id']}  {'PASS' if gate['ok'] else 'FAIL'}  {gate['title']}")
+        safe_print(f"  {gate['id']}  {'PASS' if gate['ok'] else 'FAIL'}  {gate['title']}")
         for blocker in gate["blockers"]:
-            print(f"      - {blocker}")
+            safe_print(f"      - {blocker}")
 
 
 def run_outbreak(args: argparse.Namespace) -> None:
@@ -1243,7 +1259,7 @@ def run_reference_add(args: argparse.Namespace) -> None:
     if args.json:
         _emit(payload, True)
     else:
-        print(f"{payload['reference_id']}  {payload['title']}")
+        safe_print(f"{payload['reference_id']}  {payload['title']}")
 
 
 def run_reference_ls(args: argparse.Namespace) -> None:
@@ -1252,7 +1268,7 @@ def run_reference_ls(args: argparse.Namespace) -> None:
         _emit([item.model_dump(mode="json") for item in items], True)
         return
     for item in items:
-        print(
+        safe_print(
             f"{item.reference_id}  {item.year or ''}  {item.journal}  {item.title}"
         )
 
@@ -1265,9 +1281,9 @@ def run_reference_show(args: argparse.Namespace) -> None:
     if args.json:
         _emit(item.model_dump(mode="json"), True)
         return
-    print(f"{item.reference_id}  {item.title}")
-    print(f"  {item.authors} · {item.journal} {item.year or ''}")
-    print(f"  DOI {item.doi or '—'}  PMID {item.pmid or '—'}")
+    safe_print(f"{item.reference_id}  {item.title}")
+    safe_print(f"  {item.authors} · {item.journal} {item.year or ''}")
+    safe_print(f"  DOI {item.doi or '—'}  PMID {item.pmid or '—'}")
 
 
 def run_reference_link(args: argparse.Namespace) -> None:
@@ -1280,7 +1296,7 @@ def run_reference_link(args: argparse.Namespace) -> None:
     if args.json:
         _emit(link.model_dump(mode="json"), True)
     else:
-        print(f"{link.claim_id} -> {link.reference_id}  {link.role}")
+        safe_print(f"{link.claim_id} -> {link.reference_id}  {link.role}")
 
 
 def run_reference_unlink(args: argparse.Namespace) -> None:
@@ -1293,7 +1309,7 @@ def run_reference_unlink(args: argparse.Namespace) -> None:
     if args.json:
         _emit({"ok": removed}, True)
     else:
-        print(f"removed={removed}")
+        safe_print(f"removed={removed}")
 
 
 def run_reference_for_claim(args: argparse.Namespace) -> None:
@@ -1305,7 +1321,7 @@ def run_reference_for_claim(args: argparse.Namespace) -> None:
         _emit(items, True)
         return
     for item in items:
-        print(f"{item['reference_id']}  {item.get('role')}  {item.get('title')}")
+        safe_print(f"{item['reference_id']}  {item.get('role')}  {item.get('title')}")
 
 
 def run_reference_lookup(args: argparse.Namespace) -> None:
@@ -1327,8 +1343,8 @@ def run_reference_lookup(args: argparse.Namespace) -> None:
     if args.json:
         _emit(payload, True)
     else:
-        print(f"{payload['reference_id']}  {payload['title']}")
-        print(
+        safe_print(f"{payload['reference_id']}  {payload['title']}")
+        safe_print(
             f"  {payload.get('authors', '')} · {payload.get('journal', '')} "
             f"{payload.get('year') or ''}"
         )
@@ -1353,12 +1369,12 @@ def run_reference_import(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
     else:
-        print(
+        safe_print(
             f"parsed={result['parsed']} imported={result['imported']} "
             f"deduplicated={result['deduplicated']} errors={len(result['errors'])}"
         )
         for error in result["errors"]:
-            print(f"  {error}")
+            safe_print(f"  {error}")
 
 
 def run_reference_export(args: argparse.Namespace) -> None:
@@ -1391,9 +1407,9 @@ def run_reference_export(args: argparse.Namespace) -> None:
             True,
         )
     elif args.out:
-        print(str(target))
+        safe_print(str(target))
     else:
-        print(text, end="")
+        safe_print(text, end="")
 
 
 def run_hotspot_ls(args: argparse.Namespace) -> None:
@@ -1404,7 +1420,7 @@ def run_hotspot_ls(args: argparse.Namespace) -> None:
         _emit([item.model_dump(mode="json") for item in items], True)
         return
     for item in items:
-        print(
+        safe_print(
             f"{item.hotspot_id}  {item.status.value:<8} "
             f"q={item.queryer_count:<2} matches={item.match_count:<4} "
             f"unread={item.unread_count:<3} {item.title}"
@@ -1422,7 +1438,7 @@ def run_hotspot_create(args: argparse.Namespace) -> None:
     if args.json:
         _emit(hotspot.model_dump(mode="json"), True)
     else:
-        print(f"{hotspot.hotspot_id}  {hotspot.status.value}  {hotspot.title}")
+        safe_print(f"{hotspot.hotspot_id}  {hotspot.status.value}  {hotspot.title}")
 
 
 def run_hotspot_show(args: argparse.Namespace) -> None:
@@ -1436,18 +1452,18 @@ def run_hotspot_show(args: argparse.Namespace) -> None:
         _emit(detail, True)
         return
     hotspot = detail["hotspot"]
-    print(f"{hotspot['hotspot_id']}  {hotspot['status']}  {hotspot['title']}")
-    print(f"  question: {hotspot['question']}")
-    print(f"  queryers: {len(detail['queryers'])}  matches: {detail['match_total']}")
+    safe_print(f"{hotspot['hotspot_id']}  {hotspot['status']}  {hotspot['title']}")
+    safe_print(f"  question: {hotspot['question']}")
+    safe_print(f"  queryers: {len(detail['queryers'])}  matches: {detail['match_total']}")
     for queryer in detail["queryers"]:
-        print(
+        safe_print(
             f"    {queryer['queryer_id']}  v{queryer['dsl_version']}  "
             f"active={queryer['active']}  matches={queryer['match_count']}  "
             f"{queryer['name']}"
         )
     for match in detail["matches"][:10]:
         summary = (match.get("evidence") or {}).get("summary") or {}
-        print(
+        safe_print(
             f"    {match['subject_id']}  {summary.get('species', '')}  "
             f"{summary.get('mlst_st', '')}  {match['matched_at']}"
         )
@@ -1461,9 +1477,9 @@ def run_hotspot_scan(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
     else:
-        print(f"new matches: {result['new_matches']}")
+        safe_print(f"new matches: {result['new_matches']}")
         for item in result["queryers"]:
-            print(
+            safe_print(
                 f"  {item.get('queryer_id')}: +{item.get('new_matches', 0)}"
                 f"  {item.get('error', '')}"
             )
@@ -1482,12 +1498,12 @@ def run_hotspot_promote(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
     else:
-        print(f"study:  {result['study']['study_id']}")
-        print(f"cohort: {result['cohort']['cohort_id']}  members={result['members']}")
+        safe_print(f"study:  {result['study']['study_id']}")
+        safe_print(f"cohort: {result['cohort']['cohort_id']}  members={result['members']}")
         if result.get("plan"):
-            print(f"plan:   {result['plan']['plan_id']}  (draft)")
+            safe_print(f"plan:   {result['plan']['plan_id']}  (draft)")
         for warning in result.get("plan_warnings") or []:
-            print(f"  warning: {warning}")
+            safe_print(f"  warning: {warning}")
 
 
 def run_hotspot_mining(args: argparse.Namespace) -> None:
@@ -1504,18 +1520,18 @@ def run_hotspot_mining(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
         return
-    print(
+    safe_print(
         f"matches={result['n_matches']}  strains={result['n_unique_strains']}  "
         f"background={result['n_background']}"
     )
     for item in result["genes"]["enrichment"][:10]:
-        print(
+        safe_print(
             f"  {item['gene']:<18} match={item['match_pct']:>5}%  "
             f"bg={item['background_pct']:>5}%  OR={item['odds_ratio']}  "
             f"q={item['q_value']}"
         )
     for warning in result["warnings"]:
-        print(f"  warning: {warning}")
+        safe_print(f"  warning: {warning}")
 
 
 def run_queryer_add(args: argparse.Namespace) -> None:
@@ -1533,7 +1549,7 @@ def run_queryer_add(args: argparse.Namespace) -> None:
     if args.json:
         _emit(queryer.model_dump(mode="json"), True)
     else:
-        print(f"{queryer.queryer_id}  v{queryer.dsl_version}  matches={queryer.match_count}")
+        safe_print(f"{queryer.queryer_id}  v{queryer.dsl_version}  matches={queryer.match_count}")
 
 
 def run_queryer_ls(args: argparse.Namespace) -> None:
@@ -1547,7 +1563,7 @@ def run_queryer_ls(args: argparse.Namespace) -> None:
         _emit(detail["queryers"], True)
         return
     for queryer in detail["queryers"]:
-        print(
+        safe_print(
             f"{queryer['queryer_id']}  v{queryer['dsl_version']}  "
             f"active={queryer['active']}  matches={queryer['match_count']}  "
             f"{queryer['name']}"
@@ -1570,7 +1586,7 @@ def run_queryer_update(args: argparse.Namespace) -> None:
     if args.json:
         _emit(queryer.model_dump(mode="json"), True)
     else:
-        print(
+        safe_print(
             f"{queryer.queryer_id}  v{queryer.dsl_version}  "
             f"active={queryer.active}  matches={queryer.match_count}"
         )
@@ -1584,7 +1600,7 @@ def run_queryer_scan(args: argparse.Namespace) -> None:
     if args.json:
         _emit(result, True)
     else:
-        print(
+        safe_print(
             f"{result['queryer_id']}  scanned={result['scanned']}  "
             f"matched={result['matched']}  new={result['new_matches']}"
         )
@@ -1598,7 +1614,7 @@ def run_queryer_delete(args: argparse.Namespace) -> None:
     if args.json:
         _emit({"ok": True, "queryer_id": args.queryer_id}, True)
     else:
-        print(f"deleted {args.queryer_id}")
+        safe_print(f"deleted {args.queryer_id}")
 
 
 
@@ -1624,8 +1640,8 @@ def run_hotspot_report(args: argparse.Namespace) -> None:
     if args.json:
         _emit(report, True)
     else:
-        print(f"{report['report_id']}  {report['sha256']}")
-        print(report.get("out") or report["path"])
+        safe_print(f"{report['report_id']}  {report['sha256']}")
+        safe_print(report.get("out") or report["path"])
 
 
 def run_hotspot_reports(args: argparse.Namespace) -> None:
@@ -1639,7 +1655,7 @@ def run_hotspot_reports(args: argparse.Namespace) -> None:
         _emit(items, True)
         return
     for item in items:
-        print(
+        safe_print(
             f"{item['report_id']}  {item['created_at']}  "
             f"bg={item['background']}  {item['sha256'][:12]}"
         )
@@ -1659,7 +1675,7 @@ def run_hotspot_seen(args: argparse.Namespace) -> None:
     if args.json:
         _emit({"updated": updated, "user_id": args.by}, True)
     else:
-        print(f"marked {updated} match(es) as seen for {args.by}")
+        safe_print(f"marked {updated} match(es) as seen for {args.by}")
 
 
 def run_hotspot_claim(args: argparse.Namespace) -> None:
@@ -1678,7 +1694,7 @@ def run_hotspot_claim(args: argparse.Namespace) -> None:
     if args.json:
         _emit(claim.model_dump(mode="json"), True)
     else:
-        print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
+        safe_print(f"{claim.claim_id}  {claim.status.value}  {claim.evidence_level.value}")
 
 
 def run_match_dismiss(args: argparse.Namespace) -> None:
@@ -1689,7 +1705,7 @@ def run_match_dismiss(args: argparse.Namespace) -> None:
     if args.json:
         _emit({"ok": ok, "match_id": args.match_id, "user_id": args.by}, True)
     else:
-        print(f"dismissed {args.match_id}")
+        safe_print(f"dismissed {args.match_id}")
 
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:

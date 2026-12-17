@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from bacmap.research.models import ResearchError
 from bacmap.research.service import ResearchObjectService
 
 
@@ -44,5 +45,5 @@ def test_update_draft_plan_spec_and_hash(tmp_path: Path):
 def test_frozen_plan_cannot_be_edited(tmp_path: Path):
     service, plan = _plan(tmp_path)
     service.freeze_plan(plan.plan_id, "t")
-    with pytest.raises(ValueError, match="only draft plans"):
+    with pytest.raises(ResearchError, match="only draft plans"):
         service.update_plan(plan.plan_id, {"exposures": ["x"]}, actor="t")

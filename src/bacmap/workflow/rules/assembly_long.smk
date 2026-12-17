@@ -13,9 +13,14 @@
 # assembly/flye/contigs.fa 或 assembly/unicycler/contigs.fa，
 # 经 contigs_finalize 统一为 assembly/{sample}.fasta（下游无差别消费，文件名=菌株名）。
 
+import shlex
+
 FLYE_MINLEN = config.get("tools", {}).get("flye", {}).get("minlen", 1000)
 # genome_size 可选：flye 2.9+ 自动估计；仅在用户显式配置时传入
-FLYE_GENOMESIZE = config.get("tools", {}).get("flye", {}).get("genome_size", "")
+FLYE_GENOMESIZE = str(config.get("tools", {}).get("flye", {}).get("genome_size", "") or "").strip()
+FLYE_GENOME_SIZE_ARG = (
+    f"--genome-size {shlex.quote(FLYE_GENOMESIZE)}" if FLYE_GENOMESIZE else ""
+)
 UNICYCLER_MODE = config.get("tools", {}).get("unicycler", {}).get("mode", "normal")
 TRYCYCLER_MIN_IDENTITY = (
     config.get("tools", {}).get("trycycler", {}).get("min_identity", 98.0)
@@ -67,12 +72,12 @@ rule assembly_flye:
         platform_flag = lambda wc: _flye_platform_flag(wc.sample),
         minlen = FLYE_MINLEN,
         # 空串表示不传 --genome-size（flye 2.9+ 自动估计）
-        genome_size_arg = f"--genome-size {FLYE_GENOMESIZE}" if FLYE_GENOMESIZE else "",
+        genome_size_arg = FLYE_GENOME_SIZE_ARG,
     shell:
         "mkdir -p {params.outdir:q} && "
         "flye {params.platform_flag} {input.reads:q} "
         "--out-dir {params.outdir:q} --threads {threads} "
-        "--min-overlap {params.minlen} {params.genome_size_arg} && "
+        "--min-overlap {params.minlen:q} {params.genome_size_arg} && "
         "cp {params.outdir:q}/assembly.fasta {output.contigs:q}"
 
 
@@ -138,7 +143,7 @@ rule assembly_trycycler:
         "--out_dir {params.outdir:q}/clusters --threads {threads} && "
         "for c in {params.outdir:q}/clusters/cluster_*; do "
         "trycycler reconcile --reads {input.reads:q} --cluster_dir \"$c\" "
-        "--min_identity {params.min_identity} --threads {threads} && "
+        "--min_identity {params.min_identity:q} --threads {threads} && "
         "trycycler msa --cluster_dir \"$c\" --threads {threads}; "
         "done && "
         "trycycler partition --reads {input.reads:q} "

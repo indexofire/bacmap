@@ -56,6 +56,40 @@ def _split_list(value: Any) -> list[str]:
     ]
 
 
+def _coding_density_pct(stats: dict[str, Any]) -> float | None:
+    """Normalize Bakta v5 ``coding_density`` / v6 ``coding_ratio`` to percent.
+
+    Both Bakta versions express the coding fraction as a 0-1 ratio; older
+    outputs called it ``coding_density`` while v6 renamed it ``coding_ratio``.
+    Values already above 1 are treated as percentages (defensive for adapted
+    inputs). Missing/invalid values stay ``None`` rather than a fake number.
+    """
+    raw = stats.get("coding_density")
+    if raw is None:
+        raw = stats.get("coding_ratio")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if value < 0:
+        return None
+    return round(value * 100 if value <= 1.0 else value, 2)
+
+
+def _feature_identity(feat: dict[str, Any]) -> float | None:
+    """Bakta annotation has no alignment identity; never fabricate 100%.
+
+    If an adapter explicitly provides a numeric identity keep it; otherwise
+    return ``None`` so downstream filtering can distinguish missing metadata.
+    """
+    raw = feat.get("identity")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if value < 0:
+        return None
+    return value
+
+
 def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
     """Bakta JSON → 统计与 CDS 特征（容忍不同小版本字段差异）。"""
     stats = data.get("stats", {}) if isinstance(data.get("stats"), dict) else {}
@@ -93,10 +127,7 @@ def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
             and str(feat.get("type", "")).lower() == "cds"
             and bool(feat.get("pseudogene"))
         )
-    coding_density = stats.get("coding_density")
-    if coding_density is None and isinstance(stats.get("coding_ratio"), (int, float)):
-        # v6：coding_ratio 为 0-1 比例；报告沿用百分数口径。
-        coding_density = round(float(stats["coding_ratio"]) * 100, 2)
+    coding_density = _coding_density_pct(stats)
 
     annotated: list[dict[str, Any]] = []
     for feat in cds_features:
@@ -116,7 +147,7 @@ def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
         record = {
             "gene": gene,
             "product": product,
-            "identity": 100.0,
+            "identity": _feature_identity(feat),
             "source": "bakta",
             "type": str(feat.get("type", "cds")).lower(),
             "locus_tag": _clean(feat.get("locus") or feat.get("locus_tag") or gene),
@@ -136,6 +167,7 @@ def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
             if feat["type"] == "cds" and not feat["hypothetical"]
         ),
         "features": annotated,
+        "version": str(data.get("version") or ""),
         "stats": {
             "cds": total_cds,
             "rrna": _stat(("rrna",), "rrna"),
@@ -243,23 +275,53 @@ def _attach_eggnog(features: list[dict[str, Any]], rows: list[dict[str, Any]]) -
         }
 
 
+def _bakta_schema_error(bakta: Any) -> str | None:
+    if not isinstance(bakta, dict):
+        return f"Bakta JSON root must be an object, got {type(bakta).__name__}"
+    if not isinstance(bakta.get("stats"), dict):
+        return "Bakta JSON missing required object field 'stats'"
+    if not isinstance(bakta.get("features"), list):
+        return "Bakta JSON missing required list field 'features'"
+    return None
+
+
 def merge_annotation(
     bakta: dict[str, Any],
     eggnog_rows: list[dict[str, Any]],
     *,
     sample: str,
 ) -> dict[str, Any]:
-    """Bakta + eggNOG → ``bacmap.annotation/1`` JSON。"""
-    parsed = parse_bakta(bakta)
-    features = parsed["features"]
-    _attach_eggnog(features, eggnog_rows)
+    """Bakta + eggNOG → ``bacmap.annotation/1`` JSON。
+
+    Malformed Bakta input yields ``status="error"`` and an empty parsed CDS set
+    yields ``status="incomplete"``; both carry a reason so the summary/report
+    cannot present them as a successful zero-annotation run.
+    """
+    schema_error = _bakta_schema_error(bakta)
+    parsed = parse_bakta(bakta if isinstance(bakta, dict) else {})
+    features = parsed["features"] if schema_error is None else []
+    if schema_error is None:
+        _attach_eggnog(features, eggnog_rows)
     annotated_features = [feat for feat in features if not feat.get("hypothetical")]
-    total = int(parsed["total_cds"])
-    annotated = int(parsed["annotated_cds"])
-    return {
+    total = int(parsed["total_cds"]) if schema_error is None else 0
+    annotated = int(parsed["annotated_cds"]) if schema_error is None else 0
+    status = "ok"
+    reason = ""
+    if schema_error is not None:
+        status = "error"
+        reason = schema_error
+    elif not features:
+        status = "incomplete"
+        reason = "Bakta annotation yielded no CDS/sORF features"
+    payload: dict[str, Any] = {
         "schema": "bacmap.annotation/1",
         "sample": sample,
-        "status": "ok",
+        "status": status,
+        "bakta_version": parsed.get("version", ""),
+        "provenance": {
+            "bakta_version": parsed.get("version", ""),
+            "eggnog_queries": len(eggnog_rows),
+        },
         "summary": {
             "total_CDS": total,
             "annotated_CDS": annotated,
@@ -270,3 +332,7 @@ def merge_annotation(
         "features": annotated_features,
         "eggnog": eggnog_rows,
     }
+    if reason:
+        payload["reason"] = reason
+        payload["error"] = reason
+    return payload

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.research.dag import DagValidationError, ResearchDag
 
@@ -34,12 +35,12 @@ def _load(path: str) -> ResearchDag:
 
 def _emit(payload: Any, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     if isinstance(payload, str):
-        print(payload)
+        safe_print(payload)
     else:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def run_ask(args: argparse.Namespace) -> None:
@@ -77,20 +78,20 @@ def run_ask(args: argparse.Namespace) -> None:
         _emit(payload, True)
         return
     if proposal.questions:
-        print(T("The planner needs more information:", "计划器需要更多信息："))
+        safe_print(T("The planner needs more information:", "计划器需要更多信息："))
         for question in proposal.questions:
-            print(f"  - {question}")
+            safe_print(f"  - {question}")
     if proposal.dag:
-        print(T("DAG draft (not submitted):", "DAG 草案（未提交）："))
-        print(json.dumps(proposal.dag, ensure_ascii=False, indent=2))
+        safe_print(T("DAG draft (not submitted):", "DAG 草案（未提交）："))
+        safe_print(json.dumps(proposal.dag, ensure_ascii=False, indent=2))
         if proposal.problems:
-            print(T("validation problems:", "校验问题："))
+            safe_print(T("validation problems:", "校验问题："))
             for problem in proposal.problems:
-                print(f"  - {problem}")
+                safe_print(f"  - {problem}")
     if args.out:
-        print(T(f"written to {args.out}", f"已写入 {args.out}"))
+        safe_print(T(f"written to {args.out}", f"已写入 {args.out}"))
     if proposal.dag and not proposal.problems:
-        print(
+        safe_print(
             T(
                 "next: bacmap research dag submit <file> && bacmap plan confirm <plan_id>",
                 "下一步：bacmap research dag submit <file> && bacmap plan confirm <plan_id>",
@@ -108,8 +109,8 @@ def run_catalog(args: argparse.Namespace) -> None:
     for entry in entries:
         inputs = ", ".join(f"{k}:{v}" for k, v in entry["inputs"].items()) or "-"
         outputs = ", ".join(f"{k}:{v}" for k, v in entry["outputs"].items()) or "-"
-        print(f"{entry['ref']:<24} D{entry['data_class']}  {inputs} -> {outputs}")
-        print(f"  {entry['doc']}")
+        safe_print(f"{entry['ref']:<24} D{entry['data_class']}  {inputs} -> {outputs}")
+        safe_print(f"  {entry['doc']}")
 
 
 def run_validate(args: argparse.Namespace) -> None:
@@ -120,9 +121,9 @@ def run_validate(args: argparse.Namespace) -> None:
         if args.json:
             _emit({"ok": False, "problems": exc.problems}, True)
         else:
-            print(T("DAG invalid:", "DAG 校验失败："))
+            safe_print(T("DAG invalid:", "DAG 校验失败："))
             for problem in exc.problems:
-                print(f"  - {problem}")
+                safe_print(f"  - {problem}")
         raise SystemExit(1) from exc
     except Exception as exc:  # 解析错误也要可读
         raise SystemExit(f"{type(exc).__name__}: {exc}") from exc
@@ -140,11 +141,11 @@ def run_validate(args: argparse.Namespace) -> None:
             True,
         )
         return
-    print(T("DAG valid", "DAG 校验通过"))
-    print(f"  hash: {dag.plan_hash()[:16]}")
-    print(f"  order: {' -> '.join(order)}")
+    safe_print(T("DAG valid", "DAG 校验通过"))
+    safe_print(f"  hash: {dag.plan_hash()[:16]}")
+    safe_print(f"  order: {' -> '.join(order)}")
     if dag.checkpoints:
-        print(f"  checkpoints: {', '.join(dag.checkpoints)}")
+        safe_print(f"  checkpoints: {', '.join(dag.checkpoints)}")
 
 
 def run_submit(args: argparse.Namespace) -> None:
@@ -172,11 +173,11 @@ def run_submit(args: argparse.Namespace) -> None:
     if args.json:
         _emit(payload, True)
         return
-    print(T("Plan created", "计划已创建"))
+    safe_print(T("Plan created", "计划已创建"))
     for key, value in payload.items():
-        print(f"  {key}: {value}")
+        safe_print(f"  {key}: {value}")
     if plan.state.value != "submitted":
-        print(
+        safe_print(
             T(
                 "  next: bacmap plan confirm " + plan.plan_id,
                 "  下一步：bacmap plan confirm " + plan.plan_id,
@@ -193,17 +194,17 @@ def run_nodes(args: argparse.Namespace) -> None:
         _emit(rows, True)
         return
     if not rows:
-        print(T("no nodes recorded (task not started?)", "无节点记录（任务尚未开始？）"))
+        safe_print(T("no nodes recorded (task not started?)", "无节点记录（任务尚未开始？）"))
         return
-    print(f"{'node':<16} {'state':<10} {'op':<24} artifacts")
+    safe_print(f"{'node':<16} {'state':<10} {'op':<24} artifacts")
     for row in rows:
         outputs = json.loads(row.get("outputs_json") or "{}")
-        print(
+        safe_print(
             f"{row['node_id']:<16} {row['state']:<10} {row['op']:<24}"
             f" {len(outputs)}"
         )
         if row.get("error"):
-            print(f"  error: {row['error']}")
+            safe_print(f"  error: {row['error']}")
 
 
 def run_artifacts(args: argparse.Namespace) -> None:
@@ -215,26 +216,64 @@ def run_artifacts(args: argparse.Namespace) -> None:
         _emit(rows, True)
         return
     if not rows:
-        print(T("no artifacts", "无产物"))
+        safe_print(T("no artifacts", "无产物"))
         return
     for row in rows:
         line = (
             f"{row['artifact_id']}  {row['type']:<8}"
             f" {row['size_bytes']:>8}B  {row['producer_node']}"
         )
-        print(line)
+        safe_print(line)
+
+
+def _load_task_dag(
+    home: Path, task_id: str
+) -> Any | None:
+    import sqlite3
+
+    from bacmap.research.dag import ResearchDag
+
+    db = home / "tasks.sqlite"
+    if not db.is_file():
+        return None
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            row = conn.execute(
+                "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        params = json.loads(str(row[0] or "{}"))
+        raw_dag = params.get("dag") if isinstance(params, dict) else None
+        if isinstance(raw_dag, dict):
+            return ResearchDag.model_validate(raw_dag)
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    return None
 
 
 def run_report(args: argparse.Namespace) -> None:
     from bacmap.research.dagstore import DagStore
+    from bacmap.research.report_dag import select_export_selection
 
     with DagStore(Path(args.home)) as store:
+        nodes = store.node_rows(args.task_id)
         rows = store.list_artifacts(args.task_id)
         texts = [row for row in rows if row["type"] == "Text"]
-        if not texts:
-            raise SystemExit(T("no Text artifact for this task", "该任务没有 Text 产物"))
-        payload = store.load_artifact(str(texts[-1]["artifact_id"]))["value"]
-    print(payload.get("markdown", ""))
+        if not nodes and texts:
+            payload = store.load_artifact(str(texts[-1]["artifact_id"]))["value"]
+        else:
+            try:
+                selection = select_export_selection(
+                    store,
+                    args.task_id,
+                    node_id=getattr(args, "node", None) or None,
+                    dag=_load_task_dag(Path(args.home), args.task_id),
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            payload = selection["text"]
+    safe_print(payload.get("markdown", ""))
 
 
 def run_export(args: argparse.Namespace) -> None:
@@ -243,6 +282,7 @@ def run_export(args: argparse.Namespace) -> None:
     from datetime import UTC, datetime
 
     from bacmap.research.dagstore import DagStore
+    from bacmap.research.report_dag import select_export_selection
 
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -250,17 +290,42 @@ def run_export(args: argparse.Namespace) -> None:
         run = store.get_run(args.task_id)
         rows = store.list_artifacts(args.task_id)
         nodes = store.node_rows(args.task_id)
-        texts = [row for row in rows if row["type"] == "Text"]
-        figures = [row for row in rows if row["type"] == "Figure"]
-        if not texts:
-            raise SystemExit(T("no Text artifact for this task", "该任务没有 Text 产物"))
-        text = store.load_artifact(str(texts[-1]["artifact_id"]))["value"]
-        figure_payload: dict[str, Any] = {}
-        if figures:
-            figure_payload = store.load_artifact(str(figures[-1]["artifact_id"]))["value"]
-
-    template = str(text.get("template") or "surveillance-zh")
-    text_name = "manuscript.md" if template.startswith("imrad") else "report.md"
+        available_texts = [row for row in rows if row["type"] == "Text"]
+        available_figures = [row for row in rows if row["type"] == "Figure"]
+        if not nodes and available_texts and not (getattr(args, "node", None) or ""):
+            text = store.load_artifact(str(available_texts[-1]["artifact_id"]))["value"]
+            figure_payload = (
+                store.load_artifact(str(available_figures[-1]["artifact_id"]))["value"]
+                if available_figures
+                else {}
+            )
+            template = str(text.get("template") or "surveillance-zh")
+            text_name = "manuscript.md" if template.startswith("imrad") else "report.md"
+            selection = {
+                "text_node": "",
+                "text_artifact": str(available_texts[-1]["artifact_id"]),
+                "figure_node": "",
+                "figure_artifact": (
+                    str(available_figures[-1]["artifact_id"])
+                    if available_figures
+                    else ""
+                ),
+                "claims": text.get("claims", []),
+            }
+        else:
+            try:
+                selection = select_export_selection(
+                    store,
+                    args.task_id,
+                    node_id=getattr(args, "node", None) or None,
+                    dag=_load_task_dag(Path(args.home), args.task_id),
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            text = selection["text"]
+            figure_payload = selection["figure"] or {}
+            template = str(selection["template"])
+            text_name = str(selection["filename"])
     (out / text_name).write_text(str(text.get("markdown", "")), encoding="utf-8")
     if figure_payload:
         (out / "figure.svg").write_text(str(figure_payload.get("data", "")), encoding="utf-8")
@@ -272,7 +337,11 @@ def run_export(args: argparse.Namespace) -> None:
         "nodes": nodes,
         "artifacts": rows,
         "template": template,
-        "claims": text.get("claims", []),
+        "text_node": selection["text_node"],
+        "text_artifact": selection["text_artifact"],
+        "figure_node": selection["figure_node"],
+        "figure_artifact": selection["figure_artifact"],
+        "claims": selection["claims"],
         "slots": text.get("slots", {}),
         "audit": text.get("audit", {}),
     }
@@ -282,11 +351,11 @@ def run_export(args: argparse.Namespace) -> None:
     if args.json:
         _emit({"out": str(out), "files": sorted(p.name for p in out.iterdir())}, True)
         return
-    print(T(f"exported to {out}", f"已导出到 {out}"))
+    safe_print(T(f"exported to {out}", f"已导出到 {out}"))
     for name in (text_name, "figure.svg", "provenance.json"):
         path = out / name
         if path.is_file():
-            print(f"  {name}  ({path.stat().st_size}B)")
+            safe_print(f"  {name}  ({path.stat().st_size}B)")
 
 
 def run_replay(args: argparse.Namespace) -> None:
@@ -347,12 +416,19 @@ def run_replay(args: argparse.Namespace) -> None:
     }
     if args.json:
         _emit(payload, True)
-        return
-    print(T(f"node {node.id}: {payload['status']}", f"节点 {node.id}：{payload['status']}"))
-    if payload["match"]:
-        print(T("artifact hashes match (deterministic)", "产物哈希一致（确定性）"))
     else:
-        print(T("artifact hashes differ", "产物哈希不一致"))
+        safe_print(
+            T(
+                f"node {node.id}: {payload['status']}",
+                f"节点 {node.id}：{payload['status']}",
+            )
+        )
+        if payload["match"]:
+            safe_print(T("artifact hashes match (deterministic)", "产物哈希一致（确定性）"))
+        else:
+            safe_print(T("artifact hashes differ", "产物哈希不一致"))
+    if not payload["match"] or str(payload.get("status") or "").lower() != "succeeded":
+        raise SystemExit(1)
 
 
 def run_gc(args: argparse.Namespace) -> None:
@@ -364,7 +440,7 @@ def run_gc(args: argparse.Namespace) -> None:
         _emit(result, True)
         return
     mode = T("would remove", "将删除") if result["dry_run"] else T("removed", "已删除")
-    print(f"{mode}: {result['artifacts']} artifacts, {result['bytes']} bytes")
+    safe_print(f"{mode}: {result['artifacts']} artifacts, {result['bytes']} bytes")
 
 
 def run_resume(args: argparse.Namespace) -> None:
@@ -376,7 +452,7 @@ def run_resume(args: argparse.Namespace) -> None:
         engine.resume(TaskId(args.task_id))
     except (KeyError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
-    print(T(f"resumed {args.task_id}", f"已恢复 {args.task_id}"))
+    safe_print(T(f"resumed {args.task_id}", f"已恢复 {args.task_id}"))
 
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
@@ -447,6 +523,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
 
     rep = s.add_parser("report", help=T("Print the rendered report", "打印渲染后的报告"))
     rep.add_argument("task_id")
+    rep.add_argument("--node", default="", help=T("terminal Text node id", "终态 Text 节点 id"))
     add_home(rep)
     rep.set_defaults(func=run_report)
 
@@ -456,6 +533,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     )
     exp.add_argument("task_id")
     exp.add_argument("--out", required=True, help=T("output directory", "输出目录"))
+    exp.add_argument("--node", default="", help=T("terminal Text node id", "终态 Text 节点 id"))
     add_home(exp)
     add_json(exp)
     exp.set_defaults(func=run_export)

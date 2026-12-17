@@ -43,6 +43,50 @@ def _normal_two_sided_p(z: float) -> float:
     return math.erfc(abs(z) / math.sqrt(2.0))
 
 
+def _validate_feature_names(feature_names: list[str], n_columns: int) -> None:
+    if len(feature_names) != n_columns:
+        raise ValueError("feature_names must match the number of columns")
+    if len(set(feature_names)) != len(feature_names):
+        raise ValueError("duplicate feature_names: predictor names must be unique")
+    if "intercept" in feature_names:
+        raise ValueError("feature_names must not include reserved name 'intercept'")
+
+
+def _validate_logistic_inputs(
+    rows: list[list[float]],
+    outcomes: list[int],
+    feature_names: list[str],
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    if len(rows) != len(outcomes):
+        raise ValueError("rows and outcomes must have the same length")
+    if not rows:
+        raise ValueError("at least one row is required")
+    _validate_feature_names(feature_names, len(rows[0]))
+    if any(len(row) != len(feature_names) for row in rows):
+        raise ValueError("all rows must have the same number of columns as feature_names")
+    try:
+        y = np.asarray(outcomes, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("outcomes must be 0/1") from exc
+    if not np.isin(y, [0.0, 1.0]).all():
+        raise ValueError("outcomes must be 0/1")
+    try:
+        features = np.asarray(rows, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rows must contain only finite numbers") from exc
+    if not np.isfinite(features).all():
+        raise ValueError("rows must contain only finite numbers")
+    X = np.column_stack([np.ones(len(rows)), features])
+    if X.shape[0] <= X.shape[1]:
+        raise ValueError("not enough rows for the number of parameters")
+    if int(np.linalg.matrix_rank(X)) < X.shape[1]:
+        raise ValueError(
+            "design matrix is rank deficient (constant, duplicate, or collinear "
+            "predictors); coefficients are not identifiable"
+        )
+    return y, X, ["intercept", *feature_names]
+
+
 def fit_logistic(
     rows: list[list[float]],
     outcomes: list[int],
@@ -54,23 +98,11 @@ def fit_logistic(
     """Fit ``logit(y) = b0 + b1*x1 + ...`` with IRLS.
 
     ``rows`` must not include the intercept; it is prepended automatically.
+    A rank-deficient design (constant, duplicate or collinear predictors) or a
+    singular information matrix is rejected instead of reporting pseudo-inverse
+    Wald estimates as if they were identifiable.
     """
-    if len(rows) != len(outcomes):
-        raise ValueError("rows and outcomes must have the same length")
-    if not rows:
-        raise ValueError("at least one row is required")
-    if len(feature_names) != len(rows[0]):
-        raise ValueError("feature_names must match the number of columns")
-    y = np.asarray(outcomes, dtype=float)
-    if not np.isin(y, [0.0, 1.0]).all():
-        raise ValueError("outcomes must be 0/1")
-    features = np.asarray(rows, dtype=float)
-    if not np.isfinite(features).all():
-        raise ValueError("rows must contain only finite numbers")
-    X = np.column_stack([np.ones(len(rows)), features])
-    names = ["intercept", *feature_names]
-    if X.shape[0] <= X.shape[1]:
-        raise ValueError("not enough rows for the number of parameters")
+    y, X, names = _validate_logistic_inputs(rows, outcomes, feature_names)
     beta = np.zeros(X.shape[1], dtype=float)
     converged = False
     iterations = 0
@@ -94,7 +126,16 @@ def fit_logistic(
     mu = np.clip(_sigmoid(eta), 1e-9, 1 - 1e-9)
     weights = np.clip(mu * (1.0 - mu), 1e-10, None)
     information = X.T @ (X * weights[:, None])
-    covariance = np.linalg.pinv(information)
+    if int(np.linalg.matrix_rank(information)) < information.shape[1]:
+        raise ValueError(
+            "information matrix is rank deficient; coefficients are not identifiable"
+        )
+    try:
+        covariance = np.linalg.inv(information)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(
+            "information matrix is singular; coefficients are not identifiable"
+        ) from exc
     std_errors = np.sqrt(np.clip(np.diag(covariance), 0.0, None))
     z_values = np.divide(beta, std_errors, out=np.zeros_like(beta), where=std_errors > 0)
     odds_ratios = np.exp(np.clip(beta, -50.0, 50.0))
@@ -136,7 +177,21 @@ def load_table(
         reader = csv.DictReader(handle, delimiter=delimiter)
         if reader.fieldnames is None:
             raise ValueError("table has no header")
-        missing = [name for name in [outcome, *predictors] if name not in reader.fieldnames]
+        fieldnames = list(reader.fieldnames)
+        if len(fieldnames) != len(set(fieldnames)):
+            duplicates = sorted(
+                {name for name in fieldnames if fieldnames.count(name) > 1}
+            )
+            raise ValueError(
+                f"duplicate column names in table header: {', '.join(duplicates)}"
+            )
+        if len(set(predictors)) != len(predictors):
+            raise ValueError("duplicate predictor names")
+        if outcome in predictors:
+            raise ValueError("outcome column must not also be listed as a predictor")
+        if "intercept" in predictors:
+            raise ValueError("'intercept' is reserved and cannot be a predictor")
+        missing = [name for name in [outcome, *predictors] if name not in fieldnames]
         if missing:
             raise ValueError(f"missing column(s): {', '.join(missing)}")
         rows: list[list[float]] = []

@@ -107,7 +107,10 @@ class TestOwnedStoresVersioned:
                 "INSERT INTO baseline_candidates VALUES ('old', '{}', '{}', 'x')"
             )
         assert baseline.load_candidate(db, "old") == {"manifest": {}, "gate": {}}
-        assert schema_version(db) == 1
+        assert schema_version(db) == len(baseline.BASELINE_MIGRATIONS) == 2
+        with sqlite3.connect(db) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(baseline_releases)")}
+        assert "source_task_id" in columns
 
     def test_runs_db_versioned(self, tmp_path: Path):
         from bacmap.store import runs

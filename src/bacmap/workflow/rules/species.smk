@@ -54,6 +54,8 @@ rule species_identify:
             else ""
         ),
         ncbi = _NCBI_ARG
+    threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.result:q}) && "
         "{params.python:q} {params.py_script:q} "

@@ -116,7 +116,16 @@ class DatabaseInstallService:
                 name=f"{tool}-install-{clean}",
                 daemon=True,
             )
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            with self._lock:
+                job.state = "failed"
+                job.message = f"cannot start install thread: {exc}"
+                job.finished_at = _now()
+                if self._jobs.get(self._active) is job:
+                    self._active = ""
+            raise
         return snapshot
 
     def _run(self, job: InstallJob) -> None:

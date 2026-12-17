@@ -2,13 +2,12 @@
 
 Design principles:
   - Python-only tools (seq_stats, seq_ops, fastq_qc, seq_convert) use Biopython
-    and degrade gracefully if Biopython is not installed (lazy install).
+    and return an explicit error if Biopython is not installed.
   - External-CLI tools (blast, align, samtools, variant) detect the binary at
     call time and return a clear error JSON if missing — never raise.
-  - All handlers return JSON strings. Errors are {"error": "..."}.
-
-Handlers live in submodules by group (seq, cli, pipeline, services) and are
-re-exported here so `from ..tools import <handler>` keeps working.
+  - The registry exposes typed pydantic input models + ToolResult handlers;
+    these module-level functions remain JSON-string compatibility wrappers for
+    existing callers and direct unit tests.
 """
 
 from .cli import align, blast, samtools_op, variant
@@ -23,8 +22,6 @@ from .pipeline import (
 )
 from .seq import fastq_qc, seq_convert, seq_ops, seq_stats
 from .services import (
-    add_lab_result,
-    add_metadata,
     cgmlst_traceback,
     describe_schema,
     query_lab_results,
@@ -35,8 +32,6 @@ from .services import (
 from .tool_catalog import tool_selection_options
 
 __all__ = [
-    "add_lab_result",
-    "add_metadata",
     "align",
     "analyze_pathogen",
     "blast",

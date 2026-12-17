@@ -109,7 +109,7 @@ def init_dbos(db_path: Path) -> None:
             from bacmap.tasks.engine.recovery import recover_interrupted
 
             result = recover_interrupted(db_path.parent)
-            if result["adopted"] or result["reconciled"]:
+            if result.get("adopted") or result.get("reconciled") or result.get("approvals"):
                 logger.info("startup recovery: %s", result)
         except Exception:  # 恢复失败不阻断服务启动
             logger.warning("startup recovery failed", exc_info=True)

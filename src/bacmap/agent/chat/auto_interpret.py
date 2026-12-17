@@ -205,16 +205,35 @@ class AutoInterpreter:
         return cursor
 
     def _interpret(self, session_id: str, task_id: str, task_type: str, owner: str) -> None:
-        with ChatStore(self._db) as store:
-            # 先记账：无论成败只尝试一次，避免无人值守的 token 重试循环。
-            store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
         actor = actor_for_owner(self._db, owner)
         if actor is None:
             log.info("auto-interpret: skip session %s (owner unavailable)", session_id)
             return
-        prompt = PROMPT_TEMPLATE.format(task_id=task_id, task_type=task_type or "analyze")
         try:
             orchestrator = self._factory()
+        except Exception:
+            log.exception("auto-interpret: orchestrator factory failed")
+            return
+        is_active = getattr(orchestrator, "is_session_active", None)
+        if callable(is_active) and is_active(session_id):
+            log.info(
+                "auto-interpret: skip session %s (active run)", session_id
+            )
+            return
+        chat_config = getattr(orchestrator, "_config", None)
+        mode = getattr(chat_config, "mode", None)
+        if mode is not None and mode not in ("builtin", "both"):
+            log.info(
+                "auto-interpret: skip session %s (mode=%s has no builtin)",
+                session_id,
+                mode,
+            )
+            return
+        with ChatStore(self._db) as store:
+            # 先记账：无论成败只尝试一次，避免无人值守的 token 重试循环。
+            store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
+        prompt = PROMPT_TEMPLATE.format(task_id=task_id, task_type=task_type or "analyze")
+        try:
             asyncio.run(self._drain(orchestrator, session_id, prompt, actor))
         except Exception:
             log.exception("auto-interpret run failed for session %s", session_id)

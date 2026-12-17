@@ -7,13 +7,23 @@
 - 哈希用 SHA256（与 file_artifacts / ADR-18 input_files / ref_databases 一致），
   用于完整性、去重与证据链；它是"指纹"不是"定位器"——原始数据删除后无法据此找回。
 - 目录不能整体哈希 → 逐文件 SHA256 + 清单哈希（manifest_sha256）；同内容按清单哈希去重。
+
+完整性边界（v1.10.92 audit）：
+- 只接受常规文件/目录；FIFO、设备、socket 在哈希前拒绝，目录内符号链接一律拒绝。
+- 去重命中时必须重新扫描候选登记的 ``resolved_path`` 并与 manifest 比对；陈旧/
+  缺失路径不会被复用，也不会被另一路径的哈希"洗白"。
+- ``data_class`` 是 D0–D4 封闭集合，并在 IMMEDIATE 事务内只做单调升级（D4 不降级），
+  不再用 ``INSERT OR REPLACE`` 丢弃原登记审计字段。
+- schema 只由 gom.sqlite 的迁移清单创建；本模块不在迁移之外执行建表 DDL。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +32,7 @@ from typing import Any
 _CHUNK = 8 * 1024 * 1024
 _CLASS_RANK = {"D0": 0, "D1": 1, "D2": 2, "D3": 3, "D4": 4}
 
+# 仅作为 GOM 迁移 1 的基线 DDL 来源引用；DatasetRegistry 自身绝不执行这些 DDL。
 _SCHEMA = [
     """CREATE TABLE IF NOT EXISTS datasets (
         dataset_id TEXT PRIMARY KEY,
@@ -59,6 +70,95 @@ def _manifest_sha256(entries: list[dict[str, Any]]) -> str:
     return h.hexdigest()
 
 
+def _validate_data_class(data_class: str) -> str:
+    if not isinstance(data_class, str) or data_class not in _CLASS_RANK:
+        allowed = ", ".join(_CLASS_RANK)
+        raise ValueError(
+            f"invalid data_class {data_class!r}; expected one of {allowed}"
+        )
+    return data_class
+
+
+def _collect_regular_files(root: Path, kind: str) -> list[tuple[Path, str]]:
+    """返回 (绝对路径, 相对根路径) 的常规文件列表；拒绝特殊文件与符号链接。"""
+    try:
+        root_stat = os.lstat(root)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"cannot inspect dataset path {root}: {exc}") from exc
+    if kind == "file":
+        if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISREG(root_stat.st_mode):
+            raise ValueError(f"dataset path is not a regular file: {root}")
+        return [(root, root.name)]
+    if kind != "dir":
+        raise ValueError(f"unsupported dataset kind: {kind!r}")
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise ValueError(f"dataset path is not a directory: {root}")
+    files: list[tuple[Path, str]] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = list(iterator)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"cannot scan dataset path {current}: {exc}") from exc
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ValueError(f"cannot inspect dataset entry {entry.path}: {exc}") from exc
+            mode = st.st_mode
+            path = Path(entry.path)
+            if stat.S_ISLNK(mode):
+                raise ValueError(
+                    f"symbolic link is not allowed in dataset directory: {entry.path}"
+                )
+            if stat.S_ISDIR(mode):
+                stack.append(path)
+            elif stat.S_ISREG(mode):
+                files.append((path, str(path.relative_to(root))))
+            else:
+                raise ValueError(
+                    f"special file is not allowed in dataset directory: {entry.path}"
+                )
+    files.sort(key=lambda item: item[1])
+    return files
+
+
+def _hash_dataset(
+    root: Path, kind: str
+) -> tuple[list[dict[str, Any]], str, int]:
+    files = _collect_regular_files(root, kind)
+    if not files:
+        raise ValueError(f"dataset path has no files: {root}")
+    entries: list[dict[str, Any]] = []
+    for path, rel in files:
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise ValueError(f"cannot inspect dataset file {path}: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"dataset file is not regular: {path}")
+        entries.append(
+            {
+                "relpath": rel,
+                "size": int(st.st_size),
+                "sha256": _sha256_file(path),
+                "type": "regular",
+                "device": int(st.st_dev),
+                "inode": int(st.st_ino),
+                "mtime_ns": int(st.st_mtime_ns),
+            }
+        )
+    manifest = _manifest_sha256(entries)
+    total = sum(int(e["size"]) for e in entries)
+    return entries, manifest, total
+
+
 @dataclass(frozen=True)
 class Dataset:
     dataset_id: str
@@ -94,8 +194,12 @@ class DatasetRegistry:
         self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
-        for ddl in _SCHEMA:
-            self._conn.execute(ddl)
+        # 只读结构探针：表缺失/损坏必须在打开时 fail-closed，绝不在迁移外重建空表。
+        try:
+            self._conn.execute("SELECT 1 FROM datasets LIMIT 0").fetchone()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         self._conn.close()
@@ -111,61 +215,102 @@ class DatasetRegistry:
         self, source_path: str | Path, *, registered_by: str, data_class: str = "D3"
     ) -> Dataset:
         """登记一份本地数据（零拷贝）：算逐文件 SHA256 + 清单哈希后入库。"""
+        data_class = _validate_data_class(data_class)
         src = Path(source_path).expanduser()
         if not src.exists():
             raise FileNotFoundError(f"dataset path not found: {src}")
         resolved = src.resolve()
-        if resolved.is_dir():
+        try:
+            root_stat = resolved.stat()
+        except OSError as exc:
+            raise FileNotFoundError(f"dataset path not found: {src}") from exc
+        if stat.S_ISDIR(root_stat.st_mode):
             kind = "dir"
-            files = sorted(p for p in resolved.rglob("*") if p.is_file())
-        else:
+        elif stat.S_ISREG(root_stat.st_mode):
             kind = "file"
-            files = [resolved]
-        if not files:
-            raise ValueError(f"dataset path has no files: {resolved}")
+        else:
+            raise ValueError(
+                f"dataset path must be a regular file or directory: {resolved}"
+            )
+        entries, manifest, total = _hash_dataset(resolved, kind)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = self._register_locked(
+                src=src,
+                resolved=resolved,
+                kind=kind,
+                entries=entries,
+                manifest=manifest,
+                total=total,
+                registered_by=registered_by,
+                data_class=data_class,
+            )
+            self._conn.execute("COMMIT")
+            return result
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
 
-        entries: list[dict[str, Any]] = []
-        for f in files:
-            st = f.stat()
-            rel = str(f.relative_to(resolved)) if kind == "dir" else f.name
-            entries.append({"relpath": rel, "size": st.st_size, "sha256": _sha256_file(f)})
-        manifest = _manifest_sha256(entries)
-        total = sum(int(e["size"]) for e in entries)
+    def _candidate_valid(self, row: sqlite3.Row) -> bool:
+        ds = self._row(row)
+        try:
+            _, manifest, total = _hash_dataset(Path(ds.resolved_path), ds.kind)
+        except (OSError, ValueError):
+            return False
+        return manifest == ds.manifest_sha256 and total == ds.total_size
 
-        # kind 也参与去重键与 id：单文件与其"只含一个同名文件"的目录清单哈希
-        # 相同，但挂载语义不同，绝不能复用同一条登记。
-        existing = self._conn.execute(
-            "SELECT dataset_id FROM datasets"
-            " WHERE manifest_sha256 = ? AND kind = ? AND status != 'missing'",
+    def _register_locked(
+        self,
+        *,
+        src: Path,
+        resolved: Path,
+        kind: str,
+        entries: list[dict[str, Any]],
+        manifest: str,
+        total: int,
+        registered_by: str,
+        data_class: str,
+    ) -> Dataset:
+        candidates = self._conn.execute(
+            "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
+            " ORDER BY registered_at ASC, dataset_id ASC",
             (manifest, kind),
-        ).fetchone()
-        if existing:
-            found = self.get(existing["dataset_id"])
-            if found is None:  # pragma: no cover — 刚登记即读不回，库损坏
-                raise RuntimeError(f"dataset {existing['dataset_id']} vanished after insert")
-            # 内容去重不能降低数据级别：同一份内容先按 D3 登记、后按 D4 登记时，
-            # 必须升到更敏感者（ADR-16：D4 不得因登记顺序被当成 D3 外发）。
-            updates: list[str] = []
-            values: list[object] = []
-            if _CLASS_RANK.get(data_class, 0) > _CLASS_RANK.get(found.data_class, 0):
-                updates.append("data_class = ?")
-                values.append(data_class)
-            if found.status != "registered":
-                # 本次内容哈希与登记清单一致，说明此前 "changed" 已恢复。
-                updates.append("status = 'registered'")
-            if updates:
-                values.append(found.dataset_id)
+        ).fetchall()
+        for row in candidates:
+            if not self._candidate_valid(row):
+                continue
+            found = self._row(row)
+            # 内容去重不能降低数据级别（ADR-16）：未知旧值按最高级别保守处理。
+            old_rank = _CLASS_RANK.get(found.data_class, len(_CLASS_RANK))
+            if _CLASS_RANK[data_class] > old_rank:
                 self._conn.execute(
-                    f"UPDATE datasets SET {', '.join(updates)} WHERE dataset_id = ?",  # noqa: S608
-                    values,
+                    "UPDATE datasets SET data_class = ? WHERE dataset_id = ?",
+                    (data_class, found.dataset_id),
                 )
-                found = self.get(found.dataset_id) or found
-            return found  # 内容去重：同清单复用既有 dataset_id
+            if found.status != "registered":
+                self._conn.execute(
+                    "UPDATE datasets SET status = 'registered' WHERE dataset_id = ?",
+                    (found.dataset_id,),
+                )
+            updated = self.get(found.dataset_id)
+            if updated is None:  # pragma: no cover — 事务内刚更新即读不回
+                raise RuntimeError(
+                    f"dataset {found.dataset_id} vanished after update"
+                )
+            return updated
 
         st = resolved.stat()
-        dataset_id = f"ds-{kind}-{manifest[:16]}"
+        base_id = f"ds-{kind}-{manifest[:16]}"
+        dataset_id = base_id
+        if self.get(dataset_id) is not None:
+            path_hash = hashlib.sha256(str(resolved).encode()).hexdigest()[:8]
+            dataset_id = f"{base_id}-{path_hash}"
+            suffix = 2
+            while self.get(dataset_id) is not None:
+                dataset_id = f"{base_id}-{path_hash}-{suffix}"
+                suffix += 1
         self._conn.execute(
-            """INSERT OR REPLACE INTO datasets
+            """INSERT INTO datasets
                (dataset_id, kind, source_path, resolved_path, entries_json, manifest_sha256,
                 total_size, mtime, device, inode, data_class, registered_by, registered_at, status)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -186,10 +331,10 @@ class DatasetRegistry:
                 "registered",
             ),
         )
-        found = self.get(dataset_id)
-        if found is None:  # pragma: no cover — 刚插入即读不回，库损坏
+        inserted = self.get(dataset_id)
+        if inserted is None:  # pragma: no cover — 刚插入即读不回，库损坏
             raise RuntimeError(f"dataset {dataset_id} vanished after insert")
-        return found
+        return inserted
 
     # ------------------------------------------------------------------ 读取
     def get(self, dataset_id: str) -> Dataset | None:
@@ -210,20 +355,15 @@ class DatasetRegistry:
         if ds is None:
             return False
         root = Path(ds.resolved_path)
-        if not root.exists():
+        try:
+            _, manifest, total = _hash_dataset(root, ds.kind)
+        except FileNotFoundError:
             self._set_status(dataset_id, "missing")
             return False
-        files = (
-            sorted(p for p in root.rglob("*") if p.is_file())
-            if ds.kind == "dir"
-            else ([root] if root.is_file() else [])
-        )
-        entries: list[dict[str, Any]] = []
-        for f in files:
-            st = f.stat()
-            rel = str(f.relative_to(root)) if ds.kind == "dir" else f.name
-            entries.append({"relpath": rel, "size": st.st_size, "sha256": _sha256_file(f)})
-        ok = _manifest_sha256(entries) == ds.manifest_sha256
+        except (OSError, ValueError):
+            self._set_status(dataset_id, "changed")
+            return False
+        ok = manifest == ds.manifest_sha256 and total == ds.total_size
         self._set_status(dataset_id, "registered" if ok else "changed")
         return ok
 
@@ -233,11 +373,21 @@ class DatasetRegistry:
         )
 
     def mount_map(self, dataset_id: str) -> dict[str, str]:
-        """宿主路径 → 容器内挂载点（供 SandboxSpec.readonly_mounts）。"""
+        """宿主路径 → 容器内挂载点（供 SandboxSpec.readonly_mounts）。
+
+        挂载前强制 verify：内容变化/缺失/符号链接替换一律拒绝启动。
+        """
         ds = self.get(dataset_id)
         if ds is None:
             raise KeyError(f"unknown dataset: {dataset_id}")
-        return {ds.resolved_path: ds.mount_guest}
+        ok = self.verify(dataset_id)
+        current = self.get(dataset_id)
+        if not ok or current is None or current.status != "registered":
+            status = current.status if current is not None else "missing"
+            raise ValueError(
+                f"dataset {dataset_id} is {status}; refusing to mount unverified data"
+            )
+        return {current.resolved_path: current.mount_guest}
 
     def _row(self, row: sqlite3.Row) -> Dataset:
         return Dataset(

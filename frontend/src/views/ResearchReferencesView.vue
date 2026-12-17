@@ -8,6 +8,7 @@ import type { ResearchReference } from '../types'
 import { useToast } from '../composables/useToast'
 
 const toast = useToast()
+const LIST_LIMIT = 200
 const rows = ref<ResearchReference[]>([])
 const loading = ref(true)
 const busy = ref(false)
@@ -49,7 +50,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    rows.value = await api.listResearchReferences(query.value.trim(), 200)
+    rows.value = await api.listResearchReferences(query.value.trim(), LIST_LIMIT)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载文献库失败'
   } finally {
@@ -362,6 +363,9 @@ onMounted(() => {
           </a>
         </div>
       </div>
+      <p v-if="!loading && rows.length >= LIST_LIMIT" class="card__hint" style="padding: 8px 16px 0; margin: 0">
+        仅显示最近 {{ LIST_LIMIT }} 条文献（服务端文献列表上限，无总数）；可使用上方搜索限定标题/作者/DOI/PMID。
+      </p>
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 180px" /></div>
       <div v-else-if="rows.length" class="table-wrap">
         <table class="table">

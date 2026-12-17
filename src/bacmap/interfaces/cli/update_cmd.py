@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 _INSTALL_META = "install.json"
@@ -240,7 +241,7 @@ def restart_daemon(home: Path) -> bool:
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
-        print(T("  restart failed: ", "  重启失败：") + (detail[-1] if detail else "?"))
+        safe_print(T("  restart failed: ", "  重启失败：") + (detail[-1] if detail else "?"))
     return result.returncode == 0
 
 
@@ -286,21 +287,21 @@ def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any
 
 
 def _print_plan(plan: dict[str, Any]) -> None:
-    print(T(f"checkout : {plan['repo']}", f"代码目录 : {plan['repo']}"))
+    safe_print(T(f"checkout : {plan['repo']}", f"代码目录 : {plan['repo']}"))
     current = plan["current_tag"] or f"HEAD@{plan['current_commit']}"
-    print(T(f"current  : {current}", f"当前版本 : {current}"))
+    safe_print(T(f"current  : {current}", f"当前版本 : {current}"))
     latest = plan["latest_tag"] or T("(none)", "（无）")
-    print(T(f"latest   : {latest}", f"最新发布 : {latest}"))
+    safe_print(T(f"latest   : {latest}", f"最新发布 : {latest}"))
     action = plan["action"]
     if action == "no_tags":
-        print(
+        safe_print(
             T(
                 "publish : no v* tag found in this checkout",
                 "发布     : 本 checkout 没有任何 v* tag",
             )
         )
     elif action == "ahead":
-        print(
+        safe_print(
             T(
                 f"publish : local commits are {plan['ahead']} ahead of the latest tag "
                 "(branch work is never installed by update)",
@@ -309,10 +310,10 @@ def _print_plan(plan: dict[str, Any]) -> None:
             )
         )
     elif plan["target_tag"] and action == "none":
-        print(T("publish : already on the target release", "发布     : 已在目标发布上"))
+        safe_print(T("publish : already on the target release", "发布     : 已在目标发布上"))
     else:
         verb = "downgrade" if action == "downgrade" else "update"
-        print(
+        safe_print(
             T(
                 f"publish : {verb} {plan['target_tag']} ({plan['behind']} commit(s))",
                 f"发布     : {'降级到' if action == 'downgrade' else '升级到'}"
@@ -320,7 +321,7 @@ def _print_plan(plan: dict[str, Any]) -> None:
             )
         )
     changed = plan["deps_changed"]
-    print(
+    safe_print(
         T(
             f"deps     : {'pixi install needed' if changed else 'unchanged'}",
             f"依赖     : {'需要 pixi install' if changed else '未变化'}",
@@ -328,9 +329,9 @@ def _print_plan(plan: dict[str, Any]) -> None:
     )
     for row in plan["databases"]:
         if row.get("error"):
-            print(T(f"  {row['db']}: {row['error']}", f"  {row['db']}：{row['error']}"))
+            safe_print(T(f"  {row['db']}: {row['error']}", f"  {row['db']}：{row['error']}"))
         elif row["pending"]:
-            print(
+            safe_print(
                 T(
                     f"  {row['db']}: v{row['current']} → v{row['latest']} "
                     f"({row['pending']} pending)",
@@ -339,7 +340,7 @@ def _print_plan(plan: dict[str, Any]) -> None:
                 )
             )
         else:
-            print(
+            safe_print(
                 T(
                     f"  {row['db']}: v{row['current']} (current)",
                     f"  {row['db']}：v{row['current']}（最新）",
@@ -412,19 +413,19 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
 def _update_deps(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
     if args.skip_deps:
-        print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
+        safe_print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
         return False
     if not plan["deps_changed"]:
-        print(T("dependencies unchanged", "依赖未变化"))
+        safe_print(T("dependencies unchanged", "依赖未变化"))
         return False
     pixi = shutil.which("pixi")
     if pixi is None:
-        print(
+        safe_print(
             T(
                 "pixi not found; run `pixi install` manually",
                 "未找到 pixi；请手动执行 pixi install",
@@ -432,9 +433,9 @@ def _update_deps(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> 
         )
         return False
     if args.dry_run:
-        print(T("would run pixi install", "将执行 pixi install"))
+        safe_print(T("would run pixi install", "将执行 pixi install"))
         return False
-    print(T("installing dependencies (pixi install)…", "正在安装依赖（pixi install）…"))
+    safe_print(T("installing dependencies (pixi install)…", "正在安装依赖（pixi install）…"))
     result = subprocess.run([pixi, "install", "--manifest-path", str(repo / "pixi.toml")])
     if result.returncode != 0:
         raise SystemExit(T("pixi install failed", "pixi install 失败"))
@@ -446,15 +447,15 @@ def _update_databases(
 ) -> list[dict[str, Any]]:
     pending_total = sum(int(row["pending"]) for row in rows)
     if pending_total == 0:
-        print(T("database schema up to date", "数据库 schema 已是最新"))
+        safe_print(T("database schema up to date", "数据库 schema 已是最新"))
         return []
     if args.dry_run:
-        print(T(f"would apply {pending_total} migration(s)", f"将执行 {pending_total} 条迁移"))
+        safe_print(T(f"would apply {pending_total} migration(s)", f"将执行 {pending_total} 条迁移"))
         return []
     applied = apply_migrations(home)
     for row in applied:
         if row["changed"]:
-            print(
+            safe_print(
                 T(
                     f"  {row['db']}: v{row['from']} → v{row['to']}",
                     f"  {row['db']}：v{row['from']} → v{row['to']}",
@@ -465,27 +466,32 @@ def _update_databases(
 
 def _maybe_restart(home: Path, args: argparse.Namespace) -> bool:
     if args.no_restart:
-        print(T("web daemon not restarted (--no-restart)", "未重启 Web 守护进程（--no-restart）"))
+        safe_print(
+            T(
+                "web daemon not restarted (--no-restart)",
+                "未重启 Web 守护进程（--no-restart）",
+            )
+        )
         return False
     if not web_daemon_running(home):
-        print(T("web daemon not running; nothing to restart", "Web 守护进程未运行，无需重启"))
+        safe_print(T("web daemon not running; nothing to restart", "Web 守护进程未运行，无需重启"))
         return False
     if args.dry_run:
-        print(T("would restart the web daemon", "将重启 Web 守护进程"))
+        safe_print(T("would restart the web daemon", "将重启 Web 守护进程"))
         return False
     restarted = restart_daemon(home)
     if restarted:
-        print(T("web daemon restarted", "Web 守护进程已重启"))
+        safe_print(T("web daemon restarted", "Web 守护进程已重启"))
     return restarted
 
 
 def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
     """把工作区切到目标 tag（不碰分支）。返回是否发生切换。"""
     if plan["action"] == "none":
-        print(T("already on the target release", "已在目标发布上"))
+        safe_print(T("already on the target release", "已在目标发布上"))
         return False
     if plan["action"] == "ahead":
-        print(
+        safe_print(
             T(
                 "local commits are ahead of the latest tag; nothing to install "
                 "(update only follows release tags)",
@@ -501,7 +507,7 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
             )
         )
     if plan["action"] == "downgrade":
-        print(
+        safe_print(
             T(
                 f"warning: downgrading from {plan['current_tag'] or plan['current_commit']} "
                 f"to {plan['target_tag']}",
@@ -519,7 +525,7 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
             )
         )
     if args.dry_run:
-        print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
+        safe_print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
         return False
     checkout = _git(repo, "checkout", "-q", *(["-f"] if dirty else []), plan["target_tag"])
     if checkout.returncode != 0:
@@ -529,7 +535,7 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
                 "git checkout 失败：\n" + (checkout.stderr or checkout.stdout).strip(),
             )
         )
-    print(
+    safe_print(
         T(
             f"checked out {plan['target_tag']} ({plan['behind']} commit(s))",
             f"已切换到 {plan['target_tag']}（{plan['behind']} 个提交）",
@@ -565,11 +571,11 @@ def run_update(args: argparse.Namespace) -> None:
             _emit(payload, True)
             return
         if not rows:
-            print(T("no v* release tag in this checkout", "该 checkout 没有任何 v* 发布 tag"))
+            safe_print(T("no v* release tag in this checkout", "该 checkout 没有任何 v* 发布 tag"))
             return
         for tag, date in rows:
             mark = " *" if tag == current else ""
-            print(f"  {tag:14s} {date}{mark}")
+            safe_print(f"  {tag:14s} {date}{mark}")
         return
 
     plan = plan_update(repo, home, requested=args.tag)

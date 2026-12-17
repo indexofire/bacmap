@@ -19,6 +19,19 @@ from mcp.server.transport_security import TransportSecuritySettings
 from bacmap.interfaces._auth import BearerTokenMiddleware
 from bacmap.interfaces._security import SecurityHeadersMiddleware
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"})
+
+
+def validate_http_host(host: str, *, uds: str | None = None) -> None:
+    """ADR-12：Streamable HTTP 仅允许绑定回环地址或 unix socket。"""
+    if uds:
+        return
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing to bind MCP HTTP to non-loopback host {host!r} (ADR-12); "
+            "use 127.0.0.1/::1/localhost or a unix socket"
+        )
+
 
 def build_http_app(
     server: MCPServer,
@@ -61,6 +74,7 @@ def run_http(
     """在 127.0.0.1:port 或 unix socket 上运行 MCP Streamable HTTP。"""
     import uvicorn
 
+    validate_http_host(host, uds=uds)
     app = build_http_app(server, token=token, host=host, port=None if uds else port)
     if uds:
         uvicorn.run(app, uds=uds)

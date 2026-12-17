@@ -20,6 +20,7 @@ const saving = ref(false)
 const error = ref('')
 const installError = ref('')
 const options = ref<SelectionOptions | null>(null)
+const savedSnapshot = ref('')
 const gside = ref<GsidePayload | null>(null)
 const gmlst = ref<GmlstPayload | null>(null)
 const activeTool = ref<'gspec' | 'gside' | 'gmlst'>('gspec')
@@ -102,6 +103,21 @@ const gmlstSchemes = computed(() => {
 
 const failedJobs = computed(() =>
   Object.values(installs.value).filter((job) => job.state === 'failed'),
+)
+
+function currentSnapshot(): string {
+  const species: Record<string, string[]> = {}
+  for (const [code, values] of Object.entries(speciesDraft.value)) {
+    species[code] = values.filter((name) => !panelNames.value.has(name))
+  }
+  return JSON.stringify({ panels: panels.value, species })
+}
+
+const dirty = computed(
+  () =>
+    options.value !== null &&
+    savedSnapshot.value !== '' &&
+    currentSnapshot() !== savedSnapshot.value,
 )
 
 function installed(name: string): boolean {
@@ -190,6 +206,7 @@ async function load(silent = false) {
     if (!speciesCode.value || !data.species.some((row) => row.code === speciesCode.value)) {
       speciesCode.value = data.species[0]?.code ?? ''
     }
+    if (!silent) savedSnapshot.value = currentSnapshot()
     applyInstalls([
       ...(data.installs ?? []),
       ...(gsideData?.installs ?? []),
@@ -203,6 +220,8 @@ async function load(silent = false) {
 }
 
 async function save() {
+  if (!options.value || saving.value) return
+  if (!dirty.value) return
   saving.value = true
   error.value = ''
   try {
@@ -212,6 +231,7 @@ async function save() {
     }
     const data = await api.updateSelection({ panels: panels.value, species })
     options.value = data
+    savedSnapshot.value = currentSnapshot()
     applyInstalls(data.installs ?? [])
     toast.ok('数据库默认值已保存')
   } catch (err) {
@@ -354,7 +374,7 @@ onBeforeUnmount(stopStatusPolling)
           v-if="activeTool === 'gspec'"
           class="btn btn--primary"
           type="button"
-          :disabled="loading || saving"
+          :disabled="loading || saving || !options || !dirty"
           @click="save"
         >
           <span v-if="saving" class="spinner" />

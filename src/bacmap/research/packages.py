@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 from bacmap.research import reporting
 from bacmap.research.checklist import ChecklistService
+from bacmap.research.claims import validate_study_export_allowed
 from bacmap.research.models import SubmissionPackageRecord
 from bacmap.research.store import ResearchObjectStore
 
@@ -33,16 +35,7 @@ class ResearchPackageService:
     def build(
         self, study_id: str, *, actor: str = "web", label: str = ""
     ) -> SubmissionPackageRecord:
-        with ResearchObjectStore(self.home) as store:
-            try:
-                study = store.get_study(study_id)
-            except KeyError as exc:
-                raise ValueError(f"no such study: {study_id}") from exc
-        if study.data_class > 2:
-            raise ValueError(
-                f"study {study_id} data_class=D{study.data_class} exceeds D2; "
-                "submission packages are limited to D0-D2"
-            )
+        validate_study_export_allowed(self.home, study_id)
         package_id = f"pkg-{uuid4().hex[:12]}"
         target = self.home / "research" / "packages" / study_id / package_id
         checklist_service = ChecklistService(self.home)
@@ -86,56 +79,88 @@ class ResearchPackageService:
             except KeyError as exc:
                 raise ValueError(f"no such submission package: {package_id}") from exc
 
+    def _package_dir(self, record: SubmissionPackageRecord) -> Path:
+        root = (self.home / "research" / "packages" / record.study_id).resolve()
+        try:
+            target = Path(record.path).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"invalid package path: {record.path}") from exc
+        if target != root and root not in target.parents:
+            raise ValueError(
+                f"package path {record.path} is outside the packages root"
+            )
+        if not target.is_dir():
+            raise ValueError(f"package directory missing: {target}")
+        return target
+
     def load_manifest(self, record: SubmissionPackageRecord) -> dict[str, Any]:
-        path = Path(record.path) / "submission_manifest.json"
-        if not path.is_file():
+        target = self._package_dir(record)
+        path = target / "submission_manifest.json"
+        try:
+            resolved_manifest = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"invalid package manifest path: {path}") from exc
+        if not resolved_manifest.is_relative_to(target.resolve()):
+            raise ValueError(
+                f"package manifest path {path} is outside package directory"
+            )
+        if not resolved_manifest.is_file():
             raise ValueError(f"package manifest missing: {path}")
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = resolved_manifest.read_bytes()
+        actual = hashlib.sha256(raw_bytes).hexdigest()
+        if actual != record.manifest_sha256:
+            raise ValueError(
+                f"package manifest sha256 mismatch for {record.package_id}: "
+                f"recorded {record.manifest_sha256} actual {actual}"
+            )
+        raw = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(f"invalid package manifest: {path}")
+        if str(raw.get("study_id") or "") != record.study_id:
+            raise ValueError(
+                f"package manifest study_id {raw.get('study_id')} does not match "
+                f"{record.study_id}"
+            )
+        files = raw.get("files")
+        if not isinstance(files, list):
+            raise ValueError(f"invalid package manifest files list: {path}")
+        target_resolved = target.resolve()
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid package manifest file entry: {path}")
+            raw_path = str(entry.get("path") or "")
+            if not raw_path:
+                raise ValueError(f"package file path missing in manifest: {path}")
+            file_path = Path(raw_path).expanduser().resolve()
+            if not file_path.is_relative_to(target_resolved):
+                raise ValueError(
+                    f"package file path {raw_path} is outside package directory"
+                )
+            if not file_path.is_file():
+                raise ValueError(f"package file missing: {raw_path}")
+            expected = str(entry.get("sha256") or "")
+            digest = _sha256(file_path)
+            if digest != expected:
+                raise ValueError(
+                    f"package file sha256 mismatch for {raw_path}: "
+                    f"manifest {expected} actual {digest}"
+                )
         return raw
 
     def zip_path(self, record: SubmissionPackageRecord) -> Path:
-        target = Path(record.path)
-        # 既有历史投稿包下载时也复核数据级别；D3/D4 Study 不得导出。
-        try:
-            with ResearchObjectStore(self.home) as store:
-                study = store.get_study(record.study_id)
-                sessions = store.list_sessions_by_study(record.study_id)
-                claims = store.list_claims(record.study_id)
-        except KeyError as exc:
-            raise ValueError(f"no such study: {record.study_id}") from exc
-        if study.data_class > 2:
-            raise ValueError(
-                f"study {record.study_id} data_class=D{study.data_class} exceeds D2; "
-                "submission packages are limited to D0-D2"
-            )
-        for session in sessions:
-            if session.data_class > 2:
-                raise ValueError(
-                    f"session {session.session_id} data_class=D{session.data_class} "
-                    "exceeds D2; submission packages are limited to D0-D2"
-                )
-        from bacmap.research.store import ResearchStore
-
-        with ResearchStore(self.home) as research:
-            for claim in claims:
-                linked_session_id = str((claim.evidence or {}).get("session_id") or "")
-                if not linked_session_id:
-                    continue
-                try:
-                    linked_session = research.get_session(linked_session_id)
-                except KeyError:
-                    continue
-                if linked_session.data_class > 2:
-                    raise ValueError(
-                        f"claim {claim.claim_id} references session {linked_session_id} "
-                        f"data_class=D{linked_session.data_class} exceeds D2; "
-                        "submission packages are limited to D0-D2"
-                    )
+        # 历史投稿包下载时也复核数据级别与全量 Claim 证据；D3/D4 不得导出。
+        validate_study_export_allowed(self.home, record.study_id)
+        self.load_manifest(record)
+        target = self._package_dir(record)
         archive = target.with_suffix(".zip")
-        if not archive.is_file():
-            if not target.is_dir():
-                raise ValueError(f"package directory missing: {target}")
-            shutil.make_archive(str(target), "zip", root_dir=target)
+        tmp_base = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+        try:
+            archive_tmp = Path(
+                shutil.make_archive(str(tmp_base), "zip", root_dir=target)
+            )
+            os.replace(archive_tmp, archive)
+        except BaseException:
+            tmp_zip = tmp_base.with_suffix(".zip")
+            tmp_zip.unlink(missing_ok=True)
+            raise
         return archive

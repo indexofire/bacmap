@@ -21,8 +21,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bacmap.application.errors import ApplicationError, Conflict, NotFound
 from bacmap.application.plans import PlanService
@@ -67,6 +70,8 @@ from bacmap.interfaces.web.auth import (
     clear_login_failures,
     login_failure_key,
     login_is_blocked,
+    login_try_begin,
+    make_stream_revalidator,
     principal_of,
     record_login_failure,
     require_csrf,
@@ -135,6 +140,10 @@ def _login_key(request: Request, username: str) -> str:
 
 def _login_blocked(key: str) -> bool:
     return login_is_blocked(key)
+
+
+def _login_try_begin(key: str) -> bool:
+    return login_try_begin(key)
 
 
 def _record_login_failure(key: str) -> None:
@@ -356,9 +365,10 @@ def _personal_login(
             503,
             "personal mode is not initialized; run `bacmap personal init`",
         )
+    if not _login_try_begin(key):
+        raise HTTPException(429, "too many failed logins; try again later")
     supplied = body.token or body.password
     if not verify_access_key(Path(engine.home), supplied):
-        _record_login_failure(key)
         raise HTTPException(401, "invalid access key")
     _clear_login_failures(key)
     with factory() as users:
@@ -402,12 +412,83 @@ def _gvixb_sample_links(engine: DbosTaskEngine, sample_id: str) -> list[GvixbLin
     return links
 
 
+def _is_api_path(request: Request) -> bool:
+    path = request.url.path
+    return path == "/api/v1" or path.startswith("/api/v1/")
+
+
+_API_ERROR_CODES = {
+    400: "validation_error",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    410: "gone",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "too_many_requests",
+    500: "internal_error",
+    502: "bad_gateway",
+    503: "service_unavailable",
+}
+
+
+def _api_error_code(status: int) -> str:
+    return _API_ERROR_CODES.get(status, f"http_{status}")
+
+
 def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     router = APIRouter(prefix="/api/v1")
 
     @app.exception_handler(ApplicationError)
     def _app_error(request: Request, exc: ApplicationError) -> JSONResponse:
         return JSONResponse(exc.to_dict(), status_code=_STATUS.get(exc.code.value, 400))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        if _is_api_path(request):
+            detail = exc.detail
+            error = (
+                detail
+                if isinstance(detail, str)
+                else json.dumps(jsonable_encoder(detail), ensure_ascii=False)
+            )
+            return JSONResponse(
+                {"code": _api_error_code(exc.status_code), "error": error},
+                status_code=exc.status_code,
+                headers=exc.headers,
+            )
+        return JSONResponse(
+            {"detail": jsonable_encoder(exc.detail)},
+            status_code=exc.status_code,
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = exc.errors()
+        if not _is_api_path(request):
+            return JSONResponse(
+                {"detail": jsonable_encoder(errors)}, status_code=422
+            )
+        messages: list[str] = []
+        for item in errors[:10]:
+            location = ".".join(str(part) for part in item.get("loc", ())) or "body"
+            messages.append(f"{location}: {item.get('msg', 'invalid')}")
+        return JSONResponse(
+            {
+                "code": "validation_error",
+                "error": "Invalid request" + (
+                    ": " + "; ".join(messages) if messages else ""
+                ),
+            },
+            status_code=422,
+        )
 
     _meta_routes(router, engine)
     _auth_routes(router)
@@ -520,9 +601,12 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
                         503,
                         "no accounts configured; run `bacmap user create --role admin`",
                     )
+                if not _login_try_begin(key):
+                    raise HTTPException(
+                        429, "too many failed logins; try again later"
+                    )
                 user = users.authenticate(body.username, body.password)
                 if user is None:
-                    _record_login_failure(key)
                     raise HTTPException(401, "invalid username or password")
                 _clear_login_failures(key)
                 users.purge_expired_sessions()
@@ -544,8 +628,9 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
             key = _login_key(request, "cookie-token")
             if _login_blocked(key):
                 raise HTTPException(429, "too many failed logins; try again later")
+            if not _login_try_begin(key):
+                raise HTTPException(429, "too many failed logins; try again later")
             if not consteq(body.token, cfg.token):
-                _record_login_failure(key)
                 raise HTTPException(401, "invalid token")
             _clear_login_failures(key)
             response.set_cookie(
@@ -754,14 +839,31 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
 
         embeds = getattr(request.app.state, "agent_embeds", [])
         from bacmap.interfaces.web.chat import chat_capabilities_for_request
-        from bacmap.research.reference_lookup import literature_online_enabled
+        from bacmap.research.reference_lookup import literature_online_available
 
+        principal = principal_of(request)
+        # 嵌入 URL 可能含本地智能体访问令牌（?token=...），只对旧模式/本地
+        # 主体或全库读/系统管理角色返回；普通账号一律不下发。
+        embeds_visible = (
+            principal is None
+            or has_permission(principal, Permission.SYSTEM_READ)
+            or has_permission(principal, Permission.DATA_READ_ALL)
+        )
         chat = chat_capabilities_for_request(request, engine)
-        literature_online = literature_online_enabled()
+        if principal is not None and not has_permission(
+            principal, Permission.DATA_READ_ALL
+        ):
+            backends = [
+                item
+                for item in chat.get("backends", [])
+                if item.get("kind") != "external"
+            ]
+            chat = {**chat, "backends": backends}
+        literature_online = literature_online_available(home=engine.home)
         return {
             "api_version": API_VERSION,
             "bacmap_version": pkg_version("bacmap"),
-            "agent_embeds": embeds_payload(embeds),
+            "agent_embeds": embeds_payload(embeds) if embeds_visible else [],
             "chat": chat,
             "literature_online": literature_online,
             # 与 application/plans.py 的 PlannableTask 全集一致（MCP
@@ -902,13 +1004,18 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
     @router.get("/samples/{sample_id}")
     def get_sample(request: Request, sample_id: str) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
-        data = sample_detail(engine.home, sample_id)
-        if data is None:
-            raise NotFound(f"no such sample: {sample_id}")
         from bacmap.interfaces.web.rbac import can_access_owner
         from bacmap.store.catalog import sample_owner
 
-        if not can_access_owner(request, sample_owner(engine.home, sample_id) or None):
+        # 先做轻量 owner 授权再解析 summary/报告；普通用户对他人/不存在样
+        # 本统一 404，且不触发任何解析 I/O。
+        owner = sample_owner(engine.home, sample_id) or None
+        if principal_of(request) is not None and not can_access_owner(request, owner):
+            raise NotFound(f"no such sample: {sample_id}")
+        data = sample_detail(engine.home, sample_id)
+        if data is None:
+            raise NotFound(f"no such sample: {sample_id}")
+        if not can_access_owner(request, owner):
             raise NotFound(f"no such sample: {sample_id}")
         data["gvixb"] = _gvixb_sample_links(engine, sample_id)
         return data
@@ -1561,7 +1668,7 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         else:
             raise HTTPException(404, "未知的记录类型")
         try:
-            tid = engine.submit(TaskType.RECORD, params, "web")
+            tid = engine.submit(TaskType.RECORD, params, actor(request, "web"))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return engine.get_task(tid)
@@ -1600,8 +1707,7 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
     def confirm_plan(request: Request, plan_id: str, body: ConfirmBody) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.PLAN_CONFIRM)
-        principal = principal_of(request)
-        actor_name = f"api:{principal.username}" if principal else f"api:{body.confirmer.strip()}"
+        actor_name = actor(request, f"api:{body.confirmer.strip()}")
         return plans.confirm(plan_id, body.version, body.plan_hash, actor_name).model_dump(
             mode="json"
         )
@@ -1610,8 +1716,7 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
     def reject_plan(request: Request, plan_id: str, body: RejectBody) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.PLAN_CONFIRM)
-        principal = principal_of(request)
-        actor_name = f"api:{principal.username}" if principal else "api"
+        actor_name = actor(request, "api")
         return plans.reject(plan_id, body.version, body.reason, actor_name).model_dump(
             mode="json"
         )
@@ -1713,11 +1818,17 @@ def _event_routes(  # noqa: C901 — 路由族内聚
     @router.get("/events/stream")
     def stream_events(request: Request, after: int = 0, timeout: int = _SSE_MAX_S) -> Any:
         scope_user = _scope_user(request)
+        principal = principal_of(request)
+        revalidate = make_stream_revalidator(request, principal)
         header = request.headers.get("last-event-id", "")
         cursor = int(header) if header.isdigit() else after
         deadline = time.monotonic() + max(0, min(timeout, _SSE_MAX_S))
 
-        def _poll() -> tuple[int, list[Event]]:
+        def _poll() -> tuple[int, list[Event], bool]:
+            # 每次轮询前重新校验连接凭据（会话/API token/账号禁用/角色变更），
+            # 失效立即终止流，不把入口鉴权结果冻结到整个长连接生命周期。
+            if not revalidate():
+                return cursor, [], False
             # 同步引擎/SQLite 调用必须放在 worker 线程：DBOS retrieve_workflow
             # 在事件循环内会 RuntimeError，且阻塞轮询会卡住所有并发请求。
             engine.count_states()
@@ -1729,7 +1840,7 @@ def _event_routes(  # noqa: C901 — 路由族内聚
                 next_cursor = max_seq
             else:
                 next_cursor = cursor
-            return next_cursor, batch
+            return next_cursor, batch, True
 
         async def gen() -> AsyncIterator[str]:
             nonlocal cursor
@@ -1738,7 +1849,9 @@ def _event_routes(  # noqa: C901 — 路由族内聚
             # 可耗尽线程池拖垮所有同步端点。asyncio.sleep 让出循环不占线程；
             # 轮询/对账/读表通过 to_thread 进入线程池，不阻塞事件循环。
             while True:
-                cursor, batch = await asyncio.to_thread(_poll)
+                cursor, batch, still_valid = await asyncio.to_thread(_poll)
+                if not still_valid:
+                    return
                 for e in batch:
                     data = json.dumps(e.model_dump(mode="json"), ensure_ascii=False)
                     yield f"id: {e.seq}\nevent: {e.type.value}\ndata: {data}\n\n"
@@ -1790,14 +1903,14 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
     @router.get("/specimens/{specimen_id}")
     def specimen(request: Request, specimen_id: str) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
+        from bacmap.interfaces.web.rbac import can_access_owner
+        from bacmap.store.wetlab_targets import target_owner
+
+        owner = target_owner(engine.home, "specimen", specimen_id) or None
+        if principal_of(request) is not None and not can_access_owner(request, owner):
+            raise NotFound(f"no such specimen: {specimen_id}")
         data = specimen_detail(engine.home, specimen_id)
         if data is None:
-            raise NotFound(f"no such specimen: {specimen_id}")
-        from bacmap.interfaces.web.rbac import can_access_owner
-
-        if not can_access_owner(
-            request, str(data["specimen"].get("owner_user_id") or "") or None
-        ):
             raise NotFound(f"no such specimen: {specimen_id}")
         return data
 
@@ -1834,15 +1947,14 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
     @router.get("/isolates/{isolate_id}")
     def isolate(request: Request, isolate_id: str) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
-        data = isolate_detail(engine.home, isolate_id)
-        if data is None:
-            raise NotFound(f"no such isolate: {isolate_id}")
         from bacmap.interfaces.web.rbac import can_access_owner
         from bacmap.store.catalog import owner_for_isolate
 
-        if not can_access_owner(
-            request, owner_for_isolate(engine.home, isolate_id) or None
-        ):
+        owner = owner_for_isolate(engine.home, isolate_id) or None
+        if principal_of(request) is not None and not can_access_owner(request, owner):
+            raise NotFound(f"no such isolate: {isolate_id}")
+        data = isolate_detail(engine.home, isolate_id)
+        if data is None:
             raise NotFound(f"no such isolate: {isolate_id}")
         return data
 
@@ -2018,7 +2130,7 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
 
         try:
             return purge_run_artifacts(
-                engine.home, run_id, actor="api", dry_run=dry_run
+                engine.home, run_id, actor=actor(request, "api"), dry_run=dry_run
             )
         except KeyError as exc:
             raise NotFound(f"no such run: {run_id}") from exc
@@ -2145,7 +2257,9 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            view = ResearchService(engine.home).create_session(body, actor="api")
+            view = ResearchService(engine.home).create_session(
+                body, actor=actor(request, "api")
+            )
         except ResearchError as exc:
             return _err(exc)
         return view.model_dump(mode="json")
@@ -2295,7 +2409,12 @@ def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def create_study(request: Request, body: StudyCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
-        s = _svc().create_study(body.question, body.pathogen_scope, body.data_class, "api")
+        s = _svc().create_study(
+            body.question,
+            body.pathogen_scope,
+            body.data_class,
+            actor(request, "api"),
+        )
         return s.model_dump(mode="json")
 
     @router.get("/research/studies/{study_id}")
@@ -2922,7 +3041,7 @@ def _research_cohort_routes(router: APIRouter, svc: ResearchObjectFactory) -> No
         try:
             c = svc().create_cohort(
                 body.study_id, [m.model_dump(mode="json") for m in body.members],
-                body.rules, body.name, "api",
+                body.rules, body.name, actor(request, "api"),
             )
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
@@ -2933,7 +3052,9 @@ def _research_cohort_routes(router: APIRouter, svc: ResearchObjectFactory) -> No
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            return svc().freeze_cohort(cohort_id, "api").model_dump(mode="json")
+            return svc().freeze_cohort(
+                cohort_id, actor(request, "api")
+            ).model_dump(mode="json")
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
 
@@ -2966,7 +3087,9 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            p = svc().create_plan(body.study_id, body.cohort_id, body.spec, "api")
+            p = svc().create_plan(
+                body.study_id, body.cohort_id, body.spec, actor(request, "api")
+            )
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
         return p.model_dump(mode="json")
@@ -2988,7 +3111,9 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            return svc().freeze_plan(plan_id, "api").model_dump(mode="json")
+            return svc().freeze_plan(
+                plan_id, actor(request, "api")
+            ).model_dump(mode="json")
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
 
@@ -2997,7 +3122,7 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            view = svc().run_plan(plan_id, "api")
+            view = svc().run_plan(plan_id, actor(request, "api"))
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
         return view.model_dump(mode="json")
@@ -3024,7 +3149,7 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
                 body.run_ids,
                 body.outcome,
                 body.deviation,
-                "api",
+                actor(request, "api"),
             )
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
@@ -3121,7 +3246,7 @@ def _research_claim_routes(  # noqa: C901 — 路由族内聚
         try:
             c = svc().create_claim(
                 body.study_id, body.claim_type.value, body.wording,
-                body.evidence_level.value, body.evidence, "api",
+                body.evidence_level.value, body.evidence, actor(request, "api"),
             )
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
@@ -3149,7 +3274,9 @@ def _research_claim_routes(  # noqa: C901 — 路由族内聚
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
         try:
-            c = svc().review_claim(claim_id, body.decision, body.message, "api")
+            c = svc().review_claim(
+                claim_id, body.decision, body.message, actor(request, "api")
+            )
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
             raise _research_http_error(exc) from exc
         return c.model_dump(mode="json")

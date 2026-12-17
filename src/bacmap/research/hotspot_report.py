@@ -22,7 +22,7 @@ from typing import Any
 
 from bacmap import __version__
 from bacmap.research.hotspot_mining import summarize_hotspot
-from bacmap.research.hotspots import HotspotReport, HotspotService, HotspotStore
+from bacmap.research.hotspots import HotspotReport, HotspotStore
 
 MAX_REPORT_MATCHES = 500
 
@@ -191,7 +191,7 @@ def render_hotspot_report(
             "- 基因富集使用 2×2 表：命中集 vs 背景集；零单元格采用 Haldane–Anscombe 0.5 校正。",
             "- p 值为 Fisher 精确检验；q 值为基因间 Benjamini–Hochberg 校正。",
             "- 背景集：`all` = 全库未命中菌株；`same_species` = 命中集出现的物种中未命中菌株。",
-            "- 时间趋势优先使用采集日期，缺失时使用分析日期；按年月聚合。",
+            "- 时间趋势仅使用采集/分离日期（缺失归为 unknown）；不回退分析日期，不回填未知时间。",
             "",
             "## 4. 基因富集",
             "",
@@ -295,18 +295,57 @@ def generate_hotspot_report(
     actor: str = "cli",
 ) -> dict[str, Any]:
     home = Path(home)
-    detail = HotspotService(home).get_hotspot(
-        hotspot_id,
-        match_limit=MAX_REPORT_MATCHES,
-        queryer_id=queryer_id,
-    )
+    with HotspotStore(home) as store:
+        hotspot = store.get_hotspot(hotspot_id)
+        queryers = store.list_queryers(hotspot_id)
+        if queryer_id is not None:
+            known = {queryer.queryer_id for queryer in queryers}
+            if queryer_id not in known:
+                raise KeyError(f"no such queryer in hotspot: {queryer_id}")
+            queryers = [
+                queryer
+                for queryer in queryers
+                if queryer.queryer_id == queryer_id
+            ]
+        all_matches = list(
+            store.iter_matches(
+                hotspot_id,
+                queryer_id=queryer_id,
+                include_dismissed=False,
+            )
+        )
+        events = store.list_events(hotspot_id)
+        promotion = store.latest_promotion(hotspot_id)
+    snapshot_match_ids = [match.match_id for match in all_matches]
+    snapshot_queryer_ids = [queryer.queryer_id for queryer in queryers]
+    detail: dict[str, Any] = {
+        "hotspot": hotspot.model_dump(mode="json"),
+        "queryers": [q.model_dump(mode="json") for q in queryers],
+        "matches": [
+            match.model_dump(mode="json")
+            for match in all_matches[:MAX_REPORT_MATCHES]
+        ],
+        "match_total": len(all_matches),
+        "promotion": promotion,
+        "events": [event.model_dump(mode="json") for event in events],
+    }
     mining = summarize_hotspot(
         home,
         hotspot_id,
         queryer_id=queryer_id,
         background=background,
         min_matches=min_matches,
+        match_ids=snapshot_match_ids,
     )
+    report_summary = dict(mining)
+    report_summary["match_ids"] = snapshot_match_ids
+    report_summary["queryer_ids"] = snapshot_queryer_ids
+    report_summary["match_total"] = len(snapshot_match_ids)
+    report_summary["snapshot"] = {
+        "match_ids": snapshot_match_ids,
+        "queryer_ids": snapshot_queryer_ids,
+        "n_matches": len(snapshot_match_ids),
+    }
     generated_at = datetime.now(UTC).isoformat()
     text = render_hotspot_report(
         hotspot=detail["hotspot"],
@@ -331,7 +370,7 @@ def generate_hotspot_report(
             background,
             sha256,
             str(path),
-            mining,
+            report_summary,
             actor,
         )
         store.append_event(
@@ -382,4 +421,11 @@ def read_hotspot_report(
                 raise KeyError(f"no reports for hotspot: {hotspot_id}")
             found = latest
     path = _safe_report_path(home, found.path)
-    return found, path, path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if found.sha256 and actual != found.sha256:
+        raise ValueError(
+            f"hotspot report {found.report_id} sha256 mismatch: "
+            f"expected {found.sha256}, got {actual}"
+        )
+    return found, path, text

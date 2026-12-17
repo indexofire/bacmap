@@ -44,23 +44,19 @@ def _amr_org_flag(sample):
 
 # AMRFinderPlus database: base directory may contain version subdirs created by
 # `amrfinder_update`; pick the latest. Override with BACMAP_AMRFINDER_DB.
+from bacmap.core.pipeline.resources import resolve_amrfinder_db
+
 _AMRFINDER_DB_BASE = Path(
     os.environ.get("BACMAP_AMRFINDER_DB", str(PROJECT_ROOT / "data/db/amrfinderplus"))
 )
-_AMRFINDER_DB_VERSIONS = (
-    sorted(p for p in _AMRFINDER_DB_BASE.iterdir() if p.is_dir())
-    if _AMRFINDER_DB_BASE.exists()
-    else []
-)
-AMRFINDER_DB = (
-    str(_AMRFINDER_DB_VERSIONS[-1]) if _AMRFINDER_DB_VERSIONS else str(_AMRFINDER_DB_BASE)
-)
+AMRFINDER_DB = str(resolve_amrfinder_db(_AMRFINDER_DB_BASE) or _AMRFINDER_DB_BASE)
 AMRFINDER_MINCOV = config["tools"]["amrfinderplus"]["min_coverage"]
 
 
 rule typing_mlst:
     input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
+        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta",
+        species = str(WORKDIR) + "/{sample}/species/species_id.json",
     output:
         result = str(WORKDIR) + "/{sample}/typing/mlst.json"
     params:
@@ -68,6 +64,7 @@ rule typing_mlst:
         python = sys.executable,
         scheme = lambda wc: _mlst_scheme(wc.sample),
     threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.result:q}) && "
         "{params.python:q} {params.py_script:q} --mode mlst "
@@ -76,7 +73,8 @@ rule typing_mlst:
 
 rule typing_tgmlst:
     input:
-        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
+        contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta",
+        species = str(WORKDIR) + "/{sample}/species/species_id.json",
     output:
         result = str(WORKDIR) + "/{sample}/typing/tgmlst.json"
     params:
@@ -84,11 +82,12 @@ rule typing_tgmlst:
         python = sys.executable,
         enabled = lambda wc: _tgmlst_enabled(wc.sample)
     threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.result:q}) && "
         "{params.python:q} {params.py_script:q} --mode tgmlst "
         "--output {output.result:q} --sample {wildcards.sample:q} "
-        "--enabled {params.enabled} --threads {threads} "
+        "--enabled {params.enabled:q} --threads {threads} "
         "--contigs {input.contigs:q}"
 
 # 毒力/耐药/质粒筛查已迁移到 rules/panel_screens.smk（v1.10.72）：
@@ -111,6 +110,7 @@ rule amr_amrfinderplus:
         mincov = AMRFINDER_MINCOV,
         org_flag = lambda wc: _amr_org_flag(wc.sample),
     threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "set -euo pipefail; "
         "if [ ! -e {params.db:q} ]; then "
@@ -119,5 +119,5 @@ rule amr_amrfinderplus:
         "exit 2; fi; "
         "mkdir -p $(dirname {output.result:q}) && "
         "amrfinder -n {input.contigs:q} -d {params.db:q} {params.org_flag} "
-        "--coverage_min {params.mincov} --threads {threads} "
+        "--coverage_min {params.mincov:q} --threads {threads} "
         "-o {output.result:q}"

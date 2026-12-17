@@ -1,8 +1,8 @@
 """工具契约（冻结设计 §4.1/§4.7，ADR-04）。
 
-ToolSpec 是 MCP server 与内置智能体共用的唯一事实来源。
-迁移期：legacy handler（dict→JSON str）经适配器转为 ToolResult；
-后续逐个改写为类型化输入（input_model + typed_handler）。
+ToolSpec 是 MCP server 与内置智能体共用的唯一事实来源。注册表中的每个工具
+声明 pydantic ``input_model`` 与返回 ``ToolResult`` 的 ``typed_handler``；
+JSON Schema 由模型生成。legacy JSON 适配器仅保留给旧测试/调用方兼容。
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Literal, NewType
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 TaskId = NewType("TaskId", str)
 
@@ -47,18 +47,39 @@ class EvidenceRef(BaseModel):
 
 class ToolResult(BaseModel):
     ok: bool
-    data: dict[str, Any] = {}
+    data: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
-    evidence: list[EvidenceRef] = []
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+
+    def wire_payload(self) -> dict[str, Any]:
+        """Legacy-compatible JSON payload for MCP/chat wire output.
+
+        Existing clients expect the handler's original object (``data``),
+        with errors rendered as ``{"error": ...}``; the typed envelope remains
+        available to in-process callers via :attr:`ok`/``error``/``evidence``.
+        """
+        if self.data:
+            return dict(self.data)
+        if not self.ok:
+            return {"error": self.error or "tool_error"}
+        return {}
 
 
 class ToolContext(BaseModel):
+    """Invocation context shared by MCP, chat and task-internal tool calls.
+
+    ``task_id``/``workspace`` are empty for synchronous read/compute calls;
+    task-driven callers populate them when a tool needs task scope.
+    """
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    task_id: TaskId
-    role: str
+    task_id: TaskId = TaskId("")
+    role: str = ""
     run_id: str | None = None
-    workspace: Path
+    workspace: Path | None = None
+    actor: str = ""
+    profile: str = ""
 
 
 LegacyHandler = Callable[..., str]
@@ -79,8 +100,39 @@ class ToolSpec(BaseModel):
     input_model: type[BaseModel] | None = None
     typed_handler: Callable[[BaseModel, ToolContext], ToolResult] | None = None
 
+    def input_json_schema(self) -> dict[str, Any]:
+        """JSON Schema derived from the typed input model (ADR-04)."""
+        if self.input_model is None:
+            raise ValueError(f"{self.name}: input_model is not declared")
+        schema = self.input_model.model_json_schema()
+        schema.setdefault("type", "object")
+        return schema
+
+    def call(
+        self,
+        args: BaseModel | dict[str, Any] | None = None,
+        ctx: ToolContext | None = None,
+    ) -> ToolResult:
+        """Invoke the typed handler, validating input through the pydantic model."""
+        context = ctx or ToolContext()
+        if self.input_model is not None and self.typed_handler is not None:
+            model = (
+                args
+                if isinstance(args, self.input_model)
+                else self.input_model.model_validate(args or {})
+            )
+            return self.typed_handler(model, context)
+        if self.legacy_handler is not None:
+            payload = (
+                args.model_dump(exclude_none=True)
+                if isinstance(args, BaseModel)
+                else dict(args or {})
+            )
+            return parse_legacy_json(self.legacy_handler(payload), self.name)
+        return ToolResult(ok=False, error=f"{self.name}: no handler declared")
+
     def call_legacy(self, args: dict[str, Any], **kwargs: Any) -> ToolResult:
-        """迁移期适配：legacy handler 返回 JSON str → ToolResult 信封。"""
+        """Deprecated compatibility adapter for legacy dict→JSON handlers."""
         if self.legacy_handler is None:
             return ToolResult(ok=False, error=f"{self.name}: no legacy handler")
         raw = self.legacy_handler(args, **kwargs)

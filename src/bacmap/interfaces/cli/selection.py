@@ -42,6 +42,7 @@ from bacmap.core.tool_selection_validate import (
     gmlst_catalog_hash,
     validate_selection,
 )
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.tools.tool_catalog import (
     fetch_gmlst_schemes,
     fetch_gspec_catalog,
@@ -52,7 +53,7 @@ _TOOL_CHOICES = ("gspec", "gmlst", "all")
 
 
 def _emit_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
 def _console() -> Any:
@@ -62,9 +63,9 @@ def _console() -> Any:
 
 
 def _safe(value: Any) -> str:
-    from rich.markup import escape
+    from bacmap.interfaces.cli.terminal import escape_rich
 
-    return escape(str(value))
+    return escape_rich(value)
 
 
 def _warn_legacy(legacy: bool) -> None:
@@ -348,7 +349,9 @@ def run_selection_show(args: Any) -> None:
                     "gmlst="
                     + _safe(",".join(row["gmlst"]["effective"]["modes"]) or "-")
                 )
-            console.print(f"  {row['code']}: {' '.join(parts) or '(unchanged)'}")
+            console.print(
+                f"  {_safe(row['code'])}: {' '.join(parts) or '(unchanged)'}"
+            )
         if diff["samples"]:
             samples = _safe(json.dumps(diff["samples"], ensure_ascii=False))
             console.print(f"  samples(gspec): {samples}")
@@ -634,15 +637,19 @@ def _preview_or_write(
             )
         else:
             _print_report(report)
-            print(selection_to_yaml(selection))
+            safe_print(selection_to_yaml(selection))
         return
 
     if not args.yes:
         from rich.prompt import Confirm
 
+        from bacmap.interfaces.cli.terminal import safe_console_print
+
         _print_report(report)
-        _console().print(selection_to_yaml(selection))
-        if not Confirm.ask(f"写入 {target}？", default=False, console=_console()):
+        safe_console_print(_console(), selection_to_yaml(selection))
+        if not Confirm.ask(
+            f"写入 {_safe(target)}？", default=False, console=_console()
+        ):
             _console().print("已取消。")
             return
 

@@ -2,9 +2,11 @@
 
 这是"LLM 只能组织语言、不能产生数字"的机器强制点。做法是保守的启发式：
 
-- 先从文本中屏蔽时间戳、内容哈希、十六进制 id（它们不是数据数字）；
+- 先从文本中屏蔽完整 ISO 时间戳/日期、内容哈希（必须含字母）、明确的
+  章节编号标题前缀，以及带括号数字的合法基因/标识符（如 ``aac(6')-Ib-cr``）；
 - 抽取其余数字 token；
-- 每个 token 必须等于某个槽位值（按数值比较）或模板声明的结构常量；
+- 每个 token 必须等于某个槽位值（包括嵌套诊断/列表中的数字 token）或模板
+  声明的结构常量；
 - 否则视为"凭空数字"，报告拒绝生成。
 
 已知局限（有意接受）：与常量数值相同的伪造数字（例如恰好写成 1）无法被
@@ -13,17 +15,34 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable
 
-# ISO 时间戳、sha256/长十六进制 id、Markdown 标题前缀（仅结构章节号，不整行丢弃）
+# Markdown 标题前缀：仅屏蔽明确的章节编号（H2–H6 的数字章节号，或带“第…章/
+# 节”的明确中文编号），不吞掉 `# 5 samples` 这种标题正文数字。
 _HEADING_PREFIX = re.compile(
-    r"(?m)^[ \t]{0,3}#{1,6}[ \t]+"
-    r"(?:第[ \t]*\d+(?:\.\d+)*[章节][ \t]*"
-    r"|\d+(?:\.\d+)*[.)、:：]?[ \t]+)?"
+    r"(?m)^[ \t]{0,3}(?:"
+    r"#{1,6}[ \t]+第[ \t]*\d+(?:\.\d+)*[章节][ \t]*"
+    r"|#{2,6}[ \t]+\d+(?:\.\d+)*[.)、:：]?[ \t]+"
+    r")"
 )
-_ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+\-Z]+")
-_HEX = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+# 完整 ISO 时间戳（T 或空格 + HH:MM[:SS[.fff]][Z|±HH:MM]）与纯日期。
+# 均带数字边界，避免 `2026-12-16 999` 吞掉后面的数据数字。
+_ISO_TIMESTAMP = re.compile(
+    r"(?<!\d)\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?!\d)"
+)
+_ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+# 十六进制哈希/长 id：必须包含字母，避免把 16 位以上纯十进制数据当哈希吞掉。
+_HEX = re.compile(
+    r"(?<![0-9A-Za-z])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
+)
+# 带括号数字的基因/分子标识符（例如 aac(6')-Ib-cr 中的 6 不是数据数字）。
+_IDENTIFIER_WITH_PARENS = re.compile(
+    r"(?<![A-Za-z0-9_.])[A-Za-z][A-Za-z0-9_'.-]*"
+    r"\([0-9A-Za-z'\-]+\)[A-Za-z0-9_'.-]*(?![A-Za-z0-9_.])"
+)
 # 支持带符号、科学计数法、前导小数点；符号前不能紧邻单词/小数点，
 # 因此范围写法 `1.20-8.00` 的连字符不会被误当成负号，但 `-0.45` 会被完整抽取。
 _NUM = re.compile(
@@ -40,30 +59,56 @@ _MISSING = {"无法估计", "—"}
 
 
 def mask_non_data(text: str) -> str:
-    return _HEX.sub(" ", _ISO.sub(" ", _HEADING_PREFIX.sub(" ", text)))
+    masked = _ISO_TIMESTAMP.sub(" ", text)
+    masked = _ISO_DATE.sub(" ", masked)
+    masked = _IDENTIFIER_WITH_PARENS.sub(" ", masked)
+    masked = _HEX.sub(" ", masked)
+    return _HEADING_PREFIX.sub(" ", masked)
 
 
 def numeric_tokens(text: str) -> list[str]:
-    """抽取数据数字 token（已屏蔽时间戳/哈希）。"""
+    """抽取数据数字 token（已屏蔽时间戳/日期/哈希/标识符/章节号）。"""
     return [m.group(0) for m in _NUM.finditer(mask_non_data(text))]
 
 
-def _as_floats(values: Iterable[object]) -> set[float]:
-    out: set[float] = set()
+def _collect_floats(values: Iterable[object], out: set[float]) -> None:
     for value in values:
         if isinstance(value, bool):
             continue
         if isinstance(value, (int, float)):
-            out.add(float(value))
+            number = float(value)
+            if math.isfinite(number):
+                out.add(number)
             continue
         if isinstance(value, str):
             if value in _MISSING:
                 continue
-            text_value = value[1:] if value[:1] in {"<", ">"} else value
-            try:
-                out.add(float(text_value))
-            except ValueError:
+            stripped = value.strip()
+            if not stripped:
                 continue
+            candidate = stripped[1:] if stripped[:1] in {"<", ">"} else stripped
+            try:
+                out.add(float(candidate))
+                continue
+            except ValueError:
+                pass
+            # 嵌套诊断/说明字符串中的数字若是槽位值的一部分，也可回溯。
+            for token in numeric_tokens(value):
+                try:
+                    out.add(float(token))
+                except ValueError:  # pragma: no cover - regex guarantees parseable
+                    continue
+            continue
+        if isinstance(value, dict):
+            _collect_floats(value.values(), out)
+            continue
+        if isinstance(value, (list, tuple, set, frozenset)):
+            _collect_floats(value, out)
+
+
+def _as_floats(values: Iterable[object]) -> set[float]:
+    out: set[float] = set()
+    _collect_floats(values, out)
     return out
 
 

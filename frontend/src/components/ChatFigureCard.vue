@@ -5,22 +5,24 @@ import { appUrl, shortId } from '../lib/format'
 import { useChat } from '../composables/useChat'
 import type { ChatFigureCard } from '../types'
 
-const props = defineProps<{ card: ChatFigureCard }>()
+const props = defineProps<{ card: ChatFigureCard; sessionId?: string }>()
 const chat = useChat()
 const broken = ref(false)
 
-const sessionId = computed(() => chat.activeSessionId.value ?? '')
+// 卡片绑定所属消息的会话 ID（回退当前活动会话），避免切换会话后旧消息插图指向新会话。
+const sessionId = computed(() => props.sessionId || chat.activeSessionId.value || '')
 const base = computed(() => {
   const sid = encodeURIComponent(sessionId.value)
   const fig = encodeURIComponent(props.card.figure_id)
+  if (!sid) return ''
   if (props.card.storage === 'chat' || !props.card.run_id) {
     return appUrl(`/api/v1/chat/sessions/${sid}/artifacts/${fig}`)
   }
   const run = encodeURIComponent(props.card.run_id)
   return appUrl(`/api/v1/chat/sessions/${sid}/figures/${run}/${fig}`)
 })
-const png = computed(() => `${base.value}/png`)
-const pdf = computed(() => `${base.value}/pdf`)
+const png = computed(() => (base.value ? `${base.value}/png` : ''))
+const pdf = computed(() => (base.value ? `${base.value}/pdf` : ''))
 const panelCount = computed(() => props.card.panels?.length ?? 0)
 </script>
 
@@ -35,7 +37,8 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
       <span v-else-if="props.card.lint_ok === false" class="figcard__bad">lint issues</span>
     </header>
 
-    <a :href="png" target="_blank" rel="noopener" class="figcard__canvas">
+    <p v-if="!base" class="figcard__fallback">缺少会话标识，无法加载图。</p>
+    <a v-else :href="png" target="_blank" rel="noopener" class="figcard__canvas">
       <img v-if="!broken" :src="png" alt="gaxis figure" loading="lazy" @error="broken = true" />
       <span v-else class="figcard__fallback">图已生成，但预览不可用；请用 PNG/PDF 打开。</span>
     </a>
@@ -51,7 +54,7 @@ const panelCount = computed(() => props.card.panels?.length ?? 0)
       </span>
     </div>
 
-    <footer class="figcard__actions">
+    <footer v-if="base" class="figcard__actions">
       <a class="btn btn--ghost btn--sm" :href="png" target="_blank" rel="noopener">
         <Icon name="download" :size="12" /> PNG
       </a>

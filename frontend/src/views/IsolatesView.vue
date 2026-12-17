@@ -11,8 +11,10 @@ import { useTableSort } from '../composables/useTableSort'
 import { useAuth } from '../composables/useAuth'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { displaySpecies } from '../lib/format'
-import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { waitForTask } from '../lib/tasks'
 import type { IsolateRow } from '../types'
+import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
 const route = useRoute()
@@ -27,17 +29,45 @@ type SortKey =
   | 'n_libraries'
   | 'n_results'
   | 'last_analysis'
-const { sort, order, changeSort } = useTableSort<SortKey>(
+const SORT_KEYS: SortKey[] = [
+  'isolate_id',
+  'specimen_id',
+  'species',
+  'st',
+  'serotype',
+  'n_libraries',
+  'n_results',
+  'last_analysis',
+]
+function parseSortKey(value: unknown): SortKey | null {
+  const raw = firstQuery(value)
+  return (SORT_KEYS as string[]).includes(raw) ? (raw as SortKey) : null
+}
+function parseOrder(value: unknown): 'asc' | 'desc' | null {
+  const raw = firstQuery(value)
+  return raw === 'asc' || raw === 'desc' ? raw : null
+}
+function normalizeLimit(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 50
+}
+const { sort, order, changeSort: applySort } = useTableSort<SortKey>(
   'bacmap-isolates-sort',
   'isolate_id',
 )
+const routeSort = parseSortKey(route.query.sort)
+if (routeSort) sort.value = routeSort
+const routeOrder = parseOrder(route.query.order)
+if (routeOrder) order.value = routeOrder
+else if (routeSort) order.value = 'asc'
+const requestGuard = useLatestRequest()
 const rows = ref<IsolateRow[]>([])
 const loading = ref(true)
 const error = ref('')
-const query = ref('')
-const offset = ref(0)
-const limit = ref(50)
+const query = ref(firstQuery(route.query.q))
+const offset = ref(intQuery(route.query.offset, 0, 0))
+const limit = ref(normalizeLimit(intQuery(route.query.limit, 50, 1)))
 const total = ref(0)
+let applyingRoute = false
 const newIsolate = ref({
   isolate_id: '',
   specimen_id: '',
@@ -46,6 +76,7 @@ const newIsolate = ref({
 })
 const creating = ref(false)
 const createMessage = ref('')
+const pendingTaskId = ref('')
 const createOpen = ref(false)
 
 async function toggleCreate() {
@@ -63,47 +94,128 @@ function goRow(event: Event, path: string) {
   void router.push(path)
 }
 
+interface IsolatesQueryState {
+  query: string
+  offset: number
+  limit: number
+  sort: SortKey
+  order: 'asc' | 'desc'
+}
+
+function buildQueryFromState(): Record<string, string> {
+  const next: Record<string, string> = { sort: sort.value, order: order.value }
+  if (query.value.trim()) next.q = query.value.trim()
+  if (offset.value > 0) next.offset = String(offset.value)
+  if (limit.value !== 50) next.limit = String(limit.value)
+  return next
+}
+
+function stateFromRoute(): IsolatesQueryState {
+  return {
+    query: firstQuery(route.query.q),
+    offset: intQuery(route.query.offset, 0, 0),
+    limit: normalizeLimit(intQuery(route.query.limit, 50, 1)),
+    sort: parseSortKey(route.query.sort) ?? 'isolate_id',
+    order: parseOrder(route.query.order) ?? 'asc',
+  }
+}
+
+function writeRoute() {
+  const next = buildQueryFromState()
+  const current: Record<string, string> = {}
+  for (const key of Object.keys(next)) {
+    const value = firstQuery(route.query[key], '')
+    if (value !== '') current[key] = value
+  }
+  if (sameStringRecord(next, current)) return
+  void router.replace({ query: next })
+}
+
+function stateMatchesRoute(): boolean {
+  const current = stateFromRoute()
+  return (
+    current.query === query.value &&
+    current.offset === offset.value &&
+    current.limit === limit.value &&
+    current.sort === sort.value &&
+    current.order === order.value
+  )
+}
+
+function applyRoute() {
+  const current = stateFromRoute()
+  applyingRoute = true
+  query.value = current.query
+  offset.value = current.offset
+  limit.value = current.limit
+  sort.value = current.sort
+  order.value = current.order
+  applyingRoute = false
+}
+
 async function load() {
+  const params = {
+    offset: offset.value,
+    limit: limit.value,
+    query: query.value.trim(),
+    sort: sort.value,
+    order: order.value,
+    species: species.value,
+  }
+  const token = requestGuard.next()
   loading.value = true
   error.value = ''
   try {
     const page = await api.isolatesPage(
-      offset.value,
-      limit.value,
-      query.value.trim(),
-      sort.value,
-      order.value,
-      species.value,
+      params.offset,
+      params.limit,
+      params.query,
+      params.sort,
+      params.order,
+      params.species,
     )
+    if (!requestGuard.isCurrent(token)) return
     rows.value = page.items
     total.value = page.total
+    if (params.offset >= page.total && page.total > 0) {
+      offset.value = Math.max(0, Math.floor((page.total - 1) / params.limit) * params.limit)
+      writeRoute()
+      await load()
+      return
+    }
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载菌株失败'
   } finally {
-    loading.value = false
+    if (requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
-watch([sort, order], () => {
-  offset.value = 0
-  void load()
-})
+watch(
+  query,
+  () => {
+    if (applyingRoute) return
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      offset.value = 0
+      writeRoute()
+      void load()
+    }, 250)
+  },
+  { flush: 'sync' },
+)
 
-watch(query, () => {
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => {
-    offset.value = 0
+watch(
+  [species, () => route.query],
+  ([nextSpecies], [previousSpecies]) => {
+    const speciesChanged = nextSpecies !== previousSpecies
+    if (!speciesChanged && stateMatchesRoute()) return
+    applyRoute()
+    if (speciesChanged) setCrumbs()
     void load()
-  }, 250)
-})
-
-// 同一路由切换物种时组件复用：重置分页并刷新。
-watch(species, () => {
-  offset.value = 0
-  query.value = ''
-  setCrumbs()
-  void load()
-})
+  },
+)
 
 function setCrumbs() {
   breadcrumbs.set([
@@ -114,12 +226,21 @@ function setCrumbs() {
 
 function changePage(value: number) {
   offset.value = value
+  writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
-  limit.value = value
+  limit.value = normalizeLimit(value)
   offset.value = 0
+  writeRoute()
+  void load()
+}
+
+function changeSort(key: SortKey) {
+  applySort(key)
+  offset.value = 0
+  writeRoute()
   void load()
 }
 
@@ -135,7 +256,7 @@ const canEdit = computed(() => canWrite.value || canPropose.value)
 
 async function createIsolate() {
   const isolateId = newIsolate.value.isolate_id.trim()
-  if (!isolateId) return
+  if (!isolateId || creating.value || pendingTaskId.value) return
   creating.value = true
   createMessage.value = ''
   error.value = ''
@@ -149,8 +270,15 @@ async function createIsolate() {
     }
     if (canWrite.value) {
       const result = await api.createIsolate(payload)
-      requireSucceeded(await waitForTask(result.task_id))
+      const waited = await waitForTask(result.task_id)
+      if (waited.outcome === 'pending') {
+        pendingTaskId.value = waited.taskId
+        createMessage.value = waited.reason
+        return
+      }
+      if (waited.outcome !== 'succeeded') throw new Error(waited.reason)
       createMessage.value = `菌株 ${isolateId} 已创建`
+      pendingTaskId.value = ''
     } else if (canPropose.value) {
       await api.proposeWetlab({ kind: 'isolate_create', ...payload })
       createMessage.value = `已提交新建菌株提案：${isolateId}，等待审核`
@@ -208,6 +336,7 @@ function formatDate(value?: string): string {
 
 onMounted(() => {
   setCrumbs()
+  writeRoute()
   void load()
 })
 onBeforeUnmount(() => {
@@ -298,12 +427,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="form__actions">
-          <button class="btn btn--primary" type="submit" :disabled="creating || !newIsolate.isolate_id.trim()">
+          <button class="btn btn--primary" type="submit" :disabled="creating || !!pendingTaskId || !newIsolate.isolate_id.trim()">
             <span v-if="creating" class="spinner" />
             <Icon v-else name="plus" />
             {{ canWrite ? '创建菌株' : '提交新建提案' }}
           </button>
-          <span v-if="createMessage" class="card__hint">{{ createMessage }}</span>
+          <span v-if="createMessage" class="card__hint">
+            {{ createMessage }}
+            <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
+              查看任务
+            </RouterLink>
+          </span>
         </div>
       </form>
     </section>

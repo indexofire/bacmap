@@ -3,7 +3,8 @@
 边界：
 
 - AI 只看到**字段目录**（字段名、操作符、类型）与研究者自己写的查询语句，
-  不读取任何菌株/样本数据；载荷默认 D1。
+  不读取任何菌株/样本数据；自由文本按保守分级规则提升数据级别（含患者
+  标识/序列/样本 ID 时不再声称 D1），由网关按端点位置策略拦截或放行。
 - 输出必须通过 ``research.hotspots.validate_dsl`` 的白名单校验；AI 不能生成
   SQL、表名或任意代码。
 - 校验失败/端点不可用时由调用方回退到结构化编辑器，不阻塞研究流程。
@@ -16,7 +17,10 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from bacmap.agent.llm.gateway import StructuredGateway
+from bacmap.agent.llm.gateway import (
+    StructuredGateway,
+    classify_text_data_class,
+)
 from bacmap.research.hotspots import (
     QueryValidationError,
     field_catalog,
@@ -76,11 +80,12 @@ def translate_query(
     text = question.strip()
     if not text:
         raise QueryValidationError("question is required")
+    effective_class = max(data_class, classify_text_data_class(text), DataClass.D1)
     result = gateway.structured(
         "hotspot_query",
         _prompt(text),
         HotspotQueryProposal,
-        data_class=data_class,
+        data_class=effective_class,
     )
     if not isinstance(result, HotspotQueryProposal):
         result = HotspotQueryProposal.model_validate(result)

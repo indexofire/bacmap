@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
 import LongId from '../components/LongId.vue'
+import RunPicker from '../components/RunPicker.vue'
 import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
 import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
@@ -25,14 +27,12 @@ const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
 
 const run = ref<RunRow | null>(null)
-const otherRuns = ref<RunRow[]>([])
-const otherRunsLoading = ref(false)
-const otherRunsError = ref('')
 const compareWith = ref('')
 const compare = ref<Record<string, unknown> | null>(null)
 const loading = ref(true)
 const comparing = ref(false)
 const purging = ref(false)
+const confirmPurgeOpen = ref(false)
 const purgeNotice = ref('')
 const error = ref('')
 const compareError = ref('')
@@ -134,31 +134,13 @@ const sections = computed(() => {
     .map((key) => ({ key, label: sectionLabels[key] ?? key, value: current[key] }))
 })
 
-function compareOption(other: RunRow): string {
-  const task = other.task_id ? `任务 ${shortId(other.task_id)}` : '无任务'
-  const strains = other.strain_ids.length ? other.strain_ids.join(', ') : '无样本'
-  return `${shortId(other.run_id, 16)} · ${task} · ${strains}`
-}
 
-async function loadOtherRuns() {
-  otherRunsLoading.value = true
-  otherRunsError.value = ''
-  try {
-    const items = await api.listRuns(100)
-    otherRuns.value = items.filter((item) => item.run_id !== id)
-  } catch (err) {
-    otherRunsError.value = err instanceof Error ? err.message : '加载其它运行记录失败'
-  } finally {
-    otherRunsLoading.value = false
-  }
-}
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
     run.value = await api.getRun(id)
-    void loadOtherRuns()
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载运行记录失败'
   } finally {
@@ -180,13 +162,14 @@ async function compareRuns() {
   }
 }
 
-async function purgeArtifacts() {
-  const ok = window.confirm(
-    '清理该运行的物理产物？\n\n会删除结果目录中的 assembly/annotation/报告等文件，'
-      + '运行记录、run_manifest 哈希与 GOM 分析对象保留。\n'
-      + '若它仍是某些样本的最新结果，服务端会拒绝。',
-  )
-  if (!ok) return
+function purgeArtifacts() {
+  if (purging.value) return
+  confirmPurgeOpen.value = true
+}
+
+async function confirmPurgeRun() {
+  confirmPurgeOpen.value = false
+  if (purging.value) return
   purging.value = true
   error.value = ''
   purgeNotice.value = ''
@@ -466,24 +449,10 @@ onMounted(async () => {
             </p>
             <form class="form" @submit.prevent="compareRuns">
               <div class="field">
-                <label class="field__label" for="other-run">另一个运行</label>
-                <select
-                  id="other-run"
-                  v-model="compareWith"
-                  class="select"
-                  :disabled="comparing || otherRunsLoading || otherRuns.length === 0"
-                >
-                  <option value="">选择运行记录</option>
-                  <option v-for="other in otherRuns" :key="other.run_id" :value="other.run_id">
-                    {{ compareOption(other) }}
-                  </option>
-                </select>
+                <label class="field__label">另一个运行</label>
+                <RunPicker v-model="compareWith" :exclude-run-id="id" />
+                <p class="field__hint">可按 run ID、样本编号搜索全部运行记录，或分页加载更早记录。</p>
               </div>
-              <p v-if="otherRunsLoading" class="card__hint">正在加载其它运行记录…</p>
-              <div v-else-if="otherRunsError" class="form-error" role="alert">{{ otherRunsError }}</div>
-              <p v-else-if="otherRuns.length === 0" class="card__hint">
-                没有可比较的其它运行记录。
-              </p>
               <div v-if="compareError" class="form-error" role="alert">{{ compareError }}</div>
               <div class="form__actions">
                 <button
@@ -504,6 +473,16 @@ onMounted(async () => {
         </div>
       </div>
     </template>
+    <ConfirmDialog
+      :open="confirmPurgeOpen"
+      title="清理该运行的物理产物？"
+      message="会删除结果目录中的 assembly/annotation/报告等文件；运行记录、run_manifest 哈希与 GOM 分析对象保留。若它仍是某些样本的最新结果，服务端会拒绝。"
+      confirm-label="清理产物"
+      danger
+      :busy="purging"
+      @confirm="confirmPurgeRun"
+      @cancel="confirmPurgeOpen = false"
+    />
   </div>
 </template>
 

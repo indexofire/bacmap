@@ -44,11 +44,16 @@ def test_profile_rejects_non_rectangular(tmp_path: Path):
 
 def test_profile_dates(alignment: Path, tmp_path: Path):
     dates = tmp_path / "dates.tsv"
-    dates.write_text("t1\t2020-01-01\nt2\t2021-01-01\n", encoding="utf-8")
+    dates.write_text(
+        "t1\t2020-01-01\nt2\t2021-01-01\nt3\t2020-06-01\nt4\t2020-12-01\n",
+        encoding="utf-8",
+    )
     profile = phylo.profile_alignment(alignment, dates=dates)
     assert profile.has_dates
     assert profile.date_min == "2020-01-01"
     assert profile.date_max == "2021-01-01"
+    assert profile.dates["t2"] == "2021-01-01"
+    assert len(profile.dates_sha256) == 64
 
 
 def test_recommend_ml_plan(alignment: Path):
@@ -86,7 +91,8 @@ def test_iqtree_command(alignment: Path):
     plan = phylo.recommend_plan(profile, "ml").model_copy(update={"outgroup": "t1"})
     cmd = phylo.render_iqtree_command(plan, alignment, "run")
     assert cmd[0] == "iqtree2"
-    assert "-m" in cmd and "MFP" in cmd
+    model = cmd[cmd.index("-m") + 1]
+    assert model.startswith("MFP") and "+G" in model
     assert "-o" in cmd and "t1" in cmd
 
 

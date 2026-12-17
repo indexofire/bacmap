@@ -6,8 +6,10 @@ The `bacmap` executable has two kinds of top-level entries:
   `bacmap start mcp|web|tui|console`; each interface keeps its own flags;
 - **`stop` / `restart`** — lifecycle of the background Web daemon (`bacmap start web -D`);
 - **commands** that perform one operation and exit: `overview`, `task`, `plan`, `record`, `run`,
-  `gom`, `isolate`, `sample`, `search`, `user`, `selection`, `doctor`, `backup`, `restore`, `results`,
-  `events`.
+  `gom`, `config`, `imports`, `isolate`, `specimen`, `sample`, `search`, `user`, `personal`,
+  `selection`, `research`, `agent`, `stats`, `detect`, `species`, `reference`, `database`,
+  `doctor`, `backup`, `restore`, `results`, `events`, `ops`, `completion`,
+  `update`.
 
 `--version` prints the program version.
 
@@ -62,6 +64,8 @@ bacmap start mcp [--home H] [--read-only] [--profile {cloud,local-trusted}]
 ```
 
 - stdio is the default; HTTP is Streamable HTTP and requires a bearer token.
+- HTTP binds loopback (`127.0.0.1`, `::1`, `localhost`) or a unix socket (`--uds`); any
+  non-loopback `--host` is refused at startup (ADR-12).
 - `--read-only` removes task/plan write tools.
 - `local-trusted` requires `[mcp] allow_local_trusted = true`.
 

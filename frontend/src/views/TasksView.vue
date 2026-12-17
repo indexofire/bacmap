@@ -10,19 +10,17 @@ import SortableTh from '../components/SortableTh.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { sortRows } from '../lib/sortRows'
+import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
 import type { TaskRow, TaskState } from '../types'
 import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
 
 const route = useRoute()
 const router = useRouter()
+const requestGuard = useLatestRequest()
 
-const tasks = ref<TaskRow[]>([])
-const loading = ref(true)
-const refreshing = ref(false)
-const error = ref('')
-const drawerOpen = ref(false)
 const STATE_VALUES: Array<'all' | TaskState> = [
   'all',
   'running',
@@ -32,13 +30,50 @@ const STATE_VALUES: Array<'all' | TaskState> = [
   'cancelled',
 ]
 function stateFromQuery(value: unknown): 'all' | TaskState {
-  const raw = String(value ?? '')
+  const raw = firstQuery(value)
   return (STATE_VALUES as string[]).includes(raw) ? (raw as 'all' | TaskState) : 'all'
 }
+const RANGE_VALUES = ['all', '24h', '7d', '30d'] as const
+type RangeKey = (typeof RANGE_VALUES)[number]
+function rangeFromQuery(value: unknown): RangeKey {
+  const raw = firstQuery(value)
+  return (RANGE_VALUES as readonly string[]).includes(raw) ? (raw as RangeKey) : 'all'
+}
+function normalizeLimit(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 25
+}
+
+type SortKey =
+  | 'task_id'
+  | 'task_type'
+  | 'state'
+  | 'current_step'
+  | 'submitted_by'
+  | 'created_at'
+  | 'updated_at'
+const SORT_KEYS: SortKey[] = [
+  'task_id',
+  'task_type',
+  'state',
+  'current_step',
+  'submitted_by',
+  'created_at',
+  'updated_at',
+]
+function parseSortKey(value: unknown): SortKey | null {
+  const raw = firstQuery(value)
+  return (SORT_KEYS as string[]).includes(raw) ? (raw as SortKey) : null
+}
+function parseOrder(value: unknown): 'asc' | 'desc' | null {
+  const raw = firstQuery(value)
+  return raw === 'asc' || raw === 'desc' ? raw : null
+}
+
+const drawerOpen = ref(false)
 const stateFilter = ref<'all' | TaskState>(stateFromQuery(route.query.state))
-const typeFilter = ref('all')
-const query = ref('')
-const range = ref<'all' | '24h' | '7d' | '30d'>('all')
+const typeFilter = ref(firstQuery(route.query.type) || 'all')
+const query = ref(firstQuery(route.query.q))
+const range = ref<RangeKey>(rangeFromQuery(route.query.range))
 const filtersOpen = ref(false)
 const activeFilterCount = computed(
   () =>
@@ -46,7 +81,7 @@ const activeFilterCount = computed(
     (range.value !== 'all' ? 1 : 0) +
     (typeFilter.value !== 'all' ? 1 : 0),
 )
-const rangeChips: Array<{ value: 'all' | '24h' | '7d' | '30d'; label: string }> = [
+const rangeChips: Array<{ value: RangeKey; label: string }> = [
   { value: 'all', label: '全部时间' },
   { value: '24h', label: '24 小时' },
   { value: '7d', label: '7 天' },
@@ -57,8 +92,29 @@ const RANGE_MS: Record<'24h' | '7d' | '30d', number> = {
   '7d': 7 * 24 * 3600_000,
   '30d': 30 * 24 * 3600_000,
 }
-const offset = ref(0)
-const limit = ref(25)
+const { sort, order, changeSort: applySort } = useTableSort<SortKey>(
+  'bacmap-tasks-sort',
+  'created_at',
+  'desc',
+)
+const routeSort = parseSortKey(route.query.sort)
+if (routeSort) sort.value = routeSort
+const routeOrder = parseOrder(route.query.order)
+if (routeOrder) order.value = routeOrder
+else if (routeSort) order.value = 'asc'
+const offset = ref(intQuery(route.query.offset, 0, 0))
+const limit = ref(normalizeLimit(intQuery(route.query.limit, 25, 1)))
+
+const serverTasks = ref<TaskRow[]>([])
+const serverTotal = ref(0)
+const allTasks = ref<TaskRow[]>([])
+const allTasksLoaded = ref(false)
+const loading = ref(true)
+const refreshing = ref(false)
+const error = ref('')
+const scanProgress = ref('')
+let applyingRoute = false
+let queryTimer: ReturnType<typeof setTimeout> | undefined
 
 /** 未结束（运行/排队/待审批）：显示进度与已运行时长。 */
 function isActive(task: TaskRow): boolean {
@@ -74,13 +130,24 @@ const stateChips: Array<{ value: 'all' | TaskState; label: string }> = [
   { value: 'cancelled', label: '已取消' },
 ]
 
-const types = computed(() => Array.from(new Set(tasks.value.map((t) => t.task_type))).sort())
+/**
+ * 后端 `/tasks` 仅支持 offset/limit/total 与 task_type；状态/关键词/时间范围
+ * 以及非默认排序必须扫描全部任务页后在本地过滤排序，避免只筛最近一页。
+ */
+const needsFullScan = computed(
+  () =>
+    stateFilter.value !== 'all' ||
+    query.value.trim() !== '' ||
+    range.value !== 'all' ||
+    sort.value !== 'created_at' ||
+    order.value !== 'desc',
+)
 
-const filtered = computed(() => {
+const orderedAll = computed(() => {
   const q = query.value.trim().toLowerCase()
   const since =
     range.value === 'all' ? 0 : Date.now() - RANGE_MS[range.value as '24h' | '7d' | '30d']
-  return tasks.value.filter((task) => {
+  const filtered = allTasks.value.filter((task) => {
     if (stateFilter.value !== 'all' && task.state !== stateFilter.value) return false
     if (typeFilter.value !== 'all' && task.task_type !== typeFilter.value) return false
     if (since) {
@@ -96,66 +163,258 @@ const filtered = computed(() => {
       (task.message ?? '').toLowerCase().includes(q)
     )
   })
+  return sortRows(filtered, sort.value, order.value, 'task_id')
 })
 
-type SortKey =
-  | 'task_id'
-  | 'task_type'
-  | 'state'
-  | 'current_step'
-  | 'submitted_by'
-  | 'created_at'
-  | 'updated_at'
-const { sort, order, changeSort } = useTableSort<SortKey>(
-  'bacmap-tasks-sort',
-  'created_at',
-  'desc',
+const viewLoading = computed(
+  () => loading.value || (needsFullScan.value && !allTasksLoaded.value),
 )
-
-const ordered = computed(() =>
-  sortRows(filtered.value, sort.value, order.value, 'task_id'),
+const filteredCount = computed(() =>
+  needsFullScan.value ? orderedAll.value.length : serverTotal.value,
 )
-
-const paged = computed(() => ordered.value.slice(offset.value, offset.value + limit.value))
-
-watch([stateFilter, typeFilter, query, range], () => {
-  offset.value = 0
+const pageRows = computed(() =>
+  needsFullScan.value
+    ? orderedAll.value.slice(offset.value, offset.value + limit.value)
+    : serverTasks.value,
+)
+const isEmptyDataset = computed(() => {
+  if (needsFullScan.value) return allTasksLoaded.value && allTasks.value.length === 0
+  return typeFilter.value === 'all' && serverTotal.value === 0
+})
+const countHint = computed(() => {
+  if (scanProgress.value) return scanProgress.value
+  if (needsFullScan.value) {
+    return `筛选 ${filteredCount.value} / 全部 ${allTasks.value.length} 条`
+  }
+  return `${serverTotal.value} 条`
+})
+const types = computed(() => {
+  const source = needsFullScan.value ? allTasks.value : serverTasks.value
+  const set = new Set(source.map((task) => task.task_type))
+  if (typeFilter.value !== 'all') set.add(typeFilter.value)
+  return Array.from(set).sort()
 })
 
-watch([sort, order], () => {
-  offset.value = 0
-})
+interface TasksQueryState {
+  state: 'all' | TaskState
+  type: string
+  query: string
+  range: RangeKey
+  offset: number
+  limit: number
+  sort: SortKey
+  order: 'asc' | 'desc'
+}
 
-// 仪表盘 KPI 卡片跳转带 ?state=…；地址栏变化时同步筛选（可前进/后退）。
-watch(
-  () => route.query.state,
-  (value) => {
-    stateFilter.value = stateFromQuery(value)
-  },
-)
+function buildQueryFromState(): Record<string, string> {
+  const next: Record<string, string> = { sort: sort.value, order: order.value }
+  if (stateFilter.value !== 'all') next.state = stateFilter.value
+  if (typeFilter.value !== 'all') next.type = typeFilter.value
+  if (query.value.trim()) next.q = query.value.trim()
+  if (range.value !== 'all') next.range = range.value
+  if (offset.value > 0) next.offset = String(offset.value)
+  if (limit.value !== 25) next.limit = String(limit.value)
+  return next
+}
+
+function stateFromRoute(): TasksQueryState {
+  return {
+    state: stateFromQuery(route.query.state),
+    type: firstQuery(route.query.type) || 'all',
+    query: firstQuery(route.query.q),
+    range: rangeFromQuery(route.query.range),
+    offset: intQuery(route.query.offset, 0, 0),
+    limit: normalizeLimit(intQuery(route.query.limit, 25, 1)),
+    sort: parseSortKey(route.query.sort) ?? 'created_at',
+    order: parseOrder(route.query.order) ?? 'desc',
+  }
+}
+
+function stateMatchesRoute(): boolean {
+  const current = stateFromRoute()
+  return (
+    current.state === stateFilter.value &&
+    current.type === typeFilter.value &&
+    current.query === query.value &&
+    current.range === range.value &&
+    current.offset === offset.value &&
+    current.limit === limit.value &&
+    current.sort === sort.value &&
+    current.order === order.value
+  )
+}
+
+function applyRoute() {
+  const current = stateFromRoute()
+  applyingRoute = true
+  stateFilter.value = current.state
+  typeFilter.value = current.type
+  query.value = current.query
+  range.value = current.range
+  offset.value = current.offset
+  limit.value = current.limit
+  sort.value = current.sort
+  order.value = current.order
+  applyingRoute = false
+}
+
+function writeRoute() {
+  const next = buildQueryFromState()
+  const current: Record<string, string> = {}
+  for (const key of Object.keys(next)) {
+    const value = firstQuery(route.query[key], '')
+    if (value !== '') current[key] = value
+  }
+  if (sameStringRecord(next, current)) return
+  void router.replace({ query: next })
+}
 
 function changePage(value: number) {
   offset.value = value
+  writeRoute()
+  void load()
 }
 
 function changeLimit(value: number) {
-  limit.value = value
+  limit.value = normalizeLimit(value)
   offset.value = 0
+  writeRoute()
+  void load()
 }
 
-async function load(initial = false) {
-  if (initial) loading.value = true
+function changeSort(key: SortKey) {
+  applySort(key)
+  offset.value = 0
+  writeRoute()
+  void load()
+}
+
+async function fetchAllTaskPages(token: number): Promise<TaskRow[]> {
+  const out: TaskRow[] = []
+  let nextOffset = 0
+  for (let pageIndex = 0; pageIndex < 10000; pageIndex += 1) {
+    const page = await api.taskPage(nextOffset, 500, '', 'created_at', 'desc')
+    if (!requestGuard.isCurrent(token)) return []
+    out.push(...page.items)
+    nextOffset += page.items.length
+    scanProgress.value = `正在读取全部任务… ${Math.min(nextOffset, page.total)}/${page.total}`
+    if (page.items.length === 0 || nextOffset >= page.total) break
+  }
+  return out
+}
+
+function clampFullScanOffset() {
+  if (!needsFullScan.value) return false
+  const count = orderedAll.value.length
+  if (count > 0 && offset.value >= count) {
+    offset.value = Math.max(0, Math.floor((count - 1) / limit.value) * limit.value)
+    return true
+  }
+  if (count === 0 && offset.value !== 0) {
+    offset.value = 0
+    return true
+  }
+  return false
+}
+
+async function load(initial = false, force = false) {
+  if (needsFullScan.value && allTasksLoaded.value && !force) {
+    error.value = ''
+    scanProgress.value = ''
+    if (clampFullScanOffset()) writeRoute()
+    loading.value = false
+    refreshing.value = false
+    return
+  }
+  const token = requestGuard.next()
+  if (initial || (needsFullScan.value && !allTasksLoaded.value)) loading.value = true
   else refreshing.value = true
   error.value = ''
   try {
-    tasks.value = await api.listTasks(200)
+    if (needsFullScan.value) {
+      if (!allTasksLoaded.value || force) {
+        const rows = await fetchAllTaskPages(token)
+        if (!requestGuard.isCurrent(token)) return
+        allTasks.value = rows
+        allTasksLoaded.value = true
+      }
+      if (clampFullScanOffset()) writeRoute()
+    } else {
+      if (force) allTasksLoaded.value = false
+      const params = {
+        offset: offset.value,
+        limit: limit.value,
+        taskType: typeFilter.value === 'all' ? '' : typeFilter.value,
+        sort: sort.value,
+        order: order.value,
+      }
+      const page = await api.taskPage(
+        params.offset,
+        params.limit,
+        params.taskType,
+        params.sort,
+        params.order,
+      )
+      if (!requestGuard.isCurrent(token)) return
+      serverTasks.value = page.items
+      serverTotal.value = page.total
+      if (params.offset >= page.total && page.total > 0) {
+        offset.value = Math.max(0, Math.floor((page.total - 1) / params.limit) * params.limit)
+        writeRoute()
+        await load(false, force)
+        return
+      }
+    }
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载任务失败'
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (requestGuard.isCurrent(token)) {
+      loading.value = false
+      refreshing.value = false
+      scanProgress.value = ''
+    }
   }
 }
+
+function scheduleQueryLoad() {
+  if (queryTimer) clearTimeout(queryTimer)
+  queryTimer = setTimeout(() => {
+    queryTimer = undefined
+    offset.value = 0
+    writeRoute()
+    void load()
+  }, 250)
+}
+
+watch(
+  query,
+  () => {
+    if (applyingRoute) return
+    scheduleQueryLoad()
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  [stateFilter, typeFilter, range],
+  () => {
+    if (applyingRoute) return
+    offset.value = 0
+    writeRoute()
+    void load()
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => route.query,
+  () => {
+    if (stateMatchesRoute()) return
+    applyRoute()
+    void load(true)
+  },
+)
 
 function goRow(event: Event, path: string) {
   const target = event.target
@@ -185,7 +444,8 @@ watch(
 )
 
 onMounted(() => {
-  void load(true)
+  writeRoute()
+  void load(true, true)
   if (route.query.new) openDrawer()
 })
 </script>
@@ -198,7 +458,7 @@ onMounted(() => {
         <p class="pagehead__sub">提交分析任务、跟踪运行状态，并在审批门完成签名。</p>
       </div>
       <div class="pagehead__actions">
-        <button class="btn btn--ghost" type="button" :disabled="refreshing" @click="load()">
+        <button class="btn btn--ghost" type="button" :disabled="refreshing" @click="load(false, true)">
           <span v-if="refreshing" class="spinner" />
           <Icon v-else name="refresh-cw" />
           刷新
@@ -261,14 +521,14 @@ onMounted(() => {
           </select>
         </div>
         <span class="filter-spacer" />
-        <span class="card__hint">{{ filtered.length }} / {{ tasks.length }} 条</span>
+        <span class="card__hint">{{ countHint }}</span>
       </div>
 
-      <div v-if="loading" class="card__body">
+      <div v-if="viewLoading" class="card__body">
         <div class="skeleton" style="height: 220px" />
       </div>
 
-      <div v-else-if="filtered.length" class="table-wrap">
+      <div v-else-if="pageRows.length" class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -282,7 +542,7 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr
-              v-for="task in paged"
+              v-for="task in pageRows"
               :key="task.task_id"
               class="row-click"
               tabindex="0"
@@ -349,7 +609,7 @@ onMounted(() => {
       </div>
 
       <EmptyState
-        v-else-if="tasks.length === 0"
+        v-else-if="isEmptyDataset"
         title="还没有任务"
         hint="提交第一个分析任务；任务会经过运行、审批门与证据归档。下一步：点右上「提交任务」。"
         icon="tasks"
@@ -369,7 +629,7 @@ onMounted(() => {
       <Pager
         :offset="offset"
         :limit="limit"
-        :total="filtered.length"
+        :total="filteredCount"
         :disabled="loading"
         @update:offset="changePage"
         @update:limit="changeLimit"

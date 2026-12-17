@@ -14,7 +14,7 @@ import os
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from bacmap.tasks import notifications
@@ -55,37 +55,56 @@ class TaskNotifier(threading.Thread):
         db = self.home / "tasks.sqlite"
         if not db.is_file():
             return
-        with closing(sqlite3.connect(db, timeout=30)) as conn:
-            conn.row_factory = sqlite3.Row
-            for row in self._running():
-                try:
-                    progress = compute_progress(conn, row)
-                    raw_pct = progress.get("progress_pct")
-                    pct = int(raw_pct) if isinstance(raw_pct, (int, float)) else 0
-                    stage = str(progress.get("stage") or "")
-                    last_pct, last_stage = self._last.get(
-                        str(row["task_id"]), (-1, "")
-                    )
-                    if stage == last_stage and pct - last_pct < 5:
-                        continue
-                    self._last[str(row["task_id"])] = (pct, stage)
-                    notifications.append(
-                        self.home,
-                        str(row["task_id"]),
-                        "progress",
-                        state=str(row["state"]),
-                        step=stage,
-                        progress_pct=pct,
-                        payload={
-                            "estimated": bool(progress.get("estimated")),
-                            "eta_seconds": progress.get("eta_seconds"),
-                            "elapsed_seconds": progress.get("elapsed_seconds"),
-                        },
-                    )
-                except sqlite3.Error:
-                    logger.warning(
-                        "progress tick failed for %s", row["task_id"], exc_info=True
-                    )
+        for candidate in self._running():
+            task_id = str(candidate["task_id"])
+            try:
+                # 事务内复核任务仍为非终态再写 progress 通知：若任务在读取与
+                # 追加之间终态化，SQLite 写锁串行化保证不会在 finished 之后
+                # 追加一条 state='running' 的迟到 progress。
+                with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT task_id, task_type, state, current_step, created_at,"
+                            " updated_at FROM tasks"
+                            " WHERE task_id = ? AND state IN ('running','awaiting_approval')",
+                            (task_id,),
+                        ).fetchone()
+                        if row is None:
+                            conn.execute("ROLLBACK")
+                            continue
+                        progress = compute_progress(conn, row)
+                        raw_pct = progress.get("progress_pct")
+                        pct = int(raw_pct) if isinstance(raw_pct, (int, float)) else 0
+                        stage = str(progress.get("stage") or "")
+                        last_pct, last_stage = self._last.get(task_id, (-1, ""))
+                        if stage == last_stage and pct - last_pct < 5:
+                            conn.execute("ROLLBACK")
+                            continue
+                        notifications.append_on(
+                            conn,
+                            task_id,
+                            "progress",
+                            state=str(row["state"]),
+                            step=stage,
+                            progress_pct=pct,
+                            payload={
+                                "estimated": bool(progress.get("estimated")),
+                                "eta_seconds": progress.get("eta_seconds"),
+                                "elapsed_seconds": progress.get("elapsed_seconds"),
+                            },
+                        )
+                        conn.execute("COMMIT")
+                        self._last[task_id] = (pct, stage)
+                    except BaseException:
+                        with suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                        raise
+            except sqlite3.Error:
+                logger.warning(
+                    "progress tick failed for %s", task_id, exc_info=True
+                )
 
     def run(self) -> None:
         next_progress = 0.0

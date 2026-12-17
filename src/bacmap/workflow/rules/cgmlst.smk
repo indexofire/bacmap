@@ -1,3 +1,4 @@
+import json
 import sys
 
 # cgMLST per-sample typing (EnteroBase schemes via gmlst)
@@ -66,7 +67,11 @@ rule typing_cgmlst_batch:
         contigs=lambda wc: [
             str(WORKDIR) + f"/{_s}/assembly/{_s}.fasta"
             for _s in _CGMLST_SCHEME_SAMPLES.get(wc.scheme, [])
-        ]
+        ],
+        species=lambda wc: [
+            str(WORKDIR) + f"/{_s}/species/species_id.json"
+            for _s in _CGMLST_SCHEME_SAMPLES.get(wc.scheme, [])
+        ],
     output:
         combined=str(WORKDIR) + "/cgmlst/.batch/{scheme}/cgmlst_combined.json",
     params:
@@ -84,7 +89,7 @@ rule typing_cgmlst_batch:
         "{params.python:q} {params.py_script:q} --mode cgmlst_batch "
         "--output {output.combined:q} --scheme {wildcards.scheme:q} "
         "--samples {params.sample_list:q} --max-workers {threads} "
-        "--candidate-cap {params.candidate_cap} {input.contigs:q}"
+        "--candidate-cap {params.candidate_cap:q} {input.contigs:q}"
 
 
 def _cgmlst_combined_input(wc):
@@ -107,12 +112,17 @@ rule typing_cgmlst:
         str(WORKDIR) + "/{sample}/typing/cgmlst.json"
     wildcard_constraints:
         sample="[^/]+"
+    resources: mem_mb=_mem_mb("default_mb")
     run:
         import json as _json
         import os as _os
+        from pathlib import Path
 
         _scheme = _CGMLST_SAMPLE_SCHEME.get(str(wildcards.sample), "")
         _os.makedirs(_os.path.dirname(str(output)), exist_ok=True)
+        _out_path = Path(str(output))
+        if _out_path.exists():
+            _out_path.unlink()
 
         def _stub(status: str, scheme: str, stage: str = "", error: str = "") -> dict:
             row = {
@@ -130,35 +140,58 @@ rule typing_cgmlst:
         if not _scheme:
             payload = _stub("NO_SCHEME", "-")
         else:
-            combined: dict = {}
-            parse_error = ""
             try:
-                combined = _json.loads(open(str(input[0]), encoding="utf-8").read())
+                combined = _json.loads(Path(str(input[0])).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
-                parse_error = f"{type(exc).__name__}: {exc}"
+                raise RuntimeError(
+                    f"typing_cgmlst: cannot read combined cgMLST JSON "
+                    f"{input[0]} for sample {wildcards.sample}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            if not isinstance(combined, dict):
+                raise RuntimeError(
+                    f"typing_cgmlst: combined cgMLST JSON for {wildcards.sample} "
+                    "is not an object"
+                )
+            if combined.get("schema_version") != "gmlst-typing-v1":
+                raise RuntimeError(
+                    "typing_cgmlst: unexpected cgMLST schema_version "
+                    f"{combined.get('schema_version')!r} in {input[0]}"
+                )
+            _data = combined.get("data")
+            if not isinstance(_data, list):
+                raise RuntimeError(
+                    f"typing_cgmlst: combined cgMLST JSON has no data list: {input[0]}"
+                )
             _rows = [
                 _row
-                for _row in (combined.get("data") or [])
+                for _row in _data
                 if isinstance(_row, dict)
                 and str(_row.get("sample_id")) == str(wildcards.sample)
             ]
-            payload = (
-                {
-                    "schema_version": combined.get(
-                        "schema_version", "gmlst-typing-v1"
-                    ),
-                    "data": _rows,
-                }
-                if _rows
-                else _stub(
-                    "FAILED",
-                    _scheme,
-                    stage="typing",
-                    error=parse_error or f"no result row for sample in {input[0]}",
+            if len(_rows) != 1:
+                raise RuntimeError(
+                    f"typing_cgmlst: expected exactly one result row for sample "
+                    f"{wildcards.sample} in {input[0]}, got {len(_rows)}"
                 )
-            )
-        with open(str(output), "w", encoding="utf-8") as _fh:
-            _json.dump(payload, _fh, ensure_ascii=False)
+            _row = _rows[0]
+            _status = str(_row.get("status") or "").upper()
+            if _status in {"FAILED", "ERROR"} or str(_row.get("error") or "").strip():
+                raise RuntimeError(
+                    f"typing_cgmlst: sample {wildcards.sample} failed "
+                    f"(stage={_row.get('stage', 'typing')}, "
+                    f"returncode={_row.get('returncode')}, "
+                    f"error={_row.get('error') or _status})"
+                )
+            payload = {
+                "schema_version": combined["schema_version"],
+                "data": [_row],
+            }
+        _tmp_out = _out_path.with_name(_out_path.name + ".tmp")
+        _tmp_out.write_text(
+            _json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        _os.replace(_tmp_out, str(_out_path))
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -181,33 +214,68 @@ _CGMLST_SPECIES_GROUPS = _TABLES.cgmlst_species_groups
 # analysis — mirrors the snp.smk:32-39 _GROUP_SAMPLES guard (single-sample
 # groups are silently skipped).
 def _group_effective_scheme(samples: list[str]) -> str:
-    """All samples in a cohort must use the same cgMLST/wgMLST scheme."""
+    """All effective cgMLST/wgMLST samples in a cohort share one scheme.
+
+    Samples whose effective ``plan.modes`` do not include cgmlst/wgmlst are
+    excluded first (per-sample ``_cgmlst_scheme`` is the single source of
+    truth); no-mode/no-scheme samples must not activate a mixed cohort or be
+    injected into profiles as NO_SCHEME stubs.
+    """
     schemes: set[str] = set()
     for _sample in samples:
-        _plan = TOOL_SELECTION.effective_gmlst(
-            resolve_species(SAMPLES_DF.loc[_sample, "species"]), sample=_sample
-        )
-        schemes.add(
-            _plan.schemes.get("cgmlst") or _plan.schemes.get("wgmlst") or ""
-        )
+        _scheme = _CGMLST_SAMPLE_SCHEME.get(_sample) or _cgmlst_scheme(_sample)
+        if _scheme:
+            schemes.add(_scheme)
     return schemes.pop() if len(schemes) == 1 else ""
 
 
+_RUN_CGMLST_COHORT = bool(
+    config.get("cgmlst", {}).get("run_cgmlst_cohort", False)
+)
 _CGMLST_GROUP_SAMPLES: dict[str, list[str]] = {}
 _CGMLST_GROUP_SCHEMES: dict[str, str] = {}
 for _grp, _info in _CGMLST_SPECIES_GROUPS.items():
-    _samps = [
+    _members = [
         s
         for s in SAMPLES
         if resolve_species(SAMPLES_DF.loc[s, "species"]) in _info["species"]
     ]
+    _samps: list[str] = []
+    _excluded: list[str] = []
+    for _sample in _members:
+        if _CGMLST_SAMPLE_SCHEME.get(_sample, ""):
+            _samps.append(_sample)
+        else:
+            _excluded.append(_sample)
+    if _excluded:
+        print(
+            "WARNING: cgMLST cohort group "
+            f"{_grp!r} excluding sample(s) without an enabled cgMLST/wgMLST "
+            "mode/scheme: " + ", ".join(_excluded),
+            file=sys.stderr,
+        )
     if len(_samps) < 2:
         continue
-    _scheme = _group_effective_scheme(_samps)
-    if not _scheme:
-        # Mixed schemes or no scheme selected: skip the cohort rather than
-        # joining incompatible allele columns.
+    _schemes = {
+        _CGMLST_SAMPLE_SCHEME.get(_sample, "") for _sample in _samps
+    }
+    if len(_schemes) != 1:
+        detail = ", ".join(
+            f"{s}={_CGMLST_SAMPLE_SCHEME.get(s, '')}" for s in _samps
+        )
+        if _RUN_CGMLST_COHORT:
+            raise ValueError(
+                f"cgMLST cohort group {_grp!r} mixes schemes across samples: "
+                + detail
+                + "; select one cgMLST/wgMLST scheme per group or split samples"
+            )
+        print(
+            f"WARNING: cgMLST cohort group {_grp!r} mixes schemes "
+            f"({detail}); cohort skipped",
+            file=sys.stderr,
+        )
         continue
+    _scheme = next(iter(_schemes))
     _CGMLST_GROUP_SAMPLES[_grp] = _samps
     _CGMLST_GROUP_SCHEMES[_grp] = _scheme
 
@@ -215,9 +283,6 @@ for _grp, _info in _CGMLST_SPECIES_GROUPS.items():
 # _CGMLST_ACTIVE_GROUPS is empty, so cohort targets are absent from rule all;
 # the rules below remain defined for explicit target requests. When the flag
 # is on, active groups feed rule all (see Snakefile).
-_RUN_CGMLST_COHORT = bool(
-    config.get("cgmlst", {}).get("run_cgmlst_cohort", False)
-)
 _CGMLST_ACTIVE_GROUPS = (
     list(_CGMLST_GROUP_SAMPLES.keys()) if _RUN_CGMLST_COHORT else []
 )
@@ -243,7 +308,9 @@ rule cgmlst_cohort_profiles:
     params:
         samples=lambda wc: _CGMLST_GROUP_SAMPLES.get(wc.group, []),
         scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
-        group="{group}"
+        group="{group}",
+        allow_degraded=bool(_CGMLST_CFG.get("allow_degraded_cohort", False)),
+    resources: mem_mb=_mem_mb("default_mb")
     run:
         import json as _json
         import sys as _sys
@@ -255,7 +322,9 @@ rule cgmlst_cohort_profiles:
             (str(_sample), _Path(str(_path)))
             for _sample, _path in zip(_samples, input, strict=True)
         ]
-        _tsv, _meta = build_cgmlst_profiles(_entries)
+        _tsv, _meta = build_cgmlst_profiles(
+            _entries, allow_degraded=bool(params.allow_degraded)
+        )
         _out_profiles = _Path(str(output.profiles))
         _out_profiles.parent.mkdir(parents=True, exist_ok=True)
         _out_profiles.write_text(_tsv, encoding="utf-8")
@@ -283,6 +352,7 @@ rule cgmlst_distance_matrix:
         profiles=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.tsv"
     output:
         matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json"
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.matrix:q}) && "
         "gmlst visual matrix --input {input.profiles:q} "
@@ -306,6 +376,7 @@ rule cgmlst_mst:
             / "workflows/bacmap/scripts/mst_to_newick.py"
         ),
         python=sys.executable
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.tree:q}) && "
         "gmlst visual mst --input {input.profiles:q} "
@@ -329,6 +400,7 @@ rule cgmlst_summary:
         meta=str(WORKDIR) + "/cgmlst/{group}/cgmlst_profiles.meta.json",
     output:
         summary=str(WORKDIR) + "/cgmlst/{group}/cgmlst_summary.json"
+    resources: mem_mb=_mem_mb("default_mb")
     params:
         script=str(
             PROJECT_ROOT
@@ -338,12 +410,15 @@ rule cgmlst_summary:
         group="{group}",
         organism=lambda wc: _CGMLST_SPECIES_GROUPS[wc.group]["organism"],
         scheme=lambda wc: _CGMLST_GROUP_SCHEMES[wc.group],
-        config_file=str(
-            PROJECT_ROOT / "workflows/bacmap/config/config.yaml"
-        )
+        thresholds_json=json.dumps(
+            _CGMLST_CFG.get("thresholds", {}) or {},
+            ensure_ascii=False,
+            sort_keys=True,
+        ),
     shell:
         "{params.python:q} {params.script:q} "
         "{input.tree:q} {input.matrix:q} {input.profiles:q} "
         "{output.summary:q} --group {params.group:q} "
         "--organism {params.organism:q} --scheme {params.scheme:q} "
-        "--config-file {params.config_file:q} --profiles-meta {input.meta:q}"
+        "--thresholds-json {params.thresholds_json:q} "
+        "--profiles-meta {input.meta:q}"

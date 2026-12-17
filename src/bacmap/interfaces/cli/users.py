@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.store.users import Role, UserService
 
@@ -48,15 +49,15 @@ def run_list(args: argparse.Namespace) -> None:
     with _service(args.home) as users:
         items = [_payload(u) for u in users.list_users()]
     if args.json:
-        print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
         return
     if not items:
-        print(T("no users; create one with: bacmap user create --role admin",
+        safe_print(T("no users; create one with: bacmap user create --role admin",
                 "暂无用户；请用 bacmap user create --role admin 创建首个管理员"))
         return
     for item in items:
         status = "disabled" if item["disabled"] else "active"
-        print(f"{item['username']:<24} {item['role']:<8} {status:<8} {item['display_name']}")
+        safe_print(f"{item['username']:<24} {item['role']:<8} {status:<8} {item['display_name']}")
 
 
 def run_create(args: argparse.Namespace) -> None:
@@ -71,9 +72,9 @@ def run_create(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        print(json.dumps(_payload(user), ensure_ascii=False, indent=2))
+        safe_print(json.dumps(_payload(user), ensure_ascii=False, indent=2))
         return
-    print(T(f"created {user.username} ({user.role.value})",
+    safe_print(T(f"created {user.username} ({user.role.value})",
             f"已创建 {user.username}（{user.role.value}）"))
 
 
@@ -87,7 +88,7 @@ def run_set_role(args: argparse.Namespace) -> None:
             user = users.set_role(target.user_id, args.role)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-    print(T(f"{user.username} is now {user.role.value}",
+    safe_print(T(f"{user.username} is now {user.role.value}",
             f"{user.username} 的角色已改为 {user.role.value}"))
 
 
@@ -102,7 +103,7 @@ def run_disable(args: argparse.Namespace) -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
     state = T("enabled", "已启用") if not user.disabled else T("disabled", "已停用")
-    print(f"{user.username}: {state}")
+    safe_print(f"{user.username}: {state}")
 
 
 def run_passwd(args: argparse.Namespace) -> None:
@@ -115,7 +116,7 @@ def run_passwd(args: argparse.Namespace) -> None:
             users.set_password(target.user_id, _password(args))
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-    print(T(f"password updated for {args.username}", f"已更新 {args.username} 的密码"))
+    safe_print(T(f"password updated for {args.username}", f"已更新 {args.username} 的密码"))
 
 
 def run_token(args: argparse.Namespace) -> None:
@@ -130,24 +131,24 @@ def run_token(args: argparse.Namespace) -> None:
                 expires_days=int(getattr(args, "expires_days", 0) or 0),
             )
             if args.json:
-                print(json.dumps({"username": target.username, "token": token},
+                safe_print(json.dumps({"username": target.username, "token": token},
                                  ensure_ascii=False, indent=2))
             else:
-                print(token)
-                print(T("store it now; it is not shown again",
+                safe_print(token)
+                safe_print(T("store it now; it is not shown again",
                         "请立即保存；此令牌不会再次显示"), flush=True)
         elif args.token_command == "list":  # noqa: S105
             items = users.list_api_tokens(target.user_id)
             if args.json:
-                print(json.dumps(items, ensure_ascii=False, indent=2))
+                safe_print(json.dumps(items, ensure_ascii=False, indent=2))
             else:
                 for item in items:
                     state = "revoked" if item["revoked"] else "active"
-                    print(f"{item['id']}  {state:<8} {item['name']}")
+                    safe_print(f"{item['id']}  {state:<8} {item['name']}")
         elif args.token_command == "revoke":  # noqa: S105
             if not users.revoke_api_token(target.user_id, args.token_id):
                 raise SystemExit(T("token not found", "令牌不存在"))
-            print(T("token revoked", "令牌已吊销"))
+            safe_print(T("token revoked", "令牌已吊销"))
 
 
 def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:

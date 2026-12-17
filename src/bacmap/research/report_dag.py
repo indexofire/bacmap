@@ -10,14 +10,23 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bacmap.research.models import StatResult
+
+if TYPE_CHECKING:
+    from bacmap.research.dag import ResearchDag
+    from bacmap.research.dagstore import DagStore
 from bacmap.research.render import (
+    MISSING_EN,
+    MISSING_ZH,
     build_stat_slots,
     format_p_value,
     format_stat_value,
+    interpret_stat,
+    verdict_en,
     verdict_zh,
 )
 
@@ -26,11 +35,11 @@ FIGURE_EXPORT_NAME = "figure.svg"
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
-    return format_stat_value(value, digits=digits, missing="无法估计")
+    return format_stat_value(value, digits=digits, missing=MISSING_ZH)
 
 
 def _fmt_p(value: float | None) -> str:
-    return format_p_value(value, missing="无法估计")
+    return format_p_value(value, missing=MISSING_ZH)
 
 
 def _verdict(stat: StatResult) -> str:
@@ -45,6 +54,7 @@ def build_slots(
     stat: StatResult,
     generated_at: str,
     data_class: int = 2,
+    missing: str = MISSING_ZH,
 ) -> dict[str, Any]:
     return build_stat_slots(
         run_id=run_id,
@@ -53,6 +63,7 @@ def build_slots(
         stat=stat,
         generated_at=generated_at,
         data_class=data_class,
+        missing=missing,
     )
 
 
@@ -185,13 +196,7 @@ AMR 基因筛查结果，表型来自本地药敏记录。仅纳入基因与表�
 
 
 def _verdict_en(stat: StatResult) -> str:
-    if stat.odds_ratio is None or stat.p_value is None:
-        return "the data were insufficient to estimate an association"
-    if stat.p_value < 0.05:
-        if stat.odds_ratio > 1:
-            return "carriage was significantly associated with resistance"
-        return "carriage was significantly associated with susceptibility"
-    return "no statistically significant association was observed"
+    return verdict_en(stat)
 
 
 def render_imrad_manuscript(
@@ -215,9 +220,51 @@ def render_imrad_manuscript(
         stat=stat,
         generated_at=stamp,
         data_class=data_class,
+        missing=MISSING_EN,
     )
-    verdict_en = _verdict_en(stat)
-    p_is_sig = stat.p_value is not None and stat.p_value < 0.05
+    reading = interpret_stat(stat)
+    verdict = verdict_en(stat)
+    if not reading.estimable:
+        discussion_en = (
+            f"In this batch, the data were insufficient to estimate an association between"
+            f" {gene} carriage and {drug} resistance at α=0.05; neither a direction of"
+            f" effect nor statistical significance can be claimed."
+        )
+        conclusion_en = (
+            "These data were insufficient to estimate the local gene–phenotype relationship"
+            " and do not provide a baseline for genomic resistance prediction."
+        )
+    elif reading.significant and reading.direction == "resistance":
+        discussion_en = (
+            f"In this batch, {gene} carriage was statistically significantly associated with"
+            f" {drug} resistance at α=0.05 (OR > 1), consistent with higher odds of resistance"
+            f" among carriers."
+        )
+        conclusion_en = (
+            "These data quantify a statistically significant positive local gene–phenotype"
+            " association and provide a candidate baseline for genomic resistance prediction"
+            " that requires external validation."
+        )
+    elif reading.significant and reading.direction == "susceptibility":
+        discussion_en = (
+            f"In this batch, {gene} carriage was statistically significantly associated with"
+            f" {drug} susceptibility at α=0.05 (OR < 1), indicating lower odds of resistance"
+            f" among carriers; this direction does not support {gene} as a resistance marker."
+        )
+        conclusion_en = (
+            "These data quantify a statistically significant inverse local gene–phenotype"
+            " association (carriage with susceptibility) and do not support using this gene"
+            " alone as a resistance prediction marker."
+        )
+    else:
+        discussion_en = (
+            f"In this batch, no statistically significant association between {gene} carriage"
+            f" and {drug} resistance was observed at α=0.05."
+        )
+        conclusion_en = (
+            "These data did not show a statistically significant local gene–phenotype"
+            " association and do not establish a baseline for genomic resistance prediction."
+        )
     manuscript_title = title or (
         f"Association between {gene} carriage and {drug} resistance "
         f"in a routine surveillance batch"
@@ -249,10 +296,9 @@ ratio (OR) with a Woolf 95% confidence interval (CI) and tested the association 
 
 **Results.** {s["gene"]} was detected in {s["gene_pos"]} isolates; {s["resistant"]} isolates
 were resistant to {s["drug"]}. The OR was {s["or"]} (95% CI {s["ci_low"]}–{s["ci_high"]},
-p={s["p"]}). {verdict_en.capitalize()}.
+p={s["p"]}). {verdict.capitalize()}.
 
-**Conclusions.** These data quantify the local gene–phenotype relationship and provide a
-baseline for genomic resistance prediction in this surveillance system.
+**Conclusions.** {conclusion_en}
 
 ## Introduction
 
@@ -291,14 +337,12 @@ to {s["drug"]}. The cross-tabulation is shown in Table 1.
 | Total | {s["resistant"]} | {s["susceptible"]} | {s["n"]} |
 {figure_md}
 The estimated OR was {s["or"]} (95% CI {s["ci_low"]}–{s["ci_high"]}, p={s["p"]}).
-{verdict_en.capitalize()}.
+{verdict.capitalize()}.
 
 ## Discussion
 
-In this batch, {s["gene"]} carriage {"was" if p_is_sig else "was not"}
-statistically associated with {s["drug"]} resistance at α=0.05. The point estimate should be
-interpreted alongside its confidence interval, which reflects the limited sample size and
-the zero-cell correction where applicable.
+{discussion_en} The point estimate should be interpreted alongside its confidence interval,
+which reflects the limited sample size and the zero-cell correction where applicable.
 
 ## Limitations
 
@@ -335,8 +379,225 @@ All inputs are local (data class D{s["data_class"]}). Statistical results are st
         },
         {
             "claim_type": "association",
-            "wording": verdict_en,
+            "wording": verdict,
             "evidence": list(evidence),
         },
     ]
     return {"markdown": markdown, "slots": s, "claims": claims}
+
+
+def _node_outputs(row: dict[str, Any]) -> dict[str, str]:
+    raw = json.loads(str(row.get("outputs_json") or "{}"))
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _select_text_node(
+    *,
+    task_id: str,
+    node_id: str | None,
+    dag: ResearchDag | None,
+    succeeded: dict[str, dict[str, Any]],
+    text_by_node: dict[str, str],
+) -> str:
+    if node_id is not None:
+        if node_id not in text_by_node:
+            raise ValueError(
+                f"node {node_id!r} has no successful Text artifact for task {task_id}"
+            )
+        return node_id
+    if dag is not None:
+        dag_ids = [node.id for node in dag.nodes]
+        order = {nid: idx for idx, nid in enumerate(dag_ids)}
+        referenced: set[str] = set()
+        for node in dag.nodes:
+            for input_ref in node.inputs.values():
+                src, _, _port = input_ref.partition(".")
+                if src:
+                    referenced.add(src)
+        terminals = [nid for nid in dag_ids if nid not in referenced]
+        candidates = sorted(
+            (nid for nid in terminals if nid in text_by_node),
+            key=order.__getitem__,
+        )
+    else:
+        candidates = [nid for nid in succeeded if nid in text_by_node]
+    if not candidates:
+        raise ValueError(f"no terminal Text artifact for task {task_id}")
+    if len(candidates) > 1:
+        raise ValueError(
+            "multiple terminal Text artifacts for task"
+            f" {task_id}: {', '.join(candidates)}; pass node_id explicitly"
+        )
+    return candidates[0]
+
+
+def _figure_input_edge(
+    store: DagStore,
+    task_id: str,
+    dag: ResearchDag | None,
+    selected_node: str,
+) -> tuple[str, str]:
+    if dag is None:
+        return "", ""
+    dag_node = next((item for item in dag.nodes if item.id == selected_node), None)
+    if dag_node is None:
+        return "", ""
+    figure_ref = dag_node.inputs.get("figure")
+    if not figure_ref:
+        return "", ""
+    src_id, _, src_port = figure_ref.partition(".")
+    src_outputs = store.node_outputs(task_id, src_id)
+    artifact_id = src_outputs.get(src_port, "")
+    if not artifact_id:
+        raise ValueError(
+            f"node {selected_node!r} figure input {figure_ref!r} has no artifact"
+        )
+    return src_id, artifact_id
+
+
+def _evidence_ids(text_payload: dict[str, Any]) -> list[str]:
+    evidence: list[str] = []
+    for claim in list(text_payload.get("claims") or []):
+        if isinstance(claim, dict):
+            evidence.extend(str(item) for item in (claim.get("evidence") or []))
+    return evidence
+
+
+def _resolve_figure_artifact(
+    *,
+    artifacts: dict[str, dict[str, Any]],
+    evidence: list[str],
+    figure_from_edge: str,
+    text_artifact_id: str,
+) -> str:
+    if figure_from_edge:
+        if not evidence or figure_from_edge not in evidence:
+            raise ValueError(
+                f"figure artifact {figure_from_edge} is not bound by the Text claims evidence"
+            )
+        return figure_from_edge
+    linked = [
+        artifact_id
+        for artifact_id in dict.fromkeys(evidence)
+        if artifact_id in artifacts
+        and str(artifacts[artifact_id].get("type")) == "Figure"
+    ]
+    if len(linked) > 1:
+        raise ValueError(
+            f"Text artifact {text_artifact_id} references multiple Figure artifacts:"
+            f" {', '.join(linked)}"
+        )
+    return linked[0] if linked else ""
+
+
+def _verified_svg_payload(
+    store: DagStore,
+    *,
+    artifacts: dict[str, dict[str, Any]],
+    figure_artifact_id: str,
+    task_id: str,
+    text_payload: dict[str, Any],
+) -> dict[str, Any]:
+    if not figure_artifact_id:
+        markdown = str(text_payload.get("markdown") or "")
+        if f"]({FIGURE_EXPORT_NAME})" in markdown:
+            raise ValueError(
+                "report links figure.svg but no Figure artifact is bound to the Text claims"
+            )
+        return {}
+    artifact_row = artifacts.get(figure_artifact_id)
+    if artifact_row is None or str(artifact_row.get("type")) != "Figure":
+        raise ValueError(
+            f"artifact {figure_artifact_id} is not a Figure artifact for task {task_id}"
+        )
+    loaded_figure = store.load_artifact(figure_artifact_id)["value"]
+    if not isinstance(loaded_figure, dict):
+        raise ValueError(f"Figure artifact {figure_artifact_id} is not an object")
+    if loaded_figure.get("format") != "svg":
+        raise ValueError(
+            f"Figure artifact {figure_artifact_id} format is"
+            f" {loaded_figure.get('format')!r}, expected 'svg'"
+        )
+    svg = loaded_figure.get("data")
+    if not isinstance(svg, str) or not svg.lstrip().startswith("<svg"):
+        raise ValueError(
+            f"Figure artifact {figure_artifact_id} does not contain SVG data"
+        )
+    return dict(loaded_figure)
+
+
+def select_export_selection(
+    store: DagStore,
+    task_id: str,
+    *,
+    node_id: str | None = None,
+    dag: ResearchDag | None = None,
+) -> dict[str, Any]:
+    """Resolve the Text/Figure pair for a task export along the DAG edge/claims.
+
+    The CLI export path used to pick an arbitrary last Text and last Figure by
+    insertion rowid.  This helper makes the choice deterministic and verified:
+
+    - terminal Text nodes come from the DAG (or the single successful Text node);
+    - multiple candidates require an explicit ``node_id``;
+    - the figure is the selected node's ``figure`` input (or a unique Figure in
+      the Text ``claims.evidence`` when no DAG is supplied);
+    - the figure payload must be ``format == "svg"`` and the artifact id must be
+      bound by the edge or by the Text claims evidence.
+    """
+    node_by_id = {str(row["node_id"]): row for row in store.node_rows(task_id)}
+    succeeded = {
+        key: row for key, row in node_by_id.items() if str(row.get("state")) == "succeeded"
+    }
+    artifacts = {
+        str(row["artifact_id"]): row for row in store.list_artifacts(task_id)
+    }
+    text_by_node: dict[str, str] = {}
+    for nid, row in succeeded.items():
+        for artifact_id in _node_outputs(row).values():
+            artifact = artifacts.get(artifact_id)
+            if artifact is not None and str(artifact.get("type")) == "Text":
+                text_by_node[nid] = artifact_id
+
+    selected_node = _select_text_node(
+        task_id=task_id,
+        node_id=node_id,
+        dag=dag,
+        succeeded=succeeded,
+        text_by_node=text_by_node,
+    )
+    text_artifact_id = text_by_node[selected_node]
+    text_payload = store.load_artifact(text_artifact_id)["value"]
+    if not isinstance(text_payload, dict):
+        raise ValueError(f"Text artifact {text_artifact_id} is not an object")
+    claims = list(text_payload.get("claims") or [])
+    evidence = _evidence_ids(text_payload)
+    figure_node, figure_from_edge = _figure_input_edge(
+        store, task_id, dag, selected_node
+    )
+    figure_artifact_id = _resolve_figure_artifact(
+        artifacts=artifacts,
+        evidence=evidence,
+        figure_from_edge=figure_from_edge,
+        text_artifact_id=text_artifact_id,
+    )
+    figure_payload = _verified_svg_payload(
+        store,
+        artifacts=artifacts,
+        figure_artifact_id=figure_artifact_id,
+        task_id=task_id,
+        text_payload=text_payload,
+    )
+    template = str(text_payload.get("template") or "surveillance-zh")
+    filename = "manuscript.md" if template.startswith("imrad") else "report.md"
+    return {
+        "text_node": selected_node,
+        "text_artifact": text_artifact_id,
+        "text": dict(text_payload),
+        "template": template,
+        "filename": filename,
+        "claims": claims,
+        "figure_node": figure_node,
+        "figure_artifact": figure_artifact_id,
+        "figure": figure_payload or None,
+    }

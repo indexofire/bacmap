@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -33,9 +35,92 @@ MAX_RETRIES = 2  # 首次 + 2 次重试（ADR-08）
 RETRY_BACKOFF_S = 0.1
 _TIER_RANK = {"T0": 0, "T1": 1, "T2": 2}
 
+# 保守文本分级规则：无法从自由文本证明是公开内容时，按命中的最高敏感模式
+# 定级（患者标识 D4、序列 D3、样本/任务 ID 与本地路径 D2）。
+_D4_KEYWORDS_RE = re.compile(
+    r"patient[\s_-]*(?:name|phone|id|age|gender|address)"
+    r"|患者|病人|姓名|联系电话|手机号|手机号码|身份证|家庭住址|住址|邮箱"
+    r"|patient\s+name|phone\s+number|e-?mail",
+    re.IGNORECASE,
+)
+_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_ID_CARD_RE = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CN_NAME_RE = re.compile(
+    r"(?:患者|病人|姓名|名字|联系人|医生)\s*[:：]?\s*[\u4e00-\u9fff]{2,4}"
+)
+_CN_NAME_AFTER_VERB_RE = re.compile(
+    r"(?:查找|查询|搜索|找|关于)\s*[张王李赵刘陈杨黄周吴徐孙胡朱高林何郭马罗梁宋郑谢韩"
+    r"唐冯于董萧程曹袁邓许傅沈曾彭吕苏卢蒋蔡贾丁魏薛叶阎余潘杜戴夏钟汪田任姜范方石姚谭"
+    r"廖邹熊金陆郝孔白崔康毛邱秦江史顾侯邵孟龙万段钱汤尹黎易常武乔贺赖龚文]"
+    r"[\u4e00-\u9fff]{1,2}"
+)
+_SEQUENCE_RE = re.compile(r"(?<![A-Za-z])[ACGTNacgtn]{6,}(?![A-Za-z])")
+_LABELED_SEQUENCE_RE = re.compile(
+    r"(?:序列|sequence|seq)\s*[:：=]?\s*[ACGTNacgtn]{4,}", re.IGNORECASE
+)
+_SAMPLE_ID_RE = re.compile(
+    r"\b(?:(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
+    r"|OUTBREAK)[-_][A-Za-z0-9]{1,}"
+    r"|(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
+    r"|OUTBREAK)\d{1,}|S\d{1,})\b",
+    re.IGNORECASE,
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s'\"(])(?:/(?:home|Users|tmp|var|opt|etc|data|mnt)/[^\s'\"()]+"
+    r"|[A-Za-z]:\\[^\s'\"()]+)"
+)
+
+
+def classify_text_data_class(text: str) -> DataClass:
+    """Conservative data-class estimate for free-form user/tool text.
+
+    Returns D0 only when no identifiable local/PII/genomic pattern matches;
+    callers sending to tighter ceilings must still enforce the returned class.
+    """
+    value = text or ""
+    if not value.strip():
+        return DataClass.D0
+    if (
+        _D4_KEYWORDS_RE.search(value)
+        or _MOBILE_RE.search(value)
+        or _ID_CARD_RE.search(value)
+        or _EMAIL_RE.search(value)
+        or _CN_NAME_RE.search(value)
+        or _CN_NAME_AFTER_VERB_RE.search(value)
+    ):
+        return DataClass.D4
+    if _LABELED_SEQUENCE_RE.search(value) or _SEQUENCE_RE.search(value):
+        return DataClass.D3
+    if (
+        _SAMPLE_ID_RE.search(value)
+        or _UUID_RE.search(value)
+        or _ABS_PATH_RE.search(value)
+    ):
+        return DataClass.D2
+    return DataClass.D0
+
+
+def audit_llm_event(event: str, **fields: Any) -> None:
+    """Structured warning for LLM policy decisions (no payload text logged)."""
+    metadata = {
+        key: (value.name if isinstance(value, DataClass) else value)
+        for key, value in fields.items()
+        if value is not None
+    }
+    logger.warning(
+        "%s %s",
+        event,
+        json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str),
+    )
+
 
 def _tier_rank(tier: str) -> int:
-    return _TIER_RANK.get(str(tier).upper(), 2)
+    # 未知档位 fail-closed：返回负值，不满足任何角色的最低档位要求。
+    return _TIER_RANK.get(str(tier), -1)
 
 
 class DataClassViolationError(RuntimeError):
@@ -140,13 +225,37 @@ def _default_agent_factory(
     )
 
 
+def validate_endpoint_for_role(endpoint: LlmEndpoint, role: str | None) -> None:
+    """ADR-10：角色允许的位置与最低能力档位（不受 debug_mode 放宽）。"""
+    if not role:
+        return
+    from bacmap.agent import roledef
+
+    try:
+        rd = roledef.load_role_def(role)
+    except (OSError, ValueError) as exc:
+        raise LlmUnavailableError(f"role {role!r} unavailable: {exc}") from exc
+    if endpoint.location not in rd.allowed_locations:
+        raise DataClassViolationError(
+            f"role {role!r} forbids endpoint location {endpoint.location!r}"
+        )
+    # ADR-09：端点能力档位不得低于角色的 min_model_tier（档位单调 T0<T1<T2）。
+    if _tier_rank(endpoint.tier) < _tier_rank(rd.min_model_tier):
+        raise LlmUnavailableError(
+            f"role {role!r} requires >= {rd.min_model_tier} but endpoint "
+            f"{endpoint.name!r} is {endpoint.tier}"
+        )
+
+
 def _enforce_policy_ceiling(
     purpose: str,
     endpoint: LlmEndpoint,
     data_class: DataClass,
     policy: DataPolicy,
+    *,
+    role: str | None = None,
 ) -> None:
-    """Check AI global and cloud location ceilings with audit logging."""
+    """Check AI global and cloud location ceilings with structured audit logging."""
     if data_class > policy.ai_max_data_class:
         logger.warning(
             "AI data ceiling violation: purpose=%s endpoint=%s payload=%s cap=%s",
@@ -154,6 +263,16 @@ def _enforce_policy_ceiling(
             endpoint.name,
             data_class.name,
             policy.ai_max_data_class.name,
+        )
+        audit_llm_event(
+            "llm.block",
+            purpose=purpose,
+            endpoint=endpoint.name,
+            location=endpoint.location,
+            data_class=data_class,
+            ceiling=policy.ai_max_data_class,
+            role=role,
+            reason="ai_max_data_class",
         )
         raise DataClassViolationError(
             f"payload {data_class.name} exceeds AI data ceiling "
@@ -163,6 +282,7 @@ def _enforce_policy_ceiling(
         return
     # 运行时复核（不信任配置对象缓存）：即使 config 在双开关打开时加载了
     # D4，一旦开关关闭，cloud D3/D4 也必须立即失败关闭。
+    debug_egress = False
     if data_class > DataClass.D2:
         from bacmap.config import debug_allow_cloud_d4
 
@@ -173,16 +293,20 @@ def _enforce_policy_ceiling(
                 endpoint.name,
                 data_class.name,
             )
+            audit_llm_event(
+                "llm.block",
+                purpose=purpose,
+                endpoint=endpoint.name,
+                location=endpoint.location,
+                data_class=data_class,
+                role=role,
+                reason="cloud_d3_d4_requires_debug_double_switch",
+            )
             raise DataClassViolationError(
                 f"payload {data_class.name} to cloud requires "
                 "BACMAP_DEBUG=1 and BACMAP_DEBUG_ALLOW_CLOUD_D4=1"
             )
-        logger.warning(
-            "DEBUG cloud D3/D4 egress allowed: purpose=%s endpoint=%s payload=%s",
-            purpose,
-            endpoint.name,
-            data_class.name,
-        )
+        debug_egress = True
     if data_class > policy.cloud_max_data_class:
         logger.warning(
             "data class violation: purpose=%s endpoint=%s payload=%s limit=%s",
@@ -191,9 +315,35 @@ def _enforce_policy_ceiling(
             data_class.name,
             policy.cloud_max_data_class.name,
         )
+        audit_llm_event(
+            "llm.block",
+            purpose=purpose,
+            endpoint=endpoint.name,
+            location=endpoint.location,
+            data_class=data_class,
+            ceiling=policy.cloud_max_data_class,
+            role=role,
+            reason="cloud_max_data_class",
+        )
         raise DataClassViolationError(
             f"payload {data_class.name} exceeds cloud limit "
             f"{policy.cloud_max_data_class.name}"
+        )
+    if debug_egress:
+        logger.warning(
+            "DEBUG cloud D3/D4 egress allowed: purpose=%s endpoint=%s payload=%s",
+            purpose,
+            endpoint.name,
+            data_class.name,
+        )
+        audit_llm_event(
+            "llm.egress",
+            purpose=purpose,
+            endpoint=endpoint.name,
+            location=endpoint.location,
+            data_class=data_class,
+            role=role,
+            reason="debug_double_switch",
         )
 
 
@@ -245,7 +395,7 @@ class LlmGateway:
         policy = self._config.policy
         # AI 总上限（v1.10.54，组织模式可配）：先于位置规则检查；
         # 实际生效 = min(ai_max_data_class, 位置策略, 角色上限)。
-        _enforce_policy_ceiling(purpose, endpoint, data_class, policy)
+        _enforce_policy_ceiling(purpose, endpoint, data_class, policy, role=role)
 
         try:
             ceiling = resolve_effective_ceiling(endpoint, policy, role)
@@ -259,44 +409,43 @@ class LlmGateway:
             except (OSError, ValueError) as exc:
                 raise LlmUnavailableError(f"role {role!r} unavailable: {exc}") from exc
             if rd is not None:
+                audit_llm_event(
+                    "llm.block",
+                    purpose=purpose,
+                    endpoint=endpoint.name,
+                    location=endpoint.location,
+                    data_class=data_class,
+                    ceiling=DataClass[rd.max_data_class],
+                    role=role,
+                    reason="role_data_class_ceiling",
+                )
                 raise DataClassViolationError(
                     f"payload {data_class.name} exceeds role {role!r} "
                     f"data class ceiling {rd.max_data_class}"
                 )
+            audit_llm_event(
+                "llm.block",
+                purpose=purpose,
+                endpoint=endpoint.name,
+                location=endpoint.location,
+                data_class=data_class,
+                ceiling=ceiling,
+                role=role,
+                reason="effective_ceiling",
+            )
             raise DataClassViolationError(
                 f"payload {data_class.name} exceeds effective ceiling {ceiling.name}"
             )
 
         instructions = None
-        from bacmap.config import debug_mode
-
-        if debug_mode():
-            if role:
-                from bacmap.agent import roledef
-
-                try:
-                    instructions = roledef.build_system_prompt(role)
-                except (OSError, ValueError) as exc:
-                    raise LlmUnavailableError(f"role {role!r} unavailable: {exc}") from exc
-            return endpoint, instructions
         if role:
             from bacmap.agent import roledef
 
             try:
-                rd = roledef.load_role_def(role)
                 instructions = roledef.build_system_prompt(role)
             except (OSError, ValueError) as exc:
                 raise LlmUnavailableError(f"role {role!r} unavailable: {exc}") from exc
-            if endpoint.location not in rd.allowed_locations:
-                raise DataClassViolationError(
-                    f"role {role!r} forbids endpoint location {endpoint.location!r}"
-                )
-            # ADR-09：端点能力档位不得低于角色的 min_model_tier（档位单调 T0<T1<T2）。
-            if _tier_rank(endpoint.tier) < _tier_rank(rd.min_model_tier):
-                raise LlmUnavailableError(
-                    f"role {role!r} requires >= {rd.min_model_tier} but endpoint "
-                    f"{endpoint.name!r} is {endpoint.tier}"
-                )
+            validate_endpoint_for_role(endpoint, role)
         return endpoint, instructions
 
     def structured(
@@ -321,9 +470,12 @@ class LlmGateway:
         last_exc: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
             try:
-                with limiter.slot():
+                with limiter.slot(acquire_timeout=float(endpoint.request_timeout_s)):
                     result = agent.run_sync(prompt)
                 return result.output
+            except LlmUnavailableError:
+                # 队列获取超时/策略不可用：快速失败，不消耗重试预算。
+                raise
             # 编程/配置错误（TypeError/AttributeError/KeyError/NameError）重试
             # 不会自愈——立即按不可用来报（上层降级），只烧一次而不是三次；
             # 永久 HTTP 拒绝（4xx）同样立即降级；其余（传输超时/429/5xx/

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
+import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
 import type { PanelOption } from '../types'
 
@@ -20,6 +21,23 @@ const panelsLoading = ref(false)
 const panelsLoaded = ref(false)
 const firstField = ref<HTMLSelectElement>()
 const toast = useToast()
+const { role, hasPermission, fullAccess } = useAuth()
+const canSubmit = computed(() => hasPermission('task.submit'))
+// Server rejects curate (and other write task types) from Role.USER; only offer
+// task types this principal may actually submit.
+const canCurate = computed(
+  () =>
+    canSubmit.value &&
+    (fullAccess.value || (role.value !== '' && role.value !== 'user')),
+)
+const taskTypeOptions = computed(() =>
+  canCurate.value
+    ? [
+        { value: 'analyze', label: 'analyze · 基因组分析' },
+        { value: 'curate', label: 'curate · 本地流行特征库构建' },
+      ]
+    : [{ value: 'analyze', label: 'analyze · 基因组分析' }],
+)
 let previousFocus: HTMLElement | null = null
 
 watch(
@@ -80,6 +98,15 @@ onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
 async function submit() {
+  if (!canSubmit.value) {
+    error.value = '当前账号无提交任务权限'
+    return
+  }
+  if (taskType.value === 'curate' && !canCurate.value) {
+    error.value = '当前账号无权提交 curate 任务；请重新选择任务类型。'
+    return
+  }
+  if (busy.value) return
   busy.value = true
   error.value = ''
   try {
@@ -126,11 +153,22 @@ async function submit() {
         <form class="drawer__body form" @submit.prevent="submit">
           <div class="field">
             <label class="field__label" for="task-type">任务类型</label>
-            <select id="task-type" ref="firstField" v-model="taskType" class="select">
-              <option value="analyze">analyze · 基因组分析</option>
-              <option value="curate">curate · 本地流行特征库构建</option>
+            <select
+              id="task-type"
+              ref="firstField"
+              v-model="taskType"
+              class="select"
+              :disabled="!canSubmit"
+            >
+              <option v-for="option in taskTypeOptions" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
             </select>
-            <p class="field__hint">analyze 逐样本走分析管线；curate 构建本地流行特征库。</p>
+            <p v-if="!canSubmit" class="field__hint">当前账号无提交任务权限（需要 task.submit）。</p>
+            <p v-else-if="!canCurate" class="field__hint">
+              普通用户仅可提交 analyze 任务；curate 需要分析员、研究员或管理员角色。
+            </p>
+            <p v-else class="field__hint">analyze 逐样本走分析管线；curate 构建本地流行特征库。</p>
           </div>
 
           <div v-if="taskType === 'analyze'" class="field">
@@ -207,7 +245,7 @@ async function submit() {
           <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')"><Icon name="x" />
             取消
           </button>
-          <button class="btn btn--primary" type="button" :disabled="busy" @click="submit">
+          <button class="btn btn--primary" type="button" :disabled="busy || !canSubmit" @click="submit">
             <span v-if="busy" class="spinner" />
             <Icon v-else name="plus" />
             {{ busy ? '提交中…' : '提交任务' }}

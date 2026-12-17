@@ -50,6 +50,52 @@ class TestRegistryAccessors:
         assert len(specs) == 26  # 元数据缺项会被静默丢弃——此处锁死数量
         # v1.10.91 移除无可达写入口的 bio_add_metadata / bio_add_lab_result。
 
+    def test_every_spec_uses_typed_contract_not_legacy(self):
+        from pydantic import BaseModel
+
+        from bacmap.tools import registry
+
+        for spec in registry.list_specs():
+            assert spec.input_model is not None, spec.name
+            assert issubclass(spec.input_model, BaseModel), spec.name
+            assert spec.typed_handler is not None, spec.name
+            assert spec.legacy_schema is None, spec.name
+            assert spec.legacy_handler is None, spec.name
+            schema = spec.input_json_schema()
+            assert schema["type"] == "object"
+            assert schema.get("additionalProperties") is False
+            assert spec.description
+
+    def test_typed_call_returns_toolresult_and_validates_inputs(self):
+        from pydantic import ValidationError
+
+        from bacmap.tools import models, registry, tool_catalog
+        from bacmap.tools.spec import ToolResult
+
+        spec = registry.get("bio_tool_selection_options")
+        with pytest.raises(ValidationError):
+            models.BioToolSelectionOptionsInput.model_validate({"datadir": "/tmp/x"})
+        with pytest.raises(ValidationError):
+            models.BioSeqOpsInput.model_validate({"operation": "bogus"})
+
+        original = tool_catalog.options_payload
+        tool_catalog.options_payload = lambda **kwargs: {
+            "schema": "bacmap.tool_selection_options/1"
+        }
+        try:
+            result = spec.call({"tool": "gspec", "species": "VPA"})
+        finally:
+            tool_catalog.options_payload = original
+        assert isinstance(result, ToolResult)
+        assert result.ok is True
+        assert result.data["schema"] == "bacmap.tool_selection_options/1"
+        assert result.error is None
+
+        error_result = registry.get("bio_seq_stats").call({"file": "/no/such/file.fa"})
+        assert isinstance(error_result, ToolResult)
+        assert error_result.ok is False
+        assert error_result.error and "File not found" in error_result.error
+
     def test_get_returns_spec(self):
         from bacmap.tools import registry
         from bacmap.tools.spec import Effect
@@ -95,27 +141,25 @@ class TestRegistryAccessors:
 
 
 class TestRegistrySelfCheck:
-    """注册表导入期自检：元数据缺失/陈旧、schema 名字不一致、重复 → RuntimeError。"""
+    """注册表导入期自检：元数据缺失/陈旧、非法模型、重复 → RuntimeError。"""
 
     def test_missing_meta_raises(self, monkeypatch):
-        from bacmap.tools import registry
+        from bacmap.tools import models, registry
 
         entries = [
-        *registry._TOOL_REGISTRY,
-            ("bio_ghost", {"name": "bio_ghost", "description": "x"}, lambda a, **k: "{}")
+            *registry._TOOL_REGISTRY,
+            ("bio_ghost", models.BioSeqStatsInput, lambda a, **k: "{}"),
         ]
         monkeypatch.setattr(registry, "_TOOL_REGISTRY", entries)
         with pytest.raises(RuntimeError, match="no _META"):
             registry._build_specs()
 
-    def test_schema_name_mismatch_raises(self, monkeypatch):
+    def test_invalid_input_model_raises(self, monkeypatch):
         from bacmap.tools import registry
 
-        name, schema, handler = registry._TOOL_REGISTRY[0]
-        monkeypatch.setattr(
-            registry, "_TOOL_REGISTRY", [(name, {**schema, "name": "wrong"}, handler)]
-        )
-        with pytest.raises(RuntimeError, match="schema name mismatch"):
+        name, _model, handler = registry._TOOL_REGISTRY[0]
+        monkeypatch.setattr(registry, "_TOOL_REGISTRY", [(name, object, handler)])
+        with pytest.raises(RuntimeError, match="input model"):
             registry._build_specs()
 
     def test_stale_meta_raises(self, monkeypatch):

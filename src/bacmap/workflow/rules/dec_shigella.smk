@@ -20,6 +20,7 @@ rule dec_pathotype:
         workdir = str(WORKDIR) + "/{sample}/dec",
         db = "eco_dec"
     threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "mkdir -p $(dirname {output.result:q}) && "
         "{params.python:q} {params.py_script:q} --contigs {input.contigs:q} "

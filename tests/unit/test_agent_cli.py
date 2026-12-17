@@ -110,5 +110,5 @@ def test_agent_install_unknown_harness(capsys):
 
 def test_agent_doctor_missing_manifest(tmp_path: Path, capsys):
     code, out, _ = _run(["agent", "doctor", "--target", str(tmp_path), "--json"], capsys)
-    assert code == 0
+    assert code == 1
     assert json.loads(out)["ok"] is False

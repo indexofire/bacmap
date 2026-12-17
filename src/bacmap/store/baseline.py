@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -20,7 +21,7 @@ from typing import Any
 from bacmap.core.analysis.species_canon import UNKNOWN as SPECIES_UNKNOWN
 from bacmap.core.analysis.species_canon import canonical_from_verdict
 from bacmap.core.utils import parse_mlst
-from bacmap.store.catalog import identity_index
+from bacmap.store.catalog import identity_index, list_libraries
 from bacmap.store.migrations import Migration, migrate
 from bacmap.store.strain_index import extract_gene_hits, gene_database_category
 
@@ -91,20 +92,170 @@ def _gene_names(rows: Any) -> list[str]:
     return sorted(set(out))
 
 
-def _qc_ok(summary: dict[str, Any]) -> bool:
-    qc = (summary.get("steps", {}) or {}).get("qc")
-    return isinstance(qc, dict) and bool(qc)
+_CANDIDATE_SCHEMA = "baseline_candidate/2"
+_D4_KEYS_FOLD = frozenset(
+    {
+        "patient_id",
+        "patient_name",
+        "patient_age",
+        "patient_gender",
+        "patient_phone",
+        "symptoms",
+        "onset_date",
+        "diagnosis",
+        "outcome",
+        "hospital",
+        "facility",
+        "receiver",
+        "submitting_lab",
+    }
+)
 
 
-def strain_checks(summary: dict[str, Any], meta: dict[str, Any]) -> dict[str, bool]:
+def _summary_steps(summary: dict[str, Any]) -> dict[str, Any]:
+    steps = summary.get("steps") if isinstance(summary, dict) else {}
+    return steps if isinstance(steps, dict) else {}
+
+
+def _summary_assembly_only(summary: dict[str, Any]) -> bool:
+    if not isinstance(summary, dict):
+        return False
+    mode = str(
+        summary.get("input_type") or summary.get("input_mode") or ""
+    ).strip().lower()
+    if mode in {"assembly", "assembly_only", "fasta"}:
+        return True
+    if summary.get("assembly_only") is True:
+        return True
+    qc = _summary_steps(summary).get("qc")
+    if isinstance(qc, dict):
+        source = str(qc.get("source") or qc.get("input_type") or "").strip().lower()
+        if source in {"assembly", "assembly_only"}:
+            return True
+    return False
+
+
+def _read_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(float(text))
+        except ValueError:
+            return None
+    return None
+
+
+def _qc_ok(  # noqa: C901
+    summary: dict[str, Any], *, assembly_only: bool = False
+) -> bool:
+    """QC 纳入判定：读取 QC 状态与有效 read 计数；仅显式组装直入样本可免 QC。
+
+    fastp/collect_summary 总是写入 ``steps.qc = {after_filtering, before_filtering}``
+    甚至两者皆空，因此不能以 ``bool(qc)`` 为真判定通过。
+    """
+    if not isinstance(summary, dict):
+        return False
+    explicit_assembly = assembly_only or _summary_assembly_only(summary)
+    qc = _summary_steps(summary).get("qc")
+    if not isinstance(qc, dict):
+        return explicit_assembly
+    if not qc:
+        return explicit_assembly
+
+    status = ""
+    sources: list[dict[str, Any]] = [qc]
+    for key in ("after_filtering", "filtering_result"):
+        value = qc.get(key)
+        if isinstance(value, dict):
+            sources.append(value)
+    for source in sources:
+        for key in ("status", "qc_status", "verdict", "result"):
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                status = raw.strip().lower()
+                break
+        if status:
+            break
+    failed_statuses = {
+        "fail", "failed", "reject", "rejected", "error", "aborted",
+        "not_passed", "not_passed_qc",
+    }
+    passed_statuses = {
+        "pass", "passed", "ok", "success", "succeeded", "accepted",
+    }
+    if status in failed_statuses:
+        return False
+
+    counts_present = False
+    positive_counts = 0
+    for source in sources:
+        for key in ("passed_filter_reads", "total_reads", "reads"):
+            if key not in source:
+                continue
+            counts_present = True
+            count = _read_count(source.get(key))
+            if count is None or count <= 0:
+                return False
+            positive_counts += 1
+    if explicit_assembly:
+        return True
+    if status in passed_statuses:
+        return bool(not counts_present or positive_counts > 0)
+    if not counts_present:
+        return False
+    return positive_counts > 0
+
+
+def _qc_evidence(summary: dict[str, Any], *, assembly_only: bool = False) -> dict[str, Any]:
+    effective_assembly = assembly_only or _summary_assembly_only(summary)
+    ok = _qc_ok(summary, assembly_only=effective_assembly)
+    qc = _summary_steps(summary).get("qc")
+    sources: list[dict[str, Any]] = []
+    if isinstance(qc, dict):
+        sources.append(qc)
+        for key in ("after_filtering", "filtering_result"):
+            value = qc.get(key)
+            if isinstance(value, dict):
+                sources.append(value)
+    passed: int | None = None
+    total: int | None = None
+    for source in sources:
+        if passed is None and "passed_filter_reads" in source:
+            passed = _read_count(source.get("passed_filter_reads"))
+        if total is None and "total_reads" in source:
+            total = _read_count(source.get("total_reads"))
+    return {
+        "ok": ok,
+        "status": "passed" if ok else "failed",
+        "source": "assembly_only" if effective_assembly else "reads",
+        "passed_filter_reads": passed,
+        "total_reads": total,
+    }
+
+
+def strain_checks(
+    summary: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    assembly_only: bool | None = None,
+) -> dict[str, bool]:
     """纳入条件逐项检查（发布门消费同一结果，保证一致）。"""
     species = _summary_species(summary)
-    dec = ((summary.get("steps", {}) or {}).get("dec", {})) or {}
+    dec = (_summary_steps(summary).get("dec", {})) or {}
     ipah = str(dec.get("ipaH", "")) if isinstance(dec, dict) else ""
+    effective_assembly = (
+        _summary_assembly_only(summary) if assembly_only is None else assembly_only
+    )
     return {
         "analysis_ok": bool(species)
         and canonical_from_verdict(species, ipah) != SPECIES_UNKNOWN,
-        "qc_ok": _qc_ok(summary),
+        "qc_ok": _qc_ok(summary, assembly_only=effective_assembly),
         "metadata_ok": bool(
             meta.get("isolation_date")
             and (meta.get("province") or meta.get("city"))
@@ -121,9 +272,24 @@ def _isolate_map(home: Path) -> dict[str, str]:
     return out
 
 
+def _input_modes(home: Path) -> dict[str, str]:
+    """samples.tsv → dataset 输入形态（reads / assembly_only）。"""
+    out: dict[str, str] = {}
+    for row in list_libraries(home):
+        sample = str(row.get("sample") or "").strip()
+        if not sample:
+            continue
+        reads = any(
+            str(row.get(col) or "").strip() for col in ("R1", "R2", "longread")
+        )
+        assembly = str(row.get("assembly") or "").strip()
+        out[sample] = "assembly_only" if assembly and not reads else "reads"
+    return out
+
+
 def _summary_gene_features(summary: dict[str, Any]) -> tuple[list[str], list[str]]:
     """与 StrainGenotypeIndex 共用同一套基因命中解析/数据库分类（含通用面板）。"""
-    steps = summary.get("steps", {}) or {}
+    steps = _summary_steps(summary)
     hits: list[dict[str, Any]] = []
     for key in ("amr", "virulence"):
         section = steps.get(key)
@@ -146,7 +312,260 @@ def _summary_gene_features(summary: dict[str, Any]) -> tuple[list[str], list[str
     return amr_genes, virulence_genes
 
 
-def build_candidate(
+def _iso_epoch(value: Any) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return float("-inf")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return float("-inf")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def _load_run_records(home: Path) -> dict[str, dict[str, Any]]:
+    db = home / "runs.sqlite"
+    if not db.is_file():
+        return {}
+    try:
+        with _ro_conn(db) as conn:
+            rows = conn.execute(
+                "SELECT run_id, task_id, strain_ids, started_at, manifest_sha256"
+                " FROM analysis_runs"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            strains = json.loads(str(row[2] or "[]"))
+        except (TypeError, ValueError):
+            strains = []
+        out[str(row[0])] = {
+            "run_id": str(row[0]),
+            "task_id": str(row[1] or ""),
+            "strain_ids": [str(s) for s in strains] if isinstance(strains, list) else [],
+            "started_at": str(row[3] or ""),
+            "manifest_sha256": str(row[4] or ""),
+        }
+    return out
+
+
+def _load_analysis_objects(home: Path) -> list[dict[str, Any]]:
+    db = home / "gom.sqlite"
+    if not db.is_file():
+        return []
+    try:
+        with _ro_conn(db) as conn:
+            rows = conn.execute(
+                "SELECT g.object_id, g.version, g.strain_id, g.created_at,"
+                " g.payload_json, g.pipeline_version"
+                " FROM genome_objects g"
+                " WHERE g.object_type = 'analysis'"
+                " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+                " WHERE g2.object_id = g.object_id)"
+                " ORDER BY g.created_at ASC, g.object_id ASC"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            payload = json.loads(str(row[4] or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        out.append(
+            {
+                "object_id": str(row[0]),
+                "version": int(row[1]),
+                "strain_id": str(row[2] or ""),
+                "created_at": str(row[3] or ""),
+                "payload": payload,
+                "pipeline_version": str(row[5] or ""),
+            }
+        )
+    return out
+
+
+@contextmanager
+def _ro_conn(db: Path, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _result_summary_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _bind_result(  # noqa: C901
+    home: Path,
+    strain_id: str,
+    sdir: Path,
+    *,
+    run_records: dict[str, dict[str, Any]],
+    gom_objects: list[dict[str, Any]],
+    tracked: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """把结果 summary 绑定到不可变运行/GOM 对象；无受管记录时明确标 legacy。"""
+    resolved_summary = sdir.resolve()
+    summary_sha = _result_summary_sha256(resolved_summary)
+    try:
+        summary_rel = str(resolved_summary.relative_to(home.resolve()))
+    except (OSError, ValueError):
+        summary_rel = str(resolved_summary)
+    mtime = resolved_summary.stat().st_mtime
+
+    def legacy() -> dict[str, Any]:
+        return {
+            "run_id": None,
+            "object_id": None,
+            "object_version": None,
+            "analysis_started_at": None,
+            "run_manifest_sha256": "",
+            "summary_path": summary_rel,
+            "summary_sha256": summary_sha,
+            "result_ref": {
+                "kind": "legacy_summary",
+                "summary_path": summary_rel,
+                "summary_sha256": summary_sha,
+            },
+            "_mtime": mtime,
+            "_started_epoch": None,
+        }
+
+    if not tracked:
+        return legacy(), None
+
+    candidates = [
+        obj
+        for obj in gom_objects
+        if obj.get("strain_id") == strain_id
+        and isinstance(obj.get("payload"), dict)
+        and obj["payload"].get("analysis_type") in (None, "sample_analysis")
+    ]
+
+    def _object_run_id(obj: dict[str, Any]) -> str:
+        raw_payload = obj.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        return str(payload.get("run_id") or "")
+
+    def _object_sort_key(obj: dict[str, Any]) -> tuple[Any, ...]:
+        run_id = _object_run_id(obj)
+        run_rec = run_records.get(run_id) if run_id else None
+        effective = (
+            str(run_rec.get("started_at") or "")
+            if run_rec is not None
+            else str(obj.get("created_at") or "")
+        )
+        return (
+            _iso_epoch(effective),
+            str(obj.get("created_at") or ""),
+            run_id,
+            str(obj.get("object_id") or ""),
+            int(obj.get("version") or 0),
+        )
+
+    runs_root = (home / "results" / "runs").resolve()
+    task_id = ""
+    try:
+        rel = resolved_summary.relative_to(runs_root)
+        if rel.parts:
+            task_id = rel.parts[0]
+    except (OSError, ValueError):
+        task_id = ""
+
+    run_rec: dict[str, Any] | None = None
+    obj: dict[str, Any] | None = None
+    if task_id:
+        matching_runs = [
+            rec for rec in run_records.values() if rec.get("task_id") == task_id
+        ]
+        if matching_runs:
+            preferred = [
+                rec
+                for rec in matching_runs
+                if not rec.get("strain_ids") or strain_id in rec["strain_ids"]
+            ]
+            pool = preferred or matching_runs
+            run_rec = max(
+                pool,
+                key=lambda rec: (
+                    _iso_epoch(rec.get("started_at")),
+                    str(rec.get("run_id") or ""),
+                ),
+            )
+            run_id = str(run_rec["run_id"])
+            matching_objs = [
+                item for item in candidates if _object_run_id(item) == run_id
+            ]
+            if not matching_objs:
+                return None, "gom_object_missing"
+            obj = max(matching_objs, key=_object_sort_key)
+        else:
+            # 旧布局/手工结果没有 task 运行记录时，若存在同株 GOM 对象仍可绑定
+            # 最新对象；完全没有对象才判缺失。
+            if not candidates:
+                return None, "run_id_missing"
+            obj = max(candidates, key=_object_sort_key)
+            candidate_run_id = _object_run_id(obj)
+            if candidate_run_id:
+                run_rec = run_records.get(candidate_run_id)
+    else:
+        if not candidates:
+            return None, "missing_run_or_gom"
+        obj = max(candidates, key=_object_sort_key)
+        candidate_run_id = _object_run_id(obj)
+        if candidate_run_id:
+            run_rec = run_records.get(candidate_run_id)
+
+    object_id = str(obj["object_id"])
+    object_version = int(obj["version"])
+    run_id = (
+        str(run_rec["run_id"])
+        if run_rec is not None
+        else _object_run_id(obj)
+    )
+    if not run_id:
+        return None, "run_id_missing"
+    if run_rec is not None:
+        started_at = str(run_rec.get("started_at") or "")
+        run_manifest_sha = str(run_rec.get("manifest_sha256") or "")
+    else:
+        started_at = str(obj.get("created_at") or "")
+        run_manifest_sha = ""
+    return (
+        {
+            "run_id": run_id,
+            "object_id": object_id,
+            "object_version": object_version,
+            "analysis_started_at": started_at,
+            "run_manifest_sha256": run_manifest_sha,
+            "summary_path": summary_rel,
+            "summary_sha256": summary_sha,
+            "result_ref": {
+                "kind": "gom_run",
+                "run_id": run_id,
+                "object_id": object_id,
+                "object_version": object_version,
+                "summary_path": summary_rel,
+                "summary_sha256": summary_sha,
+            },
+            "_mtime": mtime,
+            "_started_epoch": _iso_epoch(started_at),
+        },
+        None,
+    )
+
+
+def build_candidate(  # noqa: C901
     home: Path,
     scope: dict[str, Any] | None = None,
     metadata_db: Path | None = None,
@@ -163,6 +582,10 @@ def build_candidate(
         else data_dir / "metadata.sqlite"
     )
     isolate_of = _isolate_map(home)
+    input_modes = _input_modes(home)
+    tracked = (home / "gom.sqlite").is_file() or (home / "runs.sqlite").is_file()
+    run_records = _load_run_records(home) if tracked else {}
+    gom_objects = _load_analysis_objects(home) if tracked else []
 
     groups: dict[str, list[dict[str, Any]]] = {}
     excluded: list[dict[str, str]] = []
@@ -179,6 +602,11 @@ def build_candidate(
             ):
                 continue
             summary = json.loads(sdir.read_text(encoding="utf-8"))
+            if not isinstance(summary, dict):
+                excluded.append(
+                    {"strain_id": strain_id, "reason": "malformed_summary"}
+                )
+                continue
             meta_obj = meta_svc.get(isolate) or meta_svc.get(strain_id)
             meta = meta_obj.to_dict() if meta_obj else {}
 
@@ -190,10 +618,29 @@ def build_candidate(
             ):
                 continue
 
-            checks = strain_checks(summary, meta)
+            assembly_only = input_modes.get(strain_id) == "assembly_only"
+            checks = strain_checks(summary, meta, assembly_only=assembly_only)
             if not all(checks.values()):
                 failed = [k for k, v in checks.items() if not v]
                 excluded.append({"strain_id": strain_id, "reason": ",".join(failed)})
+                continue
+
+            binding, binding_reason = _bind_result(
+                home,
+                strain_id,
+                sdir,
+                run_records=run_records,
+                gom_objects=gom_objects if isinstance(gom_objects, list) else [],
+                tracked=tracked,
+            )
+            if binding is None:
+                excluded.append(
+                    {
+                        "strain_id": strain_id,
+                        "isolate_id": isolate,
+                        "reason": binding_reason or "result_binding_missing",
+                    }
+                )
                 continue
 
             amr_genes, virulence_genes = _summary_gene_features(summary)
@@ -221,15 +668,15 @@ def build_candidate(
                 if meta.get(f):
                     features[f] = meta[f]
 
-            groups.setdefault(isolate, []).append(
-                {
-                    "strain_id": strain_id,
-                    "isolate_id": isolate,
-                    "summary_path": str(sdir.relative_to(home)),
-                    "features": features,
-                    "_mtime": sdir.stat().st_mtime,
-                }
-            )
+            entry: dict[str, Any] = {
+                "strain_id": strain_id,
+                "isolate_id": isolate,
+                "features": features,
+                "checks": checks,
+                "qc": _qc_evidence(summary, assembly_only=assembly_only),
+            }
+            entry.update(binding)
+            groups.setdefault(isolate, []).append(entry)
 
     explicit = scope.get("representative_dataset") or {}
     strains: list[dict[str, Any]] = []
@@ -250,7 +697,13 @@ def build_candidate(
                 continue
             pick, reason = chosen[0], "explicit"
         else:
-            pick = max(entries, key=lambda e: (e["_mtime"], e["strain_id"]))
+            def _entry_sort_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+                started = entry.get("_started_epoch")
+                if started is not None:
+                    return (1, float(started), entry["strain_id"])
+                return (0, float(entry.get("_mtime") or 0), entry["strain_id"])
+
+            pick = max(entries, key=_entry_sort_key)
             reason = "latest"
         for e in entries:
             if e is not pick:
@@ -260,9 +713,15 @@ def build_candidate(
         representative_runs[isolate] = {
             "dataset_id": pick["strain_id"],
             "summary_path": pick["summary_path"],
+            "summary_sha256": pick.get("summary_sha256", ""),
+            "run_id": pick.get("run_id"),
+            "object_id": pick.get("object_id"),
+            "object_version": pick.get("object_version"),
             "reason": reason,
         }
-        strains.append({k: v for k, v in pick.items() if k != "_mtime"})
+        strains.append(
+            {k: v for k, v in pick.items() if not str(k).startswith("_")}
+        )
 
     # 显式代表运行里指向不存在 isolate 的条目不能静默丢弃（用户会以为已生效）。
     for isolate, wanted in explicit.items():
@@ -276,6 +735,7 @@ def build_candidate(
             )
 
     return {
+        "schema": _CANDIDATE_SCHEMA,
         "home": str(home),
         "scope": scope,
         "strains": strains,
@@ -284,6 +744,101 @@ def build_candidate(
         "superseded": superseded,
         "built_at": datetime.now(UTC).isoformat(),
     }
+
+
+def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
+    """发布前独立复核候选清单（QC 证据/纳入字段/D4 白名单/结果引用）。"""
+    problems: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["malformed_candidate"]
+    raw_strains = manifest.get("strains")
+    if not isinstance(raw_strains, list) or any(
+        not isinstance(item, dict) for item in raw_strains
+    ):
+        problems.append("malformed_strains")
+    strains = (
+        [item for item in raw_strains if isinstance(item, dict)]
+        if isinstance(raw_strains, list)
+        else []
+    )
+    if not strains:
+        problems.append("empty_candidate")
+    v2 = manifest.get("schema") == _CANDIDATE_SCHEMA
+    seen: set[str] = set()
+    for rec in strains:
+        raw_sid = rec.get("strain_id", "")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
+        if not sid:
+            problems.append("missing_strain_id")
+        elif sid in seen:
+            problems.append(f"duplicate:{sid}")
+        else:
+            seen.add(sid)
+        features = rec.get("features")
+        if not isinstance(features, dict):
+            problems.append(f"malformed_features:{sid}")
+            features = {}
+        species = str(features.get("species", "")).strip()
+        if not species or canonical_from_verdict(species) == SPECIES_UNKNOWN:
+            problems.append(f"species:{sid}")
+        if not features.get("isolation_date"):
+            problems.append(f"isolation_date:{sid}")
+        if not features.get("sample_source"):
+            problems.append(f"sample_source:{sid}")
+        if not (features.get("province") or features.get("city")):
+            problems.append(f"region:{sid}")
+        leaked = sorted(
+            str(key)
+            for key in features
+            if str(key).strip().lower() in _D4_KEYS_FOLD
+        )
+        if leaked:
+            problems.append(f"d4_leak:{sid}:{leaked}")
+        checks = rec.get("checks")
+        if isinstance(checks, dict):
+            for key in ("analysis_ok", "qc_ok", "metadata_ok"):
+                if key in checks and checks.get(key) is not True:
+                    problems.append(f"check:{sid}:{key}")
+        qc = rec.get("qc")
+        if not isinstance(qc, dict):
+            problems.append(f"qc_ok:{sid}:missing")
+        else:
+            source = str(qc.get("source") or "")
+            if qc.get("ok") is not True or str(qc.get("status") or "") != "passed":
+                problems.append(f"qc_ok:{sid}")
+            if source not in {"reads", "assembly_only"}:
+                problems.append(f"qc_ok:{sid}:source")
+            elif source == "reads":
+                passed = qc.get("passed_filter_reads")
+                total = qc.get("total_reads")
+                if not any(
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value > 0
+                    for value in (passed, total)
+                ):
+                    problems.append(f"qc_ok:{sid}:reads")
+        if v2:
+            result_ref = rec.get("result_ref")
+            sha = (
+                str(result_ref.get("summary_sha256") or "")
+                if isinstance(result_ref, dict)
+                else ""
+            )
+            if (
+                not isinstance(result_ref, dict)
+                or len(sha) != 64
+                or any(c not in "0123456789abcdef" for c in sha.lower())
+            ):
+                problems.append(f"result_ref:{sid}")
+            else:
+                kind = str(result_ref.get("kind") or "")
+                if kind == "gom_run":
+                    if not (rec.get("run_id") and rec.get("object_id")):
+                        problems.append(f"result_binding:{sid}")
+                elif kind != "legacy_summary":
+                    problems.append(f"result_ref:{sid}")
+    return problems
 
 
 def compute_stats(candidate: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +861,15 @@ def compute_stats(candidate: dict[str, Any]) -> dict[str, Any]:
 # baseline.sqlite 的 schema 迁移（ADR-13，v1.5.2）；只追加。
 BASELINE_MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline: candidates + releases", (CANDIDATES_DDL, RELEASES_DDL)),
+    Migration(
+        2,
+        "baseline: source_task_id idempotency",
+        (
+            "ALTER TABLE baseline_releases ADD COLUMN source_task_id TEXT",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_baseline_releases_source_task_id"
+            " ON baseline_releases(source_task_id) WHERE source_task_id IS NOT NULL",
+        ),
+    ),
 )
 
 
@@ -324,6 +888,8 @@ def _conn(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 def save_candidate(db_path: Path, task_id: str, manifest: dict, gate: dict) -> None:
     with _conn(db_path) as conn:
+        # manifest 必须按原样持久化：调用方可能把 gate 绑定到 manifest 内容哈希，
+        # 擅自注入/改写字段会导致合法候选哈希不匹配。
         manifest_json = json.dumps(manifest, ensure_ascii=False)
         gate_json = json.dumps(gate, ensure_ascii=False)
         conn.execute(
@@ -341,21 +907,172 @@ def load_candidate(db_path: Path, task_id: str) -> dict | None:
         ).fetchone()
     if row is None:
         return None
-    return {"manifest": json.loads(row["manifest_json"]), "gate": json.loads(row["gate_json"])}
+    return {
+        "manifest": json.loads(row["manifest_json"]),
+        "gate": json.loads(row["gate_json"]),
+    }
 
 
-def publish(db_path: Path, manifest: dict, created_by: str, signature: str) -> int:
-    """写入新发布版本（INSERT-ONLY）。返回版本号。父版本记入 parent_version（ADR-19）。"""
+def _stored_candidate_gate_problem(
+    db_path: Path, manifest: dict[str, Any]
+) -> str | None:
+    db = Path(db_path)
+    if not db.is_file():
+        return None
+    try:
+        current = json.dumps(
+            manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+    except (TypeError, ValueError):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    except sqlite3.Error:
+        return None
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'baseline_candidates'"
+        ).fetchone()
+        if exists is None:
+            return None
+        rows = conn.execute(
+            "SELECT task_id, manifest_json, gate_json FROM baseline_candidates"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    for task_id, raw_manifest, raw_gate in rows:
+        try:
+            stored_manifest = json.loads(str(raw_manifest or "{}"))
+            stored_gate = json.loads(str(raw_gate or "{}"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            encoded = json.dumps(
+                stored_manifest,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            continue
+        if encoded != current:
+            continue
+        verdict = (
+            str(stored_gate.get("verdict") or "").strip().lower()
+            if isinstance(stored_gate, dict)
+            else ""
+        )
+        if verdict != "pass":
+            return (
+                "baseline candidate gate did not pass"
+                f" ({verdict or 'missing'}, task {task_id})"
+            )
+    return None
+
+
+def _canonical_manifest_digest(manifest: dict[str, Any]) -> str:
+    payload = json.dumps(
+        manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def publish_candidate(
+    db_path: Path, task_id: str, created_by: str, signature: str
+) -> int:
+    """按 task_id 复核已保存候选 gate/哈希后发布（供任务/服务层统一调用）。"""
+    cand = load_candidate(db_path, task_id)
+    if cand is None:
+        raise ValueError(f"candidate manifest missing for task {task_id!r}")
+    manifest = cand.get("manifest")
+    gate = cand.get("gate")
+    if not isinstance(manifest, dict) or not isinstance(gate, dict):
+        raise ValueError("candidate manifest/gate malformed; cannot publish")
+    verdict = str(gate.get("verdict") or "").strip().lower()
+    if verdict != "pass":
+        raise ValueError(f"baseline candidate gate did not pass: {verdict or 'missing'}")
+    recorded = str(gate.get("manifest_sha256") or "")
+    if recorded and recorded != _canonical_manifest_digest(manifest):
+        raise ValueError(
+            "candidate manifest hash does not match the hash bound at gate evaluation"
+        )
+    return publish(
+        db_path, manifest, created_by, signature, gate=gate, source_task_id=task_id
+    )
+
+
+def publish(
+    db_path: Path,
+    manifest: dict,
+    created_by: str,
+    signature: str,
+    *,
+    gate: dict[str, Any] | None = None,
+    source_task_id: str = "",
+) -> int:
+    """写入新发布版本（INSERT-ONLY）。返回版本号。父版本记入 parent_version（ADR-19）。
+
+    发布前重新校验候选 QC/字段/引用与保存的 gate verdict；拒绝任何失败候选
+    （不信任调用方/持久化候选中的旧结论）。``source_task_id`` 非空时按任务
+    幂等（重复/崩溃重试返回同一版本；同一来源不同 manifest 视为冲突）。
+    """
+    problems = recheck_candidate(manifest)
+    if problems:
+        raise ValueError(
+            "baseline candidate rejected: " + "; ".join(problems[:10])
+        )
+    gate_obj: Any = gate
+    if gate_obj is None and isinstance(manifest, dict) and "gate" in manifest:
+        gate_obj = manifest.get("gate")
+    if gate_obj is not None or (
+        isinstance(manifest, dict) and "gate" in manifest
+    ):
+        if not isinstance(gate_obj, dict):
+            raise ValueError("baseline candidate gate is missing or malformed")
+        verdict = str(gate_obj.get("verdict") or "").strip().lower()
+        if verdict != "pass":
+            raise ValueError(
+                f"baseline candidate gate did not pass: {verdict or 'missing'}"
+            )
+    elif isinstance(manifest, dict):
+        # 兼容调用方只把 gate 单独存进 baseline_candidates 的路径：若该库中
+        # 存在与当前 manifest 完全一致的已保存候选，仍复核其 gate verdict。
+        stored_problem = _stored_candidate_gate_problem(db_path, manifest)
+        if stored_problem:
+            raise ValueError(stored_problem)
     stats = compute_stats(manifest)
+    source = str(source_task_id or "").strip()
     with _conn(db_path) as conn:
+        if source:
+            existing = conn.execute(
+                "SELECT version, manifest_json FROM baseline_releases"
+                " WHERE source_task_id = ?",
+                (source,),
+            ).fetchone()
+            if existing is not None:
+                try:
+                    stored = json.loads(str(existing["manifest_json"] or "{}"))
+                except ValueError:
+                    stored = None
+                if not isinstance(stored, dict) or _canonical_manifest_digest(
+                    stored
+                ) != _canonical_manifest_digest(manifest):
+                    raise ValueError(
+                        f"baseline release for task {source!r} already exists with"
+                        " different content"
+                    )
+                return int(existing["version"])
         prev = conn.execute(
             "SELECT MAX(version) AS v FROM baseline_releases"
         ).fetchone()
         parent = int(prev["v"]) if prev is not None and prev["v"] is not None else None
         cur = conn.execute(
             "INSERT INTO baseline_releases (created_at, created_by, signature, n_strains,"
-            " scope_json, manifest_json, stats_json, parent_version)"
-            " VALUES (?,?,?,?,?,?,?,?)",
+            " scope_json, manifest_json, stats_json, parent_version, source_task_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 datetime.now(UTC).isoformat(),
                 created_by,
@@ -365,6 +1082,7 @@ def publish(db_path: Path, manifest: dict, created_by: str, signature: str) -> i
                 json.dumps(manifest, ensure_ascii=False),
                 json.dumps(stats, ensure_ascii=False),
                 parent,
+                source or None,
             ),
         )
         return int(cur.lastrowid or 0)

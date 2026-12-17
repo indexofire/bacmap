@@ -34,28 +34,57 @@ def _current_app_version() -> str:
     return str(GlobalParams.app_version)
 
 
-def adopt_stale_pending_workflows(dbos_db: Path) -> int:
+def _stopped_task_ids(home: Path) -> set[str]:
+    """读取 tasks.sqlite 中已处于 cancelled/paused/failed 人工终态的任务 ID。"""
+    tasks_db = home / "tasks.sqlite"
+    if not tasks_db.is_file():
+        return set()
+    try:
+        with closing(sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT task_id FROM tasks WHERE state IN ('cancelled','paused','failed')"
+            ).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row[0]) for row in rows}
+
+
+def adopt_stale_pending_workflows(
+    dbos_db: Path, *, tasks_db: Path | None = None
+) -> int:
     """把旧版本的本地 PENDING 工作流"收养"为当前版本并触发恢复。
 
     返回收养数。只动 ``status='PENDING' AND executor_id='local'`` 的行；
-    终态工作流（SUCCESS/ERROR/CANCELLED）永不触碰。
+    终态工作流（SUCCESS/ERROR/CANCELLED）永不触碰；任务行已处于
+    cancelled/paused/failed 的 PENDING 工作流也跳过，绝不重新唤醒。
     """
     if not dbos_db.is_file():
         return 0
+    stopped = _stopped_task_ids(Path(tasks_db) if tasks_db is not None else dbos_db.parent)
     version = _current_app_version()
     try:
         with closing(sqlite3.connect(dbos_db)) as conn, conn:
-            cur = conn.execute(
-                "UPDATE workflow_status SET application_version = ? "
-                "WHERE status = 'PENDING' AND executor_id = 'local' "
-                "AND application_version != ?",
-                (version, version),
-            )
+            if stopped:
+                marks = ",".join("?" for _ in stopped)
+                cur = conn.execute(
+                    "UPDATE workflow_status SET application_version = ?"  # noqa: S608 — marks 固定占位符
+                    " WHERE status = 'PENDING' AND executor_id = 'local'"
+                    " AND application_version != ? "
+                    f"AND workflow_uuid NOT IN ({marks})",
+                    (version, version, *sorted(stopped)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE workflow_status SET application_version = ? "
+                    "WHERE status = 'PENDING' AND executor_id = 'local' "
+                    "AND application_version != ?",
+                    (version, version),
+                )
             adopted = cur.rowcount or 0
     except sqlite3.Error:
         logger.warning("adopt_stale_pending_workflows failed", exc_info=True)
         return 0
-    if adopted:
+    if adopted > 0:
         logger.info("adopted %d stale pending workflow(s) to version %s", adopted, version)
         from dbos import DBOS
 
@@ -64,7 +93,7 @@ def adopt_stale_pending_workflows(dbos_db: Path) -> int:
             DBOS._recover_pending_workflows(["local"])
         except Exception:  # 恢复失败留给 reconcile 对账兜底
             logger.warning("post-adopt recovery trigger failed", exc_info=True)
-    return adopted
+    return max(0, adopted)
 
 
 def reconcile_stuck_tasks(home: Path) -> list[str]:
@@ -108,16 +137,33 @@ def reconcile_stuck_tasks(home: Path) -> list[str]:
         event_log = EventLog(tasks_db)
         with closing(sqlite3.connect(tasks_db, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
+            has_finished = any(
+                str(r[1]) == "finished_at"
+                for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            )
             for task_id, ws in stuck:
                 message = f"interrupted (workflow {ws}); 恢复：bacmap task resume {task_id}"
-                changed = (
-                    conn.execute(
-                        "UPDATE tasks SET state = 'failed', message = ?, updated_at = ? "
-                        "WHERE task_id = ? AND state = 'running'",
-                        (message, _now(), task_id),
-                    ).rowcount
-                    > 0
-                )
+                now = _now()
+                if has_finished:
+                    changed = (
+                        conn.execute(
+                            "UPDATE tasks SET state = 'failed', message = ?, updated_at = ?,"
+                            " finished_at = CASE WHEN finished_at IS NULL OR finished_at = ''"
+                            " THEN ? ELSE finished_at END"
+                            " WHERE task_id = ? AND state = 'running'",
+                            (message, now, now, task_id),
+                        ).rowcount
+                        > 0
+                    )
+                else:
+                    changed = (
+                        conn.execute(
+                            "UPDATE tasks SET state = 'failed', message = ?, updated_at = ? "
+                            "WHERE task_id = ? AND state = 'running'",
+                            (message, now, task_id),
+                        ).rowcount
+                        > 0
+                    )
                 if not changed:
                     continue
                 # 状态迁移、TASK_STATE 事件与 finished 通知同事务提交：崩溃重试
@@ -164,11 +210,19 @@ def _now() -> str:
 
 
 def recover_interrupted(home: Path, dbos_db: Path | None = None) -> dict:
-    """DBOS 启动后的组合入口：收养跨版本 PENDING → 对账卡死任务行 → 别名自愈。"""
+    """DBOS 启动后的组合入口：收养跨版本 PENDING → 收敛审批意图 →
+    对账卡死任务行 → 别名自愈。"""
     from bacmap.store.results_layout import repair_flat_aliases
+    from bacmap.tasks.engine._outcomes import recover_pending_approvals
 
     dbos_db = dbos_db or (home / "dbos.sqlite")
     adopted = adopt_stale_pending_workflows(dbos_db)
+    approvals = recover_pending_approvals(home)
     reconciled = reconcile_stuck_tasks(home)
     alias = repair_flat_aliases(home)
-    return {"adopted": adopted, "reconciled": reconciled, **alias}
+    return {
+        "adopted": adopted,
+        "approvals": approvals,
+        "reconciled": reconciled,
+        **alias,
+    }

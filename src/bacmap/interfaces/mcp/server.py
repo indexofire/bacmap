@@ -3,60 +3,24 @@
 从工具注册表生成：只暴露 effect=read/compute 的工具——写操作一律经
 bacmap_submit_task 提交任务（V11④：MCP 通道无直写）；并按实例绑定的
 Profile 裁剪 ``output_data_class``（v1.5，ADR-16：默认 ``cloud``，D3/D4 不出）。
-输入 schema 从 legacy JSON Schema（Hermes 插件格式，字段在
-parameters.properties 下）生成 pydantic 模型，经单参数 `params` 传入。
+每个工具的输入 schema 由注册表中的 pydantic input_model 生成（模型即契约），
+经单参数 `params` 传入；返回统一经 ToolResult 处理。
 传输：stdio（本机客户端，如 Hermes / Claude / Codex）。
 """
 
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import create_model
 
 from bacmap.agent.instructions import external_operating_rules
 from bacmap.interfaces.mcp.profiles import McpProfile, ProfileSpec
 from bacmap.tools import registry as tool_registry
-from bacmap.tools.spec import DataClass, Effect
+from bacmap.tools.spec import DataClass, Effect, ToolContext
 
 logger = logging.getLogger(__name__)
-
-_TYPE_MAP: dict[str, type] = {
-    "string": str,
-    "number": float,
-    "integer": int,
-    "boolean": bool,
-    "array": list,
-    "object": dict,
-}
-
-
-def _model_from_schema(tool_name: str, schema: dict[str, Any] | None) -> type:
-    """legacy JSON Schema（parameters 嵌套）→ pydantic 输入模型。"""
-    params = (schema or {}).get("parameters", {}) or {}
-    props = params.get("properties", {}) or {}
-    required = set(params.get("required", []) or [])
-    fields: dict[str, Any] = {}
-    for key, prop in props.items():
-        raw_type = str(prop.get("type", "string"))
-        if raw_type not in _TYPE_MAP:
-            logger.warning(
-                "MCP schema: unknown type %r for %s.%s — defaulting to string",
-                raw_type,
-                tool_name,
-                key,
-            )
-            raw_type = "string"
-        base = _TYPE_MAP[raw_type]
-        if key in required:
-            fields[key] = (base, ...)
-        else:
-            fields[key] = (base | None, prop.get("default"))
-    safe = re.sub(r"\W", "_", tool_name)
-    return create_model(f"{safe}Input", **fields)
 
 
 def _default_profile() -> ProfileSpec:
@@ -107,8 +71,11 @@ def build_server(
     )
 
     for spec in exposed_specs(profile):
-        model = _model_from_schema(spec.name, spec.legacy_schema)
-        _register_legacy_tool(server, spec, model, profile)
+        model = spec.input_model
+        if model is None:
+            logger.warning("MCP tool %s has no typed input model; skipped", spec.name)
+            continue
+        _register_typed_tool(server, spec, model, profile)
 
     if engine is not None:
         from bacmap.tasks.notifier import start as start_task_notifier
@@ -121,27 +88,28 @@ def build_server(
         _register_plan_tools(server, engine, profile.actor)
         _register_research_tools(server, engine, profile)
 
-    _register_capabilities(server, profile)
-    _register_gaxis_upstream(server, profile)
+    _register_capabilities(server, profile, read_only=engine is None)
+    _register_gaxis_upstream(server, profile, read_only=engine is None)
     _register_role_prompts(server)
     effective_home = (
-        Path(home)
-        if home is not None
-        else (Path(engine.home) if engine is not None else None)
+        Path(home) if home is not None else (Path(engine.home) if engine is not None else None)
     )
     _register_skill_resources(server, effective_home)
 
     return server
 
 
-def _register_gaxis_upstream(server: MCPServer, profile: ProfileSpec) -> None:
+def _register_gaxis_upstream(
+    server: MCPServer, profile: ProfileSpec, *, read_only: bool = False
+) -> None:
     """可选：把本地 gaxis 服务的工具挂成 ``bacmap_chart_*``（ADR-03 薄适配器）。
 
     未配置 ``BACMAP_GAXIS_URL`` 或未安装 gaxis 时静默跳过——bacmap 行为不变。
-    数据级别裁剪在适配器内完成（注册期 + 调用期双重 fail-closed）。
+    数据级别裁剪在适配器内完成（注册期 + 调用期双重 fail-closed）；带副作用、
+    执行沙箱或联网的 gaxis 工具一律不注册（含只读/local-trusted 模式）。
     """
     try:
-        from bacmap.interfaces.mcp.upstream.gaxis import build_upstream
+        from bacmap.interfaces.mcp.upstream.gaxis import build_upstream, is_exposable_spec
     except ImportError as exc:  # gaxis 未安装：不影响 bacmap 自身
         logger.info("gaxis upstream skipped (%s)", exc)
         return
@@ -149,7 +117,14 @@ def _register_gaxis_upstream(server: MCPServer, profile: ProfileSpec) -> None:
     if upstream is None:
         return
     try:
-        names = upstream.register(server)
+        specs = [
+            spec
+            for spec in upstream.visible_specs()
+            if upstream.allows(spec) and is_exposable_spec(spec)
+        ]
+        if read_only:
+            specs = [spec for spec in specs if is_exposable_spec(spec)]
+        names = upstream.register(server, specs=specs)
     except Exception as exc:
         logger.warning("gaxis upstream not registered: %s", exc)
         return
@@ -185,7 +160,7 @@ def _register_role_prompts(server: MCPServer) -> None:
         )(_prompt)
 
 
-def _register_legacy_tool(server: MCPServer, spec: Any, model: type, profile: ProfileSpec) -> None:
+def _register_typed_tool(server: MCPServer, spec: Any, model: type, profile: ProfileSpec) -> None:
     def _fn(params: Any) -> str:
         # 调用层二次校验（防御纵深）：发现层已按 Profile 过滤，此处再拒一次。
         if not profile.allows(spec.output_data_class):
@@ -193,10 +168,17 @@ def _register_legacy_tool(server: MCPServer, spec: Any, model: type, profile: Pr
                 {"error": f"{spec.name} exceeds profile data class {profile.max_data_class.name}"},
                 ensure_ascii=False,
             )
-        raw = spec.legacy_handler(params.model_dump(exclude_none=True))
-        return str(raw)
+        result = spec.call(
+            params,
+            ToolContext(
+                role=profile.profile.value,
+                actor=profile.actor,
+                profile=profile.profile.value,
+            ),
+        )
+        return json.dumps(result.wire_payload(), ensure_ascii=False)
 
-    # 运行时注解必须是动态生成的输入模型：MCP SDK 据此构建 JSON Schema。
+    # 运行时注解必须是输入模型：MCP SDK 据此构建 JSON Schema（模型即契约）。
     # 静态上用 Any（动态模型无静态类型），故此处显式补注解，而非抑制类型检查。
     _fn.__annotations__["params"] = model
     _fn.__name__ = spec.name
@@ -204,8 +186,8 @@ def _register_legacy_tool(server: MCPServer, spec: Any, model: type, profile: Pr
     server.tool(name=spec.name, description=spec.description)(_fn)
 
 
-def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
-    from bacmap.tasks.spec import TaskType
+def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
+    from bacmap.tasks.spec import TaskId, TaskType
 
     actor = profile.actor
 
@@ -271,13 +253,25 @@ def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
 
     @server.tool(
         name="bacmap_task_status",
-        description="查询任务状态（state: running/succeeded/failed/awaiting_approval/cancelled）。",
+        description=(
+            "查询本客户端提交的任务状态（直接提交或由本客户端创建的计划派生；"
+            "state: running/succeeded/failed/awaiting_approval/cancelled）。"
+        ),
     )
     def task_status(task_id: str) -> str:
         try:
-            st = engine.status(task_id)
+            task = engine.get_task(TaskId(task_id))
+            st = engine.status(TaskId(task_id))
         except KeyError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        if not _owns_task(engine, task, profile.actor):
+            return json.dumps(
+                {
+                    "code": "forbidden",
+                    "error": "only tasks submitted by this client can be read",
+                },
+                ensure_ascii=False,
+            )
         original_message = str(st.message or "")
         data = st.model_dump(mode="json")
         if not profile.allows(DataClass.D2):
@@ -372,7 +366,8 @@ def _register_plan_tools(server: MCPServer, engine: Any, actor: str) -> None:  #
         except ApplicationError as exc:
             return _err(exc)
 
-    _register_local_confirm(server, service, actor)
+    if actor.startswith("mcp-stdio"):
+        _register_local_confirm(server, service, actor)
 
     @server.tool(
         name="bacmap_get_plan",
@@ -399,7 +394,9 @@ def _register_plan_tools(server: MCPServer, engine: Any, actor: str) -> None:  #
             return _err(exc)
 
 
-def _register_capabilities(server: MCPServer, profile: ProfileSpec) -> None:
+def _register_capabilities(
+    server: MCPServer, profile: ProfileSpec, *, read_only: bool = False
+) -> None:
     """能力协商：客户端在调用前了解 Profile、可计划任务与长任务机制（ADR-12）。"""
     from importlib.metadata import version as _version
 
@@ -407,8 +404,8 @@ def _register_capabilities(server: MCPServer, profile: ProfileSpec) -> None:
         name="bacmap_capabilities",
         description=(
             "This bacmap instance's capabilities: server version, MCP profile and the highest "
-            "data class it may return, plannable task types, the recommended write path, and how "
-            "long-running tasks are represented. Call this first."
+            "data class it may return, read-only mode, plannable task types, the recommended "
+            "write path, and how long-running tasks are represented. Call this first."
         ),
     )
     def capabilities() -> str:
@@ -419,6 +416,8 @@ def _register_capabilities(server: MCPServer, profile: ProfileSpec) -> None:
                 "api": "mcp",
                 "profile": profile.profile.value,
                 "max_data_class": profile.max_data_class.name,
+                "read_only": read_only,
+                "write_paths_available": not read_only,
                 "plannable_task_types": [
                     "analyze",
                     "reanalyze",
@@ -430,6 +429,9 @@ def _register_capabilities(server: MCPServer, profile: ProfileSpec) -> None:
                 "recommended_write_path": (
                     "bacmap_create_plan -> user confirms in bacmap CLI/Web -> "
                     "bacmap_get_plan -> bacmap_task_status"
+                ),
+                "local_confirmation_available": (
+                    not read_only and profile.actor.startswith("mcp-stdio")
                 ),
                 "long_running": (
                     "explicit task handles; callback_url (loopback) or "
@@ -457,9 +459,40 @@ def _redacted_failure(message: str) -> dict[str, Any] | None:
     }
 
 
+def _plan_confirmation_prompt(rec: Any) -> str:
+    """本地弹窗展示完整计划内容（人看到什么就确认什么）。"""
+    lines = [
+        f"计划 {rec.plan_id} v{rec.version}",
+        f"hash {rec.plan_hash}",
+        f"创建者：{rec.created_by}",
+    ]
+    if rec.rationale:
+        lines.append(f"理由：{rec.rationale}")
+    for index, task in enumerate(rec.tasks):
+        payload = json.dumps(
+            task.model_dump(mode="json", exclude_none=True),
+            ensure_ascii=False,
+            indent=2,
+        )
+        lines.append(f"\n任务 [{index}]（{task.task_type}）：\n{payload}")
+    if rec.inputs:
+        lines.append("\n输入指纹：")
+        for path, fingerprint in rec.inputs.items():
+            lines.append(f"  {path} → {fingerprint}")
+    text = "\n".join(lines)
+    max_chars = 12000
+    if len(text) > max_chars:
+        text = (
+            text[:max_chars] + f"\n\n…（内容过长已截断，共 {len(text)} 字符；"
+            f"完整内容见 `bacmap plan show {rec.plan_id} --version {rec.version}`）"
+        )
+    return text + "\n\n确认并提交？"
+
+
 def _register_local_confirm(server: MCPServer, service: Any, actor: str) -> None:
     """B：本地系统弹窗确认（仅 stdio；人的点击即确认事实，审计 actor=local-dialog）。"""
     from bacmap.application.errors import ApplicationError
+    from bacmap.application.plans import PlanState
     from bacmap.interfaces.mcp import confirm as confirm_helpers
 
     def _err(exc: ApplicationError) -> str:
@@ -469,8 +502,9 @@ def _register_local_confirm(server: MCPServer, service: Any, actor: str) -> None
         name="bacmap_confirm_plan_locally",
         description=(
             "Open a local confirmation dialog on the bacmap workstation (stdio sessions only) "
-            "showing the plan id, version, hash and task summary. Only the human's click confirms; "
-            "if no dialog is available the reply contains the Web confirm_url instead."
+            "showing the full plan parameters, rationale, input fingerprints, id, version and "
+            "hash. Only the human's click confirms; if no dialog is available the reply "
+            "contains the Web confirm_url instead."
         ),
     )
     def confirm_plan_locally(plan_id: str, version: int) -> str:
@@ -483,11 +517,26 @@ def _register_local_confirm(server: MCPServer, service: Any, actor: str) -> None
             rec = service.get(plan_id, version)
         except ApplicationError as exc:
             return _err(exc)
-        prompt = (
-            f"计划 {rec.plan_id} v{rec.version}\n"
-            f"hash {rec.short_hash}\n"
-            f"任务：{', '.join(t.task_type for t in rec.tasks)}\n\n确认并提交？"
-        )
+        if rec.created_by != actor:
+            return json.dumps(
+                {
+                    "code": "forbidden",
+                    "error": "only the MCP client that created this plan may confirm it locally",
+                },
+                ensure_ascii=False,
+            )
+        if rec.state is not PlanState.AWAITING_CONFIRMATION:
+            return json.dumps(
+                {
+                    "code": "conflict",
+                    "error": (
+                        f"plan {plan_id} v{version} is {rec.state.value}; "
+                        "only awaiting_confirmation plans can be confirmed locally"
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        prompt = _plan_confirmation_prompt(rec)
         if confirm_helpers.ask_local_confirmation(prompt) is True:
             try:
                 return json.dumps(
@@ -547,7 +596,7 @@ def _register_record_tool(server: MCPServer, engine: Any, profile: ProfileSpec) 
         except ValueError as exc:
             return json.dumps({"code": "validation_error", "error": str(exc)}, ensure_ascii=False)
         try:
-            tid = engine.submit(TaskType.RECORD, payload, f"{profile.actor} (record_data)")
+            tid = engine.submit(TaskType.RECORD, payload, profile.actor)
         except ValueError as exc:
             return json.dumps({"code": "validation_error", "error": str(exc)}, ensure_ascii=False)
         return json.dumps(
@@ -742,17 +791,20 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
     @server.tool(
         name="bacmap_task_result",
         description=(
-            "Result summary of a finished task: state, run_id and gate verdicts (per sample when "
-            "this profile may see single-strain data, otherwise counts only). Large files and "
-            "reports are not returned; open them in the bacmap Web console."
+            "Result summary of this client's finished task: state, run_id and gate verdicts "
+            "(per sample when this profile may see single-strain data, otherwise counts only). "
+            "Large files and reports are not returned; open them in the bacmap Web console."
         ),
     )
     def task_result(task_id: str) -> str:
         try:
+            task = engine.get_task(TaskId(task_id))
             st = engine.status(TaskId(task_id))
             result = engine.workflow_result(TaskId(task_id))
         except KeyError:
             return _err("not_found", f"no such task: {task_id}")
+        if not _owns_task(engine, task, profile.actor):
+            return _err("forbidden", "only tasks submitted by this client can be read")
         out: dict[str, Any] = {"task_id": task_id, "state": st.state.value, "finished": False}
         if result is not None:
             out["finished"] = True
@@ -808,9 +860,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             except KeyError:
                 return _err("not_found", f"no such task: {task_id}")
             if not _owns_task(engine, task, profile.actor):
-                return _err(
-                    "forbidden", "only tasks submitted by this client can be read"
-                )
+                return _err("forbidden", "only tasks submitted by this client can be read")
         if plan_id:
             from pathlib import Path
 
@@ -822,9 +872,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             except NotFound:
                 return _err("not_found", f"no such plan: {plan_id}")
             if plan.created_by != profile.actor:
-                return _err(
-                    "forbidden", "only plans created by this client can be read"
-                )
+                return _err("forbidden", "only plans created by this client can be read")
         cursor = max(0, after)
         deadline = _time.monotonic() + max(0, min(wait_seconds, 30))
         items: list[dict[str, Any]] = []

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from bacmap.core.utils import load_screen_hits, parse_gspec_report
 
 _GSPEC_JSON = {
@@ -56,10 +58,21 @@ class TestParseGspecReport:
         assert row["#FILE"] == "/data/contigs.fasta"
 
     def test_empty_and_invalid(self):
+        from bacmap.core.utils import GspecReportError
+
         assert parse_gspec_report("") == []
-        assert parse_gspec_report("not json") == []
-        assert parse_gspec_report('{"files": []}') == []
-        assert parse_gspec_report('{"files": [{"hits": null}]}') == []
+        with pytest.raises(GspecReportError):
+            parse_gspec_report("not json")
+        with pytest.raises(GspecReportError):
+            parse_gspec_report('{"files": []}')
+        with pytest.raises(GspecReportError):
+            parse_gspec_report('{"schema": "gspec.report/1", "files": null}')
+        with pytest.raises(GspecReportError):
+            parse_gspec_report('{"schema": "gspec.error/1", "code": "X", "message": "boom"}')
+        assert parse_gspec_report(
+            '{"schema": "gspec.report/1", "files": [{"hits": null}]}'
+        ) == []
+        assert parse_gspec_report('{"schema": "gspec.report/1", "files": []}') == []
 
 
 class TestLoadScreenHits:

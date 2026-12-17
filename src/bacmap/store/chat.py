@@ -361,10 +361,12 @@ class ChatStore:
         cards: list[dict[str, Any]] | None = None,
         backend_id: str = "",
     ) -> ChatMessage:
-        now = _now()
         message_id = "cm_" + secrets.token_hex(8)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            # 在持有写锁后取时间，并发 append 的顺序与提交顺序一致；展示排序
+            # 仍以 rowid 为主键，时间戳相等/乱序也不会颠倒提交顺序。
+            now = _now()
             owned = self._conn.execute(
                 "SELECT title FROM chat_sessions"
                 " WHERE session_id = ? AND owner_user_id = ?",
@@ -419,28 +421,49 @@ class ChatStore:
     def list_recent_messages(
         self, session_id: str, owner_user_id: str, *, limit: int = 200
     ) -> list[ChatMessage]:
-        """最近 N 条消息（按时间倒序取后反转为正序）——长会话传最近上下文。"""
+        """最近 N 条消息（按提交序取后反转为正序）——长会话传最近上下文。"""
         if self.get_session(session_id, owner_user_id) is None:
             raise KeyError(session_id)
         rows = self._conn.execute(
             "SELECT m.* FROM chat_messages m"
             " INNER JOIN chat_sessions s ON s.session_id = m.session_id"
             " WHERE m.session_id = ? AND s.owner_user_id = ?"
-            " ORDER BY m.created_at DESC, m.message_id DESC LIMIT ?",
+            " ORDER BY m.rowid DESC LIMIT ?",
             (session_id, owner_user_id, max(1, min(limit, 2000))),
         ).fetchall()
         return [_message_from(r) for r in reversed(rows)]
 
     def list_messages(
-        self, session_id: str, owner_user_id: str, *, limit: int = 200
+        self,
+        session_id: str,
+        owner_user_id: str,
+        *,
+        limit: int = 200,
+        before: str | None = None,
     ) -> list[ChatMessage]:
+        """返回最近 N 条消息（正序）；``before=message_id`` 向前翻页到更早历史。"""
         if self.get_session(session_id, owner_user_id) is None:
             raise KeyError(session_id)
+        params: list[Any] = [session_id, owner_user_id]
+        cursor_clause = ""
+        if before:
+            cursor = self._conn.execute(
+                "SELECT rowid FROM chat_messages"
+                " WHERE session_id = ? AND message_id = ?",
+                (session_id, before),
+            ).fetchone()
+            if cursor is None:
+                return []
+            cursor_clause = " AND m.rowid < ?"
+            params.append(int(cursor[0]))
+        capped = max(1, min(limit, 2000))
+        params.append(capped)
         rows = self._conn.execute(
-            "SELECT m.* FROM chat_messages m"
+            "SELECT m.* FROM chat_messages m"  # noqa: S608 — cursor_clause 为模块内常量
             " INNER JOIN chat_sessions s ON s.session_id = m.session_id"
             " WHERE m.session_id = ? AND s.owner_user_id = ?"
-            " ORDER BY m.created_at ASC, m.message_id ASC LIMIT ?",
-            (session_id, owner_user_id, max(1, min(limit, 2000))),
+            + cursor_clause
+            + " ORDER BY m.rowid DESC LIMIT ?",
+            params,
         ).fetchall()
-        return [_message_from(r) for r in rows]
+        return [_message_from(r) for r in reversed(rows)]

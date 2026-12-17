@@ -16,8 +16,9 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -262,16 +263,26 @@ class QuerySubject:
 
     def summary(self) -> dict[str, Any]:
         """可安全展示的命中摘要（不含患者身份字段）。"""
-        lab_hits = [
-            {
+        lab_hits: list[dict[str, str]] = []
+        seen_labs: set[tuple[str, str, str]] = set()
+        for row in self.labs:
+            if not (
+                row.get("interpretation") in {"R", "I", "S"}
+                or "耐药" in row.get("interpretation", "")
+            ):
+                continue
+            hit = {
                 "test_name": row.get("test_name", ""),
                 "result": row.get("result", ""),
                 "interpretation": row.get("interpretation", ""),
             }
-            for row in self.labs
-            if row.get("interpretation") in {"R", "I", "S"}
-            or "耐药" in row.get("interpretation", "")
-        ][:5]
+            key = (hit["test_name"], hit["result"], hit["interpretation"])
+            if key in seen_labs:
+                continue
+            seen_labs.add(key)
+            lab_hits.append(hit)
+            if len(lab_hits) >= 5:
+                break
         return {
             "strain_id": self.strain_id,
             "specimen_id": self.specimen_id,
@@ -279,8 +290,8 @@ class QuerySubject:
             "species": self.species,
             "serotype": self.serotype,
             "mlst_st": self.mlst_st,
-            "amr_genes": self.amr_genes[:12],
-            "plasmid_types": self.plasmid_types[:8],
+            "amr_genes": list(dict.fromkeys(self.amr_genes))[:12],
+            "plasmid_types": list(dict.fromkeys(self.plasmid_types))[:8],
             "analysis_date": self.analysis_date,
             "province": self.metadata.get("province", ""),
             "sample_source": self.metadata.get("sample_source", ""),
@@ -298,11 +309,77 @@ def _text(value: Any) -> str:
     return str(value if value is not None else "").strip().casefold()
 
 
+@dataclass(frozen=True)
+class ParsedDate:
+    """日期值及其精度（1=年，2=月，3=日）。"""
+
+    year: int
+    month: int
+    day: int
+    precision: int
+    start: date
+    end: date
+
+
+_DATE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^(\d{4})$"), 1),
+    (re.compile(r"^(\d{4})[-/.](\d{1,2})$"), 2),
+    (re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T ].*)?$"), 3),
+    (re.compile(r"^(\d{4})(\d{2})(\d{2})$"), 3),
+    (re.compile(r"^(\d{4})(\d{2})$"), 2),
+)
+
+
+def parse_date(value: Any) -> ParsedDate | None:
+    """严格解析文档允许的日期（YYYY / YYYY-MM / YYYY-MM-DD）。
+
+    只接受以四位年份开头的 ISO 风格日期及紧凑 ``YYYYMMDD``/``YYYYMM``；
+    ``05/01/2026`` 等歧义格式返回 ``None``，不再静默按数字切片。
+    """
+    raw = str(value if value is not None else "").strip()
+    if not raw:
+        return None
+    for pattern, precision in _DATE_PATTERNS:
+        match = pattern.match(raw)
+        if match is None:
+            continue
+        try:
+            year = int(match.group(1))
+            month = int(match.group(2)) if precision >= 2 else 1
+            day = int(match.group(3)) if precision >= 3 else 1
+            if not 1 <= year <= 9999:
+                return None
+            start = date(year, month, day)
+        except ValueError:
+            return None
+        if precision == 1:
+            end = date(year + 1, 1, 1) if year < 9999 else date.max
+        elif precision == 2:
+            if month == 12:
+                end = date(year + 1, 1, 1) if year < 9999 else date.max
+            else:
+                end = date(year, month + 1, 1)
+        else:
+            end = start + timedelta(days=1) if start < date.max else date.max
+        return ParsedDate(year, start.month, start.day, precision, start, end)
+    return None
+
+
+def period_key(value: Any) -> str:
+    """把日期降精度到时间桶（年或年月）；无法解析返回空串。"""
+    parsed = parse_date(value)
+    if parsed is None:
+        return ""
+    if parsed.precision >= 2:
+        return f"{parsed.year:04d}-{parsed.month:02d}"
+    return f"{parsed.year:04d}"
+
+
 def _date_key(value: Any) -> tuple[int, str]:
-    digits = re.sub(r"\D", "", str(value or ""))
-    if len(digits) >= 8:
-        return int(digits[:8]), ""
-    return 0, _text(value)
+    parsed = parse_date(value)
+    if parsed is None:
+        return 0, _text(value)
+    return parsed.start.year * 10000 + parsed.start.month * 100 + parsed.start.day, ""
 
 
 def _number(value: Any) -> float | None:
@@ -317,25 +394,45 @@ def _scalar_match(actual: Any, op: QueryOp, expected: Any, kind: str) -> bool:
         return bool(actual) is bool(expected)
     if op in {QueryOp.IN, QueryOp.NOT_IN}:
         values = expected if isinstance(expected, list) else [expected]
+        if kind in {"date", "number"}:
+            if kind == "date" and parse_date(actual) is None:
+                return False
+            if kind == "number" and _number(actual) is None:
+                return False
         hit = any(_scalar_eq(actual, item, kind) for item in values)
         return not hit if op is QueryOp.NOT_IN else hit
     if op is QueryOp.EQ:
         return _scalar_eq(actual, expected, kind)
     if op is QueryOp.NE:
+        if kind in {"date", "number"} and _scalar_compare(actual, expected, kind) is None:
+            return False
         return not _scalar_eq(actual, expected, kind)
     if op is QueryOp.CONTAINS:
         return _text(expected) in _text(actual)
     if op is QueryOp.GTE:
+        if kind == "date":
+            left, right = parse_date(actual), parse_date(expected)
+            return left is not None and right is not None and left.end > right.start
         compared = _scalar_compare(actual, expected, kind)
         return compared is not None and compared >= 0
     if op is QueryOp.LTE:
+        if kind == "date":
+            left, right = parse_date(actual), parse_date(expected)
+            return left is not None and right is not None and left.start < right.end
         compared = _scalar_compare(actual, expected, kind)
         return compared is not None and compared <= 0
     return False
 
 
 def _scalar_eq(actual: Any, expected: Any, kind: str) -> bool:
-    if kind in {"date", "number"}:
+    if kind == "date":
+        left, right = parse_date(actual), parse_date(expected)
+        if left is None or right is None:
+            return False
+        # 期望值的精度决定匹配区间：如 "2026-01" 覆盖整个一月，
+        # 而实际只精确到月/年的日期也可被更粗的期望区间匹配。
+        return right.start <= left.start and left.end <= right.end
+    if kind == "number":
         compared = _scalar_compare(actual, expected, kind)
         return compared == 0
     return _text(actual) == _text(expected)
@@ -348,10 +445,10 @@ def _scalar_compare(actual: Any, expected: Any, kind: str) -> int | None:
             return None
         return (num_left > num_right) - (num_left < num_right)
     if kind == "date":
-        date_left, date_right = _date_key(actual), _date_key(expected)
-        if date_left[0] == 0 or date_right[0] == 0:
+        date_left, date_right = parse_date(actual), parse_date(expected)
+        if date_left is None or date_right is None:
             return None
-        return (date_left > date_right) - (date_left < date_right)
+        return (date_left.start > date_right.start) - (date_left.start < date_right.start)
     text_left, text_right = _text(actual), _text(expected)
     return (text_left > text_right) - (text_left < text_right)
 
@@ -377,10 +474,38 @@ def _lab_condition(row: dict[str, str], condition: QueryCondition) -> bool:
     return _scalar_match(actual, condition.op, condition.value, spec.kind)
 
 
+def _is_negating_lab_condition(condition: QueryCondition) -> bool:
+    return condition.op in {QueryOp.NE, QueryOp.NOT_IN} or (
+        condition.op is QueryOp.EXISTS and bool(condition.value) is False
+    )
+
+
+def _positive_lab_condition(condition: QueryCondition) -> QueryCondition:
+    if condition.op is QueryOp.NE:
+        return condition.model_copy(update={"op": QueryOp.EQ})
+    if condition.op is QueryOp.NOT_IN:
+        return condition.model_copy(update={"op": QueryOp.IN})
+    if condition.op is QueryOp.EXISTS:
+        return condition.model_copy(update={"value": True})
+    return condition
+
+
+def _lab_positive_match(row: dict[str, str], condition: QueryCondition) -> bool:
+    return _lab_condition(row, _positive_lab_condition(condition))
+
+
+def _lab_negative_holds(subject: QuerySubject, condition: QueryCondition) -> bool:
+    """否定谓词：不存在满足对应正条件的化验行（空实验室集合下为真）。"""
+    positive = _positive_lab_condition(condition)
+    return not any(_lab_positive_match(row, positive) for row in subject.labs)
+
+
 def evaluate_condition(subject: QuerySubject, condition: QueryCondition) -> bool:
     spec = FIELD_REGISTRY[condition.field]
     if spec.source == "lab":
-        return any(_lab_condition(row, condition) for row in subject.labs)
+        if _is_negating_lab_condition(condition):
+            return _lab_negative_holds(subject, condition)
+        return any(_lab_positive_match(row, condition) for row in subject.labs)
     actual = subject.value(condition.field)
     if spec.kind == "list":
         return _list_match(actual, condition.op, condition.value)
@@ -388,15 +513,52 @@ def evaluate_condition(subject: QuerySubject, condition: QueryCondition) -> bool
 
 
 def evaluate_dsl(subject: QuerySubject, dsl: QueryDSL) -> bool:
-    lab_conditions = [c for c in dsl.all if FIELD_REGISTRY[c.field].source == "lab"]
-    other_conditions = [c for c in dsl.all if FIELD_REGISTRY[c.field].source != "lab"]
-    if not all(evaluate_condition(subject, c) for c in other_conditions):
+    """行级语义：阳性化验条件须由同一化验行同时满足，否定条件按“无满足行”判定。
+
+    - ``all`` 内的非化验条件为常量，必须全部为真；
+    - 阳性化验条件（eq/in/contains/gte/lte/exists=true）在 ``all`` 与 ``any``
+      之间共享同一行作用域：``exists row: all_lab(row) AND any_lab(row)``；
+    - 否定化验谓词（ne/not_in/exists=false）等价于其正条件不存在满足行，
+      因此空 ``labs`` 集合下 ``exists false``、``ne``、``not_in`` 为真；
+    - ``any`` 中的非化验条件与否定化验谓词仍按 OR 组合。
+    """
+    nonlab_all = [
+        c for c in dsl.all if FIELD_REGISTRY[c.field].source != "lab"
+    ]
+    if not all(evaluate_condition(subject, c) for c in nonlab_all):
         return False
-    if lab_conditions and not any(
-        all(_lab_condition(row, c) for c in lab_conditions) for row in subject.labs
+
+    lab_all = [c for c in dsl.all if FIELD_REGISTRY[c.field].source == "lab"]
+    lab_all_negative = [c for c in lab_all if _is_negating_lab_condition(c)]
+    lab_all_positive = [c for c in lab_all if not _is_negating_lab_condition(c)]
+    if not all(_lab_negative_holds(subject, c) for c in lab_all_negative):
+        return False
+    if lab_all_positive and not any(
+        all(_lab_positive_match(row, c) for c in lab_all_positive)
+        for row in subject.labs
     ):
         return False
-    return not dsl.any or any(evaluate_condition(subject, c) for c in dsl.any)
+    if not dsl.any:
+        return True
+
+    lab_any = [c for c in dsl.any if FIELD_REGISTRY[c.field].source == "lab"]
+    nonlab_any = [c for c in dsl.any if FIELD_REGISTRY[c.field].source != "lab"]
+    if any(evaluate_condition(subject, c) for c in nonlab_any):
+        return True
+    lab_any_negative = [c for c in lab_any if _is_negating_lab_condition(c)]
+    if any(_lab_negative_holds(subject, c) for c in lab_any_negative):
+        return True
+    lab_any_positive = [c for c in lab_any if not _is_negating_lab_condition(c)]
+    if not lab_any_positive:
+        return False
+    for row in subject.labs:
+        if lab_all_positive and not all(
+            _lab_positive_match(row, c) for c in lab_all_positive
+        ):
+            continue
+        if any(_lab_positive_match(row, c) for c in lab_any_positive):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +571,27 @@ def _chunks(values: list[str], size: int = 800) -> Iterator[list[str]]:
         yield values[start : start + size]
 
 
+def _safe_ascii_needle(value: Any) -> str | None:
+    """若规范化后的值只含可打印 ASCII，则返回它；否则返回 None（跳过预筛）。"""
+    normalized = _text(value)
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in normalized):
+        return None
+    return normalized
+
+
+def _non_ascii_fallback(expression: str) -> str:
+    # 任何包含控制字符/非 ASCII 的行都可能是 Python casefold/trim 后的命中，
+    # 必须无条件作为候选保留；仅纯 ASCII 行才可用 SQLite 的 TRIM/LOWER 等价判断。
+    return f"COALESCE({expression},'') GLOB '*[^ -~]*'"
+
+
 def _prefilter(dsl: QueryDSL) -> tuple[str, list[Any]]:
-    """对索引字段做 SQL 预筛（只是优化；最终仍由 Python 求值器判定）。"""
+    """对索引字段做 SQL 预筛（只是优化；最终仍由 Python 求值器判定）。
+
+    预筛谓词必须严格是 Python 求值器命中集的超集：仅对可打印 ASCII 查询值
+    启用，并对含非 ASCII/控制字符的存储行无条件放行（Python casefold/strip
+    与 SQLite 的 LOWER/TRIM 并不完全等价）。
+    """
     clauses: list[str] = []
     params: list[Any] = []
     for condition in dsl.all:
@@ -423,85 +604,111 @@ def _prefilter(dsl: QueryDSL) -> tuple[str, list[Any]]:
             params.extend(list_params)
             continue
         if spec.kind in {"date", "number"}:
-            # Python normalizes dates by digits and numbers by float; raw SQL
-            # text comparison is not a conservative superset (e.g. "2026-01-05"
-            # vs "20260105", or 100.0 vs "100"). Let the evaluator decide.
+            # Python 按日期精度区间 / float 解析比较；SQL 文本比较不是超集。
             continue
         column = spec.column
-        if condition.op is QueryOp.EQ:
-            clauses.append(f"LOWER(COALESCE(g.{column},'')) = LOWER(?)")
-            params.append(condition.value)
+        col_expr = f"g.{column}"
+        fallback = _non_ascii_fallback(col_expr)
+        sql_col = f"LOWER(TRIM(COALESCE({col_expr},'')))"
+        if condition.op is QueryOp.EQ and not isinstance(
+            condition.value, (list, dict)
+        ):
+            needle = _safe_ascii_needle(condition.value)
+            if needle is None:
+                continue
+            clauses.append(f"({sql_col} = ? OR {fallback})")
+            params.append(needle)
         elif condition.op is QueryOp.IN and isinstance(condition.value, list):
-            placeholders = ",".join("LOWER(?)" for _ in condition.value)
-            clauses.append(
-                f"LOWER(COALESCE(g.{column},'')) IN ({placeholders})"
-            )
-            params.extend(condition.value)
+            needles: list[str] = []
+            safe = True
+            for item in condition.value:
+                needle = _safe_ascii_needle(item)
+                if needle is None:
+                    safe = False
+                    break
+                needles.append(needle)
+            if not safe or not needles:
+                continue
+            placeholders = ",".join("?" for _ in needles)
+            clauses.append(f"({sql_col} IN ({placeholders}) OR {fallback})")
+            params.extend(needles)
         elif condition.op is QueryOp.CONTAINS:
-            clauses.append(
-                f"INSTR(LOWER(COALESCE(g.{column},'')), LOWER(?)) > 0"
-            )
-            params.append(condition.value)
-        elif condition.op is QueryOp.GTE:
-            clauses.append(f"g.{column} >= ?")
-            params.append(condition.value)
-        elif condition.op is QueryOp.LTE:
-            clauses.append(f"g.{column} <= ?")
-            params.append(condition.value)
+            needle = _safe_ascii_needle(condition.value)
+            if needle is None:
+                continue
+            clauses.append(f"(INSTR({sql_col}, ?) > 0 OR {fallback})")
+            params.append(needle)
     return (" AND ".join(clauses), params)
 
 
 def _list_prefilter(condition: QueryCondition) -> tuple[list[str], list[Any]]:
-    """基因/质粒列表的 SQL 预筛（子串语义，与 Python 求值一致）。"""
+    """基因列表的保守 SQL 预筛；质粒 JSON 文本（含转义/Unicode）不做预筛。"""
+    if condition.field == "plasmid":
+        # plasmid_types 是 ensure_ascii JSON 文本，SQL 子串会被 \\uXXXX 与转义
+        # 引号破坏；N<=100 的受控 DSL 由 Python json.loads 后判断。
+        return [], []
+    values = condition.value if isinstance(condition.value, list) else []
+    needles: list[str] = []
+    safe = True
+    for value in values:
+        needle = _safe_ascii_needle(value)
+        if needle is None:
+            safe = False
+            break
+        needles.append(needle)
+    gene_expr = "ag.gene_name"
+    fallback = _non_ascii_fallback(gene_expr)
+    match_sql = f"(INSTR(LOWER(TRIM(COALESCE({gene_expr},''))), ?) > 0 OR {fallback})"
+
+    def _exists(needle: str) -> tuple[str, list[Any]]:
+        return (
+            "EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608 — 常量片段 + ? 占位符
+            " WHERE ag.strain_id = g.strain_id"
+            f" AND {match_sql})",
+            [needle],
+        )
+
     clauses: list[str] = []
     params: list[Any] = []
-    values = condition.value if isinstance(condition.value, list) else []
-    if condition.field == "plasmid":
-        exprs = [
-            "INSTR(LOWER(COALESCE(g.plasmid_types,'')), LOWER(?)) > 0"
-            for _ in values
-        ]
-        params.extend(values)
-        if condition.op is QueryOp.CONTAINS_NONE:
-            clauses.append("NOT (" + " OR ".join(exprs) + ")")
-        elif condition.op is QueryOp.CONTAINS_ANY:
-            clauses.append("(" + " OR ".join(exprs) + ")")
-        else:
-            # CONTAINS_ALL: every listed value must be present.
-            clauses.extend(exprs)
-        return clauses, params
-    sub = " OR ".join(
-        "INSTR(LOWER(ag.gene_name), LOWER(?)) > 0" for _ in values
-    )
     if condition.op is QueryOp.CONTAINS_NONE:
+        if not safe or not needles:
+            return [], []
+        parts = " OR ".join(match_sql for _ in needles)
         clauses.append(
-            "NOT EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608
-            f" WHERE ag.strain_id = g.strain_id AND ({sub}))"
+            "NOT EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608 — 常量片段 + ? 占位符
+            " WHERE ag.strain_id = g.strain_id"
+            f" AND ({parts}))"
         )
-        params.extend(values)
+        params.extend(needles)
         return clauses, params
     if condition.op is QueryOp.CONTAINS_ANY:
-        clause = (
-            "EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608 — ? placeholders only
-            " WHERE ag.strain_id = g.strain_id"
-            f" AND ({sub}))"
-        )
-        clauses.append(clause)
-        params.extend(values)
-        return clauses, params
-    # CONTAINS_ALL: every listed value must exist in its own row.
-    for value in values:
+        # 任一 needle 无法安全预筛时整体跳过（否则可能误删命中）。
+        if not safe or not needles:
+            return [], []
+        parts = " OR ".join(match_sql for _ in needles)
         clauses.append(
-            "EXISTS (SELECT 1 FROM strain_amr_genes ag"
+            "EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608 — 常量片段 + ? 占位符
             " WHERE ag.strain_id = g.strain_id"
-            " AND INSTR(LOWER(ag.gene_name), LOWER(?)) > 0)"
+            f" AND ({parts}))"
         )
-        params.append(value)
+        params.extend(needles)
+        return clauses, params
+    # CONTAINS_ALL：每个 value 独立要求存在一行；不可安全预筛的 needle 略过。
+    for needle in needles:
+        clause, clause_params = _exists(needle)
+        clauses.append(clause)
+        params.extend(clause_params)
     return clauses, params
 
 
 def _read_index_rows(
-    home: Path, *, dsl: QueryDSL | None = None, strain_ids: list[str] | None = None
+    home: Path,
+    *,
+    dsl: QueryDSL | None = None,
+    strain_ids: list[str] | None = None,
+    after_strain_id: str | None = None,
+    limit: int | None = None,
+    order_by_strain_id: bool = False,
 ) -> list[sqlite3.Row]:
     if strain_ids is not None and len(strain_ids) > 800:
         merged: list[sqlite3.Row] = []
@@ -525,14 +732,26 @@ def _read_index_rows(
         placeholders = ",".join("?" for _ in strain_ids)
         clauses.append(f"g.strain_id IN ({placeholders})")
         params.extend(strain_ids)
+    if after_strain_id is not None:
+        clauses.append("g.strain_id > ?")
+        params.append(after_strain_id)
     where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
+    if order_by_strain_id or after_strain_id is not None:
+        order_sql = " ORDER BY g.strain_id ASC"
+    else:
+        order_sql = " ORDER BY g.analysis_date DESC"
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ?"
+        params.append(max(1, int(limit)))
     sql = (
         "SELECT g.*,"  # noqa: S608 — where 片段只含常量与 ? 占位符
         " (SELECT group_concat(ag.gene_name, '|') FROM strain_amr_genes ag"
         "  WHERE ag.strain_id = g.strain_id) AS amr_gene_list"
         " FROM strain_genotype_index g"
         + where_sql
-        + " ORDER BY g.analysis_date DESC"
+        + order_sql
+        + limit_sql
     )
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
@@ -654,7 +873,7 @@ def _load_lab_chunk(
         " result, interpretation"
         " FROM lab_results WHERE ("
         + ") OR (".join(lab_clauses)
-        + ")",
+        + ") ORDER BY created_at DESC, rowid DESC",
         lab_params,
     ).fetchall()
     strain_set = set(chunk)
@@ -746,17 +965,9 @@ def _identity_ids(
     return specimens, isolates
 
 
-def load_subjects(
-    home: Path | str,
-    *,
-    dsl: QueryDSL | None = None,
-    strain_ids: list[str] | None = None,
-    limit: int | None = None,
+def _subjects_from_rows(
+    home: Path, rows: list[sqlite3.Row]
 ) -> list[QuerySubject]:
-    home = Path(home)
-    rows = _read_index_rows(home, dsl=dsl, strain_ids=strain_ids)
-    if limit is not None:
-        rows = rows[: max(0, limit)]
     if not rows:
         return []
     ids = [str(row["strain_id"]) for row in rows]
@@ -768,11 +979,22 @@ def load_subjects(
         genes = str(row["amr_gene_list"] or "")
         plasmid_raw = str(row["plasmid_types"] or "[]")
         try:
-            plasmid_types = [
+            plasmid_items = [
                 str(item) for item in json.loads(plasmid_raw) if str(item).strip()
             ]
         except ValueError:
-            plasmid_types = [item for item in plasmid_raw.split("|") if item]
+            plasmid_items = [item for item in plasmid_raw.split("|") if item]
+        # 同一 test_name 以最新行（created_at DESC, rowid DESC）为准，与
+        # stats.load_lab_phenotypes 的最新结果优先规则保持一致。
+        seen_tests: set[str] = set()
+        subject_labs: list[dict[str, str]] = []
+        for row_lab in labs.get(strain_id, []):
+            test_key = str(row_lab.get("test_name") or "").strip().casefold()
+            if test_key and test_key in seen_tests:
+                continue
+            if test_key:
+                seen_tests.add(test_key)
+            subject_labs.append(dict(row_lab))
         subjects.append(
             QuerySubject(
                 strain_id=strain_id,
@@ -781,8 +1003,10 @@ def load_subjects(
                 serotype=str(row["serotype"] or ""),
                 mlst_scheme=str(row["mlst_scheme"] or ""),
                 mlst_st=str(row["mlst_st"] or ""),
-                plasmid_types=plasmid_types,
-                amr_genes=[item for item in genes.split("|") if item],
+                plasmid_types=list(dict.fromkeys(plasmid_items)),
+                amr_genes=list(
+                    dict.fromkeys(item for item in genes.split("|") if item)
+                ),
                 analysis_date=str(row["analysis_date"] or ""),
                 genome_size=row["genome_size"],
                 contigs=row["contigs"],
@@ -795,10 +1019,42 @@ def load_subjects(
                 or str(row["specimen_id"] or ""),
                 isolate_id=str(row["isolate_id"] or ""),
                 metadata=metadata.get(strain_id, {}),
-                labs=labs.get(strain_id, []),
+                labs=subject_labs,
             )
         )
     return subjects
+
+
+def load_subjects(
+    home: Path | str,
+    *,
+    dsl: QueryDSL | None = None,
+    strain_ids: list[str] | None = None,
+    limit: int | None = None,
+) -> list[QuerySubject]:
+    home = Path(home)
+    rows = _read_index_rows(home, dsl=dsl, strain_ids=strain_ids)
+    if limit is not None:
+        rows = rows[: max(0, limit)]
+    return _subjects_from_rows(home, rows)
+
+
+def _load_subject_page(
+    home: Path,
+    dsl: QueryDSL,
+    *,
+    after_strain_id: str | None,
+    limit: int,
+) -> list[QuerySubject]:
+    """按 strain_id keyset 分页加载求值对象（确定性遍历全量索引）。"""
+    rows = _read_index_rows(
+        home,
+        dsl=dsl,
+        after_strain_id=after_strain_id,
+        limit=max(1, limit),
+        order_by_strain_id=True,
+    )
+    return _subjects_from_rows(home, rows)
 
 
 def preview_query(
@@ -964,14 +1220,40 @@ def _row_to_queryer(row: sqlite3.Row, *, match_count: int = 0) -> Queryer:
     )
 
 
+def _row_to_match(row: sqlite3.Row) -> HotspotMatch:
+    try:
+        evidence = json.loads(str(row["evidence_json"] or "{}"))
+    except ValueError:
+        evidence = {}
+    return HotspotMatch(
+        match_id=str(row["match_id"]),
+        hotspot_id=str(row["hotspot_id"]),
+        queryer_id=str(row["queryer_id"]),
+        queryer_name=str(row["queryer_name"] or ""),
+        queryer_version=int(row["queryer_version"]),
+        subject_type=str(row["subject_type"]),
+        subject_id=str(row["subject_id"]),
+        run_id=str(row["run_id"] or ""),
+        specimen_id=str(row["specimen_id"] or ""),
+        isolate_id=str(row["isolate_id"] or ""),
+        evidence=evidence if isinstance(evidence, dict) else {},
+        matched_at=str(row["matched_at"]),
+        seen_at=str(row["user_seen_at"] or row["seen_at"] or ""),
+        dismissed_at=str(row["dismissed_at"] or ""),
+    )
+
+
 class HotspotStore:
     def __init__(self, home: Path | str) -> None:
         self.home = Path(home)
         self.db = research_db_path(home)
         migrate(self.db, RESEARCH_MIGRATIONS)
-        self._conn = sqlite3.connect(str(self.db), isolation_level=None)
+        self._conn = sqlite3.connect(
+            str(self.db), isolation_level=None, timeout=30
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA busy_timeout = 30000")
 
     def close(self) -> None:
         self._conn.close()
@@ -981,6 +1263,29 @@ class HotspotStore:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Write transaction serializing read-modify-write across connections.
+
+        ``isolation_level=None`` means autocommit by default; matching
+        reconciliation and add_matches need an explicit ``BEGIN IMMEDIATE`` so
+        two watcher/scan connections cannot both observe "no row" and insert
+        duplicates with different run ids.
+        """
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     # ---- hotspots ---------------------------------------------------------
     def create_hotspot(
@@ -1165,12 +1470,27 @@ class HotspotStore:
 
     def delete_queryer(self, queryer_id: str, actor: str = "cli") -> None:
         queryer = self.get_queryer(queryer_id)
-        self._conn.execute(
-            "DELETE FROM research_query_matches WHERE queryer_id = ?", (queryer_id,)
-        )
-        self._conn.execute(
-            "DELETE FROM research_queryers WHERE queryer_id = ?", (queryer_id,)
-        )
+        with self._transaction():
+            match_ids = [
+                str(row["match_id"])
+                for row in self._conn.execute(
+                    "SELECT match_id FROM research_query_matches WHERE queryer_id = ?",
+                    (queryer_id,),
+                ).fetchall()
+            ]
+            for chunk in _chunks(match_ids, 500):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM research_match_reads WHERE match_id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                )
+            self._conn.execute(
+                "DELETE FROM research_query_matches WHERE queryer_id = ?",
+                (queryer_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM research_queryers WHERE queryer_id = ?", (queryer_id,)
+            )
         self.append_event(
             queryer.hotspot_id,
             "queryer.deleted",
@@ -1192,71 +1512,163 @@ class HotspotStore:
         if not rows:
             return 0
         inserted = 0
-        for row in rows:
-            subject_type = str(row.get("subject_type", "strain"))
-            subject_id = str(row["subject_id"])
-            existing = self._conn.execute(
-                "SELECT match_id, run_id FROM research_query_matches"
-                " WHERE queryer_id = ? AND queryer_version = ?"
-                " AND subject_type = ? AND subject_id = ?"
-                " ORDER BY matched_at DESC LIMIT 1",
-                (
-                    row["queryer_id"],
-                    row["queryer_version"],
-                    subject_type,
-                    subject_id,
-                ),
-            ).fetchone()
-            now = str(row.get("matched_at") or _now())
-            evidence_json = json.dumps(row.get("evidence", {}), ensure_ascii=False)
-            new_run_id = str(row.get("run_id") or "")
-            if existing is not None:
-                # Deduplicate per (queryer, version, subject) regardless of run_id:
-                # re-analysis of the same strain must not add duplicate matches or
-                # new unread items. Refresh provenance on the existing row while
-                # preserving seen/dismissed state.
-                self._conn.execute(
-                    "UPDATE research_query_matches SET run_id = ?, specimen_id = ?,"
-                    " isolate_id = ?, evidence_json = ?, matched_at = ?"
-                    " WHERE match_id = ?",
+        with self._transaction():
+            for row in rows:
+                subject_type = str(row.get("subject_type", "strain"))
+                subject_id = str(row["subject_id"])
+                existing = self._conn.execute(
+                    "SELECT match_id, run_id FROM research_query_matches"
+                    " WHERE queryer_id = ? AND queryer_version = ?"
+                    " AND subject_type = ? AND subject_id = ?"
+                    " ORDER BY matched_at DESC, match_id DESC LIMIT 1",
                     (
-                        new_run_id or str(existing["run_id"] or ""),
+                        row["queryer_id"],
+                        row["queryer_version"],
+                        subject_type,
+                        subject_id,
+                    ),
+                ).fetchone()
+                now = str(row.get("matched_at") or _now())
+                evidence_json = json.dumps(row.get("evidence", {}), ensure_ascii=False)
+                new_run_id = str(row.get("run_id") or "")
+                if existing is not None:
+                    # Deduplicate per (queryer, version, subject) regardless of run_id:
+                    # re-analysis of the same strain must not add duplicate matches or
+                    # new unread items. Refresh provenance on the existing row while
+                    # preserving seen/dismissed state.
+                    self._conn.execute(
+                        "UPDATE research_query_matches SET run_id = ?, specimen_id = ?,"
+                        " isolate_id = ?, evidence_json = ?, matched_at = ?"
+                        " WHERE match_id = ?",
+                        (
+                            new_run_id or str(existing["run_id"] or ""),
+                            row.get("specimen_id", ""),
+                            row.get("isolate_id", ""),
+                            evidence_json,
+                            now,
+                            str(existing["match_id"]),
+                        ),
+                    )
+                    continue
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO research_query_matches"
+                    " (match_id, hotspot_id, queryer_id, queryer_version, subject_type,"
+                    "  subject_id, run_id, specimen_id, isolate_id, evidence_json,"
+                    "  matched_at, seen_at, dismissed_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,'','')",
+                    (
+                        row["match_id"],
+                        row["hotspot_id"],
+                        row["queryer_id"],
+                        row["queryer_version"],
+                        subject_type,
+                        subject_id,
+                        new_run_id,
                         row.get("specimen_id", ""),
                         row.get("isolate_id", ""),
                         evidence_json,
                         now,
-                        str(existing["match_id"]),
                     ),
                 )
-                continue
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO research_query_matches"
-                " (match_id, hotspot_id, queryer_id, queryer_version, subject_type,"
-                "  subject_id, run_id, specimen_id, isolate_id, evidence_json,"
-                "  matched_at, seen_at, dismissed_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,'','')",
-                (
-                    row["match_id"],
-                    row["hotspot_id"],
-                    row["queryer_id"],
-                    row["queryer_version"],
-                    subject_type,
-                    subject_id,
-                    new_run_id,
-                    row.get("specimen_id", ""),
-                    row.get("isolate_id", ""),
-                    evidence_json,
-                    now,
-                ),
-            )
-            inserted += max(0, cur.rowcount)
+                inserted += max(0, cur.rowcount)
         return inserted
 
-    def delete_matches_for_queryer(self, queryer_id: str) -> None:
-        self._conn.execute(
-            "DELETE FROM research_query_matches WHERE queryer_id = ?",
-            (queryer_id,),
+    def reconcile_matches(
+        self,
+        queryer_id: str,
+        queryer_version: int,
+        keep_subject_ids: set[str],
+        *,
+        evaluated_subject_ids: set[str] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Remove matches for subjects that no longer satisfy the queryer.
+
+        ``evaluated_subject_ids`` limits reconciliation to the incrementally
+        evaluated subjects; ``None`` means full reconciliation across all
+        existing matches of this queryer version. Returns removed
+        ``(match_id, subject_id)`` pairs and deletes their per-user read rows.
+        """
+        with self._transaction():
+            if evaluated_subject_ids is not None:
+                if not evaluated_subject_ids:
+                    return []
+                candidates: list[tuple[str, str]] = []
+                ids_list = sorted(evaluated_subject_ids)
+                for chunk in _chunks(ids_list, 500):
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self._conn.execute(
+                        "SELECT match_id, subject_id FROM research_query_matches"  # noqa: S608
+                        " WHERE queryer_id = ? AND queryer_version = ?"
+                        " AND subject_type = 'strain'"
+                        f" AND subject_id IN ({placeholders})",
+                        [queryer_id, queryer_version, *chunk],
+                    ).fetchall()
+                    candidates.extend(
+                        (str(row["match_id"]), str(row["subject_id"]))
+                        for row in rows
+                    )
+            else:
+                rows = self._conn.execute(
+                    "SELECT match_id, subject_id FROM research_query_matches"
+                    " WHERE queryer_id = ? AND queryer_version = ?"
+                    " AND subject_type = 'strain'",
+                    (queryer_id, queryer_version),
+                ).fetchall()
+                candidates = [
+                    (str(row["match_id"]), str(row["subject_id"])) for row in rows
+                ]
+            removed = [
+                (match_id, subject_id)
+                for match_id, subject_id in candidates
+                if subject_id not in keep_subject_ids
+            ]
+            if not removed:
+                return []
+            match_ids = [match_id for match_id, _ in removed]
+            for chunk in _chunks(match_ids, 500):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM research_match_reads WHERE match_id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM research_query_matches WHERE match_id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                )
+            return removed
+
+    def invalidate_matches(
+        self,
+        queryer_id: str,
+        queryer_version: int,
+        subject_ids: set[str],
+    ) -> list[tuple[str, str]]:
+        return self.reconcile_matches(
+            queryer_id,
+            queryer_version,
+            set(),
+            evaluated_subject_ids=subject_ids,
         )
+
+    def delete_matches_for_queryer(self, queryer_id: str) -> None:
+        with self._transaction():
+            match_ids = [
+                str(row["match_id"])
+                for row in self._conn.execute(
+                    "SELECT match_id FROM research_query_matches WHERE queryer_id = ?",
+                    (queryer_id,),
+                ).fetchall()
+            ]
+            for chunk in _chunks(match_ids, 500):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM research_match_reads WHERE match_id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                )
+            self._conn.execute(
+                "DELETE FROM research_query_matches WHERE queryer_id = ?",
+                (queryer_id,),
+            )
 
     def touch_queryer_run(self, queryer_id: str, *, matched: bool) -> None:
         now = _now()
@@ -1277,17 +1689,15 @@ class HotspotStore:
             (now, queryer_id),
         )
 
-    def list_matches(
+    def _match_where(
         self,
         hotspot_id: str,
         *,
-        queryer_id: str | None = None,
-        unseen_only: bool = False,
-        include_dismissed: bool = False,
-        limit: int = 100,
-        offset: int = 0,
-        user_id: str = "cli",
-    ) -> tuple[list[HotspotMatch], int]:
+        queryer_id: str | None,
+        unseen_only: bool,
+        include_dismissed: bool,
+        user_id: str,
+    ) -> tuple[str, list[Any]]:
         clauses = ["m.hotspot_id = ?"]
         args: list[Any] = [hotspot_id]
         if queryer_id:
@@ -1302,7 +1712,26 @@ class HotspotStore:
             args.append(user_id)
         if not include_dismissed:
             clauses.append("m.dismissed_at = ''")
-        where = " WHERE " + " AND ".join(clauses)
+        return " WHERE " + " AND ".join(clauses), args
+
+    def list_matches(
+        self,
+        hotspot_id: str,
+        *,
+        queryer_id: str | None = None,
+        unseen_only: bool = False,
+        include_dismissed: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+        user_id: str = "cli",
+    ) -> tuple[list[HotspotMatch], int]:
+        where, args = self._match_where(
+            hotspot_id,
+            queryer_id=queryer_id,
+            unseen_only=unseen_only,
+            include_dismissed=include_dismissed,
+            user_id=user_id,
+        )
         total_row = self._conn.execute(
             f"SELECT COUNT(*) FROM research_query_matches m{where}",  # noqa: S608
             args,
@@ -1315,34 +1744,61 @@ class HotspotStore:
             " LEFT JOIN research_match_reads r ON r.match_id = m.match_id"
             " AND r.user_id = ?"
             + where
-            + " ORDER BY m.matched_at DESC LIMIT ? OFFSET ?",
+            + " ORDER BY m.matched_at DESC, m.match_id DESC LIMIT ? OFFSET ?",
             [user_id, *args, max(1, min(limit, 500)), max(0, offset)],
         ).fetchall()
-        items: list[HotspotMatch] = []
-        for row in rows:
-            try:
-                evidence = json.loads(str(row["evidence_json"] or "{}"))
-            except ValueError:
-                evidence = {}
-            items.append(
-                HotspotMatch(
-                    match_id=str(row["match_id"]),
-                    hotspot_id=str(row["hotspot_id"]),
-                    queryer_id=str(row["queryer_id"]),
-                    queryer_name=str(row["queryer_name"] or ""),
-                    queryer_version=int(row["queryer_version"]),
-                    subject_type=str(row["subject_type"]),
-                    subject_id=str(row["subject_id"]),
-                    run_id=str(row["run_id"] or ""),
-                    specimen_id=str(row["specimen_id"] or ""),
-                    isolate_id=str(row["isolate_id"] or ""),
-                    evidence=evidence if isinstance(evidence, dict) else {},
-                    matched_at=str(row["matched_at"]),
-                    seen_at=str(row["user_seen_at"] or row["seen_at"] or ""),
-                    dismissed_at=str(row["dismissed_at"] or ""),
-                )
+        return [_row_to_match(row) for row in rows], total
+
+    def iter_matches(
+        self,
+        hotspot_id: str,
+        *,
+        queryer_id: str | None = None,
+        unseen_only: bool = False,
+        include_dismissed: bool = False,
+        user_id: str = "cli",
+        batch_size: int = 500,
+        match_ids: list[str] | None = None,
+    ) -> Iterator[HotspotMatch]:
+        """确定性 keyset 分页读取全部命中（不受 list_matches 的 500 上限影响）。"""
+        if match_ids is not None and not match_ids:
+            return
+        wanted = set(match_ids) if match_ids is not None else None
+        page_size = max(1, min(batch_size, 500))
+        last: tuple[str, str] | None = None
+        while True:
+            where, args = self._match_where(
+                hotspot_id,
+                queryer_id=queryer_id,
+                unseen_only=unseen_only,
+                include_dismissed=include_dismissed,
+                user_id=user_id,
             )
-        return items, total
+            where_sql = where
+            select_args = [user_id, *args]
+            if last is not None:
+                where_sql += " AND (m.matched_at < ? OR (m.matched_at = ? AND m.match_id < ?))"
+                select_args.extend([last[0], last[0], last[1]])
+            select_args.append(page_size)
+            rows = self._conn.execute(
+                "SELECT m.*, q.name AS queryer_name, r.seen_at AS user_seen_at"  # noqa: S608
+                " FROM research_query_matches m"
+                " LEFT JOIN research_queryers q ON q.queryer_id = m.queryer_id"
+                " LEFT JOIN research_match_reads r ON r.match_id = m.match_id"
+                " AND r.user_id = ?"
+                + where_sql
+                + " ORDER BY m.matched_at DESC, m.match_id DESC LIMIT ?",
+                select_args,
+            ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                item = _row_to_match(row)
+                if wanted is None or item.match_id in wanted:
+                    yield item
+            last = (str(rows[-1]["matched_at"]), str(rows[-1]["match_id"]))
+            if len(rows) < page_size:
+                return
 
     def mark_seen(
         self,
@@ -1776,12 +2232,20 @@ class HotspotService:
         """增量入口：只对本次分析涉及的菌株求值所有活跃查询器。"""
         ids = sorted({str(item) for item in strain_ids if str(item).strip()})
         if not ids:
-            return {"subjects": 0, "queryers": 0, "new_matches": 0}
+            return {
+                "subjects": 0,
+                "queryers": 0,
+                "invalid_queryers": 0,
+                "new_matches": 0,
+                "removed_matches": 0,
+            }
         subjects = load_subjects(self.home, strain_ids=ids)
         by_id = {subject.strain_id: subject for subject in subjects}
         new_matches = 0
+        removed_matches = 0
         scanned = 0
         invalid = 0
+        evaluated_ids = set(ids)
         with self._store() as store:
             for queryer in store.active_queryers():
                 try:
@@ -1797,17 +2261,26 @@ class HotspotService:
                     )
                     continue
                 rows: list[dict[str, Any]] = []
+                matched_ids: set[str] = set()
                 for strain_id in ids:
                     subject = by_id.get(strain_id)
                     if subject is None or not evaluate_dsl(subject, parsed):
                         continue
+                    matched_ids.add(strain_id)
                     rows.append(
                         self._match_row(
                             queryer, subject, parsed, run_id=run_id, task_id=task_id
                         )
                     )
                 inserted = store.add_matches(rows)
+                removed = store.reconcile_matches(
+                    queryer.queryer_id,
+                    queryer.dsl_version,
+                    matched_ids,
+                    evaluated_subject_ids=evaluated_ids,
+                )
                 new_matches += inserted
+                removed_matches += len(removed)
                 scanned += 1
                 if inserted:
                     store.touch_queryer_run(queryer.queryer_id, matched=True)
@@ -1825,11 +2298,71 @@ class HotspotService:
                     )
                 else:
                     store.touch_queryer_run(queryer.queryer_id, matched=False)
+                if removed:
+                    store.append_event(
+                        queryer.hotspot_id,
+                        "queryer.unmatched",
+                        actor,
+                        {
+                            "queryer_id": queryer.queryer_id,
+                            "queryer_version": queryer.dsl_version,
+                            "removed_matches": len(removed),
+                            "match_ids": [match_id for match_id, _ in removed],
+                            "subject_ids": sorted(
+                                {subject_id for _, subject_id in removed}
+                            ),
+                            "task_id": task_id,
+                            "run_id": run_id,
+                        },
+                        queryer_id=queryer.queryer_id,
+                    )
         return {
             "subjects": len(ids),
             "queryers": scanned,
             "invalid_queryers": invalid,
             "new_matches": new_matches,
+            "removed_matches": removed_matches,
+        }
+
+    def scan_all(
+        self,
+        *,
+        task_id: str = "",
+        run_id: str = "",
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        """全量对账所有活跃查询器（未知受影响主体的保守回退入口）。"""
+        results: list[dict[str, Any]] = []
+        invalid = 0
+        with self._store() as store:
+            for queryer in store.active_queryers():
+                try:
+                    parsed = validate_dsl(queryer.dsl)
+                except QueryValidationError as exc:
+                    invalid += 1
+                    store.append_event(
+                        queryer.hotspot_id,
+                        "queryer.invalid",
+                        actor,
+                        {"error": str(exc)},
+                        queryer_id=queryer.queryer_id,
+                    )
+                    continue
+                results.append(
+                    self._scan_queryer(
+                        store,
+                        queryer,
+                        parsed,
+                        actor=actor,
+                        task_id=task_id,
+                        run_id=run_id,
+                    )
+                )
+        return {
+            "queryers": len(results),
+            "invalid_queryers": invalid,
+            "new_matches": sum(int(item["new_matches"]) for item in results),
+            "removed_matches": sum(int(item["removed_matches"]) for item in results),
         }
 
     def _scan_queryer(
@@ -1839,31 +2372,84 @@ class HotspotService:
         dsl: QueryDSL,
         *,
         actor: str,
+        task_id: str = "",
+        run_id: str = "",
     ) -> dict[str, Any]:
-        subjects = load_subjects(self.home, dsl=dsl)
-        rows: list[dict[str, Any]] = []
-        for subject in subjects:
-            if not evaluate_dsl(subject, dsl):
-                continue
-            rows.append(self._match_row(queryer, subject, dsl))
-            if len(rows) >= MAX_BACKFILL:
+        page_size = max(1, int(MAX_BACKFILL))
+        after_strain_id: str | None = None
+        matched_ids: set[str] = set()
+        scanned = 0
+        inserted = 0
+        while True:
+            page = _load_subject_page(
+                self.home,
+                dsl,
+                after_strain_id=after_strain_id,
+                limit=page_size,
+            )
+            if not page:
                 break
-        inserted = store.add_matches(rows)
-        store.touch_queryer_run(queryer.queryer_id, matched=bool(rows))
+            rows: list[dict[str, Any]] = []
+            for subject in page:
+                if not evaluate_dsl(subject, dsl):
+                    continue
+                matched_ids.add(subject.strain_id)
+                rows.append(
+                    self._match_row(
+                        queryer,
+                        subject,
+                        dsl,
+                        run_id=run_id,
+                        task_id=task_id,
+                    )
+                )
+            scanned += len(page)
+            inserted += store.add_matches(rows)
+            after_strain_id = page[-1].strain_id
+            if len(page) < page_size:
+                break
+        removed = store.reconcile_matches(
+            queryer.queryer_id, queryer.dsl_version, matched_ids
+        )
+        store.touch_queryer_run(queryer.queryer_id, matched=bool(matched_ids))
         if inserted:
             store.append_event(
                 queryer.hotspot_id,
                 "queryer.matched",
                 actor,
-                {"queryer_id": queryer.queryer_id, "new_matches": inserted},
+                {
+                    "queryer_id": queryer.queryer_id,
+                    "new_matches": inserted,
+                    "task_id": task_id,
+                    "run_id": run_id,
+                },
+                queryer_id=queryer.queryer_id,
+            )
+        if removed:
+            store.append_event(
+                queryer.hotspot_id,
+                "queryer.unmatched",
+                actor,
+                {
+                    "queryer_id": queryer.queryer_id,
+                    "queryer_version": queryer.dsl_version,
+                    "removed_matches": len(removed),
+                    "match_ids": [match_id for match_id, _ in removed],
+                    "subject_ids": sorted(
+                        {subject_id for _, subject_id in removed}
+                    ),
+                    "task_id": task_id,
+                    "run_id": run_id,
+                },
                 queryer_id=queryer.queryer_id,
             )
         return {
             "queryer_id": queryer.queryer_id,
-            "scanned": len(subjects),
-            "matched": len(rows),
+            "scanned": scanned,
+            "matched": len(matched_ids),
             "new_matches": inserted,
-            "truncated": len(rows) >= MAX_BACKFILL,
+            "removed_matches": len(removed),
+            "truncated": False,
         }
 
     @staticmethod
@@ -1961,23 +2547,24 @@ class HotspotService:
         report, _path, _text = read_hotspot_report(
             self.home, hotspot_id, report_id
         )
-        scoped_queryer_id = report.queryer_id or None
+        # Claim 证据必须与报告 SHA256 绑定同一不可变快照：只读取报告
+        # summary_json 中冻结的 match_ids/queryer_ids，不重新查询实时命中。
+        snapshot = report.summary.get("snapshot")
+        snapshot_dict = snapshot if isinstance(snapshot, dict) else {}
+        raw_match_ids = report.summary.get("match_ids")
+        if not isinstance(raw_match_ids, list):
+            raw_match_ids = snapshot_dict.get("match_ids")
+        raw_queryer_ids = report.summary.get("queryer_ids")
+        if not isinstance(raw_queryer_ids, list):
+            raw_queryer_ids = snapshot_dict.get("queryer_ids")
+        match_ids = [
+            str(item) for item in (raw_match_ids or []) if str(item).strip()
+        ]
+        queryer_ids = [
+            str(item) for item in (raw_queryer_ids or []) if str(item).strip()
+        ]
         with self._store() as store:
             store.get_hotspot(hotspot_id)
-            all_queryers = store.list_queryers(hotspot_id)
-            if scoped_queryer_id is not None:
-                queryers = [
-                    queryer for queryer in all_queryers
-                    if queryer.queryer_id == scoped_queryer_id
-                ]
-            else:
-                queryers = all_queryers
-            matches, _ = store.list_matches(
-                hotspot_id,
-                queryer_id=scoped_queryer_id,
-                limit=5000,
-                include_dismissed=False,
-            )
             promotion = store.latest_promotion(hotspot_id)
         service = ResearchObjectService(self.home)
         service.get_study(study_id)
@@ -1988,8 +2575,9 @@ class HotspotService:
             "report_sha256": report.sha256,
             "report_path": report.path,
             "promotion": promotion,
-            "queryer_ids": [queryer.queryer_id for queryer in queryers],
-            "match_ids": [match.match_id for match in matches],
+            "queryer_ids": queryer_ids,
+            "match_ids": match_ids,
+            "match_total": len(match_ids),
             "mining": {
                 "n_matches": report.summary.get("n_matches", 0),
                 "n_unique_strains": report.summary.get("n_unique_strains", 0),
@@ -2054,14 +2642,34 @@ class HotspotService:
 
         with self._store() as store:
             hotspot = store.get_hotspot(hotspot_id)
-            matches, _ = store.list_matches(
-                hotspot_id, limit=5000, include_dismissed=False
+            all_matches = list(
+                store.iter_matches(hotspot_id, include_dismissed=True)
             )
-        if match_ids:
-            wanted = set(match_ids)
-            matches = [m for m in matches if m.match_id in wanted]
+        active_matches = [m for m in all_matches if not m.dismissed_at]
+        if match_ids is not None:
+            requested = [str(item) for item in match_ids]
+            if not requested:
+                raise QueryValidationError("no matches to promote")
+            by_id = {m.match_id: m for m in all_matches}
+            unknown = sorted(set(requested) - set(by_id))
+            if unknown:
+                raise QueryValidationError(
+                    "unknown match_ids: " + ", ".join(unknown[:10])
+                )
+            dismissed = sorted(
+                {mid for mid in requested if by_id[mid].dismissed_at}
+            )
+            if dismissed:
+                raise QueryValidationError(
+                    "dismissed match_ids cannot be promoted: "
+                    + ", ".join(dismissed[:10])
+                )
+            matches = [by_id[mid] for mid in dict.fromkeys(requested)]
+        else:
+            matches = active_matches
         if not matches:
             raise QueryValidationError("no matches to promote")
+        selected_match_ids = [m.match_id for m in matches]
         members: list[dict[str, str]] = []
         seen: set[str] = set()
         for match in matches:
@@ -2082,7 +2690,7 @@ class HotspotService:
             members,
             rules={
                 "hotspot_id": hotspot_id,
-                "match_ids": [m.match_id for m in matches],
+                "match_ids": selected_match_ids,
             },
             name=f"{hotspot.title} 命中集",
             actor=actor,
@@ -2093,7 +2701,11 @@ class HotspotService:
             from bacmap.research.hotspot_mining import summarize_hotspot
 
             mining = summarize_hotspot(
-                self.home, hotspot_id, background="same_species", min_matches=1
+                self.home,
+                hotspot_id,
+                background="same_species",
+                min_matches=1,
+                match_ids=selected_match_ids,
             )
             genes = [
                 str(row.get("gene") or "")
@@ -2126,7 +2738,7 @@ class HotspotService:
                         "multiple_testing": "bh",
                         "source": {
                             "hotspot_id": hotspot_id,
-                            "match_ids": [m.match_id for m in matches],
+                            "match_ids": selected_match_ids,
                         },
                         "note": (
                             "draft generated from hotspot matches; review exposures/"

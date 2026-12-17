@@ -65,10 +65,19 @@ def main() -> None:
     if spec.get("schema") != "bacmap.figure_spec/1":
         sys.exit("not a bacmap.figure_spec/1 document")
     style = spec.get("style", {})
+    if not isinstance(style, dict):
+        sys.exit("spec.style must be an object")
     suffix = args.out.rsplit(".", 1)[-1].lower()
-    allowed = {str(f).lower() for f in style.get("formats", ["pdf", "svg", "png"])}
+    allowed = {
+        str(f).lstrip(".").lower() for f in style.get("formats", ["pdf", "svg", "png"])
+    } & {"pdf", "svg", "png"}  # publication format allowlist; a spec cannot widen it
     if suffix not in allowed:
         sys.exit(f"output format .{suffix} not allowed by the spec: {sorted(allowed)}")
+    width_mm = float(style.get("width_mm", 180.0))
+    height_mm = float(style.get("height_mm", 120.0))
+    if not (1.0 <= width_mm <= 1000.0 and 1.0 <= height_mm <= 1000.0):
+        sys.exit("spec style width_mm/height_mm out of bounds")
+    dpi = max(300, int(style.get("dpi", 300)))  # floor cannot be lowered by the spec
 
     # Fail fast on contract violations above; only then load the plotting stack
     # (matplotlib lives in the sandbox image, not in the bacmap environment).
@@ -82,9 +91,7 @@ def main() -> None:
     labels = [label for _, label in _LABELS]
     counts = [int(table.get(key, 0)) for key, _ in _LABELS]
 
-    width_in = float(style.get("width_mm", 180.0)) / 25.4
-    height_in = float(style.get("height_mm", 120.0)) / 25.4
-    figure, axis = plt.subplots(figsize=(width_in, height_in))
+    figure, axis = plt.subplots(figsize=(width_mm / 25.4, height_mm / 25.4))
     axis.barh(labels, counts, color=_COLORS)
     axis.set_title(spec.get("title", ""), fontsize=float(style.get("font_size_pt", 8)) + 2)
     axis.set_xlabel("isolates (n)")
@@ -95,7 +102,7 @@ def main() -> None:
     figure.savefig(
         args.out,
         format=suffix,
-        dpi=int(style.get("dpi", 300)),
+        dpi=dpi,
     )
     plt.close(figure)
 

@@ -118,7 +118,8 @@ export function fmtBytes(value: number): string {
 /** Prefix a root-absolute app URL for the DSH reverse-proxy mount. */
 export function appUrl(path: string): string {
   if (!path.startsWith('/')) return path
-  const mount = window.__BACMAP_MOUNT__
+  const raw = (window.__BACMAP_MOUNT__ ?? '').trim()
+  const mount = raw === '/' ? '' : raw.replace(/\/+$/, '')
   if (!mount) return path
   if (path === mount || path.startsWith(`${mount}/`)) return path
   return `${mount}${path}`

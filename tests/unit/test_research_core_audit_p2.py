@@ -398,9 +398,15 @@ def test_attach_two_custom_figures_keeps_both_artifacts(tmp_path: Path) -> None:
     )
     sid = view.session.session_id
     out1 = tmp_path / "custom-one.svg"
-    out1.write_text("<svg>one</svg>", encoding="utf-8")
+    out1.write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><title>one</title></svg>",
+        encoding="utf-8",
+    )
     out2 = tmp_path / "custom-two.svg"
-    out2.write_text("<svg>two</svg>", encoding="utf-8")
+    out2.write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><title>two</title></svg>",
+        encoding="utf-8",
+    )
     first = service.attach_figure(sid, out1, actor="t")
     second = service.attach_figure(sid, out2, actor="t")
     assert first.output != second.output

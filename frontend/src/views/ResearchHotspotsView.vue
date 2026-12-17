@@ -12,6 +12,7 @@ import { useAuth } from '../composables/useAuth'
 
 const toast = useToast()
 const router = useRouter()
+const LIST_LIMIT = 200
 const rows = ref<ResearchHotspot[]>([])
 const loading = ref(true)
 const busy = ref(false)
@@ -25,7 +26,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    rows.value = await api.listResearchHotspots(200, false)
+    rows.value = await api.listResearchHotspots(LIST_LIMIT, false)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载研究热点失败'
   } finally {
@@ -129,6 +130,9 @@ onMounted(() => void load())
     </section>
 
     <section class="card">
+      <p v-if="!loading && rows.length >= LIST_LIMIT" class="card__hint" style="padding: 10px 16px 0; margin: 0">
+        仅显示最近 {{ LIST_LIMIT }} 条研究热点（服务端列表上限）。
+      </p>
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
       <div v-else-if="rows.length" class="table-wrap">
         <table class="table">

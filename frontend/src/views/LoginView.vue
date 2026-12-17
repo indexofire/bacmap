@@ -5,6 +5,7 @@ import Icon from '../components/Icon.vue'
 import BrandMark from '../components/BrandMark.vue'
 import { api } from '../api'
 import { useAuth } from '../composables/useAuth'
+import { consoleRootPath, safeNextPath } from '../lib/navigation'
 
 const route = useRoute()
 const { auth, refreshAuth } = useAuth()
@@ -15,13 +16,8 @@ const username = ref('')
 const password = ref('')
 const error = ref('')
 
-// 只接受站内路径：服务端已过滤一次，这里再兜底（防开放重定向）。
-const next = computed(() => {
-  const raw = String(route.query.next ?? '')
-  if (!raw.startsWith('/') || raw.startsWith('//')) return '/'
-  if (raw === '/console/login' || raw.startsWith('/console/login?')) return '/'
-  return raw
-})
+// 只接受本控制台挂载路径：与后端 safe_next 等价并包含反斜杠/编码绕过防护。
+const next = computed(() => safeNextPath(route.query.next, consoleRootPath()))
 
 onMounted(() => void refresh())
 
@@ -50,7 +46,7 @@ async function submit() {
     const result = accounts
       ? await api.loginAccount(username.value.trim(), password.value, next.value)
       : await api.login(token.value.trim(), next.value)
-    window.location.assign(result.next || '/console/')
+    window.location.assign(safeNextPath(result.next, next.value))
   } catch (err) {
     error.value = err instanceof Error ? err.message : '登录失败'
   } finally {
@@ -187,7 +183,7 @@ async function submit() {
           当前为 <strong>bearer</strong> 模式（仅供 API 客户端）。浏览器登录需设置
           <code>BACMAP_WEB_AUTH=cookie</code> 后重启服务。
         </p>
-        <a class="btn login-submit" href="/console/">返回控制台</a>
+        <a class="btn login-submit" :href="consoleRootPath()">返回控制台</a>
       </template>
 
       <template v-else>

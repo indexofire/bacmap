@@ -4,19 +4,225 @@
   （results → ``/data/results``、GOM → ``/data/gom.sqlite``、数据集 → ``/input/<id>``），
   ``context.json`` 给 guest 路径。
 - 直通后端（无沙箱且 ``BACMAP_ALLOW_UNSANDBOXED=1``，仅开发）：不挂载，
-  ``context.json`` 给宿主路径。
+  ``context.json`` 给宿主路径（均为 resolve 后的绝对路径）。
+- unavailable 后端：不返回任何宿主路径。
 - fs_scope 由 ``SandboxSpec.allowed_readonly_roots`` 强制：只读挂载的宿主路径
-  必须落在允许根内（results / GOM / 已登记数据集）。
+  必须落在允许根内（results / GOM / 已登记数据集 / 角色读范围）。
+
+另提供 ``validate_input_path(s)`` 作为 mine 外部输入路径准入助手
+（tasks/engine 应在 DatasetRegistry.register 前调用；管理员允许根通过
+``allowed_roots`` 传入，默认拒绝敏感系统路径/特殊文件/符号链接逃逸/超限目录）。
 """
 
 from __future__ import annotations
 
+import os
+import stat
+from collections.abc import Iterable
 from pathlib import Path
 
 from bacmap.store.datasets import Dataset
 from bacmap.store.schema import read_schema_snapshot
 
 _CONTAINER_BACKENDS = {"apptainer", "podman"}
+
+# 拒绝的宿主敏感根（精确命中或位于其下）。/tmp 不拒绝；/home 本身拒绝但子目录
+# 由管理员 allowlist/显式数据根放行（避免把整个 home 挂进沙箱）。
+_SENSITIVE_SYSTEM_ROOTS = tuple(
+    Path(p)
+    for p in (
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+    )
+)
+_SENSITIVE_COMPONENTS = frozenset(
+    {".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store"}
+)
+
+
+class InputPathError(ValueError):
+    """外部输入路径未通过沙箱准入检查。"""
+
+
+def _is_within(path: Path, roots: Iterable[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _reject_sensitive(resolved: Path) -> None:
+    if resolved == Path(resolved.anchor):
+        raise InputPathError(f"refusing filesystem root as sandbox input: {resolved}")
+    try:
+        home = Path.home().resolve()
+    except OSError:  # pragma: no cover - 极简环境
+        home = None
+    if home is not None and (resolved == home or resolved in home.parents):
+        raise InputPathError(f"refusing home/ancestor as sandbox input: {resolved}")
+    if _is_within(resolved, _SENSITIVE_SYSTEM_ROOTS):
+        raise InputPathError(f"refusing sensitive system path as sandbox input: {resolved}")
+    parts = {p.lower() for p in resolved.parts}
+    if parts & _SENSITIVE_COMPONENTS:
+        raise InputPathError(f"refusing sensitive credential path as sandbox input: {resolved}")
+
+
+def validate_input_path(
+    path: str | Path,
+    *,
+    allowed_roots: Iterable[Path | str] | None = None,
+    max_files: int = 10_000,
+    max_total_bytes: int = 100 * 1024 * 1024 * 1024,
+    max_depth: int = 32,
+) -> Path:
+    """Validate one external input path before registering/mounting it.
+
+    Rules (fail-closed):
+    - must be an absolute path without control characters;
+    - symlinks are resolved, and the resolved target must stay inside
+      ``allowed_roots`` when configured (prevents symlink escape);
+    - reject filesystem root, home/ancestors, sensitive system/credential paths;
+    - only regular files or directories (no devices/fifos/sockets);
+    - bounded recursive scan: file count, total bytes, depth, and nested
+      symlinks must stay inside the input root.
+    """
+    raw = str(path) if isinstance(path, (str, Path)) else ""
+    if not raw or any(ord(ch) < 32 for ch in raw):
+        raise InputPathError(f"invalid sandbox input path: {path!r}")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise InputPathError(f"sandbox input path must be absolute: {raw!r}")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise InputPathError(f"sandbox input path unavailable: {raw!r} ({exc})") from exc
+
+    roots: tuple[Path, ...] = ()
+    if allowed_roots is not None:
+        roots = tuple(Path(r).expanduser().resolve() for r in allowed_roots)
+        if roots and not _is_within(resolved, roots):
+            raise InputPathError(
+                f"sandbox input path is outside allowed roots: {resolved}"
+            )
+    _reject_sensitive(resolved)
+
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise InputPathError(f"cannot stat sandbox input path {resolved}: {exc}") from exc
+    if stat.S_ISREG(st.st_mode):
+        if st.st_size > max_total_bytes:
+            raise InputPathError(f"sandbox input file exceeds size limit: {resolved}")
+        return resolved
+    if not stat.S_ISDIR(st.st_mode):
+        raise InputPathError(
+            "sandbox input must be a regular file or directory "
+            f"(not device/fifo/socket): {resolved}"
+        )
+    _scan_input_directory(
+        resolved,
+        max_files=max_files,
+        max_total_bytes=max_total_bytes,
+        max_depth=max_depth,
+    )
+    return resolved
+
+
+def _scan_input_entry(
+    entry: os.DirEntry[str],
+    root: Path,
+    depth: int,
+    stack: list[tuple[Path, int]],
+) -> tuple[int, int]:
+    """Validate one directory entry; return ``(file_count, total_bytes)``."""
+    entry_path = Path(entry.path)
+    try:
+        lst = entry.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise InputPathError(
+            f"cannot stat sandbox input entry {entry_path}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            target = entry_path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise InputPathError(
+                f"broken/unsafe symlink in sandbox input: {entry_path}"
+            ) from exc
+        if not _is_within(target, (root,)):
+            raise InputPathError(
+                f"symlink escapes sandbox input root: {entry_path} -> {target}"
+            )
+        return 0, 0
+    if stat.S_ISDIR(lst.st_mode):
+        stack.append((entry_path, depth + 1))
+        return 0, 0
+    if not stat.S_ISREG(lst.st_mode):
+        raise InputPathError(
+            f"special file in sandbox input directory is refused: {entry_path}"
+        )
+    return 1, int(lst.st_size)
+
+
+def _scan_input_directory(
+    root: Path, *, max_files: int, max_total_bytes: int, max_depth: int
+) -> None:
+    count = 0
+    total = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        if depth > max_depth:
+            raise InputPathError(
+                f"sandbox input directory depth exceeds {max_depth}: {root}"
+            )
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            raise InputPathError(
+                f"cannot scan sandbox input directory {directory}: {exc}"
+            ) from exc
+        for entry in entries:
+            files, size = _scan_input_entry(entry, root, depth, stack)
+            count += files
+            total += size
+            if count > max_files:
+                raise InputPathError(
+                    f"sandbox input directory exceeds {max_files} files: {root}"
+                )
+            if total > max_total_bytes:
+                raise InputPathError(
+                    f"sandbox input directory exceeds size limit: {root}"
+                )
+
+
+def validate_input_paths(
+    paths: Iterable[str | Path],
+    *,
+    allowed_roots: Iterable[Path | str] | None = None,
+    max_files: int = 10_000,
+    max_total_bytes: int = 100 * 1024 * 1024 * 1024,
+    max_depth: int = 32,
+) -> list[Path]:
+    """Validate every input path (see :func:`validate_input_path`)."""
+    return [
+        validate_input_path(
+            path,
+            allowed_roots=allowed_roots,
+            max_files=max_files,
+            max_total_bytes=max_total_bytes,
+            max_depth=max_depth,
+        )
+        for path in paths
+    ]
 
 
 def build_access(
@@ -26,9 +232,9 @@ def build_access(
     gom_db: Path,
     datasets: list[Dataset],
 ) -> tuple[dict[str, str], dict]:
-    """返回 ``(readonly_mounts, context)``；context 内路径与后端一致。"""
-    results = Path(results_dir).resolve()
-    gom = Path(gom_db).resolve()
+    """返回 ``(readonly_mounts, context)``；context 内路径与后端一致（全部 resolved）。"""
+    results = Path(results_dir).expanduser().resolve()
+    gom = Path(gom_db).expanduser().resolve()
     mounts: dict[str, str] = {}
     if backend in _CONTAINER_BACKENDS:
         ctx: dict = {"backend": backend, "datasets": {}}
@@ -43,7 +249,7 @@ def build_access(
         # 该数据经规范 guest 路径已可读，登记到 context 指向真实路径即可。
         canonical = {str(results): "/data/results", str(gom): "/data/gom.sqlite"}
         for ds in datasets:
-            ds_path = str(Path(ds.resolved_path).resolve())
+            ds_path = str(Path(ds.resolved_path).expanduser().resolve())
             guest = canonical.get(ds_path)
             if guest is None:
                 mounts[ds_path] = ds.mount_guest
@@ -55,7 +261,9 @@ def build_access(
         if gom.is_file():
             ctx["gom_db"] = str(gom)
         for ds in datasets:
-            ctx["datasets"][ds.dataset_id] = str(Path(ds.resolved_path).resolve())
+            ctx["datasets"][ds.dataset_id] = str(
+                Path(ds.resolved_path).expanduser().resolve()
+            )
     elif backend == "unavailable":
         # No sandbox can start; never leak host absolute paths into context.json.
         return {}, {"backend": backend, "datasets": {}}
@@ -73,9 +281,9 @@ def allowed_roots(
 ) -> tuple[Path, ...]:
     """只读挂载的允许根（fs_scope 白名单，供 SandboxSpec 校验）。"""
     roots = [
-        Path(results_dir).resolve(),
-        Path(gom_db).resolve(),
-        *(Path(ds.resolved_path).resolve() for ds in datasets),
+        Path(results_dir).expanduser().resolve(),
+        Path(gom_db).expanduser().resolve(),
+        *(Path(ds.resolved_path).expanduser().resolve() for ds in datasets),
     ]
     return tuple(roots)
 
@@ -87,17 +295,22 @@ def role_allowed_roots(
     gom_db: Path,
     workspace: Path | None = None,
     extra_placeholders: dict[str, Path | str] | None = None,
+    mode: str = "read",
 ) -> tuple[Path, ...]:
-    """Resolve a role's fs_scope read roots (``${GOM_EXPORT}`` etc.) for sandbox access."""
+    """Resolve one role fs_scope mode (default read) for sandbox access.
+
+    Only the requested mode is resolved, so roles with write placeholders not
+    relevant to sandbox read access (curator/literature) resolve cleanly.
+    """
     from bacmap.agent import roledef
 
     placeholders: dict[str, Path | str] = {
-        "GOM_EXPORT": Path(gom_db).resolve(),
-        "RESULTS_EXPORT": Path(results_dir).resolve(),
+        "GOM_EXPORT": Path(gom_db).expanduser().resolve(),
+        "RESULTS_EXPORT": Path(results_dir).expanduser().resolve(),
     }
     if workspace is not None:
-        placeholders["TASK_WORKSPACE"] = Path(workspace).resolve()
+        placeholders["TASK_WORKSPACE"] = Path(workspace).expanduser().resolve()
     if extra_placeholders:
         placeholders.update(extra_placeholders)
-    resolved = roledef.load_role_def(role).resolve_fs_scope(placeholders)
-    return resolved.get("read", ())
+    resolved = roledef.load_role_def(role).resolve_fs_scope(placeholders, mode=mode)
+    return resolved.get(mode, ())

@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from bacmap.research.models import (
     AnalysisSession,
@@ -24,6 +27,12 @@ from bacmap.research.operators.spec import (
     ResourceSpec,
     operator,
 )
+
+MAX_SCRIPT_RESULT_BYTES = 1024 * 1024
+_ENV_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:@sha256:[0-9a-f]{64})?$")
+_ENV_TAG_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_APT_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._:-]*(?:=[A-Za-z0-9+._:~-]+)?$")
+_PIP_REQUIREMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-\[\],<>=!~]*$")
 
 
 def _report_data_class(ctx: OperatorContext) -> int:
@@ -153,6 +162,7 @@ def figure_forest(ctx: OperatorContext) -> dict[str, Any]:
 
     table = ctx.inputs["table"]
     stat = StatResult.model_validate(table["stat"])
+    data_class = _report_data_class(ctx)
     # 同一定义（run/gene/test/stat）必须得到相同的 figure_id；不能混入
     # task_id/node_id/当前时间，否则 deterministic 声明与跨任务缓存都会失真。
     identity = json.dumps(
@@ -174,7 +184,7 @@ def figure_forest(ctx: OperatorContext) -> dict[str, Any]:
         test_name=str(table["test_name"]),
         profile=ResearchProfile.RESEARCH,
         status=SessionStatus.REVIEW_REQUIRED,
-        data_class=2,
+        data_class=data_class,
         created_by="dag",
         created_at=stat.created_at,
         updated_at=stat.created_at,
@@ -183,7 +193,14 @@ def figure_forest(ctx: OperatorContext) -> dict[str, Any]:
     if ctx.params.get("title"):
         spec = spec.model_copy(update={"title": str(ctx.params["title"])})
     svg = render_forest_svg(spec)
-    return {"figure": {"format": "svg", "data": svg, "figure_id": spec.figure_id}}
+    return {
+        "figure": {
+            "format": "svg",
+            "data": svg,
+            "figure_id": spec.figure_id,
+            "source": spec.source.model_dump(mode="json"),
+        }
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +278,112 @@ class ScriptParams(BaseModel):
     image: str = Field(default="docker://python:3.12-slim", max_length=200)
 
 
+def _reject_script_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant is not allowed: {value}")
+
+
+def _read_script_result(sandbox: Path) -> Any:
+    """Read result.json only if it is a bounded regular file inside the workspace."""
+    import json
+    import os
+    import stat as stat_mod
+
+    result_path = sandbox / "result.json"
+    try:
+        entry = result_path.lstat()
+    except FileNotFoundError as exc:
+        raise OperatorError(
+            "missing_result", "script must write /workspace/result.json"
+        ) from exc
+    except OSError as exc:
+        raise OperatorError(
+            "invalid_result", f"result.json cannot be inspected: {exc}"
+        ) from exc
+    if stat_mod.S_ISLNK(entry.st_mode):
+        raise OperatorError(
+            "invalid_result", "result.json must be a regular file, not a symlink"
+        )
+    if not stat_mod.S_ISREG(entry.st_mode):
+        raise OperatorError(
+            "invalid_result",
+            "result.json must be a regular file (FIFO/device rejected)",
+        )
+    sandbox_root = sandbox.resolve()
+    try:
+        resolved = result_path.resolve(strict=True)
+    except OSError as exc:
+        raise OperatorError(
+            "invalid_result", f"result.json cannot be resolved: {exc}"
+        ) from exc
+    if not resolved.is_relative_to(sandbox_root):
+        raise OperatorError("invalid_result", "result.json escapes the sandbox workspace")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(result_path, flags)
+    except OSError as exc:
+        raise OperatorError(
+            "invalid_result", f"result.json cannot be opened safely: {exc}"
+        ) from exc
+    try:
+        file_stat = os.fstat(fd)
+        if not stat_mod.S_ISREG(file_stat.st_mode):
+            raise OperatorError(
+                "invalid_result", "result.json must be a regular file"
+            )
+        if file_stat.st_size > MAX_SCRIPT_RESULT_BYTES:
+            raise OperatorError(
+                "invalid_result",
+                f"result.json exceeds {MAX_SCRIPT_RESULT_BYTES} bytes",
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_SCRIPT_RESULT_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_SCRIPT_RESULT_BYTES:
+        raise OperatorError(
+            "invalid_result", f"result.json exceeds {MAX_SCRIPT_RESULT_BYTES} bytes"
+        )
+    try:
+        return json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_script_json_constant
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise OperatorError(
+            "invalid_result", f"result.json is not valid JSON: {exc}"
+        ) from exc
+
+
+def _validated_env_image(env_payload: Any) -> tuple[str, str]:
+    """Return (digest-pinned image ref, digest) from an env.build artifact."""
+    if not isinstance(env_payload, dict):
+        raise OperatorError("invalid_env", "env input must be an env.build artifact object")
+    pinned = env_payload.get("image")
+    digest = env_payload.get("digest")
+    tag = env_payload.get("tag")
+    if (
+        not isinstance(pinned, str)
+        or "@sha256:" not in pinned
+        or not isinstance(digest, str)
+        or not digest.startswith("sha256:")
+        or not re.fullmatch(r"[0-9a-f]{8,64}", digest[len("sha256:") :])
+        or not pinned.endswith("@" + digest)
+    ):
+        raise OperatorError(
+            "invalid_env",
+            "env input must carry a digest-pinned image (tag@sha256:<digest>);"
+            " mutable bare tags are rejected",
+        )
+    if tag is not None and (
+        not isinstance(tag, str) or not tag.startswith("bacmap-env:")
+    ):
+        raise OperatorError(
+            "invalid_env", "env input image tag is outside the bacmap-env: namespace"
+        )
+    return pinned, digest
+
+
 @operator(
     name="script.python",
     version="1.0",
@@ -268,8 +391,8 @@ class ScriptParams(BaseModel):
         "在无网络沙箱内执行 Python 脚本；脚本读取 /workspace/inputs/data.json，"
         "必须把 JSON 结果写入 /workspace/result.json"
     ),
-    inputs={"data": PortType.ARTIFACT},
-    optional_inputs=("data",),
+    inputs={"data": PortType.ARTIFACT, "env": PortType.ENV},
+    optional_inputs=("data", "env"),
     outputs={"result": PortType.ARTIFACT, "log": PortType.TEXT},
     params=ScriptParams,
     data_class=3,
@@ -299,10 +422,15 @@ def script_python(ctx: OperatorContext) -> dict[str, Any]:
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
+    image = str(ctx.params["image"])
+    env_digest = ""
+    env = ctx.inputs.get("env")
+    if env is not None:
+        image, env_digest = _validated_env_image(env)
     result = ctx.runner(
         SandboxRequest(
             kind="run",
-            image=str(ctx.params["image"]),
+            image=image,
             command=("python", "/workspace/analysis.py"),
             workspace=sandbox,
             timeout_s=3600,
@@ -313,19 +441,13 @@ def script_python(ctx: OperatorContext) -> dict[str, Any]:
         "stderr": result.stderr[-2000:],
         "backend": result.backend,
         "returncode": result.returncode,
+        "env_digest": env_digest,
+        "image": image,
     }
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()[-500:]
         raise OperatorError("sandbox_failed", f"script exited {result.returncode}: {detail}")
-    result_path = sandbox / "result.json"
-    if not result_path.is_file():
-        raise OperatorError(
-            "missing_result", "script must write /workspace/result.json"
-        )
-    try:
-        payload = json.loads(result_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise OperatorError("invalid_result", f"result.json is not valid JSON: {exc}") from exc
+    payload = _read_script_result(sandbox)
     return {"result": payload, "log": log}
 
 
@@ -334,21 +456,125 @@ def script_python(ctx: OperatorContext) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _validate_env_base(base: str) -> str:
+    value = str(base)
+    if (
+        not value
+        or value != value.strip()
+        or len(value) > 200
+        or ".." in value
+        or not _ENV_BASE_RE.fullmatch(value)
+    ):
+        raise ValueError(f"invalid env.build base image reference: {base!r}")
+    return value
+
+
+def _validate_apt_packages(values: list[str]) -> list[str]:
+    if len(values) > 100:
+        raise ValueError("env.build apt package list exceeds 100 entries")
+    validated: list[str] = []
+    for raw in values:
+        item = str(raw)
+        if not item or len(item) > 200 or not _APT_PACKAGE_RE.fullmatch(item):
+            raise ValueError(f"invalid env.build apt package: {raw!r}")
+        validated.append(item)
+    return validated
+
+
+def _validate_pip_specs(values: list[str]) -> list[str]:
+    if len(values) > 100:
+        raise ValueError("env.build pip package list exceeds 100 entries")
+    validated: list[str] = []
+    for raw in values:
+        item = str(raw)
+        if not item or len(item) > 200 or not _PIP_REQUIREMENT_RE.fullmatch(item):
+            raise ValueError(f"invalid env.build pip requirement: {raw!r}")
+        validated.append(item)
+    return validated
+
+
+def _validate_http_url(value: str, label: str) -> str:
+    text = str(value)
+    if (
+        not text
+        or text != text.strip()
+        or len(text) > 500
+        or any(ch.isspace() or ord(ch) < 32 for ch in text)
+    ):
+        raise ValueError(f"invalid env.build {label}: {value!r}")
+    parts = urlsplit(text)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError(f"env.build {label} must be an http(s) URL: {value!r}")
+    return text
+
+
+def _validate_env_tag(tag: str, digest: str) -> str:
+    if not tag:
+        return f"bacmap-env:{digest}"
+    if not tag.startswith("bacmap-env:"):
+        raise ValueError(
+            f"env.build tag must be in the 'bacmap-env:' namespace: {tag!r}"
+        )
+    suffix = tag[len("bacmap-env:") :]
+    if not _ENV_TAG_SUFFIX_RE.fullmatch(suffix):
+        raise ValueError(f"invalid env.build tag: {tag!r}")
+    if suffix != digest and not suffix.startswith(f"{digest}-"):
+        raise ValueError(
+            "env.build tag must be digest-bound to the rendered Dockerfile"
+            f" (bacmap-env:{digest}...): {tag!r}"
+        )
+    return tag
+
+
 class EnvBuildParams(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     base: str = Field(default="python:3.12-slim", max_length=200)
-    apt: list[str] = Field(default_factory=list)
-    pip: list[str] = Field(default_factory=list)
+    apt: list[str] = Field(default_factory=list, max_length=100)
+    pip: list[str] = Field(default_factory=list, max_length=100)
     script: str = Field(default="", max_length=20_000)
     tag: str = Field(default="", max_length=120)
+
+    @field_validator("base")
+    @classmethod
+    def _validate_base(cls, value: str) -> str:
+        return _validate_env_base(value)
+
+    @field_validator("apt")
+    @classmethod
+    def _validate_apt(cls, value: list[str]) -> list[str]:
+        return _validate_apt_packages(value)
+
+    @field_validator("pip")
+    @classmethod
+    def _validate_pip(cls, value: list[str]) -> list[str]:
+        return _validate_pip_specs(value)
+
+    @field_validator("tag")
+    @classmethod
+    def _validate_tag_namespace(cls, value: str) -> str:
+        if not value:
+            return value
+        if not value.startswith("bacmap-env:"):
+            raise ValueError(
+                f"env.build tag must be in the 'bacmap-env:' namespace: {value!r}"
+            )
+        suffix = value[len("bacmap-env:") :]
+        if not _ENV_TAG_SUFFIX_RE.fullmatch(suffix):
+            raise ValueError(f"invalid env.build tag: {value!r}")
+        return value
 
 
 def render_env_dockerfile(params: dict[str, Any], *, proxy: str = "", pypi: str = "") -> str:
     """确定性渲染 Dockerfile（相同输入 → 相同文本 → 相同 tag）。"""
-    base = str(params.get("base") or "python:3.12-slim")
+    parsed = EnvBuildParams.model_validate(params)
+    base = parsed.base
     if base.startswith("docker://"):
         base = base[len("docker://") :]
+    if pypi:
+        _validate_http_url(pypi, "pypi mirror")
+    if proxy:
+        _validate_http_url(proxy, "proxy")
     lines = [f"FROM {base}"]
     env_pairs: list[str] = []
     if pypi:
@@ -357,17 +583,17 @@ def render_env_dockerfile(params: dict[str, Any], *, proxy: str = "", pypi: str 
         env_pairs.extend([f"HTTP_PROXY={proxy}", f"HTTPS_PROXY={proxy}"])
     if env_pairs:
         lines.append("ENV " + " ".join(env_pairs))
-    apt = [str(p) for p in params.get("apt") or []]
+    apt = parsed.apt
     if apt:
         lines.append(
             "RUN apt-get update && apt-get install -y --no-install-recommends "
             + " ".join(apt)
             + " && rm -rf /var/lib/apt/lists/*"
         )
-    pip = [str(p) for p in params.get("pip") or []]
+    pip = parsed.pip
     if pip:
         lines.append("RUN pip install --no-cache-dir " + " ".join(pip))
-    if str(params.get("script") or ""):
+    if parsed.script:
         lines.append("COPY setup.sh /tmp/setup.sh")
         lines.append("RUN bash /tmp/setup.sh")
     return "\n".join(lines) + "\n"
@@ -394,7 +620,20 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
     from bacmap.research.config import load_research_config
     from bacmap.research.operators.spec import SandboxRequest
 
-    config = load_research_config(ctx.home)
+    try:
+        parsed = EnvBuildParams.model_validate(ctx.params)
+    except ValidationError as exc:
+        raise OperatorError("invalid_params", f"invalid env.build params: {exc}") from exc
+    try:
+        config = load_research_config(ctx.home)
+    except ValueError as exc:
+        message = str(exc)
+        code = (
+            "invalid_mirror"
+            if ("mirror" in message.lower() or "proxy" in message.lower())
+            else "invalid_config"
+        )
+        raise OperatorError(code, message) from exc
     if not config.env.allow_network:
         raise OperatorError(
             "network_disabled",
@@ -408,18 +647,32 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
     if ctx.runner is None:
         raise OperatorError("sandbox_unavailable", "no sandbox runner in this context")
 
-    pypi = next((m for m in config.env.mirrors if "pypi" in m.lower()), "")
-    dockerfile = render_env_dockerfile(
-        ctx.params, proxy=config.env.proxy, pypi=pypi
-    )
+    mirrors = list(config.env.mirrors)
+    try:
+        for mirror in mirrors:
+            _validate_http_url(mirror, "mirror")
+        if config.env.proxy:
+            _validate_http_url(config.env.proxy, "proxy")
+    except ValueError as exc:
+        raise OperatorError("invalid_mirror", str(exc)) from exc
+
+    pypi = next((m for m in mirrors if "pypi" in m.lower()), "")
+    try:
+        dockerfile = render_env_dockerfile(
+            parsed.model_dump(), proxy=config.env.proxy, pypi=pypi
+        )
+    except ValueError as exc:
+        raise OperatorError("invalid_params", str(exc)) from exc
     digest = hashlib.sha256(dockerfile.encode()).hexdigest()[:12]
-    tag = str(ctx.params.get("tag") or f"bacmap-env:{digest}")
+    try:
+        tag = _validate_env_tag(parsed.tag, digest)
+    except ValueError as exc:
+        raise OperatorError("invalid_tag", str(exc)) from exc
     workdir = ctx.workdir / "build"
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-    script = str(ctx.params.get("script") or "")
-    if script:
-        (workdir / "setup.sh").write_text(script, encoding="utf-8")
+    if parsed.script:
+        (workdir / "setup.sh").write_text(parsed.script, encoding="utf-8")
 
     result = ctx.runner(
         SandboxRequest(
@@ -431,18 +684,21 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
             timeout_s=3600,
         )
     )
-    if result.returncode != 0 or not result.image_id:
+    image_id = str(result.image_id or "").strip()
+    if result.returncode != 0 or not image_id:
         detail = (result.stderr or result.stdout or "").strip()[-500:]
         raise OperatorError(
             "build_failed",
             f"podman build exited {result.returncode}: {detail or 'no image id'}",
         )
+    digest_ref = image_id if image_id.startswith("sha256:") else f"sha256:{image_id}"
     return {
         "env": {
-            "image": tag,
-            "digest": result.image_id,
+            "image": f"{tag}@{digest_ref}",
+            "tag": tag,
+            "digest": image_id,
             "dockerfile": dockerfile,
-            "mirrors": list(config.env.mirrors),
+            "mirrors": mirrors,
             "built_by": f"dag:{ctx.task_id}",
         }
     }

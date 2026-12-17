@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 
 
@@ -40,9 +41,9 @@ def submit_record(args: argparse.Namespace, params: dict[str, Any]) -> None:
     except ValueError as exc:
         raise SystemExit(T(f"Submission failed: {exc}", f"提交失败：{exc}")) from exc
     if args.json:
-        print(json.dumps({"task_id": tid, "state": "running", "kind": params["kind"]}))
+        safe_print(json.dumps({"task_id": tid, "state": "running", "kind": params["kind"]}))
         return
-    print(
+    safe_print(
         T(
             f"Submitted record task {tid} ({params['kind']}); "
             f"use `bacmap task show {tid}` to view the result",

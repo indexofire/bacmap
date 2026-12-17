@@ -6,6 +6,11 @@ import sys
 
 FASTP_Q = config["tools"]["fastp"]["qualified_quality_phred"]
 FASTP_LEN = config["tools"]["fastp"]["length_required"]
+FASTP_ADAPTER_FLAG = (
+    "--detect_adapter_for_pe"
+    if bool(config["tools"]["fastp"].get("detect_adapter_for_pe", True))
+    else ""
+)
 
 # With kraken2 prefilter enabled AND its custom library installed (gating in
 # Snakefile), fastp consumes the unclassified (scrubbed) reads; otherwise raw.
@@ -33,13 +38,18 @@ rule qc_fastp:
         json = str(WORKDIR) + "/{sample}/qc/{sample}_fastp.json",
         html = str(WORKDIR) + "/{sample}/qc/{sample}_fastp.html"
     threads: _thread_cap(config["threads"])
+    resources: mem_mb=_mem_mb("default_mb")
+    params:
+        qual = FASTP_Q,
+        minlen = FASTP_LEN,
+        adapter_flag = FASTP_ADAPTER_FLAG,
     shell:
         "mkdir -p $(dirname {output.json:q}) && "
         "fastp -i {input.r1:q} -I {input.r2:q} "
         "-o {output.r1_clean:q} -O {output.r2_clean:q} "
-        "--qualified_quality_phred {FASTP_Q} "
-        "--length_required {FASTP_LEN} "
-        "--detect_adapter_for_pe "
+        "--qualified_quality_phred {params.qual:q} "
+        "--length_required {params.minlen:q} "
+        "{params.adapter_flag} "
         "--json {output.json:q} --html {output.html:q} "
         "--thread {threads}"
 
@@ -62,6 +72,7 @@ rule kraken2_prefilter:
         species = lambda wc: str(SAMPLES_DF.loc[wc.sample, "species"]),
         outdir = str(WORKDIR) + "/{sample}/kraken2"
     threads: _thread_cap(4)
+    resources: mem_mb=_mem_mb("default_mb")
     shell:
         "export PATH={params.pixi:q}:$PATH && mkdir -p {params.outdir:q} && "
         "kraken2 --paired --db {params.db:q} --threads {threads} "

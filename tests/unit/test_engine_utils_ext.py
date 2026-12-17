@@ -295,10 +295,10 @@ class TestClassifyAlleleExt:
         assert classify_allele(99.99, 99.9) == ("exact", 90)
         assert classify_allele(100.0, 100.0) == ("exact", 90)
 
-    def test_exact_blocked_by_custom_min_identity_above_threshold(self):
+    def test_exact_allows_100_min_identity_at_perfect_match(self):
         label, score = classify_allele(100.0, 100.0, min_identity=100.0)
-        assert label == "novel"
-        assert score == 63
+        assert label == "exact"
+        assert score == 90
 
     def test_novel_default_thresholds(self):
         label, score = classify_allele(97.0, 99.0)

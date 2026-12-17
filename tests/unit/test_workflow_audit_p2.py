@@ -166,7 +166,9 @@ class TestToolSelectionPathSharedResolution:
 
         from bacmap.core.pipeline import resources as resources_mod
 
-        def _fake_preflight(home_arg, samples, *, annotation=True, selection=None):
+        def _fake_preflight(
+            home_arg, samples, *, annotation=True, selection=None, config=None, env=None
+        ):
             captured["home"] = home_arg
             captured["selection"] = selection
             captured["samples"] = samples
@@ -201,7 +203,7 @@ class TestGspecAndDecTypingTimeouts:
         out = tmp_path / "typing.json"
         assert mod.run(
             tmp_path / "c.fasta", out, tmp_path / "wd", databases=["lmo_sero"], timeout=5
-        ) == 0
+        ) != 0
         data = json.loads(out.read_text(encoding="utf-8"))
         entry = data["databases"]["lmo_sero"]
         assert entry["status"] == "failed"
@@ -235,7 +237,7 @@ class TestGspecAndDecTypingTimeouts:
         out = tmp_path / "typing.json"
         assert mod.run(
             tmp_path / "c.fasta", out, tmp_path / "wd", databases=["ecoh"], timeout=7
-        ) == 0
+        ) != 0
         data = json.loads(out.read_text(encoding="utf-8"))
         entry = data["databases"]["ecoh"]
         assert entry["status"] == "failed"
@@ -269,7 +271,7 @@ class TestGspecAndDecTypingTimeouts:
         out = tmp_path / "pathotype.json"
         assert mod.run(
             tmp_path / "c.fasta", out, tmp_path / "wd", db="eco_dec", timeout=4
-        ) == 0
+        ) != 0
         data = json.loads(out.read_text(encoding="utf-8"))
         assert data["status"] == "failed"
         assert data["stage"] == "screen"
@@ -286,7 +288,7 @@ class TestGspecAndDecTypingTimeouts:
         out2 = tmp_path / "pathotype2.json"
         assert mod.run(
             tmp_path / "c.fasta", out2, tmp_path / "wd", db="eco_dec", timeout=4
-        ) == 0
+        ) != 0
         data2 = json.loads(out2.read_text(encoding="utf-8"))
         assert data2["status"] == "failed"
         assert data2["stage"] == "typing"
@@ -382,7 +384,7 @@ with open(os.environ["FAKE_GMLST_LOG"], "a", encoding="utf-8") as fh:
     fh.write(tmp + "\\n")
 time.sleep(0.15)
 out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
-out.write_text(json.dumps({"schema_version": "gmlst-typing-v1", "data": []}), encoding="utf-8")
+out.write_text(json.dumps({"schema_version": "gmlst-typing-v1", "data": [{"sample_id": "S1", "scheme": "senterica_2", "st": 1, "allele_calls": {}}]}), encoding="utf-8")
 """,
         )
         monkeypatch.setenv("GMLST_BIN", str(fake))
@@ -500,7 +502,8 @@ class TestSnpAndCgmlstMatrixSummaryFixes:
                 ("S1", valid),
                 ("F2", failed),
                 ("BAD", corrupt),
-            ]
+            ],
+            allow_degraded=True,
         )
         lines = tsv.strip().splitlines()
         assert lines[0] == "File\tScheme\tST\tL1\tL2"

@@ -22,9 +22,11 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -97,47 +99,94 @@ def _content_sha256(scheme_dir: Path) -> str:
     return h.hexdigest()
 
 
-def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> None:
-    """Invoke `gmlst scheme download -s <scheme>` into scheme_dir.
+def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
+    """Download into a staging dir, validate, then atomically replace.
 
-    gmlst creates the destination directory; we ensure the parent exists.
-    If scheme_dir already exists, it is removed first to give a clean
-    re-download (idempotent vendoring).
+    The previously vendored scheme directory (and its ``.meta.json``) remains
+    untouched until the new download exits 0, contains locus files and its
+    metadata has been written; any failure cleans the staging dir only.
     """
-    scheme_dir.parent.mkdir(parents=True, exist_ok=True)
-    if scheme_dir.exists():
-        shutil.rmtree(scheme_dir)
-    cmd = [gmlst_bin, "scheme", "download", "-s", scheme]
-    print(f"  $ {' '.join(cmd)} -> {scheme_dir}")
-    # 网络下载必须设上限：挂死的连接不会自行恢复。1 小时远超正常方案体积所需。
+    parent = scheme_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = Path(tempfile.mkdtemp(prefix=f".{scheme}.stage-", dir=parent))
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(scheme_dir.parent),
-            capture_output=True,
-            text=True,
-            timeout=3600,
+        cmd = [gmlst_bin, "scheme", "download", "-s", scheme]
+        print(f"  $ {' '.join(cmd)} -> {scheme_dir}")
+        # 网络下载必须设上限：挂死的连接不会自行恢复。1 小时远超正常方案体积所需。
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=str(stage_parent),
+                capture_output=True,
+                text=True,
+                timeout=3600,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"gmlst scheme download timed out for {scheme} after 1h "
+                f"(network stall?); existing scheme at {scheme_dir} preserved"
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot launch gmlst scheme download for {scheme}: "
+                f"{type(exc).__name__}: {exc}; existing scheme preserved"
+            ) from exc
+        if result.returncode != 0:
+            msg = (
+                f"gmlst scheme download failed for {scheme} (exit {result.returncode})\n"
+                f"stdout: {result.stdout.strip()}\n"
+                f"stderr: {result.stderr.strip()}"
+            )
+            raise RuntimeError(msg)
+
+        staged = stage_parent / scheme
+        if not staged.is_dir():
+            siblings = [
+                p.name for p in stage_parent.iterdir() if p.is_dir()
+            ]
+            raise RuntimeError(
+                f"gmlst scheme download reported success for {scheme} but "
+                f"expected dir {staged} is missing. Staged siblings: {siblings}"
+            )
+        locus_count = _count_loci(staged)
+        if locus_count <= 0:
+            raise RuntimeError(
+                f"gmlst scheme download for {scheme} produced a scheme with "
+                "no locus files; existing scheme preserved"
+            )
+        sha = _content_sha256(staged)
+        meta = {
+            "downloaded_at": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+            "locus_count": locus_count,
+            "scheme": scheme,
+            "provider": PROVIDER,
+            "content_sha256": sha,
+            "gmlst_version": _gmlst_version(gmlst_bin),
+        }
+        (staged / ".meta.json").write_text(
+            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"gmlst scheme download timed out for {scheme} after 1h "
-            "(network stall?); partial output in scheme dir parent"
-        ) from exc
-    if result.returncode != 0:
-        msg = (
-            f"gmlst scheme download failed for {scheme} (exit {result.returncode})\n"
-            f"stdout: {result.stdout.strip()}\n"
-            f"stderr: {result.stderr.strip()}"
-        )
-        raise RuntimeError(msg)
-    if not scheme_dir.exists():
-        # gmlst may name the output dir after the scheme; verify it landed.
-        candidates = [p for p in scheme_dir.parent.iterdir() if p.is_dir()]
-        raise RuntimeError(
-            f"gmlst scheme download reported success for {scheme} but "
-            f"expected dir {scheme_dir} is missing. Inspected siblings: "
-            f"{[p.name for p in candidates]}"
-        )
+
+        backup: Path | None = None
+        if scheme_dir.exists():
+            backup = parent / f".{scheme}.old-{os.getpid()}-{_dt.datetime.now().timestamp()}"
+            counter = 0
+            while backup.exists():
+                counter += 1
+                backup = parent / f".{scheme}.old-{os.getpid()}-{counter}"
+            os.replace(scheme_dir, backup)
+        try:
+            os.replace(staged, scheme_dir)
+        except OSError:
+            if backup is not None and backup.exists() and not scheme_dir.exists():
+                os.replace(backup, scheme_dir)
+                backup = None
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+        return meta
+    finally:
+        shutil.rmtree(stage_parent, ignore_errors=True)
 
 
 def vendor_scheme(
@@ -145,23 +194,15 @@ def vendor_scheme(
     output_dir: Path,
     gmlst_bin: str,
 ) -> dict:
-    """Download one scheme + write its `.meta.json`. Returns the meta dict."""
+    """Download one scheme atomically + write its `.meta.json`. Returns meta."""
     print(f"\n=== Vendoring scheme: {scheme} ===")
     scheme_dir = output_dir / scheme
-    _download_scheme(gmlst_bin, scheme, scheme_dir)
-    locus_count = _count_loci(scheme_dir)
-    sha = _content_sha256(scheme_dir)
-    meta = {
-        "downloaded_at": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
-        "locus_count": locus_count,
-        "scheme": scheme,
-        "provider": PROVIDER,
-        "content_sha256": sha,
-        "gmlst_version": _gmlst_version(gmlst_bin),
-    }
+    meta = _download_scheme(gmlst_bin, scheme, scheme_dir)
     meta_path = scheme_dir / ".meta.json"
-    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
-    print(f"  ✓ {scheme}: {locus_count} loci, sha256={sha[:12]}...")
+    print(
+        f"  ✓ {scheme}: {meta['locus_count']} loci, "
+        f"sha256={str(meta['content_sha256'])[:12]}..."
+    )
     print(f"  ✓ wrote {meta_path}")
     return meta
 

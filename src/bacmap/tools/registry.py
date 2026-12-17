@@ -16,46 +16,49 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from bacmap.tools import cli, pipeline, schemas, seq, services, tool_catalog
+from pydantic import BaseModel
+
+from bacmap.tools import cli, models, pipeline, seq, services, tool_catalog
 from bacmap.tools.spec import DataClass, Effect, ToolSpec, TrustLayer
+from bacmap.tools.typed import typed_from_legacy
 
-_V = "0.1.0"  # 迁移期统一版本；改写为类型化输入时逐工具起版本
+_V = "0.2.0"  # ADR-04 typed input/result batch
 
-HandlerEntry = tuple[str, dict, Callable[..., str]]
+HandlerEntry = tuple[str, type[BaseModel], Callable[..., str]]
 
 _TOOL_REGISTRY: list[HandlerEntry] = [
-    ("bio_seq_stats", schemas.SEQ_STATS, seq.seq_stats),
-    ("bio_seq_ops", schemas.SEQ_OPS, seq.seq_ops),
-    ("bio_fastq_qc", schemas.FASTQ_QC, seq.fastq_qc),
-    ("bio_seq_convert", schemas.SEQ_CONVERT, seq.seq_convert),
-    ("bio_blast", schemas.BLAST, cli.blast),
-    ("bio_align", schemas.ALIGN, cli.align),
-    ("bio_samtools", schemas.SAMTOOLS, cli.samtools_op),
-    ("bio_variant", schemas.VARIANT, cli.variant),
-    ("bio_analyze_pathogen", schemas.ANALYZE_PATHOGEN, pipeline.analyze_pathogen),
-    ("bio_get_result", schemas.GET_RESULT, pipeline.get_result),
-    ("bio_verify_result", schemas.VERIFY_RESULT, pipeline.verify_result),
-    ("bio_generate_report", schemas.GENERATE_REPORT, pipeline.generate_report),
-    ("bio_list_samples", schemas.LIST_SAMPLES, pipeline.list_samples),
-    ("bio_gene_scan", schemas.GENE_SCAN, pipeline.gene_scan),
-    ("bio_snp_tree", schemas.SNP_TREE, services.snp_tree),
-    ("bio_cgmlst", schemas.CGLST_TRACEBACK, services.cgmlst_traceback),
-    ("bio_search_samples", schemas.SEARCH_SAMPLES, services.search_samples),
-    ("bio_describe_schema", schemas.DESCRIBE_SCHEMA, services.describe_schema),
-    ("bio_review_flags", schemas.REVIEW_FLAGS, services.review_flags),
-    ("bio_inspect_dataset", schemas.INSPECT_DATASET, services.inspect_dataset),
+    ("bio_seq_stats", models.BioSeqStatsInput, seq.seq_stats),
+    ("bio_seq_ops", models.BioSeqOpsInput, seq.seq_ops),
+    ("bio_fastq_qc", models.BioFastqQcInput, seq.fastq_qc),
+    ("bio_seq_convert", models.BioSeqConvertInput, seq.seq_convert),
+    ("bio_blast", models.BioBlastInput, cli.blast),
+    ("bio_align", models.BioAlignInput, cli.align),
+    ("bio_samtools", models.BioSamtoolsInput, cli.samtools_op),
+    ("bio_variant", models.BioVariantInput, cli.variant),
+    ("bio_analyze_pathogen", models.BioAnalyzePathogenInput, pipeline.analyze_pathogen),
+    ("bio_get_result", models.BioGetResultInput, pipeline.get_result),
+    ("bio_verify_result", models.BioVerifyResultInput, pipeline.verify_result),
+    ("bio_generate_report", models.BioGenerateReportInput, pipeline.generate_report),
+    ("bio_list_samples", models.BioListSamplesInput, pipeline.list_samples),
+    ("bio_gene_scan", models.BioGeneScanInput, pipeline.gene_scan),
+    ("bio_snp_tree", models.BioSnpTreeInput, services.snp_tree),
+    ("bio_cgmlst", models.BioCgmlstInput, services.cgmlst_traceback),
+    ("bio_search_samples", models.BioSearchSamplesInput, services.search_samples),
+    ("bio_describe_schema", models.BioDescribeSchemaInput, services.describe_schema),
+    ("bio_review_flags", models.BioReviewFlagsInput, services.review_flags),
+    ("bio_inspect_dataset", models.BioInspectDatasetInput, services.inspect_dataset),
     (
         "bio_list_reference_genomes",
-        schemas.LIST_REFERENCE_GENOMES,
+        models.BioListReferenceGenomesInput,
         services.list_reference_genomes,
     ),
-    ("bio_diagnose", schemas.DIAGNOSE, pipeline.diagnose_failure),
-    ("bio_query_metadata", schemas.QUERY_METADATA, services.query_metadata),
-    ("bio_query_lab_results", schemas.QUERY_LAB_RESULTS, services.query_lab_results),
-    ("bio_compare_runs", schemas.COMPARE_RUNS, services.compare_runs),
+    ("bio_diagnose", models.BioDiagnoseInput, pipeline.diagnose_failure),
+    ("bio_query_metadata", models.BioQueryMetadataInput, services.query_metadata),
+    ("bio_query_lab_results", models.BioQueryLabResultsInput, services.query_lab_results),
+    ("bio_compare_runs", models.BioCompareRunsInput, services.compare_runs),
     (
         "bio_tool_selection_options",
-        schemas.TOOL_SELECTION_OPTIONS,
+        models.BioToolSelectionOptionsInput,
         tool_catalog.tool_selection_options,
     ),
 ]
@@ -92,40 +95,48 @@ _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     "bio_review_flags": (TrustLayer.L1, Effect.READ, DataClass.D2, False),
     "bio_inspect_dataset": (TrustLayer.L1, Effect.READ, DataClass.D3, False),
     "bio_list_reference_genomes": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
-    "bio_diagnose": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
+    # 日志诊断输出可能含样本 ID/宿主路径；按 D2 裁剪，cloud D1 不注册。
+    "bio_diagnose": (TrustLayer.L1, Effect.READ, DataClass.D2, False),
     "bio_query_metadata": (TrustLayer.L3, Effect.READ, DataClass.D4, False),
     "bio_query_lab_results": (TrustLayer.L3, Effect.READ, DataClass.D4, False),
     "bio_compare_runs": (TrustLayer.L1, Effect.COMPUTE, DataClass.D2, False),
     "bio_tool_selection_options": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
 }
 
+
 def _build_specs() -> dict[str, ToolSpec]:
-    """构建注册表并在导入期自检（元数据缺失/陈旧、名字不一致、重复 → 立即失败）。"""
+    """构建注册表并在导入期自检（元数据/模型/描述缺失、重复 → 立即失败）。"""
     specs: dict[str, ToolSpec] = {}
-    for name, schema, handler in _TOOL_REGISTRY:
+    for name, model, handler in _TOOL_REGISTRY:
         meta = _META.get(name)
         if meta is None:
             raise RuntimeError(f"tool registry: {name!r} has no _META entry")
-        if schema.get("name") != name:
-            raise RuntimeError(
-                f"tool registry: {name!r} schema name mismatch: {schema.get('name')!r}"
-            )
+        if not (isinstance(model, type) and issubclass(model, BaseModel)):
+            raise RuntimeError(f"tool registry: {name!r} has an invalid input model")
+        if model.model_config.get("extra") != "forbid":
+            raise RuntimeError(f"tool registry: {name!r} input model must set extra='forbid'")
         if name in specs:
             raise RuntimeError(f"tool registry: duplicate tool {name!r}")
+        description = models.TOOL_DESCRIPTIONS.get(name)
+        if not description:
+            raise RuntimeError(f"tool registry: {name!r} has no description")
         specs[name] = ToolSpec(
             name=name,
             version=_V,
-            description=str(schema.get("description", name)),
+            description=description,
             trust_layer=meta[0],
             effect=meta[1],
             output_data_class=meta[2],
             long_running=meta[3],
-            legacy_schema=schema,
-            legacy_handler=handler,
+            input_model=model,
+            typed_handler=typed_from_legacy(name, handler),
         )
     stale = set(_META) - set(specs)
     if stale:
         raise RuntimeError(f"tool registry: stale _META entries {sorted(stale)}")
+    stale_descriptions = set(models.TOOL_DESCRIPTIONS) - set(specs)
+    if stale_descriptions:
+        raise RuntimeError(f"tool registry: stale descriptions {sorted(stale_descriptions)}")
     return specs
 
 

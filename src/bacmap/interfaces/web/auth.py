@@ -19,7 +19,7 @@ import secrets
 import socket
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -153,31 +153,54 @@ class LoginThrottle:
             self._entries.pop(key, None)
         self._last_prune = now
 
+    def _recent_locked(self, key: str, now: float) -> list[float]:
+        recent = [
+            stamp
+            for stamp in self._entries.get(key, [])
+            if now - stamp < self._window_s
+        ]
+        if recent:
+            self._entries[key] = recent
+        else:
+            self._entries.pop(key, None)
+        return recent
+
+    def _prune_for_insert_locked(self, key: str, now: float) -> None:
+        if now - self._last_prune >= 1.0 or len(self._entries) >= self._max_keys:
+            self._prune_locked(now)
+        if key not in self._entries and len(self._entries) >= self._max_keys:
+            oldest = next(iter(self._entries), None)
+            if oldest is not None:
+                self._entries.pop(oldest, None)
+
     def blocked(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
             if now - self._last_prune >= 1.0 or len(self._entries) >= self._max_keys:
                 self._prune_locked(now)
-            recent = [
-                stamp
-                for stamp in self._entries.get(key, [])
-                if now - stamp < self._window_s
-            ]
-            if recent:
-                self._entries[key] = recent
-            else:
-                self._entries.pop(key, None)
+            recent = self._recent_locked(key, now)
             return len(recent) >= self._max_failures
+
+    def try_begin(self, key: str) -> bool:
+        """Atomically check the window and book one attempt before credential work.
+
+        The booked timestamp is retained on failure and cleared on success; this
+        closes the race where N concurrent wrong-password requests all pass a
+        separate ``blocked()`` check before any failure is recorded.
+        """
+        now = time.monotonic()
+        with self._lock:
+            self._prune_for_insert_locked(key, now)
+            recent = self._recent_locked(key, now)
+            if len(recent) >= self._max_failures:
+                return False
+            self._entries.setdefault(key, []).append(now)
+            return True
 
     def record_failure(self, key: str) -> None:
         now = time.monotonic()
         with self._lock:
-            if len(self._entries) >= self._max_keys:
-                self._prune_locked(now)
-                if len(self._entries) >= self._max_keys:
-                    oldest = next(iter(self._entries), None)
-                    if oldest is not None:
-                        self._entries.pop(oldest, None)
+            self._prune_for_insert_locked(key, now)
             self._entries.setdefault(key, []).append(now)
 
     def clear(self, key: str) -> None:
@@ -200,6 +223,11 @@ def login_failure_key(request: Request, username: str) -> str:
 
 def login_is_blocked(key: str) -> bool:
     return LOGIN_THROTTLE.blocked(key)
+
+
+def login_try_begin(key: str) -> bool:
+    """Atomically reserve one login attempt for ``key`` (see ``LoginThrottle``)."""
+    return LOGIN_THROTTLE.try_begin(key)
 
 
 def record_login_failure(key: str) -> None:
@@ -366,6 +394,66 @@ def request_authenticated(request: Request, cfg: WebAuthConfig) -> bool:
     if cfg.mode in ("cookie", "personal"):
         return cfg.cookie_ok(request.cookies.get(SESSION_COOKIE, ""))
     return False
+
+
+def make_stream_revalidator(
+    request: Request, expected: Principal | None
+) -> Callable[[], bool]:
+    """Build a thread-safe revalidation callback for long-lived SSE streams.
+
+    The callback re-resolves the connection's original credential from a
+    snapshot (never from mutable request state) and verifies that the account,
+    session/token and role are still valid.  A disabled account, revoked
+    session/API token, password reset, logout or role change makes it return
+    ``False`` so the caller can close the stream before delivering more data.
+    """
+    cfg: WebAuthConfig = request.app.state.web_auth
+    factory = getattr(request.app.state, "users_factory", None)
+    header = request.headers.get("authorization", "")
+    cookie = request.cookies.get(SESSION_COOKIE, "")
+
+    def valid() -> bool:
+        if not cfg.enabled:
+            return True
+        if expected is None:
+            if header and cfg.bearer_ok(header):
+                return True
+            if cfg.mode == "cookie":
+                return cfg.cookie_ok(cookie)
+            return False
+        if expected.auth_method == "legacy_admin":
+            return bool(header) and cfg.bearer_ok(header)
+        if expected.auth_method == "api_token":
+            if not header.lower().startswith("bearer ") or factory is None:
+                return False
+            token = header[7:].strip()
+            if not token:
+                return False
+            with factory() as users:
+                user = users.resolve_api_token(token)
+            return bool(
+                user is not None
+                and user.user_id == expected.user_id
+                and user.username == expected.username
+                and user.role is expected.role
+            )
+        if expected.auth_method == "session":
+            if not cookie or factory is None:
+                return False
+            with factory() as users:
+                resolved = users.resolve_session(cookie)
+            if resolved is None:
+                return False
+            user, session_hash = resolved
+            return bool(
+                session_hash == expected.session_hash
+                and user.user_id == expected.user_id
+                and user.username == expected.username
+                and user.role is expected.role
+            )
+        return False
+
+    return valid
 
 
 def operator_label(cfg: WebAuthConfig, principal: Principal | None = None) -> str:
@@ -572,6 +660,28 @@ class WebAuthMiddleware:
                 }
             )
             await send({"type": "http.response.body", "body": b"redirecting to /login"})
+            return
+        if path == "/api/v1" or path.startswith("/api/v1/"):
+            # 版本化 JSON API：未认证也返回统一 JSON 信封，而不是纯文本。
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json; charset=utf-8"),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": (
+                        b'{"code":"unauthorized",'
+                        b'"error":"authentication required"}'
+                    ),
+                }
+            )
             return
         if self._accepts_html(scope):
             await send(

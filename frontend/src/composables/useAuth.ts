@@ -139,6 +139,7 @@ export function useAuth() {
     auth,
     loading,
     role,
+    fullAccess,
     isManager,
     refreshAuth,
     ensureAuth,

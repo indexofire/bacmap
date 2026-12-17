@@ -1,17 +1,19 @@
 # 任务与门
 
-**任务**是 bacmap 改变状态的唯一途径。任务引擎执行五种任务类型，记录每一步，施加门（gate），
+**任务**是 bacmap 改变状态的唯一途径。任务引擎执行七种任务类型，记录每一步，施加门（gate），
 并保留不可变的证据轨迹。各界面只负责提交任务；它们从不直接写存储。
 
-## 1. 五种任务类型
+## 1. 七种任务类型
 
 | 类型 | 用途 | 输入形态 | 典型终态 |
 |---|---|---|---|
 | `analyze` | 对数据集运行固定的 Snakemake 管线 | `samples`、`fasta_dir`、`fastq_dir` 之一 | `succeeded`；若分析结论门标记了某段文本，则为 `awaiting_approval` |
+| `reanalyze` | 在不可变 base run 上补跑选定阶段 | `samples`、`steps`、可选 `base_run_id` | `succeeded`（成功后链接新 run） |
 | `curate` | 构建本地流行病学基线候选 | 可选的 `scope` | `awaiting_approval`（发布门 + 签名） |
 | `mine` | 在无网络的沙箱中运行用户/智能体的 Python 脚本 | `objective`、`script`，可选 `input_paths` | `awaiting_approval`（挖掘门 + 签名） |
 | `write` | 用本地知识库对稿件/报告草稿做门控校验 | `objective`、`draft`（`known_citations` 已废弃并被忽略） | `awaiting_approval`；遇到未知引用则为 `failed` |
-| `record` | 元数据、化验结果、知识库导入/审批 | `kind` + 各字段 | `succeeded` / `failed` |
+| `record` | 元数据、化验结果、知识库导入/审批、湿实验批量写入 | `kind` + 各字段 | `succeeded` / `failed` |
+| `research` | Research Workbench 会话或外部 R `advstats` 分析（ADR-23） | `analysis: session|advstats` + 类型化字段 | `succeeded` / `awaiting_approval` / `failed` |
 
 **封闭路径**：`analyze` 与 `curate` 运行固定的 DAG/算法。**开放路径**：`mine` 与 `write`
 携带必须由人审阅的代码/文本；它们只能以经人确认的计划形式被接受。

@@ -6,9 +6,10 @@
  * （`A03-SN-002` / `manual`），450 条样本列表被推到折叠线以下、还有误提交风险。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import { api } from '../api'
-import { requireSucceeded, waitForTask } from '../lib/tasks'
+import { waitForTask } from '../lib/tasks'
 import type { IsolateRow } from '../types'
 
 const props = defineProps<{
@@ -23,6 +24,8 @@ const tab = ref<'create' | 'assign'>('create')
 const busy = ref(false)
 const error = ref('')
 const message = ref('')
+const pendingTaskId = ref('')
+const createdSpecimenId = ref('')
 const firstField = ref<HTMLInputElement>()
 
 const createForm = ref({ specimen_id: '', origin: '', note: '', sample_type: '' })
@@ -59,6 +62,8 @@ function reset() {
   busy.value = false
   error.value = ''
   message.value = ''
+  pendingTaskId.value = ''
+  createdSpecimenId.value = ''
   createForm.value = { specimen_id: '', origin: '', note: '', sample_type: '' }
   assignForm.value = { specimen_id: '', datasets: '' }
   isolateQuery.value = ''
@@ -87,7 +92,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
 async function create() {
   const specimenId = createForm.value.specimen_id.trim()
-  if (!specimenId) return
+  if (!specimenId || busy.value || pendingTaskId.value || createdSpecimenId.value) return
   busy.value = true
   error.value = ''
   message.value = ''
@@ -99,15 +104,46 @@ async function create() {
     }
     if (props.canWrite) {
       const result = await api.createSpecimen(payload)
-      requireSucceeded(await waitForTask(result.task_id))
+      const created = await waitForTask(result.task_id)
+      if (created.outcome === 'pending') {
+        pendingTaskId.value = created.taskId
+        message.value = `样本 ${specimenId} 的创建任务尚未结束：${created.reason}`
+        emit('done')
+        return
+      }
+      if (created.outcome !== 'succeeded') throw new Error(created.reason)
+      createdSpecimenId.value = specimenId
       // 类型是样本元数据（自由字段），创建后再写入，避免扩展 record 契约。
       const sampleType = createForm.value.sample_type.trim()
       if (sampleType) {
-        const meta = await api.saveSpecimenMetadata(specimenId, { sample_type: sampleType }, false)
-        requireSucceeded(await waitForTask(meta.task_id))
+        try {
+          const meta = await api.saveSpecimenMetadata(
+            specimenId,
+            { sample_type: sampleType },
+            false,
+          )
+          const metaWait = await waitForTask(meta.task_id)
+          if (metaWait.outcome === 'pending') {
+            pendingTaskId.value = metaWait.taskId
+            message.value = `样本 ${specimenId} 已创建；样本类型写入任务尚未结束：${metaWait.reason}`
+            emit('done')
+            return
+          }
+          if (metaWait.outcome !== 'succeeded') throw new Error(metaWait.reason)
+        } catch (metaErr) {
+          const reason = metaErr instanceof Error ? metaErr.message : '未知错误'
+          error.value =
+            `样本 ${specimenId} 已创建，但样本类型写入失败：${reason}。` +
+            '请在样本详情页补充类型，不要重复创建该样本。'
+          emit('done')
+          return
+        }
       }
       message.value = `样本 ${specimenId} 已创建`
+      createdSpecimenId.value = ''
     } else if (props.canPropose) {
+      // 后端 SpecimenCreate 契约（extra=forbid）暂不接受 sample_type；
+      // 界面在提案模式下隐藏该字段并提示审核后补充，避免静默丢弃。
       await api.proposeWetlab({
         kind: 'specimen_create',
         specimen_id: payload.specimen_id,
@@ -244,7 +280,7 @@ async function assign() {
                 autocomplete="off"
               />
             </div>
-            <div class="field">
+            <div v-if="canWrite" class="field">
               <label class="field__label" for="new-specimen-type">
                 类型
                 <span class="field__optional">可选：粪便 / 咽拭子 / 血清…</span>
@@ -257,6 +293,9 @@ async function assign() {
                 autocomplete="off"
               />
             </div>
+            <p v-else class="field__hint">
+              样本类型暂不在新建提案中提交（提案接口暂不支持该字段）；审核通过后可在样本详情页补充。
+            </p>
             <div class="field">
               <label class="field__label" for="new-specimen-note">
                 备注
@@ -336,7 +375,19 @@ async function assign() {
           </template>
 
           <div v-if="error" class="form-error" role="alert">{{ error }}</div>
-          <p v-if="message" class="card__hint" role="status">{{ message }}</p>
+          <p v-if="message" class="card__hint" role="status">
+            {{ message }}
+            <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
+              查看任务
+            </RouterLink>
+            <RouterLink
+              v-if="createdSpecimenId"
+              class="link-cell"
+              :to="`/specimens/${encodeURIComponent(createdSpecimenId)}`"
+            >
+              打开样本详情
+            </RouterLink>
+          </p>
         </div>
 
         <div class="drawer__foot">
@@ -347,7 +398,7 @@ async function assign() {
             v-if="tab === 'create'"
             class="btn btn--primary"
             type="button"
-            :disabled="busy || !createForm.specimen_id.trim()"
+            :disabled="busy || !!pendingTaskId || !!createdSpecimenId || !createForm.specimen_id.trim()"
             @click="create"
           >
             <span v-if="busy" class="spinner" />

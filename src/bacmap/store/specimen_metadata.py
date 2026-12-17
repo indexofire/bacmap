@@ -60,25 +60,32 @@ class SpecimenMetadataService:
     ) -> dict[str, Any]:
         if not validate_specimen_id(specimen_id):
             raise ValueError(f"invalid specimen id: {specimen_id!r}")
-        exists = self._conn.execute(
-            "SELECT 1 FROM specimens WHERE specimen_id = ?", (specimen_id,)
-        ).fetchone()
-        if exists is None:
-            raise KeyError(f"no such specimen: {specimen_id}")
-        merged = dict(data) if replace else {**(self.get(specimen_id) or {}), **data}
-        now = datetime.now(UTC).isoformat()
-        self._conn.execute(
-            "INSERT INTO specimen_metadata"
-            " (specimen_id, data_json, created_at, updated_at) VALUES (?,?,?,?)"
-            " ON CONFLICT(specimen_id) DO UPDATE SET"
-            " data_json=excluded.data_json, updated_at=excluded.updated_at",
-            (
-                specimen_id,
-                json.dumps(merged, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            exists = self._conn.execute(
+                "SELECT 1 FROM specimens WHERE specimen_id = ?", (specimen_id,)
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"no such specimen: {specimen_id}")
+            merged = dict(data) if replace else {**(self.get(specimen_id) or {}), **data}
+            now = datetime.now(UTC).isoformat()
+            self._conn.execute(
+                "INSERT INTO specimen_metadata"
+                " (specimen_id, data_json, created_at, updated_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(specimen_id) DO UPDATE SET"
+                " data_json=excluded.data_json, updated_at=excluded.updated_at",
+                (
+                    specimen_id,
+                    json.dumps(merged, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
         return merged
 
     def delete(self, specimen_id: str) -> bool:

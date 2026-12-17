@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import Pager from '../components/Pager.vue'
@@ -90,6 +91,70 @@ const { auth, hasPermission } = useAuth()
 const preview = ref<{ job: ImportJob; rows: Array<Record<string, unknown>> } | null>(null)
 const advice = ref<MappingAdvice | null>(null)
 const advising = ref(false)
+let previewRequestSeq = 0
+let adviceRequestSeq = 0
+
+type ImportActionKind = 'approve' | 'reject' | 'withdraw'
+const pendingAction = ref<{
+  kind: ImportActionKind
+  job: ImportJob
+  force?: boolean
+} | null>(null)
+const actionReason = ref('')
+const actionError = ref('')
+const jobBusy = ref<Record<string, string>>({})
+
+const actionTitle = computed(() => {
+  const action = pendingAction.value
+  if (!action) return ''
+  if (action.kind === 'approve') return '确认通过并写入？'
+  if (action.kind === 'reject') return '确认拒绝该导入提案？'
+  return '确认撤回该导入提案？'
+})
+const actionMessage = computed(() => {
+  const action = pendingAction.value
+  if (!action) return ''
+  if (action.kind === 'approve') {
+    return `审核通过 ${action.job.filename} 后，服务端会提交写入任务并把湿实验数据写入业务表。`
+  }
+  if (action.kind === 'reject') {
+    return `拒绝 ${action.job.filename} 后该提案进入终态，不会写入数据。`
+  }
+  return `撤回 ${action.job.filename} 后提案不再等待审核。`
+})
+const actionConfirmLabel = computed(() => {
+  const action = pendingAction.value
+  if (!action) return '确定'
+  return action.kind === 'approve' ? '通过并写入' : action.kind === 'reject' ? '确认拒绝' : '确认撤回'
+})
+const actionBusy = computed(
+  () => !!pendingAction.value && Boolean(jobBusy.value[pendingAction.value.job.job_id]),
+)
+
+function requestAction(kind: ImportActionKind, job: ImportJob) {
+  if (jobBusy.value[job.job_id]) return
+  error.value = ''
+  actionError.value = ''
+  actionReason.value = ''
+  if (kind === 'approve') {
+    const self = auth.value?.username === job.created_by
+    const force = self && isAdmin.value
+    if (self && !force) {
+      error.value = '提交人不能审核自己的导入；请由其他 analyst/admin 审核。'
+      return
+    }
+    pendingAction.value = { kind, job, force }
+    return
+  }
+  pendingAction.value = { kind, job }
+}
+
+function closeAction() {
+  if (actionBusy.value) return
+  pendingAction.value = null
+  actionReason.value = ''
+  actionError.value = ''
+}
 
 const isReviewer = computed(() => hasPermission('import.review'))
 const isAdmin = computed(() => hasPermission('user.manage'))
@@ -131,7 +196,7 @@ async function load() {
 }
 
 async function upload() {
-  if (!file.value) return
+  if (!file.value || uploading.value) return
   uploading.value = true
   error.value = ''
   message.value = ''
@@ -154,42 +219,33 @@ async function upload() {
   }
 }
 
-async function approve(job: ImportJob) {
-  const self = auth.value?.username === job.created_by
-  const force = self && isAdmin.value
-  if (self && !force) {
-    error.value = '提交人不能审核自己的导入；请由其他 analyst/admin 审核。'
-    return
-  }
-  if (!window.confirm(`审核通过 ${job.filename} 并写入湿实验数据？`)) return
+async function confirmAction() {
+  const action = pendingAction.value
+  if (!action) return
+  const job = action.job
+  if (jobBusy.value[job.job_id]) return
+  actionError.value = ''
+  jobBusy.value = { ...jobBusy.value, [job.job_id]: action.kind }
   try {
-    const updated = await api.approveImport(job.job_id, force)
-    message.value = `已通过并提交任务 ${updated.task_id}`
+    if (action.kind === 'approve') {
+      const updated = await api.approveImport(job.job_id, action.force === true)
+      message.value = `已通过并提交任务 ${updated.task_id}`
+    } else if (action.kind === 'reject') {
+      await api.rejectImport(job.job_id, actionReason.value.trim())
+      message.value = '已拒绝该导入'
+    } else {
+      await api.withdrawImport(job.job_id)
+      message.value = '已撤回该导入'
+    }
+    pendingAction.value = null
+    actionReason.value = ''
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '审核失败'
-  }
-}
-
-async function reject(job: ImportJob) {
-  const note = window.prompt(`拒绝 ${job.filename} 的原因（可选）`) ?? ''
-  try {
-    await api.rejectImport(job.job_id, note)
-    message.value = '已拒绝该导入'
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '拒绝失败'
-  }
-}
-
-async function withdraw(job: ImportJob) {
-  if (!window.confirm(`撤回 ${job.filename}？`)) return
-  try {
-    await api.withdrawImport(job.job_id)
-    message.value = '已撤回该导入'
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '撤回失败'
+    actionError.value = err instanceof Error ? err.message : '审核操作失败'
+  } finally {
+    const next = { ...jobBusy.value }
+    delete next[job.job_id]
+    jobBusy.value = next
   }
 }
 
@@ -205,31 +261,46 @@ function changeLimit(value: number) {
 }
 
 async function openPreview(job: ImportJob) {
+  const seq = ++previewRequestSeq
+  adviceRequestSeq += 1
   advice.value = null
+  preview.value = null
+  advising.value = false
+  error.value = ''
   try {
     const data = await api.previewImport(job.job_id, 20)
+    if (seq !== previewRequestSeq) return
     preview.value = { job, rows: data.rows }
   } catch (err) {
+    if (seq !== previewRequestSeq) return
     error.value = err instanceof Error ? err.message : '预览失败'
   }
 }
 
 async function requestAdvice() {
-  if (!preview.value) return
+  if (!preview.value || advising.value) return
+  const jobId = preview.value.job.job_id
+  const seq = ++adviceRequestSeq
   advising.value = true
   error.value = ''
   try {
-    advice.value = await api.adviseImport(preview.value.job.job_id)
+    const result = await api.adviseImport(jobId)
+    if (seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
+    advice.value = result
   } catch (err) {
+    if (seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
     error.value = err instanceof Error ? err.message : 'AI 映射建议不可用'
   } finally {
-    advising.value = false
+    if (seq === adviceRequestSeq) advising.value = false
   }
 }
 
 function closePreview() {
+  previewRequestSeq += 1
+  adviceRequestSeq += 1
   preview.value = null
   advice.value = null
+  advising.value = false
 }
 
 function summaryLine(job: ImportJob): string {
@@ -422,10 +493,23 @@ onMounted(() => void load())
                     预览
                   </button>
                   <template v-if="job.status === 'pending_review' && isReviewer">
-                    <button class="btn btn--primary btn--sm" type="button" @click="approve(job)"><Icon name="check" :size="13" />
+                    <button
+                      class="btn btn--primary btn--sm"
+                      type="button"
+                      :disabled="!!jobBusy[job.job_id]"
+                      @click="requestAction('approve', job)"
+                    >
+                      <span v-if="jobBusy[job.job_id] === 'approve'" class="spinner" />
+                      <Icon v-else name="check" :size="13" />
                       通过并写入
                     </button>
-                    <button class="btn btn--danger btn--sm" type="button" @click="reject(job)"><Icon name="ban" :size="13" />
+                    <button
+                      class="btn btn--danger btn--sm"
+                      type="button"
+                      :disabled="!!jobBusy[job.job_id]"
+                      @click="requestAction('reject', job)"
+                    >
+                      <Icon name="ban" :size="13" />
                       拒绝
                     </button>
                   </template>
@@ -433,8 +517,10 @@ onMounted(() => void load())
                     v-if="job.status === 'pending_review' && job.created_by === auth?.username"
                     class="btn btn--ghost btn--sm"
                     type="button"
-                    @click="withdraw(job)"
-                  ><Icon name="undo" :size="13" />
+                    :disabled="!!jobBusy[job.job_id]"
+                    @click="requestAction('withdraw', job)"
+                  ><span v-if="jobBusy[job.job_id] === 'withdraw'" class="spinner" />
+                    <Icon v-else name="undo" :size="13" />
                     撤回
                   </button>
                   <span v-if="job.review_note" class="muted">{{ job.review_note }}</span>
@@ -513,5 +599,21 @@ onMounted(() => void load())
       <p v-if="advice" class="card__hint">AI 只给建议；写入仍由审核通过后的 record 任务执行。</p>
       <pre class="code-block" style="max-height: 420px; overflow: auto">{{ JSON.stringify(preview.rows, null, 2) }}</pre>
     </section>
+
+    <ConfirmDialog
+      :open="!!pendingAction"
+      :title="actionTitle"
+      :message="actionMessage"
+      :confirm-label="actionConfirmLabel"
+      :danger="pendingAction?.kind !== 'approve'"
+      :busy="actionBusy"
+      :detail="actionError"
+      :show-reason="pendingAction?.kind === 'reject'"
+      v-model:reason="actionReason"
+      reason-label="拒绝原因"
+      reason-placeholder="可选：填写拒绝原因，会随审核记录留档"
+      @confirm="confirmAction"
+      @cancel="closeAction"
+    />
   </div>
 </template>

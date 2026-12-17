@@ -31,7 +31,7 @@ core/           domain models, parsers, verifiers, species registry
 
 ```bash
 pixi run -e dev contracts
-# Contracts: 5 kept, 0 broken.
+# Contracts: 6 kept, 0 broken.
 ```
 
 ## 2. 组件地图

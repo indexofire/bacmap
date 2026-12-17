@@ -318,6 +318,8 @@ def test_bibtex_escaping_and_semicolon_authors(tmp_path: Path):
 def test_redirect_handler_and_final_url_allowlist(monkeypatch):
     import urllib.request
 
+    monkeypatch.setenv("BACMAP_LITERATURE_ONLINE", "1")
+    monkeypatch.setenv("BACMAP_CONFIG", "/nonexistent/bacmap-test-config.toml")
     handler = reference_lookup._SafeRedirectHandler("api.crossref.org")
     req = urllib.request.Request("https://api.crossref.org/works/10.1000/x")
     for target in (

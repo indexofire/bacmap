@@ -519,12 +519,30 @@ class GenomeObjectService:
         return [self._row_to_go(r) for r in rows]
 
     def list_by_type(
-        self, object_type: ObjectType, limit: int = 100, offset: int = 0
+        self, object_type: ObjectType, limit: int | None = None, offset: int = 0
     ) -> list[GenomeObject]:
+        """列某类型最新版本对象；默认不截断（显式 limit/offset 才分页）。
+
+        内部审计/回溯消费者曾因默认 LIMIT 100 静默丢失旧对象；需要分页的
+        列表 UI 必须显式传 limit，历史调用默认获得完整确定性结果。
+        """
+        if limit is None:
+            if offset and offset > 0:
+                return self._list_latest(
+                    "object_type = ?",
+                    (object_type.value, max(0, int(offset))),
+                    suffix="ORDER BY g.created_at DESC, g.object_id DESC"
+                    " LIMIT -1 OFFSET ?",
+                )
+            return self._list_latest(
+                "object_type = ?",
+                (object_type.value,),
+                suffix="ORDER BY g.created_at DESC, g.object_id DESC",
+            )
         return self._list_latest(
             "object_type = ?",
-            (object_type.value, limit, offset),
-            suffix="ORDER BY g.created_at DESC LIMIT ? OFFSET ?",
+            (object_type.value, max(1, int(limit)), max(0, int(offset))),
+            suffix="ORDER BY g.created_at DESC, g.object_id DESC LIMIT ? OFFSET ?",
         )
 
     def count_by_type(self, object_type: ObjectType) -> int:
@@ -538,15 +556,87 @@ class GenomeObjectService:
 
     def list_species_identifications(self, strain_id: str) -> list[GenomeObject]:
         """Latest-version species_identification ANALYSIS objects for one strain."""
-        return [
-            go
-            for go in self._list_latest(
-                "object_type = 'analysis' AND strain_id = ?",
-                (strain_id,),
-                suffix="ORDER BY g.created_at DESC",
+        return self.list_analysis_for_strain(
+            strain_id, analysis_type="species_identification"
+        )
+
+    def list_analysis_for_strain(
+        self, strain_id: str, *, analysis_type: str | None = None
+    ) -> list[GenomeObject]:
+        """按 strain_id（+ 可选 analysis_type）精确 SQL 查询 ANALYSIS 最新版本。
+
+        审计/自检等消费方必须用此精确查询，而不是分页遍历 list_by_type。
+        """
+        clauses = ["g.object_type = 'analysis'", "g.strain_id = ?"]
+        params: list[Any] = [strain_id]
+        if analysis_type is not None:
+            clauses.append(
+                "COALESCE(json_extract(g.payload_json, '$.analysis_type'), '') = ?"
             )
-            if go.payload.get("analysis_type") == "species_identification"
+            params.append(analysis_type)
+        sql = (
+            "SELECT g.* FROM genome_objects g WHERE "  # noqa: S608 — 片段为模块常量
+            + " AND ".join(clauses)
+            + " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+            " WHERE g2.object_id = g.object_id)"
+            " ORDER BY g.created_at DESC, g.object_id DESC"
+        )
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_go(r) for r in rows]
+
+    def latest_analysis_for_strain(
+        self,
+        strain_id: str,
+        *,
+        analysis_type: str | None = "sample_analysis",
+        fallback_any: bool = True,
+    ) -> GenomeObject | None:
+        """单样本最新分析对象；优先 analysis_type=sample_analysis，可回退任意。"""
+        objects = self.list_analysis_for_strain(
+            strain_id, analysis_type=analysis_type
+        )
+        if not objects and analysis_type is not None and fallback_any:
+            objects = self.list_analysis_for_strain(strain_id, analysis_type=None)
+        return objects[0] if objects else None
+
+    def latest_event_for_strain(
+        self,
+        strain_id: str,
+        event_type: str,
+        *,
+        analysis_type: str | None = None,
+    ) -> Event | None:
+        """按样本精确查询最新一条指定类型事件（跨该样本 ANALYSIS 对象）。"""
+        clauses = [
+            "g.object_type = 'analysis'",
+            "g.strain_id = ?",
+            "e.event_type = ?",
         ]
+        params: list[Any] = [strain_id, event_type]
+        if analysis_type is not None:
+            clauses.append(
+                "COALESCE(json_extract(g.payload_json, '$.analysis_type'), '') = ?"
+            )
+            params.append(analysis_type)
+        sql = (
+            "SELECT e.* FROM events e"  # noqa: S608 — 片段为模块常量
+            " INNER JOIN genome_objects g ON g.object_id = e.object_id"
+            " WHERE "
+            + " AND ".join(clauses)
+            + " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+            " WHERE g2.object_id = g.object_id)"
+            " ORDER BY e.timestamp DESC, e.rowid DESC LIMIT 1"
+        )
+        row = self._conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        return Event(
+            event_id=row["event_id"],
+            object_id=row["object_id"],
+            event_type=row["event_type"],
+            event_payload=json.loads(row["event_payload"]),
+            timestamp=datetime.fromisoformat(row["timestamp"]),
+        )
 
     def list_by_organism(
         self, organism: str, limit: int = 100, offset: int = 0

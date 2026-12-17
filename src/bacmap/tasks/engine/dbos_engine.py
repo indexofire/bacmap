@@ -24,16 +24,20 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+from uuid import NAMESPACE_URL, uuid5
 
 from dbos import DBOS
 
 from bacmap.tasks.spec import Approval  # noqa: F401 — re-export（模块契约）
 
 logger = logging.getLogger(__name__)
+_DEPLOY_LOCK = threading.RLock()
 
 # --- 拆分模块 re-export（模块契约：测试/既有导入路径不变） ---------------------
 from bacmap.tasks.engine._outcomes import (  # noqa: F401,E402
@@ -84,8 +88,14 @@ def _run_targets_with_retry(
     task_id: str,
     params: dict[str, Any],
     env_overrides: dict[str, str] | None = None,
+    *,
+    link_alias: bool = True,
 ) -> Any:
-    """带锁自愈/退避的目标执行（v1.10.23 抽取复用：prelim 与最终两阶段共用）。"""
+    """带锁自愈/退避的目标执行（v1.10.23 抽取复用：prelim 与最终两阶段共用）。
+
+    ``link_alias=False`` 用于 reanalyze：latest 别名切换必须在工作流确认任务
+    未被取消/暂停之后由外层显式执行，不能在 helper 内部抢先发生。
+    """
     import time as _time
 
     for attempt in range(4):
@@ -98,7 +108,8 @@ def _run_targets_with_retry(
         if result.returncode == 0:
             from bacmap.store.results_layout import link_run_results
 
-            link_run_results(home, task_id, params["samples"])
+            if link_alias and not _task_state_cancelled(task_id, str(home)):
+                link_run_results(home, task_id, params["samples"])
             return result
         if "LockException" not in (result.stderr or ""):
             return result
@@ -275,25 +286,75 @@ def _write_run_samples(deployed: Path, params: dict[str, Any], run_dir: Path) ->
     return target
 
 
+def _deploy_for_home(home: Path) -> Path:
+    """以显式引擎 home 为 project_root/WORKFLOWS_DIR 幂等部署工作流模板。
+
+    ``workflow.runner.deploy`` 目前没有 home 参数、只读模块全局 BACMAP_HOME/
+    WORKFLOWS_DIR；任务层在锁内临时绑定到本引擎 home（并恢复），确保
+    ``--home`` 实例的部署/config/project_root 不会被串到全局 home。
+    （跨范围后续：建议 workflow.runner.deploy 原生接受 home=... 参数。）
+    """
+    import bacmap.workflow.runner as wf_runner
+
+    home = Path(home).resolve()
+    with _DEPLOY_LOCK:
+        old_home = getattr(wf_runner, "BACMAP_HOME", None)
+        old_workflows = getattr(wf_runner, "WORKFLOWS_DIR", None)
+        wf_runner.BACMAP_HOME = home
+        wf_runner.WORKFLOWS_DIR = home / "workflows"
+        try:
+            deployed = wf_runner.deploy()
+        finally:
+            if old_home is not None:
+                wf_runner.BACMAP_HOME = old_home
+            if old_workflows is not None:
+                wf_runner.WORKFLOWS_DIR = old_workflows
+    return Path(deployed)
+
+
+def _verify_deployed_project_root(deployed: Path, home: Path) -> None:
+    """部署配置 project_root 与引擎 home 不一致时 fail-closed（而非仅告警）。"""
+    cfg = _deployed_config(deployed)
+    if not cfg or "project_root" not in cfg:
+        return
+    raw = str(cfg.get("project_root") or "").strip()
+    if not raw:
+        return
+    root = Path(raw).expanduser()
+    root = (
+        root.resolve()
+        if root.is_absolute()
+        else (Path(deployed) / root).resolve()
+    )
+    if root != Path(home).resolve():
+        raise RuntimeError(
+            f"deployed workflow project_root {root} does not match engine home "
+            f"{Path(home).resolve()}; refusing to run (misconfigured --home/BACMAP_HOME)"
+        )
+
+
 def _run_snakemake(params: dict[str, Any]) -> Any:
-    from bacmap.workflow.runner import WorkflowRunner, deploy
+    from bacmap.workflow.runner import WorkflowRunner
 
     home = Path(params["home"])
-    # 必须走 deploy()：全新 BACMAP_HOME 下 <home>/workflows/bacmap 尚不存在，
-    # 直接把它当 cwd 会 FileNotFoundError；而显式传 deployed_dir 又会跳过内容哈希
-    # 检查（升级后仍跑旧模板）。deploy() 幂等且内容变化时自动重部署。
-    deployed = deploy()
+    # home-scoped deploy：全新 home 下 <home>/workflows/bacmap 不存在时由
+    # deploy() 幂等复制模板并把 config.yaml 的 project_root 重写为该 home。
+    deployed = _deploy_for_home(home)
     if deployed != home / "workflows" / "bacmap":
         logger.warning(
             "engine home %s 与规范部署目录 %s 不一致（BACMAP_HOME 未对齐？）", home, deployed
         )
+    _verify_deployed_project_root(deployed, home)
     from bacmap.store.results_layout import link_run_results, run_results_dir
 
     task_id = str(params.get("task_id", ""))
     run_dir = run_results_dir(home, task_id) if task_id else home / "results"
     run_dir.mkdir(parents=True, exist_ok=True)
     annotation = bool(params.get("annotation", True))
-    env_overrides = {"BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0"}
+    env_overrides = {
+        "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
+        "BACMAP_HOME": str(home),
+    }
     # 供 Snakemake 的 database_preflight 规则读取本次真实样本子集（而不是
     # 全量 samples.tsv），直跑场景也有一致的缺库检查。
     try:
@@ -319,6 +380,7 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
 
     overrides = {"workdir": f"results/runs/{task_id}"} if task_id else {}
+    overrides["project_root"] = str(home)
     run_samples = _write_run_samples(deployed, params, run_dir)
     if run_samples is not None:
         overrides["samples_file"] = str(run_samples)
@@ -398,7 +460,8 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         # stop() 收尾会做最后一次强制扫描，补齐末段落盘产物的步级事件。
         watcher.stop()
     if result.returncode == 0:
-        link_run_results(home, task_id, params["samples"])
+        if not _task_state_cancelled(task_id, str(home)):
+            link_run_results(home, task_id, params["samples"])
         return result
     return result
 
@@ -545,6 +608,25 @@ def _run_times(
     return started, ended
 
 
+def _latest_baseline_version(home: Path) -> str | None:
+    db = home / "baseline.sqlite"
+    if not db.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as conn:
+            row = conn.execute(
+                "SELECT MAX(version) FROM baseline_releases"
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] is None:
+        return None
+    try:
+        return f"v{int(row[0])}"
+    except (TypeError, ValueError):
+        return None
+
+
 @DBOS.step()
 def _step_create_run(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.store import runs
@@ -554,6 +636,9 @@ def _step_create_run(params: dict[str, Any]) -> dict[str, Any]:
     # 真实执行区间由 _step_run 产出、经 params["_run_times"] 传入（v1.10.25）；
     # 本 step 保持单参签名，测试对它的 monkeypatch 契约不变。
     started_at, finished_at = _run_times(params.get("_run_times") or {}, params)
+    baseline_version = (
+        str(params.get("baseline_version") or "") or _latest_baseline_version(home)
+    )
     run = runs.create_run(
         workflow="bacmap",
         workflow_dir=home / "workflows" / "bacmap",
@@ -565,6 +650,7 @@ def _step_create_run(params: dict[str, Any]) -> dict[str, Any]:
         finished_at=finished_at,
         base_run_id=str(params.get("base_run_id") or ""),
         reanalysis_steps=list(params.get("steps") or []),
+        baseline_version=baseline_version or None,
     )
     return {"run_id": run.run_id}
 
@@ -595,21 +681,44 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
     # 状态迁移 + TASK_STATE 事件 + finished 通知同事务提交（崩溃可重试且不丢
     # 事件/通知）；网络投递由后台 notifier 负责，绝不在 DBOS 步骤里同步 HTTP。
     with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
-        changed = (
-            conn.execute(
-                "UPDATE tasks SET state = ?, message = COALESCE(?, message), updated_at = ?"
-                " WHERE task_id = ? AND state = ?",
-                (state.value, message, datetime.now(UTC).isoformat(), task_id, "running"),
-            ).rowcount
-            > 0
-        )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
+        now = datetime.now(UTC).isoformat()
+        if "finished_at" in cols:
+            changed = (
+                conn.execute(
+                    "UPDATE tasks SET state = ?, message = COALESCE(?, message),"
+                    " updated_at = ?, finished_at = CASE WHEN finished_at IS NULL"
+                    " OR finished_at = '' THEN ? ELSE finished_at END"
+                    " WHERE task_id = ? AND state = ?",
+                    (state.value, message, now, now, task_id, "running"),
+                ).rowcount
+                > 0
+            )
+        else:
+            changed = (
+                conn.execute(
+                    "UPDATE tasks SET state = ?, message = COALESCE(?, message), updated_at = ?"
+                    " WHERE task_id = ? AND state = ?",
+                    (state.value, message, now, task_id, "running"),
+                ).rowcount
+                > 0
+            )
         if changed:
+            event_payload: dict[str, Any] = {
+                "state": state.value,
+                "message": message or "",
+            }
+            affected = result.get("affected_strain_ids")
+            if isinstance(affected, list):
+                event_payload["affected_strain_ids"] = [
+                    str(item) for item in affected if str(item).strip()
+                ]
             event_log.append_on(
                 conn,
                 EventType.TASK_STATE,
                 task_id=task_id,
                 actor="engine",
-                payload={"state": state.value, "message": message or ""},
+                payload=event_payload,
                 data_class=DataClass.D2,
             )
             notifications.append_on(
@@ -1029,26 +1138,31 @@ def _step_register_inputs(params: dict[str, Any]) -> dict[str, Any]:
     return reg
 
 
-def _task_state_cancelled(task_id: str, home_s: str) -> bool:
-    """任务行是否已进入人工终态（cancelled/failed）——纯函数，测试直调。
-
-    DBOS 在进程重启时会恢复一切非终态工作流——若任务行已标记 cancelled
-    而工作流被重放，这里返回 True 让工作流立即以 CANCELLED 收场（终态），
-    不再占用管线锁。取消语义从"只改任务行"升级为"任务行 + 工作流双终态"。
-    """
+def _task_row_state(task_id: str, home_s: str) -> str:
+    """读取任务行当前 state；库/行缺失或读取失败返回空串（未知按运行中处理？→不得）。"""
     import sqlite3
 
     db = Path(home_s) / "tasks.sqlite"
     if not db.is_file() or not task_id:
-        return False
+        return ""
     try:
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
             row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     except sqlite3.Error:
-        return False
+        return ""
+    return str(row[0]) if row else ""
+
+
+def _task_state_cancelled(task_id: str, home_s: str) -> bool:
+    """任务行是否已进入人工终态/停止态（cancelled/failed/paused）——测试直调。
+
+    DBOS 在进程重启时会恢复一切非终态工作流——若任务行已标记 cancelled
+    而工作流被重放，这里返回 True 让工作流立即以停止信封收场（终态），
+    不再占用管线锁。取消语义从"只改任务行"升级为"任务行 + 工作流双终态"。
+    """
     # paused 与 cancelled/failed 同为工作流停止态：用户暂停后，重放的工作流
-    # 在边界即刻收场（resume 经 task_engine.resume_task 重建工作流续跑）。
-    return bool(row) and str(row[0]) in {"cancelled", "failed", "paused"}
+    # 在边界即刻收场（resume 经 task_engine.resume 重建工作流续跑）。
+    return _task_row_state(task_id, home_s) in {"cancelled", "failed", "paused"}
 
 
 def _step_cancelled(task_id: str, home_s: str) -> bool:
@@ -1068,6 +1182,65 @@ def _cancelled_envelope(task_id: str) -> dict[str, Any]:
         "message": f"task {task_id} cancelled; workflow replay suppressed",
         "gates": {},
     }
+
+
+def _stopped_envelope(task_id: str, state: str) -> dict[str, Any]:
+    status = {
+        "cancelled": "CANCELLED",
+        "paused": "PAUSED",
+        "failed": "FAILED",
+    }.get(state, "CANCELLED")
+    return {
+        "status": status,
+        "snakemake_returncode": 0,
+        "message": f"task {task_id} {state or 'stopped'}; workflow replay suppressed",
+        "gates": {},
+    }
+
+
+def _workflow_guard(params: dict[str, Any]) -> dict[str, Any] | None:
+    """统一工作流/副作用守卫：任务行进入 cancelled/paused/failed 即返回停止信封。
+
+    返回 None 表示可继续；非 None 时调用方必须立即返回且不执行任何后续副作用
+    （建 run、切别名、入库、LLM/远程调用、写库等）。
+    """
+    task_id = str(params.get("task_id") or "")
+    home_s = str(params.get("home") or "")
+    if not task_id:
+        return None
+    state = _task_row_state(task_id, home_s)
+    if state not in {"cancelled", "failed", "paused"}:
+        return None
+    envelope = (
+        _cancelled_envelope(task_id)
+        if state == "cancelled"
+        else _stopped_envelope(task_id, state)
+    )
+    try:
+        _step_mark_terminal(params, envelope)
+    except Exception:  # 观察/落库失败不改变“停止”决定
+        logger.warning("workflow guard mark terminal failed for %s", task_id, exc_info=True)
+    return envelope
+
+
+def _status_is_stopped(out: dict[str, Any]) -> bool:
+    return str(out.get("status") or "") in {"CANCELLED", "PAUSED"}
+
+
+def _stopped_output(params: dict[str, Any]) -> dict[str, Any] | None:
+    """步骤体内（DBOS step）使用的轻量停止检查：返回停止信封而不写终态。"""
+    task_id = str(params.get("task_id") or "")
+    home_s = str(params.get("home") or "")
+    if not task_id:
+        return None
+    state = _task_row_state(task_id, home_s)
+    if state not in {"cancelled", "failed", "paused"}:
+        return None
+    return (
+        _cancelled_envelope(task_id)
+        if state == "cancelled"
+        else _stopped_envelope(task_id, state)
+    )
 
 
 @DBOS.step()
@@ -1100,12 +1273,10 @@ def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
 def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     home = Path(params["home"])
 
-    # 防唤醒守卫①：工作流入口（DBOS 重放的已取消任务在此即刻终止）。
-    task_id_guard = str(params.get("task_id") or "")
-    if task_id_guard and _step_cancelled(task_id_guard, str(home)):
-        cancelled_out = _cancelled_envelope(task_id_guard)
-        _step_mark_terminal(params, cancelled_out)
-        return cancelled_out
+    # 防唤醒守卫①：工作流入口（DBOS 重放的已取消/暂停/失败任务在此即刻终止）。
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
 
     if params.get("fasta_dir") or params.get("fastq_dir"):
         try:
@@ -1158,11 +1329,10 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         "_run_times": {"started_at": rc.get("started_at"), "ended_at": rc.get("ended_at")},
     }
     # 防唤醒守卫②：管线可能运行数小时，期间用户可能取消——结束后
-    # 再查一次，已取消则不再入库/出报告，直接终态收场。
-    if task_id_guard and _step_cancelled(task_id_guard, str(home)):
-        cancelled_out = _cancelled_envelope(task_id_guard)
-        _step_mark_terminal(params, cancelled_out)
-        return cancelled_out
+    # 再查一次，已取消/暂停则不再入库/出报告，直接终态收场。
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if rc["returncode"] != 0:
         detail = rc.get("error") or rc.get("stderr_tail") or "无 stderr 输出"
         failed = {
@@ -1174,6 +1344,9 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         _step_mark_terminal(params, failed)
         return failed
 
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     run = _step_create_run(params)
     _step_finish_run(run["run_id"], params)
 
@@ -1340,9 +1513,19 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         # 环境级失败（无沙箱后端等）不是脚本问题：带回可操作原因，而非笼统 workflow ERROR。
         result = _mine_sandbox_failure(exc, workspace, datasets)
+    from bacmap.tasks.engine._outcomes import _build_mine_manifest
+
+    manifest = _build_mine_manifest(
+        workspace,
+        script_text=str(params.get("script", "")),
+        sandbox_image=str(params.get("sandbox_image") or "docker://python:3.12-slim"),
+        command=["python", script.name],
+    )
     return {
         "returncode": result.returncode,
-        "artifacts": _mine_artifacts(workspace),
+        "artifacts": manifest["artifacts"],
+        "script_sha256": manifest["script_sha256"],
+        "manifest": manifest,
         "workspace": str(workspace),
         "datasets": [d.dataset_id for d in datasets],
         # 失败时把脚本 stderr 带回任务 message（便于在 TUI/Web 直接看到原因）；
@@ -1416,6 +1599,8 @@ def _step_mine_repair(
     from bacmap.tools.spec import DataClass
 
     home = Path(params["home"])
+    if _stopped_output(params) is not None:
+        return {"ok": False, "reason": "task stopped; repair skipped"}
     workspace = home / "workspaces" / params["task_id"]
     try:
         cfg = load_llm_config(config_path(home))
@@ -1469,8 +1654,12 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
 
     修复次数由计划参数 ``max_repairs``（0-5，默认 0）控制；每次修复的脚本、
     诊断和错误都留痕在工作区 ``repairs/``，最终产物仍须人工签字。
-    approve() 时带 signed_by 重过挖掘门（V11⑤：未签字产物不得进入报告）。
+    approve() 时重新计算工作区 manifest 并与执行时不可变清单精确比对，
+    再带 signed_by 重过挖掘门（V11⑤：未签字/被篡改产物不得进入报告）。
     """
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     try:
         max_repairs = max(0, min(int(params.get("max_repairs", 0) or 0), 5))
     except (TypeError, ValueError):
@@ -1489,6 +1678,9 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         _step_mark_terminal(params, failed)
         return failed
     while result["returncode"] != 0 and len(repairs) < max_repairs:
+        stopped = _workflow_guard(params)
+        if stopped is not None:
+            return stopped
         attempt = len(repairs) + 1
         try:
             repair = _step_mine_repair(params, result, attempt)
@@ -1500,6 +1692,9 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         )
         if not repair.get("ok"):
             break
+        stopped = _workflow_guard(params)
+        if stopped is not None:
+            return stopped
         params = {**params, "script": repair["script"]}
         try:
             result = _step_mine_run(params)
@@ -1511,6 +1706,9 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
                 "artifacts": [],
                 "workspace": str(Path(params["home"]) / "workspaces" / params["task_id"]),
             }
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if result["returncode"] != 0:
         detail = (result.get("stderr") or "").strip() or "无 stderr 输出"
         tried = f"（已自动修复 {len(repairs)} 次）" if repairs else ""
@@ -1523,13 +1721,28 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         }
         _step_mark_terminal(params, failed)
         return failed
-    gate = _step_mining_gate(result["artifacts"], None)
+    from bacmap.tasks.engine._outcomes import _build_mine_manifest, store_task_manifest
+
+    workspace = Path(
+        result.get("workspace")
+        or (Path(params["home"]) / "workspaces" / str(params["task_id"]))
+    )
+    manifest = _build_mine_manifest(
+        workspace,
+        script_text=str(params.get("script", "")),
+        sandbox_image=str(params.get("sandbox_image") or "docker://python:3.12-slim"),
+        command=["python", "analysis.py"],
+    )
+    store_task_manifest(Path(params["home"]), str(params.get("task_id") or ""), manifest)
+    gate = _step_mining_gate(manifest["artifacts"], None)
     _step_gate_audit(params["home"], params["task_id"], gate)
     out = {
         "status": "AWAITING_APPROVAL",
         "gates": gate,
-        "artifacts": result["artifacts"],
-        "workspace": result["workspace"],
+        "artifacts": manifest["artifacts"],
+        "script_sha256": manifest["script_sha256"],
+        "manifest": manifest,
+        "workspace": str(workspace),
         "repairs": repairs,
     }
     _step_mark_terminal(params, out)
@@ -1547,6 +1760,9 @@ def _step_research_session(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.research.models import CreateSessionRequest, ResearchProfile
     from bacmap.research.service import ResearchService
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "research_session")
     home = Path(params["home"])
     service = ResearchService(home)
@@ -1573,6 +1789,72 @@ def _step_research_session(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _advstats_failure_result(
+    home: Path,
+    task_id: str,
+    params: dict[str, Any],
+    message: str,
+    *,
+    script: str = "",
+    image: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+) -> dict[str, Any]:
+    """Persist structured failure metadata and ledger entry (ADR-22)."""
+    from bacmap.research import advstats
+    from bacmap.research.store import ResearchStore
+
+    out_dir = home / "research" / "advstats" / task_id
+    method = str(params.get("method", ""))
+    summary = advstats.summarize_run(
+        None,
+        method=method,
+        returncode=returncode,
+        stderr=stderr,
+        result_error=message,
+    )
+    summary["task_id"] = task_id
+    summary.update(
+        advstats.artifact_hashes(
+            spec=params,
+            script=script,
+            stderr=stderr,
+            payload_text="",
+            image=image,
+        )
+    )
+    summary["image"] = image
+    result_path = out_dir / "result.json"
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if script:
+            (out_dir / "advstats.R").write_text(script, encoding="utf-8")
+        (out_dir / "stderr.log").write_text(stderr, encoding="utf-8")
+        result_path.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        logger.warning("could not persist advstats failure artifacts", exc_info=True)
+    try:
+        with ResearchStore(home) as store:
+            store.ledger(
+                None,
+                "research.advstats",
+                str(params.get("submitted_by", "research")),
+                advstats.ledger_entry(summary, result_path=result_path),
+            )
+    except Exception:
+        logger.warning("could not persist advstats failure ledger", exc_info=True)
+    return {
+        "status": "FAILED",
+        "analysis": "advstats",
+        "message": message,
+        "error": summary.get("error", message),
+        "script_sha256": summary.get("script_sha256", ""),
+        "result": str(result_path),
+    }
+
+
 @DBOS.step()
 def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     """advstats（ADR-22）：类型化规格 → bacmap 渲染 R 脚本 → 固定镜像沙箱 → 归一。
@@ -1583,52 +1865,70 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.research import advstats
     from bacmap.research.advstats import AnalysisSpec
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "advstats_sandbox")
     home = Path(params["home"])
-    task_id = str(params.get("task_id", ""))
+    task_id = str(params.get("task_id", "")) or "advstats"
     workspace = home / "workspaces" / task_id
     workspace.mkdir(parents=True, exist_ok=True)
 
     # 数据零拷贝登记（同 mine：SHA256 证据链）→ 只读挂载
     source = Path(str(params.get("data_path", "")))
     if not source.is_file():
-        return {
-            "status": "FAILED",
-            "analysis": "advstats",
-            "message": f"数据表不存在：{source}",
-        }
-    from bacmap.store.datasets import DatasetRegistry
-
-    registry = DatasetRegistry(home / "gom.sqlite")
-    try:
-        dataset = registry.register(
-            source,
-            registered_by=str(params.get("submitted_by", "research")),
-            data_class="D2",
+        return _advstats_failure_result(
+            home, task_id, params, f"数据表不存在：{source}"
         )
-    finally:
-        registry.close()
+    try:
+        from bacmap.store.datasets import DatasetRegistry
 
-    spec: AnalysisSpec = advstats.AnalysisSpec(
-        method=params.get("method", "mixed_logistic"),
-        data_path=dataset.mount_guest,
-        outcome=str(params.get("outcome", "")),
-        treatment=str(params.get("treatment", "")),
-        predictors=list(params.get("predictors", []) or []),
-        confounders=list(params.get("confounders", []) or []),
-        group=str(params.get("group", "")),
-        time=str(params.get("time", "")),
-        event=str(params.get("event", "")),
-        alpha=float(params.get("alpha", 0.05)),
-    )
-    script = advstats.render_r_script(spec)
+        registry = DatasetRegistry(home / "gom.sqlite")
+        try:
+            dataset = registry.register(
+                source,
+                registered_by=str(params.get("submitted_by", "research")),
+                data_class="D2",
+            )
+        finally:
+            registry.close()
+    except Exception as exc:
+        return _advstats_failure_result(
+            home,
+            task_id,
+            params,
+            f"数据表登记失败：{type(exc).__name__}: {exc}",
+        )
+
+    try:
+        spec: AnalysisSpec = advstats.AnalysisSpec(
+            method=params.get("method", "mixed_logistic"),
+            data_path=dataset.mount_guest,
+            outcome=str(params.get("outcome", "")),
+            treatment=str(params.get("treatment", "")),
+            predictors=list(params.get("predictors", []) or []),
+            confounders=list(params.get("confounders", []) or []),
+            group=str(params.get("group", "")),
+            time=str(params.get("time", "")),
+            event=str(params.get("event", "")),
+            alpha=float(params.get("alpha", 0.05)),
+        )
+        script = advstats.render_r_script(spec)
+    except Exception as exc:
+        return _advstats_failure_result(
+            home,
+            task_id,
+            params,
+            f"统计规格无效：{type(exc).__name__}: {exc}",
+        )
     script_path = workspace / "advstats.R"
     script_path.write_text(script, encoding="utf-8")
 
     from bacmap.agent.sandbox import SandboxSpec
 
+    image = str(params.get("image") or advstats.DEFAULT_IMAGE)
     sandbox_spec = SandboxSpec(
-        image=str(params.get("image") or advstats.DEFAULT_IMAGE),
+        image=image,
         command=["Rscript", script_path.name],
         workspace=workspace,
         readonly_mounts={str(source): dataset.mount_guest},
@@ -1638,48 +1938,30 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
         result = _run_sandbox(sandbox_spec)
     except Exception as exc:  # 环境级失败带回可操作原因
         logger.exception("advstats sandbox failed to start")
-        return {
-            "status": "FAILED",
-            "analysis": "advstats",
-            "message": f"沙箱启动失败：{type(exc).__name__}: {exc}",
-        }
+        return _advstats_failure_result(
+            home,
+            task_id,
+            params,
+            f"沙箱启动失败：{type(exc).__name__}: {exc}",
+            script=script,
+            image=image,
+        )
 
     out_dir = home / "research" / "advstats" / task_id
-    out_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
-    (out_dir / "advstats.R").write_text(script, encoding="utf-8")
-    if result.returncode != 0:
-        (out_dir / "stderr.log").write_text(result.stderr, encoding="utf-8")
-        return {
-            "status": "FAILED",
-            "analysis": "advstats",
-            "message": f"统计容器退出码 {result.returncode}：{result.stderr.strip()[-500:]}",
-            "script_sha256": digest,
-        }
-    payload_path = workspace / "result.json"
-    try:
-        payload = (
-            json.loads(payload_path.read_text(encoding="utf-8")) if payload_path.is_file() else {}
-        )
-    except json.JSONDecodeError:
-        payload = {}
-    if not payload:
-        return {
-            "status": "FAILED",
-            "analysis": "advstats",
-            "message": "统计容器未产出 result.json（脚本/镜像版本不匹配？）",
-            "script_sha256": digest,
-        }
-    summary = advstats.summarize(payload)
-    summary["task_id"] = task_id
-    summary["spec_sha256"] = hashlib.sha256(
-        json.dumps(params, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-    ).hexdigest()
-    summary["script_sha256"] = digest
-    summary["image"] = sandbox_spec.image
-    (out_dir / "result.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    summary = advstats.prepare_result(
+        workspace=workspace,
+        out_dir=out_dir,
+        task_id=task_id,
+        params=params,
+        script=script,
+        image=image,
+        method=str(params.get("method", "")),
+        returncode=int(result.returncode),
+        stderr=str(getattr(result, "stderr", "") or ""),
     )
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     from bacmap.research.store import ResearchStore
 
     with ResearchStore(home) as store:
@@ -1687,20 +1969,14 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
             None,
             "research.advstats",
             str(params.get("submitted_by", "research")),
-            {
-                "task_id": task_id,
-                "method": summary["method"],
-                "ok": summary["ok"],
-                "script_sha256": digest,
-                "result": str(out_dir / "result.json"),
-            },
+            advstats.ledger_entry(summary, result_path=out_dir / "result.json"),
         )
     if not summary["ok"]:
         return {
             "status": "FAILED",
             "analysis": "advstats",
-            "message": f"模型拟合失败：{summary.get('error', '')}",
-            "script_sha256": digest,
+            "message": str(summary.get("error") or "统计模型运行失败"),
+            "script_sha256": summary.get("script_sha256", ""),
             "result": str(out_dir / "result.json"),
         }
     return {
@@ -1710,7 +1986,7 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
         "n": summary.get("n"),
         "estimates": summary.get("estimates", []),
         "diagnostics": summary.get("diagnostics", {}),
-        "script_sha256": digest,
+        "script_sha256": summary.get("script_sha256", ""),
         "result": str(out_dir / "result.json"),
     }
 
@@ -1721,6 +1997,9 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
     import asyncio
     import os
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "gaxis_action")
     url = (os.environ.get("BACMAP_GAXIS_URL") or "").strip()
     token = (os.environ.get("BACMAP_GAXIS_TOKEN") or "").strip() or None
@@ -1786,8 +2065,11 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
                 "result": result.model_dump(mode="json"),
             }
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     try:
-        return asyncio.run(call())
+        out = asyncio.run(call())
     except Exception as exc:
         return {
             "status": "FAILED",
@@ -1795,6 +2077,10 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
             "action": action,
             "message": f"{type(exc).__name__}: {exc}",
         }
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
+    return out
 
 
 @DBOS.step()
@@ -1811,6 +2097,9 @@ def _step_run_dag(params: dict[str, Any]) -> dict[str, Any]:
 
 @DBOS.workflow()
 def research_workflow(params: dict[str, Any]) -> dict[str, Any]:
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if params.get("analysis") == "gaxis":
         out = _step_gaxis_action(params)
     elif params.get("analysis") == "dag":
@@ -1819,6 +2108,11 @@ def research_workflow(params: dict[str, Any]) -> dict[str, Any]:
         out = _step_research_advstats(params)
     else:
         out = _step_research_session(params)
+    if _status_is_stopped(out):
+        return out
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     _step_mark_terminal(params, out)
     return out
 
@@ -1831,6 +2125,9 @@ def _step_write_draft(params: dict[str, Any]) -> dict[str, Any]:
     不接受调用方传入的 known_citations：该参数此前可由计划/任务提交者
     伪造任意 PMID/DOI 从而绕过引用门（ADR-07/V11⑥）。
     """
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "draft")
     from bacmap.store.knowledge import KnowledgeStore
 
@@ -1853,8 +2150,19 @@ def _step_citation_gate(draft: str, known: list[str]) -> dict[str, Any]:
 @DBOS.workflow()
 def write_workflow(params: dict[str, Any]) -> dict[str, Any]:
     """成稿 → 引用门（V11⑥：不在知识库的引用 → 拒绝）→ AWAITING_APPROVAL。"""
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     draft_result = _step_write_draft(params)
+    if _status_is_stopped(draft_result):
+        return draft_result
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     gate = _step_citation_gate(draft_result["draft"], draft_result["known_citations"])
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     _step_gate_audit(params["home"], params["task_id"], gate)
     if gate["verdict"] != "pass":
         failed = {
@@ -1882,12 +2190,20 @@ def write_workflow(params: dict[str, Any]) -> dict[str, Any]:
 def _step_curate_build(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.store import baseline
     from bacmap.tasks import gates
+    from bacmap.tasks.engine._outcomes import _canonical_manifest_sha256
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "curate_build")
     home = Path(params["home"])
     manifest = baseline.build_candidate(home, params.get("scope"))
     gate = gates.evaluate_baseline_release(manifest)
     gate_d = gate.model_dump(mode="json")
+    gate_d["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     baseline.save_candidate(home / "baseline.sqlite", params["task_id"], manifest, gate_d)
     if gate.verdict != gates.GateVerdict.PASS:
         return {"status": "FAILED", "gate": gate_d, "n_strains": 0}
@@ -1901,7 +2217,15 @@ def _step_curate_build(params: dict[str, Any]) -> dict[str, Any]:
 
 @DBOS.workflow()
 def curate_workflow(params: dict[str, Any]) -> dict[str, Any]:
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     out = _step_curate_build(params)
+    if _status_is_stopped(out):
+        return out
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if isinstance(out.get("gate"), dict):
         _step_gate_audit(params["home"], params["task_id"], out["gate"])
     _step_mark_terminal(params, out)
@@ -2106,10 +2430,15 @@ def _update_lab_record(home: Path, record: Any) -> dict[str, Any]:
         row = store.update(record.result_id, **payload)
     if row is None:
         raise ValueError(f"no such lab result: {record.result_id}")
+    direct = {row.strain_id, row.subject_id or row.strain_id}
     return {
         "status": "SUCCEEDED",
         "kind": record.kind,
         "lab_result_id": row.id,
+        "strain_id": row.strain_id,
+        "subject_type": row.subject_type,
+        "subject_id": row.subject_id,
+        "affected_strain_ids": _resolve_affected_strains(home, direct=direct),
         "message": f"updated lab result {row.id}",
     }
 
@@ -2118,39 +2447,553 @@ def _delete_lab_record(home: Path, record: Any) -> dict[str, Any]:
     from bacmap.store.lab_results import LabResultService
 
     with LabResultService(home / "data" / "bacmap.sqlite") as store:
+        existing = store.get_by_id(record.result_id)
         deleted = store.delete(record.result_id)
+    direct: set[str] = set()
+    if existing is not None:
+        direct.update({existing.strain_id, existing.subject_id or existing.strain_id})
     return {
         "status": "SUCCEEDED",
         "kind": record.kind,
         "lab_result_id": record.result_id,
         "deleted": deleted,
+        "strain_id": existing.strain_id if existing is not None else "",
+        "subject_type": existing.subject_type if existing is not None else "",
+        "subject_id": existing.subject_id if existing is not None else "",
+        "affected_strain_ids": _resolve_affected_strains(home, direct=direct),
         "message": f"deleted lab result {record.result_id}",
     }
 
 
-def _write_lab_record(home: Path, record: Any) -> dict[str, Any]:
-    from bacmap.store.lab_results import LabResultService
+def _resolve_affected_strains(
+    home: Path,
+    *,
+    direct: set[str] | None = None,
+    isolates: set[str] | None = None,
+    specimens: set[str] | None = None,
+    libraries: set[str] | None = None,
+) -> list[str]:
+    """Resolve record subjects to concrete strain-index IDs for hotspot watcher."""
+    values: set[str] = {item.strip() for item in (direct or set()) if str(item).strip()}
+    isolate_ids = {item.strip() for item in (isolates or set()) if str(item).strip()}
+    specimen_ids = {item.strip() for item in (specimens or set()) if str(item).strip()}
+    library_ids = {item.strip() for item in (libraries or set()) if str(item).strip()}
+    if library_ids:
+        try:
+            from bacmap.store.catalog import library_links
 
-    payload = record.model_dump(exclude={"kind", "owner_user_id"})
-    strain_id = payload.pop("strain_id")
-    category = payload.pop("category")
-    test_name = payload.pop("test_name")
-    result_value = payload.pop("result")
-    row = LabResultService(home / "data" / "bacmap.sqlite").add(
-        strain_id, category, test_name, result_value, **payload
+            for library_id in sorted(library_ids):
+                links = library_links(home, library_id)
+                if links.get("isolate_id"):
+                    isolate_ids.add(str(links["isolate_id"]))
+                if links.get("specimen_id"):
+                    specimen_ids.add(str(links["specimen_id"]))
+        except Exception:
+            logger.warning("affected-strain library link lookup failed", exc_info=True)
+    index_db = home / "gom.sqlite"
+    if index_db.is_file() and (isolate_ids or specimen_ids):
+        try:
+            with closing(sqlite3.connect(f"file:{index_db}?mode=ro", uri=True, timeout=10)) as conn:
+                for column, ids in (("isolate_id", isolate_ids), ("specimen_id", specimen_ids)):
+                    if not ids:
+                        continue
+                    marks = ",".join("?" for _ in ids)
+                    rows = conn.execute(
+                        f"SELECT strain_id FROM strain_genotype_index"  # noqa: S608
+                        f" WHERE {column} IN ({marks})",
+                        tuple(sorted(ids)),
+                    ).fetchall()
+                    values.update(str(row[0]) for row in rows if row[0])
+        except sqlite3.Error:
+            logger.warning("affected-strain index lookup failed", exc_info=True)
+    return sorted(values)
+
+
+def _record_affected_strain_ids(
+    home: Path, record: Any, out: dict[str, Any]
+) -> list[str]:
+    """Best-effort affected strain IDs for post-task hotspot reconciliation."""
+    existing = out.get("affected_strain_ids")
+    if isinstance(existing, list) and existing:
+        return sorted({str(item) for item in existing if str(item).strip()})
+    from bacmap.tasks.records import (
+        BatchRecord,
+        IsolateCreate,
+        LabResultRecord,
+        LibraryMetadataDelete,
+        LibraryMetadataRecord,
+        MetadataDelete,
+        MetadataRecord,
+        SpecimenAssign,
+        SpecimenCreate,
+        SpecimenMetadataDelete,
+        SpecimenMetadataRecord,
     )
+
+    direct: set[str] = set()
+    isolates: set[str] = set()
+    specimens: set[str] = set()
+    libraries: set[str] = set()
+    entries = list(record.rows) if isinstance(record, BatchRecord) else [record]
+    for item in entries:
+        if isinstance(item, (MetadataRecord, MetadataDelete)):
+            direct.add(item.strain_id)
+        elif isinstance(item, (SpecimenMetadataRecord, SpecimenMetadataDelete, SpecimenCreate)):
+            specimens.add(item.specimen_id)
+        elif isinstance(item, (LibraryMetadataRecord, LibraryMetadataDelete)):
+            libraries.add(item.library_id)
+        elif isinstance(item, LabResultRecord):
+            direct.add(item.subject_id or item.strain_id)
+        elif isinstance(item, IsolateCreate):
+            isolates.add(item.isolate_id)
+            if item.specimen_id:
+                specimens.add(item.specimen_id)
+        elif isinstance(item, SpecimenAssign):
+            direct.update(item.isolates)
+            libraries.update(item.datasets)
+            specimens.add(item.specimen_id)
+    return _resolve_affected_strains(
+        home,
+        direct=direct,
+        isolates=isolates,
+        specimens=specimens,
+        libraries=libraries,
+    )
+
+
+class _TaskStopped(Exception):
+    """record 批量事务在行间检测到任务取消/暂停/失败：用于回滚事务。"""
+
+
+def _deterministic_lab_id(
+    task_id: str, row_index: int, payload: dict[str, Any]
+) -> str:
+    """由 (task_id, 行序号, 规范化载荷哈希) 派生确定性 lab_results.id。
+
+    DBOS step 至多一次语义下，崩溃重放/任务 resume 会重复执行同一行；
+    确定性主键让 INSERT 幂等，不产生重复化验结果。
+    """
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    return str(uuid5(NAMESPACE_URL, f"bacmap:lab:{task_id}:{row_index}:{digest}"))
+
+
+def _data_db(home: Path) -> Path:
+    from bacmap.store.schema import ensure_data_schema
+
+    db = Path(home) / "data" / "bacmap.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    ensure_data_schema(db)
+    return db
+
+
+def _parse_extra(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        loaded = json.loads(str(raw))
+    except ValueError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _metadata_upsert_tx(
+    conn: sqlite3.Connection, record: Any
+) -> tuple[str, str, str | None]:
+    """单事务内的 StrainMetadataService.upsert 等价写入（与 store 语义一致）。"""
+    from bacmap.store.strain_metadata import METADATA_FIELDS
+
+    core_columns = ["strain_id", *METADATA_FIELDS]
+    data = dict(record.fields)
+    if record.sample_id:
+        data["sample_id"] = record.sample_id
+    data.update(record.extra)
+    row = conn.execute(
+        "SELECT * FROM strain_metadata WHERE strain_id = ?", (record.strain_id,)
+    ).fetchone()
+    existing_extra = _parse_extra(row["extra"]) if row is not None else {}
+    if record.replace:
+        core: dict[str, Any] = {
+            column: None for column in core_columns if column not in ("strain_id", "sample_id")
+        }
+        core.update({k: v for k, v in data.items() if k in core_columns})
+        if not core.get("sample_id"):
+            core["sample_id"] = (
+                (str(row["sample_id"]) if row is not None and row["sample_id"] else "")
+                or record.strain_id
+            )
+        merged_extra = {
+            k: v
+            for k, v in data.items()
+            if k not in core_columns
+            and k not in ("created_at", "updated_at", "strain_id", "sample_id", "extra")
+        }
+    else:
+        core = {}
+        extra_only: dict[str, Any] = {}
+        for k, v in data.items():
+            if k in core_columns:
+                core[k] = v
+            elif k not in ("created_at", "updated_at", "extra"):
+                extra_only[k] = v
+        merged_extra = {**existing_extra, **extra_only}
+    now = datetime.now(UTC).isoformat()
+    core["strain_id"] = record.strain_id
+    core["extra"] = (
+        json.dumps(merged_extra, ensure_ascii=False) if merged_extra else None
+    )
+    core["updated_at"] = now
+    if row is not None:
+        sets = ", ".join(f"{k} = ?" for k in core)
+        conn.execute(
+            f"UPDATE strain_metadata SET {sets} WHERE strain_id = ?",  # noqa: S608 — 列名来自常量
+            [*core.values(), record.strain_id],
+        )
+    else:
+        if not core.get("sample_id"):
+            core["sample_id"] = record.strain_id
+        core["created_at"] = now
+        cols = ", ".join(core.keys())
+        marks = ", ".join("?" for _ in core)
+        conn.execute(
+            f"INSERT INTO strain_metadata ({cols}) VALUES ({marks})",  # noqa: S608
+            list(core.values()),
+        )
+    return ("isolate", record.strain_id, record.owner_user_id or None)
+
+
+def _specimen_metadata_upsert_tx(
+    conn: sqlite3.Connection, record: Any
+) -> tuple[str, str, str | None]:
+    from bacmap.store.specimens import validate_specimen_id
+
+    if not validate_specimen_id(record.specimen_id):
+        raise ValueError(f"invalid specimen id: {record.specimen_id!r}")
+    exists = conn.execute(
+        "SELECT 1 FROM specimens WHERE specimen_id = ?", (record.specimen_id,)
+    ).fetchone()
+    if exists is None:
+        raise KeyError(f"no such specimen: {record.specimen_id}")
+    existing_row = conn.execute(
+        "SELECT data_json FROM specimen_metadata WHERE specimen_id = ?",
+        (record.specimen_id,),
+    ).fetchone()
+    existing_data = _parse_extra(existing_row["data_json"]) if existing_row else {}
+    merged = dict(record.data) if record.replace else {**existing_data, **record.data}
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO specimen_metadata"
+        " (specimen_id, data_json, created_at, updated_at) VALUES (?,?,?,?)"
+        " ON CONFLICT(specimen_id) DO UPDATE SET"
+        " data_json=excluded.data_json, updated_at=excluded.updated_at",
+        (record.specimen_id, json.dumps(merged, ensure_ascii=False), now, now),
+    )
+    return ("specimen", record.specimen_id, record.owner_user_id or None)
+
+
+def _library_metadata_upsert_tx(
+    conn: sqlite3.Connection, home: Path, record: Any
+) -> tuple[str, str, str | None]:
+    from bacmap.store.catalog import library_exists, library_links
+    from bacmap.store.library_metadata import validate_library_id
+
+    if not validate_library_id(record.library_id):
+        raise ValueError(f"invalid library id: {record.library_id!r}")
+    if not library_exists(home, record.library_id):
+        raise ValueError(f"library is not registered in samples.tsv: {record.library_id}")
+    links = library_links(home, record.library_id)
+    specimen_id = record.specimen_id or links["specimen_id"]
+    isolate_id = record.isolate_id or links["isolate_id"]
+    if record.specimen_id and not links["specimen_id"]:
+        raise ValueError(f"library {record.library_id} is not linked to a specimen")
+    if record.isolate_id and not links["isolate_id"]:
+        raise ValueError(f"library {record.library_id} is not linked to an isolate")
+    if (
+        record.specimen_id
+        and links["specimen_id"]
+        and record.specimen_id != links["specimen_id"]
+    ):
+        raise ValueError(
+            f"library {record.library_id} belongs to specimen {links['specimen_id']}, "
+            f"not {record.specimen_id}"
+        )
+    if record.isolate_id and links["isolate_id"] and record.isolate_id != links["isolate_id"]:
+        raise ValueError(
+            f"library {record.library_id} belongs to isolate {links['isolate_id']}, "
+            f"not {record.isolate_id}"
+        )
+    existing_row = conn.execute(
+        "SELECT * FROM library_metadata WHERE library_id = ?", (record.library_id,)
+    ).fetchone()
+    existing_data = (
+        _parse_extra(existing_row["data_json"]) if existing_row is not None else {}
+    )
+    resolved_specimen = specimen_id
+    resolved_isolate = isolate_id
+    if resolved_specimen:
+        if not links["specimen_id"]:
+            raise ValueError(
+                f"library {record.library_id} is not linked to a specimen"
+            )
+        if resolved_specimen != links["specimen_id"]:
+            raise ValueError(
+                f"library {record.library_id} belongs to specimen "
+                f"{links['specimen_id']}, not {resolved_specimen}"
+            )
+        if (
+            conn.execute(
+                "SELECT 1 FROM specimens WHERE specimen_id = ?", (resolved_specimen,)
+            ).fetchone()
+            is None
+        ):
+            raise KeyError(f"no such specimen: {resolved_specimen}")
+    if resolved_isolate:
+        if not links["isolate_id"]:
+            raise ValueError(f"library {record.library_id} is not linked to an isolate")
+        if resolved_isolate != links["isolate_id"]:
+            raise ValueError(
+                f"library {record.library_id} belongs to isolate "
+                f"{links['isolate_id']}, not {resolved_isolate}"
+            )
+        if (
+            conn.execute(
+                "SELECT 1 FROM isolates WHERE isolate_id = ?", (resolved_isolate,)
+            ).fetchone()
+            is None
+        ):
+            raise KeyError(f"no such isolate: {resolved_isolate}")
+    merged = dict(record.data) if record.replace else {**existing_data, **record.data}
+    now = datetime.now(UTC).isoformat()
+    conn.execute(
+        "INSERT INTO library_metadata"
+        " (library_id, specimen_id, isolate_id, data_json, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(library_id) DO UPDATE SET"
+        " specimen_id=excluded.specimen_id, isolate_id=excluded.isolate_id,"
+        " data_json=excluded.data_json, updated_at=excluded.updated_at",
+        (
+            record.library_id,
+            resolved_specimen or None,
+            resolved_isolate or None,
+            json.dumps(merged, ensure_ascii=False),
+            now,
+            now,
+        ),
+    )
+    return ("library", record.library_id, record.owner_user_id or None)
+
+
+def _lab_insert_tx(
+    conn: sqlite3.Connection,
+    record: Any,
+    *,
+    task_id: str,
+    row_index: int,
+) -> tuple[str, tuple[str, str | None]]:
+    payload = record.model_dump(exclude={"kind", "owner_user_id"})
+    strain_id = str(payload.pop("strain_id"))
+    category = str(payload.pop("category"))
+    test_name = str(payload.pop("test_name"))
+    result_value = str(payload.pop("result"))
+    result_id = _deterministic_lab_id(
+        task_id,
+        row_index,
+        {**payload, "strain_id": strain_id, "category": category,
+         "test_name": test_name, "result": result_value},
+    )
+    subject_type = str(payload.pop("subject_type", "isolate") or "isolate")
+    if subject_type not in {"isolate", "specimen"}:
+        raise ValueError("subject_type must be 'isolate' or 'specimen'")
+    subject_id = str(payload.pop("subject_id", "") or strain_id)
+    if not subject_id:
+        raise ValueError("lab result requires a non-empty subject_id")
+    if subject_type == "isolate":
+        if subject_id != strain_id:
+            raise ValueError("isolate lab result subject_id must equal strain_id")
+    elif not strain_id:
+        strain_id = subject_id
+    elif subject_id != strain_id:
+        raise ValueError("specimen lab result subject_id must equal strain_id")
+    now = datetime.now(UTC).isoformat()
+    explicit_extra = payload.pop("extra", None)
+    core_fields = {
+        "id": result_id,
+        "strain_id": strain_id,
+        "category": category,
+        "test_name": test_name,
+        "result": result_value,
+        "method": payload.pop("method", "") or "",
+        "unit": payload.pop("unit", "") or "",
+        "interpretation": payload.pop("interpretation", "") or "",
+        "standard": payload.pop("standard", "") or "",
+        "tested_date": payload.pop("tested_date", "") or "",
+        "tested_by": payload.pop("tested_by", "") or "",
+        "lab": payload.pop("lab", "") or "",
+        "notes": payload.pop("notes", "") or "",
+        "created_at": now,
+    }
+    # subject_type/subject_id are migrated columns; include for schema v5+.
+    extra_keys = {k: v for k, v in payload.items() if v}
+    if isinstance(explicit_extra, dict):
+        extra_keys = {**explicit_extra, **extra_keys}
+    if conn.execute(
+        "SELECT 1 FROM lab_results WHERE id = ?", (result_id,)
+    ).fetchone() is not None:
+        # DBOS 重放/失败任务 resume：同一确定性 ID 已存在，绝不重复插入。
+        return result_id, ("isolate" if subject_id == strain_id else "specimen", subject_id)
+    # lab_results has subject_type/subject_id columns since data schema migration 5.
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(lab_results)")}
+    if "subject_type" in columns:
+        core_fields["subject_type"] = subject_type
+    if "subject_id" in columns:
+        core_fields["subject_id"] = subject_id
+    core_fields["extra"] = (
+        json.dumps(extra_keys, ensure_ascii=False) if extra_keys else None
+    )
+    cols = ", ".join(core_fields.keys())
+    marks = ", ".join("?" for _ in core_fields)
+    conn.execute(
+        f"INSERT INTO lab_results ({cols}) VALUES ({marks})",  # noqa: S608 — 常量列名
+        list(core_fields.values()),
+    )
+    return result_id, ("isolate" if subject_id == strain_id else "specimen", subject_id)
+
+
+# Owner claim mapping for lab results follows subject_type/subject_id.
+def _claim_record_owners(
+    home: Path, claims: list[tuple[str, str, str | None]]
+) -> None:
     from bacmap.store.ownership import claim_owner
 
-    claim_owner(home, "lab", row.id, record.owner_user_id)
+    for kind, target_id, owner in claims:
+        if owner:
+            claim_owner(home, kind, target_id, owner)
+
+
+def _write_lab_record(
+    home: Path, record: Any, *, task_id: str = "", row_index: int = 0
+) -> dict[str, Any]:
+    db = _data_db(home)
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result_id, _subject = _lab_insert_tx(
+                conn, record, task_id=task_id or "lab", row_index=row_index
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    if record.owner_user_id:
+        from bacmap.store.ownership import claim_owner
+
+        claim_owner(home, "lab", result_id, record.owner_user_id)
     return {
         "status": "SUCCEEDED",
         "kind": record.kind,
-        "lab_result_id": row.id,
-        "message": f"recorded lab result for {strain_id}",
+        "lab_result_id": result_id,
+        "message": f"recorded lab result for {record.strain_id}",
+    }
+
+
+def _write_batch_records(
+    home: Path,
+    task_id: str,
+    rows: list[Any],
+    *,
+    check_stopped: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """BatchRecord 单连接单事务写入：任一行失败整体回滚；重放按确定性 ID 幂等。"""
+    db = _data_db(home)
+    counts = {"metadata": 0, "specimen_metadata": 0, "library_metadata": 0, "lab_results": 0}
+    claims: list[tuple[str, str, str | None]] = []
+    from bacmap.tasks.records import (
+        LabResultRecord,
+        LibraryMetadataRecord,
+        MetadataRecord,
+        SpecimenMetadataRecord,
+    )
+
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for index, row in enumerate(rows):
+                if check_stopped is not None and check_stopped():
+                    raise _TaskStopped()
+                if isinstance(row, MetadataRecord):
+                    claims.append(_metadata_upsert_tx(conn, row))
+                    counts["metadata"] += 1
+                elif isinstance(row, SpecimenMetadataRecord):
+                    claims.append(_specimen_metadata_upsert_tx(conn, row))
+                    counts["specimen_metadata"] += 1
+                elif isinstance(row, LibraryMetadataRecord):
+                    claims.append(_library_metadata_upsert_tx(conn, home, row))
+                    counts["library_metadata"] += 1
+                elif isinstance(row, LabResultRecord):
+                    lab_id, _subject = _lab_insert_tx(
+                        conn, row, task_id=task_id, row_index=index
+                    )
+                    if row.owner_user_id:
+                        claims.append(("lab", lab_id, row.owner_user_id))
+                    counts["lab_results"] += 1
+            if check_stopped is not None and check_stopped():
+                raise _TaskStopped()
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    _claim_record_owners(home, claims)
+    return {
+        "status": "SUCCEEDED",
+        "kind": "batch",
+        **counts,
+        "message": (
+            f"imported {counts['metadata']} isolate metadata, "
+            f"{counts['specimen_metadata']} specimen metadata, "
+            f"{counts['library_metadata']} library metadata and "
+            f"{counts['lab_results']} lab result row(s)"
+        ),
     }
 
 
 @DBOS.step()
+def _validate_record_cas(home: Path, params: dict[str, Any]) -> None:
+    """Recheck approval-time target existence/owner/version before writing."""
+    target_type = str(params.get("expected_target_type") or "").strip()
+    target_id = str(params.get("expected_target_id") or "").strip()
+    if not target_type or not target_id:
+        return
+    from bacmap.store.wetlab_targets import target_exists, target_owner, target_version
+
+    expected_exists_raw = params.get("expected_target_exists")
+    expected_exists = (
+        bool(expected_exists_raw) if isinstance(expected_exists_raw, bool) else None
+    )
+    current_exists = target_exists(home, target_type, target_id)
+    if expected_exists is not None and current_exists != expected_exists:
+        raise ValueError(
+            f"record target {target_type}:{target_id} existence changed since approval"
+        )
+    if not current_exists:
+        return
+    expected_owner = str(params.get("expected_owner_user_id") or "").strip()
+    current_owner = target_owner(home, target_type, target_id).strip()
+    if current_owner != expected_owner:
+        raise ValueError(
+            f"record target {target_type}:{target_id} owner changed since approval"
+        )
+    expected_version = str(params.get("expected_base_version") or "").strip()
+    if expected_version and target_version(home, target_type, target_id) != expected_version:
+        raise ValueError(
+            f"record target {target_type}:{target_id} version changed since approval"
+        )
+
+
 def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — 判别联合分支集中
     """把一条记录写入对应 store；知识库导入只入暂存，审核另起一条记录任务。"""
     from bacmap.tasks.records import (
@@ -2172,10 +3015,15 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
         parse_record,
     )
 
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     _progress(params, "record")
     home = Path(params["home"])
+    _validate_record_cas(home, params)
     record = parse_record(params)
     actor = str(params.get("submitted_by") or "record")
+    task_id = str(params.get("task_id") or "")
 
     if isinstance(record, MetadataRecord):
         return _write_metadata_record(home, record)
@@ -2187,7 +3035,7 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
         return _write_library_metadata(home, record)
 
     if isinstance(record, LabResultRecord):
-        return _write_lab_record(home, record)
+        return _write_lab_record(home, record, task_id=task_id or "lab", row_index=0)
 
     if isinstance(record, LabResultUpdate):
         return _update_lab_record(home, record)
@@ -2211,40 +3059,45 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
         return _create_isolate(home, record)
 
     if isinstance(record, BatchRecord):
-        counts = {"metadata": 0, "specimen_metadata": 0, "library_metadata": 0, "lab_results": 0}
-        for row in record.rows:
-            if isinstance(row, MetadataRecord):
-                _write_metadata_record(home, row)
-                counts["metadata"] += 1
-            elif isinstance(row, SpecimenMetadataRecord):
-                _write_specimen_metadata(home, row)
-                counts["specimen_metadata"] += 1
-            elif isinstance(row, LibraryMetadataRecord):
-                _write_library_metadata(home, row)
-                counts["library_metadata"] += 1
-            elif isinstance(row, LabResultRecord):
-                _write_lab_record(home, row)
-                counts["lab_results"] += 1
-        return {
-            "status": "SUCCEEDED",
-            "kind": record.kind,
-            **counts,
-            "message": (
-                f"imported {counts['metadata']} isolate metadata, "
-                f"{counts['specimen_metadata']} specimen metadata, "
-                f"{counts['library_metadata']} library metadata and "
-                f"{counts['lab_results']} lab result row(s)"
+        return _write_batch_records(
+            home,
+            task_id or "batch",
+            list(record.rows),
+            check_stopped=lambda: bool(
+                task_id and _task_state_cancelled(task_id, str(home))
             ),
-        }
+        )
 
     if isinstance(record, KnowledgeImport):
         from bacmap.store.knowledge import KnowledgeStore
+        from bacmap.store.migrations import migrate
+        from bacmap.store.schema import knowledge_migrations
 
-        payload = record.model_dump(exclude={"kind"})
-        payload["kind"] = payload.pop("entry_kind", "literature")
-        entry_id = KnowledgeStore(home / "data" / "knowledge.sqlite").import_candidate(
-            payload, imported_by=actor, task_id=str(params.get("task_id") or "")
-        )
+        kdb = home / "data" / "knowledge.sqlite"
+        kdb.parent.mkdir(parents=True, exist_ok=True)
+        migrate(kdb, knowledge_migrations())
+        # DBOS 重放幂等：同一 task 已起草过条目时返回既有 entry_id，不重复插入。
+        existing_id: int | None = None
+        if task_id:
+            try:
+                with closing(sqlite3.connect(kdb, timeout=30)) as kconn:
+                    row = kconn.execute(
+                        "SELECT id FROM knowledge_entries WHERE task_id = ?"
+                        " ORDER BY id LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                if row is not None:
+                    existing_id = int(row[0])
+            except sqlite3.Error:
+                existing_id = None
+        if existing_id is not None:
+            entry_id = existing_id
+        else:
+            payload = record.model_dump(exclude={"kind"})
+            payload["kind"] = payload.pop("entry_kind", "literature")
+            entry_id = KnowledgeStore(kdb).import_candidate(
+                payload, imported_by=actor, task_id=task_id
+            )
         return {
             "status": "SUCCEEDED",
             "kind": record.kind,
@@ -2254,8 +3107,31 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
         }
 
     if isinstance(record, SpecimenAssign):
+        from bacmap.store.catalog import library_links
+        from bacmap.store.isolates import IsolateService
         from bacmap.workflow.samples_registry import assign_specimens
 
+        old_specimens: set[str] = {record.specimen_id}
+        old_isolates: set[str] = set(record.isolates)
+        old_libraries: set[str] = set(record.datasets)
+        data_db = _data_db(home)
+        with IsolateService(data_db) as isolate_store:
+            for isolate_id in record.isolates:
+                row = isolate_store.get(isolate_id)
+                if row is not None and row.get("specimen_id"):
+                    old_specimens.add(str(row["specimen_id"]))
+        for library_id in record.datasets:
+            links = library_links(home, library_id)
+            if links.get("specimen_id"):
+                old_specimens.add(str(links["specimen_id"]))
+            if links.get("isolate_id"):
+                old_isolates.add(str(links["isolate_id"]))
+        affected_before = _resolve_affected_strains(
+            home,
+            isolates=old_isolates,
+            specimens=old_specimens,
+            libraries=old_libraries,
+        )
         results: list[dict[str, Any]] = []
         if record.datasets:
             results.append(
@@ -2280,10 +3156,17 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
             claim_owner(home, "isolate", isolate_id, record.owner_user_id)
         for dataset_id in record.datasets:
             claim_owner(home, "library", dataset_id, record.owner_user_id)
+        affected_after = _resolve_affected_strains(
+            home,
+            isolates=set(record.isolates),
+            specimens={record.specimen_id},
+            libraries=set(record.datasets),
+        )
         return {
             "status": "SUCCEEDED",
             "kind": record.kind,
             "specimen_id": record.specimen_id,
+            "affected_strain_ids": sorted(set(affected_before) | set(affected_after)),
             "updated": sum(int(r["updated"]) for r in results),
             "missing": sorted({m for r in results for m in r["missing"]}),
             "message": f"assigned data to specimen {record.specimen_id}",
@@ -2316,17 +3199,45 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — �
 
 @DBOS.workflow()
 def record_workflow(params: dict[str, Any]) -> dict[str, Any]:
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     try:
         out = _step_record(params)
+    except _TaskStopped:
+        # 批量事务已整体回滚；任务行已处于取消/暂停/失败停止态，不覆盖终态。
+        return _stopped_output(params) or _stopped_envelope(
+            str(params.get("task_id") or ""), "cancelled"
+        )
     except Exception as exc:  # 记录失败原因进任务消息，而不是只剩裸 workflow ERROR
         logger.exception("record step failed")
+        stopped = _workflow_guard(params)
+        if stopped is not None:
+            return stopped
         failed = {"status": "FAILED", "message": f"{type(exc).__name__}: {exc}"}
         _step_mark_terminal(params, failed)
         return failed
+    if _status_is_stopped(out):
+        return out
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if out.get("status") != "SUCCEEDED":
         failed = {**out, "status": "FAILED"}
         _step_mark_terminal(params, failed)
         return failed
+    if "affected_strain_ids" not in out:
+        try:
+            from bacmap.tasks.records import parse_record
+
+            affected_record = parse_record(params)
+            affected_ids = _record_affected_strain_ids(
+                Path(params["home"]), affected_record, out
+            )
+            if affected_ids:
+                out = {**out, "affected_strain_ids": affected_ids}
+        except Exception:
+            logger.warning("record affected-strain resolution failed", exc_info=True)
     _step_mark_terminal(params, out)
     return out
 
@@ -2352,17 +3263,25 @@ def _step_prepare_reanalysis(params: dict[str, Any]) -> dict[str, Any]:
         "base_run_id": result["base"]["run_id"],
         "base_task_id": result["base"]["task_id"],
         "run_dir": str(result["run_dir"]),
+        "annotation_preserved": bool(result.get("annotation_preserved", False)),
+        "expanded_cold_artifacts": int(result.get("expanded_cold_artifacts", 0)),
     }
 
 
 @DBOS.step()
 def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dict[str, Any]:
-    from bacmap.workflow.runner import WorkflowRunner, deploy
+    from bacmap.workflow.runner import WorkflowRunner
 
     started_at = datetime.now(UTC)
     home = Path(params["home"])
+    stopped = _stopped_output(params)
+    if stopped is not None:
+        return stopped
     run_dir = Path(prepared["run_dir"])
     steps = list(params["steps"])
+    # 仅当本次显式重跑 annotation 时才开启注释规则；未选中阶段已由
+    # prepare_reanalysis 在工作区展开为独立明文副本，保持关闭分支时
+    # Snakemake 视既有 annotation.json 为最新产物，不会写 disabled 占位。
     annotation = "annotation" in steps
     request = run_dir / ".bacmap_request.json"
     try:
@@ -2378,12 +3297,16 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
 
     try:
         with _memory_arbiter().heavy_step():
-            deployed = deploy()
+            deployed = _deploy_for_home(home)
+            _verify_deployed_project_root(deployed, home)
             runner = WorkflowRunner(deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600))
             from bacmap.tasks.reanalyze import reanalysis_targets
 
             targets = reanalysis_targets(run_dir, list(params["samples"]), steps)
-            overrides = {"workdir": f"results/runs/{params['task_id']}"}
+            overrides = {
+                "workdir": f"results/runs/{params['task_id']}",
+                "project_root": str(home),
+            }
             cores = _snakemake_cores(deployed, params)
             # 部分重跑同样步级推送，但只推本次真正再生的产物：reanalyze 复用
             # 同一 run 目录，原始运行的旧产物（mtime 早于监听启动）不重推。
@@ -2408,7 +3331,11 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
                     home,
                     str(params["task_id"]),
                     params,
-                    {"BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0"},
+                    {
+                        "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
+                        "BACMAP_HOME": str(home),
+                    },
+                    link_alias=False,
                 )
             finally:
                 watcher.stop()
@@ -2456,13 +3383,19 @@ def _step_preflight_reanalyze(params: dict[str, Any]) -> dict[str, Any] | None:
 
 
 @DBOS.workflow()
-def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
+def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
     """在既有 run 上补跑指定阶段，生成新 run；base 保持不可变。"""
     home = Path(params["home"])
     samples = list(params["samples"])
     steps = list(params["steps"])
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
 
     preflight = _step_preflight_reanalyze(params)
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if preflight is not None and not preflight["ok"]:
         failed = {
             "status": "FAILED",
@@ -2478,6 +3411,9 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
             ", ".join(str(name) for name in preflight["decisions"]),
         )
 
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     try:
         prepared = _step_prepare_reanalysis(params)
     except Exception as exc:
@@ -2490,17 +3426,34 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         }
         _step_mark_terminal(params, failed)
         return failed
+    if _status_is_stopped(prepared):
+        return prepared
 
     params = {
         **params,
         "base_run_id": prepared["base_run_id"],
         "base_task_id": prepared["base_task_id"],
     }
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     rc = _step_run_reanalyze(params, prepared)
+    if "returncode" not in rc:
+        # 步骤内已检测到任务停止并返回停止信封（或异常信封）。
+        stopped = _workflow_guard(params)
+        if stopped is not None:
+            return stopped
+        if _status_is_stopped(rc):
+            return rc
     params = {
         **params,
         "_run_times": {"started_at": rc.get("started_at"), "ended_at": rc.get("ended_at")},
     }
+    # 取消/暂停守卫必须在 snakemake 成功之后、任何不可逆副作用（alias 切换、
+    # 新 run 记录、GOM/report）之前执行。
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     if rc["returncode"] != 0:
         detail = rc.get("error") or rc.get("stderr_tail") or "无 stderr 输出"
         failed = {
@@ -2512,6 +3465,15 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         _step_mark_terminal(params, failed)
         return failed
 
+    from bacmap.store.results_layout import link_run_results
+
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
+    link_run_results(home, str(params["task_id"]), samples)
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     run = _step_create_run(params)
     _step_finish_run(run["run_id"], params)
     run_dir = prepared["run_dir"]
@@ -2523,6 +3485,9 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
         "gates": {},
     }
     for sample in samples:
+        stopped = _workflow_guard(params)
+        if stopped is not None:
+            return stopped
         summary = _load_summary(home, sample, Path(run_dir))
         object_id: str | None = None
         if summary:
@@ -2535,7 +3500,14 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.store import runs as runs_store
 
     runs_store.mark_ingested(run["run_id"], home / "runs.sqlite")
+    # reanalyze 与 analyze 保持同一冷热布局：成功收尾压缩冷产物（含本次重跑
+    # annotation 留下的新明文文件）。
+    if Path(run_dir).is_dir():
+        out["compacted"] = _step_compact(str(run_dir), samples)
     if any(gate["verdict"] != "pass" for gate in out["gates"].values()):
         out["status"] = "AWAITING_APPROVAL"
+    stopped = _workflow_guard(params)
+    if stopped is not None:
+        return stopped
     _step_mark_terminal(params, out)
     return out

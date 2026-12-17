@@ -24,7 +24,7 @@ def _task_table(tasks: list[dict[str, Any]]) -> Table:
         table.add_column(col)
     for t in tasks:
         table.add_row(
-            t["task_id"][:12], t["task_type"], t["state"],
+            _safe(str(t["task_id"])[:12]), _safe(t["task_type"]), _safe(t["state"]),
             _safe(t.get("current_step") or ""), _safe(t.get("submitted_by") or ""),
         )
     return table
@@ -36,8 +36,8 @@ def _sample_table(rows: list[dict[str, Any]]) -> Table:
         table.add_column(col)
     for r in rows:
         table.add_row(
-            r["sample_id"], _safe(r["verdict"]), str(r["st"]), _safe(r["serovar"]),
-            str(r["n_card"]), str(r["n_vfdb"]),
+            _safe(r["sample_id"]), _safe(r["verdict"]), _safe(r["st"]),
+            _safe(r["serovar"]), _safe(r["n_card"]), _safe(r["n_vfdb"]),
         )
     return table
 
@@ -74,18 +74,19 @@ def interactive_menu(engine: Any) -> None:
                 break
             if choice == "1":
                 data = overview_data(engine)
-                console.print(f"BACMAP_HOME: {data['paths']['BACMAP_HOME']}")
+                console.print(f"BACMAP_HOME: {_safe(data['paths']['BACMAP_HOME'])}")
                 console.print(
                     T(
-                        f"sandbox: {data['sandbox']}  "
-                        f"cloud data ceiling: {data['cloud_max_data_class']}",
-                        f"沙箱: {data['sandbox']}  云数据上限: {data['cloud_max_data_class']}",
+                        f"sandbox: {_safe(data['sandbox'])}  "
+                        f"cloud data ceiling: {_safe(data['cloud_max_data_class'])}",
+                        f"沙箱: {_safe(data['sandbox'])}  "
+                        f"云数据上限: {_safe(data['cloud_max_data_class'])}",
                     )
                 )
                 console.print(
                     T(
-                        f"task distribution: {data['task_counts'] or 'none'}",
-                        f"任务分布: {data['task_counts'] or '（无）'}",
+                        f"task distribution: {_safe(data['task_counts'] or 'none')}",
+                        f"任务分布: {_safe(data['task_counts'] or '（无）')}",
                     )
                 )
             elif choice == "2":
@@ -103,8 +104,11 @@ def interactive_menu(engine: Any) -> None:
                         console=console,
                     )
                     params["samples"] = [s.strip() for s in raw.split(",") if s.strip()]
+                from bacmap.interfaces.cli.submission import validate_task_params
+
+                validate_task_params(ttype, params)
                 tid = engine.submit(TaskType(ttype), params, "console")
-                console.print(T(f"Submitted: {tid}", f"已提交：{tid}"))
+                console.print(T(f"Submitted: {_safe(tid)}", f"已提交：{_safe(tid)}"))
             elif choice == "4":
                 pending = [t for t in engine.list_tasks(50) if t["state"] == "awaiting_approval"]
                 if not pending:

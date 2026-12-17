@@ -7,11 +7,47 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from html import escape
-from typing import Any
+from typing import Any, Literal
 
 from bacmap.research.figures import FigureSpec, build_association_spec
 from bacmap.research.models import AnalysisSession, AssociationResult, StatResult
+
+MISSING_ZH = "无法估计"
+MISSING_EN = "not estimable"
+
+
+@dataclass(frozen=True)
+class StatInterpretation:
+    """Single structured reading of a StatResult shared by every renderer."""
+
+    estimable: bool
+    significant: bool
+    direction: Literal["resistance", "susceptibility", "null", "unknown"]
+
+
+def interpret_stat(stat: StatResult) -> StatInterpretation:
+    """Derive estimability, significance and OR direction from one place.
+
+    - missing OR or p => not estimable (never reported as "not significant");
+    - OR > 1 => higher odds of resistance; OR < 1 => lower odds (susceptibility);
+    - significance is two-sided p < 0.05 (the report contract).
+    """
+    odds_ratio = stat.odds_ratio
+    p_value = stat.p_value
+    if odds_ratio is None or p_value is None or stat.n <= 0:
+        return StatInterpretation(estimable=False, significant=False, direction="unknown")
+    if odds_ratio > 1.0:
+        direction: Literal["resistance", "susceptibility", "null", "unknown"] = "resistance"
+    elif odds_ratio < 1.0:
+        direction = "susceptibility"
+    else:
+        direction = "null"
+    significant = p_value < 0.05 and direction in {"resistance", "susceptibility"}
+    return StatInterpretation(
+        estimable=True, significant=significant, direction=direction
+    )
 
 # 关联条形图的布局契约：renderer（SVG）与 figure_template（沙箱 matplotlib 模板）
 # 共用同一组行键、标签和配色，模板在生成时注入这两个常量而不是另抄一份。
@@ -48,13 +84,25 @@ def _fmt_p(value: float | None) -> str:
 
 
 def verdict_zh(stat: StatResult) -> str:
-    if stat.odds_ratio is None or stat.p_value is None:
+    reading = interpret_stat(stat)
+    if not reading.estimable:
         return "数据不足以估计关联（存在零单元格或有效样本不足）"
-    if stat.p_value < 0.05:
-        if stat.odds_ratio > 1:
-            return "阳性与耐药表型呈统计学显著正关联"
+    if reading.significant and reading.direction == "resistance":
+        return "阳性与耐药表型呈统计学显著正关联"
+    if reading.significant and reading.direction == "susceptibility":
         return "阳性与耐药表型呈统计学显著负关联"
     return "未发现统计学显著关联"
+
+
+def verdict_en(stat: StatResult) -> str:
+    reading = interpret_stat(stat)
+    if not reading.estimable:
+        return "the data were insufficient to estimate an association"
+    if reading.significant and reading.direction == "resistance":
+        return "carriage was significantly associated with resistance"
+    if reading.significant and reading.direction == "susceptibility":
+        return "carriage was significantly associated with susceptibility"
+    return "no statistically significant association was observed"
 
 
 def build_stat_slots(
@@ -65,6 +113,7 @@ def build_stat_slots(
     stat: StatResult,
     generated_at: str,
     data_class: int = 2,
+    missing: str = MISSING_ZH,
 ) -> dict[str, Any]:
     """Build the single shared numeric slot map used by every report renderer."""
     table = dict(stat.table)
@@ -72,6 +121,7 @@ def build_stat_slots(
     b = int(table.get("gene_pos_susceptible", 0))
     c = int(table.get("gene_neg_resistant", 0))
     d = int(table.get("gene_neg_susceptible", 0))
+    reading = interpret_stat(stat)
     return {
         "run_id": run_id,
         "gene": gene,
@@ -87,12 +137,17 @@ def build_stat_slots(
         "gene_neg": c + d,
         "resistant": a + c,
         "susceptible": b + d,
-        "or": format_stat_value(stat.odds_ratio, missing="无法估计"),
-        "ci_low": format_stat_value(stat.ci_low, missing="无法估计"),
-        "ci_high": format_stat_value(stat.ci_high, missing="无法估计"),
-        "p": format_p_value(stat.p_value, missing="无法估计"),
+        "or": format_stat_value(stat.odds_ratio, missing=missing),
+        "ci_low": format_stat_value(stat.ci_low, missing=missing),
+        "ci_high": format_stat_value(stat.ci_high, missing=missing),
+        "p": format_p_value(stat.p_value, missing=missing),
         "verdict": verdict_zh(stat),
         "diagnostics": list(stat.diagnostics),
+        "interpretation": {
+            "estimable": reading.estimable,
+            "significant": reading.significant,
+            "direction": reading.direction,
+        },
     }
 
 
@@ -414,6 +469,7 @@ def _stat_section(session: AnalysisSession, stat: StatResult) -> str:
         stat=stat,
         generated_at=session.created_at,
         data_class=session.data_class,
+        missing=MISSING_EN,
     )
     return f"""## Statistical result
 

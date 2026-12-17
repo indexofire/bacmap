@@ -46,11 +46,14 @@ from bacmap.agent.chat.external import (
     format_prompt_with_context,
     resolve_external_command,
 )
+from bacmap.agent.chat.isolation import build_external_env, resolve_external_workdir
 from bacmap.agent.chat.types import ChatRunContext
 
 logger = logging.getLogger(__name__)
 
 _AGENT_SETTLE_GRACE_S = 0.15
+_PROMPT_TIMEOUT = 300.0
+_CLEANUP_TIMEOUT = 2.0
 
 
 def _result_text(result: Any) -> str:
@@ -70,6 +73,26 @@ def _result_text(result: Any) -> str:
         if text:
             return text
     return json.dumps(result, ensure_ascii=False)
+
+
+def _proc_dead(proc: Any) -> bool:
+    """Detect exited/zombie processes even before asyncio updates returncode."""
+    if proc is None or proc.returncode is not None:
+        return True
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    try:
+        stat = (proc_root / str(proc.pid) / "stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        state = stat.rsplit(")", 1)[1].split()[0]
+    except (IndexError, ValueError):
+        return False
+    return state == "Z"
 
 
 class PiRpcEventTranslator:
@@ -232,26 +255,38 @@ class PiRpcEventTranslator:
 
 
 class _PiProcess:
-    def __init__(self, cmd: list[str], cwd: Path) -> None:
+    def __init__(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.cmd = cmd
         self.cwd = cwd
+        self.env = env or {}
         self.proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._records: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._reader_task: asyncio.Task[None] | None = None
         self.pending_settles = 0
+        self.broken = False
+        self.eof = False
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def alloc_id(self) -> int:
         self._next_id += 1
         return self._next_id
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         proc = await asyncio.create_subprocess_exec(
             *self.cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=str(self.cwd),
+            env=self.env,
             start_new_session=True,
         )
         self.proc = proc
@@ -262,10 +297,12 @@ class _PiProcess:
         try:
             while True:
                 if proc.stdout is None:
+                    self.eof = True
                     await self._records.put(None)
                     return
                 line = await proc.stdout.readline()
                 if not line:
+                    self.eof = True
                     await self._records.put(None)
                     return
                 try:
@@ -288,9 +325,15 @@ class _PiProcess:
         return await self._records.get()
 
     async def kill(self) -> None:
+        self.broken = True
         reader = self._reader_task
         self._reader_task = None
-        if reader is not None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        same_loop = self._loop is None or self._loop is running_loop
+        if reader is not None and same_loop:
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reader
@@ -308,8 +351,10 @@ class _PiProcess:
         else:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
+        if not same_loop:
+            return
         with contextlib.suppress(TimeoutError, ProcessLookupError):
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await asyncio.wait_for(proc.wait(), timeout=_CLEANUP_TIMEOUT)
 
 
 class _PiPoolEntry:
@@ -384,24 +429,40 @@ class PiRpcExternalBackend:
 
     @staticmethod
     def _dead(entry: _PiPoolEntry) -> bool:
-        proc = entry.process.proc
-        return proc is None or proc.returncode is not None
+        process = entry.process
+        proc = process.proc
+        return process.broken or process.eof or _proc_dead(proc)
 
-    async def _acquire(self, ctx: ChatRunContext) -> tuple[tuple[str, str, Any], _PiPoolEntry]:
+    async def _acquire(
+        self, ctx: ChatRunContext
+    ) -> tuple[tuple[str, str, Any], _PiPoolEntry, bool]:
         key = (self._cfg.id, ctx.session_id, asyncio.get_running_loop())
         async with _pi_pool_lock(key):
             entry = _PI_POOL.get(key)
             if entry is not None and self._dead(entry):
                 _PI_POOL.pop(key, None)
+                await entry.process.kill()
                 entry = None
+            fresh = False
             if entry is None:
                 cmd = resolve_external_command(self._cfg)
-                cwd = Path(self._cfg.workdir) if self._cfg.workdir else self._home
-                process = _PiProcess(cmd, cwd)
+                cwd = resolve_external_workdir(
+                    self._home, self._cfg, session_id=ctx.session_id
+                )
+                env = build_external_env(self._cfg, cwd)
+                process = _PiProcess(cmd, cwd, env=env)
                 await process.start()
                 entry = _PiPoolEntry(process)
                 _PI_POOL[key] = entry
-            return key, entry
+                fresh = True
+            return key, entry, fresh
+
+    async def _drop_entry(
+        self, key: tuple[str, str, Any], entry: _PiPoolEntry
+    ) -> None:
+        if _PI_POOL.get(key) is entry:
+            _PI_POOL.pop(key, None)
+        await entry.process.kill()
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncGenerator[AgUiEvent, None]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
@@ -413,26 +474,52 @@ class PiRpcExternalBackend:
                 "role": ctx.actor.role,
             }
         )
+        retried = False
         while True:
             try:
-                key, entry = await self._acquire(ctx)
+                key, entry, fresh = await self._acquire(ctx)
             except Exception as exc:
                 yield RunErrorEvent(message=f"外部后端启动失败: {exc}")
                 return
+            retry_error: RunErrorEvent | None = None
             async with entry.lock:
                 if self._dead(entry):
-                    _PI_POOL.pop(key, None)
+                    await self._drop_entry(key, entry)
                     continue
-                prompt_stream = self._prompt(ctx, entry.process)
+                prompt_stream = self._prompt(ctx, entry.process, fresh=fresh)
+                emitted = False
                 try:
                     async for event in prompt_stream:
+                        if (
+                            isinstance(event, RunErrorEvent)
+                            and not emitted
+                            and not fresh
+                            and entry.process.broken
+                            and not retried
+                        ):
+                            retry_error = event
+                            continue
+                        emitted = True
                         yield event
                 finally:
                     await prompt_stream.aclose()
-                return
+                    if (
+                        entry.process.broken
+                        or entry.process.proc is None
+                        or self._dead(entry)
+                    ):
+                        await self._drop_entry(key, entry)
+            if retry_error is not None:
+                retried = True
+                continue
+            return
 
     async def _prompt(
-        self, ctx: ChatRunContext, process: _PiProcess
+        self,
+        ctx: ChatRunContext,
+        process: _PiProcess,
+        *,
+        fresh: bool = True,
     ) -> AsyncGenerator[AgUiEvent, None]:
         translator = PiRpcEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         req_id = process.alloc_id()
@@ -441,7 +528,9 @@ class PiRpcExternalBackend:
                 {
                     "id": req_id,
                     "type": "prompt",
-                    "message": format_prompt_with_context(ctx),
+                    "message": format_prompt_with_context(
+                        ctx, include_history=fresh
+                    ),
                 }
             )
         except (BrokenPipeError, RuntimeError, OSError) as exc:
@@ -495,14 +584,28 @@ class PiRpcExternalBackend:
         translator: PiRpcEventTranslator,
         ctx: ChatRunContext,
     ) -> AsyncGenerator[AgUiEvent, None]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PROMPT_TIMEOUT
         while True:
-            rec = await self._read_record(process)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                process.broken = True
+                yield RunErrorEvent(message="Pi 响应超时")
+                return
+            try:
+                rec = await self._read_record(process, timeout=remaining)
+            except TimeoutError:
+                process.broken = True
+                yield RunErrorEvent(message="Pi 响应超时")
+                return
             if rec is None:
+                process.broken = True
                 yield RunErrorEvent(message="Pi 进程意外退出")
                 return
             rtype = str(rec.get("type") or "")
             if rtype == "response" and rec.get("id") == req_id:
                 if rec.get("success") is False:
+                    process.broken = True
                     yield RunErrorEvent(
                         message=str(rec.get("error") or "pi prompt failed")
                     )
@@ -513,26 +616,38 @@ class PiRpcExternalBackend:
                     yield event
                 return
             if rtype == "agent_end" and rec.get("willRetry") is False:
-                # Pi 1.7 随后即发 agent_settled；旧版本可能没有——宽限一拍。
-                try:
-                    settled = await self._wait_settled(process)
-                except TimeoutError:
-                    # Remember that a late agent_settled may still arrive and must
-                    # be consumed before the next prompt's records.
-                    process.pending_settles += 1
-                    async for event in self._finish(translator, ctx):
-                        yield event
-                    return
-                if settled is None:
-                    yield RunErrorEvent(message="Pi 进程意外退出")
-                    return
-                for event in translator.translate(settled):
-                    yield event
-                async for event in self._finish(translator, ctx):
+                async for event in self._agent_end_events(
+                    process, translator, ctx
+                ):
                     yield event
                 return
             for event in translator.translate(rec):
                 yield event
+
+    async def _agent_end_events(
+        self,
+        process: _PiProcess,
+        translator: PiRpcEventTranslator,
+        ctx: ChatRunContext,
+    ) -> AsyncIterator[AgUiEvent]:
+        # Pi 1.7 随后即发 agent_settled；旧版本可能没有——宽限一拍。
+        try:
+            settled = await self._wait_settled(process)
+        except TimeoutError:
+            # Remember that a late agent_settled may still arrive and must
+            # be consumed before the next prompt's records.
+            process.pending_settles += 1
+            async for event in self._finish(translator, ctx):
+                yield event
+            return
+        if settled is None:
+            process.broken = True
+            yield RunErrorEvent(message="Pi 进程意外退出")
+            return
+        for event in translator.translate(settled):
+            yield event
+        async for event in self._finish(translator, ctx):
+            yield event
 
     async def _wait_settled(self, process: _PiProcess) -> dict[str, Any] | None:
         return await self._read_record(process, timeout=_AGENT_SETTLE_GRACE_S)

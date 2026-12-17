@@ -549,14 +549,16 @@ class TestSnpTreeV2:
         self._v2_snp(root)
         _write_json(
             root / "S1" / "gspec" / "card.json",
-            {"files": [{"file": "S1", "hits": [
+            {"schema": "gspec.report/1", "files": [{"file": "S1", "hits": [
                 {"gene": "blaA", "resistance": "beta-lactam;other"},
                 {"gene": "tetM", "resistance": "tetracycline"},
             ]}]},
         )
         _write_json(
             root / "S2" / "gspec" / "card.json",
-            {"files": [{"file": "S2", "hits": [{"gene": "blaA"}]}]},
+            {"schema": "gspec.report/1", "files": [
+                {"file": "S2", "hits": [{"gene": "blaA"}]}
+            ]},
         )
         data = client.get(f"/api/v1/gvixb/runs/{run.run_id}/tree/snp/vpara").json()
         amr = next(m for m in data["matrices"] if m["id"] == "amr")
@@ -585,7 +587,7 @@ class TestSnpTreeV2:
         assert not any(view["id"].startswith("tree:cgmlst") for view in views)
         api = client.get(f"/api/v1/gvixb/runs/{run.run_id}/tree/cgmlst/vpara")
         assert api.status_code == 410
-        assert f"/api/v1/gvixb/runs/{run.run_id}/mst/vpara" in api.json()["detail"]
+        assert f"/api/v1/gvixb/runs/{run.run_id}/mst/vpara" in api.json()["error"]
         page = client.get(
             f"/gvixb/runs/{run.run_id}/tree/cgmlst/vpara", follow_redirects=False
         )

@@ -10,9 +10,20 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from bacmap.core.utils import parse_mlst, summary_amr_genes
+from bacmap.core.pathogen_registry import load_registry
+from bacmap.core.utils import (
+    is_exact_mlst_allele,
+    parse_mlst,
+    summary_amr_genes,
+    summary_amr_panel_state,
+)
 
-from ..analysis.species_canon import UNKNOWN, canonical_from_verdict, collapse_binomial
+from ..analysis.species_canon import (
+    UNKNOWN,
+    canonical_from_verdict,
+    collapse_binomial,
+    resolve_species_code,
+)
 
 _KNOWN_SEROGROUPS = frozenset(
     {
@@ -58,6 +69,41 @@ _KNOWN_SEROGROUPS = frozenset(
     }
 )
 
+# Listeria monocytogenes Doumith PCR serogroup scheme (scheme-specific
+# vocabulary, intentionally separate from Salmonella O-antigen groups).
+_DOUMITH_SEROGROUPS = frozenset(
+    {"IIa", "IIb", "IIc", "IIIa", "IIIb", "IIIc", "IVa", "IVb"}
+)
+
+# Registry gspec screens that produce a real serovar/serotype determination.
+_SEROTYPE_SCREEN_SCHEMES = frozenset({"sen_sero", "shi_sero", "ecoh", "vpa_ok"})
+_SEROTYPE_FAILED_STATUSES = frozenset(
+    {
+        "failed",
+        "failure",
+        "error",
+        "unavailable",
+        "no_scheme",
+        "skipped",
+        "pending",
+        "invalid",
+        "unknown",
+    }
+)
+
+
+def _serotype_schemes_for_code(code: str) -> tuple[str, ...]:
+    """Registry-declared serovar schemes applicable to *code* (empty if none)."""
+    if not code:
+        return ()
+    spec = load_registry().pathogens.get(code)
+    if spec is None:
+        return ()
+    return tuple(
+        screen for screen in spec.gspec_screens if screen in _SEROTYPE_SCREEN_SCHEMES
+    )
+
+
 _MLST_LOCI = ("aroC", "dnaN", "hemD", "hisD", "purE", "sucA", "thrA")
 
 # 每个 MLST 方案的期望位点（gmlst TSV 的 SCHEME 列 → loci）。
@@ -101,10 +147,10 @@ class DeterministicVerifier:
     """project.md §8.2 Layer 2 确定性规则校验。"""
 
     def verify_species(self, verdict: str) -> CheckResult:
-        """物种是否已确认：识别任一登记的常见病原（gside Genus_species），
-        仅 ``not_*`` 否定、空值或不可识别串判为未确认。"""
+        """物种是否已确认：解析病原注册表（码 / gside 标签 / 显示名 /
+        NCBI 空格二名法）；仅 ``not_*`` 否定、空值或未注册串判为未确认。"""
         v = verdict.strip()
-        if not v or v.startswith("not_"):
+        if not v or v.lower().startswith("not_"):
             return CheckResult("species", False, f"Species NOT confirmed: {verdict!r}")
         canon = canonical_from_verdict(v)
         if canon != UNKNOWN:
@@ -114,8 +160,10 @@ class DeterministicVerifier:
     def verify_mlst(
         self,
         st: str,
-        alleles: dict[str, str],
+        alleles: dict[str, Any],
         expected_loci: tuple[str, ...] | list[str] | None = None,
+        *,
+        call_types: dict[str, str] | None = None,
     ) -> CheckResult:
         if not st or st in ("-", "N/A", ""):
             return CheckResult("mlst", False, f"MLST ST missing: {st!r}")
@@ -126,12 +174,25 @@ class DeterministicVerifier:
         # 无显式方案位点时沿用 salmonella_2 位点表（历史默认，保持既有调用兼容）；
         # 按物种路由的入口（verify_all）会传入实际方案的位点。
         loci = tuple(expected_loci) if expected_loci is not None else _MLST_LOCI
+        if not loci:
+            return CheckResult(
+                "mlst",
+                False,
+                "MLST scheme has no expected loci to verify",
+                {"missing_loci": [], "reason": "no_expected_loci"},
+            )
         # parse_mlst 的键是小写（aroc/dnae…）；调用方可能给规范大小写（aroC/dnaE）。
-        values = {k.lower(): v for k, v in alleles.items()}
+        values = {str(k).lower(): v for k, v in alleles.items()}
+        call_type_map = {
+            str(k).lower(): str(v).strip().lower()
+            for k, v in (call_types or {}).items()
+        }
         missing = []
         for locus in loci:
-            val = values.get(locus.lower(), "-")
-            if val in ("-", "", "N/A"):
+            key = locus.lower()
+            val = values.get(key)
+            call_type = call_type_map.get(key, "")
+            if (call_type and call_type != "exact") or not is_exact_mlst_allele(val):
                 missing.append(locus)
 
         if missing:
@@ -149,24 +210,217 @@ class DeterministicVerifier:
             {"st": st, "alleles": alleles},
         )
 
-    def verify_serotype(self, serovar: str, serogroup: str) -> CheckResult:
-        if not serovar or serovar in ("N/A", ""):
-            return CheckResult("serotype", False, "Serovar missing")
+    @staticmethod
+    def _serogroup_kind(scheme: str, species: str) -> str:
+        scheme_text = str(scheme or "").strip().lower()
+        if "doumith" in scheme_text or "listeria" in scheme_text or "lmo_sero" in scheme_text:
+            return "doumith"
+        if (
+            "salmonella" in scheme_text
+            or "sistr" in scheme_text
+            or "sen_sero" in scheme_text
+        ):
+            return "salmonella"
+        code = resolve_species_code(species) or str(species or "").strip().upper()
+        if code == "LMO":
+            return "doumith"
+        return "salmonella"
 
-        details: dict[str, Any] = {"serovar": serovar}
-        if serogroup and serogroup not in {"-", "N/A", "NA", "n/a"}:
-            details["serogroup"] = serogroup
-            if serogroup not in _KNOWN_SEROGROUPS:
+    def _check_serogroup(
+        self,
+        serogroup: str,
+        *,
+        scheme: str,
+        species: str,
+        details: dict[str, Any],
+    ) -> CheckResult | None:
+        raw = str(serogroup or "").strip()
+        if raw.lower() in {"", "-", "n/a", "na", "none"}:
+            return None
+        details["serogroup"] = raw
+        kind = self._serogroup_kind(scheme, species)
+        details["serogroup_scheme"] = str(scheme or "").strip() or kind
+        if kind == "doumith":
+            valid = raw in _DOUMITH_SEROGROUPS
+        else:
+            valid = raw in _KNOWN_SEROGROUPS or bool(re.fullmatch(r"O\d+", raw, re.IGNORECASE))
+        if not valid:
+            return CheckResult(
+                "serotype",
+                False,
+                f"Unknown serogroup for {kind} scheme: {raw!r}",
+                details,
+            )
+        return None
+
+    def verify_serotype(
+        self,
+        serovar: str,
+        serogroup: str,
+        *,
+        scheme: str = "",
+        species: str = "",
+    ) -> CheckResult:
+        value = str(serovar or "").strip()
+        if value.lower() in {"", "-", "n/a", "na", "none"}:
+            return CheckResult("serotype", False, "Serovar missing", {"state": "missing"})
+
+        details: dict[str, Any] = {"serovar": value}
+        serogroup_error = self._check_serogroup(
+            serogroup, scheme=scheme, species=species, details=details
+        )
+        if serogroup_error is not None:
+            return serogroup_error
+
+        return CheckResult(
+            "serotype",
+            True,
+            f"Serovar: {value}, serogroup: {serogroup}",
+            details,
+        )
+
+    def _verify_serotype_summary(
+        self, sero_raw: Any, species_code: str
+    ) -> CheckResult:
+        raw = sero_raw if isinstance(sero_raw, dict) else {}
+        value = str(raw.get("value") or raw.get("sistr") or "").strip()
+        serogroup = str(raw.get("serogroup") or "").strip()
+        serogroup_scheme = str(raw.get("serogroup_scheme") or "").strip()
+        status = ""
+        for key in ("sistr_status", "status"):
+            if raw.get(key) not in (None, ""):
+                status = str(raw.get(key)).strip().lower()
+                break
+
+        meaningful_value = value.lower() not in {"", "-", "n/a", "na", "none"}
+        if meaningful_value:
+            result = self.verify_serotype(
+                value,
+                serogroup,
+                scheme=serogroup_scheme,
+                species=species_code,
+            )
+            if result.passed:
+                verified_details = dict(result.details)
+                verified_details.setdefault("applicable", True)
+                verified_details["state"] = "verified"
+                if status:
+                    verified_details.setdefault("status", status)
+                return CheckResult("serotype", True, result.message, verified_details)
+            return result
+
+        if status == "not_applicable":
+            na_details: dict[str, Any] = {
+                "applicable": False,
+                "state": "not_applicable",
+                "status": status,
+            }
+            serogroup_error = self._check_serogroup(
+                serogroup,
+                scheme=serogroup_scheme,
+                species=species_code,
+                details=na_details,
+            )
+            if serogroup_error is not None:
+                return serogroup_error
+            return CheckResult(
+                "serotype",
+                True,
+                "Serotype not applicable for this species (no configured serotype engine)",
+                na_details,
+            )
+
+        schemes = _serotype_schemes_for_code(species_code)
+        if not schemes:
+            not_applicable_details: dict[str, Any] = {
+                "applicable": False,
+                "state": "not_applicable",
+            }
+            if status:
+                not_applicable_details["status"] = status
+            serogroup_error = self._check_serogroup(
+                serogroup,
+                scheme=serogroup_scheme,
+                species=species_code,
+                details=not_applicable_details,
+            )
+            if serogroup_error is not None:
+                return serogroup_error
+            return CheckResult(
+                "serotype",
+                True,
+                "Serotype not applicable for this species (no configured serotype scheme)",
+                not_applicable_details,
+            )
+
+        if status in _SEROTYPE_FAILED_STATUSES:
+            return CheckResult(
+                "serotype",
+                False,
+                f"Serotype failed for species {species_code or 'unknown'} (status={status})",
+                {
+                    "applicable": True,
+                    "state": "failed",
+                    "status": status,
+                    "schemes": list(schemes),
+                },
+            )
+        return CheckResult(
+            "serotype",
+            False,
+            "Serovar missing",
+            {
+                "applicable": True,
+                "state": "missing",
+                "status": status or "missing",
+                "schemes": list(schemes),
+            },
+        )
+
+    def verify_amr_genes(
+        self,
+        genes: list[str],
+        *,
+        panel_state: dict[str, Any] | None = None,
+    ) -> CheckResult:
+        state = panel_state or {}
+        completed = sorted(str(name) for name in state.get("completed", []) or [])
+        failed_raw = state.get("failed", {}) or {}
+        failed = (
+            {str(name): str(status) for name, status in failed_raw.items()}
+            if isinstance(failed_raw, dict)
+            else {}
+        )
+        if not genes:
+            if failed:
                 return CheckResult(
-                    "serotype",
+                    "amr",
                     False,
-                    f"Unknown serogroup: {serogroup!r}",
-                    details,
+                    f"AMR panel failed: {', '.join(sorted(failed))}",
+                    {
+                        "gene_count": 0,
+                        "completed_panels": completed,
+                        "failed_panels": failed,
+                        "state": "failed",
+                    },
                 )
-
-        return CheckResult("serotype", True, f"Serovar: {serovar}, serogroup: {serogroup}", details)
-
-    def verify_amr_genes(self, genes: list[str]) -> CheckResult:
+            if completed:
+                return CheckResult(
+                    "amr",
+                    True,
+                    f"0 AMR genes verified ({len(completed)} completed panel(s))",
+                    {
+                        "gene_count": 0,
+                        "completed_panels": completed,
+                        "state": "verified",
+                    },
+                )
+            return CheckResult(
+                "amr",
+                False,
+                "AMR result unavailable: no completed panel status for empty gene list",
+                {"gene_count": 0, "completed_panels": [], "state": "unverified"},
+            )
         warnings = []
         critical = []
 
@@ -188,6 +442,10 @@ class DeterministicVerifier:
         if critical:
             details["critical_resistance"] = True
             details["critical_genes"] = critical
+        if completed:
+            details["completed_panels"] = completed
+        if failed:
+            details["failed_panels"] = failed
 
         msg = f"{len(genes)} AMR genes verified"
         if critical:
@@ -206,42 +464,30 @@ class DeterministicVerifier:
         else:
             verdict = str(sp_raw)
         species_check = self.verify_species(collapse_binomial(verdict))
+        species_code = resolve_species_code(verdict) or ""
 
         mlst_raw = steps.get("mlst", "")
-        st, alleles, scheme = self._parse_mlst(mlst_raw)
+        st, alleles, scheme, call_types = self._parse_mlst(mlst_raw)
         # 按方案路由位点：已登记方案用其位点表；未登记方案按 TSV 实际位点
         # 全量校验（绝不把别种的位点表套在别的物种上 —— 那会把好结果判成
         # missing，如对 vparahaemolyticus_1 套用 salmonella_2 位点）。
         expected = _SCHEME_LOCI.get(scheme, tuple(sorted(alleles)))
-        mlst_check = self.verify_mlst(st, alleles, expected_loci=expected)
-
-        sero_raw = steps.get("serotype", {})
-        serovar = (
-            str(sero_raw.get("value") or sero_raw.get("sistr") or "N/A")
-            if isinstance(sero_raw, dict)
-            else "N/A"
+        mlst_check = self.verify_mlst(
+            st, alleles, expected_loci=expected, call_types=call_types
         )
-        serogroup = sero_raw.get("serogroup", "") if isinstance(sero_raw, dict) else ""
-        if serovar not in ("", "N/A"):
-            # 统一 value（gspec shi_sero/ecoh 等）优先；旧 summary 回退 SISTR。
-            sero_check = self.verify_serotype(serovar, serogroup)
-        elif isinstance(sero_raw, dict) and sero_raw.get("sistr_status") == "not_applicable":
-            # 非沙门菌且没有其它血清型结果：不适用不是校验失败。
-            sero_check = CheckResult(
-                "serotype",
-                True,
-                "Serotype not applicable for this species (no configured serotype engine)",
-                {"applicable": False},
-            )
-        else:
-            sero_check = self.verify_serotype(serovar, serogroup)
+
+        sero_check = self._verify_serotype_summary(
+            steps.get("serotype", {}), species_code
+        )
 
         amr_raw = steps.get("amr", {})
         # v1.10.72: AMR hits can live in any panel database under steps.amr.databases
         # (or AMRFinderPlus); reading only abricate_card missed critical genes
         # reported by other selected AMR databases.
         amr_genes = summary_amr_genes(amr_raw)
-        amr_check = self.verify_amr_genes(amr_genes)
+        amr_check = self.verify_amr_genes(
+            amr_genes, panel_state=summary_amr_panel_state(amr_raw)
+        )
 
         checks = [species_check, mlst_check, sero_check, amr_check]
         failed = [c for c in checks if not c.passed]
@@ -256,9 +502,11 @@ class DeterministicVerifier:
         )
 
     @staticmethod
-    def _parse_mlst(mlst_value: Any) -> tuple[str, dict[str, str], str]:
+    def _parse_mlst(
+        mlst_value: Any,
+    ) -> tuple[str, dict[str, Any], str, dict[str, str]]:
         if not mlst_value:
-            return "", {}, ""
+            return "", {}, "", {}
         parsed = parse_mlst(mlst_value)
         raw_alleles = parsed.get("alleles", {})
 
@@ -268,10 +516,18 @@ class DeterministicVerifier:
 
         # v1.10.26：结构化结果把 scheme 放在顶层；旧 TSV 解析曾放进 alleles。
         scheme = str(parsed.get("scheme") or raw_alleles.get("scheme", "") or "").strip()
-        alleles: dict[str, str] = {}
+        alleles: dict[str, Any] = {}
         for locus, value in raw_alleles.items():
             if locus in _MLST_META_COLUMNS:
                 continue
             alleles[locus.lower()] = value
+        raw_call_types = parsed.get("call_types")
+        call_types: dict[str, str] = {}
+        if isinstance(raw_call_types, dict):
+            for locus, call_type in raw_call_types.items():
+                key = str(locus).lower()
+                if key in _MLST_META_COLUMNS:
+                    continue
+                call_types[key] = str(call_type).strip().lower()
 
-        return st, alleles, scheme
+        return st, alleles, scheme, call_types

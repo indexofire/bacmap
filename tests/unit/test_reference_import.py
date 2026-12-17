@@ -132,7 +132,8 @@ def test_malformed_and_empty_input_handling(tmp_path: Path):
     with pytest.raises(ValueError, match="unbalanced braces in BibTeX entry"):
         import_references(tmp_path, unbalanced, fmt="bibtex")
 
-    assert parse_references("not RIS content", "ris") == []
+    with pytest.raises(ValueError, match="no references found"):
+        parse_references("not RIS content", "ris")
     missing_title = "TY  - JOUR\nAU  - Zhang W\nER  -\n"
     assert parse_references(missing_title, "ris") == [
         {"title": "", "_error": "missing title"}

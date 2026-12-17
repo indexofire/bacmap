@@ -37,7 +37,10 @@ _SUMMARY = {
     "sample": "SAM-001",
     "steps": {
         "species": {"species": "Salmonella"},
-        "mlst": "FILE\tSCHEME\tST\taroC\ncontigs\tsalmonella_2\t19\t2",
+        "mlst": (
+            "FILE\tSCHEME\tST\taroC\tdnaN\themD\thisD\tpurE\tsucA\tthrA\n"
+            "contigs\tsalmonella_2\t19\t2\t7\t12\t9\t5\t9\t3"
+        ),
         "serotype": {"sistr": "Typhimurium"},
         "amr": {"abricate_card": [{"GENE": "blaCTX-M-15"}], "abricate_vfdb": []},
         "dec": {},

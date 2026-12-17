@@ -100,10 +100,12 @@ def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
     elapsed = max(0, int((now - created).total_seconds())) if created else 0
 
     if state in _TERMINAL:
-        # 终态耗时冻结：以结束时间（updated_at）为准；缺失/非法时退回 created_at，
-        # 绝不继续随当前时间增长（旧实现 Terminal 任务 elapsed 永久单调增长）。
-        updated_raw = _row_value(row, "updated_at")
-        finished = _parse(str(updated_raw)) if updated_raw is not None else None
+        # 终态耗时冻结：优先使用不可变的 finished_at；旧库/旧 fixture 缺失时
+        # 回退 updated_at（缺失/非法时退回 0），绝不继续随当前时间增长。
+        finished_raw = _row_value(row, "finished_at")
+        if finished_raw in (None, ""):
+            finished_raw = _row_value(row, "updated_at")
+        finished = _parse(str(finished_raw)) if finished_raw is not None else None
         if created is not None and finished is not None and finished >= created:
             elapsed = max(0, int((finished - created).total_seconds()))
         elif created is not None:

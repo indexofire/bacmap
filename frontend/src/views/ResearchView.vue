@@ -13,7 +13,6 @@ import type {
   ResearchPlan,
   ResearchSession,
   ResearchStudy,
-  RunRow,
 } from '../types'
 import { fmtTime, shortId } from '../lib/format'
 import { useToast } from '../composables/useToast'
@@ -28,7 +27,17 @@ const tabs = [
   { key: 'plans', label: '计划' },
   { key: 'claims', label: '断言' },
 ] as const
-const active = ref<(typeof tabs)[number]['key']>('sessions')
+type ResearchTabKey = (typeof tabs)[number]['key']
+const LIST_LIMIT = 200
+const SECTION_LABELS: Record<ResearchTabKey, string> = {
+  hotspots: '研究热点',
+  sessions: '会话',
+  studies: '项目',
+  cohorts: '队列',
+  plans: '计划',
+  claims: '断言',
+}
+const active = ref<ResearchTabKey>('sessions')
 const createPanel = ref<'project' | 'session' | null>(null)
 
 const hotspots = ref<ResearchHotspot[]>([])
@@ -37,10 +46,12 @@ const studies = ref<ResearchStudy[]>([])
 const cohorts = ref<ResearchCohort[]>([])
 const plans = ref<ResearchPlan[]>([])
 const claims = ref<ResearchClaim[]>([])
-const runs = ref<RunRow[]>([])
 const loading = ref(true)
+const loadedOnce = ref(false)
 const busy = ref(false)
 const error = ref('')
+const sectionErrors = ref<Partial<Record<ResearchTabKey, string>>>({})
+const serverTotals = ref<Partial<Record<ResearchTabKey, number>>>({})
 
 const form = ref({
   run_id: '',
@@ -94,7 +105,7 @@ function openCreate(panel: 'project' | 'session') {
   createPanel.value = panel
 }
 
-const counts = computed(() => ({
+const counts = computed<Record<ResearchTabKey, number>>(() => ({
   hotspots: hotspots.value.length,
   sessions: sessions.value.length,
   studies: studies.value.length,
@@ -103,37 +114,76 @@ const counts = computed(() => ({
   claims: claims.value.length,
 }))
 
+function kpiValue(key: ResearchTabKey): string {
+  const total = serverTotals.value[key]
+  if (typeof total === 'number') return String(total)
+  const loaded = counts.value[key]
+  return loaded >= LIST_LIMIT ? `${loaded}+` : String(loaded)
+}
+
+function kpiTitle(key: ResearchTabKey): string {
+  if (typeof serverTotals.value[key] === 'number') return '来自服务端全库统计'
+  return counts.value[key] >= LIST_LIMIT
+    ? `列表接口最多返回最近 ${LIST_LIMIT} 条，实际总数可能更大`
+    : '当前已加载列表计数'
+}
+
+const activeError = computed(() => sectionErrors.value[active.value] || '')
+const activeCapped = computed(() => counts.value[active.value] >= LIST_LIMIT)
+
 function goRow(event: Event, path: string) {
   const target = event.target
   if (target instanceof Element && target.closest('a,button')) return
   void router.push(path)
 }
 
+function failureText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : '加载失败'
+}
+
 async function load() {
-  loading.value = true
-  error.value = ''
-  try {
-    const [hs, s, st, co, pl, cl, rn] = await Promise.all([
-      api.listResearchHotspots(100),
-      api.listResearchSessions(100),
-      api.listResearchStudies(100),
-      api.listResearchCohorts(undefined, 100),
-      api.listResearchPlans(undefined, 100),
-      api.listResearchClaims(undefined, 100),
-      api.listRuns(100),
-    ])
-    hotspots.value = hs
-    sessions.value = s
-    studies.value = st
-    cohorts.value = co
-    plans.value = pl
-    claims.value = cl
-    runs.value = rn
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载研究数据失败'
-  } finally {
-    loading.value = false
+  if (!loadedOnce.value) loading.value = true
+  const results = await Promise.allSettled([
+    api.listResearchHotspots(LIST_LIMIT),
+    api.listResearchSessions(LIST_LIMIT),
+    api.listResearchStudies(LIST_LIMIT),
+    api.listResearchCohorts(undefined, LIST_LIMIT),
+    api.listResearchPlans(undefined, LIST_LIMIT),
+    api.listResearchClaims(undefined, LIST_LIMIT),
+    api.stats(),
+  ])
+  const errors: Partial<Record<ResearchTabKey, string>> = {}
+  const [hs, se, st, co, pl, cl, statsRes] = results
+  if (hs.status === 'fulfilled') hotspots.value = hs.value
+  else errors.hotspots = failureText(hs.reason)
+  if (se.status === 'fulfilled') sessions.value = se.value
+  else errors.sessions = failureText(se.reason)
+  if (st.status === 'fulfilled') studies.value = st.value
+  else errors.studies = failureText(st.reason)
+  if (co.status === 'fulfilled') cohorts.value = co.value
+  else errors.cohorts = failureText(co.reason)
+  if (pl.status === 'fulfilled') plans.value = pl.value
+  else errors.plans = failureText(pl.reason)
+  if (cl.status === 'fulfilled') claims.value = cl.value
+  else errors.claims = failureText(cl.reason)
+  if (statsRes.status === 'fulfilled') {
+    const research = statsRes.value.research
+    serverTotals.value = {
+      sessions: research.sessions,
+      studies: research.studies,
+      cohorts: research.cohorts,
+      claims: research.claims,
+    }
   }
+  sectionErrors.value = errors
+  const errorEntries = Object.entries(errors) as Array<[ResearchTabKey, string]>
+  error.value = errorEntries.length
+    ? `部分研究数据加载失败：${errorEntries
+        .map(([key, detail]) => `${SECTION_LABELS[key]}（${detail}）`)
+        .join('；')}`
+    : ''
+  loadedOnce.value = true
+  loading.value = false
 }
 
 async function createStudy() {
@@ -283,15 +333,26 @@ onMounted(() => void load())
         @click="active = tab.key"
       >
         <span class="research-kpi__label">{{ tab.label }}</span>
-        <strong class="research-kpi__value">{{ counts[tab.key] }}</strong>
+        <strong class="research-kpi__value" :title="kpiTitle(tab.key)">{{ kpiValue(tab.key) }}</strong>
       </button>
     </section>
+    <p class="card__hint" style="margin: -8px 0 12px">
+      会话/项目/队列/断言计数优先取自服务端全库统计；热点/计划列表接口不返回总数，超过
+      {{ LIST_LIMIT }} 条时以 N+ 显示且仅加载最近 {{ LIST_LIMIT }} 条。
+    </p>
 
     <div>
       <section class="card">
         <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
         <template v-else>
+          <div v-if="activeError" class="form-error" style="margin: 12px 16px" role="alert">
+            {{ SECTION_LABELS[active] }}加载失败：{{ activeError }}
+            <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+          </div>
+          <p v-if="activeCapped" class="card__hint" style="padding: 8px 16px 0; margin: 0">
+            仅显示最近 {{ LIST_LIMIT }} 条（服务端接口上限，更早记录请通过搜索或 ID 入口访问）。
+          </p>
           <div v-if="active === 'hotspots'">
             <div v-if="hotspots.length" class="table-wrap">
               <table class="table">
@@ -548,8 +609,7 @@ onMounted(() => void load())
           <form v-if="sessionMode === 'legacy'" class="form" @submit.prevent="createSession">
             <div class="field">
               <label class="field__label" for="r-run">运行记录</label>
-              <RunPicker v-model="form.run_id" :runs="runs" />
-              <p v-if="!runs.length" class="field__hint">还没有可用的运行记录；请先完成一次分析。</p>
+              <RunPicker v-model="form.run_id" />
             </div>
             <div class="field">
               <label class="field__label" for="r-gene">基因</label>

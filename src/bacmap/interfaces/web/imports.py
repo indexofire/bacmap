@@ -30,7 +30,11 @@ from bacmap.interfaces.web.rbac import Permission, actor, require_permission
 from bacmap.interfaces.web.wetlab import assert_rows_owned
 from bacmap.store.import_jobs import ImportJobService
 from bacmap.store.users import Role, UserService
-from bacmap.store.wetlab_targets import target_version
+from bacmap.store.wetlab_targets import (
+    target_exists,
+    target_owner,
+    target_version,
+)
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tasks.events import EventLog, EventType
 from bacmap.tasks.records import ENGINE_KEYS, parse_record
@@ -118,6 +122,51 @@ def _submitter_role(engine: DbosTaskEngine, username: str) -> Role | None:
     return user.role if user is not None else None
 
 
+def _with_cas_constraints(
+    home: Path,
+    job: dict[str, Any],
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach approval-time target/version/owner constraints for the record task.
+
+    The task engine/store side must re-check these inside the write transaction
+    (compare-and-set); until it accepts the reserved keys we keep the payload
+    parseable for the current record models and report the store/tasks follow-up.
+    """
+    target_type = str(job.get("target_type") or "")
+    target_id = str(job.get("target_id") or "")
+    summary = job.get("summary") or {}
+    # LabResultRecord create proposals carry the subject in owner_target_*.
+    if (
+        target_type == "lab"
+        and target_id
+        and not target_exists(home, "lab", target_id)
+        and summary.get("owner_target_type")
+    ):
+        target_type = str(summary.get("owner_target_type") or "")
+        target_id = str(summary.get("owner_target_id") or "")
+    if not target_type or not target_id:
+        return params
+    exists = target_exists(home, target_type, target_id)
+    expected_owner = target_owner(home, target_type, target_id) if exists else ""
+    expected_version = str(job.get("base_version") or "") or target_version(
+        home, target_type, target_id
+    )
+    constraints = {
+        "expected_base_version": expected_version,
+        "expected_target_type": target_type,
+        "expected_target_id": target_id,
+        "expected_target_exists": bool(exists),
+        "expected_owner_user_id": expected_owner,
+    }
+    candidate = {**params, **constraints}
+    try:
+        parse_record(candidate)
+    except ValueError:
+        return params
+    return candidate
+
+
 def _inject_owner(params: dict[str, Any], owner: str) -> dict[str, Any]:
     """把审核通过的数据归属到提交人（只对写类 kind；已有 owner 不会被覆盖）。"""
     kind = str(params.get("kind") or "")
@@ -159,6 +208,26 @@ def _safe_parse(
     )
 
 
+def _parse_or_http_error(
+    path: Path,
+    home: Path,
+    sheet_args: dict[str, Any],
+    *,
+    status: int,
+    message: str,
+) -> tuple[Any, dict[str, Any], list[str]]:
+    """Run the untrusted-file parser and map any format failure to a 4xx."""
+    try:
+        return _safe_parse(path, home, sheet_args)
+    except HTTPException:
+        raise
+    except Exception as exc:  # zipfile.BadZipFile/openpyxl/csv/Unicode/OSError...
+        _log.warning("import parse failed for %s: %s", path, exc, exc_info=True)
+        raise HTTPException(
+            status, f"{message}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
 def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C901 — 路由族内聚
     @app.post("/imports")
     def upload_import(
@@ -177,68 +246,85 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         suffix = Path(filename).suffix.lower()
         if not filename or suffix not in _ALLOWED_SUFFIXES:
             raise HTTPException(400, "unsupported file; use .xlsx/.xlsm/.csv/.tsv")
+        if len(filename) > 512:
+            raise HTTPException(400, "filename is too long (max 512 characters)")
         data = file.file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, "file too large (max 20 MB)")
         job_id = "imp_" + uuid.uuid4().hex[:16]
         root = _imports_home(engine) / job_id
-        root.mkdir(parents=True, mode=0o700)
-        target = root / f"upload{suffix}"
-        target.write_bytes(data)
-        with contextlib.suppress(OSError):
-            target.chmod(0o600)
-        sheet_args = {
-            "specimen_sheet": specimen_sheet.strip(),
-            "isolate_sheet": isolate_sheet.strip(),
-            "metadata_sheet": metadata_sheet.strip(),
-            "library_sheet": library_sheet.strip(),
-            "lab_sheet": lab_sheet.strip(),
-            "lab_subject": (
-                lab_subject
-                if lab_subject in {"auto", "isolate", "specimen"}
-                else "auto"
-            ),
-        }
+        committed = False
+        job: dict[str, Any] | None = None
         try:
-            record, summary, errors = _safe_parse(target, Path(engine.home), sheet_args)
-        except (OSError, ValueError) as exc:
-            shutil.rmtree(root, ignore_errors=True)
-            raise HTTPException(400, f"import parse failed: {exc}") from exc
-        if errors or record is None:
-            shutil.rmtree(root, ignore_errors=True)
-            return JSONResponse(
-                {
-                    "code": "validation_error",
-                    "error": "import has invalid rows",
-                    "details": errors[:50],
-                },
-                status_code=400,
+            root.mkdir(parents=True, mode=0o700)
+            target = root / f"upload{suffix}"
+            target.write_bytes(data)
+            with contextlib.suppress(OSError):
+                target.chmod(0o600)
+            sheet_args = {
+                "specimen_sheet": specimen_sheet.strip(),
+                "isolate_sheet": isolate_sheet.strip(),
+                "metadata_sheet": metadata_sheet.strip(),
+                "library_sheet": library_sheet.strip(),
+                "lab_sheet": lab_sheet.strip(),
+                "lab_subject": (
+                    lab_subject
+                    if lab_subject in {"auto", "isolate", "specimen"}
+                    else "auto"
+                ),
+            }
+            record, summary, errors = _parse_or_http_error(
+                target,
+                Path(engine.home),
+                sheet_args,
+                status=400,
+                message="import parse failed",
             )
-        if principal is not None and principal.role is Role.USER:
-            denied = assert_rows_owned(Path(engine.home), record.rows, principal.username)
-            if denied:
-                shutil.rmtree(root, ignore_errors=True)
-                raise HTTPException(
-                    403,
-                    "rows target data you do not own: " + ", ".join(sorted(set(denied))[:10]),
+            if errors or record is None:
+                return JSONResponse(
+                    {
+                        "code": "validation_error",
+                        "error": "import has invalid rows",
+                        "details": errors[:50],
+                    },
+                    status_code=400,
                 )
-        with _job_service(engine) as svc:
-            job = svc.create(
-                job_id=job_id,
-                filename=filename,
-                file_sha256=hashlib.sha256(data).hexdigest(),
-                file_path=target,
-                created_by=actor(request, "web"),
-                sheet_args=sheet_args,
-                summary=summary,
-                errors=[],
-            )
+            if principal is not None and principal.role is Role.USER:
+                denied = assert_rows_owned(
+                    Path(engine.home), record.rows, principal.username
+                )
+                if denied:
+                    raise HTTPException(
+                        403,
+                        "rows target data you do not own: "
+                        + ", ".join(sorted(set(denied))[:10]),
+                    )
+            with _job_service(engine) as svc:
+                try:
+                    job = svc.create(
+                        job_id=job_id,
+                        filename=filename,
+                        file_sha256=hashlib.sha256(data).hexdigest(),
+                        file_path=target,
+                        created_by=actor(request, "web"),
+                        sheet_args=sheet_args,
+                        summary=summary,
+                        errors=[],
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            committed = True
+        finally:
+            if not committed:
+                shutil.rmtree(root, ignore_errors=True)
         _audit(
             engine,
             EventType.IMPORT_UPLOADED,
             actor_name=actor(request, "web"),
             payload={"job_id": job_id, "filename": filename, "rows": summary},
         )
+        if job is None:  # pragma: no cover — committed implies created job
+            raise RuntimeError("created import job is missing")
         return JSONResponse(job, status_code=201)
 
     @app.get("/imports")
@@ -299,8 +385,12 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             path = svc.file_path(job_id)
         if path is None or not path.is_file():
             raise HTTPException(409, "import file is missing")
-        record, _summary, errors = _safe_parse(
-            path, Path(engine.home), job["sheet_args"]
+        record, _summary, errors = _parse_or_http_error(
+            path,
+            Path(engine.home),
+            job["sheet_args"],
+            status=409,
+            message="import file is no longer valid",
         )
         if errors or record is None:
             return JSONResponse(
@@ -360,7 +450,13 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             }
         if path is None or not path.is_file():
             raise HTTPException(409, "import file is missing")
-        record, summary, errors = _safe_parse(path, Path(engine.home), job["sheet_args"])
+        record, summary, errors = _parse_or_http_error(
+            path,
+            Path(engine.home),
+            job["sheet_args"],
+            status=409,
+            message="import file is no longer valid",
+        )
         if record is None:
             return {"summary": summary, "errors": errors, "rows": []}
         cap = max(1, min(limit, 50))
@@ -402,8 +498,12 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                     raise HTTPException(409, "import file is missing")
                 if hashlib.sha256(path.read_bytes()).hexdigest() != job["file_sha256"]:
                     raise HTTPException(409, "import file changed after upload")
-                record, summary, errors = _safe_parse(
-                    path, Path(engine.home), job["sheet_args"]
+                record, summary, errors = _parse_or_http_error(
+                    path,
+                    Path(engine.home),
+                    job["sheet_args"],
+                    status=409,
+                    message="import file is no longer valid",
                 )
                 if errors or record is None:
                     return JSONResponse(
@@ -464,11 +564,13 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 summary = job.get("summary") or {}
             if role is not None:
                 params = _inject_owner(params, job["created_by"])
-            # 由 job_id 派生确定性 task_id：重复点击/并发审核落到同一个任务，
-            # 避免同一提案写出两份数据。
-            task_id = TaskId(
-                hashlib.sha256(f"import:{job_id}".encode()).hexdigest()[:32]
-            )
+            if job["kind"] != "import":
+                params = _with_cas_constraints(Path(engine.home), job, params)
+            # 每次审批尝试生成新的 task_id：mark_reviewed 已原子占用 pending_review
+            # （重复点击/并发审核只能一个成功），而若上次提交在任务行插入后失败，
+            # 审核回滚后重试必须创建新任务，而不是复用永久 FAILED 的旧任务 ID。
+            # （job attempt 持久化/启动前崩溃对账仍由 store 侧跟进。）
+            task_id = TaskId(uuid.uuid4().hex)
             # 先原子 claim（pending_review -> submitted），再提交 record 任务：
             # 并发 reject/withdraw 因 WHERE status='pending_review' 失败，不会
             # 出现“已拒绝/撤回但写任务已提交”的竞态。

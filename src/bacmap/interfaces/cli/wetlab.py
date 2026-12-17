@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
 from bacmap.store.strain_metadata import METADATA_FIELDS
 from bacmap.tasks.records import (
@@ -832,9 +833,9 @@ def run_import(args: argparse.Namespace) -> None:
         raise SystemExit(T("no data rows found", "没有可导入的数据行"))
     if args.dry_run:
         if args.json:
-            print(json.dumps({**summary, "dry_run": True}, ensure_ascii=False, indent=2))
+            safe_print(json.dumps({**summary, "dry_run": True}, ensure_ascii=False, indent=2))
         else:
-            print(
+            safe_print(
                 T(
                     f"dry-run: isolate {summary['isolate_rows']}, "
                     f"specimen {summary['specimen_rows']}, "
@@ -868,7 +869,7 @@ def run_import(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(T(f"submission failed: {exc}", f"提交失败：{exc}")) from exc
     if args.json:
-        print(
+        safe_print(
             json.dumps(
                 {**summary, "task_id": tid, "kind": "batch"},
                 ensure_ascii=False,
@@ -876,7 +877,7 @@ def run_import(args: argparse.Namespace) -> None:
             )
         )
         return
-    print(
+    safe_print(
         T(
             f"submitted batch record task {tid}: isolate {summary['isolate_rows']}, "
             f"specimen {summary['specimen_rows']}, library {summary['library_rows']}, "

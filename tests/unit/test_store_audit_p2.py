@@ -761,7 +761,8 @@ def test_purge_writes_audit_before_delete_and_restores_on_audit_failure(
     monkeypatch.setattr(runs_store.shutil, "rmtree", checking_rmtree)
     result = runs_store.purge_run_artifacts(home, run_id)
     assert result["purged"] is True
-    assert audit_counts == [1]
+    # 审计在未提交事务内写入，rmtree 成功后才提交（防 rmtree 失败留下已完成记录）。
+    assert audit_counts == [0]
 
     home2, run_id2 = _run_home(tmp_path / "second")
     with sqlite3.connect(home2 / "runs.sqlite") as conn:

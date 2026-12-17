@@ -542,6 +542,9 @@ HTTP 模式下 Harness 完全不需要 bacmap 的 conda/pixi 环境；它只访�
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",
+  "read_only": false,
+  "write_paths_available": true,
+  "local_confirmation_available": true,
   "plannable_task_types": ["analyze", "reanalyze", "curate", "mine", "write", "research"],
   "recommended_write_path": "bacmap_create_plan -> user confirms in bacmap CLI/Web -> bacmap_get_plan -> bacmap_task_status",
   "long_running": "explicit task handles (bacmap_task_status polling)",
@@ -610,7 +613,8 @@ HTTP 模式下 Harness 完全不需要 bacmap 的 conda/pixi 环境；它只访�
 
 1. **Web 链接**（默认）：`confirm_url` → 计划页面 → **Confirm and submit**。
 2. **本机对话框**（stdio）：让智能体调用 `bacmap_confirm_plan_locally`；zenity/kdialog
-   对话框会显示计划 ID/版本/哈希；点击即确认（`actor=local-dialog`）。
+   对话框会展示完整计划参数（脚本/草稿、路径、输入指纹）、理由与 ID/版本/哈希；仅创建该计划的
+   客户端可用，点击即确认（`actor=local-dialog`）。
 3. **预授权**（管理员，可选）：默认仅限已登记样本的 analyze 计划；也可通过
    `task_types` / `allow_directory_ingestion` / `allow_scripts` / `allow_drafts`
    显式放宽到自动迭代（`actor=policy:auto-confirm`）。
@@ -629,8 +633,9 @@ bacmap plan reject 9a3f2c1b7d4e4f60 --version 1 --reason "wrong sample"
 - 确认绑定 `(plan_id, version, plan_hash)`；修订会使旧版本失效；
 - 一次性：重复确认只会提交同一组确定性任务 ID 一次；
 - 模型无法确认；MCP elicitation 与客户端工具审批不被接受；
-- 计划按创建它的 MCP 客户端隔离：其他客户端调用 `bacmap_get_plan` / `bacmap_revise_plan`
-  会得到 `forbidden`。
+- 计划按创建它的 MCP 客户端隔离：其他客户端调用 `bacmap_get_plan` / `bacmap_revise_plan` /
+  `bacmap_confirm_plan_locally` 都会得到 `forbidden`；
+- 任务状态/结果/取消/回调监听/通知均限于本客户端直接提交或经自身计划提交的任务。
 
 ### 5.3 轮询
 

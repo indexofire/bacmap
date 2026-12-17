@@ -13,10 +13,15 @@ Included by default:
 - every SQLite database: `tasks`, `dbos`, `runs`, `gom`, `baseline`, `research`,
   `data/bacmap`, `data/knowledge` — via SQLite's backup API for a consistent snapshot;
 - `runs/*/run_manifest.json` (the on-disk evidence chain);
+- the research evidence tree: `research/` (session figures/reports/manuscripts/drafts, Claim
+  exports, hotspot reports, submission packages, advstats workspaces) and content-addressed DAG
+  `artifacts/`, so database references and SHA-256 hashes remain verifiable after restore;
+- `config/tool_selection.yaml` and legacy `config/db_selection.yaml` (effective selection overrides);
 - installed third-party console themes under `themes/`.
 
-`dbos.sqlite` contains workflow/step checkpoints; including it lets in-flight tasks resume after a
-restore. Results (`results/`) and `workspaces/` are not included unless `--with-results`.
+Every archived file is recorded in `backup_manifest.json` with its size and SHA-256. `dbos.sqlite`
+contains workflow/step checkpoints; including it lets in-flight tasks resume after a restore.
+Results (`results/`) and `workspaces/` are not included unless `--with-results`.
 
 A backup is only as good as its restore test. Restore into a scratch directory periodically:
 
@@ -34,6 +39,9 @@ bacmap restore --from ... --home /srv/bacmap --force   # target is non-empty
 
 - Refuses a non-empty target unless `--force`; existing files not in the archive are not deleted.
 - Rejects `..` and absolute entries (zip-slip).
+- Verifies every file listed in `backup_manifest.json` (existence, size, SHA-256) when the manifest
+  is present; a mismatch aborts. Research artifact paths inside restored SQLite rows are relocated
+  to the new home.
 - Runs `PRAGMA integrity_check` on every restored database; a failure aborts.
 - After restoring, run `bacmap doctor`; migrations apply automatically if the archive is older.
 

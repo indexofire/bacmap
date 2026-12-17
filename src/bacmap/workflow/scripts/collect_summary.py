@@ -51,6 +51,19 @@ def read_json(path, default=None):
             return default
     return default
 
+
+def _row_diagnostics(payload):
+    """First data row's failure fields preserved into summary consumers."""
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get("data")
+    row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    out = {}
+    for key in ("status", "stage", "error", "returncode"):
+        if row.get(key) not in (None, ""):
+            out[key] = row.get(key)
+    return out
+
 def parse_tsv(path, default=None):
     p = Path(path)
     if not p.exists() or p.stat().st_size == 0:
@@ -111,6 +124,9 @@ summary["steps"]["mlst"] = parse_mlst(mlst_text) if mlst_text != "N/A" else {
     "scheme": "",
     "alleles": {},
 }
+if mlst_text.startswith("{"):
+    for _key, _value in _row_diagnostics(read_json(snakemake.input.mlst, {})).items():
+        summary["steps"]["mlst"].setdefault(_key, _value)
 
 tgmlst_path = opt_input("tgmlst")
 if tgmlst_path:
@@ -118,6 +134,35 @@ if tgmlst_path:
     if tgmlst_text and tgmlst_text != "N/A":
         # v1.10.26：tgMLST 与 MLST 同为 gmlst-typing-v1 JSON。
         summary["steps"]["gmlst_tgmlst"] = parse_mlst(tgmlst_text)
+        for _key, _value in _row_diagnostics(read_json(tgmlst_path, {})).items():
+            summary["steps"]["gmlst_tgmlst"].setdefault(_key, _value)
+
+# Per-sample cgMLST typing profile (default target closure since v1.10.x audit).
+_cgmlst_path = opt_input("cgmlst")
+if _cgmlst_path:
+    from bacmap.core.utils import parse_cgmlst_profiles as _parse_cgmlst_profiles
+
+    _cgmlst_text = read_file(_cgmlst_path, "")
+    _cgmlst_raw = read_json(_cgmlst_path, {})
+    _cgmlst_profiles = _parse_cgmlst_profiles(_cgmlst_text) if _cgmlst_text else []
+    _cgmlst_step = {"status": "NO_SCHEME"}
+    if _cgmlst_profiles:
+        _profile = _cgmlst_profiles[0]
+        _cgmlst_step = {
+            "sample_id": _profile.sample_id,
+            "scheme": _profile.scheme,
+            "st": _profile.st_raw,
+            "alleles": {
+                locus: (allele if isinstance(allele, int) else str(allele))
+                for locus, allele in _profile.alleles.items()
+                if isinstance(allele, int)
+            },
+            "n_called": _profile.n_called,
+            "n_total": _profile.n_total,
+        }
+    for _key, _value in _row_diagnostics(_cgmlst_raw).items():
+        _cgmlst_step[_key] = _value
+    summary["steps"]["cgmlst"] = _cgmlst_step
 
 # SISTR 已移除；仅历史 workflow 配置可能仍传入 sistr 文件，保留读取兼容。
 sistr_path = opt_input("sistr")
@@ -154,11 +199,23 @@ from bacmap.core.analysis.gspec_typing import (  # noqa: E402
     virulence_marks as _virulence_marks,
 )
 
-gspec_tp = summarize_gspec_typing(read_json(snakemake.input.gspec_typing, {}))
+gspec_raw = read_json(snakemake.input.gspec_typing, {})
+gspec_tp = summarize_gspec_typing(gspec_raw)
+if isinstance(gspec_raw, dict) and isinstance(gspec_raw.get("databases"), dict):
+    for _db, _entry in gspec_tp["databases"].items():
+        _raw_db = gspec_raw["databases"].get(_db)
+        if isinstance(_raw_db, dict):
+            for _key in ("stage", "returncode", "reason"):
+                if _raw_db.get(_key) not in (None, ""):
+                    _entry.setdefault(_key, _raw_db[_key])
 summary["steps"]["gspec_typing"] = {
     "status": gspec_tp["status"],
     "databases": gspec_tp["databases"],
 }
+if isinstance(gspec_raw, dict):
+    for _key in ("stage", "error", "returncode", "reason"):
+        if gspec_raw.get(_key) not in (None, ""):
+            summary["steps"]["gspec_typing"][_key] = gspec_raw[_key]
 # 血清群（如 L. monocytogenes Doumith serogroup）并入 serotype 段，注明来源 scheme
 if gspec_tp["serogroup"]:
     summary["steps"]["serotype"]["serogroup"] = gspec_tp["serogroup"]
@@ -244,7 +301,8 @@ if _dec_applicable:
         summarize as summarize_dec_pathotype,
     )
 
-    dec_pt = summarize_dec_pathotype(read_json(pathotype_path, {}) if pathotype_path else {})
+    pathotype_raw = read_json(pathotype_path, {}) if pathotype_path else {}
+    dec_pt = summarize_dec_pathotype(pathotype_raw)
     # gside 标记名小写（"ipah"）；大小写不敏感匹配，且容忍 marker 非 dict/非 list 形态。
     _markers = species_id.get("detected_markers", [])
     _marker_genes = {
@@ -268,6 +326,17 @@ if _dec_applicable:
     if pathotype_path is None:
         summary["steps"]["dec"]["pathotype"] = "N/A"
         summary["steps"]["dec"]["pathotype_status"] = "not_applicable"
+    else:
+        _pt_status = (
+            str(pathotype_raw.get("status") or "")
+            if isinstance(pathotype_raw, dict)
+            else ""
+        )
+        summary["steps"]["dec"]["pathotype_status"] = _pt_status or "unknown"
+        if isinstance(pathotype_raw, dict):
+            for _key in ("stage", "error", "returncode", "db"):
+                if pathotype_raw.get(_key) not in (None, ""):
+                    summary["steps"]["dec"][f"pathotype_{_key}"] = pathotype_raw[_key]
 
     # 志贺菌血清型：gspec shi_sero（marker-set 库）判定。
     shigella_serotype = _shigella_gspec or {}
@@ -420,6 +489,20 @@ if "vpa_serotype" not in summary["steps"] and _sample_code == "VPA":
         "status": "unavailable",
         "reason": "gspec 尚无副溶血性弧菌血清型数据库",
     }
+
+# Cohort recombination (Gubbins) result when this run's group enabled it.
+_recomb_path = opt_input("recombination")
+if _recomb_path:
+    _recomb_raw = read_json(_recomb_path, {})
+    if isinstance(_recomb_raw, dict):
+        _recomb_step = {}
+        for _key in (
+            "tool", "version", "status", "stage", "error", "returncode",
+            "n_recombinations", "recombination_predictions", "final_tree", "reason",
+        ):
+            if _recomb_raw.get(_key) not in (None, ""):
+                _recomb_step[_key] = _recomb_raw[_key]
+        summary["steps"]["recombination"] = _recomb_step
 
 # v1.10.23 流式首屏：prelim 阶段无注释输入——getattr 容缺，标 pending。
 _annotation_path = getattr(snakemake.input, "annotation", "")

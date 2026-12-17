@@ -26,6 +26,13 @@ jobs:
         run: pixi run -e dev contracts
       - name: test (pytest)
         run: pixi run -e dev test
+      - name: test baseline (collected count must not regress)
+        run: |
+          collected=$(pixi run -e dev pytest --collect-only -q | awk -F': ' '/^tests\//{n+=$2} END{print n+0}')
+          baseline=$(grep -oP 'currently \K[0-9]+(?= passed)' AGENTS.md | head -1)
+          echo "collected=$collected baseline=$baseline"
+          test -n "$baseline"
+          test "$collected" -ge "$baseline"
 
   docs:
     runs-on: ubuntu-latest

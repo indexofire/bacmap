@@ -1,18 +1,20 @@
 # Tasks and gates
 
-A **task** is the only way bacmap changes state. The task engine executes five task types, records
+A **task** is the only way bacmap changes state. The task engine executes seven task types, records
 every step, applies gates and keeps an immutable evidence trail. Interfaces submit tasks; they never
 write stores directly.
 
-## 1. The five task types
+## 1. The seven task types
 
 | Type | Purpose | Input shape | Typical end state |
 |---|---|---|---|
 | `analyze` | run the fixed Snakemake pipeline for datasets | one of `samples`, `fasta_dir`, `fastq_dir` | `succeeded`, or `awaiting_approval` if the analysis-claims gate flags a text |
+| `reanalyze` | re-run selected stages on an immutable base run | `samples`, `steps`, optional `base_run_id` | `succeeded` (new run linked after success) |
 | `curate` | build a local epidemiological baseline candidate | optional `scope` | `awaiting_approval` (release gate + signature) |
 | `mine` | run a user/agent Python script in a network-less sandbox | `objective`, `script`, optional `input_paths` | `awaiting_approval` (mining gate + signature) |
 | `write` | gate a draft manuscript/report against the local knowledge base | `objective`, `draft` (`known_citations` deprecated/ignored) | `awaiting_approval` or `failed` on unknown citations |
-| `record` | metadata, lab result, knowledge import/approval | `kind` + fields | `succeeded` / `failed` |
+| `record` | metadata, lab result, knowledge import/approval, wet-lab batch | `kind` + fields | `succeeded` / `failed` |
+| `research` | Research Workbench session or external R `advstats` analysis (ADR-23) | `analysis: session|advstats` + typed fields | `succeeded` / `awaiting_approval` / `failed` |
 
 **Closed path**: `analyze` and `curate` run a fixed DAG/algorithm. **Open path**: `mine` and `write`
 carry code/text that a person must review; they are only accepted as plans confirmed by a human.

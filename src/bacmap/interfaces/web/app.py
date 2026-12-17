@@ -35,8 +35,7 @@ from bacmap.interfaces.web.auth import (
     clear_login_failures,
     issue_session,
     login_failure_key,
-    login_is_blocked,
-    record_login_failure,
+    login_try_begin,
     revoke_principal_session,
     safe_next,
     verify_csrf,
@@ -202,10 +201,10 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
         if origin and urlparse(origin).netloc != host:
             raise HTTPException(403, "cross-origin login rejected")
         key = login_failure_key(request, "cookie-token")
-        if login_is_blocked(key):
+        if not login_try_begin(key):
             raise HTTPException(429, "too many failed logins; try again later")
         if not consteq(token, cfg.token):
-            record_login_failure(key)
+            # 原子 try_begin 已把本次失败计入窗口；成功时 clear 再清零。
             return _TEMPLATES.TemplateResponse(
                 request,
                 "login.html",

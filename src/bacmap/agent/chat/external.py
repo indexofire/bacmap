@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -21,6 +22,9 @@ from bacmap.agent.chat.config import ExternalAgentConfig
 from bacmap.agent.chat.types import ChatBackend, ChatRunContext
 
 TOOL_RESULT_WIRE_LIMIT = 16_000
+_SAFE_RESOURCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+HISTORY_REPLAY_MESSAGES = 40
+HISTORY_REPLAY_CHARS = 4000
 
 
 def _unwrap_json_text(text: str) -> str:
@@ -88,6 +92,103 @@ _BACMAP_CARD_TOOLS = frozenset(
         "bacmap_task_notifications",
     }
 )
+
+
+class PlanCardRefPayload(BaseModel):
+    """最小参考校验：卡片正文必须由服务端 PlanRecord 重建，绝不信任外部文本。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    plan_id: str = Field(min_length=1, max_length=128)
+    version: int = Field(ge=1)
+    plan_hash: str = Field(min_length=1, max_length=128)
+
+    @field_validator("plan_id", "plan_hash")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _strict_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("version must be an integer")
+        return value
+
+
+class FigureRefPayload(BaseModel):
+    """Strict whitelist for figure_ref cards (untrusted backend output)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    figure_id: str = Field(min_length=1, max_length=128)
+    storage: Literal["run", "chat"] | None = None
+    run_id: str = Field(default="", max_length=128)
+    figure_kind: str = Field(default="figure", max_length=64)
+    analysis_run_id: str | None = Field(default=None, max_length=128)
+    lint_ok: bool | None = None
+    panels: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+
+    @field_validator("figure_id")
+    @classmethod
+    def _safe_figure_id(cls, value: str) -> str:
+        if not _SAFE_RESOURCE_ID.fullmatch(value):
+            raise ValueError("invalid figure_id")
+        return value
+
+    @field_validator("run_id")
+    @classmethod
+    def _safe_run_id(cls, value: str) -> str:
+        if value and not _SAFE_RESOURCE_ID.fullmatch(value):
+            raise ValueError("invalid run_id")
+        return value
+
+    @field_validator("figure_kind")
+    @classmethod
+    def _safe_kind(cls, value: str) -> str:
+        if value not in {"figure", "composite"}:
+            raise ValueError("invalid figure_kind")
+        return value
+
+
+def validate_plan_card_ref(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        data = PlanCardRefPayload.model_validate(dict(value))
+    except ValidationError:
+        return None
+    return {
+        "plan_id": data.plan_id,
+        "version": data.version,
+        "plan_hash": data.plan_hash,
+    }
+
+
+def validate_figure_ref(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        data = FigureRefPayload.model_validate(dict(value))
+    except ValidationError:
+        return None
+    try:
+        import json
+
+        if len(json.dumps(data.panels, ensure_ascii=False)) > TOOL_RESULT_WIRE_LIMIT:
+            return None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    storage = data.storage or ("run" if data.run_id else "chat")
+    payload: dict[str, Any] = {
+        "figure_id": data.figure_id,
+        "storage": storage,
+        "figure_kind": data.figure_kind,
+        "analysis_run_id": data.analysis_run_id,
+        "lint_ok": data.lint_ok,
+        "panels": data.panels,
+    }
+    if data.run_id:
+        payload["run_id"] = data.run_id
+    return payload
 
 
 class PlanCardPayload(BaseModel):
@@ -213,16 +314,43 @@ def extract_bacmap_cards(
     return []
 
 
-def format_prompt_with_context(ctx: ChatRunContext) -> str:
-    """页面上下文折叠为单行头部注入提示（提示层面，不构成权限依据）。"""
+def format_prompt_with_context(
+    ctx: ChatRunContext,
+    *,
+    include_history: bool = True,
+    max_history_messages: int = HISTORY_REPLAY_MESSAGES,
+) -> str:
+    """页面上下文与受限持久化历史折叠为头部提示（提示层面，不构成权限依据）。
+
+    外部 Harness 进程/HTTP 会话重建时由适配器传入 ``include_history=True``
+    回放最近文本历史；常驻进程复用的轮次传入 False 避免重复喂入。
+    """
+    parts: list[str] = []
+    if include_history and ctx.history:
+        lines: list[str] = []
+        for msg in ctx.history[-max(1, max_history_messages):]:
+            if msg.role not in ("user", "assistant"):
+                continue
+            content = msg.content.strip()
+            if not content:
+                continue
+            if len(content) > HISTORY_REPLAY_CHARS:
+                content = content[:HISTORY_REPLAY_CHARS] + "…"
+            lines.append(f"{msg.role}: {content}")
+        if lines:
+            parts.append(
+                "[对话历史（已持久化，仅供上下文延续）]\n"
+                + "\n".join(lines)
+                + "\n[/对话历史]"
+            )
     page = ctx.page_context
     if page and (page.entity_type or page.route):
         bits = page.entity_type or "page"
         if page.entity_id:
             bits = f"{bits} {page.entity_id}"
-        header = f"[bacmap context: {bits} ({page.route})]"
-        return f"{header}\n\n{ctx.message}"
-    return ctx.message
+        parts.append(f"[bacmap context: {bits} ({page.route})]")
+    parts.append(ctx.message)
+    return "\n\n".join(parts)
 
 
 def resolve_external_command(cfg: ExternalAgentConfig) -> list[str]:

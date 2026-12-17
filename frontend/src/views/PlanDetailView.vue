@@ -5,12 +5,13 @@ import CopyButton from '../components/CopyButton.vue'
 import Icon from '../components/Icon.vue'
 import PlanBadge from '../components/PlanBadge.vue'
 import { api } from '../api'
-import type { PlanRecord, TaskEvent } from '../types'
+import type { PlanRecord } from '../types'
 import { fmtTime, jsonText, shortId } from '../lib/format'
 import { planIntent } from '../lib/plans'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
+import { useEventFeed } from '../composables/useEventFeed'
 
 const route = useRoute()
 const toast = useToast()
@@ -20,7 +21,14 @@ const id = String(route.params.id)
 const version = route.query.version ? Number(route.query.version) : undefined
 
 const plan = ref<PlanRecord | null>(null)
-const events = ref<TaskEvent[]>([])
+const {
+  visibleEvents,
+  total: eventTotal,
+  hasMoreOlder,
+  loadOlder,
+  refresh: refreshEvents,
+} = useEventFeed({ planId: id, displayLimit: 200 })
+const eventError = ref('')
 const loading = ref(true)
 const error = ref('')
 const actionError = ref('')
@@ -194,9 +202,18 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    plan.value = await api.getPlan(id, version)
-    const eventData = await api.listEvents({ plan_id: id, limit: 100 })
-    events.value = eventData.events.slice().reverse()
+    const [planResult, eventResult] = await Promise.allSettled([
+      api.getPlan(id, version),
+      refreshEvents(),
+    ])
+    if (planResult.status === 'rejected') throw planResult.reason
+    plan.value = planResult.value
+    if (eventResult.status === 'fulfilled') {
+      eventError.value = ''
+    } else {
+      eventError.value =
+        eventResult.reason instanceof Error ? eventResult.reason.message : '加载计划事件失败'
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载计划失败'
   } finally {
@@ -452,10 +469,15 @@ onMounted(async () => {
           <section class="card">
             <div class="card__head">
               <h2 class="card__title">计划事件</h2>
-              <span class="card__hint">{{ events.length }} 条</span>
+              <span class="card__hint">{{ eventTotal }} 条</span>
             </div>
-            <div v-if="events.length" class="timeline">
-              <div v-for="event in events" :key="event.seq" class="timeline__item">
+            <p v-if="eventError" class="form-error" style="margin: 0 16px 12px">{{ eventError }}</p>
+            <p v-if="hasMoreOlder" class="card__hint" style="margin: 0 16px 8px">
+              仅显示最近 {{ visibleEvents.length }} 条（共 {{ eventTotal }} 条，按最新排序）
+              <button class="link-btn" type="button" @click="loadOlder">加载更早</button>
+            </p>
+            <div v-if="visibleEvents.length" class="timeline">
+              <div v-for="event in visibleEvents" :key="event.seq" class="timeline__item">
                 <span class="timeline__dot" aria-hidden="true" />
                 <div>
                   <div class="timeline__top">

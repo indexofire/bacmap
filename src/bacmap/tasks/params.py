@@ -41,6 +41,11 @@ class AnalyzeParams(BaseModel):
     samples: list[str] = Field(default_factory=list, description="已登记样本 ID")
     fasta_dir: str | None = Field(default=None, description="组装 FASTA 目录（绝对路径）")
     fastq_dir: str | None = Field(default=None, description="reads 目录（绝对路径）")
+    interpretation_text: str | None = Field(
+        default=None,
+        max_length=20_000,
+        description="可选的解读文本（供 analysis_claims 门与 NLI 反射校验）",
+    )
     species: str | None = Field(
         default=None, description="目录直入时的物种（码或名称；省略则 FASTA 逐株自动识别）"
     )
@@ -155,7 +160,7 @@ class MineParams(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_type: Literal["mine"] = "mine"
-    objective: str = Field(min_length=1, max_length=500)
+    objective: str = Field(default="", max_length=500)
     script: str = Field(
         min_length=1, max_length=20_000, description="Python 脚本全文（沙箱内执行）"
     )
@@ -181,7 +186,7 @@ class WriteParams(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_type: Literal["write"] = "write"
-    objective: str = Field(min_length=1, max_length=500)
+    objective: str = Field(default="", max_length=500)
     draft: str = Field(min_length=1, max_length=40_000, description="成稿全文")
     known_citations: list[str] = Field(
         default_factory=list,
@@ -304,6 +309,71 @@ PlannableTask = Annotated[
     AnalyzeParams | ReanalyzeParams | CurateParams | MineParams | WriteParams | ResearchParams,
     Field(discriminator="task_type"),
 ]
+
+# TaskEngine.submit 的单一类型注册表（record 由 records.parse_record 判别联合处理）。
+TASK_PARAM_MODELS: dict[TaskType, type[BaseModel]] = {
+    TaskType.ANALYZE: AnalyzeParams,
+    TaskType.REANALYZE: ReanalyzeParams,
+    TaskType.CURATE: CurateParams,
+    TaskType.MINE: MineParams,
+    TaskType.WRITE: WriteParams,
+    TaskType.RESEARCH: ResearchParams,
+}
+
+# 引擎/服务端注入字段：不进入任务参数模型校验（home/submitted_by 等由引擎覆盖）。
+ENGINE_INJECTED_KEYS = frozenset(
+    {
+        "home",
+        "submitted_by",
+        "task_id",
+        "resumed",
+        "callback_url",
+        "cores",
+        "owner_user_id",
+        "submitted_at",
+    }
+)
+
+
+def parse_engine_params(task_type: TaskType, raw: dict[str, Any]) -> dict[str, Any]:
+    """不可信 dict → 该任务类型的严格模型 → 规范化引擎参数字典。
+
+    未知字段/非法值在任务行创建前抛 ValueError；``owner_user_id``/``cores``
+    等引擎侧字段被剥离后按白名单重新注入，不能绕过模型校验或覆盖服务端身份。
+    """
+    from pydantic import ValidationError
+
+    model_cls = TASK_PARAM_MODELS.get(task_type)
+    if model_cls is None:
+        raise NotImplementedError(f"unsupported task type: {task_type}")
+    clean = {k: v for k, v in dict(raw).items() if k not in ENGINE_INJECTED_KEYS}
+    try:
+        validated = model_cls.model_validate(clean)
+    except ValidationError as exc:
+        detail = exc.errors()
+        if detail:
+            first = detail[0]
+            loc = ".".join(str(x) for x in first.get("loc", ()))
+            msg = f"invalid {task_type.value} params: {loc}: {first.get('msg', '')}"
+        else:
+            msg = f"invalid {task_type.value} params"
+        raise ValueError(msg) from exc
+    data = validated.model_dump(mode="json", exclude={"task_type"}, exclude_none=True)
+    if isinstance(validated, AnalyzeParams) and not validated.samples:
+        data.pop("samples", None)
+    if data.get("resource_profile") == "auto":
+        data.pop("resource_profile", None)
+    if isinstance(raw.get("owner_user_id"), str) and raw["owner_user_id"].strip():
+        data["owner_user_id"] = raw["owner_user_id"].strip()[:64]
+    if raw.get("cores") is not None:
+        try:
+            cores = int(raw["cores"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid cores: {raw['cores']!r}") from exc
+        if cores < 1:
+            raise ValueError(f"invalid cores: {raw['cores']!r}")
+        data["cores"] = cores
+    return data
 
 
 def task_type_of(

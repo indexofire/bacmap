@@ -13,19 +13,24 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from bacmap.research.hotspots import HotspotMatch, QuerySubject, load_subjects
+from bacmap.research.hotspots import (
+    HotspotMatch,
+    QuerySubject,
+    load_subjects,
+    period_key,
+)
 from bacmap.research.stats import associate_counts, benjamini_hochberg
 
 MAX_BACKGROUND = 50000
+UNKNOWN_PERIOD = "unknown"
 
 
 def _pct(count: int, total: int) -> float:
-    return round((count / total) * 100, 1) if total else 0.0
+    return round((count / total) * 100, 4) if total else 0.0
 
 
 def _distribution(values: list[str], total: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -37,23 +42,31 @@ def _distribution(values: list[str], total: int, limit: int = 20) -> list[dict[s
 
 
 def _period(subject: QuerySubject) -> str:
-    raw = str(
-        subject.metadata.get("collection_date")
-        or subject.metadata.get("isolation_date")
-        or subject.analysis_date
-        or ""
-    )
-    match = re.search(r"(\d{4})[-/.]?(\d{2})", raw)
-    if match:
-        return f"{match.group(1)}-{match.group(2)}"
-    year = re.search(r"(\d{4})", raw)
-    return year.group(1) if year else ""
+    """采集/分离日期的时间桶；缺失或不可解析时单独归入 unknown（不回退分析日期）。"""
+    for key in ("collection_date", "isolation_date"):
+        period = period_key(subject.metadata.get(key))
+        if period:
+            return period
+    return UNKNOWN_PERIOD
 
 
-def _risk_ratio(match_pct: float, background_pct: float) -> float | None:
-    if background_pct <= 0:
+def _lift(
+    in_matches: int,
+    match_total: int,
+    in_background: int,
+    background_total: int,
+) -> float | None:
+    """lift = P(gene|match) / P(gene|background)，用原始整数计数计算。"""
+    if (
+        in_matches <= 0
+        or match_total <= 0
+        or in_background <= 0
+        or background_total <= 0
+    ):
         return None
-    return round(match_pct / background_pct, 2)
+    return round(
+        (in_matches / match_total) / (in_background / background_total), 4
+    )
 
 
 def _gene_counts(subjects: list[QuerySubject]) -> Counter[str]:
@@ -105,8 +118,11 @@ def _enrichment(
                 "ci_high": stat.ci_high,
                 "p_value": stat.p_value,
                 "q_value": None,
-                "lift": _risk_ratio(
-                    _pct(in_matches, match_total), _pct(in_background, background_total)
+                "lift": _lift(
+                    in_matches,
+                    match_total,
+                    in_background,
+                    background_total,
                 ),
             }
         )
@@ -179,6 +195,7 @@ def summarize_hotspot(
     queryer_id: str | None = None,
     background: str = "all",
     min_matches: int = 2,
+    match_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a descriptive mining summary for a hotspot's current matches."""
     from bacmap.research.hotspots import HotspotStore
@@ -190,28 +207,53 @@ def summarize_hotspot(
 
     page_size = 500
     all_matches: list[HotspotMatch] = []
-    declared_total = 0
+    declared_total: int | None = None
     with HotspotStore(home) as store:
         store.get_hotspot(hotspot_id)
-        offset = 0
-        while True:
-            page, page_total = store.list_matches(
-                hotspot_id,
-                queryer_id=queryer_id,
-                include_dismissed=True,
-                limit=page_size,
-                offset=offset,
+        iter_fn = getattr(store, "iter_matches", None)
+        if callable(iter_fn):
+            list_fn = getattr(store, "list_matches", None)
+            if callable(list_fn):
+                _probe, declared_total = list_fn(
+                    hotspot_id,
+                    queryer_id=queryer_id,
+                    include_dismissed=True,
+                    limit=1,
+                )
+            all_matches = list(
+                iter_fn(
+                    hotspot_id,
+                    queryer_id=queryer_id,
+                    include_dismissed=True,
+                )
             )
-            declared_total = page_total
-            all_matches.extend(page)
-            offset += len(page)
-            if not page or offset >= page_total:
-                break
+        else:
+            offset = 0
+            declared_total = 0
+            while True:
+                page, page_total = store.list_matches(
+                    hotspot_id,
+                    queryer_id=queryer_id,
+                    include_dismissed=True,
+                    limit=page_size,
+                    offset=offset,
+                )
+                declared_total = page_total
+                all_matches.extend(page)
+                offset += len(page)
+                if not page or offset >= page_total:
+                    break
+    collected = len(all_matches)
+    if match_ids is not None:
+        wanted_ids = {str(item) for item in match_ids}
+        all_matches = [
+            match for match in all_matches if match.match_id in wanted_ids
+        ]
     matches = [match for match in all_matches if not match.dismissed_at]
     warnings: list[str] = []
-    if len(all_matches) < declared_total:
+    if declared_total is not None and collected < declared_total:
         warnings.append(
-            f"match list truncated to {len(all_matches)} of {declared_total} matches;"
+            f"match list truncated to {collected} of {declared_total} matches;"
             " background exclusion may be incomplete"
         )
     subject_ids = sorted({match.subject_id for match in matches})
@@ -248,6 +290,12 @@ def summarize_hotspot(
 
     match_total = len(match_subjects)
     background_total = len(background_subjects)
+    periods = [_period(subject) for subject in match_subjects]
+    gene_values = [
+        gene
+        for subject in match_subjects
+        for gene in dict.fromkeys(subject.amr_genes)
+    ]
     return {
         "hotspot_id": hotspot_id,
         "queryer_id": queryer_id or "",
@@ -258,10 +306,7 @@ def summarize_hotspot(
         "n_background": background_total,
         "missing_subjects": missing,
         "genes": {
-            "distribution": _distribution(
-                [gene for subject in match_subjects for gene in subject.amr_genes],
-                match_total,
-            ),
+            "distribution": _distribution(gene_values, match_total),
             "enrichment": enrichment,
         },
         "gene_pairs": _gene_pairs(match_subjects),
@@ -281,9 +326,10 @@ def summarize_hotspot(
             match_total,
         ),
         "temporal": sorted(
-            _distribution([_period(subject) for subject in match_subjects], match_total),
-            key=lambda item: item["name"],
+            _distribution(periods, match_total),
+            key=lambda item: (item["name"] == UNKNOWN_PERIOD, item["name"]),
         ),
+        "temporal_unknown": sum(period == UNKNOWN_PERIOD for period in periods),
         "warnings": warnings,
         "guard": (
             "Descriptive screening only. Enrichment q-values control ranking; they do not "

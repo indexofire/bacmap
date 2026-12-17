@@ -1,10 +1,14 @@
 # bacmap 端到端分析流程：物种由 gside 鉴定（species_identify），
 # 分型/血清型/SNP/cgMLST 等按病原注册表（core/pathogens.yaml）路由。
 
+import os
+
 import pandas as pd
 from pathlib import Path
 
+from bacmap.core.pathogen_registry import resolve_species
 from bacmap.core.tool_selection import load_selection
+from bacmap.workflow.config_validation import validate_workflow_config
 from bacmap.workflow.selection_path import resolve_tool_selection_path
 
 configfile: str(Path(workflow.basedir) / "config" / "config.yaml")
@@ -14,13 +18,34 @@ configfile: str(Path(workflow.basedir) / "config" / "config.yaml")
 # （占位 `{}`）；deploy() 拷贝模板时它会随之落到部署目录，之后重部署则保留部署副本。
 configfile: str(Path(workflow.basedir) / "config" / "config.local.yaml")
 
+# 配置类型/范围校验必须在任何规则使用配置值之前失败（config.local / --config
+# 覆盖同样是用户可编辑输入）。
+validate_workflow_config(config)
+
 PROJECT_ROOT = Path(config["project_root"]).resolve()
 WORKDIR = PROJECT_ROOT / config["workdir"]
+_CONFIG_DIR = Path(workflow.basedir) / "config"
+_CONFIG_TEMPLATE = _CONFIG_DIR / "config.yaml"
+_CONFIG_LOCAL = _CONFIG_DIR / "config.local.yaml"
 _SAMPLES_FILE = Path(config["samples_file"])
 if not _SAMPLES_FILE.is_absolute():
     _SAMPLES_FILE = Path(workflow.basedir) / _SAMPLES_FILE
 SAMPLES_DF = pd.read_csv(_SAMPLES_FILE, sep="\t").set_index("sample")
 SAMPLES = SAMPLES_DF.index.tolist()
+
+# 运行期物种路由以 samples.tsv 的声明物种为统一事实来源；UNK/未识别物种直接
+# fail-fast，而不是静默写出 NO_SCHEME 占位（要求登记时显式 --species）。
+_UNRESOLVED_SPECIES_SAMPLES = [
+    _sample
+    for _sample in SAMPLES
+    if resolve_species(str(SAMPLES_DF.loc[_sample, "species"] or "")) is None
+]
+if _UNRESOLVED_SPECIES_SAMPLES:
+    raise ValueError(
+        "samples.tsv 物种未识别/UNK: "
+        + ", ".join(_UNRESOLVED_SPECIES_SAMPLES)
+        + "；请以明确物种登记（如 bacmap task submit ... --species SAL）后再运行"
+    )
 
 
 def _tool_selection_path() -> Path:
@@ -52,14 +77,46 @@ def _thread_cap(default: int) -> int:
     return max(1, min(default, cap))
 
 
-def _mem_mb(name: str, default: int = 2048) -> int:
-    """Per-rule memory request (MB); the engine's --resources caps the sum."""
+def _effective_mem_budget_mb() -> int | None:
+    """Host-aware mem_mb budget injected via config or engine env (0/empty=uncapped)."""
+    raw = config.get("mem_budget_mb")
+    if raw in (None, "") or str(raw).strip() in {"0", ""}:
+        raw = os.environ.get("BACMAP_SNAKEMAKE_MEM_MB", "")
+    if str(raw).strip() in {"", "0"}:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+_MEM_BUDGET_MB = _effective_mem_budget_mb()
+
+
+def _mem_mb(name: str, default: int | None = None) -> int:
+    """Per-rule memory request (MB), clipped to the effective host budget.
+
+    Snakemake refuses to schedule a job whose ``mem_mb`` exceeds the global
+    ``--resources mem_mb=...`` pool (``Job needs mem_mb=...``).  The engine
+    injects the host-aware budget via ``BACMAP_SNAKEMAKE_MEM_MB`` (and/or
+    ``mem_budget_mb`` config); requests are therefore capped before rules are
+    instantiated.  Missing keys fall back to ``resources.default_mb``.
+    """
     resources = config.get("resources") or {}
+    if default is None:
+        try:
+            default = int(resources.get("default_mb", 2048))
+        except (TypeError, ValueError):
+            default = 2048
     try:
         value = int(resources.get(name, default))
     except (TypeError, ValueError):
         value = int(default)
-    return max(512, value)
+    request = max(512, value)
+    if _MEM_BUDGET_MB is not None:
+        request = max(1, min(request, _MEM_BUDGET_MB))
+    return request
 
 
 def _col(sample: str, col: str) -> str:
@@ -139,6 +196,13 @@ _EXTRA_TARGETS = []
 if _KRAKEN2_ACTIVE:
     _EXTRA_TARGETS += expand(
         str(WORKDIR) + "/{sample}/kraken2/kraken2_prefilter.json", sample=READS_SAMPLES
+    )
+# registry 声明 plan.recombination=true 的活跃 SNP 组（≥2 reads 样本）产出重组检测。
+_RECOMBINATION_ACTIVE_GROUPS = sorted(set(_RECOMB_GROUPS) & set(_GROUP_SAMPLES))
+if _RECOMBINATION_ACTIVE_GROUPS:
+    _EXTRA_TARGETS += expand(
+        str(WORKDIR) + "/snp/{group}/recombination.json",
+        group=_RECOMBINATION_ACTIVE_GROUPS,
     )
 
 rule all:

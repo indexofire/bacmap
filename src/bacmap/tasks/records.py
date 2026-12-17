@@ -286,7 +286,21 @@ _ADAPTER: TypeAdapter[RecordModel] = TypeAdapter(RecordTask)
 
 
 # 引擎注入的字段不属于记录载荷（提交入口校验时剔除，避免误报 extra_forbidden）。
-ENGINE_KEYS = frozenset({"home", "cores", "submitted_by", "task_id", "resumed"})
+# Record approval CAS constraints are also server-side metadata, not record fields.
+ENGINE_KEYS = frozenset(
+    {
+        "home",
+        "cores",
+        "submitted_by",
+        "task_id",
+        "resumed",
+        "expected_base_version",
+        "expected_target_type",
+        "expected_target_id",
+        "expected_target_exists",
+        "expected_owner_user_id",
+    }
+)
 
 
 def parse_record(params: dict[str, Any]) -> RecordModel:

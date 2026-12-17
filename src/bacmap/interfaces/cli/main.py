@@ -36,6 +36,7 @@ from bacmap.config import BACMAP_HOME
 from bacmap.core.tool_selection import SelectionError
 from bacmap.interfaces.cli import selection as selection_cli
 from bacmap.interfaces.cli.parsers import add_subcommands
+from bacmap.interfaces.cli.terminal import safe_print, sanitize_terminal_text
 from bacmap.interfaces.i18n import T
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -43,7 +44,7 @@ _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 def _warn_if_exposed(host: str) -> None:
     if host not in _LOCAL_HOSTS:
-        print(
+        safe_print(
             T(
                 f"[bacmap] warning: bound to non-loopback address {host!r} "
                 "(ADR-16 defaults to loopback; verify network boundary and auth "
@@ -62,7 +63,7 @@ def _engine(home: str) -> Any:
 
 
 def _emit_json(data: Any) -> None:
-    print(_json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print(_json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
 def _console() -> Any:
@@ -72,14 +73,14 @@ def _console() -> Any:
 
 
 def _safe(value: Any) -> str:
-    """把不可信文本转义为 Rich 安全的字面量。
+    """把不可信文本转义为 Rich 安全的字面量并中和控制字符。
 
     样本摘要（物种/血清型/基因名/门消息）来自文件，可能含 ``[..]`` 之类的
-    Rich 标记；直接进表格会改版式（CLI 层的注入面），故统一转义。
+    Rich 标记或终端控制序列；直接进表格会改版式（CLI 层的注入面），故统一转义。
     """
-    from rich.markup import escape
+    from bacmap.interfaces.cli.terminal import escape_rich
 
-    return escape(str(value))
+    return escape_rich(value)
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +227,7 @@ def _terminate_pid(pid: int, timeout: float) -> bool:
         time.sleep(0.1)
     if not _pid_alive(pid):
         return True
-    print(
+    safe_print(
         T(
             f"process {pid} did not exit within {timeout:g}s; sending SIGKILL",
             f"进程 {pid} 在 {timeout:g}s 内未退出，发送 SIGKILL",
@@ -254,22 +255,27 @@ def _stop_web_daemon(home: Path, *, timeout: float = 10.0) -> int:
     elif pid_path.exists():
         with contextlib.suppress(OSError):
             pid_path.unlink(missing_ok=True)
-        print(T(f"stale pidfile removed: {pid_path}", f"已清理陈旧 PID 文件：{pid_path}"))
+        safe_print(T(f"stale pidfile removed: {pid_path}", f"已清理陈旧 PID 文件：{pid_path}"))
     if not targets:
         targets = _web_daemon_pids(home)
     if not targets:
-        print(T("bacmap web is not running (no pidfile)", "bacmap web 未运行（无 PID 文件）"))
+        safe_print(T("bacmap web is not running (no pidfile)", "bacmap web 未运行（无 PID 文件）"))
         return 0
     ok = True
     for target in targets:
         if not _terminate_pid(target, timeout):
             ok = False
-            print(T(f"failed to stop process {target}", f"无法停止进程 {target}"))
+            safe_print(T(f"failed to stop process {target}", f"无法停止进程 {target}"))
     with contextlib.suppress(OSError):
         pid_path.unlink(missing_ok=True)
     if ok:
         for target in targets:
-            print(T(f"bacmap web stopped (pid {target})", f"bacmap web 已停止（pid {target}）"))
+            safe_print(
+                T(
+                    f"bacmap web stopped (pid {target})",
+                    f"bacmap web 已停止（pid {target}）",
+                )
+            )
     return 0 if ok else 1
 
 
@@ -357,7 +363,7 @@ def _daemonize(log_path: Path, pid_path: Path) -> int:
             )
         )
         for line in _tail_lines(log_path, 15):
-            sys.stderr.write(f"  {line}\n")
+            sys.stderr.write(f"  {sanitize_terminal_text(line)}\n")
         sys.stderr.flush()
         os._exit(1)
     os.close(read_fd)
@@ -446,7 +452,7 @@ def _run_web(args: argparse.Namespace) -> None:
                     "请停止监听该端口的进程或换用其它 --port",
                 )
             )
-        print(
+        safe_print(
             f"bacmap start web -D → http://{args.host}:{args.port}/"
             f"  ·  pidfile: {pid_path}  ·  log: {log_path}"
         )
@@ -501,8 +507,8 @@ def _run_web(args: argparse.Namespace) -> None:
     from bacmap.config import debug_mode, debug_warning
 
     if debug_mode():
-        print(debug_warning("bacmap start web"), file=sys.stderr)
-    print(f"bacmap start web → http://{args.host}:{args.port}/  ·  {hint}")
+        safe_print(debug_warning("bacmap start web"), file=sys.stderr)
+    safe_print(f"bacmap start web → http://{args.host}:{args.port}/  ·  {hint}")
     app = create_app(engine, auth_token=token or None, host=args.host)
     uvicorn.run(app, host=args.host, port=args.port)
 
@@ -533,39 +539,48 @@ def _run_overview(args: argparse.Namespace) -> None:
         return
     c = _console()
     c.print(T("[bold]bacmap system overview[/bold]", "[bold]bacmap 系统概览[/bold]"))
-    c.print(f"  BACMAP_HOME : {data['paths']['BACMAP_HOME']}")
+    c.print(f"  BACMAP_HOME : {_safe(data['paths']['BACMAP_HOME'])}")
     c.print(
         T(
-            f"  data policy : cloud ≤ {data['cloud_max_data_class']} (ADR-16)",
-            f"  数据策略     : cloud ≤ {data['cloud_max_data_class']}（ADR-16）",
-        )
-    )
-    c.print(T(f"  sandbox     : {data['sandbox']}", f"  沙箱后端     : {data['sandbox']}"))
-    c.print(
-        T(
-            f"  tool selection: {data['paths'].get('tool_selection', '-')}",
-            f"  工具选择     : {data['paths'].get('tool_selection', '-')}",
+            f"  data policy : cloud ≤ {_safe(data['cloud_max_data_class'])} (ADR-16)",
+            f"  数据策略     : cloud ≤ {_safe(data['cloud_max_data_class'])}（ADR-16）",
         )
     )
     c.print(
         T(
-            f"  components  : {', '.join(f'{k} {v}' for k, v in data['versions'].items())}",
-            f"  组件版本     : {', '.join(f'{k} {v}' for k, v in data['versions'].items())}",
+            f"  sandbox     : {_safe(data['sandbox'])}",
+            f"  沙箱后端     : {_safe(data['sandbox'])}",
+        )
+    )
+    c.print(
+        T(
+            f"  tool selection: {_safe(data['paths'].get('tool_selection', '-'))}",
+            f"  工具选择     : {_safe(data['paths'].get('tool_selection', '-'))}",
+        )
+    )
+    c.print(
+        T(
+            f"  components  : "
+            f"{_safe(', '.join(f'{k} {v}' for k, v in data['versions'].items()))}",
+            f"  组件版本     : "
+            f"{_safe(', '.join(f'{k} {v}' for k, v in data['versions'].items()))}",
         )
     )
     if data["task_counts"]:
         c.print(
             T(
-                f"  tasks       : {data['task_counts']}",
-                f"  任务分布     : {data['task_counts']}",
+                f"  tasks       : {_safe(data['task_counts'])}",
+                f"  任务分布     : {_safe(data['task_counts'])}",
             )
         )
     for ep in data["endpoints"]:
         flag = T(" (disabled)", "（禁用）") if not ep["enabled"] else ""
         c.print(
             T(
-                f"  LLM endpoint: {ep['name']} [{ep['location']}] {ep['model']}{flag}",
-                f"  LLM 端点     : {ep['name']} [{ep['location']}] {ep['model']}{flag}",
+                f"  LLM endpoint: {_safe(ep['name'])} [{_safe(ep['location'])}] "
+                f"{_safe(ep['model'])}{flag}",
+                f"  LLM 端点     : {_safe(ep['name'])} [{_safe(ep['location'])}] "
+                f"{_safe(ep['model'])}{flag}",
             )
         )
 
@@ -589,12 +604,12 @@ def _run_task_ls(args: argparse.Namespace) -> None:
         table.add_column(col)
     for t in tasks:
         table.add_row(
-            t["task_id"][:12],
-            t["task_type"],
-            t["state"],
+            _safe(str(t["task_id"])[:12]),
+            _safe(t["task_type"]),
+            _safe(t["state"]),
             _safe(t.get("current_step") or ""),
             _safe(t.get("submitted_by") or ""),
-            t.get("updated_at") or "",
+            _safe(t.get("updated_at") or ""),
         )
     c.print(table)
 
@@ -628,7 +643,10 @@ def _run_task_show(args: argparse.Namespace) -> None:
         _emit_json(st.model_dump())
         return
     c = _console()
-    c.print(f"[bold]{st.task_id}[/bold]  state={st.state.value}  step={st.current_step or '-'}")
+    c.print(
+        f"[bold]{_safe(st.task_id)}[/bold]  state={_safe(st.state.value)}  "
+        f"step={_safe(st.current_step or '-')}"
+    )
     if st.message:
         c.print(f"  message: {_safe(st.message)}")
 
@@ -641,6 +659,45 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
             T(
                 "task submit accepts analyze|reanalyze|curate (mine/write go through plans)",
                 "task submit 仅支持 analyze|reanalyze|curate（mine/write 属开放路径）",
+            )
+        )
+    if args.type != "analyze" and (args.annotation is not None or args.species):
+        raise SystemExit(
+            T(
+                "--annotation/--species only apply to --type analyze",
+                "--annotation/--species 仅适用于 --type analyze",
+            )
+        )
+    if args.type != "analyze" and args.panel_databases:
+        raise SystemExit(
+            T(
+                "--panel-databases only applies to --type analyze",
+                "--panel-databases 仅适用于 --type analyze",
+            )
+        )
+    if args.type != "reanalyze" and (args.steps or args.base_run):
+        raise SystemExit(
+            T(
+                "--steps/--base-run only apply to --type reanalyze",
+                "--steps/--base-run 仅适用于 --type reanalyze",
+            )
+        )
+    if args.type == "curate" and args.resource_profile:
+        raise SystemExit(
+            T(
+                "--resource-profile only applies to --type analyze/reanalyze",
+                "--resource-profile 仅适用于 --type analyze/reanalyze",
+            )
+        )
+    if (
+        args.type == "analyze"
+        and args.species
+        and not (args.fasta_dir or args.fastq_dir)
+    ):
+        raise SystemExit(
+            T(
+                "--species requires --fasta-dir/--fastq-dir",
+                "--species 需要配合 --fasta-dir/--fastq-dir",
             )
         )
     params: dict[str, Any] = {}
@@ -656,7 +713,16 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         # 登记属写操作（samples.tsv）：交由任务引擎首步 _step_register_inputs 执行
         # （v1.5：写只经任务，ADR-07），CLI 只做只读的存在性预检。
         key = "fasta_dir" if args.fasta_dir else "fastq_dir"
-        directory = Path(args.fasta_dir or args.fastq_dir).expanduser().resolve()
+        raw_dir = args.fasta_dir or args.fastq_dir
+        raw_path = Path(str(raw_dir)).expanduser()
+        if not raw_path.is_absolute():
+            raise SystemExit(
+                T(
+                    f"Directory must be an absolute path: {raw_dir}",
+                    f"目录必须是绝对路径：{raw_dir}",
+                )
+            )
+        directory = raw_path.resolve()
         if not directory.is_dir():
             raise SystemExit(
                 T(f"Directory not found: {directory}", f"目录不存在：{directory}")
@@ -707,6 +773,9 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
             raise SystemExit(T("scope must be a JSON object", "scope 必须是 JSON 对象"))
         params["scope"] = scope
     try:
+        from bacmap.interfaces.cli.submission import validate_task_params
+
+        validate_task_params(str(args.type), params)
         tid = _engine(args.home).submit(TaskType(args.type), params, args.by)
     except (ValueError, NotImplementedError) as exc:
         raise SystemExit(T(f"Submission failed: {exc}", f"提交失败：{exc}")) from exc
@@ -715,32 +784,67 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
     else:
         _console().print(
             T(
-                f"Submitted task [bold]{tid}[/bold] ({args.type}); "
-                f"poll with `bacmap task show {tid}`",
-                f"已提交任务 [bold]{tid}[/bold]（{args.type}）；用 `bacmap task show {tid}` 轮询",
+                f"Submitted task [bold]{_safe(tid)}[/bold] ({_safe(args.type)}); "
+                f"poll with `bacmap task show {_safe(tid)}`",
+                f"已提交任务 [bold]{_safe(tid)}[/bold]（{_safe(args.type)}）；"
+                f"用 `bacmap task show {_safe(tid)}` 轮询",
             )
         )
 
 
 def _run_task_approve(args: argparse.Namespace) -> None:
+    from bacmap.interfaces.cli.approval import (
+        approval_summary_lines,
+        load_task_snapshot,
+        make_approval_signature,
+        task_object_hash,
+    )
+    from bacmap.interfaces.cli.terminal import safe_console_print
     from bacmap.tasks.spec import Approval
 
-    approval = Approval(
-        approver=args.approver,
-        decision=args.decision,
-        signature=args.signature,
-        comment=args.comment,
-        at=datetime.now(UTC),
-    )
     try:
         engine = _engine(args.home)
-        engine.approve(_resolve_task_id(engine, args.task_id), approval)
+        task_id = _resolve_task_id(engine, args.task_id)
+        snapshot = load_task_snapshot(engine, str(task_id))
+        object_hash = task_object_hash(snapshot)
+        at = datetime.now(UTC)
+        signature = make_approval_signature(
+            task_id=str(task_id),
+            object_hash=object_hash,
+            approver=args.approver,
+            timestamp=at,
+            note=str(getattr(args, "signature", "") or ""),
+        )
+        console = _console()
+        for line in approval_summary_lines(snapshot, signature=signature):
+            safe_console_print(console, line)
+        if not bool(getattr(args, "yes", False)) and sys.stdin.isatty():
+            from rich.prompt import Confirm
+
+            if not Confirm.ask(
+                T(
+                    f"Approve task {task_id} with the above object hash?",
+                    f"确认签批任务 {task_id}（对象哈希见上）？",
+                ),
+                default=False,
+            ):
+                raise SystemExit(T("Cancelled", "已取消"))
+        approval = Approval(
+            approver=args.approver,
+            decision=args.decision,
+            signature=signature,
+            comment=args.comment,
+            at=at,
+        )
+        engine.approve(task_id, approval)
     except (KeyError, ValueError) as exc:
         raise SystemExit(T(f"Approval failed: {exc}", f"审批失败：{exc}")) from exc
-    if args.decision == "approve":
-        _console().print(T(f"Task {args.task_id} approved", f"任务 {args.task_id} 已通过"))
-    else:
-        _console().print(T(f"Task {args.task_id} rejected", f"任务 {args.task_id} 已拒绝"))
+    safe_console_print(
+        _console(),
+        T(f"Task {args.task_id} approved", f"任务 {args.task_id} 已通过")
+        if args.decision == "approve"
+        else T(f"Task {args.task_id} rejected", f"任务 {args.task_id} 已拒绝"),
+    )
 
 
 def _run_task_cancel(args: argparse.Namespace) -> None:
@@ -753,7 +857,12 @@ def _run_task_cancel(args: argparse.Namespace) -> None:
         ) from exc
     except ValueError as exc:
         raise SystemExit(T(f"Cancel failed: {exc}", f"取消失败：{exc}")) from exc
-    _console().print(T(f"Task {args.task_id} cancelled", f"任务 {args.task_id} 已取消"))
+    _console().print(
+        T(
+            f"Task {_safe(args.task_id)} cancelled",
+            f"任务 {_safe(args.task_id)} 已取消",
+        )
+    )
 
 
 def _run_task_pause(args: argparse.Namespace) -> None:
@@ -768,8 +877,10 @@ def _run_task_pause(args: argparse.Namespace) -> None:
         raise SystemExit(T(f"Pause failed: {exc}", f"暂停失败：{exc}")) from exc
     _console().print(
         T(
-            f"Task {args.task_id} paused (resume: bacmap task resume {args.task_id})",
-            f"任务 {args.task_id} 已暂停（恢复：bacmap task resume {args.task_id}）",
+            f"Task {_safe(args.task_id)} paused "
+            f"(resume: bacmap task resume {_safe(args.task_id)})",
+            f"任务 {_safe(args.task_id)} 已暂停"
+            f"（恢复：bacmap task resume {_safe(args.task_id)}）",
         )
     )
 
@@ -786,8 +897,10 @@ def _run_task_resume(args: argparse.Namespace) -> None:
         raise SystemExit(T(f"Resume failed: {exc}", f"恢复失败：{exc}")) from exc
     _console().print(
         T(
-            f"Task {args.task_id} resumed (continues in this process; same run dir)",
-            f"任务 {args.task_id} 已恢复（在本进程内继续执行；同一 run 目录续跑）",
+            f"Task {_safe(args.task_id)} resumed "
+            "(continues in this process; same run dir)",
+            f"任务 {_safe(args.task_id)} 已恢复"
+            "（在本进程内继续执行；同一 run 目录续跑）",
         )
     )
 
@@ -825,8 +938,8 @@ def _run_sample_ls(args: argparse.Namespace) -> None:
         table.add_column(col)
     for r in rows:
         table.add_row(
-            r["sample_id"], _safe(r["verdict"]), str(r["st"]), _safe(r["serovar"]),
-            str(r["n_card"]), str(r["n_vfdb"]), str(r["n_plasmid"]),
+            _safe(r["sample_id"]), _safe(r["verdict"]), _safe(r["st"]), _safe(r["serovar"]),
+            _safe(r["n_card"]), _safe(r["n_vfdb"]), _safe(r["n_plasmid"]),
         )
     c.print(table)
 
@@ -846,9 +959,9 @@ def _run_sample_show(args: argparse.Namespace) -> None:
     c = _console()
     c.print(
         T(
-            f"[bold]{row['sample_id']}[/bold]  species={_safe(row['verdict'])}  "
+            f"[bold]{_safe(row['sample_id'])}[/bold]  species={_safe(row['verdict'])}  "
             f"ST={_safe(row['st'])}  serovar={_safe(row['serovar'])}",
-            f"[bold]{row['sample_id']}[/bold]  物种={_safe(row['verdict'])}  "
+            f"[bold]{_safe(row['sample_id'])}[/bold]  物种={_safe(row['verdict'])}  "
             f"ST={_safe(row['st'])}  血清型={_safe(row['serovar'])}",
         )
     )
@@ -887,7 +1000,9 @@ def _run_search(args: argparse.Namespace) -> None:
     for col in ("sample_id", "species", "ST", "serovar"):
         table.add_column(col)
     for r in hits:
-        table.add_row(r["sample_id"], _safe(r["verdict"]), str(r["st"]), _safe(r["serovar"]))
+        table.add_row(
+            _safe(r["sample_id"]), _safe(r["verdict"]), _safe(r["st"]), _safe(r["serovar"])
+        )
     c.print(table)
 
 
@@ -1235,7 +1350,19 @@ def build_parser() -> argparse.ArgumentParser:
     t_appr.add_argument("task_id")
     t_appr.add_argument("--approver", required=True)
     t_appr.add_argument("--decision", choices=["approve", "reject"], required=True)
-    t_appr.add_argument("--signature", required=True)
+    t_appr.add_argument(
+        "--signature",
+        default="",
+        help=T(
+            "optional signer note (stored alongside the generated object-bound signature)",
+            "可选签名备注（与自动生成的对象绑定签名一并保存）",
+        ),
+    )
+    t_appr.add_argument(
+        "--yes",
+        action="store_true",
+        help=T("skip interactive confirmation on a TTY", "在交互终端跳过二次确认"),
+    )
     t_appr.add_argument("--comment", default=None)
     _add_home(t_appr)
     t_appr.set_defaults(func=_run_task_approve)

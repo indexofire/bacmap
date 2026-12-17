@@ -1,9 +1,9 @@
 # bacmap Tool Reference
 
 
-The tool registry in `bacmap.tools.registry` is the single catalog of what bacmap can do. Each entry is a `ToolSpec` with a name, version, description, effect, and trust layer. One source of truth feeds the MCP server and the interfaces that call tool handlers. This page documents all 26 registered tools; all currently sit at version 0.1.0.
+The tool registry in `bacmap.tools.registry` is the single catalog of what bacmap can do. Each entry is a `ToolSpec` with a name, version, description, effect, and trust layer. One source of truth feeds the MCP server and the interfaces that call tool handlers. This page documents all 26 registered tools; all currently sit at version 0.2.0; each declares a strict pydantic `input_model` whose JSON Schema feeds MCP/chat and a typed handler returning a `ToolResult` envelope.
 
-Every tool carries an effect label. `read` tools query stored results. `compute` tools run analysis or wrap external binaries without writing persistent state. `write` tools change the GOM or the database, and they are never registered into MCP directly. The MCP server exposes the 16 read/compute tools plus the task tools `bacmap_submit_task`, `bacmap_task_status`, `bacmap_task_result` and `bacmap_task_cancel` (v1.5.2), the read-only database preflight `bacmap_database_status` (v1.10.38), the plan tools `bacmap_create_plan`, `bacmap_revise_plan` and `bacmap_get_plan`, `bacmap_record_data` (local-trusted only, v1.8.4) and `bacmap_confirm_plan_locally` (stdio dialog, v1.9.0). Tasks reach the engine only through task submission or a plan confirmed in the bacmap CLI/Web; there is no model-confirm tool. In read-only mode (`bacmap start mcp --read-only`), even the task tools stay unregistered. From v1.5 each MCP instance is also filtered by its **profile** (ADR-12/16): the default `cloud` profile only exposes read/compute tools whose output data class is at or below `cloud_max_data_class` (D1 by default, so only `bio_list_reference_genomes`, `bio_diagnose` and `bio_describe_schema`; the plan/task/capability tools are added separately), while `local-trusted` (an explicit administrator opt-in) exposes all 16 read/compute tools. See [Agents & plans](../guide/agent-plans.md).
+Every tool carries an effect label. `read` tools query stored results. `compute` tools run analysis or wrap external binaries without writing persistent state. `write` tools change the GOM or the database, and they are never registered into MCP directly. The MCP server exposes the 16 read/compute tools plus the task tools `bacmap_submit_task`, `bacmap_task_status`, `bacmap_task_result` and `bacmap_task_cancel` (v1.5.2), the read-only database preflight `bacmap_database_status` (v1.10.38), the plan tools `bacmap_create_plan`, `bacmap_revise_plan` and `bacmap_get_plan`, `bacmap_record_data` (local-trusted only, v1.8.4) and `bacmap_confirm_plan_locally` (stdio dialog only, v1.9.0). Tasks reach the engine only through task submission or a plan confirmed in the bacmap CLI/Web; there is no model-confirm tool. In read-only mode (`bacmap start mcp --read-only`), even the task tools stay unregistered. From v1.5 each MCP instance is also filtered by its **profile** (ADR-12/16): the default `cloud` profile only exposes read/compute tools whose output data class is at or below `cloud_max_data_class` (D1 by default, so only `bio_list_reference_genomes`, `bio_describe_schema` and `bio_tool_selection_options`; the plan/task/capability tools are added separately; `bio_diagnose` is D2/log-derived and therefore hidden under D1), while `local-trusted` (an explicit administrator opt-in) exposes all 16 read/compute tools. See [Agents & plans](../guide/agent-plans.md).
 
 Trust layers mark how much autonomy the calling layer has: L1 is the fixed pipeline, invoke only, no rewriting; L2 is controlled exploration in a sandbox with human review; L3 is free conversation behind gates. The 26 tools split into 11 read, 5 compute, and 10 write. The ten write tools are `bio_analyze_pathogen`, `bio_generate_report`, `bio_align`, `bio_samtools`, `bio_variant`, `bio_seq_ops`, `bio_fastq_qc`, `bio_seq_convert`, `bio_blast`, and `bio_verify_result`. Wet-lab metadata/lab-result writes go through the Web/CLI record paths and task layer; the retired `bio_add_metadata`/`bio_add_lab_result` registry entries are not exposed. The align/samtools/variant trio writes to a caller-chosen output path and passes raw `extra_args` to the aligner/samtools/bcftools command line; `bio_seq_ops`/`bio_fastq_qc`/`bio_seq_convert`/`bio_blast` accept an output/report path; and `bio_verify_result` writes NLI reflection events into GOM when given interpretation text. All are therefore effect=`write` and are not exposed over MCP or to the built-in chat agent.
 
@@ -64,7 +64,7 @@ exception type only; full details stay in logs.
 
 ### bio_align
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Align sequencing reads to a reference genome. Wraps BWA-MEM (short-read DNA), minimap2 (long-read, RNA-seq), or STAR (RNA-seq splice-aware). Requires the relevant tool installed. Indexes the reference on first use. Produces a sorted, indexed BAM by default. Use bio_samtools for downstream SAM/BAM manipulation.
 
@@ -80,7 +80,7 @@ Align sequencing reads to a reference genome. Wraps BWA-MEM (short-read DNA), mi
 
 ### bio_analyze_pathogen
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L1`
 
 Run the full pathogen analysis pipeline (QC, assembly, species identification via gside, MLST/cgMLST via gmlst, screening/serotyping via gspec, AMR/virulence/plasmid, report). Species routing is automatic and follows the pathogen registry. Returns a summary of results. For pipeline guidance and troubleshooting, read the MCP prompt bacmap_role_analyst.
 
@@ -91,7 +91,7 @@ Run the full pathogen analysis pipeline (QC, assembly, species identification vi
 
 ### bio_blast
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Run a local BLAST search against a user-provided subject FASTA file (makeblastdb+blastn/blastp; requires the blast+ CLI installed). Remote mode is disabled: sequence data (D3) must not leave the local network (ADR-16); `mode=remote` returns an error. Use this for sequence identification and homology discovery.
 
@@ -108,7 +108,7 @@ Run a local BLAST search against a user-provided subject FASTA file (makeblastdb
 
 ### bio_cgmlst
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `compute` | Trust layer: `L1`
 
 Trace a single sample's cgMLST allele profile against the local reference library (EnteroBase HierCC convention, Hamming allele distance, missing-on-either excluded). Returns the top-N nearest references, the per-species verdict (outbreak/related/unrelated/undetermined), the thresholds applied, and any caveats (e.g. S. sonnei HC5/HC10 unreliable, V. parahaemolyticus UNVERIFIED). Use this for high-resolution source attribution when the user asks whether two isolates are part of the same outbreak cluster, or to find the nearest reference strain for a sample. Requires cgMLST typing to have been run and ingested (bio_analyze_pathogen covers this); call bio_analyze_pathogen first if no profile exists. For cgMLST threshold interpretation, read the MCP prompt bacmap_role_analyst.
 
@@ -118,7 +118,7 @@ Trace a single sample's cgMLST allele profile against the local reference librar
 
 ### bio_compare_runs
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `compute` | Trust layer: `L1`
 
 Compare two analysis runs of the same sample against each other (ADR-18). It diffs the run records field by field — resolved parameters, reference databases, tool versions, environment lock, input-file hashes, and workflow commit — and also diffs the per-run result summaries, then attributes differences to a category (parameters / databases / tools / inputs / workflow). Returns a verdict: `IDENTICAL` (provenance and results both match), `DIFF_ATTRIBUTED` (provenance differs, differences attributed), or `NOT_REPRODUCIBLE` (provenance identical but results differ — alerts an unreproducible run). Use this to answer "why did the same sample give a different result", or to confirm reproducibility.
 
@@ -130,7 +130,7 @@ Compare two analysis runs of the same sample against each other (ADR-18). It dif
 
 ### bio_describe_schema
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 Describe the local GOM SQLite schema (tables and columns) and the results directory layout. It returns structure only, never row data, so it is classified `D0` and is available in every MCP profile, including the default cloud profile at `D1`. Use it before writing read-only SQL for a `mine` script, or when an agent needs to know which columns exist.
 
@@ -140,18 +140,18 @@ None.
 
 ### bio_diagnose
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
-Diagnose pipeline failures by parsing Snakemake logs. Returns error type, root cause, affected rule, and suggested recovery commands. Use this when analysis fails or the user reports pipeline errors. Handles OOM, lock conflicts, missing tools, missing databases, missing input files, disk full, and Snakemake version issues.
+Diagnose pipeline failures by parsing controlled Snakemake logs or explicit stderr text. Returns error type, root cause, affected rule, and suggested recovery commands. Use this when analysis fails or the user reports pipeline errors. Handles OOM, lock conflicts, missing tools, missing databases, missing input files, disk full, and Snakemake version issues. Output is classified D2 (may derive from logs); explicit log paths are confined to the configured Snakemake log directory, host paths are redacted, and the tool is not exposed under the default cloud profile.
 
 **Parameters**
 
-- `log_path`: `string`. Path to Snakemake log file. If omitted, reads the latest log automatically.
-- `stderr_text`: `string`. Raw stderr text to diagnose (alternative to log_path).
+- `log_path`: `string`. Path to a Snakemake log file inside the configured workflow log directory. If omitted, reads the latest log automatically.
+- `stderr_text`: `string`. Raw stderr text to diagnose (alternative to log_path; ≤64 KiB).
 
 ### bio_fastq_qc
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Quality control for FASTQ files: per-base quality statistics, adapter contamination checks, duplication-rate estimate, and length distribution. Outputs a compact JSON report. For full graphical reports use FastQC via the shell, but this tool gives quick triage without external tools.
 
@@ -164,7 +164,7 @@ Quality control for FASTQ files: per-base quality statistics, adapter contaminat
 
 ### bio_gene_scan
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `compute` | Trust layer: `L1`
 
 Scan assembled contigs against a gene database (card/vfdb/ecoh/plasmidfinder/resfinder) to detect AMR, virulence, serotype, or plasmid genes. Returns JSON with gene list, identity, coverage. Supports multi-database scanning in one call. For AMR gene clinical significance (ESBL/carbapenemase/AmpC), read the MCP prompt bacmap_role_analyst.
 
@@ -177,7 +177,7 @@ Scan assembled contigs against a gene database (card/vfdb/ecoh/plasmidfinder/res
 
 ### bio_generate_report
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L1`
 
 Generate HTML report with all results, verifier output, and evidence chain. Returns file path. Reports are already generated automatically at the end of every analyze task; use this tool to regenerate on demand. Note: the effect is `write` (the tool writes an HTML/PDF file under `results/`), so it is **not exposed over MCP** — regenerate via the CLI/TUI/Web task pages instead (frozen rule 5: MCP only exposes read/compute tools).
 
@@ -187,7 +187,7 @@ Generate HTML report with all results, verifier output, and evidence chain. Retu
 
 ### bio_get_result
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 Retrieve analysis summary for a completed sample. Returns species type (Salmonella/E.coli/Shigella), MLST ST, serotype, ipaH status, DEC pathotype, AMR/virulence/plasmid gene counts. For result interpretation, read the MCP prompt bacmap_role_analyst.
 
@@ -197,7 +197,7 @@ Retrieve analysis summary for a completed sample. Returns species type (Salmonel
 
 ### bio_inspect_dataset
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 List or inspect datasets registered for sandbox access — local paths the user provided, registered zero-copy with SHA256 by a `mine` task's `input_paths`. Without `dataset_id` it lists all registered datasets; with `dataset_id` it returns the file manifest, manifest SHA256 and the sandbox mount point. A `mine` task receives these datasets as read-only mounts; the workspace `context.json` maps each `dataset_id` to its guest path.
 
@@ -208,7 +208,7 @@ List or inspect datasets registered for sandbox access — local paths the user 
 
 ### bio_list_reference_genomes
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 List the reference genomes in the accession manifest (`workflow/config/reference_accessions.yaml`) with their provisioning status: the NCBI accessions per cohort group, the expected output file, whether it has been fetched, whether it is registered in `refs/manifest.json`, and the exact fetch command to run on a networked workstation. Use before a SNP/cgMLST cohort run, or when a user asks how to add or refresh a reference genome.
 
@@ -218,14 +218,14 @@ List the reference genomes in the accession manifest (`workflow/config/reference
 
 ### bio_list_samples
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 List all samples and their analysis status.
 
 **Parameters**: none
 ### bio_query_lab_results
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L3`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L3`
 
 Query wet lab experiment results (AST drug susceptibility, classical serology, biochemical tests, PCR) for a sample. Supports filtering by sample, category, test_name, result, and interpretation. Use this when the user asks about phenotypic results, antibiotic resistance testing, or serological findings.
 
@@ -239,7 +239,7 @@ Query wet lab experiment results (AST drug susceptibility, classical serology, b
 
 ### bio_query_metadata
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L3`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L3`
 
 Query strain background metadata (patient info, isolation details, outbreak linkage) from the strain_metadata table. Supports filtering by province, outbreak_id, sample_source, and date range. Use this when the user asks about sample background, epidemiological info, or outbreak investigations.
 
@@ -254,7 +254,7 @@ Query strain background metadata (patient info, isolation details, outbreak link
 
 ### bio_review_flags
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 List Layer 3 NLI Reflector audit events (nli_reflected) from the GOM: which samples were flagged by the AI interpretation self-check, with contradiction rate, threshold, and the contradicted claims. This is the human-review read-back surface. Use it when the user asks which samples need review, what the AI got wrong, or to trace a flagged sample's audit trail.
 
@@ -264,7 +264,7 @@ List Layer 3 NLI Reflector audit events (nli_reflected) from the GOM: which samp
 
 ### bio_samtools
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Wrap common samtools operations: sort, index, view (filter/region), depth, flagstat, mpileup, faidx, idxstats. Requires samtools installed. Use this for any SAM/BAM file manipulation.
 
@@ -279,7 +279,7 @@ Wrap common samtools operations: sort, index, view (filter/region), depth, flags
 
 ### bio_search_samples
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L3`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L3`
 
 Search across all ingested sample results to find strains by serotype, MLST ST, AMR gene, organism, or free-text keyword. Supports multi-field AND queries (e.g., serotype=Typhimurium AND amr_gene=blaCTX-M-15). Use for traceability: 'find all strains with same serotype' or 'which strains carry gene X'.
 
@@ -294,7 +294,7 @@ Search across all ingested sample results to find strains by serotype, MLST ST, 
 
 ### bio_seq_convert
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Convert a sequence file between formats: FASTA, FASTQ, GenBank, EMBL, NEXUS, PhylIP, Stockholm, Clustal, GFF. Useful before running a tool that requires a specific input format.
 
@@ -306,7 +306,7 @@ Convert a sequence file between formats: FASTA, FASTQ, GenBank, EMBL, NEXUS, Phy
 
 ### bio_seq_ops
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Perform sequence operations: reverse-complement, translate, GC-skew, motif search, ORF finding, restriction-site detection, k-mer counting. Operates on a sequence string or a record ID from a loaded file. Use this for ad-hoc sequence analysis without invoking alignment tools.
 
@@ -325,7 +325,7 @@ Perform sequence operations: reverse-complement, translate, GC-skew, motif searc
 
 ### bio_seq_stats
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `compute` | Trust layer: `L2`
 
 Compute statistics for a sequence file (FASTA, FASTQ, or GenBank). Returns counts (records, total bases), length distribution (min/max/mean/N50), and GC content. For FASTQ, also per-base quality scores and Q-score distribution. Use this as the first step of any sequencing analysis to understand the input data.
 
@@ -337,7 +337,7 @@ Compute statistics for a sequence file (FASTA, FASTQ, or GenBank). Returns count
 
 ### bio_snp_tree
 
-Version `v0.1.0` | Effect: `compute` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `compute` | Trust layer: `L1`
 
 Retrieve the cohort-level SNP phylogenetic tree and pairwise distance matrix. Returns Newick tree string, sample list, SNP site count, missing rate, and all pairwise SNP distances. Use this when the user asks about genetic relatedness, outbreak clusters, phylogenetic relationships, or SNP distances between samples. For SNP distance interpretation thresholds (0-5=outbreak, 6-15=possibly related), read the MCP prompt bacmap_role_analyst.
 
@@ -345,7 +345,7 @@ Retrieve the cohort-level SNP phylogenetic tree and pairwise distance matrix. Re
 
 ### bio_tool_selection_options
 
-Version `v0.1.0` | Effect: `read` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `read` | Trust layer: `L1`
 
 List the per-species reference data available to gspec and gmlst, with the user's `tool_selection.yaml` overlay applied: gspec databases (kind, typing, installed, license, default/selected flags) and gmlst typing modes/schemes (scheme_type, compute_type, downloaded, provider, default/selected flags). Use it before proposing a `tool_selection.yaml`; never invent database or scheme names. Read-only — writing the selection stays with the local CLI (`bacmap selection select`) or a confirmed task.
 
@@ -358,7 +358,7 @@ List the per-species reference data available to gspec and gmlst, with the user'
 
 ### bio_variant
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L2`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L2`
 
 Call or manipulate variants. Operations: 'mpileup_call' (bcftools mpileup+call from a BAM), 'filter' (bcftools filter on quality/depth), 'query' (bcftools query to extract fields), 'annotate' (add VCF annotations), 'consensus' (bcftools consensus to apply variants to a reference). Requires bcftools and/or samtools.
 
@@ -374,7 +374,7 @@ Call or manipulate variants. Operations: 'mpileup_call' (bcftools mpileup+call f
 
 ### bio_verify_result
 
-Version `v0.1.0` | Effect: `write` | Trust layer: `L1`
+Version `v0.2.0` | Effect: `write` | Trust layer: `L1`
 
 Run deterministic verification on results. Checks species, MLST, serotype, AMR. Flags critical resistance (CTX-M/NDM/KPC/mcr-1) for human review. Optionally pass interpretation_text (your own draft interpretation of the sample) to also run the Layer 3 NLI Reflector: claims in the text are checked against the sample's facts, and a high contradiction rate flags NEEDS_HUMAN_REVIEW. Providing interpretation_text persists the reflection into the GOM audit store, so the tool is classified as `write` and is not exposed over MCP. For understanding verification rules, read the MCP prompt bacmap_role_analyst.
 

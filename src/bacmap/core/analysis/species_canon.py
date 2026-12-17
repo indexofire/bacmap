@@ -8,11 +8,18 @@
   使用。
 - 规范名常量：各模块的文本提取表 / gold 前缀表的值必须引用这些常量，
   新增病原只改本模块一处。
+
+规范化以病原注册表为单一事实源：码 / gside 标签 / 显示名 / NCBI 二名法
+（含空格与下划线形式）经注册表词汇解析到三字母码，再映射回稳定的规范名。
+未注册的字符串一律返回 :data:`UNKNOWN`（不再用通用下划线/码规则放行任意
+``Fake_species`` 或 ``Salmonella_fake``）。
 """
 
 from __future__ import annotations
 
 import re
+
+from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
 
 SALMONELLA = "Salmonella"
 ECOLI = "E. coli"
@@ -21,47 +28,135 @@ VPARA = "V. parahaemolyticus"
 UNKNOWN = "unknown"
 
 # 视为"无物种结论"的占位（gside 失败/占位输出）
-_UNKNOWN_TOKENS = frozenset({"", "unknown", "n/a", "na", "none", "unidentified", "pending_gside"})
-# gside D1_marker 的常见病原登记名：Genus_species（可多段，如 Vibrio_cholerae_O1）
-_GSIDE_LABEL_RE = re.compile(r"[A-Za-z]+(?:_[A-Za-z0-9]+)+")
-
-# 子串 → 规范名（顺序敏感：物种专名先于属名缩写）
-_VERDICT_NEEDLES: tuple[tuple[str, str], ...] = (
-    ("Salmonella", SALMONELLA),
-    ("parahaemolyticus", VPARA),
-    ("Shigella", SHIGELLA),
-    ("E. coli", ECOLI),
-    ("E.coli", ECOLI),
-    ("DEC", ECOLI),
+_UNKNOWN_TOKENS = frozenset(
+    {"", "unknown", "n/a", "na", "none", "unidentified", "pending_gside", "unclassified"}
 )
+
+# 既有四个短标签保持历史规范常量（NLI/gold/报告共用）。
+_SPECIAL_CANONICAL: dict[str, str] = {
+    "SAL": SALMONELLA,
+    "SHI": SHIGELLA,
+    "ECO": ECOLI,
+    "VPA": VPARA,
+}
+
+# 注册表标签之外、用户/gside-GTDB 常用的合法 NCBI 二名法别名；它们仍映射到
+# 注册表存在的码（不是绕过注册表的通用猜测）。
+_EXPLICIT_ALIASES: dict[str, str] = {
+    "Escherichia coli": "ECO",
+    "Escherichia_coli": "ECO",
+    "E. coli": "ECO",
+    "E.coli": "ECO",
+    "Vibrio parahaemolyticus": "VPA",
+    "Vibrio_parahaemolyticus": "VPA",
+    "V. parahaemolyticus": "VPA",
+    "V.parahaemolyticus": "VPA",
+    "Salmonella enterica": "SAL",
+    "Salmonella_enterica": "SAL",
+    "Shigella": "SHI",
+    "Shigella_EIEC": "SHI",
+    "Shigella flexneri": "SHI",
+    "Shigella sonnei": "SHI",
+}
+
+_NORMALIZE_RE = re.compile(r"[\s._/]+")
+
+
+def _normalize_label(text: str) -> str:
+    return _NORMALIZE_RE.sub(" ", str(text or "").strip().casefold()).strip()
+
+
+def canonical_name_for_code(code: str, registry: PathogenRegistry | None = None) -> str:
+    """三字母码 → 稳定规范物种名；未注册码 → :data:`UNKNOWN`。
+
+    四个历史标签（SAL/SHI/ECO/VPA）沿用既有的短常量；其余注册病原从注册表
+    的 gside 标签生成可读的拉丁二名法（如 ``Klebsiella_pneumoniae`` →
+    ``Klebsiella pneumoniae``）。同一码的所有标签/显示名因此收敛到同一值。
+    """
+    reg = registry or load_registry()
+    spec = reg.pathogens.get(code)
+    if spec is None:
+        return UNKNOWN
+    special = _SPECIAL_CANONICAL.get(code)
+    if special is not None:
+        return special
+    label = spec.gside_labels[0] if spec.gside_labels else spec.display_name
+    text = label.replace("_", " ").strip()
+    return text or spec.display_name.strip() or UNKNOWN
+
+
+def _registry_alias_index(registry: PathogenRegistry) -> dict[str, str]:
+    """Build normalized alias → registered code from registry metadata only."""
+    index: dict[str, str] = {}
+    for code, spec in registry.pathogens.items():
+        aliases: set[str] = {code, spec.display_name}
+        aliases.update(spec.gside_labels)
+        aliases.update(label.replace("_", " ") for label in spec.gside_labels)
+        aliases.add(canonical_name_for_code(code, registry))
+        for alias in aliases:
+            key = _normalize_label(alias)
+            if key:
+                index.setdefault(key, code)
+    for alias, code in _EXPLICIT_ALIASES.items():
+        if code in registry.pathogens:
+            key = _normalize_label(alias)
+            if key:
+                index[key] = code
+    return index
+
+
+def _resolve_registered_code(verdict: str, registry: PathogenRegistry) -> str | None:
+    key = _normalize_label(verdict)
+    if not key:
+        return None
+    index = _registry_alias_index(registry)
+    code = index.get(key)
+    if code is not None:
+        return code
+    # Allow strain/serovar suffixes only after a known registered binomial
+    # (e.g. "Escherichia coli O157:H7", "Salmonella enterica serovar ...").
+    for alias in sorted(index, key=len, reverse=True):
+        if len(alias.split()) >= 2 and key.startswith(f"{alias} "):
+            return index[alias]
+    return None
+
+
+def resolve_species_code(verdict: str) -> str | None:
+    """verdict / 标签 / 显示名 / NCBI 二名法 → 注册表三字母码（未知 → None）。"""
+    v = verdict.strip()
+    if not v or v.lower() in _UNKNOWN_TOKENS or v.lower().startswith("not_"):
+        return None
+    return _resolve_registered_code(v, load_registry())
 
 
 def canonical_from_verdict(verdict: str, ipah: str = "") -> str:
     """verdict → 规范物种名；not_X 按 ipaH 分流（阳性→Shigella，否则 E. coli）。
 
-    gside 的 D1_marker 覆盖常见病原，登记名为 ``Genus_species``（如
-    ``Klebsiella_pneumoniae``）——识别为已知物种并规范化为可读名，避免把
-    非四病原的一致结果误判为 unknown（分析结论门/特征库纳入会因此误拒）。
+    解析统一经病原注册表词汇：码、gside 标签（含下划线/血清型变体）、显示名
+    以及 NCBI 空格二名法（``Escherichia coli`` / ``Klebsiella pneumoniae`` /
+    ``Listeria monocytogenes`` / ``Vibrio parahaemolyticus`` …）都会收敛到
+    对应注册码的规范名；未注册/占位/否定字符串返回 :data:`UNKNOWN`。
     """
     v = verdict.strip()
     if v.lower() in _UNKNOWN_TOKENS:
         return UNKNOWN
-    if v.startswith("not_"):
+    if v.lower().startswith("not_"):
         return SHIGELLA if "positive" in ipah.lower() else ECOLI
-    for needle, canonical in _VERDICT_NEEDLES:
-        if needle in v:
-            return canonical
-    if _GSIDE_LABEL_RE.fullmatch(v):
-        return v.replace("_", " ")
-    return UNKNOWN
+    reg = load_registry()
+    code = _resolve_registered_code(v, reg)
+    if code is None:
+        return UNKNOWN
+    return canonical_name_for_code(code, reg)
 
 
 def collapse_binomial(verdict: str) -> str:
-    """二名形/别名 → verify_species 期望 token；not_ 前缀原样保留。"""
+    """二名形/别名 → verify_species 期望 token；not_ 前缀原样保留。
+
+    可识别物种复用 :func:`canonical_from_verdict`；无法识别的字符串保持
+    原样，让调用方的报错信息保留原始输入。
+    """
     v = verdict.strip()
-    if v.startswith("not_"):
+    if v.lower().startswith("not_"):
         return v
-    for needle, canonical in _VERDICT_NEEDLES:
-        if needle in v:
-            return canonical
-    return v
+    canon = canonical_from_verdict(v)
+    return canon if canon != UNKNOWN else v

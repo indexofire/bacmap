@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 
 from bacmap.application.themes import MAX_PACKAGE_BYTES, ThemeService
 from bacmap.interfaces.web.auth import verify_csrf
@@ -52,7 +53,8 @@ def build_theme_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         data = await file.read(MAX_PACKAGE_BYTES + 1)
         if len(data) > MAX_PACKAGE_BYTES:
             raise HTTPException(413, "theme package is too large (max 2 MiB)")
-        info = _service().install(data)
+        # ZIP 解压 + CSS 解析/校验/落盘是同步 I/O，不得阻塞事件循环。
+        info = await run_in_threadpool(_service().install, data)
         return info.to_dict()
 
     @router.delete("/themes/{theme_id}")

@@ -278,9 +278,11 @@ class TestAccountsWeb:
 
         db = home / "data" / "bacmap.sqlite"
         with SpecimenService(db) as specimens:
-            specimens.ensure("SP-IMPORT")
+            specimens.ensure("SP-IMPORT", owner_user_id="alice")
         with IsolateService(db) as isolates:
-            isolates.ensure("ISO-IMPORT", specimen_id="SP-IMPORT")
+            isolates.ensure(
+                "ISO-IMPORT", specimen_id="SP-IMPORT", owner_user_id="alice"
+            )
         payload = "菌株编号\t省份\nISO-IMPORT\t广东\n".encode()
         _login(client, "alice", "alice-pass")
         uploaded = client.post(
@@ -327,9 +329,9 @@ class TestAccountsWeb:
 
         db = home / "data" / "bacmap.sqlite"
         with SpecimenService(db) as specimens:
-            specimens.ensure("SP-ADV")
+            specimens.ensure("SP-ADV", owner_user_id="alice")
         with IsolateService(db) as isolates:
-            isolates.ensure("ISO-ADV", specimen_id="SP-ADV")
+            isolates.ensure("ISO-ADV", specimen_id="SP-ADV", owner_user_id="alice")
         payload = "菌株编号\t省份\t联系电话\nISO-ADV\t广东\t13800000000\n".encode()
         _login(client, "alice", "alice-pass")
         uploaded = client.post(

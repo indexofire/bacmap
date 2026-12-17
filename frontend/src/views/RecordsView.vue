@@ -87,22 +87,45 @@ function changeLimit(value: number) {
 }
 
 function metadataProblem(): string {
+  if (!metadata.value.strain_id.trim()) return '请填写菌株 ID'
   const entries = Object.entries(metadataFields.value)
   if (!entries.length) return '请至少填写一个字段'
   for (const [key, value] of entries) {
+    if (schema.value.metadata.length && !schema.value.metadata.includes(key)) {
+      return `不支持的元数据字段：${key}`
+    }
     const problem = validateMetadataValue(key, value)
     if (problem) return problem
   }
   return ''
 }
 
+function formProblem(): string {
+  if (active.value === 'metadata') return metadataProblem()
+  if (active.value === 'lab') {
+    if (!lab.value.strain_id.trim()) return '请填写菌株 ID'
+    if (!lab.value.category.trim()) return '请填写化验类别'
+    if (!lab.value.test_name.trim()) return '请填写检验项目'
+    if (!lab.value.result.trim()) return '请填写化验结果'
+    return ''
+  }
+  if (active.value === 'knowledge-import') {
+    if (!knowledge.value.title.trim()) return '请填写知识标题'
+    if (!knowledge.value.identifier.trim()) return '请填写来源标识'
+    if (!knowledge.value.content.trim()) return '请填写正文'
+    return ''
+  }
+  const entryId = approve.value.entry_id.trim()
+  if (!/^[1-9]\d*$/.test(entryId)) return '知识条目 ID 必须是正整数'
+  return ''
+}
+
 async function submit() {
-  if (active.value === 'metadata') {
-    const problem = metadataProblem()
-    if (problem) {
-      error.value = problem
-      return
-    }
+  if (busy.value) return
+  const problem = formProblem()
+  if (problem) {
+    error.value = problem
+    return
   }
   busy.value = true
   error.value = ''
@@ -124,7 +147,9 @@ async function submit() {
       task = await api.createRecord('knowledge-import', { ...knowledge.value })
       knowledge.value = { title: '', identifier: '', content: '' }
     } else {
-      task = await api.createRecord('knowledge-approve', { entry_id: approve.value.entry_id })
+      task = await api.createRecord('knowledge-approve', {
+        entry_id: Number(approve.value.entry_id.trim()),
+      })
       approve.value = { entry_id: '' }
     }
     toast.ok(`记录任务已提交：${task.task_id.slice(0, 12)}…`)

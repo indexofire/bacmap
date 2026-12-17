@@ -240,12 +240,13 @@ class TestMissingInputFileExtraction:
 
 
 class TestDiagnoseFromLog:
-    def test_missing_log_returns_no_log_diagnosis(self, tmp_path, monkeypatch):
-        # Patch _PROJECT_ROOT so the fallback log dir lookup does not find
-        # real Snakemake logs from the working tree.
+    @pytest.fixture(autouse=True)
+    def _log_root(self, tmp_path, monkeypatch):
         import bacmap.core.analysis.failure_diagnostics as fd
 
-        monkeypatch.setattr(fd, "WORKFLOW_LOG_DIR", tmp_path / "no_such_log_dir")
+        monkeypatch.setattr(fd, "WORKFLOW_LOG_DIR", tmp_path)
+
+    def test_missing_log_returns_no_log_diagnosis(self, tmp_path, monkeypatch):
         out = diagnose_from_log(str(tmp_path / "does_not_exist.log"))
         assert out.error_type == "no_log"
         assert out.severity == "low"
@@ -280,7 +281,7 @@ class TestDiagnoseFromLog:
 
         monkeypatch.setattr(fd, "WORKFLOW_LOG_DIR", log_dir)
 
-        out = diagnose_from_log("/nonexistent/path")
+        out = diagnose_from_log(None)
         assert out.error_type == "no_error"
 
     def test_diagnose_from_log_picks_latest_snakemake_log(self, tmp_path, monkeypatch):
@@ -292,7 +293,7 @@ class TestDiagnoseFromLog:
         import bacmap.core.analysis.failure_diagnostics as fd
 
         monkeypatch.setattr(fd, "WORKFLOW_LOG_DIR", log_dir)
-        out = diagnose_from_log("/nonexistent/path")
+        out = diagnose_from_log(None)
         assert out.error_type == "missing_tool"
 
     def test_diagnose_from_log_handles_non_utf8_bytes(self, tmp_path):

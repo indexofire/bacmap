@@ -7,6 +7,8 @@ library 元数据与化验结果的新增、替换和删除。
 
 from __future__ import annotations
 
+import json
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -43,6 +45,12 @@ from bacmap.tasks.spec import TaskType
 Scalar = str | int | float | bool | None
 _MAX_KEYS = 200
 _MAX_VALUE_CHARS = 4000
+_MAX_LIST_ITEMS = 1000
+_MAX_NESTING_DEPTH = 8
+_MAX_PROPOSAL_JSON_BYTES = 2 * 1024 * 1024
+# Process-local serialization for proposal dedup check + create (the store has
+# no unique partial index yet; see follow-up note in the audit report).
+_PROPOSAL_CREATE_LOCK = threading.Lock()
 
 
 def _clean_map(value: dict[str, Scalar]) -> dict[str, Scalar]:
@@ -57,6 +65,32 @@ def _clean_map(value: dict[str, Scalar]) -> dict[str, Scalar]:
             raise ValueError(f"value for {text!r} is too long")
         out[text] = item
     return out
+
+
+def _validate_proposal_bounds(value: Any, *, depth: int = 0) -> None:
+    """Bound proposal payloads at the web boundary before they reach the queue."""
+    if depth > _MAX_NESTING_DEPTH:
+        raise ValueError("proposal payload is nested too deeply")
+    if isinstance(value, dict):
+        if len(value) > _MAX_KEYS:
+            raise ValueError(f"too many fields (max {_MAX_KEYS})")
+        for key, item in value.items():
+            text = str(key)
+            if not text or len(text) > 100:
+                raise ValueError("field names must be 1-100 characters")
+            _validate_proposal_bounds(item, depth=depth + 1)
+    elif isinstance(value, list):
+        if len(value) > _MAX_LIST_ITEMS:
+            raise ValueError(f"too many list items (max {_MAX_LIST_ITEMS})")
+        for item in value:
+            _validate_proposal_bounds(item, depth=depth + 1)
+    elif isinstance(value, str):
+        if len(value) > _MAX_VALUE_CHARS:
+            raise ValueError(f"value is too long (max {_MAX_VALUE_CHARS} characters)")
+    elif value is None or isinstance(value, (bool, int, float)):
+        return
+    else:
+        raise ValueError("unsupported proposal value")
 
 
 class DataBody(BaseModel):
@@ -176,32 +210,63 @@ def _effective_lab_subject(
 
 
 def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  # noqa: C901 — 行类型分派内聚
-    """返回 rows 中不属于 username 的目标 ID（无主数据视为可用）。"""
+    """返回 rows 中不属于 username 的目标 ID。
+
+    已有目标（specimen/isolate/library/lab）必须存在且 owner 严格等于
+    username；空 owner（历史无主数据）对普通用户同样不可修改/认领。只有显式
+    新建路径（SpecimenCreate/IsolateCreate 的新 ID）允许目标尚不存在；若 ID
+    已存在仍必须归 username 所有。
+    """
     denied: list[str] = []
+
+    def _check_specimen_children(specimen_id: str) -> None:
+        from bacmap.store.specimens import SpecimenService
+
+        db = Path(home) / "data" / "bacmap.sqlite"
+        if not db.is_file():
+            return
+        with SpecimenService(db) as store:
+            children = store.isolates(specimen_id)
+        if any(
+            str(child.get("owner_user_id") or "")
+            and str(child.get("owner_user_id")) != username
+            for child in children
+        ):
+            denied.append(specimen_id)
 
     def _check(
         target_type: str, target_id: str, *, require_exists: bool = False
     ) -> None:
+        if not target_id:
+            denied.append(target_id)
+            return
         if require_exists and not target_exists(home, target_type, target_id):
             denied.append(target_id)
             return
         owner = target_owner(home, target_type, target_id)
-        if owner and owner != username:
+        if not owner or owner != username:
             denied.append(target_id)
             return
         if target_type == "specimen":
-            from bacmap.store.specimens import SpecimenService
+            _check_specimen_children(target_id)
 
-            with SpecimenService(Path(home) / "data" / "bacmap.sqlite") as store:
-                children = store.isolates(target_id)
-            if any(
-                str(child.get("owner_user_id") or "")
-                and str(child.get("owner_user_id")) != username
-                for child in children
-            ):
+    def _check_create(target_type: str, target_id: str) -> None:
+        """Explicit create path: new IDs are allowed; existing IDs must be owned."""
+        if not target_id:
+            denied.append(target_id)
+            return
+        if target_exists(home, target_type, target_id):
+            owner = target_owner(home, target_type, target_id)
+            if not owner or owner != username:
                 denied.append(target_id)
+                return
+            if target_type == "specimen":
+                _check_specimen_children(target_id)
 
     for row in rows:
+        if isinstance(row, SpecimenCreate):
+            _check_create("specimen", row.specimen_id)
+            continue
         if isinstance(row, SpecimenAssign):
             _check("specimen", row.specimen_id)
             for isolate_id in row.isolates:
@@ -220,7 +285,7 @@ def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  
             continue
         if isinstance(row, IsolateCreate):
             if row.isolate_id:
-                _check("isolate", row.isolate_id)
+                _check_create("isolate", row.isolate_id)
             if row.specimen_id:
                 _check("specimen", row.specimen_id, require_exists=True)
             continue
@@ -450,6 +515,14 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             if key not in _PROPOSAL_ENGINE_KEYS
         }
         try:
+            _validate_proposal_bounds(proposal_params)
+            encoded = json.dumps(
+                proposal_params, ensure_ascii=False, default=str
+            ).encode("utf-8")
+            if len(encoded) > _MAX_PROPOSAL_JSON_BYTES:
+                raise HTTPException(
+                    413, "proposal payload is too large (max 2 MiB)"
+                )
             record = parse_record(proposal_params)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -489,21 +562,6 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         # 回调地址也不属于提案载荷；不得携带它们进入待审核队列。
         params = dict(proposal_params)
         operation = str(params.get("kind") or "")
-        with _job_service(engine) as service:
-            pending = [
-                item
-                for item in service.pending_for_target(
-                    target_type or owner_type, target_id or owner_id
-                )
-                if str((item.get("summary") or {}).get("operation") or "")
-                == operation
-            ]
-        if pending and operation != "lab_result":
-            raise HTTPException(
-                409,
-                "a pending proposal already exists for this target: "
-                + pending[0]["job_id"],
-            )
         params.pop("owner_user_id", None)
         created_by = principal.username if principal is not None else "web"
         job_id = "wet_" + uuid.uuid4().hex[:16]
@@ -521,22 +579,43 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             ),
             "base_version": current,
         }
-        with _job_service(engine) as service:
-            job = service.create(
-                job_id=job_id,
-                filename=f"{target_type or owner_type}:{target_id or owner_id}",
-                file_sha256="",
-                file_path=None,
-                created_by=created_by,
-                sheet_args={},
-                summary=summary,
-                errors=[],
-                kind="edit",
-                payload=[params],
-                target_type=target_type or owner_type,
-                target_id=target_id or owner_id,
-                base_version=current,
-            )
+        # 查重 + 创建串行化（同进程）；数据库部分唯一索引仍由 store 侧跟进。
+        with _PROPOSAL_CREATE_LOCK:
+            with _job_service(engine) as service:
+                pending = [
+                    item
+                    for item in service.pending_for_target(
+                        target_type or owner_type, target_id or owner_id
+                    )
+                    if str((item.get("summary") or {}).get("operation") or "")
+                    == operation
+                ]
+            if pending:
+                raise HTTPException(
+                    409,
+                    "a pending proposal already exists for this target: "
+                    + pending[0]["job_id"],
+                )
+            with _job_service(engine) as service:
+                try:
+                    job = service.create(
+                        job_id=job_id,
+                        filename=f"{target_type or owner_type}:{target_id or owner_id}",
+                        file_sha256="",
+                        file_path=None,
+                        created_by=created_by,
+                        sheet_args={},
+                        summary=summary,
+                        errors=[],
+                        kind="edit",
+                        payload=[params],
+                        target_type=target_type or owner_type,
+                        target_id=target_id or owner_id,
+                        base_version=current,
+                    )
+                except ValueError as exc:
+                    status = 409 if "pending proposal" in str(exc) else 400
+                    raise HTTPException(status, str(exc)) from exc
         _audit_proposal(
             engine,
             actor_name=created_by,

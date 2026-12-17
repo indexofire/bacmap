@@ -106,9 +106,9 @@ class TestStat:
         assert stat.diagnostics == []
 
     def test_zero_cell_haldane(self, tmp_path: Path):
-        _run(tmp_path, ["A", "B"])
-        _gom(tmp_path, {"A": ["g"], "B": ["g"]})
-        _labs(tmp_path, {"A": "R", "B": "S"})
+        _run(tmp_path, ["A", "B", "C"])
+        _gom(tmp_path, {"A": ["g"], "B": ["g"], "C": []})
+        _labs(tmp_path, {"A": "R", "B": "S", "C": "S"})
         stat = analyze_amr_association(tmp_path, "run-1", "g", "meropenem")
         assert stat.odds_ratio is not None
         assert any("Haldane" in d for d in stat.diagnostics)
@@ -398,7 +398,7 @@ class TestResearchObjects:
         frozen = svc.freeze_cohort(cohort.cohort_id, "reviewer")
         assert frozen.status is CohortStatus.FROZEN
         assert len(frozen.snapshot_hash) == 64
-        with pytest.raises(ValueError, match="already frozen"):
+        with pytest.raises(ResearchError, match="already frozen"):
             svc.freeze_cohort(cohort.cohort_id, "reviewer")
 
         plan = svc.create_plan(study.study_id, cohort.cohort_id, {"endpoint": "mic"}, "tester")
@@ -619,7 +619,10 @@ class TestPlanExecution:
         svc = ResearchObjectService(home)
         study = svc.create_study("AMR", "KPN", 2, "tester")
         cohort = svc.create_cohort(
-            study.study_id, [{"isolate_id": "S0", "run_id": "run-1"}], name="c", actor="tester"
+            study.study_id,
+            [{"isolate_id": f"S{i}", "run_id": "run-1"} for i in range(16)],
+            name="c",
+            actor="tester",
         )
         svc.freeze_cohort(cohort.cohort_id, "reviewer")
         plan = svc.create_plan(
@@ -634,6 +637,7 @@ class TestPlanExecution:
         assert view.session.cohort_id == cohort.cohort_id
         assert view.session.plan_id == plan.plan_id
         assert view.stat and view.stat.n == 16
+        svc.review_session(view.session.session_id, actor="reviewer")
 
         claim = svc.claim_from_session(view.session.session_id, "gene is associated", "E2")
         assert claim.study_id == study.study_id
@@ -789,12 +793,15 @@ class TestExperimentAndPublication:
         svc = ResearchObjectService(home)
         study = svc.create_study("Is KPC associated with meropenem resistance?", "KPN", 2, "t")
         cohort = svc.create_cohort(
-            study.study_id, [{"isolate_id": "I1", "run_id": "run-1"}], name="c", actor="t"
+            study.study_id,
+            [{"isolate_id": f"S{i}", "run_id": "run-1"} for i in range(16)],
+            name="c",
+            actor="t",
         )
         svc.freeze_cohort(cohort.cohort_id, "r")
         plan = svc.create_plan(
             study.study_id, cohort.cohort_id,
-            {"run_id": "run-1", "gene": "blaKPC", "test_name": "meropenem"}, "t",
+            {"run_id": "run-1", "gene": "blaKPC-33", "test_name": "meropenem"}, "t",
         )
         svc.freeze_plan(plan.plan_id, "r")
         return svc, study, plan
@@ -830,6 +837,18 @@ class TestExperimentAndPublication:
         assert gates["G1"]["ok"] is False and gates["G3"]["ok"] is False
 
         svc.record_experiment(plan.plan_id, "negative", ["run-1"], actor="t")
+        ResearchService(home).create_session(
+            CreateSessionRequest(
+                run_id="run-1",
+                gene="blaKPC-33",
+                test_name="meropenem",
+                profile=ResearchProfile.RESEARCH,
+                study_id=study.study_id,
+                cohort_id=plan.cohort_id,
+                plan_id=plan.plan_id,
+            ),
+            actor="t",
+        )
         claim = svc.create_claim(
             study.study_id, "association", "blaKPC is associated with meropenem resistance",
             "E2", {"run_id": "run-1"}, "t",
@@ -877,7 +896,7 @@ class TestExperimentAPI:
             "/api/v1/research/cohorts",
             json={
                 "study_id": sid,
-                "members": [{"isolate_id": "I1", "run_id": "run-1"}],
+                "members": [{"isolate_id": "S0", "run_id": "run-1"}],
             },
         ).json()["cohort_id"]
         c.post(f"/api/v1/research/cohorts/{cid}/freeze")
@@ -1023,7 +1042,7 @@ class TestSessionLinking:
         study = svc.create_study("q", "KPN", 2, "t")
         cohort = svc.create_cohort(
             study.study_id,
-            [{"isolate_id": "S00", "run_id": "run-1"}],
+            [{"isolate_id": "S0", "run_id": "run-1"}],
             name="discovery",
             actor="t",
         )

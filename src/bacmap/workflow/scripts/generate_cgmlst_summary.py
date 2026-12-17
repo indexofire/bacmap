@@ -25,9 +25,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -74,20 +76,75 @@ def _threshold_key(group: str) -> str:
     return group
 
 
-def _load_thresholds(config_file: str | None, group: str | None) -> dict[str, object]:
-    """Read this group's thresholds from config.yaml for the summary audit trail.
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
 
-    Returns ``{}`` when the config or group is unavailable so the summary is
-    still valid; a missing/unreadable threshold file is non-fatal (the cohort
-    summary is descriptive, the per-sample trace-back in todo 7 is the
-    authoritative threshold consumer), but read/parse errors are warned about
-    instead of silently hidden.
-    """
-    if not config_file or not group:
+
+def _thresholds_from_mapping(
+    cfg: dict[str, Any], group: str | None
+) -> dict[str, object]:
+    cgmlst_cfg = cfg.get("cgmlst", {})
+    if not isinstance(cgmlst_cfg, dict):
+        print("WARNING: cgmlst config section is not a mapping", file=sys.stderr)
         return {}
+    thresholds = cgmlst_cfg.get("thresholds", {})
+    if not isinstance(thresholds, dict):
+        print("WARNING: cgmlst.thresholds is not a mapping", file=sys.stderr)
+        return {}
+    if not group:
+        return {}
+    applied = thresholds.get(_threshold_key(group), {}) or {}
+    if not isinstance(applied, dict):
+        print(
+            f"WARNING: cgmlst.thresholds for group {group!r} is not a mapping",
+            file=sys.stderr,
+        )
+        return {}
+    return applied
+
+
+def _thresholds_sha256(thresholds: dict[str, Any]) -> str:
+    blob = json.dumps(thresholds, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _load_thresholds_with_meta(
+    config_file: str | None,
+    group: str | None,
+    thresholds_json: str | None = None,
+) -> tuple[dict[str, object], str, str]:
+    """Return ``(applied_thresholds, source_kind, source_sha256)``.
+
+    The Snakemake rule passes the already merged ``cgmlst.thresholds`` mapping
+    via ``--thresholds-json`` (config.yaml + config.local.yaml + --config
+    overrides) so the recorded audit trail matches what actually ran.  The
+    legacy ``--config-file`` path remains for standalone/CLI use and warns on
+    missing or malformed input instead of silently returning ``{}``.
+    """
+    if thresholds_json is not None:
+        try:
+            raw = json.loads(thresholds_json)
+        except ValueError as exc:
+            raise ValueError(f"invalid --thresholds-json: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("--thresholds-json must decode to a mapping")
+        applied = _thresholds_from_mapping({"cgmlst": {"thresholds": raw}}, group)
+        return applied, "merged_config", _thresholds_sha256(raw)
+    if not config_file:
+        return {}, "none", _thresholds_sha256({})
     cfg_path = Path(config_file)
     if not cfg_path.exists():
-        return {}
+        print(
+            f"WARNING: cgMLST thresholds config not found: {cfg_path}",
+            file=sys.stderr,
+        )
+        return {}, "missing_config", _thresholds_sha256({})
     try:
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
@@ -95,20 +152,42 @@ def _load_thresholds(config_file: str | None, group: str | None) -> dict[str, ob
             f"WARNING: cannot read cgMLST thresholds config {cfg_path}: {exc}",
             file=sys.stderr,
         )
-        return {}
+        return {}, "invalid_config", _thresholds_sha256({})
     if not isinstance(cfg, dict):
         print(
             f"WARNING: cgMLST thresholds config {cfg_path} is not a mapping",
             file=sys.stderr,
         )
-        return {}
-    cgmlst_cfg = cfg.get("cgmlst", {})
-    if not isinstance(cgmlst_cfg, dict):
-        return {}
-    thresholds = cgmlst_cfg.get("thresholds", {})
+        return {}, "invalid_config", _thresholds_sha256({})
+    # Legacy CLI callers pointing at the template config should see the same
+    # sibling config.local.yaml override the Snakefile merges.
+    local_path = cfg_path.parent / "config.local.yaml"
+    if cfg_path.name == "config.yaml" and local_path.is_file():
+        try:
+            local = yaml.safe_load(local_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            print(
+                f"WARNING: cannot read cgMLST local config {local_path}: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            if isinstance(local, dict):
+                cfg = _deep_merge(cfg, local)
+    thresholds = cfg.get("cgmlst", {}) if isinstance(cfg.get("cgmlst", {}), dict) else {}
+    thresholds = thresholds.get("thresholds", {}) if isinstance(thresholds, dict) else {}
+    applied = _thresholds_from_mapping(cfg, group)
     if not isinstance(thresholds, dict):
-        return {}
-    return thresholds.get(_threshold_key(group), {}) or {}
+        thresholds = {}
+    return applied, "config_file", _thresholds_sha256(thresholds)
+
+
+def _load_thresholds(
+    config_file: str | None,
+    group: str | None,
+    thresholds_json: str | None = None,
+) -> dict[str, object]:
+    """Backward-compatible helper returning only the applied thresholds."""
+    return _load_thresholds_with_meta(config_file, group, thresholds_json)[0]
 
 
 def main() -> int:
@@ -125,7 +204,12 @@ def main() -> int:
     parser.add_argument(
         "--config-file",
         default=None,
-        help="config.yaml path (used to record thresholds_applied for the group).",
+        help="config.yaml path (legacy threshold-source fallback).",
+    )
+    parser.add_argument(
+        "--thresholds-json",
+        default=None,
+        help="Merged cgmlst.thresholds JSON snapshot (workflow rule path).",
     )
     parser.add_argument(
         "--profiles-meta",
@@ -195,6 +279,15 @@ def main() -> int:
                 elif flat:
                     allele_distances[f"{a}|{b}"] = flat[i][j]
 
+    try:
+        thresholds_applied, thresholds_source, thresholds_sha256 = (
+            _load_thresholds_with_meta(
+                args.config_file, args.group, args.thresholds_json
+            )
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     summary: dict[str, object] = {
         "samples": samples,
         "n_samples": len(samples),
@@ -203,7 +296,9 @@ def main() -> int:
         "allele_distances": allele_distances,
         "tree_newick": newick,
         "missing_rate": missing_rate,
-        "thresholds_applied": _load_thresholds(args.config_file, args.group),
+        "thresholds_applied": thresholds_applied,
+        "thresholds_source": thresholds_source,
+        "thresholds_sha256": thresholds_sha256,
         "failed_samples": failed_samples,
         "n_failed_samples": len(failed_samples),
     }

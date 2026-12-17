@@ -18,7 +18,8 @@ bacmap start mcp --transport http --host 127.0.0.1 --port 8765
 # client: http://127.0.0.1:8765/mcp, Authorization: Bearer <token>
 ```
 
-HTTP refuses to start without a token. DNS-rebinding protection only allows configured hosts
+HTTP refuses to start without a token, and refuses a non-loopback `--host` (bind `127.0.0.1`,
+`::1`, `localhost`, or use `--uds`); DNS-rebinding protection only allows configured hosts
 (loopback by default).
 
 `--read-only` removes task/plan/record write tools; only read/compute and capabilities remain.
@@ -54,12 +55,18 @@ plannable types.
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",
-  "plannable_task_types": ["analyze", "curate", "mine", "write", "research"],
+  "read_only": true,
+  "write_paths_available": false,
+  "local_confirmation_available": false,
+  "plannable_task_types": ["analyze", "reanalyze", "curate", "mine", "write", "research"],
   "recommended_write_path": "bacmap_create_plan -> user confirms in bacmap CLI/Web -> bacmap_get_plan -> bacmap_task_status",
   "long_running": "explicit task handles; callback_url or bacmap_task_notifications long-poll",
   "tasks_extension": "unsupported_by_sdk"
 }
 ```
+
+`read_only` is true when the server was started with `--read-only` (write/plan tools absent);
+`local_confirmation_available` is true only on stdio non-read-only instances.
 
 ### 3.2 Plans
 
@@ -68,7 +75,7 @@ plannable types.
 | `bacmap_create_plan` | `tasks: PlannableTask[]`, `rationale?: string` | plan with `plan_id`, `version`, `state`, `plan_hash`, `confirm_url`, `next_step` |
 | `bacmap_revise_plan` | `plan_id`, `tasks`, `rationale?` | new version; old version superseded |
 | `bacmap_get_plan` | `plan_id`, `version?` | plan state, tasks, hash, `task_ids` |
-| `bacmap_confirm_plan_locally` | `plan_id`, `version` | opens a local dialog (stdio only); the click is the confirmation |
+| `bacmap_confirm_plan_locally` | `plan_id`, `version` | stdio only; opens a local dialog with the full plan parameters/rationale/input fingerprints, only for the client that created the plan; the click is the confirmation |
 
 Task shapes:
 
@@ -95,8 +102,8 @@ Rules:
 | Tool | Arguments | Notes |
 |---|---|---|
 | `bacmap_submit_task` | `task_type` (`analyze`/`curate`), `samples?`, `scope?`, `callback_url?` | compatibility direct submission; optional loopback callback for step/progress/finished POSTs |
-| `bacmap_task_status` | `task_id` | state, step, message (redacted under cloud), failure block |
-| `bacmap_task_result` | `task_id` | `finished`, `run_id`, gates/counts |
+| `bacmap_task_status` | `task_id` | state, step, message (redacted under cloud), failure block; own tasks only |
+| `bacmap_task_result` | `task_id` | `finished`, `run_id`, gates/counts; own tasks only |
 | `bacmap_task_cancel` | `task_id` | only tasks this client submitted or its own plan |
 | `bacmap_task_watch` | `task_id`, `callback_url` | register a callback for an existing task (same ownership rule) |
 | `bacmap_task_notifications` | `after?`, `task_id?`, `plan_id?`, `wait_seconds?` | durable outbox poll; `wait_seconds` 0–30 long-polls for the next event |
@@ -148,8 +155,8 @@ is known.
  "isolates":["A03-ISO-01"],"datasets":["A03-ISO-01__ilm__20261012"]}
 ```
 
-The call returns `{"task_id": "...", "kind": "...", "state": "running"}`. Follow it with
-`bacmap_task_status`.
+The call returns `{"task_id": "...", "kind": "...", "state": "running"}` under the same
+server-determined actor as other task submissions; follow it with `bacmap_task_status`.
 
 ### 3.5 Research Workbench (P1)
 

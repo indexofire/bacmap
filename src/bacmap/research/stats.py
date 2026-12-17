@@ -9,11 +9,13 @@ from __future__ import annotations
 import math
 import sqlite3
 from pathlib import Path
+from statistics import NormalDist
+from typing import Any
 
 from bacmap.research.models import ResearchError, StatResult
 from bacmap.store import runs
 
-_Z95 = 1.959963984540054
+_Z95 = NormalDist().inv_cdf(1 - 0.05 / 2)
 
 
 def _open_ro(path: Path) -> sqlite3.Connection | None:
@@ -152,40 +154,199 @@ def _phenotypes(
     }
 
 
+def _is_degenerate_margin(a: int, b: int, c: int, d: int) -> bool:
+    """True when an exposure row or outcome column is empty (OR unidentifiable)."""
+    return a + b == 0 or c + d == 0 or a + c == 0 or b + d == 0
+
+
+def _log_comb(n: int, k: int) -> float:
+    if k < 0 or k > n:
+        return -math.inf
+    k = min(k, n - k)
+    if k == 0:
+        return 0.0
+    # Exact integer binomial for modest sizes avoids catastrophic cancellation in
+    # lgamma differences (notably at the 2000/2001 boundary); lgamma handles
+    # genuinely huge tables in O(1).
+    if n <= 10000 or k <= 50:
+        return math.log(math.comb(n, k))
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+
+
+def _hypergeom_logpmf(x: int, row1: int, col1: int, n: int) -> float:
+    return (
+        _log_comb(row1, x)
+        + _log_comb(n - row1, col1 - x)
+        - _log_comb(n, col1)
+    )
+
+
+def _hypergeom_mode(row1: int, col1: int, n: int, lo: int, hi: int) -> int:
+    guess = int((row1 + 1) * (col1 + 1) // (n + 2))
+    guess = min(max(guess, lo), hi)
+    candidates = range(max(lo, guess - 2), min(hi, guess + 2) + 1)
+    return max(candidates, key=lambda x: _hypergeom_logpmf(x, row1, col1, n))
+
+
+def _fisher_left_end(
+    row1: int, col1: int, n: int, lo: int, mode: int, threshold: float
+) -> int:
+    if _hypergeom_logpmf(lo, row1, col1, n) > threshold:
+        return lo - 1
+    left, right = lo, mode
+    while left < right:
+        mid = (left + right) // 2
+        if _hypergeom_logpmf(mid, row1, col1, n) > threshold:
+            right = mid
+        else:
+            left = mid + 1
+    return left - 1
+
+
+def _fisher_right_start(
+    row1: int, col1: int, n: int, hi: int, mode: int, threshold: float
+) -> int:
+    if _hypergeom_logpmf(hi, row1, col1, n) > threshold:
+        return hi + 1
+    left, right = mode, hi
+    while left < right:
+        mid = (left + right) // 2
+        if _hypergeom_logpmf(mid, row1, col1, n) <= threshold:
+            right = mid
+        else:
+            left = mid + 1
+    return left
+
+
+def _fisher_left_relative(
+    row1: int, col1: int, n: int, lo: int, left_end: int, log_obs: float
+) -> float:
+    if left_end < lo:
+        return 0.0
+    log_weight = _hypergeom_logpmf(left_end, row1, col1, n) - log_obs
+    total = 0.0
+    for x in range(left_end, lo, -1):
+        if log_weight > -745.0:
+            total += math.exp(log_weight)
+        # P(x-1) / P(x)
+        log_weight += (
+            math.log(x)
+            + math.log(n - row1 - col1 + x)
+            - math.log(row1 - x + 1)
+            - math.log(col1 - x + 1)
+        )
+    if log_weight > -745.0:
+        total += math.exp(log_weight)
+    return total
+
+
+def _fisher_right_relative(
+    row1: int, col1: int, n: int, hi: int, right_start: int, log_obs: float
+) -> float:
+    if right_start > hi:
+        return 0.0
+    log_weight = _hypergeom_logpmf(right_start, row1, col1, n) - log_obs
+    total = 0.0
+    for x in range(right_start, hi):
+        if log_weight > -745.0:
+            total += math.exp(log_weight)
+        # P(x+1) / P(x)
+        log_weight += (
+            math.log(row1 - x)
+            + math.log(col1 - x)
+            - math.log(x + 1)
+            - math.log(n - row1 - col1 + x + 1)
+        )
+    if log_weight > -745.0:
+        total += math.exp(log_weight)
+    return total
+
+
 def _fisher_two_sided(a: int, b: int, c: int, d: int) -> float | None:
+    """Two-sided Fisher exact p-value in log space (no large-n switch).
+
+    The definition is the standard "sum of all tables no more likely than the
+    observed table" (probability <= observed probability).  Evaluating the
+    hypergeometric pmf with log-gamma/log-comb and summing relative tail weights
+    keeps both extreme and large tables accurate without the old normal
+    approximation discontinuity at n=2000.
+    """
     n = a + b + c + d
     if n == 0:
         return None
     row1 = a + b
     col1 = a + c
-    # Degenerate 2x2 margins (all outcomes identical or one exposure row/column
-    # empty) have no evidence of association: Fisher two-sided p = 1.0.  The
-    # large-n normal approximation used to return None here, which made
-    # p-values disappear for degenerate tables above 2000 rows.
     if row1 == 0 or row1 == n or col1 == 0 or col1 == n:
         return 1.0
-    if n > 2000:
-        # 大样本用两比例 z 近似，避免巨大的组合数；MVP 数据通常很小。
-        p1 = a / row1
-        p2 = c / (c + d)
-        pooled = col1 / n
-        se = math.sqrt(pooled * (1 - pooled) * (1 / row1 + 1 / (c + d))) if 0 < pooled < 1 else 0
-        if se == 0:
-            return 1.0
-        z = abs(p1 - p2) / se
-        return math.erfc(z / math.sqrt(2))
-    denom = math.comb(n, col1)
-    if denom == 0:
-        return None
-    observed = (math.comb(row1, a) * math.comb(n - row1, col1 - a)) / denom
-    total = 0.0
     lo = max(0, col1 - (n - row1))
     hi = min(row1, col1)
-    for x in range(lo, hi + 1):
-        prob = (math.comb(row1, x) * math.comb(n - row1, col1 - x)) / denom
-        if prob <= observed + 1e-15:
-            total += prob
-    return min(1.0, total)
+    log_obs = _hypergeom_logpmf(a, row1, col1, n)
+    # Relative tolerance preserves the "<= observed probability" definition and
+    # handles tied tables whose log probabilities differ by rounding noise.
+    threshold = log_obs + 1e-12
+    mode = _hypergeom_mode(row1, col1, n, lo, hi)
+    if _hypergeom_logpmf(mode, row1, col1, n) <= threshold + 1e-15:
+        # The observed table is (tied for) the most likely table: every possible
+        # table qualifies, so the two-sided p-value is exactly 1.
+        return 1.0
+    left_end = _fisher_left_end(row1, col1, n, lo, mode, threshold)
+    right_start = _fisher_right_start(row1, col1, n, hi, mode, threshold)
+    relative_total = _fisher_left_relative(row1, col1, n, lo, left_end, log_obs)
+    relative_total += _fisher_right_relative(row1, col1, n, hi, right_start, log_obs)
+    if relative_total <= 0.0:
+        # All qualifying terms underflowed relative to the observed probability.
+        if log_obs < -745.0:
+            return 0.0
+        return math.exp(log_obs)
+    log_total = log_obs + math.log(relative_total)
+    if log_total >= 0.0:
+        return 1.0
+    if log_total < -745.0:
+        return 0.0
+    return min(1.0, math.exp(log_total))
+
+
+def two_by_two_estimate(
+    a: int, b: int, c: int, d: int, *, z: float = _Z95
+) -> dict[str, Any]:
+    """Unified 2x2 odds ratio + Woolf CI with conditional Haldane-Anscombe.
+
+    Degenerate margins (empty row/column) return ``None`` estimates; the 0.5
+    correction is applied only when a non-degenerate table has a zero cell, and
+    only to OR/CI estimation (the caller's hypothesis test stays on raw counts).
+    """
+    if min(a, b, c, d) < 0:
+        raise ValueError("2x2 counts must be non-negative")
+    if _is_degenerate_margin(a, b, c, d):
+        return {
+            "odds_ratio": None,
+            "ci_low": None,
+            "ci_high": None,
+            "ln_or_variance": None,
+            "correction_applied": False,
+            "degenerate": True,
+        }
+    correction = 0 in (a, b, c, d)
+    if correction:
+        aa, bb, cc, dd = a + 0.5, b + 0.5, c + 0.5, d + 0.5
+    else:
+        aa, bb, cc, dd = float(a), float(b), float(c), float(d)
+    odds_ratio = (aa * dd) / (bb * cc) if bb * cc else None
+    ci_low = ci_high = None
+    variance = 1 / aa + 1 / bb + 1 / cc + 1 / dd
+    if odds_ratio is not None and odds_ratio > 0 and variance > 0:
+        se = math.sqrt(variance)
+        log_or = math.log(odds_ratio)
+        ci_low = math.exp(log_or - z * se)
+        ci_high = math.exp(log_or + z * se)
+    return {
+        "odds_ratio": odds_ratio,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "ln_or_variance": variance,
+        "correction_applied": correction,
+        "degenerate": False,
+    }
 
 
 def analyze_amr_association(
@@ -236,25 +397,34 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
     """Pooled Mantel–Haenszel odds ratio with Greenland–Robins 95% CI.
 
     Each stratum is ``(a, b, c, d)`` = gene+/resistant, gene+/susceptible,
-    gene-/resistant, gene-/susceptible. Zero cells in a stratum receive the
-    Haldane–Anscombe 0.5 correction for that stratum only.
+    gene-/resistant, gene-/susceptible. Degenerate strata (empty row or column)
+    carry no information and are skipped with a diagnostic. Non-degenerate
+    strata with a zero cell receive the Haldane–Anscombe 0.5 correction for the
+    OR/CI estimate only; the MH chi-square test and hypergeometric variance use
+    the original observed counts.
     """
     diagnostics: list[str] = []
-    clean: list[tuple[float, float, float, float]] = []
+    corrected_strata: list[tuple[float, float, float, float]] = []
+    raw_strata: list[tuple[int, int, int, int]] = []
     observed_n = 0
     for a, b, c, d in strata:
         if min(a, b, c, d) < 0:
             raise ValueError("stratum counts must be non-negative")
-        if a + b + c + d == 0:
+        n = a + b + c + d
+        if n == 0:
             diagnostics.append("empty stratum skipped")
             continue
-        observed_n += a + b + c + d
+        if _is_degenerate_margin(a, b, c, d):
+            diagnostics.append("degenerate stratum (empty row/column) skipped")
+            continue
+        observed_n += n
+        raw_strata.append((a, b, c, d))
         if 0 in (a, b, c, d):
-            diagnostics.append("zero cell in stratum: 0.5 correction applied")
-            clean.append((a + 0.5, b + 0.5, c + 0.5, d + 0.5))
+            diagnostics.append("zero cell in stratum: 0.5 correction applied to OR/CI")
+            corrected_strata.append((a + 0.5, b + 0.5, c + 0.5, d + 0.5))
         else:
-            clean.append((float(a), float(b), float(c), float(d)))
-    if not clean:
+            corrected_strata.append((float(a), float(b), float(c), float(d)))
+    if not corrected_strata:
         return {
             "odds_ratio": None,
             "ci_low": None,
@@ -264,33 +434,27 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
             "n": 0,
             "diagnostics": [*diagnostics, "no usable strata"],
         }
+
     rs: list[float] = []
     ss: list[float] = []
-    observed = 0.0
-    expected = 0.0
-    hypergeometric_var = 0.0
-    for aa, bb, cc, dd in clean:
-        n = aa + bb + cc + dd
-        r = aa * dd / n
-        s = bb * cc / n
-        rs.append(r)
-        ss.append(s)
-        observed += aa
-        expected += (aa + bb) * (aa + cc) / n
-        if n > 1:
-            hypergeometric_var += (aa + bb) * (cc + dd) * (aa + cc) * (bb + dd) / (n * n * (n - 1))
+    for aa, bb, cc, dd in corrected_strata:
+        n_stratum = aa + bb + cc + dd
+        rs.append(aa * dd / n_stratum)
+        ss.append(bb * cc / n_stratum)
     sum_r = sum(rs)
     sum_s = sum(ss)
     odds_ratio = sum_r / sum_s if sum_s else None
     ci_low = ci_high = None
-    if odds_ratio is not None and odds_ratio > 0:
-        # Greenland–Robins variance of ln(OR_MH).
+    if odds_ratio is not None and odds_ratio > 0 and sum_r > 0 and sum_s > 0:
+        # Greenland–Robins variance of ln(OR_MH):
+        #   A/(2 R^2) + B/(2 R S) + C/(2 S^2), with B summed unhalved.
         term_a = term_b = term_c = 0.0
-        for aa, bb, cc, dd in clean:
-            n = aa + bb + cc + dd
-            term_a += (aa + dd) * aa * dd / (n * n)
-            term_b += ((aa + dd) * bb * cc + (bb + cc) * aa * dd) / (2 * n * n)
-            term_c += (bb + cc) * bb * cc / (n * n)
+        for aa, bb, cc, dd in corrected_strata:
+            n_stratum = aa + bb + cc + dd
+            n2 = n_stratum * n_stratum
+            term_a += (aa + dd) * aa * dd / n2
+            term_b += ((aa + dd) * bb * cc + (bb + cc) * aa * dd) / n2
+            term_c += (bb + cc) * bb * cc / n2
         var = (
             term_a / (2 * sum_r * sum_r)
             + term_b / (2 * sum_r * sum_s)
@@ -301,6 +465,19 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
             log_or = math.log(odds_ratio)
             ci_low = math.exp(log_or - _Z95 * se)
             ci_high = math.exp(log_or + _Z95 * se)
+
+    # MH chi-square test statistic on the original (uncorrected) counts.
+    observed = 0.0
+    expected = 0.0
+    hypergeometric_var = 0.0
+    for a, b, c, d in raw_strata:
+        n = a + b + c + d
+        observed += a
+        expected += (a + b) * (a + c) / n
+        if n > 1:
+            hypergeometric_var += (
+                (a + b) * (c + d) * (a + c) * (b + d) / (n * n * (n - 1))
+            )
     p_value = None
     if hypergeometric_var > 0:
         chi2 = (observed - expected) ** 2 / hypergeometric_var
@@ -310,7 +487,7 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
         "ci_low": ci_low,
         "ci_high": ci_high,
         "p_value": p_value,
-        "n_strata": len(clean),
+        "n_strata": len(corrected_strata),
         "n": int(observed_n),
         "diagnostics": diagnostics,
     }
@@ -409,30 +586,34 @@ def associate_counts(
     n = a + b + c + d
     if n == 0:
         return StatResult(session_id="", table=table, n=0, diagnostics=diagnostics)
-    aa, bb, cc, dd = float(a), float(b), float(c), float(d)
-    if 0 in (a, b, c, d):
-        aa, bb, cc, dd = a + 0.5, b + 0.5, c + 0.5, d + 0.5
-        diagnostics.append("zero cell(s): Haldane-Anscombe 0.5 correction applied to OR/CI")
-    odds_ratio = (aa * dd) / (bb * cc) if bb * cc else None
-    ci_low = ci_high = None
-    if odds_ratio is not None and odds_ratio > 0:
-        se = math.sqrt(1 / aa + 1 / bb + 1 / cc + 1 / dd)
-        log_or = math.log(odds_ratio)
-        ci_low = math.exp(log_or - _Z95 * se)
-        ci_high = math.exp(log_or + _Z95 * se)
-    if n > 2000:
+    if _is_degenerate_margin(a, b, c, d):
         diagnostics.append(
-            "n>2000: p-value uses a two-proportion normal approximation, not Fisher exact"
+            "degenerate 2x2 table (empty exposure or outcome margin): "
+            "odds ratio/CI not estimable; Fisher p=1"
         )
+        p_degenerate = _fisher_two_sided(a, b, c, d)
+        return StatResult(
+            session_id="",
+            table=table,
+            odds_ratio=None,
+            ci_low=None,
+            ci_high=None,
+            p_value=p_degenerate,
+            n=n,
+            diagnostics=diagnostics,
+        )
+    estimate = two_by_two_estimate(a, b, c, d)
+    if estimate["correction_applied"]:
+        diagnostics.append("zero cell(s): Haldane-Anscombe 0.5 correction applied to OR/CI")
     p_value = _fisher_two_sided(a, b, c, d)
     if p_value is None:
         diagnostics.append("Fisher exact test unavailable")
     return StatResult(
         session_id="",
         table=table,
-        odds_ratio=odds_ratio,
-        ci_low=ci_low,
-        ci_high=ci_high,
+        odds_ratio=estimate["odds_ratio"],
+        ci_low=estimate["ci_low"],
+        ci_high=estimate["ci_high"],
         p_value=p_value,
         n=n,
         diagnostics=diagnostics,

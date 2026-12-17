@@ -574,6 +574,9 @@ Exact visibility depends on the profile. Ask the server first:
   "api": "mcp",
   "profile": "cloud",
   "max_data_class": "D1",
+  "read_only": false,
+  "write_paths_available": true,
+  "local_confirmation_available": true,
   "plannable_task_types": ["analyze", "reanalyze", "curate", "mine", "write", "research"],
   "recommended_write_path": "bacmap_create_plan -> user confirms in bacmap CLI/Web -> bacmap_get_plan -> bacmap_task_status",
   "long_running": "explicit task handles (bacmap_task_status polling)",
@@ -644,7 +647,9 @@ Three channels:
 
 1. **Web link** (default): `confirm_url` → plan page → **Confirm and submit**.
 2. **Local dialog** (stdio): ask the agent to call `bacmap_confirm_plan_locally`; a zenity/kdialog
-   dialog shows plan ID/version/hash; the click is the confirmation (`actor=local-dialog`).
+   dialog shows the full plan parameters (scripts/drafts, paths, input fingerprints), rationale,
+   ID/version/hash. It is available only to the client that created the plan, and the click is the
+   confirmation (`actor=local-dialog`).
 3. **Pre-authorisation** (admin, optional): by default only analyze plans over registered samples;
    `task_types`, `allow_directory_ingestion`, `allow_scripts` and `allow_drafts` can explicitly
    broaden it for automated iteration (`actor=policy:auto-confirm`).
@@ -664,7 +669,9 @@ Invariants:
 - Single use: confirming twice submits the same deterministic task IDs once;
 - A model cannot confirm; MCP elicitation and client tool approvals are not accepted;
 - Plans are scoped to the creating MCP client: another client gets `forbidden` for
-  `bacmap_get_plan` / `bacmap_revise_plan`.
+  `bacmap_get_plan` / `bacmap_revise_plan` / `bacmap_confirm_plan_locally`;
+- Task status/result/cancel/watch/notifications are scoped to tasks this client submitted
+  directly or through its own plan.
 
 ### 5.3 Poll
 

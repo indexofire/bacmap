@@ -361,9 +361,10 @@ class TestAcpStdio:
         assert second[0].type == "RUN_STARTED"
         # 清理，避免泄漏子进程
     def test_permission_decisions_default(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("MOCK_ACP_MODE", "permission")
         script = _write_mock(tmp_path, "acp_mock.py", ACP_MOCK)
-        cfg = self._cfg(tmp_path, script, auto=False)
+        cfg = self._cfg(tmp_path, script, auto=False).model_copy(
+            update={"env": {"MOCK_ACP_MODE": "permission"}}
+        )
 
         async def run():
             return await _collect(AcpStdioBackend(cfg, tmp_path), _ctx())
@@ -375,9 +376,10 @@ class TestAcpStdio:
         # 第一个是 bacmap 只读（allow），第二个是破坏性 bash（reject）
         # 次序与 mock 发出顺序一致：allow 后 reject —— 由 optionId 区分在下面测试
     def test_permission_auto_approve(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("MOCK_ACP_MODE", "permission")
         script = _write_mock(tmp_path, "acp_mock.py", ACP_MOCK)
-        cfg = self._cfg(tmp_path, script, auto=True)
+        cfg = self._cfg(tmp_path, script, auto=True).model_copy(
+            update={"env": {"MOCK_ACP_MODE": "permission"}}
+        )
 
         async def run():
             return await _collect(AcpStdioBackend(cfg, tmp_path), _ctx())

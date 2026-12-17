@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,31 @@ class ExternalAgentConfig(BaseModel):
     enabled: bool = True
     api_key_env: str = ""
     auto_approve_permissions: bool = False
+    # Explicit minimal env passed to the external process (overrides base
+    # whitelist; BACMAP_WEB_*/BACMAP_MCP_*/BACMAP_DEBUG*/BACMAP_HOME filtered).
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("allowed_roles")
+    @classmethod
+    def _no_user_role(cls, value: list[str]) -> list[str]:
+        cleaned = [str(item).strip() for item in value if str(item).strip()]
+        if "user" in cleaned:
+            raise ValueError(
+                "外部后端 allowed_roles 不得授予 user 角色（ADR-21）"
+            )
+        return cleaned
+
+    @field_validator("env")
+    @classmethod
+    def _valid_env(cls, value: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("外部后端 env 键不能为空")
+            if not isinstance(item, str):
+                raise ValueError("外部后端 env 值必须是字符串")
+            out[key] = item
+        return out
 
     @field_validator("url")
     @classmethod
@@ -79,14 +104,98 @@ class WebChatConfig(BaseModel):
     default_backend: str = "builtin"
     builtin: BuiltinChatConfig = Field(default_factory=BuiltinChatConfig)
     external: list[ExternalAgentConfig] = Field(default_factory=list)
+    # Set when optional chat config was malformed and chat was degraded off;
+    # exposed on the capabilities surface so degradation is observable.
+    degraded_reason: str = ""
 
     @property
     def enabled(self) -> bool:
         return self.mode != "off"
 
 
+def _invalid_chat_config(
+    reason: str,
+    *,
+    builtin: BuiltinChatConfig | None = None,
+    external: list[ExternalAgentConfig] | None = None,
+) -> WebChatConfig:
+    """Fail-closed optional chat config while keeping the Web core alive."""
+    return WebChatConfig(
+        mode="off",
+        builtin=builtin or BuiltinChatConfig(),
+        external=external or [],
+        degraded_reason=reason[:300],
+    )
+
+
+def _degrade(reason: str, *, builtin: BuiltinChatConfig | None = None,
+             external: list[ExternalAgentConfig] | None = None) -> WebChatConfig:
+    logger.warning("chat config: %s", reason)
+    return _invalid_chat_config(reason, builtin=builtin, external=external)
+
+
+def _parse_builtin(raw: dict[str, Any]) -> BuiltinChatConfig | str:
+    if "builtin" not in raw:
+        return BuiltinChatConfig()
+    builtin_raw = raw.get("builtin")
+    if not isinstance(builtin_raw, dict):
+        return "web.chat.builtin 配置无效（应为表），已禁用对话"
+    try:
+        return BuiltinChatConfig(**builtin_raw)
+    except (ValidationError, TypeError, ValueError) as exc:
+        return f"web.chat.builtin 配置无效，已禁用对话: {exc}"
+
+
+def _parse_externals(raw: dict[str, Any]) -> list[ExternalAgentConfig] | str:
+    external_raw = raw.get("external", [])
+    if external_raw is not None and not isinstance(external_raw, list):
+        return "web.chat.external 配置无效（应为数组），已禁用对话"
+    externals: list[ExternalAgentConfig] = []
+    for entry in external_raw or []:
+        if not isinstance(entry, dict):
+            logger.warning(
+                "chat config: skipping invalid external agent entry %r", entry
+            )
+            continue
+        try:
+            externals.append(ExternalAgentConfig(**entry))
+        except (ValidationError, ValueError, TypeError) as exc:
+            logger.warning(
+                "chat config: skipping invalid external agent %r: %s",
+                entry.get("id", "?"),
+                exc,
+            )
+    return externals
+
+
+def _resolve_default_backend(
+    raw: dict[str, Any],
+    mode: str,
+    external_ids: list[str],
+) -> str | None:
+    raw_default = raw.get("default_backend")
+    if raw_default is None:
+        if mode in ("builtin", "both"):
+            return "builtin"
+        if mode == "external" and external_ids:
+            return external_ids[0]
+        return "builtin"
+    if not isinstance(raw_default, str) or not raw_default.strip():
+        return None
+    default_backend = raw_default.strip()
+    if mode == "off":
+        return default_backend
+    builtin_ok = default_backend == "builtin" and mode in ("builtin", "both")
+    external_ok = default_backend in external_ids and mode in ("external", "both")
+    return default_backend if (builtin_ok or external_ok) else None
+
+
 def load_chat_config(config_path: Path) -> WebChatConfig:
-    """从 config.toml 解析 ``[web.chat]``；缺文件/缺段返回默认 off。"""
+    """从 config.toml 解析 ``[web.chat]``；缺文件/缺段返回默认 off。
+
+    可选聊天配置的任何类型/校验错误都只降级当前聊天能力（mode=off 并记录
+    ``degraded_reason``），绝不向上抛出拖垮 Web 启动或核心任务/计划路由。
+    """
     if not Path(config_path).is_file():
         return WebChatConfig()
     try:
@@ -99,29 +208,34 @@ def load_chat_config(config_path: Path) -> WebChatConfig:
         return WebChatConfig()
     raw = web["chat"]
 
-    builtin_raw = raw.get("builtin", {})
-    builtin = (
-        BuiltinChatConfig(**builtin_raw) if isinstance(builtin_raw, dict) else BuiltinChatConfig()
-    )
-    externals: list[ExternalAgentConfig] = []
-    for entry in raw.get("external", []) or []:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            externals.append(ExternalAgentConfig(**entry))
-        except ValueError as exc:
-            logger.warning(
-                "chat config: skipping invalid external agent %r: %s",
-                entry.get("id", "?"),
-                exc,
-            )
+    parsed_builtin = _parse_builtin(raw)
+    if isinstance(parsed_builtin, str):
+        return _degrade(parsed_builtin)
+    builtin = parsed_builtin
+    parsed_externals = _parse_externals(raw)
+    if isinstance(parsed_externals, str):
+        return _degrade(parsed_externals, builtin=builtin)
+    externals = parsed_externals
+
     mode = raw.get("mode", "off")
     if mode not in ("off", "builtin", "external", "both"):
-        logger.warning("chat config: unknown mode %r; falling back to off", mode)
-        mode = "off"
+        return _degrade(
+            f"web.chat.mode 无效（{mode!r}），已禁用对话",
+            builtin=builtin,
+            external=externals,
+        )
+    external_ids = [item.id for item in externals if item.enabled]
+    default_backend = _resolve_default_backend(raw, mode, external_ids)
+    if default_backend is None:
+        return _degrade(
+            f"web.chat.default_backend 无效（{raw.get('default_backend')!r} "
+            f"与 mode={mode!r} 不匹配），已禁用对话",
+            builtin=builtin,
+            external=externals,
+        )
     return WebChatConfig(
         mode=mode,
-        default_backend=str(raw.get("default_backend", "builtin")),
+        default_backend=default_backend,
         builtin=builtin,
         external=externals,
     )

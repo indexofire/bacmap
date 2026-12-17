@@ -9,9 +9,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError as PydanticValidationError
 
 from bacmap.agent.chat.agui import (
     AgUiEvent,
@@ -26,7 +29,11 @@ from bacmap.agent.chat.agui import (
     new_id,
 )
 from bacmap.agent.chat.config import WebChatConfig
-from bacmap.agent.chat.external import validate_plan_card, validate_task_ref
+from bacmap.agent.chat.external import (
+    validate_figure_ref,
+    validate_plan_card_ref,
+    validate_task_ref,
+)
 from bacmap.agent.chat.types import (
     BackendInfo,
     ChatActor,
@@ -41,9 +48,39 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 16_000
 _CARD_EVENTS = ("bacmap.plan_card", "bacmap.task_ref", "bacmap.figure_ref")
+_STREAM_CLOSE_TIMEOUT = 2.0
+
+_ACTIVE_RUNS: set[tuple[str, str]] = set()
+_ACTIVE_RUNS_LOCK = threading.Lock()
 
 BuiltinFactory = Callable[[], ChatBackend]
 ExternalFactory = Callable[[str], ChatBackend | None]
+
+
+class ChatRunConflictError(RuntimeError):
+    """同一会话已有运行（交互或自动解读）在进行。"""
+
+
+def _run_key(home: Path, session_id: str) -> tuple[str, str]:
+    try:
+        home_key = str(home.resolve())
+    except OSError:
+        home_key = str(home)
+    return home_key, session_id
+
+
+def _claim_active_run(home: Path, session_id: str) -> tuple[str, str]:
+    key = _run_key(home, session_id)
+    with _ACTIVE_RUNS_LOCK:
+        if key in _ACTIVE_RUNS:
+            raise ChatRunConflictError("a chat run is already active for this session")
+        _ACTIVE_RUNS.add(key)
+    return key
+
+
+def _release_active_run(key: tuple[str, str]) -> None:
+    with _ACTIVE_RUNS_LOCK:
+        _ACTIVE_RUNS.discard(key)
 
 
 def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
@@ -77,6 +114,16 @@ async def _aclose_stream(stream: AsyncIterator[AgUiEvent]) -> None:
     aclose = getattr(stream, "aclose", None)
     if callable(aclose):
         await aclose()
+
+
+async def _bounded_aclose_stream(stream: AsyncIterator[AgUiEvent]) -> None:
+    """Best-effort bounded cleanup; never mask persistence or original error."""
+    try:
+        await asyncio.wait_for(
+            _aclose_stream(stream), timeout=_STREAM_CLOSE_TIMEOUT
+        )
+    except Exception as exc:
+        logger.warning("chat: backend stream cleanup failed: %s", exc)
 
 
 class ChatOrchestrator:
@@ -127,6 +174,44 @@ class ChatOrchestrator:
         self._external_avail_cache[ext.id] = result
         return result
 
+    def _default_backend_id(self) -> str:
+        configured = (self._config.default_backend or "").strip()
+        mode = self._config.mode
+        if configured == "builtin":
+            if mode in ("builtin", "both"):
+                return "builtin"
+        elif configured and mode in ("external", "both"):
+            ext = next(
+                (item for item in self._config.external if item.id == configured),
+                None,
+            )
+            if ext is not None and ext.enabled:
+                return configured
+        if mode in ("builtin", "both"):
+            return "builtin"
+        if mode in ("external", "both"):
+            for item in self._config.external:
+                if item.enabled:
+                    return item.id
+        return configured or "builtin"
+
+    def default_backend_id(self) -> str:
+        return self._default_backend_id()
+
+    def effective_backend_id(
+        self, requested: str | None, session_backend_id: str = ""
+    ) -> str:
+        chosen = (requested or "").strip() or (session_backend_id or "").strip()
+        return chosen or self._default_backend_id()
+
+    def supports_attachments(self, backend_id: str) -> bool:
+        return backend_id == "builtin"
+
+    def is_session_active(self, session_id: str) -> bool:
+        key = _run_key(self._home, session_id)
+        with _ACTIVE_RUNS_LOCK:
+            return key in _ACTIVE_RUNS
+
     def available_backends(self, actor: ChatActor) -> list[BackendInfo]:
         out: list[BackendInfo] = []
         if self._config.mode in ("builtin", "both"):
@@ -146,9 +231,10 @@ class ChatOrchestrator:
                     protocol="pydantic-ai",
                     available=available,
                     reason=reason,
+                    supports_attachments=True,
                 )
             )
-        if self._config.mode in ("external", "both"):
+        if self._config.mode in ("external", "both") and actor.role != "user":
             for ext in self._config.external:
                 if not ext.enabled:
                     continue
@@ -163,17 +249,25 @@ class ChatOrchestrator:
                         protocol=ext.protocol,
                         available=available,
                         reason=reason,
+                        supports_attachments=False,
                     )
                 )
         return out
 
     def capabilities_payload(self, actor: ChatActor) -> dict[str, Any]:
+        reason = self._config.degraded_reason or (
+            "" if self._config.enabled else "chat is disabled (web.chat.mode = off)"
+        )
         return {
             "enabled": self._config.enabled,
+            "available": bool(
+                self._config.enabled and not self._config.degraded_reason
+            ),
             "mode": self._config.mode,
-            "default_backend": self._config.default_backend,
+            "default_backend": self._default_backend_id(),
             "backends": [b.model_dump(mode="json") for b in self.available_backends(actor)],
             "can_confirm_plans": actor.can_confirm_plans,
+            "reason": reason,
         }
 
     # ---- 后端解析 ---------------------------------------------------------------
@@ -193,6 +287,7 @@ class ChatOrchestrator:
         if (
             ext is None
             or not ext.enabled
+            or actor.role == "user"
             or not (actor.is_admin or actor.role in ext.allowed_roles)
         ):
             raise KeyError(f"backend not available for this user: {backend_id}")
@@ -214,7 +309,7 @@ class ChatOrchestrator:
     def validate_backend(self, backend_id: str | None, actor: ChatActor) -> None:
         """运行前置校验：后端对该操作者可用，否则 KeyError/RuntimeError。"""
         self._resolve_backend(
-            backend_id or self._config.default_backend,
+            backend_id or self._default_backend_id(),
             actor,
         )
 
@@ -238,57 +333,75 @@ class ChatOrchestrator:
         if len(text) > MAX_MESSAGE_CHARS:
             raise ValueError(f"message too long (>{MAX_MESSAGE_CHARS} chars)")
 
-        with ChatStore(self._db) as store:
-            session = store.get_session(session_id, actor.user_id)
-            if session is None:
-                raise KeyError(session_id)
-            resolved_backend_id = (
-                backend_id or session.backend_id or self._config.default_backend
+        active_key = _claim_active_run(self._home, session_id)
+        try:
+            with ChatStore(self._db) as store:
+                session = store.get_session(session_id, actor.user_id)
+                if session is None:
+                    raise KeyError(session_id)
+                resolved_backend_id = self.effective_backend_id(
+                    backend_id, session.backend_id
+                )
+                backend = self._resolve_backend(resolved_backend_id, actor)
+                if attachments and not self.supports_attachments(resolved_backend_id):
+                    raise ValueError("chat backend does not support attachments")
+                history = store.list_recent_messages(
+                    session_id,
+                    actor.user_id,
+                    limit=self._config.builtin.max_history_messages,
+                )
+                store.append_message(
+                    session_id, actor.user_id, role="user", content=text
+                )
+                if session.backend_id != resolved_backend_id:
+                    store.update_session(
+                        session_id, actor.user_id, backend_id=resolved_backend_id
+                    )
+
+            ctx = ChatRunContext(
+                session_id=session_id,
+                thread_id=thread_id or session_id,
+                run_id=run_id or new_id("run_"),
+                message=text,
+                history=history,
+                actor=actor,
+                page_context=page_context,
+                attachments=attachments or [],
+                backend_id=resolved_backend_id,
             )
-            backend = self._resolve_backend(resolved_backend_id, actor)
-            history = store.list_recent_messages(
+            collector = _RunCollector(
+                self._db,
                 session_id,
                 actor.user_id,
-                limit=self._config.builtin.max_history_messages,
+                engine=self._engine,
+                actor=actor,
+                home=self._home,
             )
-            store.append_message(session_id, actor.user_id, role="user", content=text)
-
-        ctx = ChatRunContext(
-            session_id=session_id,
-            thread_id=thread_id or session_id,
-            run_id=run_id or new_id("run_"),
-            message=text,
-            history=history,
-            actor=actor,
-            page_context=page_context,
-            attachments=attachments or [],
-            backend_id=resolved_backend_id,
-        )
-        collector = _RunCollector(
-            self._db,
-            session_id,
-            actor.user_id,
-            engine=self._engine,
-            actor=actor,
-        )
-        stream = backend.run_stream(ctx)
-        cancelled = False
-        try:
-            async for event in stream:
-                collector.collect(event)
-                yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            cancelled = True
-            raise
-        finally:
+            stream = backend.run_stream(ctx)
+            cancelled = False
             try:
-                await _aclose_stream(stream)
+                async for event in stream:
+                    projected = collector.collect(event)
+                    if projected is not None:
+                        yield projected
+            except (asyncio.CancelledError, GeneratorExit):
+                cancelled = True
+                raise
             finally:
-                collector.persist(resolved_backend_id, cancelled=cancelled)
+                try:
+                    collector.persist(resolved_backend_id, cancelled=cancelled)
+                finally:
+                    await _bounded_aclose_stream(stream)
+        finally:
+            _release_active_run(active_key)
 
 
 class _RunCollector:
-    """累积一次运行的 assistant 产出（文本/思考/工具调用/卡片）并落库。"""
+    """累积一次运行的 assistant 产出（文本/思考/工具调用/卡片）并落库。
+
+    CustomEvent 卡片是唯一净化入口：校验/按权威记录重建后才同时进入 SSE
+    与持久化；非法或未知事件直接丢弃。
+    """
 
     def __init__(
         self,
@@ -298,12 +411,17 @@ class _RunCollector:
         *,
         engine: Any = None,
         actor: ChatActor | None = None,
+        home: Path | None = None,
     ) -> None:
         self._db = db
         self._session_id = session_id
         self._owner = owner_user_id
         self._engine = engine
         self._actor = actor
+        if home is None:
+            db_path = Path(db)
+            home = db_path.parent.parent if db_path.parent.name == "data" else db_path.parent
+        self._home = Path(home)
         self._content: list[str] = []
         self._thinking: list[str] = []
         self._tool_calls: dict[str, dict[str, Any]] = {}
@@ -313,7 +431,27 @@ class _RunCollector:
         self._errors: list[str] = []
         self._finished = False
 
-    def collect(self, event: AgUiEvent) -> None:
+    def collect(self, event: AgUiEvent) -> AgUiEvent | None:
+        if isinstance(event, CustomEvent):
+            if event.name in _CARD_EVENTS:
+                card = self._project_card(event)
+                if card is None:
+                    return None
+                self._cards.append(card)
+                self._link_tasks(card)
+                value = {key: item for key, item in card.items() if key != "kind"}
+                return CustomEvent(name=event.name, value=value)
+            if event.name == "bacmap.queue_status":
+                raw = event.value if isinstance(event.value, dict) else {}
+                queued = raw.get("queued")
+                endpoint = raw.get("endpoint", "")
+                if not isinstance(queued, bool) or not isinstance(endpoint, str):
+                    return None
+                return CustomEvent(
+                    name=event.name,
+                    value={"queued": queued, "endpoint": endpoint[:128]},
+                )
+            return None
         if isinstance(event, TextMessageContentEvent):
             self._content.append(event.delta)
         elif isinstance(event, ThinkingTextMessageContentEvent):
@@ -338,68 +476,153 @@ class _RunCollector:
             self._errors.append(event.message)
         elif isinstance(event, RunFinishedEvent):
             self._finished = True
-        elif isinstance(event, CustomEvent) and event.name in _CARD_EVENTS:
-            self._collect_card(event)
+        return event
 
     def _task_visible(self, task_id: str) -> bool:
         if self._engine is None or self._actor is None:
             return False
         try:
             task = self._engine.get_task(task_id)
-        except KeyError:
+        except Exception:
             return False
         if self._actor.can_read_all:
             return True
         return str(task.get("submitted_by", "")) == self._actor.username
 
-    def _plan_visible(self, *, plan_id: str, version: int, plan_hash: str) -> bool:
+    def _authoritative_plan(
+        self, *, plan_id: str, version: int, plan_hash: str
+    ) -> Any | None:
         if self._engine is None or self._actor is None:
-            return False
+            return None
         db = getattr(self._engine, "db", None)
         if not db:
-            return False
+            return None
         from bacmap.application.errors import ApplicationError
         from bacmap.application.plans import PlanService
 
         try:
             rec = PlanService(self._engine, Path(str(db))).get(plan_id, version)
-        except (ApplicationError, sqlite3.Error, ValueError):
-            return False
+        except (
+            ApplicationError,
+            sqlite3.Error,
+            ValueError,
+            KeyError,
+            OSError,
+            PydanticValidationError,
+        ):
+            return None
         if rec.plan_hash != plan_hash:
-            return False
-        return bool(self._actor.can_read_all or rec.created_by == self._actor.username)
+            return None
+        if not (
+            self._actor.can_read_all or rec.created_by == self._actor.username
+        ):
+            return None
+        return rec
 
-    def _collect_card(self, event: CustomEvent) -> None:
-        raw_value = event.value if isinstance(event.value, dict) else {"value": event.value}
+    def _plan_card(self, raw_value: dict[str, Any]) -> dict[str, Any] | None:
+        ref = validate_plan_card_ref(raw_value)
+        if ref is None:
+            return None
+        rec = self._authoritative_plan(
+            plan_id=ref["plan_id"],
+            version=ref["version"],
+            plan_hash=ref["plan_hash"],
+        )
+        if rec is None or self._actor is None:
+            return None
+        can_confirm = bool(
+            self._actor.can_confirm_plans
+            and str(getattr(rec.state, "value", rec.state))
+            == "awaiting_confirmation"
+        )
+        return {
+            "kind": "bacmap.plan_card",
+            "plan_id": rec.plan_id,
+            "version": rec.version,
+            "state": str(getattr(rec.state, "value", rec.state)),
+            "plan_hash": rec.plan_hash,
+            "short_hash": rec.plan_hash[:12],
+            "rationale": rec.rationale,
+            "tasks": [task.model_dump(mode="json") for task in rec.tasks],
+            "task_ids": list(rec.task_ids),
+            "inputs": dict(rec.inputs),
+            "created_by": rec.created_by,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+            "confirmed_by": rec.confirmed_by,
+            "confirmed_at": rec.confirmed_at,
+            "message": rec.message,
+            "can_confirm": can_confirm,
+        }
+
+    def _run_visible(self, run_id: str) -> bool:
+        if self._engine is None or self._actor is None:
+            return False
+        from bacmap.store.runs import read_run
+
+        runs_db = self._home / "runs.sqlite"
+        try:
+            run = read_run(run_id, runs_db)
+        except Exception:
+            return False
+        if run is None or not run.task_id:
+            return False
+        if self._actor.can_read_all:
+            return True
+        try:
+            task = self._engine.get_task(run.task_id)
+        except Exception:
+            return False
+        return str(task.get("submitted_by", "")) == self._actor.username
+
+    def _chat_figure_exists(self, figure_id: str) -> bool:
+        from bacmap.agent.chat.attachments import ChatAttachmentStore
+
+        store = ChatAttachmentStore(self._home)
+        for kind in ("png", "pdf"):
+            try:
+                if store.figure_path(self._session_id, figure_id, kind) is not None:
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def _figure_card(self, raw_value: dict[str, Any]) -> dict[str, Any] | None:
+        value = validate_figure_ref(raw_value)
+        if value is None:
+            return None
+        run_id = str(value.get("run_id") or "")
+        storage = value["storage"]
+        if storage == "run":
+            if not run_id or not self._run_visible(run_id):
+                return None
+        else:
+            if run_id and not self._run_visible(run_id):
+                return None
+            if not self._chat_figure_exists(value["figure_id"]):
+                return None
+        return {"kind": "bacmap.figure_ref", **value}
+
+    def _project_card(self, event: CustomEvent) -> dict[str, Any] | None:
+        raw_value = event.value if isinstance(event.value, dict) else {}
         if event.name == "bacmap.plan_card":
-            can_confirm = bool(raw_value.get("can_confirm", False))
-            value = validate_plan_card(raw_value, can_confirm=can_confirm)
-            if value is None:
-                return
-            if not self._plan_visible(
-                plan_id=value["plan_id"],
-                version=int(value["version"]),
-                plan_hash=value["plan_hash"],
-            ):
-                return
-            visible_ids = [
-                tid for tid in value.get("task_ids", []) if self._task_visible(tid)
-            ]
-            value["task_ids"] = visible_ids
-        elif event.name == "bacmap.task_ref":
+            return self._plan_card(raw_value)
+        if event.name == "bacmap.task_ref":
             value = validate_task_ref(raw_value)
             if value is None or not self._task_visible(value["task_id"]):
-                return
-        elif event.name == "bacmap.figure_ref":
-            value = dict(raw_value)
-        else:
-            return
-        card = {"kind": event.name, **value}
-        self._cards.append(card)
-        ids = value.get("task_ids") or []
-        single = value.get("task_id")
+                return None
+            return {"kind": "bacmap.task_ref", **value}
+        if event.name == "bacmap.figure_ref":
+            return self._figure_card(raw_value)
+        return None
+
+    def _link_tasks(self, card: dict[str, Any]) -> None:
+        ids = card.get("task_ids") or []
+        single = card.get("task_id")
         if isinstance(single, str) and single:
             ids = [*ids, single]
+        if card.get("kind") == "bacmap.plan_card":
+            ids = [tid for tid in ids if isinstance(tid, str) and self._task_visible(tid)]
         for tid in ids:
             if isinstance(tid, str) and tid and tid not in self._linked:
                 self._linked.add(tid)

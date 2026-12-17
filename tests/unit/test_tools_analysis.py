@@ -673,10 +673,7 @@ class TestDiagnoseFailure:
         assert r["error_type"] == "unknown"
 
     def test_log_path_no_log(self, tmp_path, monkeypatch):
-        # No log file at given path and no .snakemake/log either.
-        # diagnose_from_log falls back to failure_diagnostics._PROJECT_ROOT,
-        # so patch both module roots to keep the test off the real log dir.
-        monkeypatch.setattr(failure_diagnostics, "WORKFLOW_LOG_DIR", tmp_path / "no_log")
+        monkeypatch.setattr(failure_diagnostics, "WORKFLOW_LOG_DIR", tmp_path)
         r = _parse(tools.diagnose_failure({"log_path": str(tmp_path / "missing.log")}))
         assert r["error_type"] == "no_log"
 
@@ -685,21 +682,20 @@ class TestDiagnoseFailure:
         log_path.write_text(
             "Running rule shovill\nError locking directory workflows/bacmap\nTraceback shown.\n"
         )
-        monkeypatch.setattr(tools_pipeline, "_DEPLOYED_WORKFLOWS_DIR", tmp_path)
+        monkeypatch.setattr(failure_diagnostics, "WORKFLOW_LOG_DIR", tmp_path)
         r = _parse(tools.diagnose_failure({"log_path": str(log_path)}))
         assert r["error_type"] == "lock"
 
     def test_log_path_no_errors(self, tmp_path, monkeypatch):
         log_path = tmp_path / "snakemake.log"
         log_path.write_text("all good today\n")
-        monkeypatch.setattr(tools_pipeline, "_DEPLOYED_WORKFLOWS_DIR", tmp_path)
+        monkeypatch.setattr(failure_diagnostics, "WORKFLOW_LOG_DIR", tmp_path)
         r = _parse(tools.diagnose_failure({"log_path": str(log_path)}))
         assert r["error_type"] == "no_error"
 
     def test_fallback_to_default_log_dir(self, tmp_path, monkeypatch):
         # When neither stderr_text nor log_path given, handler uses the
-        # deployed $BACMAP_HOME/workflows/bacmap/.snakemake/log dir. Point the
-        # deployed dir + failure_diagnostics fallback to tmp → no_log.
+        # configured workflow log directory. Point it to empty tmp → no_log.
         monkeypatch.setattr(tools_pipeline, "_DEPLOYED_WORKFLOWS_DIR", tmp_path / "deployed")
         monkeypatch.setattr(failure_diagnostics, "WORKFLOW_LOG_DIR", tmp_path / "no_log")
         r = _parse(tools.diagnose_failure({}))

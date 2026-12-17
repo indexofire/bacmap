@@ -41,8 +41,14 @@ def serve(
 ) -> None:
     """解析 Profile → 构建服务 → 按传输运行。Profile 非法时拒绝启动（fail-closed）。"""
     from bacmap.config import debug_mode, debug_warning
+    from bacmap.interfaces.mcp.http import validate_http_host
     from bacmap.interfaces.mcp.server import build_server
 
+    if transport == "http":
+        try:
+            validate_http_host(host, uds=uds or None)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if debug_mode():
         print(debug_warning("bacmap start mcp"), file=sys.stderr)
     try:

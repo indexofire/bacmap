@@ -171,9 +171,16 @@ class TestDoctorDebug:
 
 
 class TestSandboxDebug:
-    def test_debug_implies_unsandboxed(self, debug):
+    def test_debug_does_not_imply_unsandboxed(self, debug, monkeypatch):
         from bacmap.agent.sandbox import SandboxExecutor
 
+        monkeypatch.delenv("BACMAP_ALLOW_UNSANDBOXED", raising=False)
+        assert SandboxExecutor(runners=[]).backend_name() == "unavailable"
+
+    def test_explicit_env_flag_allows_direct(self, debug, monkeypatch):
+        from bacmap.agent.sandbox import SandboxExecutor
+
+        monkeypatch.setenv("BACMAP_ALLOW_UNSANDBOXED", "1")
         assert SandboxExecutor(runners=[]).backend_name() == "direct"
 
     def test_no_debug_stays_unavailable(self, monkeypatch):

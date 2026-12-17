@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from bacmap.research.claims import validate_study_export_allowed
 from bacmap.research.models import (
     AnalysisPlan,
     AnalysisSession,
@@ -25,6 +26,7 @@ from bacmap.research.models import (
     Experiment,
     ExperimentStatus,
     PlanStatus,
+    ResearchError,
     Study,
 )
 from bacmap.research.publication import publication_readiness
@@ -334,11 +336,11 @@ def checklist_for_study(home: Path | str, study_id: str) -> Checklist:
             raise ValueError(f"no such study: {study_id}") from exc
         return build_checklist(
             study,
-            store.list_cohorts(study_id),
-            store.list_plans(study_id),
-            store.list_claims(study_id),
-            store.list_experiments(study_id),
-            store.list_sessions_by_study(study_id),
+            store.list_cohorts(study_id, limit=None),
+            store.list_plans(study_id, limit=None),
+            store.list_claims(study_id, limit=None),
+            store.list_experiments(study_id, limit=None),
+            store.list_sessions_by_study(study_id, limit=None),
         )
 
 
@@ -377,41 +379,15 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
             study = store.get_study(study_id)
         except KeyError as exc:
             raise ValueError(f"no such study: {study_id}") from exc
-        cohorts = store.list_cohorts(study_id)
-        plans = store.list_plans(study_id)
-        claims = store.list_claims(study_id)
-        experiments = store.list_experiments(study_id)
-        sessions = store.list_sessions_by_study(study_id)
-        analyses = store.list_analyses(study_id, limit=500)
+        cohorts = store.list_cohorts(study_id, limit=None)
+        plans = store.list_plans(study_id, limit=None)
+        claims = store.list_claims(study_id, limit=None)
+        experiments = store.list_experiments(study_id, limit=None)
+        sessions = store.list_sessions_by_study(study_id, limit=None)
+        analyses = store.list_analyses(study_id, limit=None)
     # 投稿包会离开本机进入投稿流程：ADR-16 数据边界只允许 D0–D2。
-    if study.data_class > 2:
-        raise ValueError(
-            f"study {study_id} data_class=D{study.data_class} exceeds D2; "
-            "submission packages are limited to D0-D2"
-        )
-    for session in sessions:
-        if session.data_class > 2:
-            raise ValueError(
-                f"session {session.session_id} data_class=D{session.data_class} exceeds D2; "
-                "submission packages are limited to D0-D2"
-            )
-    # Claim evidence exports embed linked sessions; a D2 study must not export
-    # evidence from a linked D3/D4 session either.
-    with ResearchStore(home_path) as research:
-        for claim in claims:
-            linked_session_id = str((claim.evidence or {}).get("session_id") or "")
-            if not linked_session_id:
-                continue
-            try:
-                linked_session = research.get_session(linked_session_id)
-            except KeyError:
-                continue
-            if linked_session.data_class > 2:
-                raise ValueError(
-                    f"claim {claim.claim_id} references session {linked_session_id} "
-                    f"data_class=D{linked_session.data_class} exceeds D2; "
-                    "submission packages are limited to D0-D2"
-                )
+    # 递归检查 Study 的所有会话与 Claim 证据引用，禁止静默 LIMIT 截断。
+    validate_study_export_allowed(home_path, study_id)
     target = Path(out_dir).expanduser().resolve()
     target.mkdir(parents=True, exist_ok=True)
     artifacts_dir = target / "artifacts"
@@ -422,6 +398,7 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
         checklist = build_checklist(study, cohorts, plans, claims, experiments, sessions)
     readiness = publication_readiness(home_path, study_id)
     files: list[PackageFile] = []
+    artifact_blockers: list[str] = []
     with ResearchStore(home_path) as research:
         for session in sessions:
             sid = session.session_id
@@ -442,6 +419,12 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
                     not resolved_source.is_relative_to(research_root)
                     or not resolved_source.is_file()
                 ):
+                    continue
+                if _sha256(resolved_source) != artifact.sha256:
+                    artifact_blockers.append(
+                        f"session {sid} artifact {artifact.kind.value} failed "
+                        "SHA256 verification"
+                    )
                     continue
                 session_dir.mkdir(exist_ok=True)
                 # Keep the source file name: a session can carry several figures
@@ -495,36 +478,48 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
     claims_dir = supplementary_dir / "claim-evidence"
     claims_dir.mkdir(exist_ok=True)
     if claims:
-        from bacmap.research.claim_export import export_claim_evidence
+        from bacmap.research.claim_export import render_claim_evidence
+        from bacmap.research.service import ResearchObjectService
 
+        context_service = ResearchObjectService(home_path)
+        generated_at = datetime.now(UTC).isoformat()
         for claim in claims:
             try:
-                export = export_claim_evidence(home_path, claim.claim_id, actor=actor)
-            except (KeyError, OSError, ValueError) as exc:
-                claim_blockers.append(f"claim {claim.claim_id}: evidence export failed: {exc}")
-                continue
-            source = Path(export["path"])
-            try:
-                resolved_claim = source.resolve()
-            except OSError:
-                claim_blockers.append(f"claim {claim.claim_id}: evidence export path invalid")
-                continue
-            if (
-                not resolved_claim.is_relative_to(research_root)
-                or not resolved_claim.is_file()
-            ):
+                context = context_service.claim_context(claim.claim_id)
+            except (KeyError, OSError, ValueError, ResearchError) as exc:
                 claim_blockers.append(
-                    f"claim {claim.claim_id}: evidence export file missing or outside research"
+                    f"claim {claim.claim_id}: evidence export failed: {exc}"
                 )
                 continue
-            dest = claims_dir / f"{claim.claim_id}.md"
-            shutil.copy2(resolved_claim, dest)
+            missing_evidence = list(context.get("missing_evidence") or [])
+            if missing_evidence:
+                claim_blockers.append(
+                    f"claim {claim.claim_id}: missing evidence: "
+                    + ", ".join(missing_evidence)
+                )
+            try:
+                text = render_claim_evidence(
+                    context, generated_at=generated_at, generated_by=actor
+                )
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                dest = claims_dir / f"{claim.claim_id}.md"
+                dest.write_text(text, encoding="utf-8")
+            except (KeyError, OSError, ValueError, ResearchError) as exc:
+                claim_blockers.append(
+                    f"claim {claim.claim_id}: evidence render failed: {exc}"
+                )
+                continue
+            if not Path(dest).is_file():
+                claim_blockers.append(
+                    f"claim {claim.claim_id}: evidence file missing"
+                )
+                continue
             files.append(
                 PackageFile(
                     kind="claim_evidence",
-                    source=str(resolved_claim),
+                    source=str(dest),
                     path=str(dest),
-                    sha256=_sha256(dest),
+                    sha256=digest,
                 )
             )
             claim_rows.append(
@@ -534,8 +529,9 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
                     "status": claim.status.value,
                     "evidence_level": claim.evidence_level.value,
                     "wording": claim.wording,
-                    "export_id": export["export_id"],
-                    "export_sha256": export["sha256"],
+                    "export_id": "",
+                    "export_sha256": digest,
+                    "missing_evidence": missing_evidence,
                 }
             )
     claims_json = supplementary_dir / "claims.json"
@@ -579,6 +575,7 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
         for gate in readiness.get("gates", [])
         for blocker in gate.get("blockers", [])
     ]
+    blockers.extend(artifact_blockers)
     blockers.extend(claim_blockers)
     package = SubmissionPackage(
         study_id=study_id,

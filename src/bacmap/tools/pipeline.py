@@ -318,19 +318,43 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+MAX_DIAGNOSE_STDERR_CHARS = 2 * 1024 * 1024
+
+
 @tool_handler
 def diagnose_failure(args: dict[str, Any], **kwargs: Any) -> str:
-    """Diagnose pipeline failure from Snakemake log or stderr text."""
-    from bacmap.core.analysis.failure_diagnostics import diagnose, diagnose_from_log
+    """Diagnose pipeline failure from an allowed workflow log or stderr text."""
+    from bacmap.core.analysis.failure_diagnostics import (
+        LogAccessError,
+        diagnose,
+        diagnose_from_log,
+        redact_diagnosis_paths,
+    )
 
-    stderr_text = args.get("stderr_text", "")
-    log_path = args.get("log_path", "")
+    stderr_text = str(args.get("stderr_text") or "")
+    raw_log_path = args.get("log_path")
+    log_path = str(raw_log_path).strip() if raw_log_path is not None else ""
 
-    if stderr_text:
-        result = diagnose(stderr_text)
-    elif log_path:
-        result = diagnose_from_log(log_path)
-    else:
-        result = diagnose_from_log(str(_DEPLOYED_WORKFLOWS_DIR / ".snakemake" / "log"))
+    try:
+        if stderr_text:
+            if len(stderr_text) > MAX_DIAGNOSE_STDERR_CHARS:
+                return json.dumps(
+                    {"error": f"stderr_text exceeds {MAX_DIAGNOSE_STDERR_CHARS} characters"},
+                    ensure_ascii=False,
+                )
+            result = diagnose(stderr_text)
+        elif log_path:
+            result = diagnose_from_log(log_path, extra_root=_DEPLOYED_WORKFLOWS_DIR)
+        else:
+            result = diagnose_from_log(None)
+            if result.error_type == "no_log":
+                deployed_logs = _DEPLOYED_WORKFLOWS_DIR / ".snakemake" / "log"
+                if deployed_logs.is_dir():
+                    result = diagnose_from_log(
+                        str(deployed_logs), extra_root=_DEPLOYED_WORKFLOWS_DIR
+                    )
+    except LogAccessError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
+    result.details = redact_diagnosis_paths(result.details)
     return json.dumps(result.to_dict(), ensure_ascii=False)

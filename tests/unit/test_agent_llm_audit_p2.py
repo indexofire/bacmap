@@ -81,15 +81,20 @@ def _endpoint(
     location: Literal["local", "lan", "cloud"] = "local",
     *,
     name: str = "e",
-    base_url: str = "http://127.0.0.1:9/v1",
+    base_url: str | None = None,
     max_concurrency: int = 1,
     request_timeout_s: int = 300,
     **extra: Any,
 ) -> LlmEndpoint:
+    resolved_base_url = base_url or (
+        "https://api.example.invalid/v1"
+        if location == "cloud"
+        else "http://127.0.0.1:9/v1"
+    )
     return LlmEndpoint(
         name=name,
         location=location,
-        base_url=base_url,
+        base_url=resolved_base_url,
         model="m",
         max_concurrency=max_concurrency,
         request_timeout_s=request_timeout_s,
@@ -261,6 +266,8 @@ class _FakeUpstream:
                 name="render_chart_from_data",
                 data_class="D1",
                 summary="fake gaxis tool",
+                side_effects=[],
+                needs_network=False,
                 input_schema={
                     "type": "object",
                     "properties": {"data_path": {"type": "string"}},
