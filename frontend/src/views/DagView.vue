@@ -213,6 +213,7 @@ onBeforeUnmount(() => {
             计划
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="git-branch" :size="25" /></span>
         <h1 class="pagehead__title">
           <span class="inline-actions" style="gap: 10px">
             <span class="mono" :title="id">{{ shortId(id, 20) }}</span>
@@ -259,7 +260,7 @@ onBeforeUnmount(() => {
 
     <template v-else-if="run">
       <div v-if="canApprove" class="card card--pad" style="margin-bottom: 16px">
-        <div class="card__title" style="margin-bottom: 8px">代码审核</div>
+        <div class="card__title" style="margin-bottom: 8px"><Icon name="shield-check" /> 代码审核</div>
         <p class="muted" style="margin-top: 0">
           本计划包含自写脚本或镜像构建节点。批准后工作流会从暂停处继续。
         </p>
@@ -315,7 +316,7 @@ onBeforeUnmount(() => {
 
       <div class="card" style="margin-bottom: 16px">
         <div class="card__head">
-          <div class="card__title">节点时间线</div>
+          <div class="card__title"><Icon name="git-branch" /> 节点时间线</div>
           <div class="card__hint">按执行顺序</div>
         </div>
         <div class="card__body">
@@ -351,7 +352,7 @@ onBeforeUnmount(() => {
 
       <div class="card">
         <div class="card__head">
-          <div class="card__title">产物</div>
+          <div class="card__title"><Icon name="layers" /> 产物</div>
           <div class="card__hint">内容寻址 · 点击查看</div>
         </div>
         <div class="table-wrap">
@@ -394,7 +395,7 @@ onBeforeUnmount(() => {
       <div class="card">
         <div class="card__head">
           <div class="card__title">
-            {{ preview.type }} · <span class="mono">{{ shortId(preview.row.sha256, 12) }}</span>
+            <Icon name="git-branch" /> {{ preview.type }} · <span class="mono">{{ shortId(preview.row.sha256, 12) }}</span>
           </div>
           <button class="btn btn--ghost btn--sm" type="button" @click="closePreview"><Icon name="x" :size="13" />关闭</button>
         </div>

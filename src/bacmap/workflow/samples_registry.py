@@ -862,6 +862,206 @@ def _scan_unpaired_longreads(
             continue
     return results
 
+_SAMPLE_SHEET_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _sheet_species(raw_species: str) -> str:
+    from bacmap.core.pathogen_registry import resolve_species
+
+    if not raw_species or raw_species.upper() in {"UNK", "未知"}:
+        return "UNK"
+    if len(raw_species) > 128:
+        raise ValueError("species 单元格过长（上限 128 字符）")
+    resolved = resolve_species(raw_species)
+    if resolved is None:
+        raise ValueError(
+            f"无法识别物种：{raw_species!r}（推荐三字母码 SEN/SBO/SAL、"
+            "SDY/SFL/SBY/SSO/SHI、ECO/VPA，或留空）"
+        )
+    return resolved
+
+
+def _sheet_paths(home: Path, raw: dict[str, Any]) -> dict[str, str]:
+    paths: dict[str, str] = {}
+    for field in _MODALITY_FIELDS:
+        raw_path = str(raw.get(field) or "").strip()
+        if not raw_path:
+            paths[field] = ""
+            continue
+        if len(raw_path) > 4096:
+            raise ValueError(f"{field} 路径过长（上限 4096 字符）")
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            path = home / path
+        path = path.resolve()
+        if not path.is_file():
+            raise ValueError(f"{field} 文件不存在：{raw_path}")
+        paths[field] = str(path)
+    if bool(paths["R1"]) != bool(paths["R2"]):
+        raise ValueError("R1 与 R2 必须成对填写")
+    if not any(paths.values()):
+        raise ValueError("至少填写 R1+R2、longread 或 assembly 之一")
+    return paths
+
+
+def normalise_sample_sheet_row(home: Path, raw: dict[str, Any]) -> dict[str, str]:
+    """校验并规范化一行测序数据登记表（Web XLSX 上传解析与任务登记共用）。
+
+    路径可写绝对路径或相对 ``BACMAP_HOME`` 的路径，必须解析为存在的文件；
+    物种空/UNK 保留 UNK，其余经 ``resolve_species`` 归一为三字母码；R1/R2 必须
+    成对，且 R1+R2 / longread / assembly 至少填一项。非法输入抛 ValueError。
+    """
+    from bacmap.store.specimens import validate_specimen_id
+
+    sid = str(raw.get("sample") or "").strip()
+    if not _validate_sample_id(sid):
+        raise ValueError(
+            f"sample ID 非法：{sid!r}（仅允许 A-Z a-z 0-9 . _ -，且不能是 . 或 ..）"
+        )
+    if len(sid) > 128:
+        raise ValueError(f"sample ID 过长：{sid[:32]!r}…（上限 128 字符）")
+    species = _sheet_species(str(raw.get("species") or "").strip())
+    paths = _sheet_paths(home, raw)
+    isolate = str(raw.get("isolate") or "").strip() or sid
+    if not _validate_sample_id(isolate) or len(isolate) > 128:
+        raise ValueError(
+            f"isolate 非法：{isolate!r}（仅允许 A-Z a-z 0-9 . _ -，上限 128 字符）"
+        )
+    platform = str(raw.get("platform") or "").strip() or "unknown"
+    if len(platform) > 128:
+        raise ValueError("platform 单元格过长（上限 128 字符）")
+    specimen = str(raw.get("specimen") or "").strip()
+    if specimen and not validate_specimen_id(specimen):
+        raise ValueError(
+            f"specimen 非法：{specimen!r}（仅允许 A-Z a-z 0-9 . _ -，上限 128 字符）"
+        )
+    for label, value in (
+        ("isolate", isolate),
+        ("platform", platform),
+        ("specimen", specimen),
+    ):
+        if any(ch in value for ch in ("\t", "\r", "\n")):
+            raise ValueError(f"{label} 不能包含制表符或换行")
+    return {
+        "sample": sid,
+        "species": species,
+        "R1": paths["R1"],
+        "R2": paths["R2"],
+        "longread": paths["longread"],
+        "assembly": paths["assembly"],
+        "isolate": isolate,
+        "platform": platform,
+        "specimen": specimen,
+    }
+
+
+def _merge_sheet_row(
+    home: Path,
+    existing: list[str],
+    header: list[str],
+    record: dict[str, str],
+    *,
+    owner_user_id: str,
+) -> None:
+    """既有 samples.tsv 行的登记表合并（冲突/幂等由 ``_merge_registration`` 判定）。"""
+    sid = record["sample"]
+    if owner_user_id:
+        from bacmap.store.catalog import sample_owner
+
+        current_owner = sample_owner(home, sid)
+        if current_owner and current_owner != owner_user_id:
+            raise ValueError(f"sample {sid!r} is assigned to another user")
+    _merge_registration(
+        existing,
+        header,
+        dataset_id=sid,
+        incoming={field: record.get(field, "") for field in _MODALITY_FIELDS},
+        isolate=record["isolate"],
+        platform=record["platform"],
+    )
+    specimen = record["specimen"]
+    if specimen and "specimen" in header:
+        idx = header.index("specimen")
+        if len(existing) <= idx:
+            existing.extend([""] * (idx + 1 - len(existing)))
+        if not existing[idx]:
+            existing[idx] = specimen
+
+
+def register_sample_sheet_rows(
+    home: Path,
+    rows: list[dict[str, Any]],
+    *,
+    owner_user_id: str = "",
+) -> dict[str, Any]:
+    """把 Web XLSX 登记表解析后的行合并进 samples.tsv（analyze 任务首步调用）。
+
+    与目录登记共用同一冲突/幂等规则：同 ID 同内容复用、补充新模态允许、
+    改已有文件内容报错；所有路径经 ``normalise_sample_sheet_row`` 解析为绝对
+    路径并确认存在。写 samples.tsv 仍只发生在 analyze 工作流内（ADR-07）。
+    """
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("sample sheet has no rows")
+    tsv, header, table_rows = _load_table(home)
+    samples: list[str] = []
+    seen: set[str] = set()
+    added = 0
+    for index, raw in enumerate(rows, start=2):
+        if not isinstance(raw, dict):
+            raise ValueError(f"sample sheet row {index}: expected object")
+        try:
+            record = normalise_sample_sheet_row(home, raw)
+        except ValueError as exc:
+            raise ValueError(f"sample sheet row {index}: {exc}") from exc
+        sid = record["sample"]
+        if sid in seen:
+            raise ValueError(f"sample sheet row {index}: duplicate sample id {sid!r}")
+        seen.add(sid)
+        existing = _existing(table_rows, header, sid)
+        if existing is None:
+            record["checksum"] = _record_checksum(record)
+            table_rows.append([str(record.get(col, "")) for col in header])
+            added += 1
+        else:
+            _merge_sheet_row(
+                home, existing, header, record, owner_user_id=owner_user_id
+            )
+        samples.append(sid)
+    _save_table(tsv, header, table_rows)
+    _ensure_isolates(home, table_rows, header, owner_user_id=owner_user_id)
+    return {
+        "samples": samples,
+        "added": added,
+        "reused": len(samples) - added,
+        "skipped": [],
+        "samples_tsv": str(tsv),
+    }
+
+
+def register_sample_sheet_file(
+    home: Path,
+    sample_sheet_id: str,
+    *,
+    owner_user_id: str = "",
+) -> dict[str, Any]:
+    """读取服务端保存的 XLSX 解析结果（uploads/sample_sheets/<id>/rows.json）。"""
+    if not isinstance(sample_sheet_id, str) or not _SAMPLE_SHEET_ID_RE.fullmatch(
+        sample_sheet_id
+    ):
+        raise ValueError(f"invalid sample_sheet_id: {sample_sheet_id!r}")
+    rows_path = home / "uploads" / "sample_sheets" / sample_sheet_id / "rows.json"
+    if not rows_path.is_file():
+        raise FileNotFoundError(f"sample sheet upload not found: {sample_sheet_id}")
+    try:
+        payload = json.loads(rows_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"sample sheet upload is unreadable: {exc}") from exc
+    rows = payload.get("rows") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("sample sheet upload has no rows")
+    return register_sample_sheet_rows(home, rows, owner_user_id=owner_user_id)
+
+
 def register_fastas(
     home: Path, fasta_dir: Path, species: str = "", *, owner_user_id: str = ""
 ) -> dict[str, Any]:

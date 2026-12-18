@@ -281,6 +281,7 @@ onMounted(() => {
             返回测序数据
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="activity" :size="25" /></span>
         <h1 class="pagehead__title inline-actions">
           <span>{{ id }}</span>
           <CopyButton :value="id" label="样本 ID" />
@@ -308,7 +309,7 @@ onMounted(() => {
     <section v-if="progressSteps.length && progressTaskId" class="card" style="margin-bottom: 16px">
       <div class="card__head">
         <h2 class="card__title">
-          {{ progressRunning ? '分析进行中' : '分析步骤' }}
+          <Icon name="activity" /> {{ progressRunning ? '分析进行中' : '分析步骤' }}
         </h2>
         <RouterLink class="card__hint link-cell" :to="`/tasks/${encodeURIComponent(progressTaskId)}`">
           任务 {{ shortId(progressTaskId, 10) }}
@@ -369,7 +370,7 @@ onMounted(() => {
       <div v-show="activeTab === 'summary'" class="stack">
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">结果概要</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="file-text" /> 结果概要</h2>
             <dl class="statuslist summary-list">
               <div class="statuslist__row">
                 <dt>物种判定</dt>
@@ -395,7 +396,7 @@ onMounted(() => {
                 <dt>最近运行</dt>
                 <dd v-if="runsError" class="form-error" role="alert">
                   加载失败：{{ runsError }}
-                  <button class="btn btn--ghost btn--sm" type="button" @click="loadLatestRun">重试</button>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="loadLatestRun"><Icon name="refresh-cw" :size="14" />重试</button>
                 </dd>
                 <dd v-else-if="latestRun">
                   <RouterLink
@@ -439,7 +440,7 @@ onMounted(() => {
           </section>
 
           <section v-if="typingPanels.length" class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">分型与毒素</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="dna" /> 分型与毒素</h2>
             <dl class="statuslist summary-list">
               <div v-for="row in typingPanels" :key="row.name" class="statuslist__row">
                 <dt>{{ row.label }} <span class="mono muted">{{ row.name }}</span></dt>
@@ -456,7 +457,7 @@ onMounted(() => {
           </section>
 
           <section v-if="activeGeneGroups.length" class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">检出基因</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="dna" /> 检出基因</h2>
             <div v-for="group in activeGeneGroups" :key="group.key" class="gene-group">
               <div class="gene-group__head">
                 <span class="kv__k">{{ group.label }}（{{ group.genes.length }}）</span>
@@ -477,7 +478,7 @@ onMounted(() => {
 
           <section v-if="annotation" class="card">
             <div class="card__head">
-              <h2 class="card__title">基因组注释</h2>
+              <h2 class="card__title"><Icon name="dna" /> 基因组注释</h2>
               <span class="card__hint">{{ annotation.status ?? '—' }}</span>
             </div>
             <div class="card__body">

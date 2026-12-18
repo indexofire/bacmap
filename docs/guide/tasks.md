@@ -8,7 +8,7 @@ write stores directly.
 
 | Type | Purpose | Input shape | Typical end state |
 |---|---|---|---|
-| `analyze` | run the fixed Snakemake pipeline for datasets | one of `samples`, `fasta_dir`, `fastq_dir` | `succeeded`, or `awaiting_approval` if the analysis-claims gate flags a text |
+| `analyze` | run the fixed Snakemake pipeline for datasets | one of `samples`, `fasta_dir`, `fastq_dir` (or Web-upload `sample_sheet_id`) | `succeeded`, or `awaiting_approval` if the analysis-claims gate flags a text |
 | `reanalyze` | re-run selected stages on an immutable base run | `samples`, `steps`, optional `base_run_id` | `succeeded` (new run linked after success) |
 | `curate` | build a local epidemiological baseline candidate | optional `scope` | `awaiting_approval` (release gate + signature) |
 | `mine` | run a user/agent Python script in a network-less sandbox | `objective`, `script`, optional `input_paths` | `awaiting_approval` (mining gate + signature) |
@@ -48,13 +48,23 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `samples` | one of three | already registered dataset IDs |
 | `fasta_dir` | one of three | absolute directory of `.fna/.fasta/.fa`; registers each genome |
 | `fastq_dir` | one of three | absolute directory of paired `*_R1/_R2` (or `*_1/_2`) reads |
-| `species` | only with a directory | code or name; for FASTA it is auto-detected with gside when omitted; for FASTQ it defaults to `UNK` |
+| `sample_sheet_id` | Web upload only (one of the input forms) | 32-hex id created by `POST /api/v1/sample-sheet/import`; merges rows from the stored XLSX registration sheet in `_step_register_inputs` before analysis (not accepted by `POST /api/v1/tasks`) |
+| `species` | only with a directory | 3-letter code or name; for FASTA it is auto-detected with gside when omitted; for FASTQ it defaults to `UNK` (give a code such as `SEN` to route species-specific typing; `SAL` is the genus fallback) |
 | `resource_profile` | no | `auto` (default), `low`, `balanced` or `max`; the engine caps threads/cores by live CPU load and free RAM |
 | `panel_databases` | no | virulence/AMR/plasmid screening databases; omitted = administrator defaults, empty list = disable all generic panels for this run |
 | `interpretation_text` | no | internal/engine-level only: optional text checked by the analysis-claims gate; not a CLI/plan field and not generated automatically |
 
-Exactly one input form is allowed. `samples` and a directory are mutually exclusive; `species`
-cannot be combined with `samples`.
+Exactly one input form is allowed. `samples`, a directory and `sample_sheet_id` are mutually
+exclusive; `species` cannot be combined with `samples` or a sample sheet. The Web console's
+Tasks page is the way to create the XLSX sheet upload (`GET /api/v1/sample-sheet/template.xlsx`
+to download the template, `POST /api/v1/sample-sheet/import` for the filled workbook); see
+[Web console](interfaces.md). Uploading does not edit `samples.tsv`: registration happens inside
+the task workflow. Species codes follow "genus initial + first two species letters":
+genus-level `SAL` (Salmonella) and `SHI` (Shigella); species-level `SEN` (Salmonella enterica),
+`SBO` (Salmonella bongori), `SDY`/`SFL`/`SBY`/`SSO` (Shigella dysenteriae/flexneri/boydii/
+sonnei; `SBY` resolves the `SBO` collision with S. bongori), plus `ECO`, `VPA`, …. Current
+gside `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` labels resolve to
+`SEN`/`SBO`/`SFL`.
 
 ### Screening databases
 
@@ -66,6 +76,10 @@ under **System → Database management** in the console. A single run can overri
 | Virulence | `vfdb`, `victors` |
 | AMR | `card`, `argannot`, `bacmet2`, `ncbi`, `megares`, `resfinder` |
 | Plasmid | `plasmidfinder` |
+
+The Web `提交任务` drawer lists only panel databases installed on this machine; uninstalled
+libraries stay hidden until installed from **Database management**. CLI/API callers still
+validate requested panels in preflight.
 
 ```bash
 # Run only VFDB + Victors + ResFinder for this task
@@ -105,7 +119,7 @@ bacmap task submit --type analyze --samples SAM-TYP-001,SAM-TYP-002
 bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads: paired files, known species
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 
 # Shared/busy workstation: force a conservative plan
 bacmap task submit --type analyze --samples SAM-TYP-001 --resource-profile low

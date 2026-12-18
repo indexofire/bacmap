@@ -21,6 +21,8 @@
   --accent-hover: #000000;
   --accent-soft: rgba(10, 10, 10, 0.07);
   --accent-line: rgba(10, 10, 10, 0.32);
+  --on-accent: #f7f7f2;
+  --focus-ring: rgba(17, 17, 17, 0.25);
   --link: #1a1a1a;
 
   --border: rgba(10, 10, 10, 0.26);
@@ -937,4 +939,160 @@
   .gray-hero__map::after {
     display: none;
   }
+}
+
+/* ---------- v1.10.96 shared refresh: keep CONCRETE square & ink-led ---------- */
+:root[data-theme="gray"] .dash-hero {
+  display: none;
+}
+
+:root[data-theme="gray"] .brand-sub {
+  display: none;
+}
+
+:root[data-theme="gray"] .pagehead__icon {
+  border: 1px solid #111;
+  border-radius: 0;
+  background: #111;
+  color: #f7f7f2;
+  box-shadow: 3px 3px 0 rgba(10, 10, 10, 0.18);
+}
+
+:root[data-theme="gray"] .nav-group__label .icon,
+:root[data-theme="gray"] .section__title .icon,
+:root[data-theme="gray"] .card__title .icon {
+  color: #111;
+}
+
+:root[data-theme="gray"] .sidebar__node {
+  border: 1px solid #111;
+  border-radius: 0;
+  background: transparent;
+}
+
+:root[data-theme="gray"] .sidebar__node-dot {
+  border-radius: 0;
+  background: #111;
+  box-shadow: none;
+}
+
+:root[data-theme="gray"] .sidebar__node-copy strong,
+:root[data-theme="gray"] .sidebar__node-copy small,
+:root[data-theme="gray"] .sidebar__node .sidebar__version {
+  color: #111;
+  font-family: var(--font-mono);
+}
+
+:root[data-theme="gray"] .sidebar__node .sidebar__version {
+  border-color: #111;
+  border-radius: 0;
+}
+
+:root[data-theme="gray"] .topbar__localbadge {
+  border-color: #111;
+  border-radius: 0;
+  background: transparent;
+  color: #111;
+  font-family: var(--font-mono);
+}
+
+:root[data-theme="gray"] .topbar__localdot {
+  border-radius: 0;
+  background: #111;
+  box-shadow: none;
+}
+
+:root[data-theme="gray"] .login-showcase {
+  border-right: 1px solid #111;
+  background: #f1f1eb;
+}
+
+:root[data-theme="gray"] .login-showcase::before {
+  display: none;
+}
+
+:root[data-theme="gray"] .login-panel {
+  border: 1px solid #111;
+  border-radius: 0;
+  background: #f7f7f2;
+  box-shadow: 6px 6px 0 rgba(10, 10, 10, 0.18);
+  backdrop-filter: none;
+}
+
+:root[data-theme="gray"] .login-mark {
+  border-radius: 0;
+  background: #111;
+  color: #f7f7f2;
+}
+
+:root[data-theme="gray"] .login-headline {
+  font-family: "Helvetica Neue", Helvetica, Arial, "Noto Sans CJK SC", sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="gray"] .login-headline em {
+  color: #111;
+  font-family: inherit;
+  font-style: normal;
+}
+
+@media (max-width: 900px) {
+  :root[data-theme="gray"] .login-showcase {
+    border-right: 0;
+    border-bottom: 1px solid #111;
+  }
+}
+
+:root[data-theme="gray"] .species-panel {
+  border: 1px solid #111;
+  border-radius: 0;
+  background: var(--surface);
+  box-shadow: 3px 3px 0 rgba(10, 10, 10, 0.12);
+}
+
+:root[data-theme="gray"] .species-tabs {
+  gap: 0;
+  padding: 0;
+  border-bottom: 1px solid #111;
+  background: var(--surface-soft);
+}
+
+:root[data-theme="gray"] .species-tab {
+  border: 0;
+  border-right: 1px solid #111;
+  border-radius: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+:root[data-theme="gray"] .species-tab:hover {
+  background: #111;
+  color: #f7f7f2;
+}
+
+:root[data-theme="gray"] .species-tab.is-active {
+  background: var(--surface);
+  color: #111;
+  box-shadow: inset 0 -2px 0 #111;
+}
+
+:root[data-theme="gray"] .species-tab__count {
+  border-color: #111;
+  border-radius: 0;
+  background: transparent;
+  color: #111;
+}
+
+:root[data-theme="gray"] .species-tab.is-active .species-tab__count {
+  border-color: #111;
+  color: #111;
+}
+
+:root[data-theme="gray"] .species-metric__hint {
+  font-family: var(--font-mono);
+  color: #3f3f3b;
 }

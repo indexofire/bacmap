@@ -177,6 +177,7 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="database" :size="25" /></span>
         <h1 class="pagehead__title">数据记录</h1>
         <p class="pagehead__sub">
           元数据、化验结果与知识库写入都经 record 任务与证据链，不直接改库。
@@ -296,7 +297,7 @@ onMounted(() => {
 
       <section class="card">
         <div class="card__head">
-          <h2 class="card__title">最近记录任务</h2>
+          <h2 class="card__title"><Icon name="history" /> 最近记录任务</h2>
           <span class="card__hint">{{ total }} 条</span>
         </div>
         <div v-if="loading" class="card__body"><div class="skeleton" style="height: 160px" /></div>

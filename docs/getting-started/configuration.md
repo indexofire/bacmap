@@ -56,8 +56,8 @@ header; no sample rows are pre-registered):
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>
 ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha256>
 HYBRID-001	VPA	gs/HYBRID-001/HYBRID-001_R1.fastq.gz	gs/HYBRID-001/HYBRID-001_R2.fastq.gz	gs/HYBRID-001/HYBRID-001.fastq.gz		HYBRID-001	ont	<sha256>
@@ -71,8 +71,12 @@ Rules:
 - A dataset is **either** paired reads (`R1`/`R2`), **or** long reads (`longread`), **or** a
   pre-assembled FASTA (`assembly`). With both paired reads and `longread`, bacmap runs hybrid
   assembly (unicycler). If reads and `assembly` are both present, reads win.
-- `species` accepts a 3-letter code (`SAL`, `ECO`, `SHI`, `VPA`, …) or a gside label/name
-  (`Salmonella`, `V_parahaemolyticus`, `E. coli`). Codes are preferred.
+- `species` accepts a 3-letter code or a gside label/name (`Salmonella`, `Salmonella_enterica`,
+  `V_parahaemolyticus`, `E. coli`, …). Codes: genus `SAL` (Salmonella), `SHI` (Shigella);
+  species `SEN` (S. enterica), `SBO` (S. bongori), `SDY`/`SFL`/`SBY`/`SSO` (Shigella
+  dysenteriae/flexneri/boydii/sonnei; `SBY` resolves the `SBO` collision with S. bongori),
+  plus `ECO`, `VPA`, …. Current gside `Salmonella_enterica`/`Salmonella_bongori` labels
+  resolve to `SEN`/`SBO`.
 - `isolate` is the biological strain; several datasets may point to one isolate. `platform`
   records the sequencing platform.
 - Registration through the CLI computes `checksum` and detects content collisions; leave it empty
@@ -86,8 +90,13 @@ bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads: paired *_R1/_R2 (or *_1/_2) files, plus unpaired long reads (median >=1 kb);
 # species defaults to UNK until the pipeline identifies it
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
+
+To register new sequencing data from the Web console, download the XLSX template and upload it
+from the Tasks page (`GET /api/v1/sample-sheet/template.xlsx` /
+`POST /api/v1/sample-sheet/import`). The upload creates an `analyze` task and registration still
+runs in the task's first workflow step; see [Web console](../guide/interfaces.md).
 
 Dataset names should follow `<isolate>__<platform>[__<date>]` when one strain is sequenced more
 than once:

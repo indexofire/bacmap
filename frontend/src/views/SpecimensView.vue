@@ -293,6 +293,7 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="test-tube" :size="25" /></span>
         <h1 class="pagehead__title">样本</h1>
         <p class="pagehead__sub">
           送检样本（specimen）：样本来源与类型属于样本本身；一份样本可分离出多个菌株（也可暂时没有菌株），
@@ -328,7 +329,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="isolatesError" class="card__hint" style="padding: 0 16px 8px">
         菌株选择列表加载失败：{{ isolatesError }}
-        <button class="link-btn" type="button" :disabled="isolatesLoading" @click="loadIsolates">重试</button>
+        <button class="link-btn" type="button" :disabled="isolatesLoading" @click="loadIsolates"><Icon name="refresh-cw" :size="14" />重试</button>
       </p>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
@@ -341,7 +342,7 @@ onBeforeUnmount(() => {
         >
           本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
           ·
-          <button class="link-btn" type="button" @click="forcedShow = true">显示</button>
+          <button class="link-btn" type="button" @click="forcedShow = true"><Icon name="eye" :size="14" />显示</button>
         </p>
         <table class="table">
           <thead>

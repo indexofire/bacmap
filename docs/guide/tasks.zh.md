@@ -7,7 +7,7 @@
 
 | 类型 | 用途 | 输入形态 | 典型终态 |
 |---|---|---|---|
-| `analyze` | 对数据集运行固定的 Snakemake 管线 | `samples`、`fasta_dir`、`fastq_dir` 之一 | `succeeded`；若分析结论门标记了某段文本，则为 `awaiting_approval` |
+| `analyze` | 对数据集运行固定的 Snakemake 管线 | `samples`、`fasta_dir`、`fastq_dir` 之一（或 Web 上传 `sample_sheet_id`） | `succeeded`；若分析结论门标记了某段文本，则为 `awaiting_approval` |
 | `reanalyze` | 在不可变 base run 上补跑选定阶段 | `samples`、`steps`、可选 `base_run_id` | `succeeded`（成功后链接新 run） |
 | `curate` | 构建本地流行病学基线候选 | 可选的 `scope` | `awaiting_approval`（发布门 + 签名） |
 | `mine` | 在无网络的沙箱中运行用户/智能体的 Python 脚本 | `objective`、`script`，可选 `input_paths` | `awaiting_approval`（挖掘门 + 签名） |
@@ -47,12 +47,22 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `samples` | 三者之一 | 已登记的数据集 ID |
 | `fasta_dir` | 三者之一 | `.fna/.fasta/.fa` 的绝对目录；逐个基因组登记 |
 | `fastq_dir` | 三者之一 | 成对 `*_R1/_R2`（或 `*_1/_2`）reads 的绝对目录 |
-| `species` | 仅与目录同用 | 代码或名称；FASTA 省略时用 gside 自动识别；FASTQ 默认 `UNK` |
+| `sample_sheet_id` | 仅 Web 上传（输入形式之一） | `POST /api/v1/sample-sheet/import` 生成的 32 位十六进制 ID；在 `_step_register_inputs` 合并已保存的 XLSX 登记表后运行分析（`POST /api/v1/tasks` 不接受该字段） |
+| `species` | 仅与目录同用 | 三字母物种码或名称；FASTA 省略时用 gside 自动识别；FASTQ 默认 `UNK`（需要物种特异分型时请显式给码，如 `SEN`；`SAL` 为属级兜底） |
 | `resource_profile` | 否 | `auto`（默认）/`low`/`balanced`/`max`；引擎按实时 CPU 负载与可用内存限制核数和线程 |
 | `panel_databases` | 否 | 毒力/耐药/质粒筛查库列表；省略时用管理员默认值，空列表表示本次关闭全部通用面板 |
 | `interpretation_text` | 否 | 仅内部/引擎层使用：由分析结论门校验的可选文本；不是 CLI/计划字段，也不会自动生成 |
 
-只允许一种输入形态。`samples` 与目录互斥；`species` 不能与 `samples` 组合使用。
+只允许一种输入形态。`samples`、目录与 `sample_sheet_id` 互斥；`species` 不能与
+`samples` 或登记表同时给出。Web 控制台「任务」页负责创建 XLSX 登记表上传（
+`GET /api/v1/sample-sheet/template.xlsx` 下载模板，
+`POST /api/v1/sample-sheet/import` 上传填写后的工作簿），见
+[Web 控制台](interfaces.zh.md)。上传本身不编辑 `samples.tsv`，登记在任务工作流首步内完成。
+三字母物种码按“属名首字母 + 种名前 2 字母”：属级 `SAL`（沙门菌属）、`SHI`（志贺菌属）；
+种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、`SDY`/`SFL`/`SBY`/`SSO`（痢疾/福氏/鲍氏/
+宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO` 的冲突），以及 `ECO`、`VPA` 等。当前 gside
+的 `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` 标签分别归一为
+`SEN`/`SBO`/`SFL`。
 
 ### 筛查数据库
 
@@ -64,6 +74,9 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | 毒力基因 | `vfdb`、`victors` |
 | 耐药基因 | `card`、`argannot`、`bacmet2`、`ncbi`、`megares`、`resfinder` |
 | 质粒 | `plasmidfinder` |
+
+Web「提交任务」抽屉只列出本机已安装的面板库；未安装的库在「数据库管理」安装前不显示。
+CLI/API 传入的库仍由预检校验。
 
 ```bash
 # 本次只跑 VFDB + Victors + ResFinder（不跑 CARD/PlasmidFinder）
@@ -101,7 +114,7 @@ bacmap task submit --type analyze --samples SAM-TYP-001,SAM-TYP-002
 bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads: paired files, known species
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 
 # 共享/繁忙工作站：强制保守方案
 bacmap task submit --type analyze --samples SAM-TYP-001 --resource-profile low

@@ -2,9 +2,11 @@
 
 Vue 控制台内置四套主题：
 
-- **INK** —— 暗色仪器台（默认）
-- **PAPER** —— 浅色文档风格
-- **CONCRETE** —— 瑞士/粗野主义灰色模板
+- **INK** —— 生物发光观测台（默认）：深海墨绿画布、荧光黄绿交互光、水青/琥珀/珊瑚数据色、
+  编辑体衬线点睛、等宽仪器读数、实时轨道式首页英雄区、侧栏 LOCAL NODE 状态卡与分屏登录页；
+  每页独立图标磁贴，状态徽章、任务类型标签与操作按钮全面图标化
+- **PAPER** —— 清朗浅色文档风格
+- **CONCRETE** —— 瑞士/粗野主义灰色模板（保留自己的海报式英雄区）
 - **MIST** —— 水彩浅色主题：带纸感的卡片在淡紫纸面上，角部有水彩色晕（蓝 / 薰衣草 / 薄荷 /
   蜜桃 / 玫瑰），标题用衬线体；主色为蓝→紫渐变，状态各有专属色相（蓝 / 琥珀 / 翠绿 / 玫瑰 /
   石板灰），图表用六色分类调色板、渐变填充与圆角环形段（参考图：`frontend/theme.webp`）
@@ -16,14 +18,16 @@ Vue 控制台内置四套主题：
 
 在 `frontend/src/styles/themes/<id>.css` 新增主题 CSS，在
 `frontend/src/themes.ts` 注册元数据，并在 `frontend/src/main.ts` import 该 CSS。
-dark 使用 `tokens.css` 的基础 token，light/gray/mist 是主题文件。图表读取标准 CSS token，
-因此内置主题只需要 CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台。
+dark 使用 `tokens.css` 的基础 token；INK 专属氛围、发光与暗色细节在 `themes/ink.css`
+（限定在 `:root[data-theme="dark"]`）；light/gray/mist 是主题文件。图表读取标准 CSS token，
+因此内置主题只需要 CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台；
+完整视觉系统与 token 表见仓库根目录的 `DESIGN.md`。
 
 图表配色来自主题而非 JavaScript：`lib/themeColors.ts` 读取 `--accent`、六个状态色
-`--st-*-dot`，以及可选的分类调色板 `--chart-1` … `--chart-7`。MIST 定义了完整调色板，
-它的状态环、多色分布条与彩色物种计数标签都依赖这些 token；未定义的主题自动回落到
-`--accent`。主题 CSS 不得引用外部资源（`@import`、`url(http…)`、webfont）——控制台是
-离线优先的（ADR-16），并有契约测试把关。
+`--st-*-dot`，以及可选的分类调色板 `--chart-1` … `--chart-7`。基础 token 与 MIST 都定义了
+完整调色板（MIST 使用自己的水彩色相），状态环、多色分布条与彩色物种计数标签都依赖这些
+token；未定义的主题自动回落到 `--accent`。主题 CSS 不得引用外部资源（`@import`、
+`url(http…)`、webfont）——控制台是离线优先的（ADR-16），并有契约测试把关。
 
 ## 第三方主题
 

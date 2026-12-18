@@ -33,9 +33,60 @@ pathogens:
     gspec_screens: [sen_sero]
     snp_group: salmonella
     plan: {snp: true, cgmlst: true, recombination: true}
+  SEN:
+    display_name: 肠道沙门菌
+    gside_labels: [Salmonella_enterica]
+    mlst_scheme: senterica_1
+    cgmlst_scheme: senterica_2
+    amrfinder_organism: Salmonella
+    gspec_screens: [sen_sero]
+    snp_group: salmonella
+    plan: {snp: true, cgmlst: true, recombination: true}
+  SBO:
+    display_name: 邦戈尔沙门菌
+    gside_labels: [Salmonella_bongori]
+    amrfinder_organism: Salmonella
   SHI:
     display_name: 志贺菌
-    gside_labels: [Shigella_EIEC]
+    gside_labels: [Shigella, Shigella_EIEC]
+    gspec_screens: [shi_sero]
+    mlst_scheme: ecoli_1
+    cgmlst_scheme: ecoli_2
+    amrfinder_organism: Escherichia
+    snp_group: ecoli
+    plan: {snp: true, cgmlst: true, recombination: false}
+  SDY:
+    display_name: 痢疾志贺菌
+    gside_labels: [Shigella_dysenteriae]
+    gspec_screens: [shi_sero]
+    mlst_scheme: ecoli_1
+    cgmlst_scheme: ecoli_2
+    amrfinder_organism: Escherichia
+    snp_group: ecoli
+    plan: {snp: true, cgmlst: true, recombination: false}
+  SFL:
+    display_name: 福氏志贺菌
+    gside_labels: [Shigella_flexneri]
+    gspec_screens: [shi_sero]
+    mlst_scheme: ecoli_1
+    cgmlst_scheme: ecoli_2
+    amrfinder_organism: Escherichia
+    snp_group: ecoli
+    plan: {snp: true, cgmlst: true, recombination: false}
+  SBY:
+    # Shigella boydii：属首字母+种前 2 字母按规则为 SBO，与 Salmonella bongori
+    # 冲突；后者按用户指定保留 SBO，本种显式用 SBY（Shigella BoYdii）消歧。
+    display_name: 鲍氏志贺菌
+    gside_labels: [Shigella_boydii]
+    gspec_screens: [shi_sero]
+    mlst_scheme: ecoli_1
+    cgmlst_scheme: ecoli_2
+    amrfinder_organism: Escherichia
+    snp_group: ecoli
+    plan: {snp: true, cgmlst: true, recombination: false}
+  SSO:
+    display_name: 宋内志贺菌
+    gside_labels: [Shigella_sonnei]
     gspec_screens: [shi_sero]
     mlst_scheme: ecoli_1
     cgmlst_scheme: ecoli_2

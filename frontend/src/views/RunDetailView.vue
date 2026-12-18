@@ -208,6 +208,7 @@ onMounted(async () => {
             返回运行记录
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="history" :size="25" /></span>
         <h1 class="pagehead__title">运行详情</h1>
         <div v-if="run" class="run-id-row">
           <LongId :value="run.run_id" :head="12" :tail="8" label="运行 ID" />
@@ -318,7 +319,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">工具版本</h2>
+              <h2 class="card__title"><Icon name="terminal" /> 工具版本</h2>
               <span class="card__hint">{{ toolVersions.length }} 项</span>
             </div>
             <div v-if="toolVersions.length" class="card__body">
@@ -353,7 +354,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">参考数据库</h2>
+              <h2 class="card__title"><Icon name="database" /> 参考数据库</h2>
               <span class="card__hint">{{ refDatabases.length }} 项</span>
             </div>
             <div v-if="refDatabases.length" class="card__body">
@@ -392,7 +393,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">gvixb · 3D 可视化</h2>
+              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
               <span class="card__hint">仅列出本次运行的实际产物</span>
             </div>
             <div v-if="gvixbViews.length" class="card__body">
@@ -427,6 +428,7 @@ onMounted(async () => {
             :open="sectionLines(section.value) <= 3"
           >
             <summary class="card__title" style="cursor: pointer">
+              <Icon name="file-text" />
               {{ section.label }}
               <span class="muted text-2xs" style="font-weight: 400">
                 · {{ sectionHint(section.value) }}
@@ -436,14 +438,17 @@ onMounted(async () => {
           </details>
 
           <details class="card card--pad">
-            <summary class="card__title" style="cursor: pointer">原始记录（JSON）</summary>
+            <summary class="card__title" style="cursor: pointer">
+              <Icon name="terminal" />
+              原始记录（JSON）
+            </summary>
             <pre class="code-block" style="margin-top: 14px">{{ jsonText(run) }}</pre>
           </details>
         </div>
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title">与另一运行比较</h2>
+            <h2 class="card__title"><Icon name="chart" /> 与另一运行比较</h2>
             <p class="card__hint" style="margin: 4px 0 14px">
               选择另一条运行记录，比较来源字段差异。
             </p>

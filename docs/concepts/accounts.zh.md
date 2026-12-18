@@ -84,7 +84,9 @@ bacmap personal init --rotate   # 轮换密钥，旧密钥立即失效
 审核通过后，无主 specimen/isolate 会自动归属到提交人；已有 owner 不会被覆盖。
 普通用户的“自己”指：任务/计划的 `submitted_by`，以及样本/菌株/结果索引上的
 `owner_user_id`。无主的历史数据默认仅 analyst/researcher/admin 可见，管理员可用
-`bacmap specimen assign-owner <specimen> <username>` 归属。
+`bacmap specimen assign-owner <specimen> <username>` 归属。普通 `user` 也可在「任务」页上传
+XLSX 测序数据登记表，但表中引用的既有 library、isolate 与 specimen 必须归属自己；新建 ID
+归提交人所有。
 
 ## 安全实现
 

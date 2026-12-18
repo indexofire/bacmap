@@ -152,7 +152,7 @@ class TestDetectSpecies:
             stdout = json.dumps({"verdict": "Salmonella enterica"})
 
         monkeypatch.setattr(sr.subprocess, "run", lambda *a, **k: _P())
-        assert sr.detect_species(tmp_path / "x.fna") == "SAL"
+        assert sr.detect_species(tmp_path / "x.fna") == "SEN"
 
     def test_detect_unknown_returns_empty(self, tmp_path, monkeypatch):
         import bacmap.workflow.samples_registry as sr
@@ -179,7 +179,7 @@ class TestDetectSpecies:
         (tmp_path / "data").mkdir()
         (tmp_path / "data" / "s1.fna").write_text(">c\nACGT\n")
         report = sr.register_fastas(tmp_path / "home", tmp_path / "data", "")
-        assert report["samples"] == ["s1"] and report["detected"]["s1"] == "SAL"
+        assert report["samples"] == ["s1"] and report["detected"]["s1"] == "SEN"
 
 
 class TestCliSubmitDelegatesRegistration:

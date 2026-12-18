@@ -327,6 +327,7 @@ function reset() {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="search" :size="25" /></span>
         <h1 class="pagehead__title">检索</h1>
         <p class="pagehead__sub">
           统一检索样本（背景信息）、菌株（湿实验元数据）与测序数据（分析结果）。
@@ -387,7 +388,7 @@ function reset() {
     <template v-else-if="searched">
       <section v-if="specimens.length" class="card" style="margin-bottom: 16px">
         <div class="card__head">
-          <h2 class="card__title">样本</h2>
+          <h2 class="card__title"><Icon name="test-tube" /> 样本</h2>
           <span class="card__hint">{{ specimenTotal }} 份</span>
         </div>
         <div class="table-wrap">
@@ -427,7 +428,7 @@ function reset() {
 
       <section v-if="isolates.length" class="card" style="margin-bottom: 16px">
         <div class="card__head">
-          <h2 class="card__title">菌株</h2>
+          <h2 class="card__title"><Icon name="circle-dot" /> 菌株</h2>
           <span class="card__hint">{{ isolateTotal }} 株</span>
         </div>
         <div class="table-wrap">
@@ -478,7 +479,7 @@ function reset() {
 
       <section v-if="results.length" class="card">
         <div class="card__head">
-          <h2 class="card__title">测序数据（分析结果）</h2>
+          <h2 class="card__title"><Icon name="activity" /> 测序数据（分析结果）</h2>
           <span class="card__hint">{{ totalResults }} 份</span>
         </div>
         <div class="table-wrap">

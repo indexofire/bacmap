@@ -442,6 +442,7 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="activity" :size="25" /></span>
         <h1 class="pagehead__title">测序数据（基因组）</h1>
         <p class="pagehead__sub">
           已完成分析的测序数据；按物种、型别、耐药基因检索，点击编号查看结果与报告。
@@ -522,7 +523,7 @@ onBeforeUnmount(() => {
         <p v-if="autoHiddenKeys.length" class="card__hint" style="padding: 8px 16px 0; margin: 0">
           本页 {{ autoHiddenKeys.length }} 列全部为空，已自动隐藏：{{ autoHiddenLabels.join('、') }}
           ·
-          <button class="link-btn" type="button" @click="showAllColumns">显示</button>
+          <button class="link-btn" type="button" @click="showAllColumns"><Icon name="eye" :size="14" />显示</button>
         </p>
         <p v-if="autoHiddenKeys.length && assemblyHidden" class="card__hint" style="padding: 2px 16px 0; margin: 0">
           组装指标尚未回填，可在本机执行

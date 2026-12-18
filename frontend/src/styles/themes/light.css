@@ -20,6 +20,8 @@
   --accent-hover: #4f5ac4;
   --accent-soft: rgba(94, 106, 210, 0.1);
   --accent-line: rgba(94, 106, 210, 0.28);
+  --on-accent: #ffffff;
+  --focus-ring: rgba(94, 106, 210, 0.25);
   --link: #4655c4;
 
   --border: #e4e7ec;

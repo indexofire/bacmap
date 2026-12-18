@@ -14,11 +14,23 @@ import yaml
 from bacmap.config import DATA_DIR
 from bacmap.core.species_codes import GSIDE_MARKER_LABELS, code_map
 
-EXPECTED_CODES = set(code_map(list(GSIDE_MARKER_LABELS)))
+EXPECTED_CODES = set(code_map(list(GSIDE_MARKER_LABELS))) | {
+    "SEN",
+    "SBO",
+    "SDY",
+    "SFL",
+    "SBY",
+    "SSO",
+}
 
 GOLDEN_MLST_SCHEMES = {
     "SAL": "senterica_1",  # v1.10.21 修复：7 基因 Achtman（旧值 salmonella_2 是 cgMLST 方案，ST 全 N/A）
+    "SEN": "senterica_1",
     "SHI": "ecoli_1",
+    "SDY": "ecoli_1",
+    "SFL": "ecoli_1",
+    "SBY": "ecoli_1",
+    "SSO": "ecoli_1",
     "ECO": "ecoli_1",
     "VPA": "vparahaemolyticus_1",
     "LMO": "lmonocytogenes_1",  # Pasteur 7 位点；此前缺声明导致静默回退 salmonella_2
@@ -26,20 +38,36 @@ GOLDEN_MLST_SCHEMES = {
 }
 GOLDEN_CGMLST_SCHEMES = {
     "SAL": "senterica_2",
+    "SEN": "senterica_2",
     "SHI": "ecoli_2",
+    "SDY": "ecoli_2",
+    "SFL": "ecoli_2",
+    "SBY": "ecoli_2",
+    "SSO": "ecoli_2",
     "ECO": "ecoli_2",
     "VPA": "vparahaemolyticus_3",
     "CPE": "cperfringens_2",  # v1.10.28：CPE 纳入 cgMLST cohort
 }
 GOLDEN_AMRFINDER_ORGANISMS = {
     "SAL": "Salmonella",
+    "SEN": "Salmonella",
+    "SBO": "Salmonella",
     "SHI": "Escherichia",
+    "SDY": "Escherichia",
+    "SFL": "Escherichia",
+    "SBY": "Escherichia",
+    "SSO": "Escherichia",
     "ECO": "Escherichia",
     # V.parahaemolyticus 故意缺席：AMRFinderPlus 无其策展库 → 不传 -O。
 }
 GOLDEN_GSPEC_SCREENS = {
     "SAL": ["sen_sero"],  # v1.10.24：沙门菌血清型迁移到 gspec
+    "SEN": ["sen_sero"],
     "SHI": ["shi_sero"],
+    "SDY": ["shi_sero"],
+    "SFL": ["shi_sero"],
+    "SBY": ["shi_sero"],
+    "SSO": ["shi_sero"],
     "ECO": ["eco_dec", "ecoh"],
     "VPA": ["vpa_vf", "vpa_ok", "vpa_pai"],
     "VCH": ["vch_oagc", "vch_vf"],
@@ -57,8 +85,11 @@ GOLDEN_GSPEC_SCREENS = {
     "CJE": ["cje_penner", "cam_vf"],
 }
 GOLDEN_SNP_GROUPS = {
-    "salmonella": (DATA_DIR / "reference/genomes/salmonella_LT2.fasta", ["SAL"]),
-    "ecoli": (DATA_DIR / "reference/genomes/ecoli_k12.fasta", ["SHI", "ECO"]),
+    "salmonella": (DATA_DIR / "reference/genomes/salmonella_LT2.fasta", ["SAL", "SEN"]),
+    "ecoli": (
+        DATA_DIR / "reference/genomes/ecoli_k12.fasta",
+        ["SHI", "SDY", "SFL", "SBY", "SSO", "ECO"],
+    ),
     "vpara": (DATA_DIR / "reference/genomes/vpara_rimd.fasta", ["VPA"]),
 }
 
@@ -112,8 +143,8 @@ class TestDefaultRegistryLoads:
 
         reg = load_registry()
         assert set(reg.pathogens) == EXPECTED_CODES
-        # 40 条 gside 标签 → 38 个码（VCH 合并 cholerae/O1/O139）
-        assert len(EXPECTED_CODES) == 38
+        # 40 条历史 gside 标签 + 6 个新增种级码（SEN/SBO/SDY/SFL/SBY/SSO）
+        assert len(EXPECTED_CODES) == 44
 
     def test_all_default_pathogens_enabled(self):
         from bacmap.core.pathogen_registry import load_registry
@@ -191,6 +222,15 @@ class TestResolveDualAccept:
         assert reg.resolve("SAL") == "SAL"
         assert reg.resolve("Salmonella") == "SAL"
         assert reg.resolve("沙门菌") == "SAL"
+        assert reg.resolve("Salmonella enterica") == "SEN"
+        assert reg.resolve("Salmonella_enterica") == "SEN"
+        assert reg.resolve("SEN") == "SEN"
+        assert reg.resolve("Salmonella bongori") == "SBO"
+        assert reg.resolve("Shigella") == "SHI"
+        assert reg.resolve("Shigella dysenteriae") == "SDY"
+        assert reg.resolve("Shigella flexneri") == "SFL"
+        assert reg.resolve("Shigella boydii") == "SBY"
+        assert reg.resolve("Shigella sonnei") == "SSO"
         assert reg.resolve("V_parahaemolyticus") == "VPA"
         assert reg.resolve("V. parahaemolyticus") == "VPA"
         assert reg.resolve("E. coli") == "ECO"
@@ -215,8 +255,11 @@ class TestResolveDualAccept:
 
         assert gspec_screens_for("E.coli") == ["eco_dec", "ecoh"]
         assert gspec_screens_for("Shigella") == ["shi_sero"]
+        assert gspec_screens_for("Shigella_flexneri") == ["shi_sero"]
         assert gspec_screens_for("Listeria_monocytogenes") == ["lmo_sero"]
         assert gspec_screens_for("Salmonella") == ["sen_sero"]  # v1.10.24
+        assert gspec_screens_for("Salmonella_enterica") == ["sen_sero"]
+        assert gspec_screens_for("Salmonella_bongori") == []
         # v1.10.72：其余常见病原的分子血清型 / 毒素 / 分型库
         assert gspec_screens_for("Vibrio_cholerae") == ["vch_oagc", "vch_vf"]
         assert gspec_screens_for("Campylobacter_jejuni") == ["cje_penner", "cam_vf"]

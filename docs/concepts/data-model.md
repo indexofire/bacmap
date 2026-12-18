@@ -37,8 +37,8 @@ exactly as before until real specimen IDs are imported.
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum	specimen
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>	A03-SN-001
 HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R1.fastq.gz	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R2.fastq.gz			HZCPE-01	ont	<sha256>	A03-SN-001
 ```
@@ -46,7 +46,7 @@ HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R
 | Column | Semantics |
 |---|---|
 | `sample` | **library ID**; `^[A-Za-z0-9._-]+$`, not `.`/`..` (column name kept for pipeline compatibility) |
-| `species` | code or name; `UNK` when unknown |
+| `species` | 3-letter code or gside label/name (`SAL`/`SHI` genus; `SEN`/`SBO`/`SDY`/`SFL`/`SBY`/`SSO`/`ECO`/`VPA` species; `SBY` avoids the `SBO` collision with S. bongori); `UNK` when unknown |
 | `R1`, `R2` | paired reads; relative to `BACMAP_HOME` or absolute |
 | `longread` | long-read FASTQ; alone runs flye, with `R1`/`R2` runs unicycler |
 | `assembly` | pre-assembled FASTA; skips QC/assembly |
@@ -57,7 +57,10 @@ HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R
 
 Registration writes the row and registers the isolate. A dataset ID collision with different
 content is a hard error, never a silent overwrite. A dataset may be short reads (`R1`/`R2`),
-long reads (`longread`), hybrid (both), or a pre-assembled FASTA (`assembly`).
+long reads (`longread`), hybrid (both), or a pre-assembled FASTA (`assembly`). Rows can be added
+by manual edit, by directory registration (`--fasta-dir`/`--fastq-dir`), or from the Web console's
+XLSX registration sheet (uploaded from the Tasks page; the row merge still happens in the
+`analyze` task's first workflow step).
 
 ## 3. Databases
 

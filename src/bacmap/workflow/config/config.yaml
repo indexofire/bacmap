@@ -157,6 +157,10 @@ cgmlst:
       outbreak_allele_dist: 10  # HC5/HC10 outbreak boundary (Zhou 2020)
       clonal_allele_dist: 3     # ST11/ST34 clonal sub-threshold (Ferrato 2023)
       related_allele_dist: 50   # HierCC HC50 (Zhou 2020)
+    SEN:  # Salmonella enterica shares the S. enterica thresholds
+      outbreak_allele_dist: 10
+      clonal_allele_dist: 3
+      related_allele_dist: 50
     # source: Emerjean 2025 CDC EID (HC5 screen); Zhou 2020 Genome Res (HC50)
     ECO:
       outbreak_allele_dist: 5   # HC5 general screen (Emerjean 2025)
@@ -170,6 +174,18 @@ cgmlst:
     SHI:
       outbreak_allele_dist: 5   # HC5; S. sonnei UNRELIABLE -> SNV confirm
       related_allele_dist: 50   # HierCC HC50 (Zhou 2020)
+    SDY:  # Shigella dysenteriae
+      outbreak_allele_dist: 5
+      related_allele_dist: 50
+    SFL:  # Shigella flexneri
+      outbreak_allele_dist: 5
+      related_allele_dist: 50
+    SBY:  # Shigella boydii (explicit collision override; rule SBO taken by S. bongori)
+      outbreak_allele_dist: 5
+      related_allele_dist: 50
+    SSO:  # Shigella sonnei (HC5/HC10 unreliable -> SNV confirm)
+      outbreak_allele_dist: 5
+      related_allele_dist: 50
     # source: Achtman 2022 bioRxiv -- only HC1090 species boundary published
     VPA:
       outbreak_allele_dist: null    # NO published threshold; verdict=UNDETERMINED

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import Icon from './Icon.vue'
 import type { TaskState } from '../types'
 
 const props = defineProps<{ state: TaskState | string }>()
@@ -14,12 +15,23 @@ const labels: Record<string, string> = {
   cancelled: '已取消',
 }
 
+const stateIcons: Record<string, string> = {
+  pending: 'clock',
+  running: 'refresh-cw',
+  paused: 'pause-circle',
+  awaiting_approval: 'alert-circle',
+  succeeded: 'check-circle',
+  failed: 'x-circle',
+  cancelled: 'ban',
+}
+
 const label = computed(() => labels[props.state] ?? props.state)
+const icon = computed(() => stateIcons[props.state] ?? 'circle-dot')
 </script>
 
 <template>
   <span class="badge" :class="`badge--${state}`">
-    <span class="badge__dot" aria-hidden="true" />
+    <Icon :name="icon" :size="12" class="badge__icon" />
     {{ label }}
   </span>
 </template>

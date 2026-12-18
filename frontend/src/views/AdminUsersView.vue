@@ -169,6 +169,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="users" :size="25" /></span>
         <h1 class="pagehead__title">用户管理</h1>
         <p class="pagehead__sub">
           admin 管理全部；analyst 可分析、确认与审核；user 只能提交并查看自己的数据。
@@ -186,7 +187,7 @@ onMounted(() => void load())
     <div v-if="message" class="card__hint" style="margin-bottom: 16px">{{ message }}</div>
 
     <section v-if="authMode && authMode !== 'accounts'" class="card card--pad info-callout" style="margin-bottom: 16px">
-      <h2 class="card__title">账号登录未启用</h2>
+      <h2 class="card__title"><Icon name="shield" /> 账号登录未启用</h2>
       <p class="card__hint" style="margin: 6px 0 0">
         当前鉴权模式：{{ authModeLabel }}。这里创建的账号需设置
         <code>BACMAP_WEB_AUTH=accounts</code>
@@ -196,7 +197,7 @@ onMounted(() => void load())
 
     <section class="card card--pad" style="margin-bottom: 16px">
       <div class="card__head">
-        <h2 class="card__title">创建用户</h2>
+        <h2 class="card__title"><Icon name="users" /> 创建用户</h2>
       </div>
       <form class="form" @submit.prevent="createUser">
         <div class="meta-grid">
@@ -289,6 +290,7 @@ onMounted(() => void load())
                     令牌
                   </button>
                   <button class="btn btn--ghost" type="button" @click="toggleDisabled(row)">
+                    <Icon :name="row.disabled ? 'play' : 'ban'" />
                     {{ row.disabled ? '启用' : '停用' }}
                   </button>
                 </div>
@@ -302,7 +304,7 @@ onMounted(() => void load())
 
     <section v-if="selected" class="card card--pad" style="margin-top: 16px">
       <div class="card__head">
-        <h2 class="card__title">{{ selected.username }} 的 API 令牌</h2>
+        <h2 class="card__title"><Icon name="key" /> {{ selected.username }} 的 API 令牌</h2>
         <button class="btn btn--ghost" type="button" @click="selected = null"><Icon name="x" />关闭</button>
       </div>
       <div v-if="newToken" class="form-error" style="margin-bottom: 12px">

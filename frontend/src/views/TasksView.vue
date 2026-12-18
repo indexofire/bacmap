@@ -14,12 +14,13 @@ import { useLatestRequest } from '../composables/useLatestRequest'
 import { sortRows } from '../lib/sortRows'
 import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
 import type { TaskRow, TaskState } from '../types'
-import { fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
+import { appUrl, fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeIcon, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
 
 const route = useRoute()
 const router = useRouter()
 const requestGuard = useLatestRequest()
+const sheetTemplateUrl = appUrl('/api/v1/sample-sheet/template.xlsx')
 
 const STATE_VALUES: Array<'all' | TaskState> = [
   'all',
@@ -454,10 +455,20 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="tasks" :size="25" /></span>
         <h1 class="pagehead__title">任务</h1>
         <p class="pagehead__sub">提交分析任务、跟踪运行状态，并在审批门完成签名。</p>
       </div>
       <div class="pagehead__actions">
+        <a
+          class="btn btn--ghost"
+          :href="sheetTemplateUrl"
+          download="bacmap_samples_template.xlsx"
+          title="下载测序数据 XLSX 登记表模板"
+        >
+          <Icon name="download" />
+          XLSX 模板
+        </a>
         <button class="btn btn--ghost" type="button" :disabled="refreshing" @click="load(false, true)">
           <span v-if="refreshing" class="spinner" />
           <Icon v-else name="refresh-cw" />
@@ -559,7 +570,12 @@ onMounted(() => {
                   </span>
                 </span>
               </td>
-              <td data-label="类型" data-card="title" class="nowrap">{{ taskTypeLabel(task.task_type) }}</td>
+              <td data-label="类型" data-card="title" class="nowrap">
+                <span class="task-type-chip">
+                  <span class="task-type-chip__icon"><Icon :name="taskTypeIcon(task.task_type)" :size="13" /></span>
+                  {{ taskTypeLabel(task.task_type) }}
+                </span>
+              </td>
               <td data-label="状态" data-card="badge">
                 <span class="inline-actions" style="gap: 6px">
                   <StatusBadge :state="task.state" />

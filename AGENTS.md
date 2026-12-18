@@ -8,7 +8,7 @@ the commands are, and where the boundaries lie.
 ## Golden rules (violating any one means rework)
 
 1. **The frozen document is the constitution**: decisions marked "frozen" in
-   `docs/concepts/frozen-design.zh.md` (v1.10.95) may only be changed by adding a
+   `docs/concepts/frozen-design.zh.md` (v1.10.100) may only be changed by adding a
    new `v1.10.x` revision entry in section 10 of that document (reason, evidence,
    migration cost), and by synchronizing the corresponding §10.x evidence
    subsection in `dev/research-framework-evidence.md` (local working log) plus
@@ -34,7 +34,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 3516 passed. Deleting tests
+7. **The test baseline must not regress**: currently 3527 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -221,7 +221,7 @@ the commands are, and where the boundaries lie.
    loopback/capabilities, core species/NLI/cgMLST/gspec fixes, task/workflow
    guards/idempotency/CAS, store/web/frontend/research/hotspot/reference/DAG
    fixes, baseline migration 2/research migration 19, frozen revision table
-   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514; v1.10.95 admin database update actions (gspec fetch --force / gside setup / gmlst scheme update, admin API endpoints, console update buttons and polling) added 2 tests, baseline 3514 → 3516;
+   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514; v1.10.95 admin database update actions (gspec fetch --force / gside setup / gmlst scheme update, admin API endpoints, console update buttons and polling) added 2 tests, baseline 3514 → 3516; v1.10.96 INK 2.0 bioluminescent observatory console redesign (new tokens/ink.css, observatory dashboard hero, LOCAL NODE card, split login, shared component polish; other built-in themes preserved) added 2 theme-contract tests, baseline 3516 → 3518; v1.10.97 Web Tasks-page XLSX sample-sheet registration (template download/upload, shared row normalisation/merge inside the analyze workflow first step, `sample_sheet_id`, Role.USER target-ownership/CSRF checks, species code `SAL` / gside `Salmonella_enterica` clarification) added 6 tests, baseline 3518 → 3524; v1.10.98 Salmonella/Shigella species-code split (genus SAL/SHI, species SEN/SBO/SDY/SFL/SBY/SSO with SBY collision override for Shigella boydii, registry entries/thresholds/canonical aliases/docs) and task-submission drawer redesign (square AI-assistant-style right dock, button-group/chip controls, hover-only hints) added 3 tests (2 species-code + 1 drawer contract), baseline 3524 → 3527; v1.10.99 full-window-height task drawer clarification (top: 0 / height: 100dvh, covers top bar) 0 new tests, baseline stays 3527; v1.10.100 task drawer screening databases filtered to installed-only (defaults filtered too) 0 new tests, baseline stays 3527;
    legitimate adjustments caused by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)

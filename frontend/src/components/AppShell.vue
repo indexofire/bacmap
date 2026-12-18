@@ -27,7 +27,7 @@ function toggleRail() {
   rail.value = !rail.value
   localStorage.setItem('bacmap-sidebar-rail', rail.value ? '1' : '0')
 }
-const version = ref('0.2.0')
+const version = ref('')
 const paletteOpen = ref(false)
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 let palettePreviousFocus: HTMLElement | null = null
@@ -136,13 +136,14 @@ const groups = computed(() => {
     )
   }
   const base = [
-    { label: '工作台', items: workbench },
-    { label: '证据链', items: evidence },
-    { label: '系统', items: system },
+    { label: '工作台', icon: 'dashboard', items: workbench },
+    { label: '证据链', icon: 'dna', items: evidence },
+    { label: '系统', icon: 'monitor', items: system },
   ]
   if (agentEmbeds.value.length && isManager.value) {
     base.push({
       label: '智能体对话',
+      icon: 'terminal',
       items: agentEmbeds.value.map((e, i) => ({
         to: `/agent/${i}`,
         label: e.name,
@@ -255,7 +256,10 @@ async function logout() {
     <aside class="sidebar" :class="{ 'is-open': menuOpen }" aria-label="主导航">
       <div class="sidebar__brand">
         <span class="brand-mark"><BrandMark :size="24" :scale="1.38" /></span>
-        <span class="brand-word">bacmap</span>
+        <span class="brand-text">
+          <span class="brand-word">bacmap</span>
+          <span class="brand-sub">Genomic Observatory</span>
+        </span>
         <button
           class="icon-btn sidebar__rail-toggle"
           type="button"
@@ -270,7 +274,10 @@ async function logout() {
 
       <nav class="sidebar__nav">
         <div v-for="group in groups" :key="group.label" class="nav-group">
-          <div class="nav-group__label">{{ group.label }}</div>
+          <div class="nav-group__label">
+            <Icon :name="group.icon" :size="12" />
+            <span>{{ group.label }}</span>
+          </div>
           <RouterLink
             v-for="item in group.items"
             :key="item.to"
@@ -293,6 +300,14 @@ async function logout() {
       </nav>
 
       <div class="sidebar__foot">
+        <div class="sidebar__node" title="本地优先：分析、证据与报告都留在本机">
+          <span class="sidebar__node-dot" aria-hidden="true" />
+          <span class="sidebar__node-copy">
+            <strong>LOCAL NODE</strong>
+            <small>{{ auth?.enabled ? '数据不出本机' : '本机全权模式' }}</small>
+          </span>
+          <span class="sidebar__version">v{{ version || '—' }}</span>
+        </div>
         <button
           class="side-action"
           type="button"
@@ -328,10 +343,6 @@ async function logout() {
           <Icon name="log-in" :size="16" />
           <span class="side-action__label">登录</span>
         </button>
-        <div v-else class="locality locality--muted" title="鉴权未启用：本机用户即全权操作员">
-          <Icon name="user" :size="14" />
-          <span>本机模式</span>
-        </div>
       </div>
     </aside>
 
@@ -349,7 +360,10 @@ async function logout() {
         </button>
 
         <nav class="crumbs" aria-label="面包屑">
-          <RouterLink to="/" class="muted">控制台</RouterLink>
+          <RouterLink to="/" class="muted">
+            <Icon name="home" :size="13" />
+            控制台
+          </RouterLink>
           <template v-for="(crumb, index) in crumbs" :key="index">
             <Icon name="chevron-right" :size="12" />
             <RouterLink v-if="crumb.to" :to="crumb.to" class="muted">{{ crumb.label }}</RouterLink>
@@ -377,6 +391,11 @@ async function logout() {
         >
           <Icon name="search" />
         </button>
+
+        <span class="topbar__localbadge" title="本地优先：数据不出本机">
+          <span class="topbar__localdot" aria-hidden="true" />
+          LOCAL
+        </span>
 
         <button
           v-if="showChatToggle"

@@ -109,6 +109,7 @@ watch(type, () => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="server" :size="25" /></span>
         <h1 class="pagehead__title">GOM 对象</h1>
         <p class="pagehead__sub">基因组对象是不可变事实（ADR-13）；这里展示最新版本的只读视图。</p>
       </div>

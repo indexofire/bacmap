@@ -230,6 +230,7 @@ onMounted(() => void load())
           <Icon name="chevron-right" :size="12" />
           <span>Claim</span>
         </div>
+        <span class="pagehead__icon"><Icon name="shield-check" :size="25" /></span>
         <h1 class="pagehead__title">{{ claim?.wording || 'Claim 证据' }}</h1>
         <p v-if="claim" class="muted">
           <span class="mono">{{ shortId(claim.claim_id, 18) }}</span>
@@ -279,7 +280,7 @@ onMounted(() => void load())
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">Claim</h2>
+              <h2 class="card__title"><Icon name="shield-check" /> Claim</h2>
               <span class="card__hint">创建者 {{ claim.created_by }} · {{ fmtTime(claim.created_at) }}</span>
             </div>
             <div class="card__body">
@@ -302,7 +303,7 @@ onMounted(() => void load())
 
           <section v-if="report" class="card">
             <div class="card__head">
-              <h2 class="card__title">热点报告证据</h2>
+              <h2 class="card__title"><Icon name="file-text" /> 热点报告证据</h2>
               <a
                 class="btn btn--ghost btn--sm"
                 :href="appUrl(report.download_url || api.researchHotspotReportUrl(report.hotspot_id, report.report_id))"
@@ -346,7 +347,7 @@ onMounted(() => void load())
 
           <section v-if="session" class="card">
             <div class="card__head">
-              <h2 class="card__title">研究会话证据</h2>
+              <h2 class="card__title"><Icon name="chart" /> 研究会话证据</h2>
               <RouterLink class="btn btn--ghost btn--sm" :to="`/research/sessions/${encodeURIComponent(session.session.session_id)}`">
                 <Icon name="external-link" /> 打开会话
               </RouterLink>
@@ -377,14 +378,14 @@ onMounted(() => void load())
           </section>
 
           <section v-if="!report && !session" class="card">
-            <div class="card__head"><h2 class="card__title">原始证据</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="database" /> 原始证据</h2></div>
             <div class="card__body">
               <pre class="json-block">{{ JSON.stringify(claim.evidence, null, 2) }}</pre>
             </div>
           </section>
 
           <section v-if="exports.length" class="card">
-            <div class="card__head"><h2 class="card__title">导出历史</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="history" /> 导出历史</h2></div>
             <div class="table-wrap">
               <table class="table">
                 <thead><tr><th>导出 ID</th><th>时间</th><th>SHA256</th><th>下载</th></tr></thead>
@@ -409,7 +410,7 @@ onMounted(() => void load())
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">参考文献</h2>
+              <h2 class="card__title"><Icon name="book-open" /> 参考文献</h2>
               <div class="inline-actions">
                 <select v-model="referenceExportFormat" class="input select--sm" aria-label="参考文献导出格式">
                   <option value="bibtex">BibTeX</option>
@@ -447,7 +448,7 @@ onMounted(() => void load())
                     <td class="mono break">{{ ref.doi || ref.pmid || '—' }}</td>
                     <td><code>{{ ref.role }}</code></td>
                     <td v-if="!claimLocked">
-                      <button class="btn btn--ghost btn--sm" type="button" :disabled="referenceBusy" @click="unlinkReference(ref)">解绑</button>
+                      <button class="btn btn--ghost btn--sm" type="button" :disabled="referenceBusy" @click="unlinkReference(ref)"><Icon name="unlink" :size="14" />解绑</button>
                     </td>
                   </tr>
                 </tbody>
@@ -480,9 +481,9 @@ onMounted(() => void load())
                 </div>
               </div>
               <div class="form__actions">
-                <button class="btn btn--ghost" type="button" :disabled="referenceBusy" @click="searchReferences">搜索</button>
-                <button class="btn btn--ghost" type="button" @click="showAddReference = !showAddReference">登记新文献</button>
-                <button class="btn btn--primary" type="button" :disabled="referenceBusy || !referenceId" @click="linkReference">绑定文献</button>
+                <button class="btn btn--ghost" type="button" :disabled="referenceBusy" @click="searchReferences"><Icon name="search" :size="14" />搜索</button>
+                <button class="btn btn--ghost" type="button" @click="showAddReference = !showAddReference"><Icon name="plus" :size="14" />登记新文献</button>
+                <button class="btn btn--primary" type="button" :disabled="referenceBusy || !referenceId" @click="linkReference"><Icon name="link" :size="14" />绑定文献</button>
               </div>
             </div>
             <div v-if="showAddReference && !claimLocked" class="card__body form">
@@ -517,13 +518,13 @@ onMounted(() => void load())
                 </div>
               </div>
               <div class="form__actions">
-                <button class="btn btn--primary" type="button" :disabled="referenceBusy || !newReference.title.trim()" @click="addReference">登记并绑定</button>
+                <button class="btn btn--primary" type="button" :disabled="referenceBusy || !newReference.title.trim()" @click="addReference"><Icon name="link" :size="14" />登记并绑定</button>
               </div>
             </div>
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">证据边</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="share" /> 证据边</h2></div>
             <div v-if="context.edges.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>关系</th><th>目标</th><th>原因</th><th>创建者</th><th>时间</th></tr></thead>
@@ -542,7 +543,7 @@ onMounted(() => void load())
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">审核账本</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="clipboard-list" /> 审核账本</h2></div>
             <div v-if="context.ledger.length" class="table-wrap">
               <table class="table">
                 <thead><tr><th>事件</th><th>操作者</th><th>时间</th><th>载荷</th></tr></thead>
@@ -562,7 +563,7 @@ onMounted(() => void load())
 
         <aside class="stack">
           <section class="card">
-            <div class="card__head"><h2 class="card__title">人工审核</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="shield-check" /> 人工审核</h2></div>
             <div class="card__body form">
               <div class="field">
                 <label class="field__label" for="claim-decision">决定</label>

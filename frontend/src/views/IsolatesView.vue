@@ -354,6 +354,7 @@ onBeforeUnmount(() => {
             全部物种
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
         <h1 class="pagehead__title inline-actions">
           <SpeciesName v-if="species" :value="species" />
           <span v-else>菌株</span>
@@ -388,7 +389,7 @@ onBeforeUnmount(() => {
 
     <section v-if="canEdit && createOpen" class="card card--pad" style="margin-bottom: 16px">
       <div class="card__head">
-        <h2 class="card__title">新建菌株</h2>
+        <h2 class="card__title"><Icon name="plus" /> 新建菌株</h2>
         <span class="card__hint">可先创建空菌株，再关联测序数据或补充湿实验信息</span>
       </div>
       <form class="form" @submit.prevent="createIsolate">
@@ -462,7 +463,7 @@ onBeforeUnmount(() => {
         >
           本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
           ·
-          <button class="link-btn" type="button" @click="forcedShow = true">显示</button>
+          <button class="link-btn" type="button" @click="forcedShow = true"><Icon name="eye" :size="14" />显示</button>
         </p>
         <table class="table">
           <thead>

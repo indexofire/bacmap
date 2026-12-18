@@ -125,7 +125,7 @@ async function reject() {
     </div>
 
     <div v-if="canConfirm" class="plan-card__actions">
-      <button class="btn btn--primary btn--sm" type="button" :disabled="busy" @click="confirm">
+      <button class="btn btn--primary btn--sm" type="button" :disabled="busy" @click="confirm"><Icon name="check" :size="14" />
         确认并提交
       </button>
       <button
@@ -149,7 +149,7 @@ async function reject() {
           type="button"
           :disabled="busy || !rejectReason.trim()"
           @click="reject"
-        >
+        ><Icon name="x-circle" :size="14" />
           确认拒绝
         </button>
       </div>

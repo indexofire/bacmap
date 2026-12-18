@@ -152,7 +152,7 @@ bacmap task list
 bacmap task show 3f9c2a1b
 bacmap task submit --type analyze --samples SAM-001,SAM-002
 bacmap task submit --type analyze --fasta-dir /data/genomes --species VPA
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder

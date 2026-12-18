@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ from bacmap.tasks.spec import Approval, TaskType
 from bacmap.tools._common import _validate_sample_id
 
 _WEB_TASK_TYPES = (TaskType.ANALYZE, TaskType.CURATE)
+_SAMPLE_SHEET_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _samples_from(value: str | list[str]) -> list[str]:
@@ -49,6 +51,8 @@ def submit_task_payload(
     samples: str | list[str] = "",
     scope: str | dict[str, Any] | None = None,
     panel_databases: list[str] | None = None,
+    *,
+    sample_sheet_id: str | None = None,
 ) -> tuple[TaskType, dict[str, Any]]:
     """提交表单/JSON → (任务类型, 引擎参数)；非法值抛 HTTPException。"""
     try:
@@ -61,6 +65,14 @@ def submit_task_payload(
         raise HTTPException(400, f"任务类型 {tt.value!r} 不支持 Web 提交")
     params: dict[str, Any] = {}
     sample_list = _samples_from(samples)
+    if sample_sheet_id is not None:
+        if tt is not TaskType.ANALYZE:
+            raise HTTPException(400, "sample_sheet_id 仅适用于 analyze 任务")
+        if not _SAMPLE_SHEET_ID_RE.fullmatch(sample_sheet_id):
+            raise HTTPException(400, "非法 sample_sheet_id")
+        if sample_list:
+            raise HTTPException(400, "samples 与 sample_sheet_id 只能二选一")
+        params["sample_sheet_id"] = sample_sheet_id
     if sample_list:
         params["samples"] = sample_list
     parsed_scope = _scope_from(scope)

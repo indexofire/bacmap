@@ -55,6 +55,7 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
         <h1 class="pagehead__title">菌株</h1>
         <p class="pagehead__sub">
           按物种分组的菌株视图；点击物种卡片进入该物种的菌株列表。

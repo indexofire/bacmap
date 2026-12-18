@@ -1,71 +1,104 @@
 /* bacmap console · design tokens
-   Zero external assets (ADR-16): system fonts, inline SVG icons, local CSS. */
+   Zero external assets (ADR-16): system fonts, inline SVG icons, local CSS.
+
+   Default INK theme — "bioluminescent observatory": a deep blue-green ink
+   canvas, chartreuse bioluminescence for interaction, aqua/coral/amber
+   data hues, editorial serif accents and instrument-grade mono readouts.
+   Other built-in themes override the semantic tokens in themes/*.css. */
 
 :root {
-  --bg: #08090a;
-  --panel: #0f1011;
-  --surface: #191a1b;
-  --surface-raised: #202123;
-  --surface-hover: rgba(255, 255, 255, 0.04);
-  --surface-inset: rgba(0, 0, 0, 0.22);
-  --surface-soft: rgba(255, 255, 255, 0.02);
-  --surface-faint: rgba(255, 255, 255, 0.05);
-  --surface-track: rgba(255, 255, 255, 0.05);
-  --surface-sheen: rgba(255, 255, 255, 0.06);
+  color-scheme: dark;
 
-  --text-1: #f7f8f8;
-  --text-2: #d0d6e0;
-  --text-3: #8a8f98;
-  --text-4: #858a93;
+  --bg: #060a09;
+  --panel: #090f0e;
+  --surface: #0d1513;
+  --surface-raised: #13201c;
+  --surface-hover: rgba(190, 255, 220, 0.055);
+  --surface-inset: rgba(1, 6, 5, 0.52);
+  --surface-soft: rgba(190, 255, 220, 0.024);
+  --surface-faint: rgba(190, 255, 220, 0.065);
+  --surface-track: rgba(190, 255, 220, 0.075);
+  --surface-sheen: rgba(198, 243, 106, 0.12);
 
-  --accent: #5e6ad2;
-  --accent-hover: #4f5ac4;
-  --accent-soft: rgba(94, 106, 210, 0.16);
-  --accent-line: rgba(94, 106, 210, 0.35);
-  --link: #828fff;
+  --text-1: #f3f7ee;
+  --text-2: #c9d6cd;
+  --text-3: #90a399;
+  --text-4: #73867c;
 
-  --border: rgba(255, 255, 255, 0.08);
-  --border-subtle: rgba(255, 255, 255, 0.05);
-  --border-strong: #34343a;
-  --control-border-hover: rgba(255, 255, 255, 0.14);
+  --accent: #c6f36a;
+  --accent-hover: #d8ff8e;
+  --accent-soft: rgba(198, 243, 106, 0.13);
+  --accent-line: rgba(198, 243, 106, 0.38);
+  --on-accent: #0a1206;
+  --link: #b8ee98;
 
-  --topbar-bg: rgba(15, 16, 17, 0.86);
-  --body-glow: rgba(94, 106, 210, 0.1);
-  --code-bg: rgba(0, 0, 0, 0.24);
-  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%238a8f98%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
-  --scrim: rgba(0, 0, 0, 0.58);
-  --spinner-track: rgba(255, 255, 255, 0.16);
+  /* Secondary data hues (charts, KPI tones and hero ornaments). */
+  --glow-aqua: #5eead4;
+  --glow-blue: #6fb7ff;
+  --glow-amber: #ffc66d;
+  --glow-coral: #ff8a73;
+  --glow-violet: #b8a7ff;
+  --glow-rose: #f0a6d0;
 
-  --st-pending-dot: #8a8f98;
-  --st-pending-text: #a6adb8;
-  --st-pending-bg: rgba(138, 143, 152, 0.12);
-  --st-pending-line: rgba(138, 143, 152, 0.3);
-  --st-running-dot: #6aa1ff;
-  --st-running-text: #8ab5ff;
-  --st-running-bg: rgba(106, 161, 255, 0.12);
-  --st-running-line: rgba(106, 161, 255, 0.3);
-  --st-await-dot: #e8b64a;
-  --st-await-text: #eccf7a;
-  --st-await-bg: rgba(232, 182, 74, 0.12);
-  --st-await-line: rgba(232, 182, 74, 0.3);
-  --st-ok-dot: #2fbe77;
-  --st-ok-text: #5ad191;
-  --st-ok-bg: rgba(47, 190, 119, 0.12);
-  --st-ok-line: rgba(47, 190, 119, 0.3);
-  --st-fail-dot: #e5484d;
-  --st-fail-text: #ff8589;
-  --st-fail-bg: rgba(229, 72, 77, 0.12);
-  --st-fail-line: rgba(229, 72, 77, 0.3);
-  --st-cancel-dot: #5c6167;
-  --st-cancel-text: #8a8f98;
-  --st-cancel-bg: rgba(92, 97, 103, 0.16);
-  --st-cancel-line: rgba(92, 97, 103, 0.35);
+  /* Categorical chart palette (read by lib/themeColors.ts). */
+  --chart-1: #c6f36a;
+  --chart-2: #5eead4;
+  --chart-3: #ffc66d;
+  --chart-4: #ff8a73;
+  --chart-5: #b8a7ff;
+  --chart-6: #6fb7ff;
+  --chart-7: #f0a6d0;
+  --chart-accent-soft: #e4ffb0;
+
+  --border: rgba(190, 255, 220, 0.11);
+  --border-subtle: rgba(190, 255, 220, 0.065);
+  --border-strong: rgba(190, 255, 220, 0.24);
+  --control-border-hover: rgba(198, 243, 106, 0.34);
+  --focus-ring: rgba(198, 243, 106, 0.26);
+
+  --topbar-bg: rgba(6, 10, 9, 0.72);
+  --body-glow: rgba(94, 234, 212, 0.11);
+  --code-bg: rgba(1, 6, 5, 0.55);
+  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%2390a399%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  --scrim: rgba(1, 5, 4, 0.72);
+  --spinner-track: rgba(190, 255, 220, 0.16);
+
+  --st-pending-dot: #8ca199;
+  --st-pending-text: #b3c4bc;
+  --st-pending-bg: rgba(140, 161, 153, 0.12);
+  --st-pending-line: rgba(140, 161, 153, 0.28);
+  --st-running-dot: #63b3ff;
+  --st-running-text: #93c9ff;
+  --st-running-bg: rgba(99, 179, 255, 0.13);
+  --st-running-line: rgba(99, 179, 255, 0.32);
+  --st-await-dot: #f4bd5c;
+  --st-await-text: #ffd98f;
+  --st-await-bg: rgba(244, 189, 92, 0.13);
+  --st-await-line: rgba(244, 189, 92, 0.34);
+  --st-ok-dot: #52d99a;
+  --st-ok-text: #82f0b9;
+  --st-ok-bg: rgba(82, 217, 154, 0.13);
+  --st-ok-line: rgba(82, 217, 154, 0.32);
+  --st-fail-dot: #ff6b75;
+  --st-fail-text: #ffa0a6;
+  --st-fail-bg: rgba(255, 107, 117, 0.13);
+  --st-fail-line: rgba(255, 107, 117, 0.34);
+  --st-cancel-dot: #73877d;
+  --st-cancel-text: #9fb1a8;
+  --st-cancel-bg: rgba(115, 135, 125, 0.13);
+  --st-cancel-line: rgba(115, 135, 125, 0.28);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
     "Source Han Sans SC", Roboto, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas,
-    "Noto Sans Mono CJK SC", monospace;
+  --font-display: "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Source Han Sans SC", Roboto, sans-serif;
+  --font-editorial: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
+    "Songti SC", "Noto Serif CJK SC", serif;
+  --font-mono: "SFMono-Regular", "Cascadia Code", "JetBrains Mono",
+    "IBM Plex Mono", ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK SC",
+    monospace;
 
   --fs-2xs: 11px;
   --fs-xs: 12px;
@@ -91,23 +124,27 @@
   --sp-10: 40px;
   --sp-12: 48px;
 
-  --r-sm: 4px;
-  --r-ctl: 6px;
-  --r-card: 10px;
-  --r-lg: 14px;
+  --r-sm: 6px;
+  --r-ctl: 10px;
+  --r-card: 18px;
+  --r-lg: 24px;
 
-  --sidebar-width: 236px;
-  --topbar-height: 60px;
+  --sidebar-width: 252px;
+  --topbar-height: 68px;
   --content-max: 1320px;
+  --sidebar-rail-width: 76px;
 
-  --shadow-pop: 0 24px 64px rgba(0, 0, 0, 0.55);
+  --shadow-pop: 0 32px 80px -16px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(190, 255, 220, 0.06);
   --chart-axis: var(--border);
   --chart-split: var(--border-subtle);
   --chart-tooltip-bg: var(--panel);
-  --chart-tooltip-border: rgba(255, 255, 255, 0.12);
-  --card-shadow: none;
-  --topbar-shadow: none;
-  --chat-panel-shadow: var(--shadow-pop);
+  --chart-tooltip-border: var(--border-strong);
+  --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.035) inset,
+    0 24px 60px -38px rgba(0, 0, 0, 0.95);
+  --topbar-shadow: 0 1px 0 rgba(190, 255, 220, 0.04);
+  --chat-panel-shadow: -1px 0 0 var(--border),
+    -24px 0 60px -26px rgba(0, 0, 0, 0.7);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --t-micro: 140ms;
   --t-panel: 240ms;
@@ -127,11 +164,11 @@ html {
 body {
   margin: 0;
   min-height: 100dvh;
-  background: var(--bg);
+  background-color: var(--bg);
   background-image: radial-gradient(
-    60% 240px at 50% 0,
+    70% 440px at 50% -10%,
     var(--body-glow),
-    transparent 70%
+    transparent 72%
   );
   background-repeat: no-repeat;
   color: var(--text-2);
@@ -139,6 +176,7 @@ body {
   font-size: var(--fs-body);
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 h1,
@@ -169,7 +207,8 @@ svg {
 }
 
 ::selection {
-  background: rgba(94, 106, 210, 0.4);
+  background: var(--accent-soft);
+  color: var(--text-1);
 }
 
 :focus-visible {

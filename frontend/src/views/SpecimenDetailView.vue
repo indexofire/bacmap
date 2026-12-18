@@ -349,6 +349,7 @@ onMounted(async () => {
             返回样本
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="test-tube" :size="25" /></span>
         <h1 class="pagehead__title inline-actions">
           <span>{{ id }}</span>
           <CopyButton :value="id" label="样本编号" />
@@ -393,7 +394,7 @@ onMounted(async () => {
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">样本信息</h2>
+              <h2 class="card__title"><Icon name="test-tube" /> 样本信息</h2>
               <span class="card__hint">不可变编号</span>
             </div>
             <div class="card__body">
@@ -409,7 +410,7 @@ onMounted(async () => {
 
           <section v-if="canWrite" class="card">
             <div class="card__head">
-              <h2 class="card__title">关联菌株 / 测序数据</h2>
+              <h2 class="card__title"><Icon name="activity" /> 关联菌株 / 测序数据</h2>
               <span class="card__hint">关联到样本 {{ id }}</span>
             </div>
             <form class="card__body form" @submit.prevent="assign">
@@ -438,7 +439,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">样本湿实验信息</h2>
+              <h2 class="card__title"><Icon name="clipboard-list" /> 样本湿实验信息</h2>
               <div class="inline-actions">
                 <span class="card__hint">患者/采样/来源</span>
                 <button
@@ -500,7 +501,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">样本级化验结果</h2>
+              <h2 class="card__title"><Icon name="check-circle" /> 样本级化验结果</h2>
               <div class="inline-actions">
                 <span class="card__hint">{{ data?.lab_results?.length ?? 0 }} 条</span>
                 <button
@@ -568,7 +569,7 @@ onMounted(async () => {
 
           <section v-if="data?.libraries?.length" class="card">
             <div class="card__head">
-              <h2 class="card__title">样本级测序数据</h2>
+              <h2 class="card__title"><Icon name="activity" /> 样本级测序数据</h2>
               <span class="card__hint">{{ data.libraries.length }} 份（mNGS/tNGS）</span>
             </div>
             <div class="card__body">
@@ -584,7 +585,7 @@ onMounted(async () => {
                       <td data-label="元数据" class="muted">{{ libraryMeta(lib) }}</td>
                       <td data-label="操作">
                         <div class="inline-actions">
-                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`">
+                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`"><Icon name="eye" :size="14" />
                             查看
                           </RouterLink>
                           <button
@@ -616,7 +617,7 @@ onMounted(async () => {
                 @submit.prevent="saveLibrary"
               >
                 <div class="card__head">
-                  <h3 class="card__title">编辑 {{ libraryEditing }} 的测序元数据</h3>
+                  <h3 class="card__title"><Icon name="edit" /> 编辑 {{ libraryEditing }} 的测序元数据</h3>
                   <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''"><Icon name="x" :size="13" />
                     关闭
                   </button>
@@ -635,7 +636,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">菌株</h2>
+              <h2 class="card__title"><Icon name="circle-dot" /> 菌株</h2>
               <span class="card__hint">{{ isolates.length }} 株</span>
             </div>
             <div v-if="isolates.length" class="card__body">
@@ -658,7 +659,7 @@ onMounted(async () => {
                         <td data-label="测序数据"><code>{{ lib.library_id }}</code></td>
                         <td data-label="平台">{{ lib.platform || '—' }}</td>
                         <td data-label="操作">
-                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`">
+                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`"><Icon name="chart" :size="14" />
                             查看结果
                           </RouterLink>
                         </td>

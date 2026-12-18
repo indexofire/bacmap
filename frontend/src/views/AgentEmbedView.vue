@@ -35,6 +35,7 @@ const title = computed(() => embed.value?.name ?? '智能体对话')
     <header class="pagehead">
       <div>
         <p class="eyebrow"><Icon name="terminal" :size="12" /> 智能体对话</p>
+        <span class="pagehead__icon"><Icon name="terminal" :size="25" /></span>
         <h1 class="pagehead__title">{{ title }}</h1>
         <p class="pagehead__sub">本机智能体进程 · 回环嵌入（ADR-16：数据不出本地网络）</p>
       </div>

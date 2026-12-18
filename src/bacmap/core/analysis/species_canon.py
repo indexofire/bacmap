@@ -32,10 +32,17 @@ _UNKNOWN_TOKENS = frozenset(
     {"", "unknown", "n/a", "na", "none", "unidentified", "pending_gside", "unclassified"}
 )
 
-# 既有四个短标签保持历史规范常量（NLI/gold/报告共用）。
+# 既有四个短标签保持历史规范常量（NLI/gold/报告共用）；物种级沙门菌/志贺菌
+# 码在展示规范名上仍归入属级常量，代码层仍按 SEN/SBO/SDY/SFL/SBY/SSO 区分路由。
 _SPECIAL_CANONICAL: dict[str, str] = {
     "SAL": SALMONELLA,
+    "SEN": SALMONELLA,
+    "SBO": SALMONELLA,
     "SHI": SHIGELLA,
+    "SDY": SHIGELLA,
+    "SFL": SHIGELLA,
+    "SBY": SHIGELLA,
+    "SSO": SHIGELLA,
     "ECO": ECOLI,
     "VPA": VPARA,
 }
@@ -51,12 +58,20 @@ _EXPLICIT_ALIASES: dict[str, str] = {
     "Vibrio_parahaemolyticus": "VPA",
     "V. parahaemolyticus": "VPA",
     "V.parahaemolyticus": "VPA",
-    "Salmonella enterica": "SAL",
-    "Salmonella_enterica": "SAL",
+    "Salmonella enterica": "SEN",
+    "Salmonella_enterica": "SEN",
+    "Salmonella bongori": "SBO",
+    "Salmonella_bongori": "SBO",
     "Shigella": "SHI",
     "Shigella_EIEC": "SHI",
-    "Shigella flexneri": "SHI",
-    "Shigella sonnei": "SHI",
+    "Shigella dysenteriae": "SDY",
+    "Shigella_dysenteriae": "SDY",
+    "Shigella flexneri": "SFL",
+    "Shigella_flexneri": "SFL",
+    "Shigella boydii": "SBY",
+    "Shigella_boydii": "SBY",
+    "Shigella sonnei": "SSO",
+    "Shigella_sonnei": "SSO",
 }
 
 _NORMALIZE_RE = re.compile(r"[\s._/]+")

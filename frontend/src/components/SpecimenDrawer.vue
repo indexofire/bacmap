@@ -354,6 +354,7 @@ async function assign() {
                   :disabled="!filteredIsolates.length"
                   @click="toggleAll"
                 >
+                  <Icon :name="allFilteredSelected ? 'x-circle' : 'check-circle'" :size="14" />
                   {{ allFilteredSelected ? '取消全选' : '全选' }}
                 </button>
               </div>

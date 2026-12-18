@@ -33,7 +33,7 @@ def _check_sample_ids(values: list[str]) -> list[str]:
 
 
 class AnalyzeParams(BaseModel):
-    """标准分析：已登记样本，或一个待登记的 FASTA / reads 目录（三选一）。"""
+    """标准分析：已登记样本、FASTA/reads 目录，或 Web 上传的 XLSX 登记表（四选一）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -41,6 +41,11 @@ class AnalyzeParams(BaseModel):
     samples: list[str] = Field(default_factory=list, description="已登记样本 ID")
     fasta_dir: str | None = Field(default=None, description="组装 FASTA 目录（绝对路径）")
     fastq_dir: str | None = Field(default=None, description="reads 目录（绝对路径）")
+    sample_sheet_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{32}$",
+        description="Web 上传的 XLSX 测序数据登记表 ID（仅服务端上传接口生成）",
+    )
     interpretation_text: str | None = Field(
         default=None,
         max_length=20_000,
@@ -89,10 +94,15 @@ class AnalyzeParams(BaseModel):
 
     @model_validator(mode="after")
     def _one_input(self) -> AnalyzeParams:
-        given = sum(bool(x) for x in (self.samples, self.fasta_dir, self.fastq_dir))
+        given = sum(
+            bool(x)
+            for x in (self.samples, self.fasta_dir, self.fastq_dir, self.sample_sheet_id)
+        )
         if given != 1:
-            raise ValueError("analyze needs exactly one of samples / fasta_dir / fastq_dir")
-        if self.species is not None and self.samples:
+            raise ValueError(
+                "analyze needs exactly one of samples / fasta_dir / fastq_dir / sample_sheet_id"
+            )
+        if self.species is not None and (self.samples or self.sample_sheet_id):
             raise ValueError("species only applies to fasta_dir / fastq_dir")
         return self
 

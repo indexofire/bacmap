@@ -2,9 +2,12 @@
 
 The Vue console ships four built-in themes:
 
-- **INK** — dark instrument panel (default)
+- **INK** — bioluminescent observatory (default): deep blue-green ink canvas, chartreuse
+  interaction light, aqua/amber/coral data hues, editorial serif accents, mono instrument
+  readouts, a live orbital dashboard hero, a LOCAL NODE sidebar card, a split-screen login,
+  route-specific page-head icon tiles and icon-led badges, task-type chips and action buttons
 - **PAPER** — calm light document surface
-- **CONCRETE** — Swiss/brutalist gray template
+- **CONCRETE** — Swiss/brutalist gray template (keeps its own poster hero)
 - **MIST** — watercolour light theme: paper-white cards with a corner wash of colour on
   a lavender-tinted page (blue / lavender / mint / peach / rose blooms), serif display
   titles, a saturated blue→violet accent, per-status hues (blue / amber / emerald / rose /
@@ -19,15 +22,19 @@ reports follow the same theme.
 
 Add `frontend/src/styles/themes/<id>.css`, register the metadata in
 `frontend/src/themes.ts`, and import the CSS from `frontend/src/main.ts`. Dark is
-the base token set in `tokens.css`; light, gray and mist are theme files. Charts read
-the standard CSS tokens, so a built-in theme only needs CSS and registry metadata.
-Rebuild the console with `pixi run -e web web-build`.
+the base token set in `tokens.css`; INK-specific atmosphere, emissions and signature
+dark details live in `themes/ink.css` (scoped to `:root[data-theme="dark"]`), while
+light, gray and mist are theme files. Charts read the standard CSS tokens, so a
+built-in theme only needs CSS and registry metadata. Rebuild the console with
+`pixi run -e web web-build`; the visual system and token tables are documented in
+`DESIGN.md` at the repository root.
 
 Chart colours come from the theme, not from JavaScript: `lib/themeColors.ts` reads
 `--accent`, the six `--st-*-dot` status tokens, and (optionally) the categorical
-palette `--chart-1` … `--chart-7`. MIST defines the full palette, which is what makes
-its per-status donut segments, the multi-hue distribution bars and the coloured
-species-tab counters possible; a theme that omits them simply falls back to `--accent`.
+palette `--chart-1` … `--chart-7`. The base tokens and MIST both define the full
+palette (MIST with its own watercolour hues), which powers the per-status donut
+segments, multi-hue distribution bars and coloured species-tab counters; a theme
+that omits them simply falls back to `--accent`.
 Theme CSS must not reference external assets (`@import`, `url(http…)`, webfonts) —
 the console is offline-first (ADR-16), and a contract test enforces it.
 

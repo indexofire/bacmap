@@ -21,8 +21,8 @@ Location: `$BACMAP_HOME/workflows/bacmap/config/samples.tsv`.
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum	specimen
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>	A03-SN-001
 HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R1.fastq.gz	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R2.fastq.gz			HZCPE-01	ont	<sha256>	A03-SN-001
 ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha256>	
@@ -32,7 +32,7 @@ HYBRID-001	VPA	gs/HYBRID-001/HYBRID-001_R1.fastq.gz	gs/HYBRID-001/HYBRID-001_R2.
 | Column | Meaning |
 |---|---|
 | `sample` | **library ID**. Allowed: `A-Z a-z 0-9 . _ -`; never `.` or `..` (column name kept for pipeline compatibility) |
-| `species` | 3-letter code or gside label/name; `UNK` for reads not yet identified |
+| `species` | 3-letter code or gside label/name; genus `SAL`/`SHI`, species `SEN`/`SBO`/`SDY`/`SFL`/`SBY`/`SSO`/`ECO`/`VPA`; `UNK` for reads not yet identified |
 | `R1`/`R2` | paired FASTQ paths, relative to `BACMAP_HOME` or absolute |
 | `longread` | long-read FASTQ path (ONT/PacBio); alone → flye, with `R1`/`R2` → unicycler hybrid assembly |
 | `assembly` | assembled FASTA path; skips QC/assembly; reads win if both are set |
@@ -72,7 +72,7 @@ bacmap task submit --type analyze --fasta-dir /data/genomes --species VPA
 
 # Reads; pairs are detected from *_R1/_R2 or *_1/_2;
 # unpaired files with median read length >=1 kb are registered as long reads
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
 
 Registration is a task step, not a direct file edit: it writes `samples.tsv`, registers isolates,
@@ -98,11 +98,34 @@ rows are visible in `samples.tsv`.
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum
-NEW-001	Salmonella	gs/NEW-001/NEW-001_R1.fastq.gz	gs/NEW-001/NEW-001_R2.fastq.gz			NEW-001	ilm	
+NEW-001	SEN	gs/NEW-001/NEW-001_R1.fastq.gz	gs/NEW-001/NEW-001_R2.fastq.gz			NEW-001	ilm	
 ```
 
 Leave `checksum` empty if you add a row by hand; the next registration recomputes it. The pipeline
 uses relative paths against `BACMAP_HOME`, exactly like the Snakefile.
+
+### 2.3 Web XLSX registration sheet
+
+On the Tasks page, download the XLSX template (`GET /api/v1/sample-sheet/template.xlsx`), fill
+the `samples` sheet with the `samples.tsv` column names (`sample`, `species`, `R1`, `R2`,
+`longread`, `assembly`, `isolate`, `platform`, `specimen`; no `checksum` needed), and upload
+the workbook from the `提交任务` drawer (`POST /api/v1/sample-sheet/import`, optional
+`panel_databases`). The upload validates rows (unique `sample` IDs, `R1`/`R2` paired, at least
+one modality, existing input files, <= 5 MB, <= 1000 rows), stores the workbook under
+`uploads/sample_sheets/<id>/`, and creates an `analyze` task carrying `sample_sheet_id`.
+
+Uploading does **not** write `samples.tsv` directly: the analyze task's first workflow step
+(`_step_register_inputs`) merges the rows using the same idempotent collision rules as directory
+registration (reuse same content, allow filling an empty modality, reject changed files), then
+runs the standard pipeline. `species` accepts a 3-letter code or gside label/name, or blank
+(`UNK`): genus `SAL` (Salmonella)/`SHI` (Shigella); species `SEN` (S. enterica), `SBO` (S.
+bongori), `SDY`/`SFL`/`SBY`/`SSO` (Shigella dysenteriae/flexneri/boydii/sonnei; `SBY` avoids
+the `SBO` collision with S. bongori), plus `ECO`, `VPA`, …. Current gside labels
+`Salmonella_enterica`/`Shigella_flexneri` normalise to `SEN`/`SFL`. Paths may be absolute
+(recommended) or relative to `BACMAP_HOME` and must
+exist on this machine; common English/Chinese header aliases are normalised and unknown columns
+are ignored. In accounts mode, a `user` may only reference existing libraries, isolates and
+specimens owned by that user. See [Web console](interfaces.md#register-new-sequencing-data-with-an-xlsx-sheet).
 
 ## 3. Collision rules
 

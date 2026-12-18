@@ -499,6 +499,7 @@ onMounted(() => void load())
           <Icon name="chevron-right" :size="12" />
           <span>{{ hotspot?.title || '热点' }}</span>
         </div>
+        <span class="pagehead__icon"><Icon name="flame" :size="25" /></span>
         <h1 class="pagehead__title">{{ hotspot?.title || '研究热点' }}</h1>
         <p class="pagehead__sub">{{ hotspot?.question || '围绕该问题持续匹配新分析数据。' }}</p>
         <p v-if="hotspot" class="muted">
@@ -571,7 +572,7 @@ onMounted(() => void load())
     <template v-else-if="detail && hotspot">
       <section class="card" style="margin-bottom: 16px">
         <div class="card__body">
-          <h2 class="card__title">查询器</h2>
+          <h2 class="card__title"><Icon name="search" /> 查询器</h2>
           <p class="muted">
             每个查询器是一组受控条件。新分析完成后只对本次涉及的菌株重新求值；命中按
             “查询器版本 + 菌株 + run”去重。
@@ -607,7 +608,7 @@ onMounted(() => void load())
                         type="button"
                         :disabled="busy"
                         @click="scanQueryer(queryer)"
-                      >
+                      ><Icon name="refresh-cw" :size="14" />
                         扫描
                       </button>
                       <button
@@ -617,6 +618,7 @@ onMounted(() => void load())
                         :disabled="busy"
                         @click="toggleQueryer(queryer)"
                       >
+                        <Icon :name="queryer.active ? 'ban' : 'play'" :size="14" />
                         {{ queryer.active ? '停用' : '启用' }}
                       </button>
                       <button
@@ -625,7 +627,7 @@ onMounted(() => void load())
                         type="button"
                         :disabled="busy"
                         @click="deleteQueryer(queryer)"
-                      >
+                      ><Icon name="trash" :size="14" />
                         删除
                       </button>
                     </div>
@@ -727,7 +729,7 @@ onMounted(() => void load())
         <div class="card__body">
           <div class="section-head">
             <div>
-              <h2 class="card__title">挖掘概览</h2>
+              <h2 class="card__title"><Icon name="chart" /> 挖掘概览</h2>
               <p class="muted">
                 命中集 vs 背景集的描述性富集：基因、物种、ST、地区、来源与时间趋势。
                 q 值只用于排序，不构成因果或 Claim。
@@ -834,7 +836,7 @@ onMounted(() => void load())
 
       <section v-if="claimOpen" class="card" style="margin-bottom: 16px">
         <div class="card__body">
-          <h2 class="card__title">创建 Claim 草案</h2>
+          <h2 class="card__title"><Icon name="plus" /> 创建 Claim 草案</h2>
           <p class="muted">
             引用最新热点报告（SHA256）作为证据，Claim 进入 Study 的待审核队列；不会自动成立。
           </p>
@@ -881,7 +883,7 @@ onMounted(() => void load())
           </p>
           <p v-else class="muted">尚未生成报告；保存时会自动生成。</p>
           <div class="form__actions">
-            <button class="btn btn--ghost" type="button" @click="claimOpen = false">取消</button>
+            <button class="btn btn--ghost" type="button" @click="claimOpen = false"><Icon name="x" :size="14" />取消</button>
             <button class="btn btn--primary" type="button" :disabled="claimBusy" @click="createClaim">
               <span v-if="claimBusy" class="spinner" />
               <Icon v-else name="check" />
@@ -895,7 +897,7 @@ onMounted(() => void load())
         <div class="card__body">
           <div class="section-head">
             <div>
-              <h2 class="card__title">命中数据</h2>
+              <h2 class="card__title"><Icon name="activity" /> 命中数据</h2>
               <p class="muted">
                 共 {{ matchTotal }} 条{{ matchQueryer || unseenOnly ? '（当前筛选）' : '' }}；未读优先展示。
               </p>
@@ -950,7 +952,7 @@ onMounted(() => void load())
                     <span v-else class="nav-link__count nav-link__count--alert">新</span>
                   </td>
                   <td v-if="canManage" data-label="操作">
-                    <button class="btn btn--ghost btn--sm" type="button" :disabled="busy" @click="dismiss(match)">
+                    <button class="btn btn--ghost btn--sm" type="button" :disabled="busy" @click="dismiss(match)"><Icon name="x-circle" :size="14" />
                       忽略
                     </button>
                   </td>
@@ -981,7 +983,7 @@ onMounted(() => void load())
         :hint="error || '热点不存在或无权访问。'"
         icon="alert-circle"
       >
-        <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
       </EmptyState>
     </div>
 

@@ -266,7 +266,7 @@ onBeforeUnmount(() => {
           class="btn btn--ghost btn--sm"
           type="button"
           @click="isSearching ? searchAll() : loadInitial()"
-        >重试</button>
+        ><Icon name="refresh-cw" :size="14" />重试</button>
       </p>
       <div class="run-picker__list">
         <button
@@ -298,7 +298,7 @@ onBeforeUnmount(() => {
         </p>
         <div v-if="!isSearching && hadMore" class="card__hint" style="padding: 8px 10px">
           已显示最近 {{ loadedCount }} / 共 {{ total }} 条
-          <button class="link-btn" type="button" :disabled="loading" @click="loadMore">加载更多</button>
+          <button class="link-btn" type="button" :disabled="loading" @click="loadMore"><Icon name="chevron-down" :size="14" />加载更多</button>
         </div>
         <p v-else-if="!isSearching && loadedCount < total" class="card__hint" style="padding: 8px 10px">
           当前显示最近 {{ loadedCount }} / 共 {{ total }} 条；输入关键词可搜索全部运行记录。

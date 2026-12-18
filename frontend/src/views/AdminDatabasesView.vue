@@ -436,6 +436,7 @@ onBeforeUnmount(stopStatusPolling)
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="database" :size="25" /></span>
         <h1 class="pagehead__title">数据库管理</h1>
         <p class="pagehead__sub">
           管理 gspec/gside/gmlst 三类参考数据：gspec 负责基因、血清型与毒素面板，
@@ -465,7 +466,7 @@ onBeforeUnmount(stopStatusPolling)
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
     <div v-if="installError" class="form-error" style="margin-bottom: 16px">
       {{ installError }}
-      <button class="btn btn--ghost btn--sm" type="button" @click="installError = ''">关闭</button>
+      <button class="btn btn--ghost btn--sm" type="button" @click="installError = ''"><Icon name="x" :size="14" />关闭</button>
     </div>
 
     <div class="db-tool-tabs">
@@ -475,6 +476,7 @@ onBeforeUnmount(stopStatusPolling)
         :class="{ 'is-active': activeTool === 'gspec' }"
         @click="activeTool = 'gspec'"
       >
+        <Icon name="database" :size="14" />
         gspec 参考库
       </button>
       <button
@@ -483,6 +485,7 @@ onBeforeUnmount(stopStatusPolling)
         :class="{ 'is-active': activeTool === 'gside' }"
         @click="activeTool = 'gside'"
       >
+        <Icon name="layers" :size="14" />
         gside 物种鉴定
       </button>
       <button
@@ -491,6 +494,7 @@ onBeforeUnmount(stopStatusPolling)
         :class="{ 'is-active': activeTool === 'gmlst' }"
         @click="activeTool = 'gmlst'"
       >
+        <Icon name="git-branch" :size="14" />
         gmlst 分型方案
       </button>
     </div>
@@ -498,19 +502,19 @@ onBeforeUnmount(stopStatusPolling)
     <template v-if="options && activeTool === 'gspec'">
       <section class="stat-strip">
         <div class="stat-strip__item">
-          <span class="stat-strip__label">已安装</span>
+          <span class="stat-strip__label"><Icon name="check-circle" :size="14" /> 已安装</span>
           <strong>{{ installedCount }}</strong>
         </div>
         <div class="stat-strip__item">
-          <span class="stat-strip__label">默认面板库</span>
+          <span class="stat-strip__label"><Icon name="layers" :size="14" /> 默认面板库</span>
           <strong>{{ selectedDefaultCount }}</strong>
         </div>
         <div class="stat-strip__item">
-          <span class="stat-strip__label">物种特异库</span>
+          <span class="stat-strip__label"><Icon name="microscope" :size="14" /> 物种特异库</span>
           <strong>{{ options.databases.filter((db) => !panelNames.has(db.name)).length }}</strong>
         </div>
         <div class="stat-strip__item">
-          <span class="stat-strip__label">gspec 目录</span>
+          <span class="stat-strip__label"><Icon name="folder" :size="14" /> gspec 目录</span>
           <strong class="mono">{{ options.catalog_available ? '可用' : '不可用' }}</strong>
         </div>
       </section>
@@ -535,7 +539,7 @@ onBeforeUnmount(stopStatusPolling)
 
       <section class="card" style="margin-bottom: 16px">
         <div class="card__head">
-          <h2 class="card__title">通用筛查面板</h2>
+          <h2 class="card__title"><Icon name="layers" /> 通用筛查面板</h2>
           <span class="card__hint">所有物种默认执行；提交任务时可逐个改选</span>
         </div>
         <div class="table-wrap">
@@ -604,7 +608,7 @@ onBeforeUnmount(stopStatusPolling)
 
       <section class="card">
         <div class="card__head">
-          <h2 class="card__title">物种特异库</h2>
+          <h2 class="card__title"><Icon name="microscope" /> 物种特异库</h2>
           <span class="card__hint">血清型 / 毒素 / 分子分型；不包含通用面板</span>
         </div>
         <div class="card__body stack">
@@ -704,18 +708,18 @@ onBeforeUnmount(stopStatusPolling)
     <template v-if="activeTool === 'gside'">
       <section class="stat-strip">
         <div class="stat-strip__item">
-          <span class="stat-strip__label">已就绪层</span>
+          <span class="stat-strip__label"><Icon name="check-circle" :size="14" /> 已就绪层</span>
           <strong>{{ gsideReady }} / {{ gsideDatabases.length }}</strong>
         </div>
         <div class="stat-strip__item">
-          <span class="stat-strip__label">gside 目录</span>
+          <span class="stat-strip__label"><Icon name="folder" :size="14" /> gside 目录</span>
           <strong class="mono">{{ gside?.available ? '可用' : '不可用' }}</strong>
         </div>
       </section>
 
       <section class="card">
         <div class="card__head">
-          <h2 class="card__title">gside 物种鉴定数据库</h2>
+          <h2 class="card__title"><Icon name="layers" /> gside 物种鉴定数据库</h2>
           <span class="card__hint">marker / ANI / mash / sourmash / GTDB-Tk 分层</span>
         </div>
         <div class="table-wrap">
@@ -794,18 +798,18 @@ onBeforeUnmount(stopStatusPolling)
     <template v-if="activeTool === 'gmlst'">
       <section class="stat-strip">
         <div class="stat-strip__item">
-          <span class="stat-strip__label">已下载方案</span>
+          <span class="stat-strip__label"><Icon name="download" :size="14" /> 已下载方案</span>
           <strong>{{ gmlst?.downloaded ?? 0 }} / {{ gmlst?.schemes.length ?? 0 }}</strong>
         </div>
         <div class="stat-strip__item">
-          <span class="stat-strip__label">gmlst 目录</span>
+          <span class="stat-strip__label"><Icon name="folder" :size="14" /> gmlst 目录</span>
           <strong class="mono">{{ gmlst?.available ? '可用' : '不可用' }}</strong>
         </div>
       </section>
 
       <section class="card">
         <div class="card__head">
-          <h2 class="card__title">gmlst 分型方案</h2>
+          <h2 class="card__title"><Icon name="git-branch" /> gmlst 分型方案</h2>
           <span class="card__hint">MLST / cgMLST / wgMLST 方案按需下载，已下载方案可更新</span>
         </div>
         <div class="card__body stack">
@@ -922,8 +926,15 @@ onBeforeUnmount(stopStatusPolling)
   background: var(--surface);
 }
 .stat-strip__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   color: var(--text-3);
   font-size: var(--fs-xs);
+}
+
+.stat-strip__label .icon {
+  color: var(--accent);
 }
 .stat-strip__item strong {
   color: var(--text-1);

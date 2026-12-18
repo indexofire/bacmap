@@ -54,8 +54,8 @@ $BACMAP_HOME/
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>
 ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha256>
 HYBRID-001	VPA	gs/HYBRID-001/HYBRID-001_R1.fastq.gz	gs/HYBRID-001/HYBRID-001_R2.fastq.gz	gs/HYBRID-001/HYBRID-001.fastq.gz		HYBRID-001	ont	<sha256>
@@ -68,8 +68,11 @@ HYBRID-001	VPA	gs/HYBRID-001/HYBRID-001_R1.fastq.gz	gs/HYBRID-001/HYBRID-001_R2.
 - 一个数据集可以是**双端 reads**（`R1`/`R2`）、**长读**（`longread`）**或**一个组装好的
   FASTA（`assembly`）。同时具有双端 reads 与 `longread` 时走混合组装（unicycler）。
   若 reads 与 `assembly` 都存在，reads 优先。
-- `species` 接受三字母代码（`SAL`、`ECO`、`SHI`、`VPA` 等）或 gside 标签/名称
-  （`Salmonella`、`V_parahaemolyticus`、`E. coli`）。优先使用代码。
+- `species` 接受三字母代码或 gside 标签/名称（`Salmonella`、`Salmonella_enterica`、
+  `V_parahaemolyticus`、`E. coli` 等）。代码规则：属级 `SAL`（沙门菌属）、`SHI`（志贺菌
+  属）；种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、`SDY`/`SFL`/`SBY`/`SSO`（痢疾/
+  福氏/鲍氏/宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO` 的冲突），以及 `ECO`、`VPA`
+  等。当前 gside 的 `Salmonella_enterica`/`Salmonella_bongori` 标签分别归一为 `SEN`/`SBO`。
 - `isolate` 是生物学菌株；多个数据集可以指向同一个菌株实体。`platform` 记录测序平台。
 - 通过 CLI 登记会计算 `checksum` 并检测内容冲突；仅在手工添加行时留空。
 
@@ -81,8 +84,13 @@ bacmap task submit --type analyze --fasta-dir /data/genomes
 
 # Reads：成对的 *_R1/_R2（或 *_1/_2）文件，以及未配对的长读（中位读长 ≥1 kb）；
 # 物种默认为 UNK，直到管线完成鉴定
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
+
+在 Web 控制台中登记新测序数据时，请在「任务」页下载 XLSX 模板、填写后上传
+（`GET /api/v1/sample-sheet/template.xlsx` / `POST /api/v1/sample-sheet/import`）。上传会
+创建一个 `analyze` 任务，登记仍在任务首个工作流步骤中完成；见
+[Web 控制台](../guide/interfaces.zh.md)。
 
 当同一菌株被多次测序时，数据集名应遵循 `<isolate>__<platform>[__<date>]`：
 

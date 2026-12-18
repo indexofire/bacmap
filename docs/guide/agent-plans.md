@@ -632,7 +632,7 @@ Plannable task shapes:
 {"task_type": "analyze", "samples": ["SAM-001"], "annotation": false}
 {"task_type": "reanalyze", "samples": ["SAM-001"], "steps": ["mlst"]}
 {"task_type": "analyze", "fasta_dir": "/abs/dir"}
-{"task_type": "analyze", "fastq_dir": "/abs/dir", "species": "SAL"}
+{"task_type": "analyze", "fastq_dir": "/abs/dir", "species": "SEN"}
 {"task_type": "curate", "scope": {"pathogen": "Salmonella"}}
 {"task_type": "mine", "objective": "...", "script": "print('hi')", "input_paths": ["/abs/data"]}
 {"task_type": "write", "objective": "...", "draft": "text [PMID:12345678]", "known_citations": []}

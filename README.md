@@ -6,7 +6,7 @@ A local pathogen-genomics workstation: deterministic analysis, a durable task en
 an immutable evidence chain, and an MCP server for external AI agents. Data stays on the machine.
 
 Frozen design: [docs/concepts/frozen-design.md](docs/concepts/frozen-design.md) (English reference;
-the [Chinese version](docs/concepts/frozen-design.zh.md) is authoritative, revision **v1.10.95**).
+the [Chinese version](docs/concepts/frozen-design.zh.md) is authoritative, revision **v1.10.100**).
 Program version: **0.1.13**.
 
 ## Operating in natural language (the intended entry point)
@@ -55,8 +55,18 @@ fallback and operations surface.
 - **MCP-only agent access** — 16 read/compute registry tools plus plan/task/record tools, filtered by a fixed
   `cloud` (default) or `local-trusted` data-class profile. Optional gaxis upstream exposes
   `bacmap_chart_*` figure tools when configured. No built-in chat (ADR-21).
-- **Interfaces** — Vue 3 console at `/console/` (built-in dark/light/gray/mist themes plus admin-installed third-party themes, charts, approvals, Ctrl/⌘K command palette),
-  CLI, TUI, JSON API `/api/v1`, MCP (stdio / Streamable HTTP).
+- **Interfaces** — Vue 3 console at `/console/` (default INK bioluminescent observatory with an
+  orbital dashboard hero and split login, plus PAPER/CONCRETE/MIST and admin-installed third-party
+  themes, charts, approvals, Ctrl/⌘K command palette), CLI, TUI, JSON API `/api/v1`, MCP (stdio /
+  Streamable HTTP). The Tasks page can download an XLSX sequencing-data registration template
+  (`sample/species/R1/R2/longread/assembly/isolate/platform/specimen`) and upload the filled
+  workbook to create an `analyze` task; registration still runs inside the task's first workflow
+  step. Species codes are 3-letter: genus `SAL` (Salmonella)/`SHI` (Shigella); species `SEN`
+  (Salmonella enterica), `SBO` (Salmonella bongori), `SDY`/`SFL`/`SBY`/`SSO` (Shigella
+  dysenteriae/flexneri/boydii/sonnei; `SBY` avoids the `SBO` collision with S. bongori). Current
+  gside `Salmonella_enterica`/`Shigella_flexneri` labels resolve to `SEN`/`SFL`. The task
+  submission drawer follows the AI assistant square right-dock style with button-group controls
+  and hover-only hints.
 - **Personal mode or local accounts** — `BACMAP_WEB_AUTH=personal` uses a one-time access
   key (`bacmap personal init`) for a single-user full-feature workstation; `accounts` adds
   admin/researcher/analyst/user roles where a `user` only sees tasks, plans and data it submitted

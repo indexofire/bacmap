@@ -3,9 +3,10 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 import { api } from '../api'
 import type { ResearchWorklist } from '../types'
-import { fmtTime, shortId } from '../lib/format'
+import { fmtTime, shortId, taskTypeIcon, taskTypeLabel } from '../lib/format'
 
 const data = ref<ResearchWorklist | null>(null)
 const loading = ref(true)
@@ -37,6 +38,7 @@ onMounted(() => void load())
           <Icon name="chevron-right" :size="12" />
           <span>待办中心</span>
         </div>
+        <span class="pagehead__icon"><Icon name="clipboard-list" :size="25" /></span>
         <h1 class="pagehead__title">待办中心</h1>
         <p class="pagehead__sub">
           汇总待审核 Claim、计划草案、热点未读、导入提案与任务审批；只显示当前账号有权限查看的项目。
@@ -52,11 +54,26 @@ onMounted(() => void load())
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
     <section v-if="totals" class="worklist-kpis">
-      <div class="worklist-kpi"><span>待审核 Claim</span><strong>{{ totals.claims }}</strong></div>
-      <div class="worklist-kpi"><span>计划草案</span><strong>{{ totals.plans }}</strong></div>
-      <div class="worklist-kpi"><span>热点未读</span><strong>{{ totals.hotspots }}</strong></div>
-      <div class="worklist-kpi"><span>导入提案</span><strong>{{ totals.imports }}</strong></div>
-      <div class="worklist-kpi"><span>任务审批</span><strong>{{ totals.task_approvals }}</strong></div>
+      <div class="worklist-kpi">
+        <span class="worklist-kpi__label"><span class="worklist-kpi__icon"><Icon name="shield-check" :size="15" /></span>待审核 Claim</span>
+        <strong>{{ totals.claims }}</strong>
+      </div>
+      <div class="worklist-kpi">
+        <span class="worklist-kpi__label"><span class="worklist-kpi__icon"><Icon name="plans" :size="15" /></span>计划草案</span>
+        <strong>{{ totals.plans }}</strong>
+      </div>
+      <div class="worklist-kpi">
+        <span class="worklist-kpi__label"><span class="worklist-kpi__icon"><Icon name="flame" :size="15" /></span>热点未读</span>
+        <strong>{{ totals.hotspots }}</strong>
+      </div>
+      <div class="worklist-kpi">
+        <span class="worklist-kpi__label"><span class="worklist-kpi__icon"><Icon name="upload" :size="15" /></span>导入提案</span>
+        <strong>{{ totals.imports }}</strong>
+      </div>
+      <div class="worklist-kpi">
+        <span class="worklist-kpi__label"><span class="worklist-kpi__icon"><Icon name="tasks" :size="15" /></span>任务审批</span>
+        <strong>{{ totals.task_approvals }}</strong>
+      </div>
     </section>
 
     <div v-if="loading" class="card"><div class="card__body"><div class="skeleton" style="height: 240px" /></div></div>
@@ -67,7 +84,7 @@ onMounted(() => void load())
       </div>
 
       <section v-if="data.claims.length" class="card" style="margin-bottom: 16px">
-        <div class="card__head"><h2 class="card__title">待审核 Claim</h2><span class="card__hint">{{ data.claims.length }} 个</span></div>
+        <div class="card__head"><h2 class="card__title"><Icon name="shield-check" /> 待审核 Claim</h2><span class="card__hint">{{ data.claims.length }} 个</span></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>Claim</th><th>Study</th><th>表述</th><th>等级</th><th>状态</th><th>创建时间</th></tr></thead>
@@ -86,7 +103,7 @@ onMounted(() => void load())
       </section>
 
       <section v-if="data.plans.length" class="card" style="margin-bottom: 16px">
-        <div class="card__head"><h2 class="card__title">计划草案</h2><span class="card__hint">{{ data.plans.length }} 个</span></div>
+        <div class="card__head"><h2 class="card__title"><Icon name="plans" /> 计划草案</h2><span class="card__hint">{{ data.plans.length }} 个</span></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>计划</th><th>Study</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
@@ -96,7 +113,7 @@ onMounted(() => void load())
                 <td><RouterLink class="link-cell mono" :to="`/research/studies/${encodeURIComponent(plan.study_id)}`">{{ shortId(plan.study_id) }}</RouterLink></td>
                 <td><code>{{ plan.status }}</code></td>
                 <td class="mono muted">{{ fmtTime(plan.created_at as string) }}</td>
-                <td><RouterLink class="btn btn--ghost btn--sm" :to="`/research/studies/${encodeURIComponent(plan.study_id)}`">去 Study 复核</RouterLink></td>
+                <td><RouterLink class="btn btn--ghost btn--sm" :to="`/research/studies/${encodeURIComponent(plan.study_id)}`"><Icon name="arrow-right" :size="14" />去 Study 复核</RouterLink></td>
               </tr>
             </tbody>
           </table>
@@ -104,7 +121,7 @@ onMounted(() => void load())
       </section>
 
       <section v-if="data.hotspots.length" class="card" style="margin-bottom: 16px">
-        <div class="card__head"><h2 class="card__title">热点未读</h2><span class="card__hint">{{ data.hotspots.length }} 个</span></div>
+        <div class="card__head"><h2 class="card__title"><Icon name="flame" /> 热点未读</h2><span class="card__hint">{{ data.hotspots.length }} 个</span></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>热点</th><th>问题</th><th>未读</th><th>更新时间</th></tr></thead>
@@ -121,7 +138,7 @@ onMounted(() => void load())
       </section>
 
       <section v-if="data.imports.length" class="card" style="margin-bottom: 16px">
-        <div class="card__head"><h2 class="card__title">导入提案</h2><span class="card__hint">{{ data.imports.length }} 个</span></div>
+        <div class="card__head"><h2 class="card__title"><Icon name="upload" /> 导入提案</h2><span class="card__hint">{{ data.imports.length }} 个</span></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>文件</th><th>类型</th><th>提交人</th><th>状态</th><th>时间</th></tr></thead>
@@ -139,16 +156,21 @@ onMounted(() => void load())
       </section>
 
       <section v-if="data.task_approvals.length" class="card">
-        <div class="card__head"><h2 class="card__title">任务审批</h2><span class="card__hint">{{ data.task_approvals.length }} 个</span></div>
+        <div class="card__head"><h2 class="card__title"><Icon name="shield-check" /> 任务审批</h2><span class="card__hint">{{ data.task_approvals.length }} 个</span></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>任务</th><th>类型</th><th>提交人</th><th>状态</th><th>创建时间</th></tr></thead>
             <tbody>
               <tr v-for="task in data.task_approvals" :key="task.task_id">
                 <td><RouterLink class="link-cell mono" :to="`/tasks/${encodeURIComponent(task.task_id)}`">{{ shortId(task.task_id) }}</RouterLink></td>
-                <td><code>{{ task.task_type }}</code></td>
+                <td>
+                  <span class="task-type-chip task-type-chip--compact">
+                    <span class="task-type-chip__icon"><Icon :name="taskTypeIcon(task.task_type)" :size="12" /></span>
+                    {{ taskTypeLabel(task.task_type) }}
+                  </span>
+                </td>
                 <td>{{ task.submitted_by }}</td>
-                <td><code>{{ task.state }}</code></td>
+                <td><StatusBadge :state="task.state" /></td>
                 <td class="mono muted">{{ fmtTime(task.created_at) }}</td>
               </tr>
             </tbody>
@@ -176,11 +198,47 @@ onMounted(() => void load())
   border-radius: var(--r-card);
   background: var(--surface);
   color: var(--text-2);
+  box-shadow: var(--card-shadow, none);
+}
+.worklist-kpi__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+.worklist-kpi__icon {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  place-items: center;
+}
+.worklist-kpi:nth-child(2) .worklist-kpi__icon {
+  background: var(--st-running-bg);
+  color: var(--st-running-dot);
+}
+.worklist-kpi:nth-child(3) .worklist-kpi__icon {
+  background: var(--st-await-bg);
+  color: var(--st-await-dot);
+}
+.worklist-kpi:nth-child(4) .worklist-kpi__icon {
+  background: var(--st-ok-bg);
+  color: var(--st-ok-dot);
+}
+.worklist-kpi:nth-child(5) .worklist-kpi__icon {
+  background: var(--st-fail-bg);
+  color: var(--st-fail-dot);
 }
 .worklist-kpi strong {
   color: var(--text-1);
-  font-family: var(--font-mono);
-  font-size: var(--fs-md);
+  font-family: var(--font-display);
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
 }
 .research-wrap {
   max-width: 46ch;

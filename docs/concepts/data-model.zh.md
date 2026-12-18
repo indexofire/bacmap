@@ -34,8 +34,8 @@ specimen: A03-SN-001                        唯一送检编号（样本）
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum	specimen
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>	A03-SN-001
 HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R1.fastq.gz	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R2.fastq.gz			HZCPE-01	ont	<sha256>	A03-SN-001
 ```
@@ -43,7 +43,7 @@ HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R
 | 列 | 语义 |
 |---|---|
 | `sample` | **测序数据 ID**；`^[A-Za-z0-9._-]+$`，不得 `.`/`..`（列名为管线兼容保留） |
-| `species` | 物种码或名称；未知为 `UNK` |
+| `species` | 三字母物种码或 gside 标签/名称（属级 `SAL`/`SHI`；种级 `SEN`/`SBO`/`SDY`/`SFL`/`SBY`/`SSO`/`ECO`/`VPA`；`SBY` 用于消解与邦戈尔沙门菌 `SBO` 的冲突）；未知为 `UNK` |
 | `R1`、`R2` | 双端 reads；相对 `BACMAP_HOME` 或绝对路径 |
 | `longread` | 长读 FASTQ；单独 → flye，与 `R1`/`R2` 同时 → unicycler 混合组装 |
 | `assembly` | 预组装 FASTA；跳过 QC/组装 |
@@ -51,6 +51,11 @@ HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R
 | `platform` | `ilm`、`ont`、`pacbio`、`unknown` |
 | `checksum` | 登记维护的内容哈希 |
 | `specimen` | 样本编号（`A03-SN-001`）；可为空，后续用 `bacmap specimen import` 补录 |
+
+登记会写入该行并登记菌株实体（`sample` 列是测序数据/library ID）。相同数据集 ID 但内容不同是
+硬错误，绝不静默覆盖。数据集可以是短读（`R1`/`R2`）、长读（`longread`）、混合（两者都有）或
+预组装 FASTA（`assembly`）。登记行可手工编辑、经目录登记（`--fasta-dir`/`--fastq-dir`）或从
+Web 控制台的 XLSX 测序数据登记表上传产生（行合并仍发生在 `analyze` 任务首个工作流步骤）。
 
 
 ## 3. 数据库

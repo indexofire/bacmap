@@ -190,6 +190,7 @@ onMounted(() => {
           <Icon name="chevron-right" :size="12" />
           <span>文献库</span>
         </div>
+        <span class="pagehead__icon"><Icon name="book-open" :size="25" /></span>
         <h1 class="pagehead__title">文献库</h1>
         <p class="pagehead__sub">
           本地登记/导入文献元数据，供 Claim 引用与投稿包导出；不联网抓取全文。
@@ -212,7 +213,7 @@ onMounted(() => {
 
     <section v-if="showAdd" class="card" style="margin-bottom: 16px">
       <div class="card__body">
-        <h2 class="card__title">登记文献</h2>
+        <h2 class="card__title"><Icon name="book-open" /> 登记文献</h2>
         <div class="form-grid">
           <div class="field field--wide">
             <label class="field__label" for="ref-title">标题</label>
@@ -244,7 +245,7 @@ onMounted(() => {
           </div>
         </div>
         <div class="form__actions">
-          <button class="btn btn--ghost" type="button" @click="showAdd = false">取消</button>
+          <button class="btn btn--ghost" type="button" @click="showAdd = false"><Icon name="x" :size="14" />取消</button>
           <button class="btn btn--primary" type="button" :disabled="busy || !form.title.trim()" @click="addReference">
             <span v-if="busy" class="spinner" />
             <Icon v-else name="check" />
@@ -256,7 +257,7 @@ onMounted(() => {
 
     <section v-if="showImport" class="card" style="margin-bottom: 16px">
       <div class="card__body">
-        <h2 class="card__title">批量导入 BibTeX / RIS</h2>
+        <h2 class="card__title"><Icon name="upload" /> 批量导入 BibTeX / RIS</h2>
         <p class="muted">粘贴 BibTeX 或 RIS 文本；按 DOI/PMID 自动去重，缺少标题的条目会列入错误。</p>
         <div class="field" style="max-width: 220px">
           <label class="field__label" for="ref-import-format">格式</label>
@@ -271,7 +272,7 @@ onMounted(() => {
           <textarea id="ref-import-text" v-model="importText" class="input mono" rows="10" spellcheck="false" />
         </div>
         <div class="form__actions">
-          <button class="btn btn--ghost" type="button" @click="showImport = false">取消</button>
+          <button class="btn btn--ghost" type="button" @click="showImport = false"><Icon name="x" :size="14" />取消</button>
           <button class="btn btn--primary" type="button" :disabled="busy || !importText.trim()" @click="importReferences">
             <span v-if="busy" class="spinner" />
             <Icon v-else name="upload" />
@@ -291,7 +292,7 @@ onMounted(() => {
 
     <section class="card" style="margin-bottom: 16px">
       <div class="card__head">
-        <h2 class="card__title">在线查询 DOI/PMID</h2>
+        <h2 class="card__title"><Icon name="search" /> 在线查询 DOI/PMID</h2>
         <span class="card__hint">默认关闭；需 BACMAP_LITERATURE_ONLINE=1</span>
       </div>
       <div class="card__body">
@@ -342,7 +343,7 @@ onMounted(() => {
 
     <section class="card">
       <div class="card__head">
-        <h2 class="card__title">文献列表</h2>
+        <h2 class="card__title"><Icon name="book-open" /> 文献列表</h2>
         <div class="inline-actions">
           <input
             v-model="query"
@@ -350,7 +351,7 @@ onMounted(() => {
             placeholder="标题/作者/DOI/PMID"
             @keyup.enter="load"
           />
-          <button class="btn btn--ghost btn--sm" type="button" :disabled="loading" @click="load">搜索</button>
+          <button class="btn btn--ghost btn--sm" type="button" :disabled="loading" @click="load"><Icon name="search" :size="14" />搜索</button>
           <a
             v-for="link in exportLinks"
             :key="link.label"

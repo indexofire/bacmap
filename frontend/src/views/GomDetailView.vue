@@ -289,6 +289,7 @@ onMounted(() => {
             返回 GOM
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="server" :size="25" /></span>
         <h1 class="pagehead__title">
           {{ objectTypeLabel }}
           <span v-if="strainId" class="pagehead__subject">{{ strainId }}</span>
@@ -315,7 +316,7 @@ onMounted(() => {
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">核心结论</h2>
+              <h2 class="card__title"><Icon name="check-circle" /> 核心结论</h2>
               <span class="card__hint">从载荷中提取的物种、血清型与 MLST</span>
             </div>
             <div class="card__body">
@@ -341,7 +342,7 @@ onMounted(() => {
 
           <section v-if="amrTotal" class="card">
             <div class="card__head">
-              <h2 class="card__title">基因命中</h2>
+              <h2 class="card__title"><Icon name="dna" /> 基因命中</h2>
               <span class="card__hint">CARD / VFDB / AMRFinderPlus / 质粒</span>
             </div>
             <div class="card__body">
@@ -377,7 +378,7 @@ onMounted(() => {
 
           <section v-if="stepRows.length" class="card">
             <div class="card__head">
-              <h2 class="card__title">汇总步骤</h2>
+              <h2 class="card__title"><Icon name="chart" /> 汇总步骤</h2>
               <span class="card__hint">summary.steps · {{ stepRows.length }} 步</span>
             </div>
             <div class="card__body">
@@ -395,7 +396,7 @@ onMounted(() => {
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">身份与来源</h2>
+              <h2 class="card__title"><Icon name="shield" /> 身份与来源</h2>
               <span class="card__hint">不可变 · v{{ object.version }}</span>
             </div>
             <div class="card__body">
@@ -435,7 +436,7 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">载荷键</h2>
+              <h2 class="card__title"><Icon name="terminal" /> 载荷键</h2>
               <span class="card__hint">{{ payloadKeys.length }} 个键</span>
             </div>
             <div class="card__body">
@@ -454,7 +455,7 @@ onMounted(() => {
 
           <section v-if="gvixbViews.length" class="card">
             <div class="card__head">
-              <h2 class="card__title">gvixb · 3D 可视化</h2>
+              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
               <span class="card__hint">指向对象载荷所在运行的实际产物</span>
             </div>
             <div class="card__body">
@@ -470,7 +471,7 @@ onMounted(() => {
             <summary class="gom-details__summary">
               <span class="gom-details__label">
                 <Icon name="chevron-right" class="gom-details__chevron" :size="14" />
-                <span class="card__title">数据库与工具版本</span>
+                <span class="card__title"><Icon name="database" /> 数据库与工具版本</span>
               </span>
               <span class="card__hint">默认折叠</span>
             </summary>
@@ -500,7 +501,7 @@ onMounted(() => {
             <summary class="gom-details__summary">
               <span class="gom-details__label">
                 <Icon name="chevron-right" class="gom-details__chevron" :size="14" />
-                <span class="card__title">载荷 JSON</span>
+                <span class="card__title"><Icon name="terminal" /> 载荷 JSON</span>
               </span>
               <span class="card__hint">{{ payloadKeys.length }} 个键 · 默认折叠</span>
             </summary>
@@ -510,7 +511,7 @@ onMounted(() => {
             <summary class="gom-details__summary">
               <span class="gom-details__label">
                 <Icon name="chevron-right" class="gom-details__chevron" :size="14" />
-                <span class="card__title">原始对象 JSON</span>
+                <span class="card__title"><Icon name="file-text" /> 原始对象 JSON</span>
               </span>
               <span class="card__hint">默认折叠</span>
             </summary>

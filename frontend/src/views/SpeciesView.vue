@@ -60,6 +60,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
         <h1 class="pagehead__title">物种</h1>
         <p class="pagehead__sub">
           按物种汇总的基因组与分析结果；点击进入该物种的测序数据列表。

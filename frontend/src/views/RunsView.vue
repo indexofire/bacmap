@@ -116,6 +116,7 @@ onMounted(() => void load(true))
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="history" :size="25" /></span>
         <h1 class="pagehead__title">运行记录</h1>
         <p class="pagehead__sub">
           每次分析的工具版本、参考库、配置、输入指纹与随机种子，用于复现与比对。
@@ -135,7 +136,7 @@ onMounted(() => void load(true))
 
     <section class="card">
       <div class="card__head">
-        <h2 class="card__title">最近运行</h2>
+        <h2 class="card__title"><Icon name="history" /> 最近运行</h2>
         <span class="card__hint">{{ runs.length }} 条</span>
       </div>
 

@@ -4,9 +4,12 @@
 不参与鉴定。三字母码是全系统唯一键：`pathogens.yaml` 键、baseline 分组键、
 `samples.tsv.species`、`snp_group`/`cgmlst_scheme` 等查表一律以码为准。
 
-规则：``属首字母 + 种名前 2 字母``（大写）。
-例外/覆盖（见 ``_OVERRIDES``）：SAL(Salmonella)、SHI(Shigella)、ECO(DEC/E. coli)、
-EFM(E. faecium，避免与 EFA 撞)、CDP(C. diphtheriae，避免与 CDI 撞)。
+规则：``属首字母 + 种名前 2 字母``（大写）；只有属名时取属名前 3 字母。
+属级兜底：Salmonella→SAL、Shigella→SHI；种级：S. enterica→SEN、S. bongori→SBO、
+Shigella dysenteriae/flexneri/boydii/sonnei→SDY/SFL/SBY/SSO。
+例外/覆盖（见 ``_OVERRIDES``）：DEC→ECO、EFM(E. faecium，避免与 EFA 撞)、
+CDP(C. diphtheriae，避免与 CDI 撞)、Shigella_EIEC→SHI（旧 gside 属级标签）、
+SBY(Shigella boydii；按规则 SBO 已被 Salmonella bongori 占用，显式消歧)。
 有意合并：VCH = Vibrio_cholerae / _O1 / _O139（种下血清型暂不拆分，交 gspec）。
 未识别/占位/否定（``not_*``）→ ``UNK`` 哨兵。
 """
@@ -32,14 +35,18 @@ _PLACEHOLDER_TOKENS = frozenset(
     }
 )
 
-# 属级覆盖：不区分种（Salmonella 以血清型分型、Shigella 按属归口）。
-_GENUS_OVERRIDES: dict[str, str] = {"salmonella": "SAL", "shigella": "SHI"}
-
 # 覆盖：(归一化 token 元组) → 码。token 由 label 按 [._\s/]+ 切分、小写得到。
+# 注：仅属名（单 token）走“属名前 3 字母”，因此 Salmonella→SAL、Shigella→SHI；
+# 种级标签必须按“属首字母 + 种名前 2 字母”区分，不能再被属级覆盖吞掉。
 _OVERRIDES: dict[tuple[str, ...], str] = {
     ("dec",): "ECO",
     ("enterococcus", "faecium"): "EFM",
     ("corynebacterium", "diphtheriae"): "CDP",
+    # 旧 gside（0.1.x）属级标签，保持 SHI 兼容。
+    ("shigella", "eiec"): "SHI",
+    # 显式消歧：Salmonella bongori 已按用户规则占用 SBO；Shigella boydii
+    # 规则结果同为 SBO，故以 SBY（Shigella BoYdii）区分，避免两物种同码。
+    ("shigella", "boydii"): "SBY",
 }
 
 # 有意合并的码：同码多个标签是**设计如此**（区别于需要消除的意外冲突）。
@@ -75,14 +82,11 @@ def species_code(label: str) -> str:
     tokens = _tokens(text)
     if not tokens:
         return UNK
-    genus_override = _GENUS_OVERRIDES.get(tokens[0])
-    if genus_override:
-        return genus_override
     override = _OVERRIDES.get(tokens)
     if override:
         return override
     genus = tokens[0]
-    # 只有属名（未细分到种）：取属名前 3 字母
+    # 只有属名（未细分到种）：取属名前 3 字母（Salmonella→SAL、Shigella→SHI）
     code = _letters(genus, 3) if len(tokens) == 1 else _first_alpha(genus) + _letters(tokens[1], 2)
     return code if len(code) == 3 else UNK
 

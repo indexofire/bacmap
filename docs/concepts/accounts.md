@@ -87,7 +87,9 @@ After approval, unowned specimens/isolates are claimed for the submitter; existi
 are never overwritten. For a `user`, "own" means tasks/plans whose `submitted_by` is their username, plus
 specimens/isolates/results whose `owner_user_id` is theirs. Legacy unowned data is visible
 only to analyst/researcher/admin; an administrator can assign it with
-`bacmap specimen assign-owner <specimen> <username>`.
+`bacmap specimen assign-owner <specimen> <username>`. A `user` may also upload an XLSX
+sequencing-data registration sheet from the Tasks page, but existing libraries, isolates and
+specimens referenced by the sheet must belong to that user; new IDs are claimed by the submitter.
 
 ## Security
 

@@ -30,6 +30,7 @@ async function remove(id: string) {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="message-square" :size="25" /></span>
         <h1 class="pagehead__title">AI 助手</h1>
         <p class="pagehead__sub">
           与内置助手对话查数据、看任务、起草分析计划；写操作与计划确认仍回到控制台完成。

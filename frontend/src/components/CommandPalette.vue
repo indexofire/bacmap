@@ -376,9 +376,12 @@ const empty = computed(() => !flat.value.length)
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-3);
+}
+.palette__head > .icon {
+  color: var(--accent);
 }
 .palette__input {
   flex: 1;
@@ -414,13 +417,18 @@ const empty = computed(() => !flat.value.length)
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
+  border: 1px solid transparent;
   border-radius: var(--r-ctl);
   color: var(--text-2);
   cursor: pointer;
 }
 .palette__item--active {
-  background: var(--surface-hover);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
   color: var(--text-1);
+}
+.palette__item--active > .icon {
+  color: var(--accent);
 }
 .palette__item-main {
   display: flex;

@@ -334,6 +334,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="upload" :size="25" /></span>
         <h1 class="pagehead__title">数据导入</h1>
         <p class="pagehead__sub">
           上传 XLSX/CSV/TSV 生成导入提案；用户只能看自己的提案，analyst/admin 审核后才会写入。
@@ -360,7 +361,7 @@ onMounted(() => void load())
 
     <section class="card card--pad" style="margin-bottom: 16px">
       <div class="card__head">
-        <h2 class="card__title">上传文件</h2>
+        <h2 class="card__title"><Icon name="upload" /> 上传文件</h2>
         <span class="card__hint">上传只生成 pending_review 提案，不写业务数据</span>
       </div>
       <form class="form" @submit.prevent="upload">
@@ -549,7 +550,7 @@ onMounted(() => void load())
 
     <section v-if="preview" class="card card--pad" style="margin-top: 16px">
       <div class="card__head">
-        <h2 class="card__title">预览：{{ preview.job.filename }}</h2>
+        <h2 class="card__title"><Icon name="eye" /> 预览：{{ preview.job.filename }}</h2>
         <div class="inline-actions">
           <button
             v-if="preview.job.status === 'pending_review' && preview.job.kind !== 'edit'"

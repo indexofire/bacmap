@@ -8,7 +8,7 @@ import EmptyState from '../components/EmptyState.vue'
 import { ApiError, api } from '../api'
 import type { CountItem, DatabaseStats, Overview, TaskRow } from '../types'
 import SpeciesName from '../components/SpeciesName.vue'
-import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeLabel } from '../lib/format'
+import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeIcon, taskTypeLabel } from '../lib/format'
 import { mountChart } from '../lib/echarts'
 import { useThemeColors } from '../lib/themeColors'
 import { useAuth } from '../composables/useAuth'
@@ -512,6 +512,7 @@ watch([statusItems, trend, colors], () => {
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="dashboard" :size="25" /></span>
         <h1 class="pagehead__title">仪表盘</h1>
         <p class="pagehead__sub">
           本地病原菌分析任务、菌株库、表型/型别与证据链总览。数据不出本机。
@@ -522,12 +523,93 @@ watch([statusItems, trend, colors], () => {
           <Icon name="tasks" />
           全部任务
         </RouterLink>
-        <RouterLink to="/tasks?new=1" class="btn btn--primary">
-          <Icon name="plus" />
-          提交任务
-        </RouterLink>
       </div>
     </div>
+
+    <section class="dash-hero" aria-labelledby="dash-hero-title">
+      <div class="dash-hero__copy">
+        <p class="dash-hero__eyebrow">
+          <span class="dash-hero__eyebrow-dot" aria-hidden="true"></span>
+          BACMAP · LOCAL GENOMIC OBSERVATORY
+        </p>
+        <h2 id="dash-hero-title" class="dash-hero__title">
+          每一个碱基，<br /><em>皆有迹可循。</em>
+        </h2>
+        <p class="dash-hero__lede">
+          本地病原基因组分析工作站。从测序数据、确定性管线到不可变证据链，全程留在本机。
+        </p>
+        <div class="dash-hero__meta">
+          <span class="dash-hero__chip"><Icon name="shield-check" :size="13" /> D1–D4 · 数据边界</span>
+          <span class="dash-hero__chip"><Icon name="server" :size="13" /> LOCAL-FIRST</span>
+          <span class="dash-hero__chip"><Icon name="lock" :size="13" /> 零云端依赖</span>
+        </div>
+        <div class="dash-hero__actions">
+          <RouterLink to="/tasks?new=1" class="btn btn--primary">
+            <Icon name="plus" />
+            提交分析任务
+          </RouterLink>
+          <RouterLink to="/samples" class="btn btn--ghost">
+            浏览测序数据
+            <Icon name="arrow-right" />
+          </RouterLink>
+        </div>
+      </div>
+      <div class="dash-hero__visual" aria-hidden="true">
+        <svg class="dash-hero__svg" viewBox="0 0 440 440" focusable="false">
+          <circle class="orbit-core" cx="220" cy="220" r="184" />
+          <circle class="orbit-tick" cx="220" cy="220" r="206" />
+          <g class="dash-hero__orbit dash-hero__orbit--slow">
+            <circle
+              class="orbit-accent"
+              cx="220"
+              cy="220"
+              r="176"
+              stroke-dasharray="250 90 18 92"
+              transform="rotate(-24 220 220)"
+            />
+            <circle class="orbit-dot" cx="220" cy="44" r="4" />
+            <circle class="orbit-dot-aqua" cx="396" cy="220" r="2.6" />
+          </g>
+          <g class="dash-hero__orbit dash-hero__orbit--rev">
+            <circle
+              class="orbit-aqua"
+              cx="220"
+              cy="220"
+              r="132"
+              stroke-dasharray="48 16 8 16"
+              transform="rotate(18 220 220)"
+            />
+            <circle class="orbit-dot-aqua" cx="220" cy="88" r="3" />
+            <circle class="orbit-dot" cx="352" cy="220" r="2.4" />
+          </g>
+          <circle class="orbit-base" cx="220" cy="220" r="96" />
+          <path
+            class="orbit-pulse"
+            d="M 8 220 H 114 L 130 198 L 146 248 L 162 170 L 178 278 L 194 220 H 432"
+          />
+        </svg>
+        <div class="dash-hero__dial">
+          <span class="dash-hero__dial-eyebrow">TASK TRAJECTORY</span>
+          <strong class="dash-hero__dial-value">{{ loading ? '—' : total }}</strong>
+          <span class="dash-hero__dial-unit">总任务</span>
+        </div>
+        <div class="dash-hero__telemetry">
+          <div>
+            <span><Icon name="dna" :size="10" /> STRAINS</span>
+            <strong>{{ loading ? '—' : (stats?.strains.total ?? 0) }}</strong>
+          </div>
+          <div>
+            <span><Icon name="server" :size="10" /> OBJECTS</span>
+            <strong>{{ loading ? '—' : (stats?.gom.genome_objects ?? 0) }}</strong>
+          </div>
+          <div>
+            <span><Icon name="clock" :size="10" /> PENDING</span>
+            <strong class="is-await">{{ loading ? '—' : awaitingCount }}</strong>
+          </div>
+        </div>
+        <span class="dash-hero__coords">A · C · G · T / LOCAL ONLY</span>
+      </div>
+    </section>
 
     <section class="gray-hero" aria-hidden="true">
       <div class="gray-hero__left">
@@ -587,7 +669,7 @@ watch([statusItems, trend, colors], () => {
 
     <div v-if="route.query.denied" class="card card--pad" role="alert" style="margin-bottom: 16px">
       当前账号角色无权访问刚才的页面，已返回仪表盘。
-      <button class="btn btn--ghost btn--sm" type="button" @click="clearDenied">知道了</button>
+      <button class="btn btn--ghost btn--sm" type="button" @click="clearDenied"><Icon name="check" :size="14" />知道了</button>
     </div>
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
@@ -604,7 +686,7 @@ watch([statusItems, trend, colors], () => {
     <template v-else>
       <section v-if="isManager" class="section">
         <div class="section__head">
-          <h2 class="section__title">数据库概览</h2>
+          <h2 class="section__title"><Icon name="database" /> 数据库概览</h2>
           <span class="section__hint">GOM · 菌株索引 · 研究 · 知识库</span>
         </div>
         <div class="kpi-grid kpi-grid--db">
@@ -621,7 +703,7 @@ watch([statusItems, trend, colors], () => {
 
       <section class="section">
         <div class="section__head">
-          <h2 class="section__title">任务</h2>
+          <h2 class="section__title"><Icon name="tasks" /> 任务</h2>
           <span class="section__hint">{{ statsAvailable ? '全部任务' : '最近 200 条' }}</span>
         </div>
         <div class="kpi-grid kpi-grid--tasks">
@@ -647,7 +729,7 @@ watch([statusItems, trend, colors], () => {
               :hint="tasksError"
               icon="alert-triangle"
             >
-              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+              <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
             </EmptyState>
           </div>
           <div v-else-if="tasks.length && !trendEmpty" class="card__body card__body--fill">
@@ -665,7 +747,7 @@ watch([statusItems, trend, colors], () => {
         <section class="card dash-row__panel">
           <div class="card__head">
             <h2 class="card__title"><Icon name="tasks" /> 任务状态分布</h2>
-            <RouterLink to="/tasks" class="btn btn--ghost btn--sm">任务页</RouterLink>
+            <RouterLink to="/tasks" class="btn btn--ghost btn--sm"><Icon name="tasks" :size="14" />任务页</RouterLink>
           </div>
           <div v-if="tasksError && !tasks.length && !stats" class="card__body">
             <EmptyState
@@ -673,7 +755,7 @@ watch([statusItems, trend, colors], () => {
               :hint="tasksError"
               icon="alert-triangle"
             >
-              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+              <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
             </EmptyState>
           </div>
           <div v-else-if="total" class="card__body card__body--fill">
@@ -707,7 +789,7 @@ watch([statusItems, trend, colors], () => {
                   <Icon name="chevron-right" />
                 </button>
               </div>
-              <RouterLink to="/tasks" class="btn btn--ghost btn--sm">全部</RouterLink>
+              <RouterLink to="/tasks" class="btn btn--ghost btn--sm"><Icon name="arrow-right" :size="14" />全部</RouterLink>
             </div>
           </div>
           <div v-if="tasksError && !tasks.length" class="card__body">
@@ -716,7 +798,7 @@ watch([statusItems, trend, colors], () => {
               :hint="tasksError"
               icon="alert-triangle"
             >
-              <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+              <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
             </EmptyState>
           </div>
           <div v-else-if="recentPaged.length" class="table-wrap table-wrap--fill">
@@ -744,7 +826,12 @@ watch([statusItems, trend, colors], () => {
                     </RouterLink>
                     <div class="muted mono table__sub">{{ fmtTime(task.created_at) }}</div>
                   </td>
-                  <td data-label="类型"><span class="nowrap">{{ taskTypeLabel(task.task_type) }}</span></td>
+                  <td data-label="类型">
+                    <span class="task-type-chip task-type-chip--compact nowrap">
+                      <span class="task-type-chip__icon"><Icon :name="taskTypeIcon(task.task_type)" :size="12" /></span>
+                      {{ taskTypeLabel(task.task_type) }}
+                    </span>
+                  </td>
                   <td data-label="状态" data-card="badge"><StatusBadge :state="task.state" /></td>
                   <td data-label="提交人"><span class="cell-trunc" :title="task.submitted_by">{{ submitterShort(task.submitted_by) }}</span></td>
                 </tr>
@@ -757,14 +844,14 @@ watch([statusItems, trend, colors], () => {
             hint="从任务页提交第一个分析任务；运行状态会实时出现在这里。"
             icon="tasks"
           >
-            <RouterLink to="/tasks?new=1" class="btn btn--primary btn--sm">提交任务</RouterLink>
+            <RouterLink to="/tasks?new=1" class="btn btn--primary btn--sm"><Icon name="plus" :size="14" />提交任务</RouterLink>
           </EmptyState>
         </section>
       </div>
 
       <section v-if="isManager" class="section">
         <div class="section__head">
-          <h2 id="species-panel-title" class="section__title">物种与型别分布</h2>
+          <h2 id="species-panel-title" class="section__title"><Icon name="dna" /> 物种与型别分布</h2>
           <span class="section__hint">按已入库菌株分层；已登记未分析的样本不进入型别统计</span>
         </div>
         <section v-if="speciesList.length" class="species-panel" aria-labelledby="species-panel-title">
@@ -829,8 +916,8 @@ watch([statusItems, trend, colors], () => {
 
       <section v-if="isManager" class="card card--pad">
         <div class="card__head" style="padding: 0; border: 0; margin-bottom: 12px">
-          <h2 class="card__title">系统状态</h2>
-          <RouterLink to="/overview" class="btn btn--ghost btn--sm">概览</RouterLink>
+          <h2 class="card__title"><Icon name="monitor" /> 系统状态</h2>
+          <RouterLink to="/overview" class="btn btn--ghost btn--sm"><Icon name="monitor" :size="14" />概览</RouterLink>
         </div>
         <dl v-if="overview" class="meta-grid">
           <div class="meta-item"><dt>沙箱</dt><dd>{{ overview.sandbox }}</dd></div>
@@ -846,26 +933,30 @@ watch([statusItems, trend, colors], () => {
 <style scoped>
 .species-panel {
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 0;
-  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-card);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, transparent 28%),
+    var(--surface);
+  box-shadow: var(--card-shadow, none);
 }
 
 .species-tabs {
   display: flex;
   flex-wrap: wrap;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-soft);
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
 }
 
 .species-tab {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border: 0;
-  border-right: 1px solid var(--border);
-  border-radius: 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
   color: var(--text-3);
   font: inherit;
@@ -873,6 +964,7 @@ watch([statusItems, trend, colors], () => {
   cursor: pointer;
   transition:
     background-color var(--t-micro, 0.15s) ease,
+    border-color var(--t-micro, 0.15s) ease,
     color var(--t-micro, 0.15s) ease;
 }
 
@@ -882,14 +974,24 @@ watch([statusItems, trend, colors], () => {
 }
 
 .species-tab.is-active {
-  background: var(--surface);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
   color: var(--text-1);
-  box-shadow: inset 0 -2px 0 var(--link);
+  box-shadow: none;
 }
 
 .species-tab__count {
-  color: var(--text-4);
-  font-size: var(--fs-2xs);
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.species-tab.is-active .species-tab__count {
+  border-color: var(--accent-line);
+  color: var(--text-1);
 }
 
 .species-metrics {
@@ -899,9 +1001,9 @@ watch([statusItems, trend, colors], () => {
 
 .species-metric {
   min-width: 0;
-  padding: var(--sp-4);
-  border-right: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
+  padding: 20px 22px;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .species-metric:nth-child(2n) {
@@ -917,18 +1019,20 @@ watch([statusItems, trend, colors], () => {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .species-metric__title {
   color: var(--text-1);
   font-size: var(--fs-sm);
-  font-weight: 600;
+  font-weight: 620;
 }
 
 .species-metric__hint {
-  color: var(--text-3);
-  font-size: var(--fs-2xs);
+  color: var(--text-4);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
 }
 
 @media (max-width: 900px) {
@@ -942,12 +1046,12 @@ watch([statusItems, trend, colors], () => {
   }
 
   .species-metric:nth-last-child(2) {
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--border-subtle);
   }
 }
 
 .section {
-  margin-bottom: 20px;
+  margin-bottom: 24px;
 }
 
 .section__head {
@@ -955,19 +1059,19 @@ watch([statusItems, trend, colors], () => {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .section__title {
   color: var(--text-1);
-  font-size: var(--fs-lg);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: 18px;
+  font-weight: 640;
+  letter-spacing: 0;
 }
 
 .section__hint {
   color: var(--text-3);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
 }
 
 .kpi-grid--tasks {
@@ -983,8 +1087,8 @@ watch([statusItems, trend, colors], () => {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  margin-bottom: 16px;
-  padding: 12px 16px;
+  margin-bottom: 22px;
+  padding: 14px 18px;
   border: 1px solid var(--st-await-line);
   border-radius: var(--r-card);
   background: var(--st-await-bg);
@@ -1040,9 +1144,9 @@ watch([statusItems, trend, colors], () => {
 .dash-row {
   display: grid;
   grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 7fr);
-  gap: 18px;
+  gap: 16px;
   align-items: stretch;
-  margin-bottom: 20px;
+  margin-bottom: 24px;
 }
 
 .dash-row__panel {
@@ -1178,8 +1282,30 @@ watch([statusItems, trend, colors], () => {
 }
 
 .distribution {
+  --dist-from: var(--accent);
+  --dist-to: var(--link);
   display: grid;
-  gap: 8px;
+  gap: 10px;
+}
+
+.distribution--mlst {
+  --dist-from: var(--glow-aqua, #5eead4);
+  --dist-to: var(--chart-1, #c6f36a);
+}
+
+.distribution--serotypes {
+  --dist-from: #ded5ff;
+  --dist-to: var(--chart-5, #b8a7ff);
+}
+
+.distribution--amr {
+  --dist-from: #ffe7ae;
+  --dist-to: var(--chart-3, #ffc66d);
+}
+
+.distribution--virulence {
+  --dist-from: #ffc0b3;
+  --dist-to: var(--chart-4, #ff8a73);
 }
 
 .distribution__row {
@@ -1198,7 +1324,7 @@ watch([statusItems, trend, colors], () => {
 }
 
 .distribution__track {
-  height: 7px;
+  height: 6px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--surface-track);
@@ -1208,11 +1334,14 @@ watch([statusItems, trend, colors], () => {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), var(--link));
+  background: linear-gradient(90deg, var(--dist-from), var(--dist-to));
+  box-shadow: 0 0 12px -6px var(--dist-to);
 }
 
 .distribution__count {
   color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
   text-align: right;
 }
 

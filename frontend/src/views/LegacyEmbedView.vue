@@ -54,6 +54,7 @@ watch(title, setCrumbs)
     <header class="pagehead">
       <div>
         <p class="eyebrow"><Icon name="chart" :size="12" /> 研究工具</p>
+        <span class="pagehead__icon"><Icon name="file-text" :size="25" /></span>
         <h1 class="pagehead__title">{{ title }}</h1>
         <p v-if="hint" class="pagehead__sub">{{ hint }}</p>
       </div>

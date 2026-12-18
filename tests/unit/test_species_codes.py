@@ -77,10 +77,29 @@ class TestRulesAndOverrides:
         assert species_code("E. coli") == "ECO"
         assert species_code("V. parahaemolyticus") == "VPA"
         assert species_code("Escherichia coli") == "ECO"
-        assert species_code("Salmonella enterica") == "SAL"
+        assert species_code("Salmonella enterica") == "SEN"
         assert species_code("Shigella") == "SHI"
         assert species_code("Shigella/EIEC") == "SHI"
         assert species_code("Klebsiella pneumoniae") == "KPN"
+
+    def test_salmonella_genus_and_species_codes(self):
+        # 属级兜底 SAL；种级按“属首字母 + 种名前 2 字母”
+        assert species_code("Salmonella") == "SAL"
+        assert species_code("Salmonella enterica") == "SEN"
+        assert species_code("Salmonella_enterica") == "SEN"
+        assert species_code("Salmonella bongori") == "SBO"
+        assert species_code("Salmonella_bongori") == "SBO"
+
+    def test_shigella_genus_and_four_group_codes(self):
+        assert species_code("Shigella") == "SHI"
+        assert species_code("Shigella dysenteriae") == "SDY"
+        assert species_code("Shigella_flexneri") == "SFL"
+        assert species_code("Shigella_sonnei") == "SSO"
+        # 规则结果 SBO 与 Salmonella bongori 冲突；后者按指定保留 SBO，
+        # Shigella boydii 用显式消歧码 SBY。
+        assert species_code("Shigella_boydii") == "SBY"
+        grouped = code_map(["Salmonella_bongori", "Shigella_boydii"])
+        assert grouped == {"SBO": ["Salmonella_bongori"], "SBY": ["Shigella_boydii"]}
 
 
 class TestSentinel:

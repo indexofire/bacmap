@@ -269,6 +269,7 @@ onMounted(() => {
             返回研究
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="chart" :size="25" /></span>
         <h1 class="pagehead__title">{{ sessionTitle }}</h1>
         <p class="pagehead__sub">
           {{ isGeneric ? '多暴露/多表型通用关联统计、报告与论文草案。' : '确定性 AMR 关联统计、图、报告与论文草案。' }}
@@ -297,7 +298,7 @@ onMounted(() => {
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
     <section v-if="claimOpen" class="card" style="margin-bottom: 16px">
       <div class="card__body">
-        <h2 class="card__title">创建 Claim 草案</h2>
+        <h2 class="card__title"><Icon name="plus" /> 创建 Claim 草案</h2>
         <p class="muted">
           以本会话的关联结果作为证据，Claim 进入 Study 的待审核队列；不会自动成立。
         </p>
@@ -324,7 +325,7 @@ onMounted(() => {
           </select>
         </div>
         <div class="form__actions">
-          <button class="btn btn--ghost" type="button" @click="claimOpen = false">取消</button>
+          <button class="btn btn--ghost" type="button" @click="claimOpen = false"><Icon name="x" :size="14" />取消</button>
           <button class="btn btn--primary" type="button" :disabled="claimBusy" @click="createClaim">
             <span v-if="claimBusy" class="spinner" />
             <Icon v-else name="check" />
@@ -340,7 +341,7 @@ onMounted(() => {
         :hint="error || '会话不存在或无权访问。'"
         icon="alert-circle"
       >
-        <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
       </EmptyState>
     </div>
 
@@ -403,7 +404,7 @@ onMounted(() => {
 
           <section v-if="isGeneric" class="card">
             <div class="card__head">
-              <h2 class="card__title">关联结果</h2>
+              <h2 class="card__title"><Icon name="share" /> 关联结果</h2>
               <span class="card__hint">{{ result?.rows.length ?? 0 }} 组 · BH q 值</span>
             </div>
             <div class="card__body">
@@ -444,7 +445,7 @@ onMounted(() => {
           </section>
 
           <section v-if="stat" class="card">
-            <div class="card__head"><h2 class="card__title">统计结果</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="chart" /> 统计结果</h2></div>
             <div class="card__body">
               <div class="table-wrap">
                 <table class="table">
@@ -469,12 +470,12 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">证据链</h2>
+              <h2 class="card__title"><Icon name="shield-check" /> 证据链</h2>
               <span class="card__hint">{{ ledgerLoading ? '加载中…' : `${ledger.length} 条` }}</span>
             </div>
             <div v-if="ledgerError" class="form-error" style="margin: 12px 16px" role="alert">
               {{ ledgerError }}
-              <button class="btn btn--ghost btn--sm" type="button" @click="loadLedger">重试</button>
+              <button class="btn btn--ghost btn--sm" type="button" @click="loadLedger"><Icon name="refresh-cw" :size="14" />重试</button>
             </div>
             <div v-if="ledger.length" class="table-wrap">
               <table class="table">
@@ -497,7 +498,7 @@ onMounted(() => {
 
         <div class="stack">
           <section class="card">
-            <div class="card__head"><h2 class="card__title">图与产物</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="layers" /> 图与产物</h2></div>
             <div class="card__body">
               <figure v-if="hasFigure" class="figure-block">
                 <div class="figure-canvas">
@@ -527,7 +528,7 @@ onMounted(() => {
           </section>
 
           <section class="card">
-            <div class="card__head"><h2 class="card__title">全部产物</h2><span class="card__hint">{{ view.artifacts.length }} 项</span></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="layers" /> 全部产物</h2><span class="card__hint">{{ view.artifacts.length }} 项</span></div>
             <div v-if="view.artifacts.length" class="table-wrap">
               <table class="table">
                 <thead>

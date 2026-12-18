@@ -141,6 +141,22 @@ export function taskTypeLabel(type: string | null | undefined): string {
   return TASK_TYPE_LABELS[type] ?? type
 }
 
+const TASK_TYPE_ICONS: Record<string, string> = {
+  analyze: 'dna',
+  reanalyze: 'refresh-cw',
+  curate: 'database',
+  mine: 'microscope',
+  write: 'file-text',
+  record: 'clipboard-list',
+  research: 'flask-conical',
+}
+
+/** 任务类型 → 稳定图标名，用于任务表与详情页的类型徽标。 */
+export function taskTypeIcon(type: string | null | undefined): string {
+  if (!type) return 'activity'
+  return TASK_TYPE_ICONS[type] ?? 'activity'
+}
+
 /** 物种名展示：下划线转空格；非拉丁双名（如 DEC 代码）原样输出。 */
 export function displaySpecies(value: string | null | undefined, fallback = '—'): string {
   if (!value) return fallback

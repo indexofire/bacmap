@@ -5,12 +5,13 @@ export const BUILTIN_THEMES: readonly ThemeInfo[] = [
   {
     id: 'dark',
     name: 'INK',
-    description: '暗色仪器',
+    description: '生物发光观测台',
     author: 'bacmap',
-    version: '1.0.0',
+    version: '2.0.0',
     colorScheme: 'dark',
     order: 0,
-    swatch: '#08090a',
+    swatch:
+      'linear-gradient(135deg, #0b1512 0%, #c6f36a 58%, #5eead4 100%)',
     builtin: true,
   },
   {

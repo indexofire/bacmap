@@ -348,6 +348,7 @@ onMounted(async () => {
             {{ backLabel }}
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
         <h1 class="pagehead__title inline-actions">
           <span>{{ id }}</span>
           <CopyButton :value="id" label="菌株 ID" />
@@ -387,7 +388,7 @@ onMounted(async () => {
       <div class="detail-grid">
         <div class="stack">
           <section class="card">
-            <div class="card__head"><h2 class="card__title">菌株信息</h2></div>
+            <div class="card__head"><h2 class="card__title"><Icon name="circle-dot" /> 菌株信息</h2></div>
             <div class="card__body">
               <dl class="statuslist">
                 <div class="statuslist__row"><dt>菌株</dt><dd class="mono">{{ isolate.isolate_id }}</dd></div>
@@ -408,7 +409,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">湿实验元数据</h2>
+              <h2 class="card__title"><Icon name="clipboard-list" /> 湿实验元数据</h2>
               <div class="inline-actions">
                 <span class="card__hint">菌株级背景信息</span>
                 <button
@@ -474,7 +475,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">化验结果</h2>
+              <h2 class="card__title"><Icon name="check-circle" /> 化验结果</h2>
               <div class="inline-actions">
                 <span class="card__hint">{{ data?.lab_results?.length ?? 0 }} 条</span>
                 <button
@@ -555,7 +556,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">测序数据</h2>
+              <h2 class="card__title"><Icon name="activity" /> 测序数据</h2>
               <span class="card__hint">{{ libraries.length }} 份</span>
             </div>
             <div v-if="libraries.length" class="card__body">
@@ -571,7 +572,7 @@ onMounted(async () => {
                       <td data-label="元数据" class="muted">{{ libraryMeta(lib) }}</td>
                       <td data-label="操作">
                         <div class="inline-actions">
-                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`">
+                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`"><Icon name="chart" :size="14" />
                             查看结果
                           </RouterLink>
                           <button
@@ -603,7 +604,7 @@ onMounted(async () => {
                 @submit.prevent="saveLibrary"
               >
                 <div class="card__head">
-                  <h3 class="card__title">编辑 {{ libraryEditing }} 的测序元数据</h3>
+                  <h3 class="card__title"><Icon name="edit" /> 编辑 {{ libraryEditing }} 的测序元数据</h3>
                   <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''"><Icon name="x" :size="13" />
                     关闭
                   </button>

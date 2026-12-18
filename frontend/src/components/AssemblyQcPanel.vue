@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ECharts } from 'echarts/core'
+import Icon from './Icon.vue'
 import { mountChart } from '../lib/echarts'
 import { useThemeColors } from '../lib/themeColors'
 import type { AssemblyContigStats, ContigBin } from '../types'
@@ -220,7 +221,7 @@ watch([() => props.stats, colors], () => {
 <template>
   <section class="card">
     <div class="card__head">
-      <h2 class="card__title">组装质控</h2>
+      <h2 class="card__title"><Icon name="activity" /> 组装质控</h2>
       <span class="card__hint">QUAST 汇总 + seqkit 逐 contig（含 &lt;500 bp）</span>
     </div>
     <div class="card__body">

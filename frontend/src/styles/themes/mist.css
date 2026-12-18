@@ -32,6 +32,8 @@
   --accent-hover: #2c58e0;
   --accent-soft: rgba(59, 108, 246, 0.1);
   --accent-line: rgba(59, 108, 246, 0.32);
+  --on-accent: #ffffff;
+  --focus-ring: rgba(59, 108, 246, 0.26);
   --link: #2563eb;
 
   /* Secondary hues: used by charts, tone bars and decorative accents. */

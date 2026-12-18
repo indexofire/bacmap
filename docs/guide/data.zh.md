@@ -21,8 +21,8 @@ specimen（样本，唯一送检编号，如 A03-SN-001）
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum	specimen
-SAM-TYP-001	Salmonella	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
-ASM-STD-001	Salmonella				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
+SAM-TYP-001	SEN	gs/SAM-TYP-001/SAM-TYP-001_R1.fastq.gz	gs/SAM-TYP-001/SAM-TYP-001_R2.fastq.gz			SAM-TYP-001	ilm	<sha256>	
+ASM-STD-001	SEN				gs/ASM-STD-001/ASM-STD-001.fasta	ASM-STD-001	ont	<sha256>	
 HZCPE-01__ilm__20261012	VPA	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R1.fastq.gz	gs/HZCPE-01__ilm__20261012/HZCPE-01__ilm__20261012_R2.fastq.gz			HZCPE-01	ilm	<sha256>	A03-SN-001
 HZCPE-01__ont__20261020	VPA	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R1.fastq.gz	gs/HZCPE-01__ont__20261020/HZCPE-01__ont__20261020_R2.fastq.gz			HZCPE-01	ont	<sha256>	A03-SN-001
 ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha256>	
@@ -32,7 +32,7 @@ HYBRID-001	VPA	gs/HYBRID-001/HYBRID-001_R1.fastq.gz	gs/HYBRID-001/HYBRID-001_R2.
 | 列 | 含义 |
 |---|---|
 | `sample` | **测序数据 ID**。允许字符：`A-Z a-z 0-9 . _ -`；永远不能是 `.` 或 `..`（列名为管线兼容保留） |
-| `species` | 三字母代码或 gside 标签/名称；尚未鉴定的 reads 用 `UNK` |
+| `species` | 三字母物种码或 gside 标签/名称；属级 `SAL`/`SHI`，种级 `SEN`/`SBO`/`SDY`/`SFL`/`SBY`/`SSO`/`ECO`/`VPA`；尚未鉴定的 reads 用 `UNK` |
 | `R1`/`R2` | 成对 FASTQ 路径，相对于 `BACMAP_HOME` 或绝对路径 |
 | `longread` | 长读 FASTQ 路径（ONT/PacBio）；单独 → flye，与 `R1`/`R2` 同时存在 → unicycler 混合组装 |
 | `assembly` | 组装后的 FASTA 路径；跳过 QC/组装；两者都设置时 reads 优先 |
@@ -71,7 +71,7 @@ bacmap task submit --type analyze --fasta-dir /data/genomes --species VPA
 
 # Reads：成对的 *_R1/_R2（或 *_1/_2）文件；
 # 未配对且中位读长 ≥1 kb 的文件登记为长读
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
 
 登记是一个任务步骤，而不是直接编辑文件：它会写 `samples.tsv`、登记菌株实体，然后提交分析。
@@ -95,11 +95,31 @@ bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
 
 ```tsv
 sample	species	R1	R2	longread	assembly	isolate	platform	checksum
-NEW-001	Salmonella	gs/NEW-001/NEW-001_R1.fastq.gz	gs/NEW-001/NEW-001_R2.fastq.gz			NEW-001	ilm	
+NEW-001	SEN	gs/NEW-001/NEW-001_R1.fastq.gz	gs/NEW-001/NEW-001_R2.fastq.gz			NEW-001	ilm	
 ```
 
 手工添加行时可以留空 `checksum`；下一次登记会重新计算它。管线使用相对于 `BACMAP_HOME` 的路径，
 与 Snakefile 完全一致。
+
+### 2.3 Web XLSX 登记表
+
+在 Web 控制台「任务」页下载 XLSX 模板（`GET /api/v1/sample-sheet/template.xlsx`），按
+`samples.tsv` 列名填写 `samples` 工作表（`sample`、`species`、`R1`、`R2`、`longread`、
+`assembly`、`isolate`、`platform`、`specimen`，无需 `checksum`），然后在「提交任务」抽屉
+选择并上传该工作簿（`POST /api/v1/sample-sheet/import`，可选 `panel_databases`）。上传会
+校验各行（`sample` 唯一、`R1`/`R2` 成对、至少一种输入模态、输入文件存在、≤ 5 MB、≤ 1000 行），
+把工作簿保存到 `uploads/sample_sheets/<id>/`，并创建一个携带 `sample_sheet_id` 的 `analyze`
+任务。
+
+**上传本身不直接写 `samples.tsv`**：`analyze` 任务首个工作流步骤（`_step_register_inputs`）
+按与目录登记相同的幂等/冲突规则合并登记行（相同内容复用、允许补空模态、修改已有文件报错），
+然后运行标准管线。`species` 接受三字母码、gside 标签/名称或留空（`UNK`）：属级 `SAL`
+（沙门菌属）/`SHI`（志贺菌属）；种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、
+`SDY`/`SFL`/`SBY`/`SSO`（痢疾/福氏/鲍氏/宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO`
+冲突），以及 `ECO`、`VPA` 等。当前 gside 标签 `Salmonella_enterica`/`Shigella_flexneri`
+分别归一为 `SEN`/`SFL`。路径可写绝对路径（推荐）或相对于 `BACMAP_HOME` 的路径，必须在本机存在；常见中英文表头别名
+自动归一，未知列忽略。账号模式下普通 `user` 只能引用归属自己的已有 library、isolate 与
+specimen。见 [Web 控制台](interfaces.zh.md)。
 
 ## 3. 冲突规则
 

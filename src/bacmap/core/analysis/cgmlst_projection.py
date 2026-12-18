@@ -230,17 +230,17 @@ def _hamming_with_comparable(
 def _is_ssonnei(species: str) -> bool:
     """True when the species string refers to Shigella sonnei.
 
-    Accepts ``"Shigella sonnei"``, ``"S. sonnei"``, bare ``"sonnei"`` etc.
-    (case-insensitive substring match). S. sonnei's HC5/HC10 clusters are
-    unreliable (Hawkey 2021; Weill 2022) -> SNV confirmation caveat.
+    Accepts ``"Shigella sonnei"``, ``"S. sonnei"``, bare ``"sonnei"`` and
+    the species code ``SSO``. S. sonnei's HC5/HC10 clusters are unreliable
+    (Hawkey 2021; Weill 2022) -> SNV confirmation caveat.
     """
-    return "sonnei" in species.lower()
+    return "sonnei" in species.lower() or species_code(species) == "SSO"
 
 
 def _normalize_species_key(species: str) -> str:
     """fold 任意物种写法 → ``cgmlst.thresholds.<码>`` 的键。
 
-    统一走 `species_code`（`Salmonella`/`Salmonella enterica` → ``SAL``；
+    统一走 `species_code`（`Salmonella`→``SAL``、`Salmonella enterica`→``SEN``；
     `E.coli`/`Escherichia coli` → ``ECO``；`V.parahaemolyticus` → ``VPA``）。
     未识别 → 计算出的码（或 ``UNK``），由查表给出清晰的 "no thresholds" 报错。
     """

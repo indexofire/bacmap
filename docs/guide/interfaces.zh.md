@@ -5,18 +5,27 @@
 
 ## 1. Web 控制台
 
-仪表盘顺序为：数据库概览 → 任务 → **物种优先**的型别统计（先选物种，再看该物种的 MLST/血清型/耐药与毒力基因分布，不展示全库混合统计）。默认界面是 **Vue 3 控制台**（`/console/`，Vite 构建，暗色仪器式仪表盘）；`/` 会重定向到
-这里。旧 Jinja 任务台已移除：旧路径（`/tasks`、`/plans`、`/samples`、`/gom` 等）会 307
-重定向到对应的 `/console/...`。SPA 以预构建静态资源提供：运行期不需要 Node/Bun
-（ADR-01）；Node 只在重新构建前端时使用。
+默认界面是 **Vue 3 控制台**（`/console/`，Vite 构建），首页先是实时**观测台英雄区**
+（轨道式任务表盘 + 菌株/基因组对象/待审批遥测），随后是数据库概览、任务与 **物种优先**的
+型别统计（先选物种，再看该物种的 MLST/血清型/耐药与毒力基因分布，不展示全库混合统计）；
+`/` 会重定向到这里。旧 Jinja 任务台已移除：旧路径（`/tasks`、`/plans`、`/samples`、
+`/gom` 等）会 307 重定向到对应的 `/console/...`。SPA 以预构建静态资源提供：运行期不需要
+Node/Bun（ADR-01）；Node 只在重新构建前端时使用。每个页面标题都带独立的图标磁贴；卡片/分区
+标题、导航分组、状态与计划徽章、门禁结论、任务类型标签、数据库页签/统计条以及研究/待办 KPI
+卡片均使用图标分级，所有操作按钮均带图标；顶栏提供首页图标面包屑，让密集表格与审核队列更易
+扫描。任务创建保持**计划优先**：AI 助手（外部 Harness 经 MCP，或可选内置对话）起草计划，人在
+「计划」页或 CLI 确认后才会创建任务；「任务」页的「提交任务」抽屉只作为 analyze/curate 的
+手动直交入口保留，不替代计划流程；顶栏不提供全局「新建任务」快捷入口。
 
 控制台提供 **INK / PAPER / CONCRETE / MIST 四套主题**：在**设置**中切换即时生效，选
-择写入 `localStorage`（`bacmap-theme`），刷新后保持。INK 为暗色仪器台，PAPER 为
-TailAdmin 风格浅色文档，CONCRETE 为 Swiss/brutalist 灰色模板（网格纸、硬边框、
-Helvetica 大标题、等宽数据与分屏海报式首页），MIST 为雾面水彩浅色主题（纸白底上的
-雾蓝、薰衣草、薄荷与蜜桃色晕染）。图表与样本 HTML 报告同步主题：控制台链接带当前主题 ID，
-直接打开报告 URL 时回退到控制台写入的 `bacmap-theme` cookie。管理员可在**设置**中安装全局
-第三方主题；包格式与 CSS 约束见[控制台主题](themes.zh.md)。
+择写入 `localStorage`（`bacmap-theme`），刷新后保持。**INK** 是默认的**生物发光观测台**——
+深海墨绿画布、荧光黄绿交互光、水青/琥珀/珊瑚数据色、编辑体衬线点睛、等宽仪器读数、
+本地节点状态卡与轨道式首页英雄区。**PAPER** 为清朗浅色文档，**CONCRETE** 为
+Swiss/brutalist 灰色模板（网格纸、硬边框、Helvetica 大标题、等宽数据与分屏海报式首页），
+**MIST** 为雾面水彩浅色主题（纸白底上的雾蓝、薰衣草、薄荷与蜜桃色晕染）。图表与样本 HTML
+报告同步主题：控制台链接带当前主题 ID，直接打开报告 URL 时回退到控制台写入的
+`bacmap-theme` cookie。管理员可在**设置**中安装全局第三方主题；包格式与 CSS 约束见
+[控制台主题](themes.zh.md)。
 
 **列表排序**：控制台里每个列表页（物种、样本、菌株、测序数据、数据导入、运行记录、数据记录、
 GOM、任务、计划、用户）都可以点表头排序，再点一次切换升降序；选择按页面记在 `localStorage`
@@ -25,7 +34,8 @@ GOM、任务、计划、用户）都可以点表头排序，再点一次切换�
 [JSON API 参考](../reference/api.zh.md)），一次性加载的列表在浏览器内排序；**计划**页是卡片
 列表，排序在工具条的下拉框里选。
 
-**控制台登录**：默认是单部署令牌（`BACMAP_WEB_TOKEN` + `BACMAP_WEB_AUTH=cookie`，写入
+**控制台登录**：登录页采用分屏编辑式展示（左侧品牌宣言与轨道图案，右侧聚焦的访问卡片），
+窄屏折叠为顶部紧凑横幅。默认是单部署令牌（`BACMAP_WEB_TOKEN` + `BACMAP_WEB_AUTH=cookie`，写入
 `$BACMAP_HOME/web.env`，0600）。多人共用工作站时设置 `BACMAP_WEB_AUTH=accounts`，先在本机
 执行 `bacmap user create <name> --role admin` 创建管理员，再用用户名/密码登录 `/console/login`。
 角色与数据可见性见 [多用户与角色](../concepts/accounts.zh.md)。未设置令牌且回环访问时仍可
@@ -44,7 +54,7 @@ pixi run -e web web-build
 
 | 路由 | 用途 |
 |---|---|
-| `/console/` | 仪表盘：先数据库概览，再任务（KPI/7 天趋势/状态/待审批），最后物种优先的型别统计 |
+| `/console/` | 仪表盘：观测台英雄区（实时任务表盘与遥测）、数据库概览、任务（KPI/7 天趋势/状态/待审批），最后物种优先的型别统计 |
 | `/console/tasks` | 任务列表：状态/类型/时间范围筛选、ID 一键复制、键盘可达；失败任务在当前步骤下方显示单行失败原因（移动端在状态格）；仪表盘 KPI 卡片带 `?state=…` 直达同一筛选 |
 | `/console/tasks/{id}` | 任务详情、事件时间线、审批卡、取消；右侧「概要」卡汇总状态/类型/耗时/提交人/计划/运行记录；失败任务顶部有「失败原因」警示卡（单行原因 + 可折叠的完整错误输出） |
 | `/console/plans`、`/console/plans/{id}` | 智能体提出的计划：列表按「类型 · 样本数」给出意图、理由两行摘要与「待确认」筛选；详情页确认只需勾选「我已核对参数与计划哈希」（服务端仍校验 plan_hash），拒绝走带必填理由的弹层 |
@@ -116,7 +126,45 @@ SAM-TYP-001, SAM-TYP-002
 {"pathogen": "Salmonella", "strains": ["HZCPE-01"]}
 ```
 
-`mine`/`write` 请使用（来自智能体的）计划；表单刻意只暴露 `analyze` 和 `curate`。
+在「任务 → 提交任务」抽屉的「测序数据 ID」中填写
+`$BACMAP_HOME/workflows/bacmap/config/samples.tsv` 的 **`sample` 列**（数据集/测序数据 ID，
+不是 `isolate` 列，也不是文件路径），多个 ID 用英文逗号或换行分隔。`mine`/`write` 请使用
+（来自智能体的）计划；表单刻意只暴露 `analyze` 和 `curate` 的直接提交。目录直入
+（`fasta_dir` / `fastq_dir`）不在 Web 抽屉中提供，请经 CLI、MCP 或计划登记。
+该抽屉参照 AI 助手右侧栏样式：直角面板无圆角并占满整个窗口高度（覆盖顶栏，提交任务无需
+顶栏可见）；任务类型、数据来源与筛查数据库以按钮组/按钮标签组合，说明文字放在元素的
+hover 提示（title）中，不再平铺大段提示。筛查数据库 chips 只列出本机已安装的 gspec 面板库；
+未安装的库不显示（先在「数据库管理」安装），管理员默认选择也会过滤为已安装库。
+
+#### 用 XLSX 登记表批量登记新测序数据
+
+「任务」页提供「XLSX 模板」与抽屉内的「下载 XLSX 模板」按钮（
+`GET /api/v1/sample-sheet/template.xlsx`）。模板的 `samples` 工作表按 `samples.tsv`
+列名填写：`sample`、`species`、`R1`、`R2`、`longread`、`assembly`、`isolate`、
+`platform`、`specimen`；填好后在「提交任务」抽屉选择该工作簿即可上传。
+抽屉会把文件提交到 `POST /api/v1/sample-sheet/import`（multipart `file`，可选
+`panel_databases`）并创建一个 `analyze` 任务，样本列表与筛查面板来自登记表。
+
+- `sample` 为测序数据（library）ID，仅允许 `A-Z a-z 0-9 . _ -`，最长 128 字符，不能是
+  `.`/`..`，且表内不可重复。
+- `species` 接受三字母码、gside 标签/名称，或留空（登记为 `UNK`）。三字母码按“属名首
+  字母 + 种名前 2 字母”（仅属名时取属名前 3 字母）：属级 `SAL`（沙门菌属）、`SHI`（志贺菌
+  属）；种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、`SDY`/`SFL`/`SBY`/`SSO`（痢疾/
+  福氏/鲍氏/宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO` 的冲突），以及 `ECO`、`VPA`
+  等。当前 gside 标签 `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` 分别
+  归一为 `SEN`/`SBO`/`SFL`。
+- 必须至少填写 `R1`+`R2`（双端成对）、`longread` 或 `assembly` 之一。路径可写绝对路径
+  （推荐）或相对于 `$BACMAP_HOME` 的路径，且文件必须在本机存在。
+- `isolate` 留空默认等于 `sample`；`platform` 留空为 `unknown`；`specimen` 可选。
+- 限制：文件 ≤ 5 MB、数据行 ≤ 1000；未知列忽略，常见中英文表头别名（`测序数据ID`、
+  `物种`、`组装文件` 等）自动归一。
+
+上传会把原始工作簿与解析结果保存到 `$BACMAP_HOME/uploads/sample_sheets/<id>/`，
+**上传本身不写 `samples.tsv`**。创建的 `analyze` 任务在首个工作流步骤
+（`_step_register_inputs`）用与目录登记相同的幂等/冲突规则合并行，然后运行标准管线。
+已有行路径与内容一致时复用，可补充此前为空的模态；修改已登记文件会被拒绝。在
+`BACMAP_WEB_AUTH=accounts` 模式下，`user` 角色只能引用归属自己的已有 library、isolate
+与 specimen。
 
 ### 审批
 
@@ -164,7 +212,7 @@ bacmap task show 3f9c2a1b --json | jq .state
 
 ```bash
 bacmap task submit --type analyze --fasta-dir /data/genomes
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
 
 ### 整理本地基线

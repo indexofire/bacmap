@@ -1101,16 +1101,24 @@ def _report_skipped_inputs(params: dict[str, Any], skipped: list[dict[str, str]]
 
 @DBOS.step()
 def _step_register_inputs(params: dict[str, Any]) -> dict[str, Any]:
-    """目录直入登记（v1.4.38/39）：``fasta_dir``（物种逐株 gside 自动识别）或
-    ``fastq_dir``（配对识别，species 省略时登记 UNK）→ samples.tsv。
+    """输入登记：``sample_sheet_id``（Web XLSX 登记表）、``fasta_dir``（物种逐株
+    gside 自动识别）或 ``fastq_dir``（配对识别，species 省略时登记 UNK）→ samples.tsv。
     登记是写操作，经由任务引擎执行（助手可直接规划这些参数）。"""
-    from bacmap.workflow.samples_registry import register_fastas, register_fastqs_dir
+    from bacmap.workflow.samples_registry import (
+        register_fastas,
+        register_fastqs_dir,
+        register_sample_sheet_file,
+    )
 
     _progress(params, "register_inputs")
     home = Path(params["home"])
     species = str(params.get("species") or "")
     owner = str(params.get("owner_user_id") or "")
-    if params.get("fasta_dir"):
+    if params.get("sample_sheet_id"):
+        reg = register_sample_sheet_file(
+            home, str(params["sample_sheet_id"]), owner_user_id=owner
+        )
+    elif params.get("fasta_dir"):
         reg = register_fastas(
             home,
             Path(str(params["fasta_dir"])).expanduser(),
@@ -1278,7 +1286,7 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     if stopped is not None:
         return stopped
 
-    if params.get("fasta_dir") or params.get("fastq_dir"):
+    if params.get("fasta_dir") or params.get("fastq_dir") or params.get("sample_sheet_id"):
         try:
             reg = _step_register_inputs(params)
         except Exception as exc:
@@ -1298,7 +1306,7 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
             failed = {
                 "status": "FAILED",
                 "snakemake_returncode": 0,
-                "message": f"目录登记后无可分析样本。{reasons}",
+                "message": f"输入登记后无可分析样本。{reasons}",
                 "gates": {},
             }
             _step_mark_terminal(params, failed)

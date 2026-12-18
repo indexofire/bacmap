@@ -144,7 +144,7 @@ async function submit() {
           <div v-if="error" class="form-error" role="alert">{{ error }}</div>
 
           <div class="form__actions">
-            <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')">
+            <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')"><Icon name="x" :size="14" />
               取消
             </button>
             <button class="btn btn--primary" type="submit" :disabled="!canSubmit">

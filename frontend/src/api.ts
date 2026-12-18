@@ -474,6 +474,24 @@ export const api = {
     scope: string
     panel_databases?: string[]
   }) => request<TaskRow>('/tasks', json(body)),
+  importSampleSheet: async (file: File, panelDatabases?: string[]) => {
+    const body = new FormData()
+    body.append('file', file)
+    if (panelDatabases !== undefined) {
+      body.append('panel_databases', panelDatabases.join(','))
+      body.append('panel_databases_set', 'true')
+    }
+    const response = await fetch(appUrl('/api/v1/sample-sheet/import'), {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken(), Accept: 'application/json' },
+      body,
+      credentials: 'same-origin',
+    })
+    return parseResponse<TaskRow>(response, {
+      path: '/sample-sheet/import',
+      fallback: '上传登记表失败',
+    })
+  },
   selectionOptions: () => request<SelectionOptions>('/selection/options'),
   selectionPanels: () =>
     request<Pick<SelectionOptions, 'panels' | 'panel_groups' | 'panel_options'>>(

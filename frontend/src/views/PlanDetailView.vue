@@ -308,6 +308,7 @@ onMounted(async () => {
             返回计划
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="plans" :size="25" /></span>
         <h1 class="pagehead__title inline-actions" style="gap: 10px">
           {{ plan ? intent : '计划详情' }}
           <PlanBadge v-if="plan" :state="plan.state" />
@@ -382,7 +383,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">任务参数</h2>
+              <h2 class="card__title"><Icon name="plans" /> 任务参数</h2>
               <span class="card__hint">{{ plan.tasks.length }} 个任务</span>
             </div>
             <div class="card__body stack">
@@ -393,7 +394,9 @@ onMounted(async () => {
                 style="background: var(--surface-inset)"
               >
                 <div class="inline-actions" style="margin-bottom: 8px">
-                  <span class="badge badge--pending"><span class="badge__dot" /></span>
+                  <span class="badge badge--pending">
+                    <Icon name="clock" :size="12" class="badge__icon" />
+                  </span>
                   <span class="card__hint">任务 {{ card.index + 1 }}</span>
                   <code>{{ card.type }}</code>
                 </div>
@@ -453,7 +456,7 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">输入目录指纹</h2>
+              <h2 class="card__title"><Icon name="folder" /> 输入目录指纹</h2>
             </div>
             <div class="card__body">
               <div v-if="Object.keys(plan.inputs).length" class="stack">
@@ -468,13 +471,13 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">计划事件</h2>
+              <h2 class="card__title"><Icon name="clock" /> 计划事件</h2>
               <span class="card__hint">{{ eventTotal }} 条</span>
             </div>
             <p v-if="eventError" class="form-error" style="margin: 0 16px 12px">{{ eventError }}</p>
             <p v-if="hasMoreOlder" class="card__hint" style="margin: 0 16px 8px">
               仅显示最近 {{ visibleEvents.length }} 条（共 {{ eventTotal }} 条，按最新排序）
-              <button class="link-btn" type="button" @click="loadOlder">加载更早</button>
+              <button class="link-btn" type="button" @click="loadOlder"><Icon name="history" :size="14" />加载更早</button>
             </p>
             <div v-if="visibleEvents.length" class="timeline">
               <div v-for="event in visibleEvents" :key="event.seq" class="timeline__item">
@@ -497,7 +500,7 @@ onMounted(async () => {
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">版本信息</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="layers" /> 版本信息</h2>
             <dl class="meta-grid">
               <div class="meta-item">
                 <dt>计划 ID</dt>
@@ -535,7 +538,7 @@ onMounted(async () => {
             class="card card--pad"
             style="border-top: 2px solid var(--st-await-dot)"
           >
-            <h2 class="card__title">{{ canConfirm ? '确认计划' : '等待确认' }}</h2>
+            <h2 class="card__title"><Icon name="plans" /> {{ canConfirm ? '确认计划' : '等待确认' }}</h2>
             <template v-if="canConfirm">
               <p class="card__hint" style="margin: 4px 0 14px">
                 确认事实由服务端记录，外部 Harness 不能代替。确认后该版本立即进入任务队列。

@@ -6,7 +6,7 @@
 AI 智能体使用的 MCP 服务。数据不出本地网络。
 
 冻结设计：[docs/concepts/frozen-design.zh.md](docs/concepts/frozen-design.zh.md)（中文权威，修订
-**v1.10.95**）；[英文参考翻译](docs/concepts/frozen-design.md)。程序版本：**0.1.13**。
+**v1.10.100**）；[英文参考翻译](docs/concepts/frozen-design.md)。程序版本：**0.1.13**。
 
 ## 用自然语言操作（推荐入口）
 
@@ -48,8 +48,15 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
 - **仅 MCP 的智能体接入** — 16 个读/算注册表工具 + 计划/任务/记录工具，按固定的 `cloud`（默认）或
   `local-trusted` 数据分级 Profile 裁剪；配置 gaxis 上游后可额外获得 `bacmap_chart_*` 图表工具。
   可选 `[web.chat]` 原生控制台对话默认关闭（ADR-21 有限放宽，v1.10.58）。
-- **多种界面** — `/console/` 的 Vue 3 控制台（暗色/浅色/灰色/雾面水彩内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K 命令面板）、CLI、TUI、
-  JSON API `/api/v1`、MCP（stdio / Streamable HTTP）。
+- **多种界面** — `/console/` 的 Vue 3 控制台（默认 INK 生物发光观测台，带轨道式首页英雄区与
+  分屏登录页；另有 PAPER/CONCRETE/MIST 内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K
+  命令面板）、CLI、TUI、JSON API `/api/v1`、MCP（stdio / Streamable HTTP）。「任务」页可下载
+  XLSX 测序数据登记表模板（`sample/species/R1/R2/longread/assembly/isolate/platform/specimen`）
+  并上传填写后的工作簿创建 `analyze` 任务；登记仍在任务首个工作流步骤内完成。物种使用三字母码：
+  属级 `SAL`（沙门菌属）/`SHI`（志贺菌属）；种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、
+  `SDY`/`SFL`/`SBY`/`SSO`（痢疾/福氏/鲍氏/宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO`
+  的冲突）；gside 当前 `Salmonella_enterica`/`Shigella_flexneri` 标签归一为 `SEN`/`SFL`。
+  任务提交抽屉参照 AI 助手的直角右侧栏样式，采用按钮组控件，提示文字仅在 hover 时显示。
 - **个人模式或本地账号** — `BACMAP_WEB_AUTH=personal` 用 `bacmap personal init` 生成的一次性
   访问密钥登录，单用户拥有全部功能；`BACMAP_WEB_AUTH=accounts` 提供
   admin/researcher/analyst/user 角色，普通用户只能看到自己提交/归属的任务、计划与数据，

@@ -5,21 +5,33 @@ you can start a task in one and approve it in another.
 
 ## 1. Web console
 
-The dashboard leads with the database overview, then tasks, then a **species-first** typing section (choose a species to see its MLST/serotype/AMR/virulence distributions; whole-database mixes are not shown). The default UI is the **Vue 3 console** at `/console/` (Vite build, dark instrument-style
-dashboard); `/` redirects there. The old Jinja task console has been removed: legacy paths
-(`/tasks`, `/plans`, `/samples`, `/gom`, …) return 307 redirects to their `/console/...`
-equivalents. The SPA is served as prebuilt static assets: no Node/Bun is needed at runtime
-(ADR-01); Node is only used when rebuilding the frontend.
+The dashboard leads with a live **observatory hero** (orbital task dial + strain/genome-object/
+pending telemetry), the database overview, then tasks, then a **species-first** typing section
+(choose a species to see its MLST/serotype/AMR/virulence distributions; whole-database mixes are
+not shown). The default UI is the **Vue 3 console** at `/console/` (Vite build); `/` redirects
+there. The old Jinja task console has been removed: legacy paths (`/tasks`, `/plans`, `/samples`,
+`/gom`, …) return 307 redirects to their `/console/...` equivalents. The SPA is served as prebuilt
+static assets: no Node/Bun is needed at runtime (ADR-01); Node is only used when rebuilding the
+frontend. Page heads open with a route-specific icon tile; card/section titles, navigation
+groups, status and plan badges, gate verdicts, task-type chips, database tabs, stat strips and
+research/worklist KPI tiles are icon-led, and every action button carries an icon. The top bar
+includes a home-icon breadcrumb root, making dense tables and review queues faster to scan.
+Task creation stays **plan-first**: an AI assistant (external Harness via MCP, or the optional
+built-in chat) drafts a plan that a human confirms on `/plans` or via CLI; the Tasks page
+`提交任务` drawer remains the explicit manual `analyze`/`curate` entry point and does not replace
+plans. The top bar deliberately has no global “新建任务” shortcut.
 
 The console ships **INK / PAPER / CONCRETE / MIST themes**: the theme picker in **Settings**
-switches instantly and persists the choice in `localStorage` (`bacmap-theme`). INK is the dark
-instrument console, PAPER is a TailAdmin-like light document surface, CONCRETE is a
+switches instantly and persists the choice in `localStorage` (`bacmap-theme`). **INK** is the
+default **bioluminescent observatory** — deep blue-green ink canvas, chartreuse interaction light,
+aqua/amber/coral data hues, editorial serif accents, mono instrument readouts, a local-node status
+card and the orbital dashboard hero. **PAPER** is a calm light document surface, **CONCRETE** is a
 Swiss/brutalist gray template (grid paper, hard rules, Helvetica display, monospaced data,
-split-screen dashboard poster), and MIST is a pastel watercolor light theme with soft blue,
-lavender, mint and peach washes on paper white. Charts and sample HTML reports follow the theme: console links pass the current
-theme id, and direct report URLs fall back to the `bacmap-theme` cookie set by the console.
-Administrators can install global third-party themes from **Settings**; see
-[Console Themes](themes.md) for the package format and CSS contract.
+split-screen dashboard poster), and **MIST** is a pastel watercolor light theme with soft blue,
+lavender, mint and peach washes on paper white. Charts and sample HTML reports follow the theme:
+console links pass the current theme id, and direct report URLs fall back to the `bacmap-theme`
+cookie set by the console. Administrators can install global third-party themes from **Settings**;
+see [Console Themes](themes.md) for the package format and CSS contract.
 
 **Sortable lists**: every list view in the console (species, specimens, isolates, sequencing
 data, imports, runs, records, GOM, tasks, plans, users) sorts by clicking a column header —
@@ -31,7 +43,9 @@ directions. Paginated endpoints sort server-side (`sort`/`order` query parameter
 the **Plans** view are chosen from the toolbar selector instead of a header.
 
 **Console login**: the default is a single deployment token (`BACMAP_WEB_TOKEN` +
-`BACMAP_WEB_AUTH=cookie`, stored in `$BACMAP_HOME/web.env`, 0600). For a shared workstation set
+`BACMAP_WEB_AUTH=cookie`, stored in `$BACMAP_HOME/web.env`, 0600). The login page is a split
+editorial showcase (brand statement and orbital motif) beside a focused access card, collapsing
+to a compact banner on narrow screens. For a shared workstation set
 `BACMAP_WEB_AUTH=accounts`, create the first administrator locally with
 `bacmap user create <name> --role admin`, then log in at `/console/login` with username/password.
 See [Multi-user accounts](../concepts/accounts.md) for roles and data visibility. Without a token,
@@ -51,7 +65,7 @@ Console routes:
 
 | Route | Purpose |
 |---|---|
-| `/console/` | dashboard: database overview first, then tasks (KPIs, 7-day trend, status, approvals), then species-first typing stats |
+| `/console/` | dashboard: observatory hero (live task dial and telemetry), database overview, tasks (KPIs, 7-day trend, status, approvals), then species-first typing stats |
 | `/console/tasks` | task list, filters and submit drawer; failed tasks show a one-line failure reason under the current step (in the status cell on mobile) |
 | `/console/tasks/{id}` | task detail, event timeline, approval card, cancel; a 「概要」 card on the right summarizes state/type/duration/submitter/plan/run record; failed tasks get a 「失败原因」 callout at the top (one-line reason + collapsible full error output) |
 | `/console/plans`, `/console/plans/{id}` | agent-proposed plans, full parameters, confirm/reject |
@@ -137,8 +151,49 @@ object:
 {"pathogen": "Salmonella", "strains": ["HZCPE-01"]}
 ```
 
-Use a plan (from an agent) for `mine`/`write`; the form deliberately exposes only `analyze` and
-`curate`.
+Enter values from the **`sample` column** of
+`$BACMAP_HOME/workflows/bacmap/config/samples.tsv` (the dataset/library ID, not the `isolate`
+column or a file path), separated by ASCII commas or newlines. Use a plan (from an agent) for
+`mine`/`write`; the form deliberately exposes only `analyze` and `curate`. Directory input
+(`fasta_dir` / `fastq_dir`) is not available in the Web drawer; register it via CLI, MCP or a plan.
+The drawer follows the AI assistant right-dock style: a square, full-window-height pane (no
+rounded corners; it covers the top bar because task submission needs no visible toolbar); task
+type, data source and screening databases are button groups/chips, and explanatory notes live in
+element hover tooltips instead of inline paragraphs. The screening-database chips list only
+locally installed gspec panel databases; uninstalled databases stay hidden (install them from
+**Database management** first), and administrator defaults are filtered to installed databases.
+
+#### Register new sequencing data with an XLSX sheet
+
+The Tasks page has `XLSX 模板` / `下载 XLSX 模板` buttons (served by
+`GET /api/v1/sample-sheet/template.xlsx`). Fill the `samples` sheet with the `samples.tsv`
+column names (`sample`, `species`, `R1`, `R2`, `longread`, `assembly`, `isolate`, `platform`,
+`specimen`), then choose the workbook in the `提交任务` drawer. The drawer uploads it to
+`POST /api/v1/sample-sheet/import` (multipart `file`, optional `panel_databases`) and creates
+an `analyze` task; its sample IDs and panel choices come from the upload.
+
+- `sample` is the library ID (`A-Z a-z 0-9 . _ -`, at most 128 characters; not `.`/`..`) and
+  must be unique within the workbook.
+- `species` accepts a 3-letter code or a gside label/name, or blank (`UNK`). Codes follow
+  "genus initial + first two species letters" (single-token genus = genus first 3 letters):
+  genus-level `SAL` (Salmonella) and `SHI` (Shigella); species-level `SEN` (S. enterica),
+  `SBO` (S. bongori), `SDY`/`SFL`/`SBY`/`SSO` (S. dysenteriae/flexneri/boydii/sonnei; `SBY`
+  resolves the `SBO` collision with S. bongori), plus `ECO`, `VPA`, …. Current gside labels
+  `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` resolve to `SEN`/`SBO`/`SFL`.
+- Give paired `R1`+`R2`, `longread`, or `assembly` (at least one; `R1` and `R2` must be
+  paired). Paths may be absolute (recommended) or relative to `$BACMAP_HOME` and must exist
+  on this machine.
+- `isolate` defaults to `sample`, `platform` defaults to `unknown`, and `specimen` is optional.
+- Limits: 5 MB and 1000 data rows; unknown columns are ignored, and common English/Chinese
+  header aliases (`测序数据ID`, `物种`, `组装文件`, …) are normalised.
+
+Uploading stores the workbook and parsed rows under
+`$BACMAP_HOME/uploads/sample_sheets/<id>/` but does **not** write `samples.tsv`. The created
+`analyze` task merges the rows in its first workflow step (`_step_register_inputs`) using the
+same idempotent collision rules as directory registration, then runs the standard pipeline.
+Existing rows are reused when paths/content match and may gain a previously empty modality;
+changing an already registered file is rejected. With `BACMAP_WEB_AUTH=accounts`, a `user`
+principal may only reference existing libraries, isolates and specimens owned by that user.
 
 ### Approval
 
@@ -188,7 +243,7 @@ Register a directory instead of hand-editing samples.tsv:
 
 ```bash
 bacmap task submit --type analyze --fasta-dir /data/genomes
-bacmap task submit --type analyze --fastq-dir /data/run42 --species Salmonella
+bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 ```
 
 ### Curate the local baseline

@@ -544,3 +544,248 @@ The revision table in [Frozen Design](frozen-design.md) is the summary of all re
 - Full suite, lint, typecheck, import-linter contracts (6/6), docs-build and frontend build:
   green.
 - Test baseline 3514 → 3516 (+2).
+
+## §10.96 INK 2.0 bioluminescent observatory console redesign (v1.10.96, 2026-12-18)
+
+### Decision
+
+- Refresh the default web console from a generic dark instrument look to a distinctive
+  award-caliber "bioluminescent observatory" design system without changing ADR-01/14/16
+  boundaries, theme IDs, APIs, or data flows.
+- Keep all built-in themes functional: INK is the signature default; PAPER/MIST inherit the
+  refreshed semantic layout; CONCRETE retains its square brutalist system and poster hero.
+
+### Implementation evidence
+
+- Base tokens (`frontend/src/styles/tokens.css`): deep blue-green ink palette (`#060a09` canvas,
+  `#090f0e` panel, `#0d1513` surface), chartreuse accent `#c6f36a` with dark `--on-accent`
+  `#0a1206`, aqua/amber/coral/violet data hues, full categorical chart palette `--chart-1..7`,
+  refreshed six-state status triples, display/editorial/mono font stacks, `--r-card: 18px`,
+  `--r-lg: 24px`, `--r-ctl: 10px`, glow-focused shadows and `--focus-ring`.
+- INK theme sheet (`frontend/src/styles/themes/ink.css`, imported in `frontend/src/main.ts`,
+  every rule scoped to `:root[data-theme="dark"]`): atlas-grid canvas wash, glass sidebar/top bar,
+  gradient brand mark, active-nav light bar, LOCAL NODE card, page-head overline, luminous KPI
+  tiles and per-database data rails, card/table/badge/input polish, overlay atmosphere, login
+  showcase glow and reduced-motion overrides.
+- Shared base refresh (`frontend/src/styles/app.css`): brand lockup/sub-label, sidebar node,
+  top-bar LOCAL beacon, page-head rhythm, buttons/cards/KPI/table/chip/input/empty/modal/drawer/
+  toast geometry, and the dashboard observatory hero (`.dash-hero`, inline SVG orbit + live
+  task dial/telemetry, responsive stack and mobile visual hiding), all driven by semantic tokens.
+- Dashboard (`frontend/src/views/DashboardView.vue`): live orbital hero (total tasks, strains,
+  GOM objects, pending approvals) and restyled species-first typing panel with per-metric data
+  hues and gradient bars. Login (`frontend/src/views/LoginView.vue`): split editorial showcase
+  (brand, headline, local/deterministic/human-signed principles, orbit) + focused access card,
+  compact banner on narrow screens. Shell (`frontend/src/components/AppShell.vue`): brand
+  sub-label, LOCAL NODE card, top-bar LOCAL beacon, version default fix. `SettingsDialog.vue`,
+  `CommandPalette.vue`, `themes.ts` (INK "生物发光观测台", gradient swatch, v2.0.0) and
+  `public/favicon.svg` updated.
+- Theme coexistence: `gray.css` hides `.dash-hero`, keeps square brutalist controls/species
+  panel/sidebar node and its own `.gray-hero`; `mist.css`/`light.css` add `--on-accent` and
+  `--focus-ring` and inherit the refreshed base. Theme IDs stay `dark/light/gray/mist`.
+- Docs/tests: `DESIGN.md` rewritten for INK 2.0 tokens/components; bilingual
+  `docs/guide/interfaces*`, `docs/guide/themes*`, `README*`, `frontend/README.md`, `CHANGELOG.md`
+  synced. `tests/unit/test_theme_contracts.py` adds INK token and dark-scope signature contracts
+  and includes `ink.css` in the no-external-assets loop.
+
+### Iconography and display pass (second user review)
+
+- User feedback asked for more icons and display optimization rather than colour-only changes.
+  A unified icon system was added across the console using inline SVG glyphs:
+  `components/Icon.vue` gains book-open, flame, clipboard-list, home and arrow-up/down icons.
+- Page heads: every view's title block starts with a 56px `.pagehead__icon` route-specific icon
+  tile (dashboard, tasks, plans, database, flask-conical, book-open, flame, test-tube, etc.);
+  CSS indents the title rail and shrinks the tile to 42px on mobile; CONCRETE gets a square
+  black/white icon tile.
+- Titles/navigation: contextual icons were added to 109 card/section titles where missing; sidebar
+  nav groups carry icons (dashboard/dna/monitor/terminal); top-bar breadcrumb root has a home icon;
+  every `.btn` action lacking an icon was filled in across views/components (form, approval,
+  scan, cancel, retry, pager, dialogs, etc.).
+- Data display: `StatusBadge.vue` and `PlanBadge.vue` now render state icons (clock,
+  refresh-cw spinning slowly, alert-circle, check-circle, x-circle, ban, shield-check, history,
+  alert-triangle), TaskDetail verdict badges reuse `verdictIcon()`, and `taskTypeIcon()` in
+  `lib/format.ts` powers `.task-type-chip` icon tiles in TasksView, Dashboard recent tasks,
+  TaskDetail summary and ResearchWorklist approvals. Admin database tabs/stat strips, Research
+  and Worklist KPI tiles use coloured icon tiles; dashboard hero telemetry labels gain 10px icons.
+- Review follow-up: the top-bar `+ 新建任务` shortcut was removed after user review — it
+  promoted direct task submission outside the plan-first workflow. Task creation remains
+  AI-assistant/MCP plan → `/plans` human confirmation; the pre-existing `/tasks` drawer stays
+  only as the manual analyze/curate escape hatch.
+- Tests/build: frontend rebuilt with `pixi run -e web web-build`; visual QA screenshots cover
+  dashboard, tasks, research, worklist, admin databases, login and mobile; lint/typecheck/
+  contracts/docs-build/targeted theme+governance+web tests green.
+
+### Verification
+
+- Frontend rebuilt (`pixi run -e web web-build`); committed static console updated.
+- Full suite 3518 passed (+2); ruff lint, mypy typecheck, import-linter contracts (6/6),
+  docs-build and frontend build green.
+- Test baseline 3516 → 3518 (+2).
+
+## §10.97 Web XLSX sample-sheet registration and species-code clarification (v1.10.97, 2026-12-18)
+
+### Decision
+
+- Add a Web Tasks-page workflow for registering new sequencing data: download an XLSX
+  template (`GET /api/v1/sample-sheet/template.xlsx`), fill rows with the `samples.tsv`
+  columns, and upload the workbook (`POST /api/v1/sample-sheet/import`) to create one
+  `analyze` task. Keep registration inside the task workflow (ADR-07): upload validates and
+  stores the sheet without writing `samples.tsv`.
+- Clarify species input for CLI/Web: `SAL` is the canonical 3-letter code for Salmonella;
+  current gside `Salmonella_enterica` / `Salmonella enterica` and legacy `Salmonella` all
+  resolve to `SAL`, while `SEN` is not a bacmap species code. Update CLI/docs examples to
+  `--species SAL` and show canonical codes in the XLSX template.
+
+### Implementation evidence
+
+- `interfaces/web/sample_sheets.py` (new): `build_template_xlsx()` generates the `samples`
+  sheet (9 standard columns: sample/species/R1/R2/longread/assembly/isolate/platform/specimen)
+  and a Chinese `填写说明` sheet covering species codes, pairing, paths, merge rules and the
+  no-direct-write behavior; `parse_sample_sheet_bytes()` selects the data sheet, normalises
+  English/Chinese header aliases, collects per-row errors, and calls the shared
+  `normalise_sample_sheet_row()`; `denied_owned_targets()` enforces Role.USER ownership for
+  existing libraries/isolates/specimens; `save_sample_sheet_upload()` stores
+  `uploads/sample_sheets/<id>/{original.xlsx,rows.json,meta.json}` (0600, upload limit 5 MB,
+  1000 rows); `build_sample_sheet_routes()` registers the template download and upload routes
+  with `task.submit`, CSRF and upload validation.
+- `workflow/samples_registry.py`: `normalise_sample_sheet_row()` (sample ID regex/128-char
+  cap, species resolution to 3-letter codes via `resolve_species`, path resolution relative to
+  `BACMAP_HOME` plus existence check, R1/R2 pairing, at least one modality, isolate/specimen/
+  platform validation and tab/newline rejection), `_sheet_species()`, `_sheet_paths()`,
+  `_merge_sheet_row()`, `register_sample_sheet_rows()` (merge new rows or reuse/merge existing
+  rows via `_merge_registration` with identical-content reuse, empty-modality completion and
+  changed-file collision rejection) and `register_sample_sheet_file()` (reads saved
+  `rows.json` by validated 32-hex id).
+- `tasks/params.py`: `AnalyzeParams.sample_sheet_id` (`^[0-9a-f]{32}$`) as the fourth mutually
+  exclusive input; `species` remains directory-only. `interfaces/web/payloads.py`:
+  `submit_task_payload(..., sample_sheet_id=...)` validates analyze-only/hex/exclusivity.
+  `tasks/engine/dbos_engine.py`: `analyze_workflow` triggers `_step_register_inputs` for
+  `sample_sheet_id`, and the step calls `register_sample_sheet_file` with the task owner.
+- Frontend: `api.ts` adds `importSampleSheet(file, panelDatabases)`; `TaskDrawer.vue` adds
+  template download and XLSX selection/preview/remove controls (5 MB client check, disables
+  manual IDs while a sheet is selected, uploads instead of `submitTask`); `TasksView.vue` adds
+  the header template download link; static console rebuilt.
+- Bilingual docs synced: `docs/guide/interfaces*`, `docs/guide/tasks*`, `docs/guide/data*`,
+  `docs/reference/api*`, `docs/reference/cli*`, `docs/getting-started/configuration*`,
+  `docs/concepts/data-model*`, `README*`, `frontend/README.md`, `CHANGELOG.md`; frozen
+  revision table v1.10.97 and evidence mirror updated.
+- Tests (`tests/unit/test_sample_sheet_import.py`, 6): template download headers/sheets/
+  instructions; upload → analyze task with `sample_sheet_id`/panels/owner payload and
+  workflow-step registration (species normalised to `SAL`, checksum computed, idempotent
+  replay, no `samples.tsv` before the task step); rejection of unpaired R1, unknown species
+  `SEN`, non-XLSX extension without creating tasks/uploads; registry idempotency and
+  content-collision error; `AnalyzeParams` sample_sheet_id exclusivity/validation; Role.USER
+  CSRF requirement and ownership denials for another user's library/isolate/specimen with a
+  clean new-sample upload succeeding and leaving `samples.tsv` untouched.
+
+### Verification
+
+- Full suite 3524 passed (+6); ruff lint, mypy typecheck, import-linter contracts (6/6),
+  docs-build and frontend build green.
+- Test baseline 3518 → 3524 (+6). No database migration or breaking API change.
+
+## §10.98 Salmonella/Shigella species-code split and task-submission drawer redesign (v1.10.98, 2026-12-18)
+
+### Decision
+
+- Correct species-code taxonomy: keep genus-level codes `SAL` (Salmonella) and `SHI`
+  (Shigella) for bare genus labels, and distinguish species by the rule "genus initial +
+  first two species-letters": `SEN` (S. enterica), `SBO` (S. bongori), `SDY`/`SFL`/`SSO`
+  (Shigella dysenteriae/flexneri/sonnei). Explicit override `SBY` resolves the rule collision
+  between Shigella boydii and Salmonella bongori (the user assigned `SBO` to S. bongori).
+- Redesign the Web task-submission drawer to follow the AI assistant dock: no rounded corners,
+  button-group/chip form UI, and all explanatory copy moved from inline paragraphs to element
+  hover (`title`) tooltips.
+
+### Implementation evidence
+
+- `core/species_codes.py`: removed `_GENUS_OVERRIDES`; added `_OVERRIDES` `("shigella","eiec")→SHI`
+  and `("shigella","boydii")→SBY`; single-token genus now yields first-3-letter genus code (SAL/SHI)
+  while species labels compute genus initial + first 2 species letters (SEN/SBO/SDY/SFL/SSO).
+- `core/pathogens.yaml`: added 6 species entries (44 total): SEN (`Salmonella_enterica`, senterica_1/
+  senterica_2/AMRFinder Salmonella/sen_sero/snp_group salmonella/plan full), SBO (`Salmonella_bongori`,
+  AMRFinder Salmonella; no enterica typing/snp group), SHI labels `[Shigella, Shigella_EIEC]`, and
+  SDY/SFL/SBY/SSO (`Shigella_*`, ecoli_1/ecoli_2/AMRFinder Escherichia/shi_sero/snp_group ecoli/plan).
+  `resolve_species` resolves all new labels and codes; `snp_groups` membership derives SAL+SEN and
+  SHI+ECO+four Shigella species.
+- `core/analysis/species_canon.py`: special canonical map keeps Salmonella/Shigella umbrella names for
+  new codes (`SEN/SBO→Salmonella`, `SDY/SFL/SBY/SSO→Shigella`) while explicit aliases point to the
+  new codes; NLI/verifier/gates behavior remains compatible. `cgmlst_projection._is_ssonnei` recognizes
+  code `SSO`; `workflow/config/config.yaml` and `tests/fixtures/workflow_config.yaml` add thresholds for
+  SEN and the four Shigella codes.
+- `interfaces/web/sample_sheets.py`: template/species instructions and examples now show SEN/SBO/SAL
+  and SDY/SFL/SBY/SSO (including the SBY collision note); `workflow/samples_registry.py` unknown-species
+  message updated.
+- Frontend `TaskDrawer.vue`: `drawer--task` square right dock (desktop aligned below top bar, mobile
+  full height; global app.css `.drawer.drawer--task` border-radius 0 across themes), compact 44px
+  bar with icon/title/close; task type radio buttons (测序分析/基线构建), data-source tabs (已登记 ID /
+  XLSX 登记表), XLSX template link + upload/replace/remove buttons + file chip, screening-database
+  toggle chips grouped by category with reset-default button; all long hints removed from visible
+  layout and placed in `title` hover tooltips on info icons, labels, inputs, buttons and chips; inline
+  text reserved for errors/loading/file status. Static console rebuilt.
+- Docs/tests: bilingual `docs/guide/interfaces*`, `docs/guide/tasks*`, `docs/guide/data*`,
+  `docs/getting-started/configuration*`, `docs/concepts/data-model*`, `glossary*`,
+  `docs/reference/configuration*`, CLI/agent/MCP examples, `README*`, `DESIGN.md`,
+  `frontend/README.md`, CHANGELOG, frozen revision v1.10.98/evidence mirror. Tests:
+  `test_species_codes.py` +2 species-code tests; `test_theme_contracts.py` +1 task-drawer
+  square/hover contract; golden registry/code expectations and FASTA detection/XLSX tests updated
+  for SEN/44 codes.
+
+### Verification
+
+- Full suite 3527 passed (+3); ruff lint, mypy typecheck, import-linter contracts (6/6),
+  docs-build and frontend build green.
+- Test baseline 3524 → 3527 (+3). No database migration or breaking API change; legacy `SAL`/`SHI`
+  remain valid genus fallback.
+
+## §10.99 Full-window-height task submission drawer (v1.10.99, 2026-12-18)
+
+### Decision
+
+- Clarify v1.10.98's task-drawer layout: keep the AI-assistant-style square right dock and
+  button-group / hover-tooltip UI, but make the task-submission popup occupy the full window
+  height (`top: 0; height: 100dvh`), covering the top bar, because task submission does not need
+  the top toolbar to stay visible.
+
+### Implementation evidence
+
+- `frontend/src/components/TaskDrawer.vue`: removed desktop `top: var(--topbar-height)` offset
+  and `calc(100dvh - var(--topbar-height))` height; `.drawer--task` is now `top: 0; height: 100dvh`
+  at every viewport (mobile media override removed). Square corners/controls, compact header,
+  button groups/chips and hover-only hints remain unchanged.
+- `tests/unit/test_theme_contracts.py`: extended the existing task-drawer contract test to assert
+  `top: 0;` and `height: 100dvh;` in the source (no new test count).
+- Docs: `DESIGN.md`, `frontend/README.md`, bilingual `docs/guide/interfaces*`, CHANGELOG,
+  frozen revision v1.10.99/evidence mirror.
+
+### Verification
+
+- Frontend rebuilt; ruff lint, mypy typecheck, import-linter contracts (6/6), docs-build and
+  affected theme/contract tests green. No database migration or API change; test baseline stays
+  3527.
+
+## §10.100 Task drawer shows only installed screening databases (v1.10.100, 2026-12-18)
+
+### Decision
+
+- The Web task-submission drawer must list only screening (gspec panel) databases that are
+  already installed/downloaded locally. Uninstalled databases are hidden rather than shown with
+  warning markers, and admin defaults are filtered to installed entries so a hidden missing
+  library cannot be silently submitted.
+
+### Implementation evidence
+
+- `frontend/src/components/TaskDrawer.vue`: added `installedPanelGroups` computed from
+  `panel_options.filter(option => option.installed)`, dropping groups with no installed
+  libraries; `loadPanels()` filters admin defaults `Object.values(data.panels).flat()` through
+  the installed set before selecting; template iterates `installedPanelGroups`, removed
+  `is-missing`/`!` markers, added distinct loading/error/empty statuses (`暂无已安装数据库`
+  with hover explanation). `panelTitle` now describes installed databases only.
+- `tests/unit/test_theme_contracts.py`: existing TaskDrawer contract extended to assert
+  `installedPanelGroups`, installed filtering and removal of `is-missing`.
+- Docs: `docs/guide/interfaces*`, `docs/guide/tasks*`, `DESIGN.md`, `frontend/README.md`,
+  CHANGELOG, frozen revision v1.10.100/evidence mirror.
+
+### Verification
+
+- Frontend rebuilt; ruff lint, mypy typecheck, import-linter contracts (6/6), docs-build and
+  theme/contract tests green. No database migration or API change; test baseline stays 3527.

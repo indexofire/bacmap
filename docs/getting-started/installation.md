@@ -107,13 +107,13 @@ instead of one yes/no question:
 | `full` | standard + eggNOG-mapper | 40 GB+ |
 
 For `standard`/`full` it asks which species to pre-download (for example
-`SAL,ECO,VPA`; `all`/`none` accepted) and whether to fetch MLST only (small,
+`SEN,ECO,VPA`; `all`/`none` accepted) and whether to fetch MLST only (small,
 gives ST types), cgMLST only (cluster/MST), both, or neither. Typical species
 codes are listed in the prompt. All downloads are resumable and can be added later:
 
 ```bash
 pixi run python scripts/setup_databases.py --profile core
-pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 pixi run python scripts/setup_databases.py --profile full --species all
 ```
 
@@ -144,7 +144,7 @@ git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # all environments: Python 3.12 + Snakemake 9 + tools
 pixi shell            # activate it
 bacmap --version      # 0.1.13
-pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 ```
 
 What `pixi install` provides:

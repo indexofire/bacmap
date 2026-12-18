@@ -5,7 +5,104 @@
 
 ## [Unreleased]
 
-- 暂无。
+### 任务提交抽屉仅显示已安装筛查数据库（冻结修订 v1.10.100）
+
+- 任务提交抽屉中的「筛查数据库」通过 `/api/v1/selection/panels` 的
+  `panel_options[].installed` 过滤，只显示本机已安装的 gspec 面板库；未安装库不再显示，
+  也不再出现 `!` 未安装标记。管理员默认面板同样过滤为已安装项，避免隐藏的未安装库被默认
+  带入任务；无已安装库时仅显示简短状态“暂无已安装数据库”，说明放在 hover title。
+- 同步 `DESIGN.md`、`frontend/README.md`、双语 interfaces/tasks 文档与契约断言；静态控制台
+  重建。无迁移、无接口变更，测试基线保持 3527。
+
+
+### 任务提交抽屉占满窗口高度（冻结修订 v1.10.99，澄清 v1.10.98）
+
+- 任务提交弹出页保留 AI 助手右侧栏的直角/无圆角、按钮组/chips 与 hover 提示设计，但提交
+  任务不需要顶栏保持可见：去掉桌面端顶栏下偏移，统一 `top: 0; height: 100dvh` 占满整个
+  窗口高度并覆盖顶栏（移动端同为全高）。同步 `DESIGN.md`、`frontend/README.md`、双语界面
+  文档与契约断言；无迁移、无接口变更，测试基线保持 3527。
+
+
+### 物种码细分（沙门/志贺）与任务提交抽屉重设计（冻结修订 v1.10.98）
+
+- **物种码修正**：移除 Salmonella/Shigella 属级覆盖；纯属名保留属级码 `SAL`/`SHI`，种级按
+  “属名首字母 + 种名前 2 字母”：`SEN`=肠道沙门菌（*Salmonella enterica*）、`SBO`=邦戈尔
+  沙门菌（*S. bongori*）、`SDY`/`SFL`/`SBY`/`SSO`=痢疾/福氏/鲍氏/宋内志贺菌。`Shigella
+  boydii` 按规则本应得 `SBO`，因 `SBO` 已按用户指定分配给邦戈尔沙门菌，故显式消歧为
+  `SBY`；旧 `Shigella_EIEC` 标签继续映射 `SHI`。`pathogens.yaml` 新增 SEN/SBO/SDY/SFL/SBY/SSO
+  六个条目（44 个码）：SEN 复用 `senterica_1`/`senterica_2`/`sen_sero`/`snp_group: salmonella`；
+  SBO 仅登记 AMRFinder `Salmonella`（不套用肠道沙门菌分型/cgMLST）；4 个志贺菌种复用
+  `ecoli_1`/`ecoli_2`/`shi_sero`/`snp_group: ecoli`；`species_canon` 保持 Salmonella/Shigella
+  规范展示名并把别名解析到新码；cgMLST 阈值配置（含 fixtures）补 SEN/SDY/SFL/SBY/SSO；
+  XLSX 模板/校验提示与全部双语文档、CLI/示例更新为 `--species SEN` 等（v1.10.97 中“SEN
+  不可识别”的说明由本修订更正）。
+- **任务提交抽屉重设计**：右侧任务提交面板改为参照 AI 助手的直角右侧栏——全主题
+  `border-radius: 0`，桌面在顶栏下对齐、移动端全高，44px 紧凑顶栏；任务类型、测序数据来源
+  （已登记 ID / XLSX 登记表）使用按钮组/标签页，筛查数据库改为可切换按钮 chips（含“默认”
+  重置），模板下载/上传/替换/移除为按钮；删除大段内联提示文字，全部说明移入元素的 hover
+  `title`（信息图标、标签、输入框、按钮、chips），内联只保留错误与加载/文件状态。静态控制台
+  已重建，`DESIGN.md`、`frontend/README.md` 与双语界面前端文档同步。
+- 迁移成本：无数据库迁移、无破坏性 API 变更；旧 `SAL`/`SHI` 仍作属级码兼容。新增 3 条测试
+  （物种码 2 条 + 抽屉直角/hover 契约 1 条），基线 3524 → 3527；lint/typecheck/contracts/
+  docs-build 与前端构建全绿。
+
+
+### 任务页 XLSX 测序数据登记表与物种码说明（冻结修订 v1.10.97）
+
+- 「任务」页新增「XLSX 模板」下载与「提交任务」抽屉内的模板下载/选择工作簿上传：服务端用
+  openpyxl 生成含标准 `samples` 工作表（`sample` / `species` / `R1` / `R2` / `longread` /
+  `assembly` / `isolate` / `platform` / `specimen`）与「填写说明」的模板；上传时校验并规范化
+  各行（sample ID 唯一且 ≤128 字符、R1/R2 成对、至少一种输入模态、路径存在、中英文表头别名、
+  文件 ≤5 MB / ≤1000 行）。物种推荐三字母码（`SAL`/`ECO`/`SHI`/`VPA` 等）；当前 gside 的
+  `Salmonella_enterica`（以及 `Salmonella enterica`/`Salmonella`）归一为 `SAL`，**不识别
+  `SEN`**，留空登记为 `UNK`。
+- 新接口：`GET /api/v1/sample-sheet/template.xlsx`（`task.submit`）与
+  `POST /api/v1/sample-sheet/import`（multipart `file` + 可选 `panel_databases`；`task.submit`
+  + CSRF；普通 `user` 只能引用归属自己的既有 library/isolate/specimen）。上传把原始工作簿与
+  解析结果保存到 `uploads/sample_sheets/<id>/`，并创建携带 `sample_sheet_id` 的 `analyze` 任务；
+  **上传本身不写 `samples.tsv`**——登记在 `analyze_workflow` 首步 `_step_register_inputs`
+  中按与目录登记相同的幂等/冲突规则合并（同内容复用、允许补空模态、修改已有文件报错），遵守
+  ADR-07（写操作只经任务层）。
+- `AnalyzeParams` 增加第四种互斥输入 `sample_sheet_id`（32 位十六进制，仅服务端上传接口
+  生成）；`analyze_workflow` 首步识别并登记。前端 `TaskDrawer.vue` / `TasksView.vue` /
+  `api.ts` 增加模板下载、工作簿选择/移除与上传反馈；静态控制台已重建。
+- 文档与 CLI 示例统一改为填三字母码 `--species SAL`，明确 `SAL` 是统一沙门菌物种码、当前
+  gside 的 `Salmonella_enterica` 会归一为 `SAL`、`SEN` 不可识别；同步双语 interfaces/tasks/
+  data/api/cli/configuration/data-model/README/frontend README、冻结修订 v1.10.97 与证据
+  §10.97；新增 6 条回归测试，基线 3518 → 3524。
+
+
+### Web 控制台视觉重设计：INK 2.0 生物发光观测台（冻结修订 v1.10.96）
+
+- 默认暗色主题 **INK** 升级为「生物发光观测台」：深海墨绿画布、荧光黄绿交互光（`#c6f36a`）、
+  水青/琥珀/珊瑚数据色、编辑体衬线与等宽仪器读数；`tokens.css` 更新基础色板、完整分类图表
+  色板、六态状态色、字体栈与圆角/阴影；新增限定在 `:root[data-theme="dark"]` 的
+  `styles/themes/ink.css`，提供网格氛围、玻璃侧栏/顶栏、发光品牌标记、激活导航光条与弹层氛围。
+- **仪表盘观测台英雄区**：纯内联 SVG 轨道环、信号脉冲与居中任务表盘（总任务），下方实时遥测
+  菌株 / 基因组对象 / 待审批数量；移动端隐藏视觉仅保留宣言卡与操作按钮。物种型别面板按指标
+  着色并改用渐变数据条。
+- **界面外壳与登录**：侧栏新增 `GENOMIC OBSERVATORY` 副标与 **LOCAL NODE** 状态卡（指示灯、
+  模式与版本），顶栏新增 `LOCAL` 信标；页面标题增加等宽眉题；登录页改为分屏编辑式展示
+  （品牌宣言、原则列表、轨道图案）与聚焦访问卡，窄屏折叠为顶部横幅。
+- **图标体系与显示优化**：全站页面标题新增 56px 图标磁贴（移动端 42px）；109 处卡片/分区标题补齐
+  语境图标；状态徽章、计划徽章与门禁结论改用时钟 / 刷新 / 警示 / 对勾 / 叉号等状态图标（运行中
+  刷新图标缓慢旋转）；任务表、首页最近任务、任务详情与待办中心新增 `.task-type-chip` 类型图标
+  磁贴；侧栏导航分组与顶栏首页图标面包屑图标化；数据库管理页签/统计条、
+  研究工作台与待办中心 KPI 卡片增加彩色图标磁贴；全部操作按钮、分页、表单动作与弹窗补齐图标，
+  优化密集表格与审核界面的可扫描性。
+- 任务提交抽屉将“样本列表”明确为「测序数据 ID（`samples.tsv` 的 `sample` 列）」，提示不能填写
+  `isolate` 列或文件路径，并同步双语界面文档。
+- **计划优先边界**：顶栏不提供全局「+ 新建任务」快捷入口；分析申请仍通过 AI 助手（外部 Harness
+  经 MCP 或可选内置对话）起草计划、人在「计划」页确认后再生成任务；「任务」页既有的直接提交
+  抽屉仅保留为 analyze/curate 的手动入口，不替代计划流程。
+- **共享组件精修**：按钮、卡片、KPI、表格、筛选 chips、输入框、徽章、空态、抽屉、弹窗、Toast、
+  设置主题选择器与命令面板统一新圆角/间距/悬停与焦点环；页面切换与轨道动效在
+  `prefers-reduced-motion` 下静止。PAPER/MIST 继承新语义 token 与构图；CONCRETE 保留方形
+  粗野主义与原有海报首页并隐藏新英雄区。
+- 内置主题 ID `dark/light/gray/mist` 与第三方主题 CSS 契约不变；无数据库迁移、无 API 变更。
+  重写 `DESIGN.md` 并同步双语界面/主题/README/前端文档，更新 favicon；新增 2 条主题契约测试
+  （并把 `ink.css` 纳入零外联检查），测试基线 3516 → 3518。
+
 
 ## [0.1.13] - 2026-12-17
 

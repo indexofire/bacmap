@@ -41,6 +41,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="monitor" :size="25" /></span>
         <h1 class="pagehead__title">系统概览</h1>
         <p class="pagehead__sub">
           端点、数据策略、工具版本、路径与沙箱状态。只读，不含密钥。
@@ -86,7 +87,7 @@ onMounted(() => void load())
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">LLM 端点</h2>
+              <h2 class="card__title"><Icon name="terminal" /> LLM 端点</h2>
               <span class="card__hint">ADR-16：默认 D3/D4 不发 cloud；仅 debug 双开关例外</span>
             </div>
             <div v-if="overview.endpoints.length" class="table-wrap">
@@ -108,7 +109,7 @@ onMounted(() => void load())
                     <td data-label="地址" class="mono muted text-2xs">{{ endpoint.base_url }}</td>
                     <td data-label="状态">
                       <span class="badge" :class="endpoint.enabled ? 'badge--succeeded' : 'badge--cancelled'">
-                        <span class="badge__dot" />
+                        <Icon :name="endpoint.enabled ? 'check-circle' : 'ban'" :size="12" class="badge__icon" />
                         {{ endpoint.enabled ? '启用' : '停用' }}
                       </span>
                     </td>
@@ -121,7 +122,7 @@ onMounted(() => void load())
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">路由与策略</h2>
+              <h2 class="card__title"><Icon name="git-branch" /> 路由与策略</h2>
             </div>
             <div class="card__body">
               <pre class="code-block">{{ jsonText(overview.routing) }}</pre>
@@ -130,7 +131,7 @@ onMounted(() => void load())
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">路径</h2>
+              <h2 class="card__title"><Icon name="folder" /> 路径</h2>
             </div>
             <div class="card__body">
               <div class="stack">
@@ -145,7 +146,7 @@ onMounted(() => void load())
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">工具版本</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="terminal" /> 工具版本</h2>
             <div class="stack">
               <div v-for="(value, key) in overview.versions" :key="key" class="kv">
                 <span class="kv__k">{{ key }}</span>
@@ -155,7 +156,7 @@ onMounted(() => void load())
           </section>
 
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px">任务状态计数</h2>
+            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="tasks" /> 任务状态计数</h2>
             <div class="stack">
               <div v-for="(value, key) in overview.task_counts" :key="key" class="kv">
                 <span class="kv__k">{{ stateLabel(String(key)) }}</span>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import Icon from './Icon.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -41,16 +42,20 @@ function changeLimit(event: Event) {
     </span>
     <div class="pager__controls">
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page <= 1" @click="go(1)">
+        <Icon name="chevron-left" :size="13" />
         第一页
       </button>
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page <= 1" @click="go(page - 1)">
+        <Icon name="chevron-left" :size="13" />
         上一页
       </button>
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page >= pages" @click="go(page + 1)">
         下一页
+        <Icon name="chevron-right" :size="13" />
       </button>
       <button class="btn btn--ghost btn--sm" type="button" :disabled="disabled || page >= pages" @click="go(pages)">
         最后一页
+        <Icon name="chevron-right" :size="13" />
       </button>
       <select class="select pager__size" :value="limit" aria-label="每页条数" :disabled="disabled" @change="changeLimit">
         <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} 条/页</option>

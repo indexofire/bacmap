@@ -43,7 +43,7 @@ Core bacmap concepts, disambiguating common confusions.
 
 | Term | Definition | Example |
 |---|---|---|
-| **species code** | 3-letter species code = genus initial + first two letters of the species | `VPA` = *Vibrio parahaemolyticus* |
+| **species code** | 3-letter code = genus initial + first two species letters (genus-only = first 3 genus letters); explicit overrides resolve collisions (e.g. `EFM`, `CDP`, `SBY`) | `VPA` = *V. parahaemolyticus*; `SEN` = *Salmonella enterica*; `SFL` = *Shigella flexneri*; `SAL`/`SHI` = genus |
 | **gside label** | Species label emitted by the gside identification tool | `V_parahaemolyticus` |
 | **display name** | Chinese display name in pathogens.yaml | `副溶血性弧菌` |
 | **snp_group** | Reference-genome group name for SNP analysis | `vpara` |

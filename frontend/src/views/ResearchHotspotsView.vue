@@ -71,6 +71,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="flame" :size="25" /></span>
         <h1 class="pagehead__title">研究热点</h1>
         <p class="pagehead__sub">
           围绕一个持续关注的研究问题挂载多个查询器；新分析完成后自动重新匹配，命中数据追加到热点并提示研究者。
@@ -97,7 +98,7 @@ onMounted(() => void load())
 
     <section v-if="showCreate && canManage" class="card" style="margin-bottom: 16px">
       <div class="card__body">
-        <h2 class="card__title">新建研究热点</h2>
+        <h2 class="card__title"><Icon name="flame" /> 新建研究热点</h2>
         <div class="form-grid">
           <div class="field">
             <label class="field__label" for="hotspot-title">标题</label>
@@ -119,7 +120,7 @@ onMounted(() => void load())
           </div>
         </div>
         <div class="form__actions">
-          <button class="btn btn--ghost" type="button" @click="showCreate = false">取消</button>
+          <button class="btn btn--ghost" type="button" @click="showCreate = false"><Icon name="x" :size="14" />取消</button>
           <button class="btn btn--primary" type="button" :disabled="busy || !form.title.trim()" @click="create">
             <span v-if="busy" class="spinner" />
             <Icon v-else name="check" />

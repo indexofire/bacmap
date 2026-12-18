@@ -41,7 +41,7 @@ bacmap 的核心概念定义，消歧常见混淆。
 
 | 术语 | 定义 | 示例 |
 |---|---|---|
-| **species code** | 3 字母物种码 = 属首字母 + 种前两字母 | `VPA` = *Vibrio parahaemolyticus* |
+| **species code** | 3 字母物种码 = 属名首字母 + 种名前 2 字母（仅属名取属名前 3 字母）；冲突用显式覆盖消歧（如 `EFM`、`CDP`、`SBY`） | `VPA` = *V. parahaemolyticus*；`SEN` = 肠道沙门菌；`SFL` = 福氏志贺菌；`SAL`/`SHI` = 属级兜底 |
 | **gside label** | gside 鉴定工具输出的物种标签 | `V_parahaemolyticus` |
 | **display name** | pathogens.yaml 中的中文显示名 | `副溶血性弧菌` |
 | **snp_group** | SNP 分析的参考基因组组名 | `vpara` |

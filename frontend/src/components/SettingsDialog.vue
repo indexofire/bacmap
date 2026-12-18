@@ -33,6 +33,7 @@ const THEME_ICONS: Record<string, string> = {
   dark: 'moon',
   light: 'sun',
   gray: 'grid',
+  mist: 'layers',
 }
 
 function iconFor(theme: ThemeInfo): string {
@@ -246,10 +247,12 @@ async function confirmRemoveTheme() {
   flex: 1;
 }
 .theme-choice__swatch {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex: none;
-  border: 1px solid var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 .theme-choice__badge {
   display: inline-block;
@@ -272,6 +275,8 @@ async function confirmRemoveTheme() {
   gap: 6px;
 }
 .theme-install .settings-note {
+  display: block;
   margin: 0;
+  padding-left: 0;
 }
 </style>

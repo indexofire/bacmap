@@ -414,6 +414,7 @@ onMounted(() => {
             返回研究
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="flask-conical" :size="25" /></span>
         <h1 class="pagehead__title study-title">
           {{ study?.question || '研究项目' }}
         </h1>
@@ -437,7 +438,7 @@ onMounted(() => {
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px" role="alert">
       {{ error }}
-      <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+      <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
     </div>
     <p
       v-if="!loading && [cohorts.length, plans.length, claims.length, experiments.length].some((n) => n >= STUDY_LIST_LIMIT)"
@@ -453,7 +454,7 @@ onMounted(() => {
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">研究概况</h2>
+              <h2 class="card__title"><Icon name="flask-conical" /> 研究概况</h2>
               <span class="card__hint">{{ study.status }} · D{{ study.data_class }}</span>
             </div>
             <div class="card__body">
@@ -469,7 +470,7 @@ onMounted(() => {
 
           <section v-if="readiness" class="card">
             <div class="card__head">
-              <h2 class="card__title">发表就绪度</h2>
+              <h2 class="card__title"><Icon name="check-circle" /> 发表就绪度</h2>
               <span class="card__hint" :class="readiness.ready ? 'ok' : 'warn'">{{ readiness.ready ? 'GATES PASSED' : 'BLOCKED' }}</span>
             </div>
             <div class="card__body">
@@ -497,7 +498,7 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">队列</h2>
+              <h2 class="card__title"><Icon name="layers" /> 队列</h2>
               <span class="card__hint">{{ cohorts.length }} 个</span>
             </div>
             <div v-if="cohorts.length" class="table-wrap">
@@ -515,7 +516,7 @@ onMounted(() => {
                         type="button"
                         :disabled="busy === `cohort-freeze-${c.cohort_id}`"
                         @click="freezeCohort(c.cohort_id)"
-                      >冻结</button>
+                      ><Icon name="lock" :size="14" />冻结</button>
                       <span v-else class="muted card__hint">已冻结</span>
                     </td>
                   </tr>
@@ -562,13 +563,13 @@ onMounted(() => {
                 </div>
                 <p v-if="runsError" class="form-error" style="margin: 6px 0" role="alert">
                   {{ runsError }}
-                  <button class="btn btn--ghost btn--sm" type="button" @click="runQuery.trim() ? searchRunsAll() : loadRunsInitial()">
+                  <button class="btn btn--ghost btn--sm" type="button" @click="runQuery.trim() ? searchRunsAll() : loadRunsInitial()"><Icon name="refresh-cw" :size="14" />
                     重试
                   </button>
                 </p>
                 <p v-if="!runQuery.trim() && runsHasMore" class="field__hint">
                   已读取最近 {{ runsLoaded }} / 共 {{ runsTotal }} 条（仅显示已完成 run）。
-                  <button class="link-btn" type="button" :disabled="runsLoading" @click="loadMoreRuns">
+                  <button class="link-btn" type="button" :disabled="runsLoading" @click="loadMoreRuns"><Icon name="chevron-down" :size="14" />
                     加载更多
                   </button>
                   也可输入关键词搜索全部运行记录。
@@ -593,7 +594,7 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">分析计划</h2>
+              <h2 class="card__title"><Icon name="plans" /> 分析计划</h2>
               <span class="card__hint">{{ plans.length }} 个</span>
             </div>
             <div v-if="plans.length" class="table-wrap">
@@ -614,21 +615,21 @@ onMounted(() => {
                         class="btn btn--ghost btn--sm"
                         type="button"
                         @click="startEditPlan(p)"
-                      >编辑</button>
+                      ><Icon name="edit" :size="14" />编辑</button>
                       <button
                         v-if="p.status === 'draft'"
                         class="btn btn--ghost btn--sm"
                         type="button"
                         :disabled="busy === `plan-freeze-${p.plan_id}`"
                         @click="freezePlan(p.plan_id)"
-                      >冻结</button>
+                      ><Icon name="lock" :size="14" />冻结</button>
                       <button
                         v-else
                         class="btn btn--ghost btn--sm"
                         type="button"
                         :disabled="busy === `plan-run-${p.plan_id}`"
                         @click="runPlan(p.plan_id)"
-                      >执行并生成会话</button>
+                      ><Icon name="play" :size="14" />执行并生成会话</button>
                     </td>
                   </tr>
                 </tbody>
@@ -637,7 +638,7 @@ onMounted(() => {
             <p v-else class="muted" style="padding: 20px">还没有分析计划。</p>
             <div v-if="planEditing" class="card" style="margin: 12px 16px">
               <div class="card__body">
-                <h3 class="card__title">编辑计划草案</h3>
+                <h3 class="card__title"><Icon name="plans" /> 编辑计划草案</h3>
                 <p class="muted mono">{{ planEditing }}</p>
                 <textarea
                   v-model="planDraft"
@@ -646,7 +647,7 @@ onMounted(() => {
                   spellcheck="false"
                 />
                 <div class="form__actions">
-                  <button class="btn btn--ghost" type="button" @click="planEditing = ''">取消</button>
+                  <button class="btn btn--ghost" type="button" @click="planEditing = ''"><Icon name="x" :size="14" />取消</button>
                   <button
                     class="btn btn--primary"
                     type="button"
@@ -690,7 +691,7 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">Experiment</h2>
+              <h2 class="card__title"><Icon name="microscope" /> Experiment</h2>
               <span class="card__hint">{{ experiments.length }} 条</span>
             </div>
             <div v-if="experiments.length" class="table-wrap">
@@ -749,7 +750,7 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">断言</h2>
+              <h2 class="card__title"><Icon name="shield-check" /> 断言</h2>
               <span class="card__hint">{{ claims.length }} 个</span>
             </div>
             <div v-if="claims.length" class="table-wrap">
@@ -799,7 +800,7 @@ onMounted(() => {
                           type="button"
                           :disabled="busy === `claim-review-${c.claim_id}`"
                           @click="reviewClaim(c.claim_id)"
-                        >提交</button>
+                        ><Icon name="check" :size="14" />提交</button>
                       </div>
                     </td>
                   </tr>
@@ -851,7 +852,7 @@ onMounted(() => {
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 12px">原始研究</h2>
+            <h2 class="card__title" style="margin-bottom: 12px"><Icon name="file-text" /> 原始研究</h2>
             <pre class="code-block">{{ jsonText(study) }}</pre>
           </section>
         </div>

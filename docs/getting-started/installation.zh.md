@@ -97,13 +97,13 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 | `standard` | 核心 + 所选物种的 MLST/cgMLST + Bakta light | 15–30 GB |
 | `full` | 标准 + eggNOG-mapper | 40 GB 以上 |
 
-选择 `standard`/`full` 时还会询问要预装哪些物种的分型方案（例如 `SAL,ECO,VPA`；
+选择 `standard`/`full` 时还会询问要预装哪些物种的分型方案（例如 `SEN,ECO,VPA`；
 支持 `all`/`none`），并选择只装 MLST（体积小，给出 ST）、只装 cgMLST（用于聚类/MST）、
 两者都装或都不装。提示中会列出常用物种码。下载可中断重试，也可以以后补装：
 
 ```bash
 pixi run python scripts/setup_databases.py --profile core
-pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 pixi run python scripts/setup_databases.py --profile full --species all
 ```
 
@@ -135,7 +135,7 @@ git clone https://github.com/indexofire/bacmap && cd bacmap
 pixi install --all    # 安装所有环境：Python 3.12 + Snakemake 9 + 工具
 pixi shell            # 激活环境
 bacmap --version      # 0.1.13
-pixi run python scripts/setup_databases.py --profile standard --species SAL,ECO
+pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 ```
 
 `pixi install` 提供的内容：

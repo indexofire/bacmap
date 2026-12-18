@@ -86,6 +86,25 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _threshold_candidates(group: str) -> list[str]:
+    """Group → threshold-key candidates, trying the resolved organism code first,
+    then the group's registry member codes (e.g. salmonella → SEN then SAL/SEN,
+    so a config keyed by either species or genus code still resolves)."""
+    keys = [_threshold_key(group)]
+    from bacmap.core.pathogen_registry import get_workflow_tables
+
+    tables = get_workflow_tables()
+    for groups in (tables.snp_groups, tables.cgmlst_species_groups):
+        info = groups.get(group)
+        if not info:
+            continue
+        for member in info.get("species") or []:
+            code = str(member)
+            if code not in keys:
+                keys.append(code)
+    return keys
+
+
 def _thresholds_from_mapping(
     cfg: dict[str, Any], group: str | None
 ) -> dict[str, object]:
@@ -99,7 +118,11 @@ def _thresholds_from_mapping(
         return {}
     if not group:
         return {}
-    applied = thresholds.get(_threshold_key(group), {}) or {}
+    applied: object = {}
+    for key in _threshold_candidates(group):
+        if key in thresholds:
+            applied = thresholds.get(key) or {}
+            break
     if not isinstance(applied, dict):
         print(
             f"WARNING: cgmlst.thresholds for group {group!r} is not a mapping",

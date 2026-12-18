@@ -20,12 +20,12 @@ import { useToast } from '../composables/useToast'
 const toast = useToast()
 const router = useRouter()
 const tabs = [
-  { key: 'hotspots', label: '研究热点' },
-  { key: 'sessions', label: '会话' },
-  { key: 'studies', label: '项目' },
-  { key: 'cohorts', label: '队列' },
-  { key: 'plans', label: '计划' },
-  { key: 'claims', label: '断言' },
+  { key: 'hotspots', label: '研究热点', icon: 'flame' },
+  { key: 'sessions', label: '会话', icon: 'chart' },
+  { key: 'studies', label: '项目', icon: 'flask-conical' },
+  { key: 'cohorts', label: '队列', icon: 'layers' },
+  { key: 'plans', label: '计划', icon: 'plans' },
+  { key: 'claims', label: '断言', icon: 'shield-check' },
 ] as const
 type ResearchTabKey = (typeof tabs)[number]['key']
 const LIST_LIMIT = 200
@@ -281,6 +281,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="flask-conical" :size="25" /></span>
         <h1 class="pagehead__title">研究</h1>
         <p class="pagehead__sub">
           AMR 关联会话、研究、队列、计划与断言，全部可追溯到证据链；不做因果或机制推断。
@@ -303,11 +304,11 @@ onMounted(() => void load())
           待办
         </RouterLink>
         <RouterLink class="btn btn--ghost" to="/research/hotspots">
-          <Icon name="flask-conical" />
+          <Icon name="flame" />
           研究热点
         </RouterLink>
         <RouterLink class="btn btn--ghost" to="/research/references">
-          <Icon name="file-text" />
+          <Icon name="book-open" />
           文献库
         </RouterLink>
         <button class="btn btn--ghost" type="button" @click="openCreate('session')">
@@ -332,7 +333,10 @@ onMounted(() => void load())
         :class="{ 'is-active': active === tab.key }"
         @click="active = tab.key"
       >
-        <span class="research-kpi__label">{{ tab.label }}</span>
+        <span class="research-kpi__label">
+          <span class="research-kpi__icon"><Icon :name="tab.icon" :size="15" /></span>
+          {{ tab.label }}
+        </span>
         <strong class="research-kpi__value" :title="kpiTitle(tab.key)">{{ kpiValue(tab.key) }}</strong>
       </button>
     </section>
@@ -348,7 +352,7 @@ onMounted(() => void load())
         <template v-else>
           <div v-if="activeError" class="form-error" style="margin: 12px 16px" role="alert">
             {{ SECTION_LABELS[active] }}加载失败：{{ activeError }}
-            <button class="btn btn--ghost btn--sm" type="button" @click="load">重试</button>
+            <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
           </div>
           <p v-if="activeCapped" class="card__hint" style="padding: 8px 16px 0; margin: 0">
             仅显示最近 {{ LIST_LIMIT }} 条（服务端接口上限，更早记录请通过搜索或 ID 入口访问）。
@@ -511,7 +515,7 @@ onMounted(() => void load())
 
     <section class="card card--pad research-tools">
       <div>
-        <h2 class="card__title">研究工具</h2>
+        <h2 class="card__title"><Icon name="sliders" /> 研究工具</h2>
         <p class="card__hint">系统发育规划与多变量 logistic 回归仍在迁移中。</p>
       </div>
       <div class="inline-actions">
@@ -790,21 +794,43 @@ onMounted(() => void load())
   color: var(--text-2);
   text-align: left;
   cursor: pointer;
+  box-shadow: var(--card-shadow, none);
+  transition:
+    border-color var(--t-micro) ease-out,
+    background-color var(--t-micro) ease-out,
+    transform var(--t-micro) ease-out;
 }
 .research-kpi:hover {
   border-color: var(--accent-line);
+  transform: translateY(-1px);
 }
 .research-kpi.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
 .research-kpi__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-size: var(--fs-xs);
+}
+.research-kpi__icon {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  place-items: center;
 }
 .research-kpi__value {
   color: var(--text-1);
-  font-family: var(--font-mono);
-  font-size: var(--fs-md);
+  font-family: var(--font-display);
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
 }
 .research-tools {
   display: flex;

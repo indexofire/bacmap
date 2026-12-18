@@ -105,6 +105,7 @@ onMounted(() => void load(true))
   <div>
     <div class="pagehead">
       <div>
+        <span class="pagehead__icon"><Icon name="plans" :size="25" /></span>
         <h1 class="pagehead__title">计划</h1>
         <p class="pagehead__sub">外部智能体创建计划，人在这里审阅版本、参数与哈希后确认提交。</p>
       </div>
@@ -159,7 +160,8 @@ onMounted(() => void load(true))
             :title="planOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
             @click="planOrder = planOrder === 'desc' ? 'asc' : 'desc'; changePlanSort()"
           >
-            {{ planOrder === 'desc' ? '↓ 降序' : '↑ 升序' }}
+            <Icon :name="planOrder === 'desc' ? 'arrow-down' : 'arrow-up'" />
+            {{ planOrder === 'desc' ? '降序' : '升序' }}
           </button>
         </label>
       </div>
@@ -199,6 +201,7 @@ onMounted(() => void load(true))
             <p v-if="plan.rationale" class="planlist__why">{{ plan.rationale }}</p>
           </div>
           <RouterLink class="btn btn--ghost btn--sm planlist__action" :to="planPath(plan)">
+            <Icon :name="plan.state === 'awaiting_confirmation' ? 'shield-check' : 'eye'" />
             {{ plan.state === 'awaiting_confirmation' ? '审查并确认' : '查看' }}
           </RouterLink>
         </li>

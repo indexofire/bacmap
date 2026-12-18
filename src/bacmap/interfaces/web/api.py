@@ -91,6 +91,7 @@ from bacmap.interfaces.web.rbac import (
     require_permission,
     scoped_owner,
 )
+from bacmap.interfaces.web.sample_sheets import build_sample_sheet_routes
 from bacmap.interfaces.web.wetlab import build_wetlab_routes
 from bacmap.research.discovery import ExploreRequest
 from bacmap.research.hotspots import (
@@ -501,6 +502,7 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     _evidence_routes(router, engine)
     _identity_routes(router, engine)
     build_import_routes(router, engine)
+    build_sample_sheet_routes(router, engine)
     build_wetlab_routes(router, engine)
     from bacmap.interfaces.web.chat import build_chat_routes
 

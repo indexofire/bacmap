@@ -86,7 +86,7 @@ async function submit() {
 <template>
   <form class="card card--pad" @submit.prevent="submit">
     <div class="card__head">
-      <h3 class="card__title">{{ initial?.id ? '编辑化验结果' : '新增化验结果' }}</h3>
+      <h3 class="card__title"><Icon name="clipboard-list" /> {{ initial?.id ? '编辑化验结果' : '新增化验结果' }}</h3>
       <span class="card__hint">{{ subjectType === 'isolate' ? '菌株' : '样本' }} {{ subjectId }}</span>
     </div>
     <div class="form">

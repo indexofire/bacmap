@@ -125,7 +125,9 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | 按关键词/血清型/ST/基因检索样本 |
 | GET | `/api/v1/search/identity?q=` | 统一检索：样本与菌株 |
 | GET | `/api/v1/tasks?limit=` | 最近的任务 |
-| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`） |
+| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`；Web XLSX 登记表改走 sample-sheet 上传接口） |
+| GET | `/api/v1/sample-sheet/template.xlsx` | 下载测序数据登记表 XLSX 模板（`task.submit`；标准列 `sample/species/R1/R2/longread/assembly/isolate/platform/specimen`，附「填写说明」工作表） |
+| POST | `/api/v1/sample-sheet/import` | 上传填写后的 XLSX 登记表（multipart `file`，可选 `panel_databases`；`task.submit` + CSRF）→ 校验行/路径/物种，保存到 `uploads/sample_sheets/<id>/`，创建一个携带 `sample_sheet_id` 的 `analyze` 任务；登记在任务首步合并进 `samples.tsv` |
 | GET | `/api/v1/tasks/{id}` | 任务状态与元数据 |
 | POST | `/api/v1/tasks/{id}/approve` | 审批签名（accounts 模式由登录主体认定 approver） |
 | POST | `/api/v1/tasks/{id}/cancel` | 取消非终态任务 |

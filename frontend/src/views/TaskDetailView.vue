@@ -8,7 +8,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 import TaskProgressSteps from '../components/TaskProgressSteps.vue'
 import { api } from '../api'
 import type { RunRow, TaskEvent, TaskRow } from '../types'
-import { fmtDuration, fmtTime, jsonText, runDuration, shortId, stepLabel, submitterShort, taskTypeLabel } from '../lib/format'
+import { fmtDuration, fmtTime, jsonText, runDuration, shortId, stepLabel, submitterShort, taskTypeIcon, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
 import { usePolling } from '../composables/usePolling'
 import { useTaskEvents } from '../composables/useTaskEvents'
@@ -234,6 +234,12 @@ function verdictTone(verdict: string): string {
   if (verdict === 'pass' || verdict === 'approve') return 'succeeded'
   if (verdict === 'reject') return 'failed'
   return 'awaiting_approval'
+}
+
+function verdictIcon(verdict: string): string {
+  if (verdict === 'pass' || verdict === 'approve') return 'check-circle'
+  if (verdict === 'reject') return 'x-circle'
+  return 'alert-circle'
 }
 
 function describeGate(context: GateContext): string {
@@ -470,6 +476,7 @@ onMounted(() => {
             返回任务
           </RouterLink>
         </div>
+        <span class="pagehead__icon"><Icon name="tasks" :size="25" /></span>
         <h1 class="pagehead__title inline-actions" style="gap: 10px">
           {{ task ? `${taskTypeLabel(task.task_type)}任务` : '任务详情' }}
           <StatusBadge v-if="task" :state="task.state" />
@@ -519,7 +526,7 @@ onMounted(() => {
             v-if="showFailCallout"
             class="card card--pad fail-callout"
           >
-            <h2 class="card__title">失败原因</h2>
+            <h2 class="card__title"><Icon name="alert-triangle" /> 失败原因</h2>
             <p v-if="failEmpty && failMissing" style="margin: 6px 0 0">
               该任务没有记录失败原因，请查看事件时间线或运行日志。
             </p>
@@ -539,14 +546,14 @@ onMounted(() => {
             <div class="card__head">
               <div>
                 <div class="detail-head" style="margin: 0">
-                  <h2 class="card__title" style="margin: 0">执行详情</h2>
+                  <h2 class="card__title" style="margin: 0"><Icon name="terminal" /> 执行详情</h2>
                 </div>
                 <p v-if="gateContext || sampleGates.length" class="card__hint" style="margin-top: 4px">
                   {{ sampleGates.length ? sampleGateSummary(sampleGates) : '下方为最近一次门结论' }}
                 </p>
               </div>
               <span v-if="active" class="badge badge--running">
-                <span class="badge__dot" aria-hidden="true" />
+                <Icon name="refresh-cw" :size="12" class="badge__icon" />
                 每 2 秒刷新
               </span>
             </div>
@@ -605,14 +612,14 @@ onMounted(() => {
 
               <div class="inline-actions" style="justify-content: space-between; margin-bottom: 6px">
                 <h3 class="card__title text-sm">
-                  {{ gateContext ? '审批上下文' : '消息' }}
+                  <Icon name="tasks" /> {{ gateContext ? '审批上下文' : '消息' }}
                 </h3>
                 <span
                   v-if="gateContext"
                   class="badge"
                   :class="`badge--${verdictTone(gateContext.verdict)}`"
                 >
-                  <span class="badge__dot" aria-hidden="true" />
+                  <Icon :name="verdictIcon(gateContext.verdict)" :size="12" class="badge__icon" />
                   {{ verdictLabel(gateContext.verdict) }}
                 </span>
               </div>
@@ -659,7 +666,7 @@ onMounted(() => {
               <div v-else-if="sampleGates.length">
                 <div class="inline-actions" style="justify-content: space-between; margin-bottom: 6px">
                   <h3 class="card__title text-sm">
-                    逐样本门结论
+                    <Icon name="test-tube" /> 逐样本门结论
                     <span v-if="singleGate" class="muted">· {{ gateLabel(sampleGates[0].gate) }}</span>
                   </h3>
                   <span class="card__hint">{{ sampleGates.length }} 个样本</span>
@@ -680,7 +687,7 @@ onMounted(() => {
                         <td v-if="!singleGate" class="nowrap">{{ gateLabel(row.gate) }}</td>
                         <td class="nowrap">
                           <span class="badge" :class="`badge--${verdictTone(row.verdict)}`">
-                            <span class="badge__dot" aria-hidden="true" />
+                            <Icon :name="verdictIcon(row.verdict)" :size="12" class="badge__icon" />
                             {{ verdictLabel(row.verdict) }}
                           </span>
                         </td>
@@ -707,7 +714,7 @@ onMounted(() => {
 
           <section v-if="taskEvents.stepsFor(id).length" class="card">
             <div class="card__head">
-              <h2 class="card__title">分析步骤进度</h2>
+              <h2 class="card__title"><Icon name="activity" /> 分析步骤进度</h2>
               <span class="card__hint">实时</span>
             </div>
             <div class="card__body">
@@ -717,13 +724,13 @@ onMounted(() => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title">事件时间线</h2>
+              <h2 class="card__title"><Icon name="clock" /> 事件时间线</h2>
               <span class="card__hint">{{ eventTotal }} 条</span>
             </div>
             <p v-if="eventError" class="form-error" style="margin: 0 16px 12px">{{ eventError }}</p>
             <p v-if="hasMoreOlder" class="card__hint" style="margin: 0 16px 8px">
               仅显示最近 {{ visibleEvents.length }} 条（共 {{ eventTotal }} 条，按最新排序）
-              <button class="link-btn" type="button" @click="loadOlder">加载更早</button>
+              <button class="link-btn" type="button" @click="loadOlder"><Icon name="history" :size="14" />加载更早</button>
             </p>
             <div v-if="visibleEvents.length" class="timeline">
               <div
@@ -751,7 +758,7 @@ onMounted(() => {
 
         <div class="stack">
           <section class="card card--pad">
-            <h2 class="card__title">概要</h2>
+            <h2 class="card__title"><Icon name="file-text" /> 概要</h2>
             <dl class="statuslist" style="margin-top: 10px">
               <div class="statuslist__row">
                 <dt>状态</dt>
@@ -759,7 +766,12 @@ onMounted(() => {
               </div>
               <div class="statuslist__row">
                 <dt>类型</dt>
-                <dd>{{ taskTypeLabel(task.task_type) }}</dd>
+                <dd>
+                  <span class="task-type-chip task-type-chip--compact">
+                    <span class="task-type-chip__icon"><Icon :name="taskTypeIcon(task.task_type)" :size="12" /></span>
+                    {{ taskTypeLabel(task.task_type) }}
+                  </span>
+                </dd>
               </div>
               <div class="statuslist__row">
                 <dt>耗时</dt>
@@ -789,7 +801,7 @@ onMounted(() => {
           </section>
 
           <section v-if="task.state === 'awaiting_approval'" class="card card--pad" style="border-top: 2px solid var(--st-await-dot)">
-            <h2 class="card__title">{{ canApprove ? '审批签名' : '等待审批' }}</h2>
+            <h2 class="card__title"><Icon name="tasks" /> {{ canApprove ? '审批签名' : '等待审批' }}</h2>
             <template v-if="canApprove">
               <p class="card__hint" style="margin: 4px 0 16px">
                 该任务已到达审批门；签名提交后才会继续发布或终止。
@@ -844,7 +856,7 @@ onMounted(() => {
           </section>
 
           <section v-else-if="active" class="card card--pad">
-            <h2 class="card__title">运行操作</h2>
+            <h2 class="card__title"><Icon name="sliders" /> 运行操作</h2>
             <p class="card__hint" style="margin: 4px 0 16px">
               {{ task.state === 'paused' ? '任务已暂停，可恢复续跑或取消。' : '任务仍在执行，可暂停或取消。' }}
             </p>
