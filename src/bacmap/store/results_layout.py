@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import secrets
 import shutil
 from collections.abc import Iterable
 from pathlib import Path
@@ -44,7 +45,7 @@ def _gzip_file(path: Path) -> int:
     if path.suffix == ".gz" or not path.is_file():
         return 0
     gz = path.with_suffix(path.suffix + ".gz")
-    tmp = gz.with_name(gz.name + ".tmp")
+    tmp = gz.with_name(f".{gz.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst:
             shutil.copyfileobj(src, dst)
@@ -61,7 +62,7 @@ def _gunzip_file(path: Path) -> bool:
     if path.suffix != ".gz" or not path.is_file():
         return False
     out = path.with_suffix("")
-    tmp = out.with_name(out.name + ".tmp")
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with gzip.open(path, "rb") as src, open(tmp, "wb") as dst:
             shutil.copyfileobj(src, dst)
@@ -196,10 +197,13 @@ def _link(link: Path, target: Path) -> None:
     link.parent.mkdir(parents=True, exist_ok=True)
     # 同目录临时链接 + os.replace 原子切换：读者要么命中旧链要么命中新链，
     # 不存在 unlink→symlink_to 窗口期的 ENOENT（流式两阶段重链时并发读实测触发）。
-    tmp = link.with_name(f".{link.name}.link-tmp")
-    tmp.unlink(missing_ok=True)
-    tmp.symlink_to(_relative_target(link, target), target_is_directory=True)
-    os.replace(tmp, link)
+    tmp = link.with_name(f".{link.name}.{os.getpid()}.{secrets.token_hex(4)}.link-tmp")
+    try:
+        tmp.symlink_to(_relative_target(link, target), target_is_directory=True)
+        os.replace(tmp, link)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def link_run_results(home: Path | str, task_id: str, samples: Iterable[str]) -> None:

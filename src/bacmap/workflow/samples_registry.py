@@ -3,7 +3,7 @@
 - CLI ``task submit --fasta-dir/--fastq-dir``（同步登记，即时反馈）与引擎 ``analyze``
   参数 ``fasta_dir``/``fastq_dir``（任务内登记，写操作经由任务引擎，助手可直接规划）
   共用本模块；
-- FASTA：``species`` 省略时逐株 ``gside species --mode marker`` 自动识别并落码；
+- FASTA：``species`` 省略时逐株 ``gside scan --mode marker`` 自动识别并落码；
   FASTQ：无法装配前识别物种，``species`` 省略时登记为 ``UNK``（gside 在管线内鉴定，
   物种特异分型不路由——需要血清型/DEC 时请显式给 species）；
 - 幂等：已登记样本 ID 复用；samples.tsv 缺失时按标准表头新建。
@@ -14,12 +14,16 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import secrets
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bacmap.core.species_codes import UNK as _SPECIES_UNK
 from bacmap.core.species_codes import species_code
 from bacmap.core.utils import sha256_file as _sha256_file
 from bacmap.tools._common import _validate_sample_id
@@ -129,7 +133,7 @@ def _gside_species_name(verdict: dict[str, Any]) -> str:
         if name:
             return name
         # ANI/mash/sourmash 走 MethodEnvelope：物种嵌在 result 里
-        # （{"method": "panel", "result": {"species": ...}}），只看顶层会漏。
+        # （{"method": "ani", "result": {"species": ...}}），只看顶层会漏。
         nested = m.get("result")
         if isinstance(nested, dict):
             name = str(nested.get("species") or "").strip()
@@ -140,14 +144,7 @@ def _gside_species_name(verdict: dict[str, Any]) -> str:
 
 # 登记阶段的物种鉴定档位（v1.10.47）：marker 便宜但只认预设靶基因，对"表型基因
 # 做物种标签"的种（如 CDI 的 tcdA/tcdB）会漏；漏了就补一档 ANI 再判，仍判不出
-# 才跳过——绝不因为单档未命中就丢样本。
-# 值是该档位在不同 gside 版本里的 CLI 名称（0.2.3 用 panel，0.2.4 起用 ani）。
-_SPECIES_TIERS: dict[str, tuple[str, ...]] = {
-    "marker": ("marker",),
-    "ani": ("ani", "panel"),
-}
-
-
+# 才跳过——绝不因为单档未命中就丢样本。档位名直接使用 gside 规范模式名。
 @dataclass(frozen=True)
 class SpeciesCall:
     """单株物种判定结果：``code`` 为空表示全部档位都未识别。"""
@@ -177,17 +174,43 @@ class SpeciesCall:
         return "；".join(parts)
 
 
+_UNRESOLVED_SPECIES_NAMES = frozenset(
+    {
+        "",
+        "unknown",
+        "unk",
+        "n/a",
+        "na",
+        "none",
+        "unidentified",
+        "unclassified",
+        "pending_gside",
+        "pending_gspec",
+    }
+)
+
+
+def _is_unresolved_species(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return (
+        not low
+        or low in _UNRESOLVED_SPECIES_NAMES
+        or low.startswith("not_")
+        or species_code(name) == _SPECIES_UNK
+    )
+
+
 def _gside_verdict(
     fasta: Path, mode: str, timeout: int
 ) -> tuple[str, bool, dict[str, Any]]:
-    """跑一档 gside → ``(物种名, 档位是否被接受)``。
+    """跑一档 ``gside scan --mode <mode>`` → ``(物种名, 调用是否成功)``。
 
-    ``ran`` 为 False 表示该档位名不被本机 gside 接受（跨版本别名）或调用本身失败，
-    调用方应改用下一个别名；``ran`` 为 True 但名字为空表示"这一档确实判不出"。
+    ``ran`` 为 False 表示调用失败或 gside 不可用；``ran`` 为 True 但名字为空
+    表示这一档确实判不出。
     """
     try:
         proc = subprocess.run(
-            ["gside", "species", str(fasta), "--mode", mode],
+            ["gside", "scan", str(fasta), "--mode", mode],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -204,7 +227,7 @@ def _gside_verdict(
         return "", False, {}
     entry = (verdict.get("methods") or {}).get(mode) or {}
     name = _gside_species_name(verdict)
-    if not name or name.lower() == "unknown":
+    if _is_unresolved_species(name):
         return "", True, entry if isinstance(entry, dict) else {}
     return name, True, entry if isinstance(entry, dict) else {}
 
@@ -214,31 +237,28 @@ def detect_species_call(
 ) -> SpeciesCall:
     """按 ``tiers`` 逐档识别物种，返回命中的档位与全部尝试记录。"""
     attempts: list[dict[str, str]] = []
-    for tier in tiers:
-        for mode in _SPECIES_TIERS.get(tier, (tier,)):
-            name, ran, raw_entry = _gside_verdict(fasta, mode, timeout)
-            if not ran:
-                # 档位名不被本机接受（0.2.3 叫 panel，0.2.4 起叫 ani）：换别名。
-                attempts.append({"mode": mode, "species": "unsupported"})
-                continue
-            entry: dict[str, Any] = raw_entry
-            attempt: dict[str, str] = {"mode": mode, "species": name or "Unknown"}
-            # 单法失败/未过阈值的原因必须留痕：否则"该档没命中"和"该档根本没跑起来"
-            # 在结果里长得一模一样。
-            nested = entry.get("result")
-            result: dict[str, Any] = nested if isinstance(nested, dict) else entry
-            if entry.get("error"):
-                attempt["error"] = str(entry["error"])[:160]
-            elif result.get("ani") is not None:
-                attempt["ani"] = f"{float(result['ani']):.2f}"
-                if result.get("aligned_fraction") is not None:
-                    attempt["af"] = f"{float(result['aligned_fraction']):.2f}"
-            attempts.append(attempt)
-            code = species_code(name) if name else ""
-            if code:
-                return SpeciesCall(code=code, method=mode, attempts=tuple(attempts))
-            # 本档判不出 → 升下一档（gside 认得但 bacmap 无对应码也视为未命中）。
-            break
+    for mode in tiers:
+        name, ran, raw_entry = _gside_verdict(fasta, mode, timeout)
+        if not ran:
+            attempts.append({"mode": mode, "species": "unsupported"})
+            continue
+        entry: dict[str, Any] = raw_entry
+        attempt: dict[str, str] = {"mode": mode, "species": name or "Unknown"}
+        # 单法失败/未过阈值的原因必须留痕：否则"该档没命中"和"该档根本没跑起来"
+        # 在结果里长得一模一样。
+        nested = entry.get("result")
+        result: dict[str, Any] = nested if isinstance(nested, dict) else entry
+        if entry.get("error"):
+            attempt["error"] = str(entry["error"])[:160]
+        elif result.get("ani") is not None:
+            attempt["ani"] = f"{float(result['ani']):.2f}"
+            if result.get("aligned_fraction") is not None:
+                attempt["af"] = f"{float(result['aligned_fraction']):.2f}"
+        attempts.append(attempt)
+        code = species_code(name) if name else ""
+        if code and code != _SPECIES_UNK:
+            return SpeciesCall(code=code, method=mode, attempts=tuple(attempts))
+        # 本档判不出 → 升下一档（gside 认得但 bacmap 无对应码也视为未命中）。
     return SpeciesCall(attempts=tuple(attempts))
 
 
@@ -284,7 +304,14 @@ def _load_table(home: Path) -> tuple[Path, list[str], list[list[str]]]:
 def _save_table(tsv: Path, header: list[str], rows: list[list[str]]) -> None:
     tsv.parent.mkdir(parents=True, exist_ok=True)
     body = "\n".join("\t".join(row) for row in rows)
-    tsv.write_text("\t".join(header) + "\n" + (body + "\n" if body else ""), encoding="utf-8")
+    content = "\t".join(header) + "\n" + (body + "\n" if body else "")
+    tmp = tsv.with_name(f".{tsv.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, tsv)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def list_libraries(home: Path) -> list[dict[str, str]]:
@@ -551,7 +578,10 @@ def isolate_links(home: Path, isolate_id: str) -> dict[str, int]:
     if gom_db.is_file():
         import sqlite3
 
-        with sqlite3.connect(f"file:{gom_db}?mode=ro", uri=True) as conn:
+        with closing(
+            sqlite3.connect(f"file:{gom_db}?mode=ro", uri=True, timeout=30.0)
+        ) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
             n_index = conn.execute(
                 "SELECT COUNT(*) FROM strain_genotype_index WHERE strain_id = ?",
                 (isolate_id,),
@@ -564,10 +594,12 @@ def isolate_links(home: Path, isolate_id: str) -> dict[str, int]:
 
     runs_db = home / "runs.sqlite"
     if runs_db.is_file():
-        import json
         import sqlite3
 
-        with sqlite3.connect(f"file:{runs_db}?mode=ro", uri=True) as conn:
+        with closing(
+            sqlite3.connect(f"file:{runs_db}?mode=ro", uri=True, timeout=30.0)
+        ) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
             rows = conn.execute("SELECT strain_ids FROM analysis_runs").fetchall()
         counts["runs"] = sum(
             1 for (raw,) in rows if isolate_id in json.loads(raw or "[]")

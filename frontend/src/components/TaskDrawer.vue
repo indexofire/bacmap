@@ -1,16 +1,27 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import CurateCandidatePanel from './CurateCandidatePanel.vue'
+import SpeciesCombobox from './SpeciesCombobox.vue'
+import { COMBOBOX_CUSTOM, type ComboboxOption } from '../lib/combobox'
+import type { TaskDrawerInitial } from '../composables/useTaskDrawer'
 import { api } from '../api'
-import { appUrl, fmtBytes } from '../lib/format'
+import { appUrl, displaySpecies, fmtBytes } from '../lib/format'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
-import type { PanelOption, TaskRow } from '../types'
+import type { CurateCandidateView, PanelOption, SpeciesSummary, TaskRow } from '../types'
 
-const props = defineProps<{ open: boolean }>()
+const props = defineProps<{
+  open: boolean
+  /** v1.10.102：打开方预填（任务页留空；特征库页预选 curate + pathogen）。 */
+  initial?: TaskDrawerInitial
+  /** 每次打开递增；用于在 open 已为 true 时也能重新应用 initial。 */
+  initialSeq?: number
+}>()
 const emit = defineEmits<{ close: []; created: [id: string] }>()
 
 type InputMode = 'ids' | 'sheet'
+type CurateStep = 'scope' | 'preview'
 
 const taskType = ref('analyze')
 const inputMode = ref<InputMode>('ids')
@@ -26,6 +37,12 @@ const panelGroups = ref<Record<string, { label: string; databases: string[] }>>(
 const panelOptions = ref<PanelOption[]>([])
 const selectedPanels = ref<string[]>([])
 const defaultPanels = ref<string[]>([])
+// v1.10.104：analyze 可选物种鉴定模式/升级/验证；空串=沿用部署配置，不覆盖管理员默认。
+const SPECIES_MODES = ['marker', 'ani', 'mash', 'sourmash', 'gtdbtk', 'all'] as const
+const speciesMode = ref('')
+const speciesEscalation = ref('')
+const speciesModeMax = ref('')
+const taxonomyValidation = ref('')
 const panelsLoading = ref(false)
 const panelsLoaded = ref(false)
 const panelsError = ref(false)
@@ -40,6 +57,155 @@ const canCurate = computed(
     canSubmit.value &&
     (fullAccess.value || (role.value !== '' && role.value !== 'user')),
 )
+
+/* ---------- curate：范围 → 预览 → 提交（v1.10.101） ---------- */
+const curateStep = ref<CurateStep>('scope')
+const selectedPathogen = ref('')
+const species = ref<SpeciesSummary[]>([])
+const speciesLoading = ref(false)
+const speciesLoaded = ref(false)
+const preview = ref<CurateCandidateView | null>(null)
+const previewing = ref(false)
+const previewError = ref('')
+let previewSeq = 0
+
+// 物种下拉只列本机已分析过（进入结果索引）的物种；「Unknown」选了等于白选。
+// 索引里是 gside 标签（Vibrio_parahaemolyticus），值与显示都用空格形——服务端的
+// scope.pathogen 匹配对下划线/空格与大小写不敏感（baseline.pathogen_matches）。
+const speciesOptions = computed<ComboboxOption[]>(() =>
+  species.value
+    .filter((item) => item.species && item.species !== 'Unknown')
+    .map((item) => {
+      const label = displaySpecies(item.species)
+      return {
+        value: label,
+        label,
+        sub: `${item.n_samples} 样本 · ${item.n_isolates} 实体`,
+      }
+    }),
+)
+const curateBlocked = computed(() => preview.value !== null && preview.value.n_strains === 0)
+const inCuratePreview = computed(
+  () => taskType.value === 'curate' && curateStep.value === 'preview' && preview.value !== null,
+)
+
+const pathogenCombobox = ref<InstanceType<typeof SpeciesCombobox>>()
+
+/** 打开方预填：curate + scope（特征库页「构建新版本」）；无权限时退回 analyze。 */
+function applyInitial() {
+  const wanted = props.initial
+  if (!wanted?.taskType || (wanted.taskType === 'curate' && !canCurate.value)) return
+  taskType.value = wanted.taskType
+  if (wanted.taskType === 'curate' && wanted.scope && Object.keys(wanted.scope).length) {
+    scope.value = serializeScope(wanted.scope)
+    syncPathogenFromScope(wanted.scope)
+  }
+}
+
+function parseScopeObject(text: string): Record<string, unknown> | null {
+  const raw = text.trim()
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function serializeScope(obj: Record<string, unknown>): string {
+  return Object.keys(obj).length ? JSON.stringify(obj, null, 2) : ''
+}
+
+function syncPathogenFromScope(obj: Record<string, unknown> | null) {
+  if (obj === null) {
+    selectedPathogen.value = COMBOBOX_CUSTOM
+    return
+  }
+  const pathogen = obj.pathogen
+  if (typeof pathogen === 'string' && pathogen) selectedPathogen.value = pathogen
+  else selectedPathogen.value = Object.keys(obj).length ? COMBOBOX_CUSTOM : ''
+}
+
+/** 下拉选物种 → 写回 scope JSON（保留 strains / representative_dataset 等其它键）。 */
+function onPathogenChange(value: string) {
+  if (value === COMBOBOX_CUSTOM) return
+  const obj = parseScopeObject(scope.value)
+  if (obj === null) {
+    scope.value = value ? serializeScope({ pathogen: value }) : ''
+  } else {
+    const next = { ...obj }
+    if (value) next.pathogen = value
+    else delete next.pathogen
+    scope.value = serializeScope(next)
+  }
+  invalidatePreview()
+}
+
+/** 手改 JSON → 反推下拉显示（能映射到选项就显示选项，否则显示「自定义」）。 */
+function onScopeInput() {
+  syncPathogenFromScope(parseScopeObject(scope.value))
+  invalidatePreview()
+}
+
+function invalidatePreview() {
+  preview.value = null
+  previewError.value = ''
+  previewSeq += 1
+  previewing.value = false
+  curateStep.value = 'scope'
+}
+
+async function runPreview() {
+  const obj = parseScopeObject(scope.value)
+  if (obj === null) {
+    previewError.value = 'scope 不是合法的 JSON 对象'
+    return
+  }
+  const seq = ++previewSeq
+  previewing.value = true
+  previewError.value = ''
+  try {
+    const view = await api.previewCurate(obj)
+    if (seq !== previewSeq) return
+    preview.value = view
+    curateStep.value = 'preview'
+  } catch (err) {
+    if (seq !== previewSeq) return
+    previewError.value = err instanceof Error ? err.message : '预览失败'
+  } finally {
+    if (seq === previewSeq) previewing.value = false
+  }
+}
+
+/** 面板内切换代表运行 → 写回 scope 并停留在预览步骤重新计算。 */
+function onPanelScope(next: Record<string, unknown>) {
+  scope.value = serializeScope(next)
+  syncPathogenFromScope(next)
+  previewSeq += 1
+  void runPreview()
+}
+
+async function loadSpecies() {
+  if (speciesLoaded.value || speciesLoading.value) return
+  speciesLoading.value = true
+  try {
+    const data = await api.speciesSummary()
+    species.value = data.items
+  } catch {
+    species.value = [] // 旧服务端/索引未建：下拉退化为「全部」+ 自定义 JSON
+  } finally {
+    speciesLoaded.value = true
+    speciesLoading.value = false
+  }
+}
+
+watch(taskType, (value) => {
+  if (value === 'curate') void loadSpecies()
+})
+
 const taskTypeOptions = computed(() => {
   const analyze = {
     value: 'analyze',
@@ -89,13 +255,25 @@ watch(
       inputMode.value = 'ids'
       samples.value = ''
       scope.value = ''
+      selectedPathogen.value = ''
+      preview.value = null
+      previewError.value = ''
+      previewSeq += 1
+      previewing.value = false
+      curateStep.value = 'scope'
       sheetFile.value = null
       if (sheetInput.value) sheetInput.value.value = ''
+      speciesMode.value = ''
+      speciesEscalation.value = ''
+      speciesModeMax.value = ''
+      taxonomyValidation.value = ''
       error.value = ''
       panelsLoaded.value = false
+      applyInitial()
       await loadPanels()
       await nextTick()
-      firstField.value?.focus()
+      if (taskType.value === 'curate') pathogenCombobox.value?.focus()
+      else firstField.value?.focus()
     } else {
       previousFocus?.focus()
     }
@@ -196,6 +374,16 @@ async function submit() {
     error.value = '当前账号无权提交 curate 任务；请重新选择任务类型。'
     return
   }
+  if (taskType.value === 'curate') {
+    if (!preview.value || curateStep.value !== 'preview') {
+      error.value = '请先预览候选清单，再提交 curate。'
+      return
+    }
+    if (curateBlocked.value) {
+      error.value = '没有可纳入的菌株（empty_candidate）：发布门会拒绝发布。请先补齐元数据后重新预览。'
+      return
+    }
+  }
   if (taskType.value === 'analyze') {
     if (inputMode.value === 'ids' && !samples.value.trim()) {
       error.value = '请填写测序数据 ID，或切换到 XLSX 登记表。'
@@ -222,12 +410,30 @@ async function submit() {
         samples: string
         scope: string
         panel_databases?: string[]
+        species_mode?: string
+        species_escalation?: boolean
+        species_mode_max?: string
+        taxonomy_validation?: boolean
       } = {
         task_type: taskType.value,
         samples: samples.value,
         scope: scope.value,
       }
-      if (panelsLoaded.value) payload.panel_databases = selectedPanels.value
+      if (panelsLoaded.value && taskType.value === 'analyze') {
+        // panel_databases 只属于 analyze；curate 的 CurateParams 是 extra=forbid，带上会被拒。
+        payload.panel_databases = selectedPanels.value
+      }
+      if (taskType.value === 'analyze') {
+        // 只有用户显式选择的项才发送；空值沿用部署 config.yaml 默认。
+        if (speciesMode.value) payload.species_mode = speciesMode.value
+        if (speciesEscalation.value) {
+          payload.species_escalation = speciesEscalation.value === 'true'
+        }
+        if (speciesModeMax.value) payload.species_mode_max = speciesModeMax.value
+        if (taxonomyValidation.value) {
+          payload.taxonomy_validation = taxonomyValidation.value === 'true'
+        }
+      }
       task = await api.submitTask(payload)
     }
     toast.ok(`任务已提交：${task.task_id.slice(0, 12)}…`)
@@ -244,7 +450,13 @@ async function submit() {
   <Teleport to="body">
     <template v-if="open">
       <div class="overlay" @click="!busy && emit('close')" />
-      <aside class="drawer drawer--task" role="dialog" aria-modal="true" aria-labelledby="task-drawer-title">
+      <aside
+        class="drawer drawer--task"
+        :class="{ 'drawer--task--wide': inCuratePreview }"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="task-drawer-title"
+      >
         <div class="task-pane__bar">
           <span
             class="task-pane__title"
@@ -477,32 +689,202 @@ async function submit() {
                 暂无已安装数据库
               </span>
             </section>
+
+            <section class="task-section">
+              <div class="task-section__head">
+                <span
+                  class="task-section__label"
+                  title="本次 analyze 的物种鉴定与组装验证选项；保留「部署默认」即跟随 config.yaml，只对本次任务生效。"
+                >
+                  鉴定与验证
+                </span>
+                <span
+                  class="task-hint"
+                  title="species_mode（marker/ani/mash/sourmash/gtdbtk/all）、升档开关、升档上限与 taxonomy_validation（CheckM2 + GTDB-Tk）均可逐任务覆盖；验证需要本机安装独立 taxonomy 环境并配置数据库，缺库会在预检快速失败。"
+                >
+                  <Icon name="info" :size="13" />
+                </span>
+              </div>
+              <div class="task-options">
+                <label
+                  class="task-option"
+                  for="task-species-mode"
+                  title="gside scan 的物种鉴定模式；默认跟随部署配置（通常 marker）。ani/mash/sourmash 直接指定单档，all 运行多法仲裁（含可用的 GTDB-Tk 档）。"
+                >
+                  <span class="task-option__label">物种鉴定模式</span>
+                  <select
+                    id="task-species-mode"
+                    v-model="speciesMode"
+                    class="select task-select"
+                    title="选择物种鉴定档位；留空使用 config.yaml 的 species_mode。"
+                  >
+                    <option value="">部署默认</option>
+                    <option v-for="mode in SPECIES_MODES" :key="mode" :value="mode">
+                      {{ mode }}
+                    </option>
+                  </select>
+                </label>
+                <label
+                  class="task-option"
+                  for="task-species-escalation"
+                  title="起始档未定种时是否按 marker→ani→mash→sourmash→gtdbtk→all 升档（受升档上限约束）；默认跟随部署配置（通常关闭）。"
+                >
+                  <span class="task-option__label">物种鉴定升档</span>
+                  <select
+                    id="task-species-escalation"
+                    v-model="speciesEscalation"
+                    class="select task-select"
+                    title="开启后未定种时自动升档；留空使用 config.yaml 的 species_escalation。"
+                  >
+                    <option value="">部署默认</option>
+                    <option value="true">开启</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+                <label
+                  class="task-option"
+                  for="task-species-mode-max"
+                  title="升档阶梯的最高模式；只有开启升档时生效。会走到 gtdbtk/all 时要求提供 GTDB→NCBI metadata 文件。"
+                >
+                  <span class="task-option__label">升档上限</span>
+                  <select
+                    id="task-species-mode-max"
+                    v-model="speciesModeMax"
+                    class="select task-select"
+                    title="选择升档最高档位；留空使用 config.yaml 的 species_mode_max（默认 all）。"
+                  >
+                    <option value="">部署默认</option>
+                    <option v-for="mode in SPECIES_MODES" :key="mode" :value="mode">
+                      {{ mode }}
+                    </option>
+                  </select>
+                </label>
+                <label
+                  class="task-option"
+                  for="task-taxonomy-validation"
+                  title="显式运行 gside validate：CheckM2 完整度/污染 + GTDB-Tk 分类，结果写入 summary.steps.taxonomy_validation；需要独立 taxonomy 环境与 CHECKM2_DB / GTDBTK_DATA_PATH 等数据库配置。"
+                >
+                  <span class="task-option__label">组装/分类验证</span>
+                  <select
+                    id="task-taxonomy-validation"
+                    v-model="taxonomyValidation"
+                    class="select task-select"
+                    title="开启后运行 CheckM2 + GTDB-Tk；留空使用 config.yaml 的 taxonomy_validation（默认关闭）。"
+                  >
+                    <option value="">部署默认</option>
+                    <option value="true">开启 CheckM2 + GTDB-Tk</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+              </div>
+            </section>
           </template>
 
-          <section v-if="taskType === 'curate'" class="task-section task-field">
-            <label
-              class="task-field__label"
-              for="task-scope"
-              title="可选 JSON 对象；按 pathogen/strains 等筛选构建范围；留空表示全部已登记病原。"
-            >
-              scope <span class="mono">JSON · 可选</span>
-            </label>
-            <textarea
-              id="task-scope"
-              v-model="scope"
-              class="textarea textarea--mono task-control"
-              rows="6"
-              placeholder='{"pathogen": "Salmonella"}'
-              spellcheck="false"
-              title="可选筛选 JSON，例如 {&quot;pathogen&quot;:&quot;Salmonella&quot;}；留空表示全部已登记病原。"
-            />
-          </section>
+          <template v-if="taskType === 'curate'">
+            <section class="task-section">
+              <div class="task-section__head">
+                <span
+                  class="task-section__label"
+                  title="curate：先选构建范围，预览会纳入哪些菌株实体、哪些被排除及原因，确认后再提交；发布仍需人工签批。"
+                >
+                  本地特征库
+                </span>
+                <ol class="task-steps" aria-label="curate 步骤">
+                  <li
+                    class="task-steps__item"
+                    :class="{ 'is-active': curateStep === 'scope', 'is-done': curateStep === 'preview' }"
+                    :aria-current="curateStep === 'scope' ? 'step' : undefined"
+                  >
+                    <span class="task-steps__n mono">1</span>范围
+                  </li>
+                  <li
+                    class="task-steps__item"
+                    :class="{ 'is-active': curateStep === 'preview' }"
+                    :aria-current="curateStep === 'preview' ? 'step' : undefined"
+                  >
+                    <span class="task-steps__n mono">2</span>预览
+                  </li>
+                </ol>
+              </div>
+            </section>
+
+            <template v-if="curateStep === 'scope'">
+              <section class="task-section task-field">
+                <label
+                  class="task-field__label"
+                  for="task-pathogen"
+                  title="按本机已分析的物种圈定范围（子串匹配）；留空表示全部已登记病原。下拉只列出已有分析结果的物种。"
+                >
+                  病原 <span class="mono">可选</span>
+                </label>
+                <SpeciesCombobox
+                  id="task-pathogen"
+                  ref="pathogenCombobox"
+                  v-model="selectedPathogen"
+                  :options="speciesOptions"
+                  all-label="全部已登记病原"
+                  custom-label="自定义 JSON…"
+                  :loading="speciesLoading"
+                  square
+                  @change="onPathogenChange"
+                />
+                <span
+                  v-if="speciesLoaded && !speciesOptions.length"
+                  class="task-loading"
+                  title="结果索引里还没有物种记录；可直接提交或用高级 JSON 指定范围。"
+                >
+                  尚无已分析结果
+                </span>
+              </section>
+
+              <details class="task-advanced">
+                <summary class="task-section__label" title="strains / representative_dataset 等字段只能用 JSON 表达；选物种会自动写入 pathogen，手改后下拉显示「自定义」">
+                  高级 <span class="mono">scope JSON</span>
+                </summary>
+                <textarea
+                  id="task-scope"
+                  v-model="scope"
+                  class="textarea textarea--mono task-control"
+                  rows="6"
+                  placeholder='{"pathogen": "Salmonella", "strains": ["HZCPE-01"]}'
+                  spellcheck="false"
+                  title="可选筛选 JSON：pathogen（物种子串）/ strains（dataset 或 isolate ID）/ representative_dataset（{isolate: dataset}）。留空表示全部已登记病原。"
+                  @input="onScopeInput"
+                />
+              </details>
+            </template>
+
+            <section v-else-if="preview" class="task-section" aria-live="polite">
+              <CurateCandidatePanel
+                :view="preview"
+                :interactive="true"
+                :loading="previewing"
+                @update:scope="onPanelScope"
+                @refresh="runPreview"
+              />
+            </section>
+          </template>
 
           <div v-if="error" class="form-error task-error" role="alert">{{ error }}</div>
+          <div v-if="taskType === 'curate' && previewError" class="form-error task-error" role="alert">
+            {{ previewError }}
+          </div>
         </form>
 
         <div class="task-pane__foot">
           <button
+            v-if="inCuratePreview"
+            class="btn btn--ghost task-btn"
+            type="button"
+            :disabled="busy"
+            title="返回修改构建范围"
+            @click="curateStep = 'scope'"
+          >
+            <Icon name="arrow-left" :size="14" />
+            返回修改
+          </button>
+          <button
+            v-else
             class="btn btn--ghost task-btn"
             type="button"
             :disabled="busy"
@@ -513,15 +895,34 @@ async function submit() {
             取消
           </button>
           <button
+            v-if="taskType === 'curate' && !inCuratePreview"
             class="btn btn--primary task-btn"
             type="button"
-            :disabled="busy || !canSubmit"
-            :title="submitTitle"
+            :disabled="busy || previewing || !canCurate"
+            title="只读计算：预览会纳入哪些菌株、哪些被排除及原因，不创建任务"
+            @click="runPreview"
+          >
+            <span v-if="previewing" class="spinner" />
+            <Icon v-else name="eye" :size="14" />
+            {{ previewing ? '预览中…' : '下一步：预览候选' }}
+          </button>
+          <button
+            v-else
+            class="btn btn--primary task-btn"
+            type="button"
+            :disabled="busy || !canSubmit || (taskType === 'curate' && curateBlocked)"
+            :title="
+              taskType === 'curate'
+                ? curateBlocked
+                  ? '没有可纳入的菌株（empty_candidate）：发布门会拒绝；先补齐元数据后重新预览。'
+                  : '提交 curate 任务：候选将保存并进入等待审批，需人工签批后发布。'
+                : submitTitle
+            "
             @click="submit"
           >
             <span v-if="busy" class="spinner" />
             <Icon v-else name="plus" :size="14" />
-            {{ busy ? '提交中…' : '提交任务' }}
+            {{ busy ? '提交中…' : taskType === 'curate' ? '提交 curate' : '提交任务' }}
           </button>
         </div>
       </aside>
@@ -538,6 +939,101 @@ async function submit() {
   border-radius: 0;
   background: var(--panel);
   box-shadow: var(--shadow-pop);
+  transition: width var(--t-panel) ease-out;
+}
+
+/* curate 预览步骤：表格需要更多宽度，抽屉加宽（移动端仍为全宽）。 */
+.drawer--task.drawer--task--wide {
+  width: min(760px, 100vw);
+}
+
+.task-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.task-option {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.task-option__label {
+  color: var(--text-4);
+  font-size: var(--fs-2xs);
+  cursor: help;
+}
+
+.task-select {
+  height: 34px;
+  padding: 0 28px 0 9px;
+  border-radius: 0;
+  font-size: var(--fs-xs);
+}
+
+@media (max-width: 420px) {
+  .task-options {
+    grid-template-columns: 1fr;
+  }
+}
+
+.task-steps {
+  display: inline-flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.task-steps__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  height: 22px;
+  border: 1px solid var(--border);
+  color: var(--text-4);
+  font-size: var(--fs-2xs);
+}
+
+.task-steps__item.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.task-steps__item.is-done {
+  color: var(--text-3);
+}
+
+.task-steps__n {
+  color: var(--accent);
+}
+
+.task-advanced {
+  display: grid;
+  gap: 8px;
+}
+
+.task-advanced > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.task-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.task-advanced > summary::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--text-4);
+}
+
+.task-advanced[open] > summary::before {
+  content: '▾';
 }
 
 .task-pane__bar {

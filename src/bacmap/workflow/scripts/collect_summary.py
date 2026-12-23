@@ -116,6 +116,14 @@ if not isinstance(species_id, dict):
     species_id = {}
 summary["steps"]["species"] = species_id
 
+# 可选组装质量/分类验证（gside validate: CheckM2 + GTDB-Tk）。只有显式
+# taxonomy_validation 时 report_summary 才依赖并传入该文件；prelim 不含它。
+_validation_path = opt_input("taxonomy_validation")
+if _validation_path:
+    _validation = read_json(_validation_path, {})
+    if isinstance(_validation, dict):
+        summary["steps"]["taxonomy_validation"] = _validation
+
 mlst_text = read_file(snakemake.input.mlst, "")
 # v1.10.26：MLST 结果统一为 JSON（gmlst --format json）；旧运行目录的 TSV
 # 文本仍由 parse_mlst 兼容。summary 内嵌归一结构供视图/报告/校验直接消费。
@@ -404,9 +412,6 @@ if isinstance(_salmonella_gspec_entry, dict) and _salmonella_gspec_entry.get("sc
     if _sal_serotype:
         summary["steps"]["serotype"]["value"] = _sal_serotype
         summary["steps"]["serotype"]["method"] = "gspec sen_sero"
-        summary["steps"]["dec"]["shigella_serotype"] = _sal_serotype
-        summary["steps"]["dec"]["primary_serotype"] = _sal_serotype
-        summary["steps"]["dec"]["serotype_method"] = "gspec sen_sero"
     else:
         summary["steps"]["serotype"]["value"] = "N/A"
         summary["steps"]["serotype"]["method"] = "gspec sen_sero"

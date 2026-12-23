@@ -6,8 +6,132 @@
 ## [0.1.13] - 2026-12-18
 
 本版本汇集 Web 控制台 INK 2.0 视觉/图标重设计与任务提交抽屉重设计、任务页 XLSX 测序数据登记表、
-沙门菌/志贺菌物种码细分（冻结修订 v1.10.96–v1.10.100），以及二次第一性原理审计修复（v1.10.93）、
-ADR-04 工具契约类型化（v1.10.94）与后台数据库管理更新按钮（v1.10.95）。
+沙门菌/志贺菌物种码细分（冻结修订 v1.10.96–v1.10.100）、curate 提交前预览与特征库页、
+gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-Tk 验证，以及全仓代码质量与
+AG-UI 专项审计 P0–P2 修复（v1.10.101–v1.10.105）。
+
+### 全仓代码质量与 AG-UI 专项审计 P0–P2 修复（冻结修订 v1.10.105）
+
+- **AG-UI 后端与协议对齐**：`DELETE /api/v1/chat/sessions/{id}` 先校验属主再查活跃与回收外部子进程（消除跨用户杀进程与 409 存在性探测）；新增 `ChatActor.internal_role` 隔离 Web `Role.ANALYST` 与内部 ADR-10 `analyst.role.yaml`；补齐 `_PlanTooling`/`_TaskTooling`/工具返回发送前分级、CSV/TSV 附件抽样分级及跨后端外部历史过滤；事件循环内同步 SQLite/DBOS 调用下沉 `asyncio.to_thread`，`ChatOrchestrator` 按应用缓存使 `_builtin_availability()` 生效；ACP/Pi `StreamReader` 上限升至 16 MiB、消除 Pi 双终态、修复 ACP 过早结束工具与 HTTP+SSE 多行帧/就绪竞态、补齐有界队列/`stdin.drain`/进程池 TTL 回收/删除会话清工作目录与 15 s SSE `: keepalive` 心跳；`agui.py` 补齐 `Step*`/`Activity*`/`MessagesSnapshot` 与错误脱敏，`RunBody` 支持 `threadId`/`runId` camelCase 别名；`auto_interpret` 解析真实 `task_type` 并复用 RBAC。
+- **AG-UI 前端与控制台加固**：修复 INK 2.0 用户气泡对比度（`var(--on-accent)`）；`useChat` 引入单调 `runSeq` 消除流式结束同步覆盖竞态；区分 `TOOL_CALL_END`（运行中）与 `TOOL_CALL_RESULT`（完成）、处理 `THINKING_START/END` 自动折叠与 `TEXT_MESSAGE_START` 分段；`agui.ts` 分离解析与回调异常、忽略 keepalive、检测未收终态断流并释放 reader lock；合并 `AppShell`/`useTaskEvents` 双 `EventSource` 为单例并收口登出清理；新增 `lib/storage.ts` 统一保护 `localStorage`；修复 `ChatDrawer` 捕获阶段 `Escape` 劫持、`ChatFigureCard` `sessionId`/`broken`、`ChatPlanCard` 不可变更新与待确认刷新；加固 `markdown.ts`（语言白名单、表格滚动容器、路由拦截、缓存）并清理多视图计时器；重建 `static/console` 产物并新增 11 个 Node 原生前端单测（零新增 npm 依赖）。
+- **Core / Store / Tools / Workflow 修复**：修复 `bio_variant(consensus)` `capture_output` 崩溃与 `bio_blast`/`bio_variant(query)` 8 KB 截断；修复 FASTA 登记 `"UNK"` 跳过 Tier-2 升级、沙门氏菌血清型污染 `steps.dec.shigella_serotype`、ADR-04 `BioSamtoolsInput`/`BioSeqOpsInput` 模型字段漂移、`generate_report.py` HTML 未转义及 v1.10.72 毒力/耐药/质粒面板 schema 漂移；移除 `core/` 对 `tools/`/`store/` 的逆向导入；统一 SQLite `timeout=30`/`busy_timeout=30000`、`StrainGenotypeIndex` 读前比对避免无条件写锁、`baseline.publish`/`runs.finalize_run`/`samples.tsv`/`results_layout`/`runner.deploy` 原子写与 `closing()` 泄漏修复；补齐子进程超时/进程组清理、损坏 `summary.json` 容错、`_find_orfs`/`_seq_kmer_count` 修正、SQL `IN (...)` 分批与 TOML 解析告警。
+- **Tasks / Research / Application / Interfaces / Agent 修复**：`sample_sheets.py` 对 `Role.USER` 强制路径目录/后缀与跨用户文件占用校验；MCP 科研工具补路径隔离、DAG 查询补 `_owns_task`、`_default_profile()` 复核 `debug_allow_cloud_d4()`；`/api/v1/specimens/assign` 收口经 `TaskType.RECORD`；修复 DAG Checkpoint `PAUSED` 落终态与事件通知、`analyze`/`mine` DBOS `@DBOS.step()` 确定性、`PlanService.confirm()` 并发防重提与 CAS 守卫、`dag_engine` 并行波次失败竞态；统一 `gateway`/`planner` 文本分级并在 `LlmGateway.structured()` 增加发送前复核；`draft_file` 补路径隔离与 SHA-256 校验、内联 SVG 补 `sandbox` CSP、`TASK_STATE` 携带 `task_type`、停机回收后台线程与 `TaskNotifier._last` 上限。
+- 测试 +75 后端 pytest（`test_agui_p0_p2_fixes.py` 25、`test_core_store_tools_workflow_p0_p2.py` 32、`test_tasks_research_interfaces_p1_p2.py` 18）+ 11 前端 Node 单测（`frontend/tests/{agui,markdown}.test.ts`），基线 3603 → 3678；无数据库迁移、无破坏性接口变化；`ruff`/`mypy`/`lint-imports`/`vue-tsc` 与前端构建全绿。
+
+### Snakemake 物种鉴定多模式 + 可选 CheckM2/GTDB-Tk 验证（冻结修订 v1.10.104）
+
+- `AnalyzeParams`/计划/CLI/Web API 新增 `species_mode`（`marker/ani/mash/sourmash/gtdbtk/all`）、
+  `species_escalation`、`species_mode_max`、`taxonomy_validation`（省略时继承部署 `config.yaml`）；
+  CLI `task submit` 增加 `--species-mode`、`--species-escalation/--no-species-escalation`、
+  `--species-mode-max`、`--taxonomy-validation/--no-taxonomy-validation`，`run_analysis.py` 同步；
+  Web `POST /api/v1/tasks` 仅对 `analyze` 接受这些字段（其他任务 400），提交抽屉新增「鉴定与验证」
+  两列原生下拉（首项「部署默认」，未改动不发送），静态控制台重建。
+- `species_identify` 经 `gside_species.py` 原样转发规范模式、`--threads`（`species_threads`，
+  受顶层 `threads` 与引擎主机预算裁剪）及每档 3600 s 超时；模式或升级阶梯可达 `gtdbtk`/`all`
+  时仍强制 `--gtdbtk-ncbi-metadata`（`species.smk` 与适配器双重校验，缺文件快速失败）。
+- 新增 `rules/taxonomy.smk` 与 `scripts/run_taxonomy_validation.py`（澄清 v1.4.10：不重写算法，
+  仅薄适配）：显式请求时在独立 `taxonomy` 环境调用 `gside validate`（CheckM2 完整度/污染 +
+  GTDB-Tk 分类），写 `{sample}/taxonomy/validation.json` 并嵌入最终
+  `summary.steps.taxonomy_validation`（prelim 不等待）；非零退出/缺库/缺工具让规则失败并删除
+  半成品输出；helper 同步 `CHECKM2_DB`/`CHECKM2DB`、`GTDBTK_DATA_PATH`/`GTDBDB` 别名并优先使用
+  taxonomy 环境 `gside`；`taxonomy_env.py` 探测独立环境（`BACMAP_TAXONOMY_BIN` 可覆盖）。
+- config/校验新增 `species_threads`、`taxonomy_threads`、`taxonomy_validation`、
+  `resources.checkm2_mb`（8192）、`resources.gtdbtk_mb`（65536）；`taxonomy_validate` 线程取
+  `taxonomy_threads`，顺序执行的内存声明取 `max(checkm2_mb, gtdbtk_mb)`（主机预算裁剪后）。
+  预检对验证/gtdbtk 模式检查 CheckM2/GTDB-Tk 数据库、NCBI metadata 文件与 taxonomy 环境工具，
+  逐项报告缺失；`preflight_databases.py`/引擎预检传递任务级选项。
+- 资源方案仍在任务启动时按实时 CPU 负载与可用内存计算；运行中动态调整线程/内存不受支持
+  （Snakemake 资源声明是调度估计而非 cgroup 硬限制，`gside validate` 无运行中调参接口），文档
+  明确需重新提交任务或启动前改部署配置。
+- 测试 +27（`test_taxonomy_workflow.py` 参数/配置、阶梯判定、gside 模式/线程/超时、环境别名/
+  排序、验证 helper 成功与失败清理、预检缺库/缺 metadata/工具、DAG 默认不出现与显式进入、
+  CLI/Web payload/引擎转发与抽屉契约；`test_scripts_and_pipeline_fixes.py` `run_analysis.py`
+  选项转发；`test_web_api.py` POST 选项透传/非法模式/非 analyze 拒绝；`test_collect_summary.py`
+  验证结果嵌入），基线 3576 → 3603；双语文档、DESIGN.md、frontend/README.md 与冻结修订/证据
+  镜像同步；无数据库迁移、无破坏性接口变化；lint/typecheck/contracts/docs-build 与前端构建全绿。
+
+### pixi `taxonomy` 环境（CheckM2 + GTDB-Tk）
+
+- `pixi.toml` 新增独立 `taxonomy` 环境（`no-default-feature = true`）：`python 3.12.*`、
+  `checkm2 1.1.*`、`gtdbtk 2.9.*`，并安装 `gside ==0.2.6` / `gseek ==0.10.8`，使
+  `pixi run -e taxonomy gside validate <contigs.fasta> -o <dir> --threads N` 可直接运行。
+  不并入 default，避免 CheckM2 的 TensorFlow 依赖栈与 default 的 SPAdes/setuptools
+  （distutils 兼容层）求解冲突；`pixi.lock` 新增该环境锁定，现有 default/dev/web/recomb
+  包引用保持不变。
+- 安装/配置文档同步 `pixi install -e taxonomy`、`GSIDE_PIXI_BIN`、`CHECKM2_DB`/`CHECKM2DB`
+  与 `GTDBTK_DATA_PATH`/`GTDBDB` 说明；`docs/install.sh --all-envs` 帮助文本更新。新增
+  `tests/unit/test_pixi_environments.py` 3 项契约（独立环境、锁文件包隔离、文档命令）；
+  无数据库/API 变更，测试基线 3571 → 3574。
+- `docs/install.sh`（1.4.0）交互流程新增是否安装 CheckM2 + GTDB-Tk 的询问（默认否；
+  非交互默认跳过）；选择后在 `taxonomy` 独立环境执行 `pixi install ... -e taxonomy`，
+  完成后打印 CheckM2 数据库下载、GTDB-Tk 参考数据官方获取地址、`CHECKM2_DB`/`CHECKM2DB`/
+  `GTDBTK_DATA_PATH` 导出和 `gside validate` 命令提示。新增 `--with-taxonomy` /
+  `--no-taxonomy`（`--all-envs` 自动包含该环境），并同步安装文档/README。新增 2 项安装器
+  测试（非交互 dry-run 提示与 PTY 交互选择 y），测试基线 3574 → 3576。
+
+### gside 旧版 CLI 移除与 bacmap 调用同步
+
+- gside 移除旧命令/别名：`gside species`（改用 `gside scan`）、隐藏的 `gside db status`
+  （改用 `gside db list`）、`db setup -t/--tier`（改用 `-d/--db`），以及旧模式与层前缀
+  `panel`/`mash_refseq`。
+- bacmap 调用方同步到最新 CLI：样本登记改调 `gside scan --mode ...`；`gside_species.py`
+  直接使用规范模式 `marker/ani/mash/sourmash/gtdbtk/all`（配置/命令行校验拒绝旧别名）；
+  `gtdbtk`/`all` 档强制要求 `--gtdbtk-ncbi-metadata`（`species.smk` 解析期与脚本均校验，
+  缺 metadata 快速失败，不再静默回退 GTDB 标签）；Web 数据库安装改为
+  `gside db setup -d <layer> -f json`；配置示例、注释、当前文档同步。
+  无数据库/API 迁移；测试基线 3556 → 3571（+15：规范模式/旧别名拒绝、调用同步与 metadata 必填）。
+
+### 特征库页与 `bacmap baseline`（冻结修订 v1.10.102）
+
+- 新增 **特征库**页 `/console/baselines`（「证据链」分组，管理员/分析员/研究员）：KPI（当前版本、
+  已发布版本数、当前纳入菌株、待签批候选）、构建中/待签批的 curate 任务（带「去签批」链接）、发布
+  历史表（版本、发布时间、发布人、纳入/排除、范围、父版本、来源任务）与版本详情（`?version=N`：复用
+  `CurateCandidatePanel` 的候选清单 + 病原×年份×地区×来源聚合快照）。此前发布记录除了测试之外
+  在 Web/CLI 都无处可见。
+- 新增只读端点 `GET /api/v1/baselines`（新→旧摘要 + `latest`）与 `GET /api/v1/baselines/{version}`
+  （摘要 + 同一 `candidate_view` + 聚合统计），门控 `DATA_READ_ALL`；两者与 CLI 输出都**不包含审批
+  `signature`**（签名是凭证）。`candidate_view` 迁入 `interfaces/views.py`（Web/CLI 共享的只读视图）；
+  `store/baseline.py` 新增 `release_summary()` / `get_release_view()` 并让 `list_releases()` 返回
+  scope/stats/父版本/来源任务。
+- 新增 CLI `bacmap baseline list|ls [--json]` 与 `bacmap baseline show <version> [--json]`（只读，
+  不启动引擎）。
+- 提交抽屉提升为全局组件：`AppShell.vue` 经 `composables/useTaskDrawer.ts` 挂载一次，任务页行为不变
+  （创建后跳详情），特征库页「构建新版本」在**当前页**打开并预填 curate（`?new=<pathogen>` 可深链接）；
+  `TaskDrawer` 新增 `initial` / `initialSeq` props，`SpeciesCombobox` 暴露 `focus()`。
+- 同步 `DESIGN.md` §6.10、`frontend/README.md`、双语 README / interfaces / api / cli 文档与冻结修订
+  v1.10.102 及证据镜像；静态控制台重建。无数据库迁移；测试 +10（列表/详情/404/空库、角色门、CLI
+  JSON 与表格输出、无子命令打印帮助、特征库页/全局抽屉源码契约），基线 3546 → 3556。
+
+### curate 提交前预览与面板内补元数据（冻结修订 v1.10.101）
+
+- 新增只读预览端点 `POST /api/v1/curate/preview`：直接运行 `baseline.build_candidate` + 特征库
+  发布门（不建任务、不写候选库），角色门与提交 `curate` 一致（`task.submit` + CSRF，Role.USER
+  403），`scope` 经 `CurateParams` 校验；为 `metadata_ok` 的排除项附带 `missing`（缺哪些必填字段）。
+  新增 `GET /api/v1/tasks/{id}/baseline-candidate` 返回已持久化候选；两处共用
+  `interfaces/web/curate.py::candidate_view`，测试断言同一 scope 下两端点视图逐字段一致。
+- 提交抽屉的 `curate` 改为「范围 → 预览 → 提交」：新增手绘 ARIA 1.2 可搜索下拉
+  `SpeciesCombobox.vue`（选项来自 `/api/v1/species`，剔除 `Unknown`，附样本/实体数；无组件库依赖）
+  写 `scope.pathogen`，高级 JSON 折叠保留并与下拉双向同步；新增 `CurateCandidatePanel.vue`
+  （漏斗 KPI / 发布门徽章 / 纳入·排除·代表运行三页签 / 原因筛选），交互模式下可在排除行内补录
+  缺失的分离日期 / 省份（或城市）/ 样本来源（走既有 `/wetlab/isolates/{id}/metadata` 的 record
+  任务，`replace=false` 合并），保存成功自动重新预览；代表运行有多个候选时行内切换（写回
+  `representative_dataset`）。`empty_candidate` 时「提交 curate」禁用；预览步骤抽屉加宽到
+  `min(760px, 100vw)`。任务详情页在左侧主栏（审批签名卡片之前）显示同一份冻结候选。
+- 修复提交抽屉对 `curate` 也附带 `panel_databases` 的问题（`CurateParams` 是 `extra=forbid`，服务端拒绝
+  “invalid curate params: panel_databases”）；筛查数据库选择现在只随 `analyze` 任务提交。
+- `CurateScope` 补齐 `representative_dataset: dict[str, str]`（非空键值校验）：该字段早已由
+  `build_candidate` 实现并写入文档，但类型化模型缺失，此前经 CLI（`submission.validate_task_params`）
+  与计划路径提交会被 `extra_forbidden` 拒绝。
+- `scope.pathogen` 匹配改为大小写与下划线/空格不敏感的子串（下拉写空格形，结果里是 gside 下划线
+  标签），并接受只写到属的旧 verdict（`Salmonella` 被 `Salmonella enterica` 命中；不同种仍互不匹配）。
+- `_map_workflow_outcome` 兼容单数 `gate`：curate 待审批任务的 `message` 不再落成 `{}`，
+  `bacmap task show` 与 Web 详情页都能看到发布门结论。
+- `baseline.metadata_db_path()` 抽出候选构建的元数据库路径解析；预览只在库已存在时读取提示，
+  不为只读请求建库。
+- 同步 `DESIGN.md` §6.10、`frontend/README.md`、双语 README / interfaces / tasks / api 文档与冻结修订
+  v1.10.101 及证据镜像；静态控制台重建。无数据库迁移；测试 +19（预览与持久化视图一致、范围过滤、
+  提示、非法 scope、404、CSRF、角色门、`CurateScope.representative_dataset`、门回退、`pathogen_matches`、
+  抽屉/面板/下拉源码契约），基线 3527 → 3546。
 
 ### 任务提交抽屉仅显示已安装筛查数据库（冻结修订 v1.10.100）
 

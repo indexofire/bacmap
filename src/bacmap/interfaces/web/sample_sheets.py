@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import uuid
@@ -29,15 +30,49 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 
 from bacmap.interfaces.web.auth import require_csrf
-from bacmap.interfaces.web.rbac import Permission, actor, require_permission
+from bacmap.interfaces.web.rbac import (
+    Permission,
+    actor,
+    has_permission,
+    require_permission,
+)
 from bacmap.store.users import Role
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
-from bacmap.workflow.samples_registry import normalise_sample_sheet_row
+from bacmap.workflow.samples_registry import list_libraries, normalise_sample_sheet_row
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 1000
 TEMPLATE_FILENAME = "bacmap_samples_template.xlsx"
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_PATH_FIELDS = ("R1", "R2", "longread", "assembly")
+_READ_SUFFIXES = (".fastq.gz", ".fq.gz", ".fastq.bz2", ".fq.bz2", ".fastq", ".fq")
+_ASSEMBLY_SUFFIXES = (".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa")
+_PROTECTED_DIRS = frozenset(
+    {
+        "data",
+        "config",
+        "imports",
+        "uploads",
+        "research",
+        "results",
+        "runs",
+        "workspaces",
+        "workflows",
+    }
+)
+_PROTECTED_FILES = frozenset(
+    {
+        "personal.json",
+        "config.toml",
+        "config.local.yaml",
+        "runs.sqlite",
+        "tasks.sqlite",
+        "gom.sqlite",
+        "dbos.sqlite",
+        "baseline.sqlite",
+    }
+)
+_PROTECTED_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})
 _COLUMNS = (
     "sample",
     "species",
@@ -127,6 +162,108 @@ def _row_record(values: list[Any], mapping: dict[str, int]) -> dict[str, str]:
             else ""
         )
     return record
+
+
+def _has_allowed_sequence_suffix(field: str, name: str) -> bool:
+    lower = name.lower()
+    allowed = _ASSEMBLY_SUFFIXES if field == "assembly" else _READ_SUFFIXES
+    return any(lower.endswith(ext) for ext in allowed)
+
+
+def _validate_confined_path(root: Path, raw_path: Path, target: Path, field: str) -> None:
+    if target != root and root not in target.parents:
+        raise ValueError(f"{field} 路径超出允许目录范围")
+    if raw_path.is_symlink():
+        raise ValueError(f"{field} 路径不允许使用符号链接")
+    try:
+        lexical = Path(os.path.abspath(raw_path)).relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{field} 路径超出允许目录范围") from exc
+    probe = root
+    for part in lexical.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(f"{field} 路径不允许穿越符号链接")
+    relative = target.relative_to(root) if target != root else Path(".")
+    if relative.parts and relative.parts[0] in _PROTECTED_DIRS:
+        raise ValueError(f"{field} 路径位于受保护的 bacmap 目录内")
+
+
+def _validate_row_paths(
+    home: Path, cells: dict[str, str], *, restrict_paths: bool
+) -> None:
+    """在触盘判存在前校验文件后缀、敏感目录/文件及普通用户的根目录隔离。
+
+    ``restrict_paths=True``（无 ``DATA_READ_ALL`` 权限的 ``Role.USER``）：
+    必须在 ``is_file()`` 之前拦截越界路径与符号链接，避免借错误消息探测宿主机
+    任意路径是否存在（existence oracle）或读取受保护文件。
+    """
+    root = home.resolve()
+    for field in _PATH_FIELDS:
+        raw = (cells.get(field) or "").strip()
+        if not raw:
+            continue
+        if len(raw) > 4096:
+            raise ValueError(f"{field} 路径过长（上限 4096 字符）")
+        raw_path = Path(raw).expanduser()
+        if not raw_path.is_absolute():
+            raw_path = root / raw_path
+        if not _has_allowed_sequence_suffix(field, raw_path.name):
+            raise ValueError(f"{field} 文件格式不支持（需 FASTQ/FASTA 序列文件）")
+        try:
+            target = raw_path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"{field} 路径无效") from exc
+        if target.name in _PROTECTED_FILES or target.suffix.lower() in _PROTECTED_SUFFIXES:
+            raise ValueError(f"{field} 不能引用受保护的系统文件")
+        if not _has_allowed_sequence_suffix(field, target.name):
+            raise ValueError(f"{field} 文件格式不支持（需 FASTQ/FASTA 序列文件）")
+        if restrict_paths:
+            _validate_confined_path(root, raw_path, target, field)
+
+
+def denied_owned_paths(
+    home: Path, rows: list[dict[str, str]], username: str
+) -> list[str]:
+    """Role.USER 上传校验：禁止引用已登记在他人/无主样本上的测序文件路径。"""
+    from bacmap.store.wetlab_targets import target_owner
+
+    registered: dict[str, set[str]] = {}
+    root = home.resolve()
+    for lib in list_libraries(home):
+        lib_id = (lib.get("sample") or "").strip()
+        if not lib_id:
+            continue
+        for field in _PATH_FIELDS:
+            raw = (lib.get(field) or "").strip()
+            if not raw:
+                continue
+            p = Path(raw).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            try:
+                key = str(p.resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            registered.setdefault(key, set()).add(lib_id)
+    if not registered:
+        return []
+
+    denied: set[str] = set()
+    for row in rows:
+        for field in _PATH_FIELDS:
+            raw = (row.get(field) or "").strip()
+            if not raw:
+                continue
+            try:
+                key = str(Path(raw).resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            for existing_lib in registered.get(key, ()):
+                if target_owner(home, "library", existing_lib) != username:
+                    denied.add(f"{field}:{Path(key).name}")
+                    break
+    return sorted(denied)
 
 
 def denied_owned_targets(
@@ -297,7 +434,9 @@ def _column_mapping(header_values: list[Any]) -> dict[str, int]:
     return mapping
 
 
-def parse_sample_sheet_bytes(data: bytes, home: Path) -> list[dict[str, str]]:
+def parse_sample_sheet_bytes(
+    data: bytes, home: Path, *, restrict_paths: bool = False
+) -> list[dict[str, str]]:
     """解析并校验 XLSX 登记表 → 规范化行；任何字段错误抛 ValueError（带行号）。"""
     from openpyxl import load_workbook
 
@@ -326,6 +465,7 @@ def parse_sample_sheet_bytes(data: bytes, home: Path) -> list[dict[str, str]]:
             try:
                 if sid in seen:
                     raise ValueError(f"sample ID 重复：{sid!r}")
+                _validate_row_paths(home, cells, restrict_paths=restrict_paths)
                 parsed = normalise_sample_sheet_row(home, cells)
                 seen.add(parsed["sample"])
                 out.append(parsed)
@@ -425,6 +565,13 @@ def _create_sample_sheet_task(
             raise HTTPException(
                 403, "targets are not assigned to you: " + ", ".join(denied[:10])
             )
+        denied_paths = denied_owned_paths(home, rows, principal.username)
+        if denied_paths:
+            raise HTTPException(
+                403,
+                "input file paths belong to data not assigned to you: "
+                + ", ".join(denied_paths[:10]),
+            )
     if owner:
         params["owner_user_id"] = owner
     root = save_sample_sheet_upload(
@@ -472,8 +619,11 @@ def build_sample_sheet_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
         principal = require_permission(request, Permission.TASK_SUBMIT)
         filename, data = _read_upload(file)
         home = Path(engine.home)
+        restrict_paths = principal is not None and not has_permission(
+            principal, Permission.DATA_READ_ALL
+        )
         try:
-            rows = parse_sample_sheet_bytes(data, home)
+            rows = parse_sample_sheet_bytes(data, home, restrict_paths=restrict_paths)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         # FastAPI 把空表单字段规范为 None，无法与"未提供"区分；显式标志

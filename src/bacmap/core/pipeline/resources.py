@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
-from collections.abc import Mapping
+import shutil
+import subprocess
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,8 +29,12 @@ import yaml
 
 from bacmap.core.analysis.database_panels import PANEL_DATABASES
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
-from bacmap.core.tool_selection import ToolSelection, load_selection
-from bacmap.core.tool_selection_validate import GmlstScheme, scheme_matches_species
+from bacmap.core.tool_selection import SelectionError, ToolSelection, load_selection
+from bacmap.core.tool_selection_validate import (
+    GmlstScheme,
+    parse_gmlst_schemes,
+    scheme_matches_species,
+)
 
 _TRUTHY_OFF = {"0", "false", "no", "off"}
 
@@ -328,19 +335,38 @@ def _status(
     )
 
 
-def _gmlst_catalog_snapshot() -> dict[str, GmlstScheme]:
+def _gmlst_catalog_snapshot(
+    *, gmlst: str | None = None, timeout: int = 120
+) -> dict[str, GmlstScheme]:
     """实时 gmlst 目录（name → scheme）；gmlst 不可用时返回 ``{}``。
 
-    延迟导入：``bacmap.tools.tool_catalog`` 依赖 core，模块级导入会成环。
-    只读本地 catalog 文件（``gmlst scheme list``），无网络、无下载。
+    直接在 core 层调用本地 ``gmlst scheme list -f json`` 并由
+    ``core.tool_selection_validate.parse_gmlst_schemes`` 解析，遵守 ADR-02
+    （core 不向上导入 tools）；无网络、无下载。
     """
-    try:
-        from bacmap.tools.tool_catalog import fetch_gmlst_schemes
-    except Exception:  # pragma: no cover - 依赖缺失时静默降级
+    executable = gmlst or shutil.which("gmlst")
+    if not executable:
         return {}
     try:
-        return fetch_gmlst_schemes()
-    except Exception:  # pragma: no cover - subprocess/解析失败不应打断预检
+        proc = subprocess.run(
+            [executable, "scheme", "list", "-f", "json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    try:
+        return parse_gmlst_schemes(payload)
+    except SelectionError:
         return {}
 
 
@@ -385,6 +411,11 @@ def preflight_resources(  # noqa: C901
     selection: ToolSelection | None = None,
     stages: set[str] | None = None,
     gmlst_catalog: Mapping[str, GmlstScheme] | None = None,
+    gmlst_catalog_loader: Callable[[], Mapping[str, GmlstScheme]] | None = None,
+    taxonomy_validation: bool | None = None,
+    species_mode: str = "",
+    species_escalation: bool | None = None,
+    species_mode_max: str = "",
 ) -> PreflightReport:
     """检查本次 analyze 所需的本地资源；只读、无网络、无副作用。
 
@@ -395,6 +426,14 @@ def preflight_resources(  # noqa: C901
     home = Path(home)
     env = dict(os.environ) if env is None else dict(env)
     config = workflow_config(home) if config is None else dict(config or {})
+    if taxonomy_validation is None:
+        taxonomy_validation = bool(config.get("taxonomy_validation", False))
+    if not species_mode:
+        species_mode = str(config.get("species_mode") or "marker")
+    if species_escalation is None:
+        species_escalation = bool(config.get("species_escalation", False))
+    if not species_mode_max:
+        species_mode_max = str(config.get("species_mode_max") or "all")
     registry = registry or load_registry()
     selection = selection or load_selection(home=home)
     samples_tsv = _samples_tsv_path(home)
@@ -436,6 +475,111 @@ def preflight_resources(  # noqa: C901
 
     def wants(stage: str) -> bool:
         return stages is None or stage in stages
+
+    # ---- 可选组装质量/分类验证（CheckM2 + GTDB-Tk）与 gtdbtk 物种档 ----
+    from bacmap.core.analysis.species_modes import ladder_involves_gtdbtk
+    from bacmap.core.analysis.taxonomy_env import taxonomy_env, taxonomy_env_bin
+
+    needs_validation = bool(taxonomy_validation)
+    ladder_gtdbtk = ladder_involves_gtdbtk(
+        species_mode, bool(species_escalation), species_mode_max
+    )
+    needs_gtdbtk = needs_validation or ladder_gtdbtk
+    if needs_validation or needs_gtdbtk:
+        env_tax = taxonomy_env(env)
+        all_tax_samples = tuple(sorted(rows))
+        if needs_validation:
+            checkm2_raw = str(
+                env.get("CHECKM2DB") or env.get("CHECKM2_DB") or ""
+            ).strip()
+            checkm2_dir = _resolve_path(checkm2_raw, home) if checkm2_raw else Path("-")
+            checked.append(_status(
+                name="checkm2_db",
+                kind="taxonomy_db",
+                path=checkm2_dir,
+                required_by=all_tax_samples,
+                install=(
+                    "pixi run -e taxonomy checkm2 database --download --path <dir>; "
+                    "export CHECKM2DB=<dir> CHECKM2_DB=<dir>"
+                ),
+                present=bool(checkm2_raw and checkm2_dir.is_dir()),
+                detail="expects a CheckM2 database directory",
+            ))
+        gtdb_raw = str(
+            env.get("GTDBTK_DATA_PATH") or env.get("GTDBDB") or env.get("GTDB_DB") or ""
+        ).strip()
+        gtdb_dir = _resolve_path(gtdb_raw, home) if gtdb_raw else Path("-")
+        checked.append(_status(
+            name="gtdbtk_data",
+            kind="taxonomy_db",
+            path=gtdb_dir,
+            required_by=all_tax_samples,
+            install=(
+                "download GTDB-Tk reference data; export GTDBTK_DATA_PATH=<dir> "
+                "(gside validate reads GTDBTK_DATA_PATH/GTDBDB)"
+            ),
+            present=bool(gtdb_raw and gtdb_dir.is_dir()),
+            detail="expects the extracted GTDB-Tk reference data directory",
+        ))
+        if ladder_gtdbtk:
+            configured = str(
+                env.get("BACMAP_GTDBTK_NCBI_METADATA")
+                or config.get("species_ncbi_metadata")
+                or ""
+            ).strip()
+            project_root_raw = str(config.get("project_root") or "").strip()
+            project_root = (
+                _resolve_path(project_root_raw, home) if project_root_raw else home
+            )
+            refs_raw = str(env.get("BACMAP_REFS_DIR") or "").strip()
+            refs = _resolve_path(refs_raw, home) if refs_raw else project_root / "refs"
+            candidates: list[Path] = []
+            if configured:
+                configured_path = Path(configured).expanduser()
+                if not configured_path.is_absolute():
+                    configured_path = project_root / configured_path
+                candidates.append(configured_path)
+            candidates.extend([
+                refs / "gside" / "bac120_metadata.tsv.gz",
+                project_root / "bac120_metadata.tsv.gz",
+            ])
+            metadata_path = next((p for p in candidates if p.is_file()), candidates[0])
+            checked.append(_status(
+                name="species_ncbi_metadata",
+                kind="taxonomy_metadata",
+                path=metadata_path,
+                required_by=all_tax_samples,
+                install=(
+                    "place bac120_metadata.tsv.gz at refs/gside/ or set "
+                    "BACMAP_GTDBTK_NCBI_METADATA"
+                ),
+                present=metadata_path.is_file(),
+                detail="GTDB→NCBI metadata required by gtdbtk/all species modes",
+            ))
+        tool_names = ("gside", "checkm2", "gtdbtk") if needs_validation else ("gside", "gtdbtk")
+        path_env = env_tax.get("PATH", "")
+        tax_bin = taxonomy_env_bin(env_tax)
+        for tool in tool_names:
+            found = shutil.which(tool, path=path_env)
+            matched_tax_bin = False
+            if found and tax_bin is not None:
+                try:
+                    matched_tax_bin = Path(found).resolve().parent == tax_bin.resolve()
+                except OSError:
+                    matched_tax_bin = False
+            checked.append(_status(
+                name=f"taxonomy_tool:{tool}",
+                kind="taxonomy_tool",
+                path=Path(found) if found else Path("-"),
+                required_by=all_tax_samples,
+                install="pixi install -e taxonomy",
+                present=found is not None,
+                detail=(
+                    "from the isolated taxonomy environment"
+                    if found and matched_tax_bin
+                    else "on PATH or in the taxonomy environment"
+                ),
+            ))
 
     # ---- 注释（可选阶段） ------------------------------------------------
     if wants("annotation") and _annotation_enabled(annotation, config, env):
@@ -521,7 +665,8 @@ def preflight_resources(  # noqa: C901
         """记录"catalog 有、但本物种没声明"的分型方案（每 scheme 只记一次）。"""
         nonlocal catalog
         if catalog is None:
-            catalog = _gmlst_catalog_snapshot()
+            loader = gmlst_catalog_loader or _gmlst_catalog_snapshot
+            catalog = loader()
         for entry in _typing_scheme_candidates(catalog, labels):
             item = pending.get(entry.name)
             if item is None:

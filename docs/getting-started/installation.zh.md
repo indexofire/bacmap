@@ -80,6 +80,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --typing-mode M       mlst | cgmlst | both | none（默认 both）
 --with-db             旧别名，等同 --db-profile full
 --skip-db             等同 --db-profile skip
+--with-taxonomy | --no-taxonomy  安装/跳过 CheckM2 + GTDB-Tk（taxonomy 环境；--yes 默认跳过）
 --with-systemd | --no-systemd | --no-start
 --dry-run             只打印计划，不做任何改动
 --uninstall           停止控制台并移除命令入口/服务（数据保留）
@@ -164,6 +165,13 @@ pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
   连续分析多株时 `usemem: true` 让 diamond 库常驻内存（需 ~10 GB 空闲内存）。
 - **独立的 `recomb` 环境**，内含 Gubbins，用于可选的重组检测。因为其与
   IQ-TREE 版本锁定与主管线冲突；请用 `pixi run -e recomb …` 运行。
+- **独立的 `taxonomy` 环境**，内含 **CheckM2** 与 **GTDB-Tk**，用于可选的组装质量/分类验证
+  （`gside validate`）。该环境不继承 `default`，因此 CheckM2 的 TensorFlow 依赖栈不会进入主环境
+  的 SPAdes/setuptools 求解。安装：`pixi install -e taxonomy`（或 `pixi install --all`）；运行：
+  `pixi run -e taxonomy gside validate <contigs.fasta> -o <out_dir> --threads N`。交互安装会询问
+  是否安装（默认否）；选择“是”后安装 `taxonomy` 环境并打印数据库下载提示。非交互运行默认跳过，
+  除非传入 `--with-taxonomy`（或 `--all-envs`）。若要在默认环境调用 `gside` 做验证，可设置
+  `GSIDE_PIXI_BIN=$PWD/.pixi/envs/taxonomy/bin`。
 - **trycycler 不随默认环境安装**：其 conda 包要求 Python <3.11，而 bacmap 运行在
   3.12；高级 `platform=trycycler` 路径需另行提供 `trycycler` 可执行文件。
 
@@ -171,7 +179,7 @@ pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 
 ```bash
 pixi install -e dev
-pixi run -e dev test        # pytest（当前基线：2061 passed）
+pixi run -e dev test        # pytest（当前基线：3603 passed）
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
 pixi run -e dev contracts   # import-linter 依赖契约
@@ -322,17 +330,23 @@ pixi run python scripts/fetch_reference_genomes.py --only salmonella,vpara
 accession 清单在 `src/bacmap/workflow/config/reference_accessions.yaml`；已存在的文件默认跳过，
 `--force` 重取；失败默认不中断，`--strict` 时非零退出。
 
-大型可选数据库（CheckM2、GTDB-Tk）通过环境变量定位：
+大型可选数据库（CheckM2、GTDB-Tk）通过环境变量定位。工具本体位于独立的 `taxonomy` 环境
+（先执行 `pixi install -e taxonomy`）：
 
 ```bash
-export CHECKM2_DB=/srv/db/checkm2
+export CHECKM2_DB=/srv/db/checkm2   # bacmap 约定
+export CHECKM2DB=/srv/db/checkm2    # gside validate 读取该变量名
 export GTDBTK_DATA_PATH=/srv/db/gtdbtk
+
+pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
+# 输出 validation/validation.json（CheckM2 完整度/污染 + GTDB-Tk 分类）
 ```
 
 GTDB-Tk 物种结果可同时给出 NCBI 名称。把 GTDB metadata 表放在
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或用
-`BACMAP_GTDBTK_NCBI_METADATA` 覆盖）；工作流会自动传入
-`--gtdbtk-ncbi-metadata`，并把 `ncbi_species` 作为物种结果。没有该文件时
+`BACMAP_GTDBTK_NCBI_METADATA` 覆盖）；当 `species_mode` 或升级阶梯会调用
+`gtdbtk`/`all` 时，工作流要求该文件存在，自动传入 `--gtdbtk-ncbi-metadata`，
+并把 `ncbi_species` 作为物种结果；缺少文件时这些模式会快速失败，而不是静默
 回退到 GTDB 标签。
 
 在 `$BACMAP_HOME/refs/manifest.json` 中登记外部工具数据库，这样每条运行记录都能写明所用

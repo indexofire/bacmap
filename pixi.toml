@@ -112,6 +112,18 @@ web-install = { cmd = "npm --prefix frontend ci --no-audit --no-fund" }
 web-build = { cmd = "npm --prefix frontend run build" }
 web-dev = { cmd = "npm --prefix frontend run dev" }
 
+# 组装质量/分类验证（gside validate：CheckM2 + GTDB-Tk）独立环境：
+# CheckM2 的 TensorFlow 栈与 default 的 SPAdes/setuptools 约束冲突，故不继承 default、
+# 独立求解；gside 一并安装，直接在 PATH 中解析 checkm2/gtdbtk 二进制。
+[feature.taxonomy.dependencies]
+python = "3.12.*"
+checkm2 = "1.1.*"
+gtdbtk = "2.9.*"
+
+[feature.taxonomy.pypi-dependencies]
+gside = "==0.2.6"
+gseek = "==0.10.8"
+
 # 重组检测（ADR-20：外部工具；不进默认环境，按需 `pixi run -e recomb ...`）。
 # 缺失时重组步骤写 status=skipped（不静默、不改判定）。
 [feature.recomb.dependencies]
@@ -123,3 +135,5 @@ dev = ["dev"]
 web = { features = ["web"], no-default-feature = true }
 # 独立求解（不继承默认依赖）：gubbins 需 iqtree 2.0.3.*，与默认 iqtree 3.1.2.* 冲突。
 recomb = { features = ["recomb"], no-default-feature = true }
+# 独立求解（不继承默认依赖）：CheckM2/TensorFlow 与默认 SPAdes/setuptools 冲突。
+taxonomy = { features = ["taxonomy"], no-default-feature = true }

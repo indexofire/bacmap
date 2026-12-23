@@ -14,14 +14,13 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from bacmap.core.analysis.species_modes import SPECIES_MODES
+
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _GENOME_SIZE_RE = re.compile(r"^\d+(?:\.\d+)?[kKmMgG]?$")
-_SPECIES_MODES = {
-    "simple", "marker", "panel", "ani", "skani_gtdb", "mash",
-    "mash_refseq", "sourmash", "gtdbtk", "all", "standard",
-}
+_SPECIES_MODES = set(SPECIES_MODES)
 _SENSMODES = {
     "fast", "mid-sensitive", "sensitive", "very-sensitive",
     "default", "auto",
@@ -283,6 +282,12 @@ def validate_workflow_config(config: Mapping[str, Any]) -> None:  # noqa: C901
         _str("species_db", cfg["species_db"])
     if "species_ncbi_metadata" in cfg:
         _str("species_ncbi_metadata", cfg["species_ncbi_metadata"])
+    if "species_threads" in cfg:
+        _int("species_threads", cfg["species_threads"], minimum=1)
+    if "taxonomy_threads" in cfg:
+        _int("taxonomy_threads", cfg["taxonomy_threads"], minimum=1)
+    if "taxonomy_validation" in cfg:
+        _bool("taxonomy_validation", cfg["taxonomy_validation"])
     if "kraken2_prefilter" in cfg:
         _bool("kraken2_prefilter", cfg["kraken2_prefilter"])
     if "tool_selection" in cfg:

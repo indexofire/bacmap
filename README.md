@@ -66,7 +66,10 @@ fallback and operations surface.
   dysenteriae/flexneri/boydii/sonnei; `SBY` avoids the `SBO` collision with S. bongori). Current
   gside `Salmonella_enterica`/`Shigella_flexneri` labels resolve to `SEN`/`SFL`. The task
   submission drawer follows the AI assistant square right-dock style with button-group controls
-  and hover-only hints.
+  and hover-only hints. `curate` in the drawer is a scope → preview → submit flow: a pathogen
+  combobox, a read-only candidate preview (`POST /api/v1/curate/preview`) with funnel KPIs, exclusion
+  reasons, inline metadata fixing and representative-run switching, and submission blocked while
+  nothing can be included; the task detail page shows the same frozen candidate in the main column, right before the approval-signature card. The **特征库** page (`/console/baselines`) lists released feature-library versions (KPIs, pending candidates, history, per-version candidate panel + aggregate snapshot) and starts a new build in place; `bacmap baseline list|show` is the CLI counterpart. Neither ever shows the approval signature.
 - **Personal mode or local accounts** — `BACMAP_WEB_AUTH=personal` uses a one-time access
   key (`bacmap personal init`) for a single-user full-feature workstation; `accounts` adds
   admin/researcher/analyst/user roles where a `user` only sees tasks, plans and data it submitted
@@ -102,6 +105,15 @@ bacmap start web -D      # daemon mode (pid/log in $BACMAP_HOME)
 bacmap stop               # stop the daemon
 bacmap restart            # restart with the last options
 ```
+
+Optional tools stay out of the default environment: `pixi run -e recomb ...` provides Gubbins,
+and `pixi install -e taxonomy` / `pixi run -e taxonomy gside validate ...` provides CheckM2 +
+GTDB-Tk validation in an isolated environment. The interactive installer asks whether to install
+it and prints database download commands when selected. Species identification can be requested per
+analyze task in any `marker`/`ani`/`mash`/`sourmash`/`gtdbtk`/`all` mode (with optional escalation),
+and `--taxonomy-validation` adds the CheckM2 + GTDB-Tk summary; omitted options follow the deployed
+workflow config. See [Installation](docs/getting-started/installation.md#5-reference-databases) and
+[Tasks & gates](docs/guide/tasks.md#species-identification-and-assembly-validation).
 
 The console accepts only loopback/bind-address `Host` headers (DNS-rebinding protection); add
 LAN or reverse-proxy names via `BACMAP_WEB_ALLOWED_HOSTS`.
@@ -147,7 +159,7 @@ Full bilingual site: <https://indexofire.github.io/bacmap/> (Chinese: `/zh/`).
 
 ```bash
 pixi install -e dev
-pixi run -e dev test        # pytest (current baseline: 3512 passed)
+pixi run -e dev test        # pytest (current baseline: 3603 passed)
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
 pixi run -e dev contracts   # import-linter (6 contracts)

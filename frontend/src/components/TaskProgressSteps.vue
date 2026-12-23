@@ -106,7 +106,7 @@ function formatLen(n: number): string {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ok, #3a9d62);
+  background: var(--st-ok-dot);
   align-self: center;
 }
 .step-label {

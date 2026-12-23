@@ -211,8 +211,14 @@ def parse_summary(path: Path) -> dict[str, Any]:
             if isinstance(name, str) and name.strip():
                 out["species"] = name.strip()
         serotype = steps.get("serotype")
-        if isinstance(serotype, dict) and isinstance(serotype.get("serotype"), str):
-            out["serotype"] = str(serotype["serotype"]).strip()
+        if isinstance(serotype, dict):
+            sero_val = (
+                serotype.get("value")
+                or serotype.get("serotype")
+                or serotype.get("sistr")
+            )
+            if isinstance(sero_val, str) and sero_val.strip() and sero_val.strip() != "N/A":
+                out["serotype"] = sero_val.strip()
         mlst = steps.get("mlst")
         if isinstance(mlst, dict):
             st = mlst.get("st") or mlst.get("ST")
@@ -220,9 +226,20 @@ def parse_summary(path: Path) -> dict[str, Any]:
                 out["st"] = str(st).strip()
         amr = steps.get("amr")
         if isinstance(amr, dict):
-            count = _num(amr.get("hit_count")) or _num(amr.get("hits"))
+            count = _num(amr.get("hit_count"))
+            if count is None:
+                count = _num(amr.get("hits"))
             if count is not None:
                 out["amr_count"] = int(count)
+            else:
+                from bacmap.core.utils import summary_amr_genes
+
+                genes = summary_amr_genes(amr)
+                if genes or any(
+                    k in amr
+                    for k in ("databases", "abricate_card", "amrfinderplus", "gspec_ncbi")
+                ):
+                    out["amr_count"] = len(genes)
     if isinstance(data.get("prelim"), bool):
         out["prelim"] = data["prelim"]
     return out

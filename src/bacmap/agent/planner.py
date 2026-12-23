@@ -18,13 +18,18 @@ LLM 不可用时抛 ``LlmUnavailableError``，由接口层给出可操作的配�
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from bacmap.agent.llm.gateway import LlmGateway, LlmUnavailableError
+from bacmap.agent.llm.gateway import (
+    LlmGateway,
+    LlmUnavailableError,
+)
+from bacmap.agent.llm.gateway import (
+    classify_text_data_class as _gateway_classify_text,
+)
 from bacmap.research.dag import DagValidationError, ResearchDag
 from bacmap.research.operators import catalog
 from bacmap.research.operators.spec import OperatorError
@@ -34,25 +39,6 @@ DEFAULT_PURPOSE = "planner"
 PLANNER_ROLE = "planner"
 PROMPT_VERSION = "planner/2"
 
-_SENSITIVE_TEXT_RE = re.compile(
-    r"(患者|病人|姓名|身份证|电话|手机号|联系方式|住址|家庭住址|住院号|门诊号|病历号|"
-    r"诊断|症状|发病|住院|医院|医生|采样人|送检人|送检单位|年龄|性别|"
-    r"\bpatient(?:[_\s-]?(?:id|name|age|gender|phone))?\b|"
-    r"\b(?:phone|address|diagnosis|symptoms?|onset|hospital|facility|"
-    r"receiver|submitting_lab|mrn|dob|email|patient_id|patient_name)\b)",
-    re.IGNORECASE,
-)
-_D4_LABEL_RE = re.compile(
-    r"\b(?:patient_id|patient_name|patient_age|patient_gender|patient_phone|"
-    r"symptoms|onset_date|diagnosis|outcome|hospital|facility|receiver|"
-    r"submitting_lab)\s*[:=]",
-    re.IGNORECASE,
-)
-_NUCLEOTIDE_SEQUENCE_RE = re.compile(
-    r"(?<![A-Za-z])[ACGTUN]{20,}(?![A-Za-z])", re.IGNORECASE
-)
-_PHONE_OR_ID_RE = re.compile(r"(?<!\d)(?:(?:1[3-9]\d{9})|(?:\d{17}[\dXx]))(?!\d)")
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _D4_KEYS = frozenset(
     {
         "patient_id",
@@ -142,19 +128,11 @@ class PlanProposal(BaseModel):
 
 
 def classify_text_data_class(text: str | None) -> int:
-    """Conservative outbound classification for free text (D2 baseline, D4 on PII/sequence)."""
+    """Conservative outbound classification for free text (D2 baseline, D3/D4 via gateway)."""
     value = text or ""
     if not value.strip():
         return 0
-    if (
-        _D4_LABEL_RE.search(value)
-        or _SENSITIVE_TEXT_RE.search(value)
-        or _NUCLEOTIDE_SEQUENCE_RE.search(value)
-        or _PHONE_OR_ID_RE.search(value)
-        or _EMAIL_RE.search(value)
-    ):
-        return 4
-    return 2
+    return max(2, int(_gateway_classify_text(value)))
 
 
 def _contains_sensitive_keys(value: Any) -> bool:

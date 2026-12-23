@@ -18,6 +18,7 @@ from ._common import (
     _detect_format,
     _ensure_biopython,
     _resolve_path,
+    _validate_input_file,
     logger,
     tool_handler,
 )
@@ -29,9 +30,10 @@ _BIOPYTHON_ERROR = (
 
 @tool_handler
 def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
-    path = _resolve_path(args.get("file", ""))
-    if not os.path.isfile(path):
-        return json.dumps({"error": f"File not found: {path}"})
+    resolved, err = _validate_input_file(str(args.get("file", "") or ""), not_found_label="File")
+    if resolved is None:
+        return json.dumps({"error": err})
+    path = str(resolved)
     fmt = args.get("format", "auto")
     fmt = _detect_format(path, fmt)
     bins = args.get("histogram_bins", 20)
@@ -328,16 +330,23 @@ def _seq_kmer_count(args: dict[str, Any]) -> str:
     seq, err = _get_sequence(args)
     if err:
         return json.dumps({"error": err})
-    k = args.get("k", 3)
-    top = args.get("top", 20)
-    kmers = Counter(seq[i : i + k] for i in range(len(seq) - k + 1))
+    k = int(args.get("k", 3))
+    top = int(args.get("top", 20))
+    if k < 1:
+        return json.dumps({"error": "k must be >= 1"})
+    total_kmers = max(0, len(seq) - k + 1)
+    kmers = Counter(seq[i : i + k] for i in range(total_kmers))
     top_kmers = [
-        {"kmer": km, "count": cnt, "frequency": round(cnt / len(seq), 5)}
+        {
+            "kmer": km,
+            "count": cnt,
+            "frequency": round(cnt / total_kmers, 5) if total_kmers else 0.0,
+        }
         for km, cnt in kmers.most_common(top)
     ]
     out_file = args.get("output_file")
     if out_file:
-        with open(out_file, "w") as f:
+        with open(_resolve_path(str(out_file)), "w") as f:
             for km, cnt in kmers.most_common():
                 f.write(f"{km}\t{cnt}\n")
     return json.dumps({"k": k, "unique_kmers": len(kmers), "top": top_kmers})
@@ -367,27 +376,78 @@ def seq_ops(args: dict[str, Any], **kwargs: Any) -> str:
     return handler(args)
 
 
+_CODON_TABLE: dict[str, str] = {
+    "TTT": "F", "TTC": "F", "TTA": "L", "TTG": "L",
+    "CTT": "L", "CTC": "L", "CTA": "L", "CTG": "L",
+    "ATT": "I", "ATC": "I", "ATA": "I", "ATG": "M",
+    "GTT": "V", "GTC": "V", "GTA": "V", "GTG": "V",
+    "TCT": "S", "TCC": "S", "TCA": "S", "TCG": "S",
+    "CCT": "P", "CCC": "P", "CCA": "P", "CCG": "P",
+    "ACT": "T", "ACC": "T", "ACA": "T", "ACG": "T",
+    "GCT": "A", "GCC": "A", "GCA": "A", "GCG": "A",
+    "TAT": "Y", "TAC": "Y", "TAA": "*", "TAG": "*",
+    "CAT": "H", "CAC": "H", "CAA": "Q", "CAG": "Q",
+    "AAT": "N", "AAC": "N", "AAA": "K", "AAG": "K",
+    "GAT": "D", "GAC": "D", "GAA": "E", "GAG": "E",
+    "TGT": "C", "TGC": "C", "TGA": "*", "TGG": "W",
+    "CGT": "R", "CGC": "R", "CGA": "R", "CGG": "R",
+    "AGT": "S", "AGC": "S", "AGA": "R", "AGG": "R",
+    "GGT": "G", "GGC": "G", "GGA": "G", "GGG": "G",
+}
+_STOP_CODONS = frozenset({"TAA", "TAG", "TGA"})
+
+
+def _translate_dna(dna: str) -> str:
+    dna_t = dna.upper().replace("U", "T")
+    return "".join(
+        _CODON_TABLE.get(dna_t[i : i + 3], "X")
+        for i in range(0, len(dna_t) - 2, 3)
+    )
+
+
 def _find_orfs(seq: str, min_codons: int = 30) -> list[dict[str, Any]]:
-    """Find ORFs in all 6 frames."""
-    comp = seq.translate(_COMPLEMENT)[::-1]
-    targets = [(seq, "+", f) for f in range(3)] + [(comp, "-", f) for f in range(3)]
+    """Find codon-aligned ORFs (ATG ... stop) in all 6 reading frames."""
+    seq_dna = seq.upper().replace("U", "T")
+    comp = seq_dna.translate(_COMPLEMENT)[::-1]
+    targets = [(seq_dna, "+", f) for f in range(3)] + [(comp, "-", f) for f in range(3)]
     orfs: list[dict[str, Any]] = []
-    codon_re = re.compile(r"(ATG(?:\w{3})*?(?:TAA|TAG|TGA))")
     for target, strand, frame in targets:
-        sub = target[frame:]
-        for m in codon_re.finditer(sub):
-            orf_seq = m.group(1)
-            if len(orf_seq) // 3 >= min_codons:
+        pos = frame
+        limit = len(target) - 2
+        while pos < limit:
+            if target[pos : pos + 3] != "ATG":
+                pos += 3
+                continue
+            end_pos = pos + 3
+            found_stop = False
+            while end_pos < limit:
+                if target[end_pos : end_pos + 3] in _STOP_CODONS:
+                    end_pos += 3
+                    found_stop = True
+                    break
+                end_pos += 3
+            if not found_stop:
+                break
+            orf_dna = target[pos:end_pos]
+            n_codons = len(orf_dna) // 3
+            if n_codons >= min_codons:
+                protein_full = _translate_dna(orf_dna[:-3])
                 orfs.append(
                     {
-                        "start": m.start() + frame,
-                        "end": m.end() + frame,
+                        "start": pos,
+                        "end": end_pos,
                         "strand": strand,
                         "frame": frame,
-                        "length_codons": len(orf_seq) // 3,
-                        "protein": orf_seq[:120] + ("..." if len(orf_seq) > 120 else ""),
+                        "length_codons": n_codons,
+                        "length": len(orf_dna),
+                        "dna": orf_dna[:120] + ("..." if len(orf_dna) > 120 else ""),
+                        "protein": (
+                            protein_full[:120]
+                            + ("..." if len(protein_full) > 120 else "")
+                        ),
                     }
                 )
+            pos = end_pos
     orfs.sort(key=lambda x: -x["length_codons"])
     return orfs
 

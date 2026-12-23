@@ -17,6 +17,8 @@ import functools
 import json
 import logging
 import re
+import threading
+from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -89,6 +91,119 @@ logger = logging.getLogger(__name__)
 
 _TOOL_RESULT_WIRE_LIMIT = 16_000
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_WEB_RBAC_ROLES = frozenset({"admin", "analyst", "researcher", "user"})
+_ATTACHMENT_SAMPLE_BYTES = 32 * 1024
+_ATTACHMENT_SAMPLE_LINES = 50
+_HOST_PATH_SCRUB_RE = re.compile(
+    r"(?:(?:/(?:home|Users|tmp|var|opt|etc|root|usr|data|mnt|srv|proc)/[^\s'\"()\[\]{},;:]+)"
+    r"|(?:[A-Za-z]:\\[^\s'\"()\[\]{},;:]+))"
+)
+_CSV_D4_HEADER_RE = re.compile(
+    r"(?:^|[,\t;\"'\s])(?:patient(?:[_ -]?(?:id|name|phone|age|gender|address))?"
+    r"|full[_ -]?name|phone|mobile|tel|telephone|id[_ -]?card|national[_ -]?id"
+    r"|ssn|mrn|dob|birth[_ -]?date|email|e-mail|address|home[_ -]?address"
+    r"|患者|病人|姓名|电话|手机号|身份证|住址|邮箱)(?:$|[,\t;\"'\s])",
+    re.IGNORECASE,
+)
+_CSV_D3_HEADER_RE = re.compile(
+    r"(?:^|[,\t;\"'\s])(?:sequence|dna[_ -]?seq|fasta|contig[_ -]?seq|nuc[_ -]?seq"
+    r"|核苷酸序列|基因序列)(?:$|[,\t;\"'\s])",
+    re.IGNORECASE,
+)
+
+
+class _SideEventBuffer:
+    """Thread-safe buffer for side-channel AG-UI events produced by sync/async tools."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: deque[AgUiEvent] = deque()
+
+    def append(self, event: AgUiEvent) -> None:
+        with self._lock:
+            self._items.append(event)
+
+    def drain(self) -> list[AgUiEvent]:
+        with self._lock:
+            items = list(self._items)
+            self._items.clear()
+            return items
+
+
+def _scrub_host_paths(value: Any) -> Any:
+    """Recursively replace absolute host paths in structured payloads."""
+    if isinstance(value, str):
+        return _HOST_PATH_SCRUB_RE.sub("[redacted-path]", value)
+    if isinstance(value, dict):
+        return {k: _scrub_host_paths(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_host_paths(item) for item in value]
+    return value
+
+
+def _guard_tool_output_for_ceiling(
+    text: str,
+    ceiling: DataClass,
+    *,
+    tool_name: str = "",
+    endpoint: LlmEndpoint | None = None,
+    purpose: str = "chat",
+    role: str | None = None,
+) -> str:
+    """Send-time ADR-16 gate on tool return text before feeding it back to the LLM."""
+    if ceiling >= DataClass.D4 or not text:
+        return text
+    classified = classify_text_data_class(text)
+    if classified <= ceiling:
+        return text
+    audit_llm_event(
+        "llm.tool_redact",
+        purpose=purpose,
+        endpoint=endpoint.name if endpoint is not None else "unknown",
+        location=endpoint.location if endpoint is not None else "unknown",
+        tool=tool_name,
+        data_class=classified,
+        ceiling=ceiling,
+        role=role,
+        reason="tool_output_exceeds_effective_ceiling",
+    )
+    return _dump(
+        {
+            "withheld": True,
+            "tool": tool_name,
+            "reason": (
+                f"tool output classified as {classified.name} exceeds "
+                f"effective data ceiling {ceiling.name}"
+            ),
+        }
+    )
+
+
+def _attachment_content_class(item: Any) -> DataClass:
+    """Inspect a bounded sample of a CSV/TSV attachment for D2-D4 content/headers."""
+    raw_path = str(getattr(item, "path", "") or "")
+    if not raw_path:
+        return DataClass.D0
+    path = Path(raw_path)
+    if not path.is_file():
+        return DataClass.D0
+    try:
+        with path.open("rb") as fh:
+            chunk = fh.read(_ATTACHMENT_SAMPLE_BYTES)
+    except OSError as exc:
+        logger.debug("chat: failed reading attachment sample %s: %s", raw_path, exc)
+        return DataClass.D4
+    text = chunk.decode("utf-8", errors="replace")
+    lines = text.splitlines()[:_ATTACHMENT_SAMPLE_LINES]
+    sample = "\n".join(lines)
+    classified = classify_text_data_class(sample)
+    if lines:
+        header = lines[0]
+        if _CSV_D4_HEADER_RE.search(header):
+            classified = max(classified, DataClass.D4)
+        elif _CSV_D3_HEADER_RE.search(header):
+            classified = max(classified, DataClass.D3)
+    return classified
 
 
 def _sanitize_prompt_field(text: str, limit: int) -> str:
@@ -160,17 +275,64 @@ def _dump(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
 
 
-def _actor_role_def(role: str) -> Any:
-    """Return the role.yaml policy when the actor role names an internal role."""
+def _resolve_internal_role(actor_or_role: Any) -> str | None:
+    """Resolve an internal ADR-10 role.yaml name, never colliding with Web RBAC roles.
+
+    Web RBAC operators (``admin``, ``analyst``, ``researcher``, ``user``) have
+    permissions governed by ``interfaces.web.rbac`` and endpoint policy, NOT
+    internal ``roles/<name>.role.yaml`` manifests. Internal ADR-10 roles are
+    resolved only when:
+    - ``actor.internal_role`` is explicitly set to a non-empty role name; or
+    - ``role`` names a non-Web internal role (e.g. ``curator``, ``miner``, ``writer``); or
+    - a synthetic internal-agent ``ChatActor`` passes ``role="analyst"`` with
+      ``can_confirm_plans=False`` and ``internal_role=None`` (ADR-21 internal agents
+      cannot confirm plans, whereas Web ``Role.ANALYST`` always has ``PLAN_CONFIRM``).
+    """
     from bacmap.agent import roledef
 
-    if not role or role not in roledef.list_roles():
+    try:
+        known_roles = roledef.list_roles()
+    except (OSError, ValueError) as exc:
+        logger.debug("chat: roledef catalog unavailable: %s", exc)
         return None
-    return roledef.load_role_def(role)
+
+    if isinstance(actor_or_role, str):
+        role = actor_or_role.strip()
+        if not role or role in _WEB_RBAC_ROLES:
+            return None
+        return role if role in known_roles else None
+
+    explicit = getattr(actor_or_role, "internal_role", None)
+    if explicit is not None:
+        cleaned = str(explicit).strip()
+        return cleaned if cleaned and cleaned in known_roles else None
+
+    role = str(getattr(actor_or_role, "role", "") or "").strip()
+    if not role:
+        return None
+    if role in _WEB_RBAC_ROLES:
+        if (
+            role == "analyst"
+            and not bool(getattr(actor_or_role, "can_confirm_plans", False))
+            and "analyst" in known_roles
+        ):
+            return "analyst"
+        return None
+    return role if role in known_roles else None
+
+
+def _actor_role_def(actor_or_role: Any) -> Any:
+    """Return the role.yaml policy when the actor explicitly names an internal role."""
+    from bacmap.agent import roledef
+
+    resolved = _resolve_internal_role(actor_or_role)
+    if not resolved:
+        return None
+    return roledef.load_role_def(resolved)
 
 
 class _TaskTooling:
-    """任务查询工具面（按角色分层；D2 以下脱敏）。"""
+    """任务查询工具面（按角色分层；D2 以下脱敏，D4 以下经发送前门禁）。"""
 
     def __init__(
         self,
@@ -178,20 +340,37 @@ class _TaskTooling:
         home: Path,
         actor: Any,
         ceiling: DataClass,
-        side: list[AgUiEvent],
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
+        role: str | None = None,
     ) -> None:
         self._engine = engine
         self._home = home
         self._actor = actor
         self._ceiling = ceiling
         self._side = side
+        self._endpoint = endpoint
+        self._purpose = purpose
+        self._role = role
 
     def _redact(self, data: dict[str, Any]) -> dict[str, Any]:
-        if self._ceiling < DataClass.D2 and data.get("message"):
-            data = dict(data)
-            data["message"] = ""
-            data["message_withheld"] = True
-        return data
+        out = dict(data)
+        if self._ceiling < DataClass.D2:
+            if out.get("message"):
+                out["message"] = ""
+                out["message_withheld"] = True
+            for key in ("params", "params_json", "workspace_path"):
+                out.pop(key, None)
+            return _scrub_host_paths(out)
+        if self._ceiling < DataClass.D4:
+            out = _scrub_host_paths(out)
+            msg = str(out.get("message") or "")
+            if msg and classify_text_data_class(msg) > self._ceiling:
+                out["message"] = ""
+                out["message_withheld"] = True
+        return out
 
     @_guard_tool_result
     def task_status(self, task_id: str) -> str:
@@ -236,11 +415,41 @@ class _TaskTooling:
             "finished": result is not None,
         }
         if result is not None:
-            out["run_id"] = result.get("run_id")
-            if self._ceiling >= DataClass.D2:
-                out["result"] = result
-            else:
+            if self._ceiling < DataClass.D2:
                 out["result_withheld"] = True
+            elif self._ceiling < DataClass.D4:
+                out["run_id"] = result.get("run_id")
+                scrubbed = _scrub_host_paths(result)
+                serialized = _dump(scrubbed)
+                classified = classify_text_data_class(serialized)
+                if classified > self._ceiling:
+                    audit_llm_event(
+                        "llm.tool_redact",
+                        purpose=self._purpose,
+                        endpoint=(
+                            self._endpoint.name if self._endpoint is not None else "unknown"
+                        ),
+                        location=(
+                            self._endpoint.location
+                            if self._endpoint is not None
+                            else "unknown"
+                        ),
+                        tool="bacmap_task_result",
+                        data_class=classified,
+                        ceiling=self._ceiling,
+                        role=self._role,
+                        reason="workflow_result_exceeds_effective_ceiling",
+                    )
+                    out["result_withheld"] = True
+                    out["withheld_reason"] = (
+                        f"result classified as {classified.name} exceeds "
+                        f"effective ceiling {self._ceiling.name}"
+                    )
+                else:
+                    out["result"] = scrubbed
+            else:
+                out["run_id"] = result.get("run_id")
+                out["result"] = result
         return _dump(out)
 
     @_guard_tool_result
@@ -259,7 +468,15 @@ class _TaskTooling:
                 owner_user_id=self._actor.username,
                 limit=max(1, min(limit, 100)),
             )
-        return _dump({"items": items, "total": total})
+        raw = _dump({"items": items, "total": total})
+        return _guard_tool_output_for_ceiling(
+            raw,
+            self._ceiling,
+            tool_name="bacmap_my_samples",
+            endpoint=self._endpoint,
+            purpose=self._purpose,
+            role=self._role,
+        )
 
     @_guard_tool_result
     def my_tasks(self, limit: int = 20, task_type: str = "") -> str:
@@ -315,11 +532,26 @@ class _TaskTooling:
 class _PlanTooling:
     """计划工具（ADR-21：模型只能创建/修订/查询；确认只在可信界面）。"""
 
-    def __init__(self, service: Any, engine: Any, actor: Any, side: list[AgUiEvent]) -> None:
+    def __init__(
+        self,
+        service: Any,
+        engine: Any,
+        actor: Any,
+        side: Any,
+        *,
+        ceiling: DataClass = DataClass.D4,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
+        role: str | None = None,
+    ) -> None:
         self._service = service
         self._engine = engine
         self._actor = actor
         self._side = side
+        self._ceiling = ceiling
+        self._endpoint = endpoint
+        self._purpose = purpose
+        self._role = role
 
     def _card(self, rec: Any) -> dict[str, Any]:
         return {
@@ -334,6 +566,50 @@ class _PlanTooling:
             "created_by": rec.created_by,
             "can_confirm": self._actor.can_confirm_plans,
         }
+
+    def _summary_card(self, rec: Any) -> dict[str, Any]:
+        """D0/D1-safe plan summary without D2+ paths, samples, scripts, or rationale."""
+        return {
+            "plan_id": rec.plan_id,
+            "version": rec.version,
+            "state": rec.state.value,
+            "plan_hash": rec.plan_hash,
+            "short_hash": rec.short_hash,
+            "task_count": len(rec.tasks),
+            "task_types": [str(getattr(t, "task_type", "")) for t in rec.tasks],
+            "task_ids": list(rec.task_ids),
+            "can_confirm": self._actor.can_confirm_plans,
+            "details_withheld": True,
+        }
+
+    def _model_card(self, rec: Any) -> dict[str, Any]:
+        if self._ceiling < DataClass.D2:
+            return self._summary_card(rec)
+        card = self._card(rec)
+        if self._ceiling < DataClass.D4:
+            scrubbed = _scrub_host_paths(card)
+            classified = classify_text_data_class(_dump(scrubbed))
+            if classified > self._ceiling:
+                audit_llm_event(
+                    "llm.tool_redact",
+                    purpose=self._purpose,
+                    endpoint=(
+                        self._endpoint.name if self._endpoint is not None else "unknown"
+                    ),
+                    location=(
+                        self._endpoint.location
+                        if self._endpoint is not None
+                        else "unknown"
+                    ),
+                    tool="bacmap_plan",
+                    data_class=classified,
+                    ceiling=self._ceiling,
+                    role=self._role,
+                    reason="plan_card_exceeds_effective_ceiling",
+                )
+                return self._summary_card(rec)
+            return scrubbed
+        return card
 
     def _emit(self, rec: Any) -> None:
         card = self._card(rec)
@@ -358,7 +634,7 @@ class _PlanTooling:
         return rec
 
     def _check_user_tasks(self, tasks: list[Any]) -> str | None:
-        role_def = _actor_role_def(self._actor.role)
+        role_def = _actor_role_def(self._actor)
         if role_def is not None:
             for t in tasks:
                 task_type = str(getattr(t, "task_type", ""))
@@ -388,7 +664,7 @@ class _PlanTooling:
         except Exception as exc:
             return _tool_error(exc, "plan_tool_error")
         self._emit(rec)
-        return _dump(self._card(rec))
+        return _dump(self._model_card(rec))
 
     @_guard_tool_result
     def create_plan(self, tasks: list[PlannableTask], rationale: str = "") -> str:
@@ -437,7 +713,7 @@ class _PlanTooling:
         if not self._actor.can_read_all and rec.created_by != self._actor.username:
             return _dump({"error": "plan not found"})
         self._emit(rec)
-        return _dump(self._card(rec))
+        return _dump(self._model_card(rec))
 
 
 class _GaxisChatTooling:
@@ -458,11 +734,14 @@ class _GaxisChatTooling:
         engine: Any,
         actor: Any,
         ceiling: DataClass,
-        side: list[AgUiEvent],
+        side: Any,
         attachments: list[Any] | None = None,
         *,
         session_id: str = "",
         allow_arbitrary_paths: bool = False,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
+        role: str | None = None,
     ) -> None:
         self._home = Path(home)
         self._engine = engine
@@ -472,6 +751,9 @@ class _GaxisChatTooling:
         self._attachments = {str(item.attachment_id): item for item in (attachments or [])}
         self._allow_arbitrary_paths = allow_arbitrary_paths
         self._session = session_id
+        self._endpoint = endpoint
+        self._purpose = purpose
+        self._role = role
         self._upstream: Any | None = None
 
     def _build(self) -> Any:
@@ -495,6 +777,13 @@ class _GaxisChatTooling:
             attachment = self._attachments.get(raw.removeprefix("attachment:"))
             if attachment is None:
                 raise ValueError(f"unknown attachment: {raw}")
+            if self._ceiling < DataClass.D4:
+                content_class = _attachment_content_class(attachment)
+                if content_class > self._ceiling:
+                    raise ValueError(
+                        f"attachment content {content_class.name} exceeds "
+                        f"effective ceiling {self._ceiling.name}"
+                    )
             return attachment.path
         if not self._allow_arbitrary_paths:
             raise ValueError(f"{key} must be attachment:<id> in chat")
@@ -593,12 +882,14 @@ class _GaxisChatTooling:
         try:
             run = read_run(run_id, self._home / "runs.sqlite")
         except Exception:
+            logger.debug("chat gaxis: run lookup failed for %s", run_id, exc_info=True)
             return False
         if run is None or not run.task_id:
             return False
         try:
             task = self._engine.get_task(run.task_id)
         except Exception:
+            logger.debug("chat gaxis: task lookup for run %s failed", run_id, exc_info=True)
             return False
         return str(task.get("submitted_by", "")) == self._actor.username
 
@@ -638,10 +929,24 @@ class _GaxisChatTooling:
             try:
                 payload = json.loads(text)
             except (TypeError, ValueError):
-                return text
+                return _guard_tool_output_for_ceiling(
+                    text,
+                    self._ceiling,
+                    tool_name="bacmap_chart_amr_summary",
+                    endpoint=self._endpoint,
+                    purpose=self._purpose,
+                    role=self._role,
+                )
             if isinstance(payload, dict):
                 self._card_from_payload(payload, storage="run", run_id=run_id)
-            return text
+            return _guard_tool_output_for_ceiling(
+                text,
+                self._ceiling,
+                tool_name="bacmap_chart_amr_summary",
+                endpoint=self._endpoint,
+                purpose=self._purpose,
+                role=self._role,
+            )
 
         schema = {
             "type": "object",
@@ -716,10 +1021,24 @@ class _GaxisChatTooling:
                 try:
                     payload = json.loads(text)
                 except (TypeError, ValueError):
-                    return text
+                    return _guard_tool_output_for_ceiling(
+                        text,
+                        self._ceiling,
+                        tool_name=_name,
+                        endpoint=self._endpoint,
+                        purpose=self._purpose,
+                        role=self._role,
+                    )
                 if isinstance(payload, dict) and payload.get("figure_id"):
                     self._card_from_payload(payload, storage="chat")
-                return text
+                return _guard_tool_output_for_ceiling(
+                    text,
+                    self._ceiling,
+                    tool_name=_name,
+                    endpoint=self._endpoint,
+                    purpose=self._purpose,
+                    role=self._role,
+                )
 
             tools.append(
                 Tool.from_schema(
@@ -746,27 +1065,22 @@ class BuiltinChatBackend:
         llm_config: LlmConfig,
         chat_config: BuiltinChatConfig,
         model_override: Any = None,
+        *,
+        web_auth_enabled: bool | None = None,
     ) -> None:
         self._home = Path(home)
         self._engine = engine
         self._llm_config = llm_config
         self._chat_config = chat_config
         self._model_override = model_override
+        self._web_auth_enabled = web_auth_enabled
 
     # ---- 端点与数据级别 ---------------------------------------------------------
 
     @staticmethod
-    def _policy_role(actor_role: str) -> str | None:
-        """Only internal role.yaml roles are enforced here; Web roles are wired
-        by the caller layer. Unknown/internal roles still fail closed in gateway."""
-        try:
-            from bacmap.agent import roledef
-
-            if actor_role and actor_role in roledef.list_roles():
-                return actor_role
-        except (OSError, ValueError):
-            return None
-        return None
+    def _policy_role(actor_or_role: Any) -> str | None:
+        """Resolve an internal role.yaml name; Web RBAC roles return None."""
+        return _resolve_internal_role(actor_or_role)
 
     def resolve_chat_endpoint(
         self, role: str | None = None
@@ -812,14 +1126,14 @@ class BuiltinChatBackend:
             "必须把 lint 结论转述给用户，不能只报成功。"
         )
         parts = [base, web_rules, gaxis_rules]
-        role = self._policy_role(ctx.actor.role)
+        role = self._policy_role(ctx.actor)
         if role:
             try:
                 from bacmap.agent import roledef
 
                 parts.append(roledef.build_system_prompt(role))
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                logger.debug("chat: roledef prompt skipped for %s: %s", role, exc)
         if ctx.attachments and effective_ceiling >= DataClass.D2:
             lines = [
                 "用户已上传以下附件；调用 gaxis 工具时 data_path 只能写 "
@@ -860,11 +1174,23 @@ class BuiltinChatBackend:
     # ---- 工具面 -----------------------------------------------------------------
 
     def _registry_tools(
-        self, ceiling: DataClass, read_all: bool, role: str = ""
+        self,
+        ceiling: DataClass,
+        read_all: bool,
+        actor: Any = "",
+        *,
+        endpoint: LlmEndpoint | None = None,
     ) -> list[Tool]:
         from bacmap.tools import registry
 
-        role_def = _actor_role_def(role)
+        internal_role = _resolve_internal_role(actor)
+        role_def = _actor_role_def(actor)
+        actor_name = (
+            str(getattr(actor, "username", "") or "").strip()
+            if not isinstance(actor, str)
+            else ""
+        ) or "chat"
+        purpose = self._chat_config.purpose or "chat"
         tools: list[Tool] = []
         for spec in registry.list_specs():
             if spec.effect not in (Effect.READ, Effect.COMPUTE):
@@ -883,14 +1209,26 @@ class BuiltinChatBackend:
                     spec.name,
                     spec.description,
                     spec,
-                    role=role if role_def is not None else "",
+                    role=internal_role or "",
+                    actor=actor_name,
+                    ceiling=ceiling,
+                    endpoint=endpoint,
+                    purpose=purpose,
                 )
             )
         return tools
 
     @staticmethod
     def _wrap_legacy(
-        name: str, description: str, spec: Any, *, role: str = ""
+        name: str,
+        description: str,
+        spec: Any,
+        *,
+        role: str = "",
+        actor: str = "chat",
+        ceiling: DataClass = DataClass.D4,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
     ) -> Tool:
         def run(**kwargs: Any) -> str:
             try:
@@ -905,12 +1243,25 @@ class BuiltinChatBackend:
                     payload = {k: v for k, v in kwargs.items() if v is not None}
                     result = spec.call(
                         payload,
-                        ToolContext(role=role, actor="chat", profile="chat"),
+                        ToolContext(role=role, actor=actor or "chat", profile="chat"),
                     )
-                    return json.dumps(result.wire_payload(), ensure_ascii=False)
-                return str(spec.legacy_handler({k: v for k, v in kwargs.items() if v is not None}))
+                    out = json.dumps(result.wire_payload(), ensure_ascii=False)
+                else:
+                    out = str(
+                        spec.legacy_handler(
+                            {k: v for k, v in kwargs.items() if v is not None}
+                        )
+                    )
             except Exception as exc:
                 return _tool_error(exc, "tool_error")
+            return _guard_tool_output_for_ceiling(
+                out,
+                ceiling,
+                tool_name=name,
+                endpoint=endpoint,
+                purpose=purpose,
+                role=role or None,
+            )
 
         if hasattr(spec, "input_json_schema"):
             schema = dict(spec.input_json_schema())
@@ -927,15 +1278,24 @@ class BuiltinChatBackend:
             return debug_allow_cloud_d4()
         if debug_mode():
             return True
+        if self._web_auth_enabled is not None:
+            return not self._web_auth_enabled
         try:
             from bacmap.interfaces.web.auth import WebAuthConfig
 
             return not WebAuthConfig.from_env(None).enabled
-        except Exception:
+        except Exception as exc:
+            logger.debug("chat: web auth check failed: %s", exc)
             return False
 
     def _gaxis_tools(
-        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent], location: str
+        self,
+        ctx: ChatRunContext,
+        ceiling: DataClass,
+        side: Any,
+        location: str,
+        *,
+        endpoint: LlmEndpoint | None = None,
     ) -> list[Tool]:
         """Optional gaxis tools; absent without BACMAP_GAXIS_URL (behaviour unchanged)."""
         try:
@@ -948,6 +1308,9 @@ class BuiltinChatBackend:
                 ctx.attachments,
                 session_id=ctx.session_id,
                 allow_arbitrary_paths=self._allow_arbitrary_paths(ctx, location),
+                endpoint=endpoint,
+                purpose=self._chat_config.purpose or "chat",
+                role=self._policy_role(ctx.actor),
             )
             return tooling.tools()
         except Exception as exc:
@@ -955,16 +1318,46 @@ class BuiltinChatBackend:
             return []
 
     def _task_tools(
-        self, ctx: ChatRunContext, ceiling: DataClass, side: list[AgUiEvent]
+        self,
+        ctx: ChatRunContext,
+        ceiling: DataClass,
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
     ) -> list[Tool]:
-        tooling = _TaskTooling(self._engine, self._home, ctx.actor, ceiling, side)
+        tooling = _TaskTooling(
+            self._engine,
+            self._home,
+            ctx.actor,
+            ceiling,
+            side,
+            endpoint=endpoint,
+            purpose=self._chat_config.purpose or "chat",
+            role=self._policy_role(ctx.actor),
+        )
         return tooling.tools()
 
-    def _plan_tools(self, ctx: ChatRunContext, side: list[AgUiEvent]) -> list[Tool]:
+    def _plan_tools(
+        self,
+        ctx: ChatRunContext,
+        side: Any,
+        *,
+        ceiling: DataClass = DataClass.D4,
+        endpoint: LlmEndpoint | None = None,
+    ) -> list[Tool]:
         from bacmap.application.plans import PlanService
 
         service = PlanService(self._engine, Path(self._engine.db))
-        tooling = _PlanTooling(service, self._engine, ctx.actor, side)
+        tooling = _PlanTooling(
+            service,
+            self._engine,
+            ctx.actor,
+            side,
+            ceiling=ceiling,
+            endpoint=endpoint,
+            purpose=self._chat_config.purpose or "chat",
+            role=self._policy_role(ctx.actor),
+        )
         return [
             Tool(
                 tooling.create_plan,
@@ -990,18 +1383,26 @@ class BuiltinChatBackend:
         self,
         ctx: ChatRunContext,
         ceiling: DataClass,
-        side: list[AgUiEvent],
+        side: Any,
         location: str = "local",
+        *,
+        endpoint: LlmEndpoint | None = None,
     ) -> list[Tool]:
-        role_def = _actor_role_def(ctx.actor.role)
-        tools = self._registry_tools(ceiling, ctx.actor.can_read_all, ctx.actor.role)
+        role_def = _actor_role_def(ctx.actor)
+        tools = self._registry_tools(
+            ceiling, ctx.actor.can_read_all, ctx.actor, endpoint=endpoint
+        )
         if role_def is None or any(
             allowed.startswith("bacmap_chart_")
             for allowed in role_def.tools
         ):
-            tools.extend(self._gaxis_tools(ctx, ceiling, side, location))
-        tools.extend(self._task_tools(ctx, ceiling, side))
-        tools.extend(self._plan_tools(ctx, side))
+            tools.extend(
+                self._gaxis_tools(ctx, ceiling, side, location, endpoint=endpoint)
+            )
+        tools.extend(self._task_tools(ctx, ceiling, side, endpoint=endpoint))
+        tools.extend(
+            self._plan_tools(ctx, side, ceiling=ceiling, endpoint=endpoint)
+        )
         return tools
 
     # ---- 历史转换 -----------------------------------------------------------------
@@ -1078,6 +1479,23 @@ class BuiltinChatBackend:
                 )
             else:
                 included_classes.append(metadata_class)
+            if ceiling < DataClass.D4:
+                content_class = _attachment_content_class(item)
+                if content_class > ceiling:
+                    audit_llm_event(
+                        "llm.block",
+                        purpose=purpose,
+                        endpoint=endpoint.name,
+                        location=endpoint.location,
+                        data_class=content_class,
+                        ceiling=ceiling,
+                        role=role,
+                        reason="attachment_content_exceeds_effective_ceiling",
+                    )
+                    raise DataClassViolationError(
+                        f"attachment content {content_class.name} exceeds "
+                        f"effective ceiling {ceiling.name}"
+                    )
         history_class = _history_payload_class(history)
         if history_class > DataClass.D0:
             included_classes.append(history_class)
@@ -1125,7 +1543,7 @@ class BuiltinChatBackend:
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncIterator[AgUiEvent]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
-        role = self._policy_role(ctx.actor.role)
+        role = self._policy_role(ctx.actor)
         try:
             endpoint, ceiling = self.resolve_chat_endpoint(role=role)
         except Exception as exc:
@@ -1167,11 +1585,13 @@ class BuiltinChatBackend:
                         name="bacmap.queue_status",
                         value={"queued": False, "endpoint": endpoint.name},
                     )
-                side: list[AgUiEvent] = []
+                side = _SideEventBuffer()
                 agent = Agent(
                     self._build_model(endpoint),
                     instructions=self._instructions(ctx, ceiling=ceiling),
-                    tools=self._build_tools(ctx, ceiling, side, endpoint.location),
+                    tools=self._build_tools(
+                        ctx, ceiling, side, endpoint.location, endpoint=endpoint
+                    ),
                     model_settings=_model_settings(endpoint),
                     retries=0,
                 )
@@ -1188,7 +1608,7 @@ class BuiltinChatBackend:
         self,
         agent: Any,
         ctx: ChatRunContext,
-        side: list[AgUiEvent],
+        side: Any,
         ceiling: DataClass = DataClass.D4,
         *,
         history: list[Any] | None = None,
@@ -1268,7 +1688,7 @@ class BuiltinChatBackend:
                 yield TextMessageContentEvent(messageId=message_id, delta=part.content)
 
     async def _stream_tool_events(
-        self, handle_stream: Any, side: list[AgUiEvent]
+        self, handle_stream: Any, side: Any
     ) -> AsyncIterator[AgUiEvent]:
         async for event in handle_stream:
             if isinstance(event, FunctionToolCallEvent):
@@ -1291,5 +1711,9 @@ class BuiltinChatBackend:
                     toolCallId=event.part.tool_call_id,
                     content=text[:_TOOL_RESULT_WIRE_LIMIT],
                 )
-                while side:
-                    yield side.pop(0)
+                if isinstance(side, _SideEventBuffer):
+                    for side_event in side.drain():
+                        yield side_event
+                else:
+                    while side:
+                        yield side.pop(0)

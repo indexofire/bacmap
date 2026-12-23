@@ -27,6 +27,7 @@ from bacmap.agent.chat.agui import (
     ToolCallResultEvent,
     ToolCallStartEvent,
     new_id,
+    sanitize_error_message,
 )
 from bacmap.agent.chat.config import WebChatConfig
 from bacmap.agent.chat.external import (
@@ -137,14 +138,20 @@ class ChatOrchestrator:
         *,
         builtin_backend_factory: BuiltinFactory | None = None,
         external_backend_factory: ExternalFactory | None = None,
+        check_builtin_availability: bool | None = None,
     ) -> None:
         self._home = Path(home)
         self._engine = engine
         self._config = chat_config
         self._builtin_factory = builtin_backend_factory
         self._external_factory = external_backend_factory
+        self._check_builtin_availability = (
+            (builtin_backend_factory is None)
+            if check_builtin_availability is None
+            else bool(check_builtin_availability)
+        )
         self._db = self._home / "data" / "bacmap.sqlite"
-        self._builtin_avail_cache: tuple[bool, str] | None = None
+        self._builtin_avail_cache: tuple[int | None, tuple[bool, str]] | None = None
         self._external_avail_cache: dict[str, tuple[bool, str]] = {}
 
     # ---- 能力面 ---------------------------------------------------------------
@@ -158,9 +165,10 @@ class ChatOrchestrator:
                 backend = self._external_factory(ext.id)
             except Exception as exc:
                 logger.exception("chat: external backend factory failed for %s", ext.id)
+                safe = sanitize_error_message(str(exc), fallback=type(exc).__name__)
                 result = (
                     False,
-                    f"外部后端构造失败: {type(exc).__name__}: {exc}"[:300],
+                    f"外部后端构造失败: {type(exc).__name__}: {safe}"[:300],
                 )
             else:
                 result = (
@@ -212,17 +220,34 @@ class ChatOrchestrator:
         with _ACTIVE_RUNS_LOCK:
             return key in _ACTIVE_RUNS
 
+    def claim_active_run(self, session_id: str) -> tuple[str, str]:
+        return _claim_active_run(self._home, session_id)
+
+    def release_active_run(self, key: tuple[str, str]) -> None:
+        _release_active_run(key)
+
+    def _check_builtin_status(self) -> tuple[bool, str]:
+        from bacmap.config import config_path
+
+        cfg_file = config_path(self._home)
+        try:
+            mtime_ns: int | None = cfg_file.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        cached = self._builtin_avail_cache
+        if cached is not None and cached[0] == mtime_ns and cached[1][0]:
+            return cached[1]
+        result = _builtin_availability(self._home, self._config.builtin.purpose)
+        self._builtin_avail_cache = (mtime_ns, result)
+        return result
+
     def available_backends(self, actor: ChatActor) -> list[BackendInfo]:
         out: list[BackendInfo] = []
         if self._config.mode in ("builtin", "both"):
-            if self._builtin_factory is not None:
-                available, reason = True, ""
+            if self._check_builtin_availability:
+                available, reason = self._check_builtin_status()
             else:
-                if self._builtin_avail_cache is None:
-                    self._builtin_avail_cache = _builtin_availability(
-                        self._home, self._config.builtin.purpose
-                    )
-                available, reason = self._builtin_avail_cache
+                available, reason = True, ""
             out.append(
                 BackendInfo(
                     id="builtin",
@@ -296,8 +321,9 @@ class ChatOrchestrator:
                 backend = self._external_factory(backend_id)
             except Exception as exc:
                 logger.exception("chat: external backend factory failed for %s", backend_id)
+                safe = sanitize_error_message(str(exc), fallback=type(exc).__name__)
                 raise RuntimeError(
-                    f"external backend construction failed: {type(exc).__name__}: {exc}"
+                    f"external backend construction failed: {type(exc).__name__}: {safe}"
                 ) from exc
             if backend is not None:
                 return backend
@@ -326,37 +352,56 @@ class ChatOrchestrator:
         thread_id: str | None = None,
         run_id: str | None = None,
         attachments: list[ChatAttachment] | None = None,
+        _claimed_key: tuple[str, str] | None = None,
     ) -> AsyncIterator[AgUiEvent]:
         text = message.strip()
         if not text:
+            if _claimed_key is not None:
+                _release_active_run(_claimed_key)
             raise ValueError("message must not be empty")
         if len(text) > MAX_MESSAGE_CHARS:
+            if _claimed_key is not None:
+                _release_active_run(_claimed_key)
             raise ValueError(f"message too long (>{MAX_MESSAGE_CHARS} chars)")
 
-        active_key = _claim_active_run(self._home, session_id)
+        active_key = (
+            _claimed_key
+            if _claimed_key is not None
+            else _claim_active_run(self._home, session_id)
+        )
         try:
-            with ChatStore(self._db) as store:
-                session = store.get_session(session_id, actor.user_id)
-                if session is None:
-                    raise KeyError(session_id)
-                resolved_backend_id = self.effective_backend_id(
-                    backend_id, session.backend_id
-                )
-                backend = self._resolve_backend(resolved_backend_id, actor)
-                if attachments and not self.supports_attachments(resolved_backend_id):
-                    raise ValueError("chat backend does not support attachments")
-                history = store.list_recent_messages(
-                    session_id,
-                    actor.user_id,
-                    limit=self._config.builtin.max_history_messages,
-                )
-                store.append_message(
-                    session_id, actor.user_id, role="user", content=text
-                )
-                if session.backend_id != resolved_backend_id:
-                    store.update_session(
-                        session_id, actor.user_id, backend_id=resolved_backend_id
+            def _prepare_run() -> tuple[str, ChatBackend, list[Any]]:
+                with ChatStore(self._db) as store:
+                    session = store.get_session(session_id, actor.user_id)
+                    if session is None:
+                        raise KeyError(session_id)
+                    resolved_id = self.effective_backend_id(
+                        backend_id, session.backend_id
                     )
+                    resolved_backend = self._resolve_backend(resolved_id, actor)
+                    if attachments and not self.supports_attachments(resolved_id):
+                        raise ValueError("chat backend does not support attachments")
+                    recent_history = store.list_recent_messages(
+                        session_id,
+                        actor.user_id,
+                        limit=self._config.builtin.max_history_messages,
+                    )
+                    store.append_message(
+                        session_id,
+                        actor.user_id,
+                        role="user",
+                        content=text,
+                        backend_id=resolved_id,
+                    )
+                    if session.backend_id != resolved_id:
+                        store.update_session(
+                            session_id, actor.user_id, backend_id=resolved_id
+                        )
+                    return resolved_id, resolved_backend, recent_history
+
+            resolved_backend_id, backend, history = await asyncio.to_thread(
+                _prepare_run
+            )
 
             ctx = ChatRunContext(
                 session_id=session_id,
@@ -381,7 +426,7 @@ class ChatOrchestrator:
             cancelled = False
             try:
                 async for event in stream:
-                    projected = collector.collect(event)
+                    projected = await collector.acollect(event)
                     if projected is not None:
                         yield projected
             except (asyncio.CancelledError, GeneratorExit):
@@ -389,7 +434,11 @@ class ChatOrchestrator:
                 raise
             finally:
                 try:
-                    collector.persist(resolved_backend_id, cancelled=cancelled)
+                    await asyncio.to_thread(
+                        collector.persist,
+                        resolved_backend_id,
+                        cancelled=cancelled,
+                    )
                 finally:
                     await _bounded_aclose_stream(stream)
         finally:
@@ -478,12 +527,19 @@ class _RunCollector:
             self._finished = True
         return event
 
+    async def acollect(self, event: AgUiEvent) -> AgUiEvent | None:
+        """Async wrapper offloading card DBOS/SQLite projection off the event loop."""
+        if isinstance(event, CustomEvent) and event.name in _CARD_EVENTS:
+            return await asyncio.to_thread(self.collect, event)
+        return self.collect(event)
+
     def _task_visible(self, task_id: str) -> bool:
         if self._engine is None or self._actor is None:
             return False
         try:
             task = self._engine.get_task(task_id)
         except Exception:
+            logger.debug("chat: task visibility check failed for %s", task_id, exc_info=True)
             return False
         if self._actor.can_read_all:
             return True
@@ -564,6 +620,7 @@ class _RunCollector:
         try:
             run = read_run(run_id, runs_db)
         except Exception:
+            logger.debug("chat: run lookup failed for %s", run_id, exc_info=True)
             return False
         if run is None or not run.task_id:
             return False
@@ -572,6 +629,7 @@ class _RunCollector:
         try:
             task = self._engine.get_task(run.task_id)
         except Exception:
+            logger.debug("chat: task lookup for run %s failed", run_id, exc_info=True)
             return False
         return str(task.get("submitted_by", "")) == self._actor.username
 
@@ -584,6 +642,12 @@ class _RunCollector:
                 if store.figure_path(self._session_id, figure_id, kind) is not None:
                     return True
             except Exception:
+                logger.debug(
+                    "chat: figure lookup failed session=%s figure=%s",
+                    self._session_id,
+                    figure_id,
+                    exc_info=True,
+                )
                 return False
         return False
 

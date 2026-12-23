@@ -290,6 +290,9 @@ def extract_bacmap_cards(
     try:
         data = _extract_json_object(result_text)
     except Exception:  # 防御：提取逻辑任何异常都不应炸掉对话流
+        logging.getLogger(__name__).debug(
+            "chat: extract_bacmap_cards failed for tool=%s", tool_name, exc_info=True
+        )
         return []
     if not data:
         return []
@@ -314,22 +317,47 @@ def extract_bacmap_cards(
     return []
 
 
+def _effective_history_backends(history: list[Any]) -> list[str]:
+    """Infer effective backend_id per message (pairs untagged user turns with reply)."""
+    effective = [str(getattr(msg, "backend_id", "") or "").strip() for msg in history]
+    for idx, msg in enumerate(history):
+        if effective[idx] or getattr(msg, "role", "") != "user":
+            continue
+        if idx + 1 < len(history) and getattr(history[idx + 1], "role", "") == "assistant":
+            next_backend = effective[idx + 1]
+            if next_backend:
+                effective[idx] = next_backend
+    return effective
+
+
 def format_prompt_with_context(
     ctx: ChatRunContext,
     *,
     include_history: bool = True,
     max_history_messages: int = HISTORY_REPLAY_MESSAGES,
+    backend_id: str | None = None,
 ) -> str:
     """页面上下文与受限持久化历史折叠为头部提示（提示层面，不构成权限依据）。
 
     外部 Harness 进程/HTTP 会话重建时由适配器传入 ``include_history=True``
     回放最近文本历史；常驻进程复用的轮次传入 False 避免重复喂入。
+    为防止内置后端（可能含本地 D4 数据）或其他后端的历史在切换后端时越界
+    外泄，仅回放归属同一后端（或无其他后端标记的同会话历史）的消息。
     """
     parts: list[str] = []
     if include_history and ctx.history:
+        target_backend = (
+            backend_id if backend_id is not None else ctx.backend_id
+        ).strip()
+        window = list(ctx.history[-max(1, max_history_messages):])
+        backends = _effective_history_backends(window)
         lines: list[str] = []
-        for msg in ctx.history[-max(1, max_history_messages):]:
+        for msg, msg_backend in zip(window, backends, strict=True):
             if msg.role not in ("user", "assistant"):
+                continue
+            if msg_backend == "builtin":
+                continue
+            if msg_backend and target_backend and msg_backend != target_backend:
                 continue
             content = msg.content.strip()
             if not content:

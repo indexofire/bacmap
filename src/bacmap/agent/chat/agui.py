@@ -7,11 +7,31 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+_HOST_PATH_RE = re.compile(
+    r"(?:(?:/(?:home|Users|tmp|var|opt|etc|root|usr|data|mnt|srv|proc)/[^\s'\"()\[\]{},;:]+)"
+    r"|(?:[A-Za-z]:\\[^\s'\"()\[\]{},;:]+))"
+)
+_TRACEBACK_RE = re.compile(r"Traceback \(most recent call last\):.*", re.DOTALL)
+_CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def sanitize_error_message(
+    text: str, *, fallback: str = "内部错误", limit: int = 300
+) -> str:
+    """Strip host paths, tracebacks, and control chars before exposing errors."""
+    cleaned = _TRACEBACK_RE.sub("", str(text or ""))
+    cleaned = _HOST_PATH_RE.sub("[path]", cleaned)
+    cleaned = _CONTROL_WS_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:limit]
 
 
 def new_id(prefix: str = "") -> str:
@@ -122,6 +142,36 @@ class StateDeltaEvent(AgUiBase):
     delta: list[dict[str, Any]]
 
 
+class StepStartedEvent(AgUiBase):
+    type: Literal["STEP_STARTED"] = "STEP_STARTED"
+    step_name: str = Field(alias="stepName")
+
+
+class StepFinishedEvent(AgUiBase):
+    type: Literal["STEP_FINISHED"] = "STEP_FINISHED"
+    step_name: str = Field(alias="stepName")
+
+
+class ActivitySnapshotEvent(AgUiBase):
+    type: Literal["ACTIVITY_SNAPSHOT"] = "ACTIVITY_SNAPSHOT"
+    message_id: str = Field(alias="messageId")
+    activity_type: str = Field(alias="activityType")
+    content: dict[str, Any] = Field(default_factory=dict)
+    replace: bool = True
+
+
+class ActivityDeltaEvent(AgUiBase):
+    type: Literal["ACTIVITY_DELTA"] = "ACTIVITY_DELTA"
+    message_id: str = Field(alias="messageId")
+    activity_type: str = Field(alias="activityType")
+    patch: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MessagesSnapshotEvent(AgUiBase):
+    type: Literal["MESSAGES_SNAPSHOT"] = "MESSAGES_SNAPSHOT"
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class CustomEvent(AgUiBase):
     type: Literal["CUSTOM"] = "CUSTOM"
     name: str
@@ -132,6 +182,8 @@ AgUiEvent = (
     RunStartedEvent
     | RunFinishedEvent
     | RunErrorEvent
+    | StepStartedEvent
+    | StepFinishedEvent
     | ThinkingStartEvent
     | ThinkingTextMessageStartEvent
     | ThinkingTextMessageContentEvent
@@ -146,6 +198,9 @@ AgUiEvent = (
     | ToolCallResultEvent
     | StateSnapshotEvent
     | StateDeltaEvent
+    | ActivitySnapshotEvent
+    | ActivityDeltaEvent
+    | MessagesSnapshotEvent
     | CustomEvent
 )
 

@@ -70,6 +70,12 @@ def _run_align_and_sort(
             except subprocess.TimeoutExpired:
                 ap.kill()  # 不留遗留对齐进程
                 raise RuntimeError("samtools sort timed out (600s)") from None
+            except BaseException:
+                ap.kill()
+                raise
+            finally:
+                if ap.stdout is not None:
+                    ap.stdout.close()
             try:
                 rc = ap.wait(timeout=600)
             except subprocess.TimeoutExpired:

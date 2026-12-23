@@ -420,14 +420,41 @@ def _resolve_inputs(store: DagStore, task_id: str, node: Any) -> dict[str, str] 
     return resolved
 
 
+def _execute_parallel_wave(
+    home: Path, task_id: str, payloads: list[dict[str, Any]]
+) -> tuple[str, str] | None:
+    """Run one wave concurrently and wait for all in-flight nodes to settle."""
+    from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+
+    from bacmap.tasks.engine._progress import record_step
+
+    def _run_node(payload: dict[str, Any]) -> dict[str, Any]:
+        record_step(home, task_id, f"dag:{payload['node_id']}")
+        return execute_node(payload)
+
+    failure: tuple[str, str] | None = None
+    with ThreadPoolExecutor(max_workers=min(4, len(payloads))) as pool:
+        futures = {pool.submit(_run_node, payload): payload for payload in payloads}
+        for future in as_completed(futures):
+            payload = futures[future]
+            try:
+                result = future.result()
+            except CancelledError:
+                continue
+            except Exception as exc:
+                result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+            if result.get("status") != "succeeded" and failure is None:
+                failure = (str(payload["node_id"]), str(result.get("error", "")))
+                for other in futures:
+                    if other is not future:
+                        other.cancel()
+    return failure
+
+
 def _run_parallel(
     home: Path, task_id: str, dag: ResearchDag, store: DagStore, completed: set[str]
 ) -> dict[str, Any]:
     """分层并行执行：同一 wave 内互不依赖（P6）。"""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    from bacmap.tasks.engine._progress import record_step
-
     for wave in parallel_waves(dag):
         pending = [node for node in wave if node.id not in completed]
         if not pending:
@@ -437,7 +464,6 @@ def _run_parallel(
             return stopped
         payloads = []
         for node in pending:
-            record_step(home, task_id, f"dag:{node.id}")
             inputs = _resolve_inputs(store, task_id, node)
             if inputs is None:
                 store.set_run_state(task_id, "failed")
@@ -456,20 +482,15 @@ def _run_parallel(
                     "data_class": dag.data_class,
                 }
             )
-        with ThreadPoolExecutor(max_workers=min(4, len(payloads))) as pool:
-            futures = {pool.submit(execute_node, payload): payload for payload in payloads}
-            for future in as_completed(futures):
-                payload = futures[future]
-                result = future.result()
-                if result.get("status") != "succeeded":
-                    store.set_run_state(task_id, "failed")
-                    return {
-                        "status": "FAILED",
-                        "message": (
-                            f"node {payload['node_id']} failed: {result.get('error', '')}"
-                        ),
-                        "nodes": store.node_rows(task_id),
-                    }
+        failure = _execute_parallel_wave(home, task_id, payloads)
+        if failure is not None:
+            failed_node, error_msg = failure
+            store.set_run_state(task_id, "failed")
+            return {
+                "status": "FAILED",
+                "message": f"node {failed_node} failed: {error_msg}",
+                "nodes": store.node_rows(task_id),
+            }
         stopped = _stop_envelope(home, task_id, store)
         if stopped is not None:
             return stopped

@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 
 from bacmap import config as _config
 from bacmap.core.tool_selection import (
@@ -32,6 +32,7 @@ from bacmap.core.tool_selection_validate import (
     parse_gmlst_schemes,
 )
 from bacmap.tools._common import tool_handler
+from bacmap.tools.models import BioToolSelectionOptionsInput
 
 
 def fetch_gspec_catalog(
@@ -173,15 +174,18 @@ def options_payload(
     return document.model_dump(by_alias=True, mode="json")
 
 
-class ToolSelectionOptionsInput(BaseModel):
-    """Typed input for ``bio_tool_selection_options`` (no hidden ``home``/``datadir``)."""
+class ToolSelectionOptionsInput(BioToolSelectionOptionsInput):
+    """Typed legacy-handler input for ``bio_tool_selection_options``.
+
+    Inherits the canonical ADR-04 fields (``tool``/``species``/``include_remote_schemes``)
+    from :class:`BioToolSelectionOptionsInput` while ignoring unexpected legacy keys
+    (``home``/``datadir``) and validating optional ``selection_path`` via
+    ``_restrict_selection_path``.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    tool: str = "all"
-    species: str = ""
     selection_path: str = ""
-    include_remote_schemes: bool = True
 
 
 def _restrict_selection_path(raw: str) -> str:

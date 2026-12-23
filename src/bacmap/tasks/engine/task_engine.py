@@ -580,12 +580,19 @@ class DbosTaskEngine:
     ) -> None:
         """状态事件 + 终态通知写入调用方事务（不执行任何网络 I/O）。"""
         tid = str(task_id)
+        row = conn.execute(
+            "SELECT task_type FROM tasks WHERE task_id = ?", (tid,)
+        ).fetchone()
+        task_type = str(row[0]) if row is not None and row[0] else ""
+        payload: dict[str, Any] = {"state": state, "message": message or ""}
+        if task_type:
+            payload["task_type"] = task_type
         self.events.append_on(
             conn,
             EventType.TASK_STATE,
             task_id=tid,
             actor=actor,
-            payload={"state": state, "message": message or ""},
+            payload=payload,
             data_class=DataClass.D2,
             idempotency_key=idempotency_key,
         )

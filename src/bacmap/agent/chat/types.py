@@ -24,6 +24,9 @@ class ChatActor(BaseModel):
     can_read_all: bool
     can_confirm_plans: bool
     is_admin: bool
+    # 显式内部 ADR-10 角色清单名称：Web RBAC 操作者传 "" 以避免与同名
+    # roles/<name>.role.yaml（如 analyst.role.yaml）碰撞；仅内部受限 agent 使用。
+    internal_role: str | None = None
 
 
 class PageContext(BaseModel):

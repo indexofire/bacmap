@@ -4,28 +4,31 @@ import { RouterLink, RouterView, useRoute } from 'vue-router'
 import Icon from './Icon.vue'
 import ToastHost from './ToastHost.vue'
 import ChatDrawer from './ChatDrawer.vue'
+import TaskDrawer from './TaskDrawer.vue'
 import BrandMark from './BrandMark.vue'
 import SettingsDialog from './SettingsDialog.vue'
 import LoginDialog from './LoginDialog.vue'
 import CommandPalette from './CommandPalette.vue'
 import { api } from '../api'
-import { appUrl } from '../lib/format'
 import { consoleLoginPath } from '../lib/navigation'
-import type { AgentEmbedLink } from '../types'
+import { safeGetStorage, safeSetStorage } from '../lib/storage'
+import type { AgentEmbedLink, TaskEvent } from '../types'
 import { useToast } from '../composables/useToast'
 import { useChat } from '../composables/useChat'
 import { useAuth } from '../composables/useAuth'
 import { activeCrumbs } from '../composables/useBreadcrumbs'
+import { useTaskDrawer } from '../composables/useTaskDrawer'
+import { useTaskEvents } from '../composables/useTaskEvents'
 
 const route = useRoute()
 const menuOpen = ref(false)
 const settingsOpen = ref(false)
 const loginOpen = ref(false)
 // 侧栏折叠（只显示图标）；桌面端记忆在 localStorage，窄屏走抽屉不受影响。
-const rail = ref(localStorage.getItem('bacmap-sidebar-rail') === '1')
+const rail = ref(safeGetStorage('bacmap-sidebar-rail') === '1')
 function toggleRail() {
   rail.value = !rail.value
-  localStorage.setItem('bacmap-sidebar-rail', rail.value ? '1' : '0')
+  safeSetStorage('bacmap-sidebar-rail', rail.value ? '1' : '0')
 }
 const version = ref('')
 const paletteOpen = ref(false)
@@ -81,10 +84,19 @@ const crumbs = computed(() => {
 
 const agentEmbeds = ref<AgentEmbedLink[]>([])
 const { auth, isManager, hasPermission, ensureAuth } = useAuth()
+// v1.10.102：提交抽屉全局挂载一次，任务页与特征库页共用（在当前页打开并预填）。
+const {
+  open: taskDrawerOpen,
+  initial: taskDrawerInitial,
+  seq: taskDrawerSeq,
+  closeTaskDrawer,
+  notifyCreated: notifyTaskDrawerCreated,
+} = useTaskDrawer()
 const toast = useToast()
 const chat = useChat()
+const taskEvents = useTaskEvents()
 const handledTaskStates = new Set<string>()
-let eventSource: EventSource | undefined
+let stopTaskStateToast: (() => void) | null = null
 
 const isAdmin = computed(() => hasPermission('user.manage'))
 const canManageThemes = computed(() => hasPermission('theme.manage'))
@@ -122,6 +134,7 @@ const groups = computed(() => {
     evidence.push(
       { to: '/runs', label: '运行记录', icon: 'history' },
       { to: '/records', label: '数据记录', icon: 'database' },
+      { to: '/baselines', label: '特征库', icon: 'layers' },
       { to: '/gom', label: 'GOM', icon: 'server' },
     )
   }
@@ -164,18 +177,20 @@ watch(
 watch(canUseManagerApis, (ready) => {
   if (ready) {
     void loadPending()
-    void startTaskStream()
+    void taskEvents.ensureStream()
   } else {
     pendingApprovals.value = 0
+    taskEvents.closeTaskEvents()
   }
 })
 
 onMounted(async () => {
   window.addEventListener('keydown', onPaletteShortcut)
+  stopTaskStateToast = taskEvents.onTaskStateEvent(onTaskStateToast)
   void ensureAuth()
   if (canUseManagerApis.value) {
     void loadPending()
-    void startTaskStream()
+    void taskEvents.ensureStream()
   }
   pendingTimer = setInterval(() => void loadPending(), 60_000)
   try {
@@ -191,8 +206,9 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onPaletteShortcut)
-  eventSource?.close()
-  eventSource = undefined
+  stopTaskStateToast?.()
+  stopTaskStateToast = null
+  taskEvents.closeTaskEvents()
   if (pendingTimer) clearInterval(pendingTimer)
 })
 
@@ -209,37 +225,20 @@ async function loadPending() {
   }
 }
 
-async function startTaskStream() {
-  if (eventSource) return
-  try {
-    const { max_seq } = await api.listEvents({ limit: 1 })
-    eventSource = new EventSource(appUrl(`/api/v1/events/stream?after=${max_seq}`))
-    eventSource.addEventListener('task.state', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          task_id?: string
-          payload?: { state?: string }
-        }
-        const state = data.payload?.state ?? ''
-        if (!data.task_id || !['succeeded', 'failed', 'cancelled'].includes(state)) return
-        const key = `${data.task_id}:${state}`
-        if (handledTaskStates.has(key)) return
-        handledTaskStates.add(key)
-        const label =
-          state === 'succeeded' ? '已完成' : state === 'failed' ? '失败' : '已取消'
-        const text = `任务 ${data.task_id.slice(0, 10)} ${label}`
-        if (state === 'succeeded') toast.ok(text)
-        else toast.err(text)
-      } catch {
-        // 忽略非 JSON/未知事件，SSE 连接保持。
-      }
-    })
-  } catch {
-    // 统计/事件接口不可用（旧服务或未登录）时不提示，不影响控制台。
-  }
+function onTaskStateToast(data: TaskEvent) {
+  const state = typeof data.payload?.state === 'string' ? data.payload.state : ''
+  if (!data.task_id || !['succeeded', 'failed', 'cancelled'].includes(state)) return
+  const key = `${data.task_id}:${state}`
+  if (handledTaskStates.has(key)) return
+  handledTaskStates.add(key)
+  const label = state === 'succeeded' ? '已完成' : state === 'failed' ? '失败' : '已取消'
+  const text = `任务 ${data.task_id.slice(0, 10)} ${label}`
+  if (state === 'succeeded') toast.ok(text)
+  else toast.err(text)
 }
 
 async function logout() {
+  taskEvents.closeTaskEvents()
   try {
     await api.logout()
   } catch {
@@ -425,6 +424,13 @@ async function logout() {
 
     <CommandPalette :open="paletteOpen" :nav-items="navFlat" @close="closePalette" />
     <ChatDrawer v-if="showChatToggle" />
+    <TaskDrawer
+      :open="taskDrawerOpen"
+      :initial="taskDrawerInitial"
+      :initial-seq="taskDrawerSeq"
+      @close="closeTaskDrawer()"
+      @created="notifyTaskDrawerCreated"
+    />
     <SettingsDialog
       :open="settingsOpen"
       :version="version"

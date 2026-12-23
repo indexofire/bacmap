@@ -126,8 +126,9 @@ class StrainMetadataService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)  # 先建表/建目录，再连接（父目录可能尚不存在）
-        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.execute("PRAGMA journal_mode = WAL")
 
     def _split_core_extra(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

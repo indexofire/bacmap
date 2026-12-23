@@ -133,6 +133,16 @@ def build_external_env(
     return env
 
 
+def cleanup_external_workspace(home: Path, session_id: str) -> None:
+    """Remove and delete the isolated temp workspace created for a session."""
+    home_resolved = _safe_path(Path(home))
+    key = (str(home_resolved) if home_resolved is not None else str(home), session_id)
+    with _WORKSPACE_LOCK:
+        workspace = _WORKSPACES.pop(key, None)
+    if workspace is not None:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
 def _cleanup_workspaces() -> None:
     with _WORKSPACE_LOCK:
         paths = list(_WORKSPACES.values())

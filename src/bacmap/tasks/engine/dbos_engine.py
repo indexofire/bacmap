@@ -34,7 +34,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from dbos import DBOS
 
-from bacmap.tasks.spec import Approval  # noqa: F401 — re-export（模块契约）
+from bacmap.tasks.spec import Approval, TaskId, TaskState  # noqa: F401 — re-export（模块契约）
 
 logger = logging.getLogger(__name__)
 _DEPLOY_LOCK = threading.RLock()
@@ -350,17 +350,43 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     task_id = str(params.get("task_id", ""))
     run_dir = run_results_dir(home, task_id) if task_id else home / "results"
     run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = _deployed_config(deployed)
     annotation = bool(params.get("annotation", True))
+    species_mode = str(params.get("species_mode") or cfg.get("species_mode") or "marker")
+    species_escalation = params.get("species_escalation")
+    if species_escalation is None:
+        species_escalation = bool(cfg.get("species_escalation", False))
+    species_mode_max = str(
+        params.get("species_mode_max") or cfg.get("species_mode_max") or "all"
+    )
+    taxonomy_validation = params.get("taxonomy_validation")
+    if taxonomy_validation is None:
+        taxonomy_validation = bool(cfg.get("taxonomy_validation", False))
     env_overrides = {
         "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
         "BACMAP_HOME": str(home),
     }
+    if params.get("species_escalation") is not None:
+        env_overrides["BACMAP_SPECIES_ESCALATION"] = (
+            "1" if params.get("species_escalation") else "0"
+        )
+    if params.get("taxonomy_validation") is not None:
+        env_overrides["BACMAP_TAXONOMY_VALIDATION"] = (
+            "1" if params.get("taxonomy_validation") else "0"
+        )
     # 供 Snakemake 的 database_preflight 规则读取本次真实样本子集（而不是
     # 全量 samples.tsv），直跑场景也有一致的缺库检查。
     try:
         (run_dir / ".bacmap_request.json").write_text(
             json.dumps(
-                {"samples": list(params.get("samples") or []), "annotation": annotation},
+                {
+                    "samples": list(params.get("samples") or []),
+                    "annotation": annotation,
+                    "species_mode": species_mode,
+                    "species_escalation": bool(species_escalation),
+                    "species_mode_max": species_mode_max,
+                    "taxonomy_validation": bool(taxonomy_validation),
+                },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
@@ -381,6 +407,10 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
 
     overrides = {"workdir": f"results/runs/{task_id}"} if task_id else {}
     overrides["project_root"] = str(home)
+    if params.get("species_mode"):
+        overrides["species_mode"] = str(params["species_mode"])
+    if params.get("species_mode_max"):
+        overrides["species_mode_max"] = str(params["species_mode_max"])
     run_samples = _write_run_samples(deployed, params, run_dir)
     if run_samples is not None:
         overrides["samples_file"] = str(run_samples)
@@ -399,7 +429,6 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     # the same values also feed Snakemake's mem_mb scheduler.
     from bacmap.core.resources import detect_resources, plan_resources
 
-    cfg = _deployed_config(deployed)
     configured_cores = _snakemake_cores(deployed, {})
     try:
         configured_threads = int(cfg.get("threads") or configured_cores)
@@ -683,7 +712,8 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
     with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
         now = datetime.now(UTC).isoformat()
-        if "finished_at" in cols:
+        terminal = state.value in {"succeeded", "failed", "cancelled"}
+        if "finished_at" in cols and terminal:
             changed = (
                 conn.execute(
                     "UPDATE tasks SET state = ?, message = COALESCE(?, message),"
@@ -704,10 +734,20 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
                 > 0
             )
         if changed:
+            task_type_row = conn.execute(
+                "SELECT task_type FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            task_type = (
+                str(task_type_row[0])
+                if task_type_row is not None and task_type_row[0]
+                else ""
+            )
             event_payload: dict[str, Any] = {
                 "state": state.value,
                 "message": message or "",
             }
+            if task_type:
+                event_payload["task_type"] = task_type
             affected = result.get("affected_strain_ids")
             if isinstance(affected, list):
                 event_payload["affected_strain_ids"] = [
@@ -724,16 +764,73 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
             notifications.append_on(
                 conn,
                 task_id,
-                "finished",
+                "paused" if state is TaskState.PAUSED else "finished",
                 state=state.value,
-                progress_pct=100,
+                progress_pct=None if state is TaskState.PAUSED else 100,
             )
     return changed
+
+
+def wait_record_task(
+    engine: DbosTaskEngine,
+    task_id: TaskId,
+    params: dict[str, Any],
+    submitted_by: str,
+) -> dict[str, Any]:
+    """Wait synchronously for a fast ``record`` workflow to complete.
+
+    Falls back to running ``_step_record`` + ``mark_task_terminal`` only when
+    ``DBOS.start_workflow`` was stubbed out in tests and registered no handle.
+    """
+    try:
+        handle: Any = DBOS.retrieve_workflow(str(task_id))
+    except Exception:
+        full = {
+            **params,
+            "home": str(engine.home),
+            "task_id": str(task_id),
+            "submitted_by": submitted_by,
+        }
+        out = _step_record(full)
+        mark_task_terminal(Path(engine.home), str(task_id), out)
+        return out
+    raw = handle.get_result()
+    return raw if isinstance(raw, dict) else {}
 
 
 @DBOS.step()
 def _step_mark_terminal(params: dict[str, Any], result: dict[str, Any]) -> None:
     mark_task_terminal(Path(params["home"]), str(params.get("task_id") or ""), result)
+
+
+@DBOS.step()
+def _step_load_summary(
+    home_s: str, sample: str, run_dir_s: str | None = None
+) -> dict[str, Any]:
+    """DBOS step wrapper for reading a sample summary deterministically on replay."""
+    return _load_summary(Path(home_s), sample, Path(run_dir_s) if run_dir_s else None)
+
+
+@DBOS.step()
+def _step_build_and_store_mine_manifest(
+    home_s: str,
+    task_id: str,
+    workspace_s: str,
+    script_text: str,
+    sandbox_image: str,
+    command: list[str],
+) -> dict[str, Any]:
+    """DBOS step wrapper for building & persisting the immutable mine manifest."""
+    from bacmap.tasks.engine._outcomes import _build_mine_manifest, store_task_manifest
+
+    manifest = _build_mine_manifest(
+        Path(workspace_s),
+        script_text=script_text,
+        sandbox_image=sandbox_image,
+        command=command,
+    )
+    store_task_manifest(Path(home_s), task_id, manifest)
+    return manifest
 
 
 @DBOS.step()
@@ -1235,6 +1332,13 @@ def _status_is_stopped(out: dict[str, Any]) -> bool:
     return str(out.get("status") or "") in {"CANCELLED", "PAUSED"}
 
 
+def _is_checkpoint_pause(out: dict[str, Any]) -> bool:
+    return (
+        str(out.get("status") or "") == "PAUSED"
+        and str(out.get("message") or "").startswith("checkpoint:")
+    )
+
+
 def _stopped_output(params: dict[str, Any]) -> dict[str, Any] | None:
     """步骤体内（DBOS step）使用的轻量停止检查：返回停止信封而不写终态。"""
     task_id = str(params.get("task_id") or "")
@@ -1254,15 +1358,31 @@ def _stopped_output(params: dict[str, Any]) -> dict[str, Any] | None:
 @DBOS.step()
 def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
     """analyze 资源预检（DBOS 步骤：重放必须看到同一结果，不能在工作流体读盘分支）。"""
-    from bacmap.core.pipeline.resources import preflight_resources
+    from bacmap.core.pipeline.resources import preflight_resources, workflow_config
 
     home = Path(str(params["home"]))
+
+    cfg = workflow_config(home)
+    taxonomy_validation = params.get("taxonomy_validation")
+    if taxonomy_validation is None:
+        taxonomy_validation = bool(cfg.get("taxonomy_validation", False))
+    species_mode = str(params.get("species_mode") or cfg.get("species_mode") or "marker")
+    species_escalation = params.get("species_escalation")
+    if species_escalation is None:
+        species_escalation = bool(cfg.get("species_escalation", False))
+    species_mode_max = str(
+        params.get("species_mode_max") or cfg.get("species_mode_max") or "all"
+    )
     try:
         preflight = preflight_resources(
             home,
             list(params.get("samples") or []),
             annotation=bool(params.get("annotation", True)),
             selection=_panel_selection(home, params),
+            taxonomy_validation=bool(taxonomy_validation),
+            species_mode=species_mode,
+            species_escalation=bool(species_escalation),
+            species_mode_max=species_mode_max,
         )
     except Exception:  # 预检自身异常不应把可运行的分析判死
         logger.exception("resource preflight crashed; continuing without it")
@@ -1369,7 +1489,7 @@ def analyze_workflow(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"status": "SUCCEEDED", "run_id": run["run_id"], "gates": {}}
     text = params.get("interpretation_text", "")
     for s in params["samples"]:
-        summary = _load_summary(home, s, run_dir)
+        summary = _step_load_summary(str(home), s, run_dir_s)
         object_id: str | None = None
         if summary:
             object_id = _step_ingest_gom(str(home), s, run["run_id"], summary)
@@ -1729,19 +1849,18 @@ def mine_workflow(params: dict[str, Any]) -> dict[str, Any]:
         }
         _step_mark_terminal(params, failed)
         return failed
-    from bacmap.tasks.engine._outcomes import _build_mine_manifest, store_task_manifest
-
     workspace = Path(
         result.get("workspace")
         or (Path(params["home"]) / "workspaces" / str(params["task_id"]))
     )
-    manifest = _build_mine_manifest(
-        workspace,
-        script_text=str(params.get("script", "")),
-        sandbox_image=str(params.get("sandbox_image") or "docker://python:3.12-slim"),
-        command=["python", "analysis.py"],
+    manifest = _step_build_and_store_mine_manifest(
+        str(params["home"]),
+        str(params.get("task_id") or ""),
+        str(workspace),
+        str(params.get("script", "")),
+        str(params.get("sandbox_image") or "docker://python:3.12-slim"),
+        ["python", "analysis.py"],
     )
-    store_task_manifest(Path(params["home"]), str(params.get("task_id") or ""), manifest)
     gate = _step_mining_gate(manifest["artifacts"], None)
     _step_gate_audit(params["home"], params["task_id"], gate)
     out = {
@@ -2117,6 +2236,8 @@ def research_workflow(params: dict[str, Any]) -> dict[str, Any]:
     else:
         out = _step_research_session(params)
     if _status_is_stopped(out):
+        if _is_checkpoint_pause(out):
+            _step_mark_terminal(params, out)
         return out
     stopped = _workflow_guard(params)
     if stopped is not None:
@@ -2230,6 +2351,8 @@ def curate_workflow(params: dict[str, Any]) -> dict[str, Any]:
         return stopped
     out = _step_curate_build(params)
     if _status_is_stopped(out):
+        if _is_checkpoint_pause(out):
+            _step_mark_terminal(params, out)
         return out
     stopped = _workflow_guard(params)
     if stopped is not None:
@@ -2242,7 +2365,7 @@ def curate_workflow(params: dict[str, Any]) -> dict[str, Any]:
 
 # DbosTaskEngine 延迟 re-export（task_engine 反向引用本模块的 workflow，
 # 顶部互相导入会循环；底部导入时双方均已定义完毕）。
-from bacmap.tasks.engine.task_engine import DbosTaskEngine  # noqa: E402,F401
+from bacmap.tasks.engine.task_engine import DbosTaskEngine  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # record 工作流（v1.7：元数据 / 化验 / 知识库——写操作仍只经任务层）
@@ -3226,6 +3349,8 @@ def record_workflow(params: dict[str, Any]) -> dict[str, Any]:
         _step_mark_terminal(params, failed)
         return failed
     if _status_is_stopped(out):
+        if _is_checkpoint_pause(out):
+            _step_mark_terminal(params, out)
         return out
     stopped = _workflow_guard(params)
     if stopped is not None:

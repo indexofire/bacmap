@@ -14,13 +14,19 @@ Snakemake DAG 自动编排所有依赖，无需人为逐步触发。
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from _common import validate_all_sample_names
 
 from bacmap.config import RESULTS_DIR, WORKFLOWS_DIR
+from bacmap.core.analysis.species_modes import SPECIES_MODES
+from bacmap.core.analysis.taxonomy_env import taxonomy_env
 from bacmap.store.sample_summary import (
     classify_samples,
     read_summary,
@@ -48,23 +54,17 @@ def validate_sample(sample: str) -> None:
         sys.exit(1)
 
 
-SPECIES_MODES = [
-    "marker", "ani", "mash", "sourmash", "gtdbtk", "all",
-    # legacy aliases accepted by older configs/scripts
-    "simple", "panel", "skani_gtdb", "mash_refseq", "standard",
-]
-
-
 def run_snakemake(
     targets: list[str],
     cores: int = 8,
     timeout: int = 7200,
     config_overrides: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> bool:
-    import os
-
-    env = dict(os.environ)
+    env = taxonomy_env(dict(os.environ))
     env["PATH"] = f"{PIXI_BIN}:{env['PATH']}"
+    if env_overrides:
+        env.update(env_overrides)
 
     cmd = [
         str(PIXI_BIN / "snakemake"),
@@ -85,16 +85,28 @@ def run_snakemake(
     print(f"Cores: {cores}")
     print(f"{'=' * 60}\n")
 
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(WORKFLOW_DIR),
+        env=env,
+        start_new_session=True,
+    )
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(WORKFLOW_DIR),
-            env=env,
-            timeout=timeout,
-        )
-        return result.returncode == 0
+        rc = proc.wait(timeout=timeout)
+        return rc == 0
     except subprocess.TimeoutExpired:
-        print(f"\n❌ Snakemake 超时 ({timeout}s)。可能卡在锁等待或资源争用。")
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        print(f"\n❌ Snakemake 超时 ({timeout}s)。已终止整个进程组。")
         print(f"   检查: snakemake --unlock (在 {WORKFLOW_DIR} 下)")
         return False
 
@@ -226,6 +238,24 @@ def main() -> int:
         choices=SPECIES_MODES,
         help="Species identification method (default: config.yaml species_mode)",
     )
+    parser.add_argument(
+        "--species-escalation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Escalate unresolved species markers (default: config.yaml species_escalation)",
+    )
+    parser.add_argument(
+        "--species-mode-max",
+        dest="species_mode_max",
+        choices=SPECIES_MODES,
+        help="Highest mode in the escalation ladder (default: config.yaml species_mode_max)",
+    )
+    parser.add_argument(
+        "--taxonomy-validation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run CheckM2 + GTDB-Tk validation (gside validate; taxonomy env)",
+    )
     args = parser.parse_args()
 
     has_action = bool(
@@ -287,12 +317,26 @@ def main() -> int:
         return 1
 
     validate_all_sample_names()
+    config_overrides: dict[str, str] = {}
     if args.species_mode:
-        success = run_snakemake(
-            targets, args.cores, config_overrides={"species_mode": args.species_mode}
+        config_overrides["species_mode"] = args.species_mode
+    if args.species_mode_max:
+        config_overrides["species_mode_max"] = args.species_mode_max
+    env_overrides: dict[str, str] = {}
+    if args.species_escalation is not None:
+        env_overrides["BACMAP_SPECIES_ESCALATION"] = (
+            "1" if args.species_escalation else "0"
         )
-    else:
-        success = run_snakemake(targets, args.cores)
+    if args.taxonomy_validation is not None:
+        env_overrides["BACMAP_TAXONOMY_VALIDATION"] = (
+            "1" if args.taxonomy_validation else "0"
+        )
+    success = run_snakemake(
+        targets,
+        args.cores,
+        config_overrides=config_overrides or None,
+        env_overrides=env_overrides or None,
+    )
 
     if success:
         if args.snp:

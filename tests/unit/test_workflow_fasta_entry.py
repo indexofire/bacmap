@@ -142,6 +142,34 @@ class TestFastqsEvidenceChain:
         assert files == [wf_home / "gs" / "ASM-001" / "ASM-001.fasta"]
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('species_mode: "marker"', 'species_mode: "all"'),
+        ('species_mode: "marker"', 'species_mode: "gtdbtk"'),
+        ("species_escalation: false", "species_escalation: true"),
+    ],
+)
+def test_gtdbtk_modes_require_ncbi_metadata_file(wf_home: Path, monkeypatch, old, new):
+    monkeypatch.delenv("BACMAP_GTDBTK_NCBI_METADATA", raising=False)
+    monkeypatch.delenv("BACMAP_REFS_DIR", raising=False)
+    cfg = wf_home / "workflows" / "bacmap" / "config" / "config.yaml"
+    text = cfg.read_text(encoding="utf-8")
+    assert old in text
+    cfg.write_text(text.replace(old, new, 1), encoding="utf-8")
+    asm_dir = wf_home / "gs" / "ASM-NCBI-MISSING"
+    asm_dir.mkdir(parents=True)
+    (asm_dir / "ASM-NCBI-MISSING.fasta").write_text(">c1\nACGTACGTACGT\n", encoding="utf-8")
+    _write_samples(
+        wf_home,
+        ["ASM-NCBI-MISSING\tSalmonella\t\t\tgs/ASM-NCBI-MISSING/ASM-NCBI-MISSING.fasta"],
+    )
+    proc = _dry(wf_home, "ASM-NCBI-MISSING")
+    assert proc.returncode != 0
+    output = proc.stdout + proc.stderr
+    assert "gtdbtk-ncbi-metadata" in output or "species_ncbi_metadata" in output
+
+
 def test_ncbi_metadata_flag_is_added_when_default_file_exists(wf_home: Path):
     metadata = wf_home / "refs" / "gside" / "bac120_metadata.tsv.gz"
     metadata.parent.mkdir(parents=True)

@@ -85,6 +85,7 @@ curl -fsSL https://bacmap.dev/install.sh | bash -s -- --yes --mode lab --lang zh
 --typing-mode M       mlst | cgmlst | both | none (default: both)
 --with-db             legacy alias for --db-profile full
 --skip-db             alias for --db-profile skip
+--with-taxonomy | --no-taxonomy  install/skip CheckM2 + GTDB-Tk (taxonomy env; --yes default: skip)
 --with-systemd | --no-systemd | --no-start
 --dry-run             print the plan and change nothing
 --uninstall           stop the console and remove shims/unit (data is kept)
@@ -186,6 +187,15 @@ What `pixi install` provides:
   use (public-health surveillance, academic research).
 - **A separate `recomb` environment** with Gubbins for optional recombination detection, because
   its IQ-TREE pin conflicts with the main pipeline; run it with `pixi run -e recomb …`.
+- **A separate `taxonomy` environment** with **CheckM2** and **GTDB-Tk** for optional
+  assembly-quality/taxonomy validation (`gside validate`). It does not inherit `default`, so
+  CheckM2's TensorFlow stack never joins the main environment's SPAdes/setuptools solve. Install it
+  with `pixi install -e taxonomy` (or `pixi install --all`), then run
+  `pixi run -e taxonomy gside validate <contigs.fasta> -o <out_dir> --threads N`. The interactive
+  installer asks whether to install it (default: no); choosing yes installs the `taxonomy`
+  environment and prints database download guidance. Non-interactive runs skip it unless
+  `--with-taxonomy` (or `--all-envs`) is passed. To run validation from the default environment's
+  `gside`, set `GSIDE_PIXI_BIN=$PWD/.pixi/envs/taxonomy/bin`.
 - **Trycycler is not installed by default**: its conda package requires Python <3.11 while bacmap
   runs on 3.12; provide a `trycycler` executable separately for the advanced `platform=trycycler` path.
 
@@ -193,7 +203,7 @@ The development environment is separate:
 
 ```bash
 pixi install -e dev
-pixi run -e dev test        # pytest (current baseline: 2061 passed)
+pixi run -e dev test        # pytest (current baseline: 3603 passed)
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
 pixi run -e dev contracts   # import-linter dependency contracts
@@ -347,18 +357,25 @@ pixi run python scripts/fetch_reference_genomes.py --only salmonella,vpara
 The accession table is `src/bacmap/workflow/config/reference_accessions.yaml`; existing files are
 skipped unless `--force` is given, and failures are non-fatal unless `--strict`.
 
-Large optional databases (CheckM2, GTDB-Tk) are located through environment variables:
+Large optional databases (CheckM2, GTDB-Tk) are located through environment variables. The tools
+themselves live in the isolated `taxonomy` environment (`pixi install -e taxonomy`):
 
 ```bash
-export CHECKM2_DB=/srv/db/checkm2
+export CHECKM2_DB=/srv/db/checkm2   # bacmap convention
+export CHECKM2DB=/srv/db/checkm2    # gside validate reads this variable name
 export GTDBTK_DATA_PATH=/srv/db/gtdbtk
+
+pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
+# writes validation/validation.json (CheckM2 completeness/contamination + GTDB-Tk classification)
 ```
 
 GTDB-Tk species calls can include NCBI names. Place the GTDB metadata table at
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or override
-`BACMAP_GTDBTK_NCBI_METADATA`); the workflow then passes
-`--gtdbtk-ncbi-metadata` automatically and records `ncbi_species` as the
-species call. Without the file, GTDB labels are used.
+`BACMAP_GTDBTK_NCBI_METADATA`); whenever `species_mode` or its escalation
+ladder invokes `gtdbtk`/`all`, the workflow requires this file, passes
+`--gtdbtk-ncbi-metadata` automatically, and records `ncbi_species` as the
+species call. Without the file those modes fail fast instead of silently
+falling back to GTDB labels.
 
 Register external tool databases in `$BACMAP_HOME/refs/manifest.json` so every run record can name
 the exact versions used:

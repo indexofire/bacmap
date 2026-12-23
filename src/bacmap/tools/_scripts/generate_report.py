@@ -44,12 +44,16 @@ RESULTS_DIR = RESULTS_DIR
 CONFIG_PATH = WORKFLOWS_DIR / "bacmap" / "config" / "config.yaml"
 
 
+def _esc(value: object) -> str:
+    return html.escape(str(value))
+
+
 def _row(label: str, value: str, ok: bool = True) -> str:
     # P2-1：值域含样本衍生字符串（基因名/血清型/verdict），统一转义防 HTML 注入
     cls = "ok" if ok else "fail"
     return (
-        f'<tr><td class="label">{html.escape(str(label))}</td>'
-        f'<td class="{cls}">{html.escape(str(value))}</td></tr>'
+        f'<tr><td class="label">{_esc(label)}</td>'
+        f'<td class="{cls}">{_esc(value)}</td></tr>'
     )
 
 
@@ -280,15 +284,16 @@ def _compute_projection(profile: CgmlstProfile, species: str) -> ProjectionResul
 
 
 def _verdict_badge_html(verdict: Verdict) -> str:
-    label = str(verdict).upper()
-    return f'<div class="cgmlst-verdict-badge cgmlst-verdict-{verdict}">{label}</div>'
+    label = _esc(str(verdict).upper())
+    verdict_cls = _esc(verdict)
+    return f'<div class="cgmlst-verdict-badge cgmlst-verdict-{verdict_cls}">{label}</div>'
 
 
 def _cgmlst_nearest_table(projection: ProjectionResult) -> str:
     if not projection.nearest:
         return ""
     rows = "".join(
-        f'<tr><td>{i + 1}</td><td>{m.sample_id}</td><td class="dist">{m.distance}</td></tr>'
+        f'<tr><td>{i + 1}</td><td>{_esc(m.sample_id)}</td><td class="dist">{_esc(m.distance)}</td></tr>'
         for i, m in enumerate(projection.nearest)
     )
     return f"""
@@ -301,7 +306,7 @@ def _cgmlst_nearest_table(projection: ProjectionResult) -> str:
 def _cgmlst_caveats_html(caveats: list[str]) -> str:
     if not caveats:
         return ""
-    items = "".join(f"<li>{c}</li>" for c in caveats)
+    items = "".join(f"<li>{_esc(c)}</li>" for c in caveats)
     return f'<div class="cgmlst-caveats"><strong>Caveats:</strong><ul>{items}</ul></div>'
 
 
@@ -1115,8 +1120,8 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     v_review = '<span class="warn">需要人工审核</span>' if verification.needs_human_review else ""
 
     check_rows = "".join(
-        f'<tr><td>{c.name}</td><td class="{"ok" if c.passed else "fail"}">'
-        f"{'PASS' if c.passed else 'FAIL'} · {c.message}</td></tr>"
+        f'<tr><td>{_esc(c.name)}</td><td class="{"ok" if c.passed else "fail"}">'
+        f"{'PASS' if c.passed else 'FAIL'} · {_esc(c.message)}</td></tr>"
         for c in verification.checks
     )
 
@@ -1207,7 +1212,7 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
     toc_items.append(("evidence", "证据链"))
     report_nav = _render_report_nav(sample_id, toc_items)
     toc_links = "".join(
-        f'<a href="#{anchor}">{label}</a>' for anchor, label in toc_items
+        f'<a href="#{_esc(anchor)}">{_esc(label)}</a>' for anchor, label in toc_items
     )
     status_label = (
         "ALL PASSED"
@@ -1222,7 +1227,7 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="bacmap-report" content="13">
-<title>{sample_id} · 分析报告 · bacmap</title>
+<title>{_esc(sample_id)} · 分析报告 · bacmap</title>
 <style>
   :root {{
     --bg: #08090a;
@@ -1564,17 +1569,17 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
   </details>
   <header class="pagehead">
     <div class="eyebrow">bacmap · 全基因组分析报告</div>
-    <h1>{sample_id}</h1>
+    <h1>{_esc(sample_id)}</h1>
     <div class="meta">
       生成时间 <span class="mono">{datetime.now().strftime("%Y-%m-%d %H:%M")}</span>
-      · 物种 <span class="mono">{species_display}</span>
-      · MLST <span class="mono">{st}</span>
+      · 物种 <span class="mono">{_esc(species_display)}</span>
+      · MLST <span class="mono">{_esc(st)}</span>
     </div>
-    <span class="badge {status_class}">Verifier: {status_label}</span>
+    <span class="badge {status_class}">Verifier: {_esc(status_label)}</span>
     {v_review}
     <div class="pagehead__actions">
       <a href="?download=1">下载 HTML</a>
-      <a href="/console/samples/{sample_id}">返回控制台</a>
+      <a href="/console/samples/{_esc(sample_id)}">返回控制台</a>
     </div>
   </header>
 
@@ -1626,8 +1631,8 @@ def generate_html(sample_id: str, summary: dict, verification, output_path: Path
 
   <section class="card evidence" id="evidence">
     <h2>三元证据链</h2>
-    <p><strong>strain_id:</strong> <span class="mono">{sample_id}</span></p>
-    <p><strong>pipeline_version:</strong> <span class="mono">{summary.get("pipeline_version", "salmonella-workflow-v0.1")}</span></p>
+    <p><strong>strain_id:</strong> <span class="mono">{_esc(sample_id)}</span></p>
+    <p><strong>pipeline_version:</strong> <span class="mono">{_esc(summary.get("pipeline_version", "salmonella-workflow-v0.1"))}</span></p>
     <p><strong>tool_versions:</strong> fastp, Shovill 1.4.2, blastn 2.17.0+, gspec, gmlst, Bakta 1.12, eggNOG-mapper, QUAST, AMRFinderPlus 4.2.7</p>
     <p><strong>database_versions:</strong> CARD, VFDB, PlasmidFinder, PubMLST salmonella_2</p>
   </section>
@@ -1663,10 +1668,10 @@ def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str
     drowning the upper triangle in duplicate saturation.
     """
     max_d = max(distances.values()) if distances else 1
-    header = "".join(f"<th>{s}</th>" for s in samples)
+    header = "".join(f"<th>{_esc(s)}</th>" for s in samples)
     rows = ""
     for i, s1 in enumerate(samples):
-        cells = f"<td class='label'>{s1}</td>"
+        cells = f"<td class='label'>{_esc(s1)}</td>"
         for j, s2 in enumerate(samples):
             if i == j:
                 cells += "<td style='text-align:center;color:#aaa;'>—</td>"
@@ -1692,8 +1697,8 @@ def _phylotree_block_html(container_id: str, fallback_id: str, newick: str) -> s
     """
     newick_escaped = newick.replace("\\", "\\\\").replace("'", "\\'")
     return f"""
-<div id="{container_id}"></div>
-<div class="fallback-tree" id="{fallback_id}">{newick}</div>
+<div id="{_esc(container_id)}"></div>
+<div class="fallback-tree" id="{_esc(fallback_id)}">{_esc(newick)}</div>
 <script>
 if (typeof d3 !== 'undefined' && typeof phylotree !== 'undefined') {{
     var tree = d3.layout.phylotree()
@@ -1717,10 +1722,10 @@ def generate_cohort_html(snp_summary: dict, output_path: Path):
 
     max_d = max(distances.values()) if distances else 1
 
-    dist_header = "".join(f"<th>{s}</th>" for s in samples)
+    dist_header = "".join(f"<th>{_esc(s)}</th>" for s in samples)
     dist_rows = ""
     for i, s1 in enumerate(samples):
-        cells = f"<td class='label'>{s1}</td>"
+        cells = f"<td class='label'>{_esc(s1)}</td>"
         for j, s2 in enumerate(samples):
             if i == j:
                 cells += "<td style='text-align:center;color:#aaa;'>—</td>"

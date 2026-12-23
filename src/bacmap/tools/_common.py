@@ -13,12 +13,16 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from bacmap.config import (
+    BACMAP_HOME as _BACMAP_HOME,
+)
 from bacmap.config import (
     DB_PATH as _DEFAULT_DB_PATH,
 )
@@ -44,6 +48,7 @@ __all__ = [
     "_resolve_path",
     "_run_cmd",
     "_run_project_script",
+    "_validate_input_file",
     "_validate_sample_id",
     "_which_or_error",
     "logger",
@@ -117,7 +122,12 @@ def _detect_format(path: str, hint: str = "auto") -> str:
     return fmt if fmt else "fasta"
 
 
-def _run_cmd(cmd: list[str], timeout: int = 3600) -> dict[str, Any]:
+def _run_cmd(
+    cmd: list[str],
+    timeout: int = 3600,
+    *,
+    max_stdout: int | None = 8000,
+) -> dict[str, Any]:
     """Run a subprocess, return {returncode, stdout, stderr}."""
     logger.info("Running: %s", " ".join(cmd))
     proc = subprocess.run(
@@ -127,9 +137,14 @@ def _run_cmd(cmd: list[str], timeout: int = 3600) -> dict[str, Any]:
         timeout=timeout,
         env=_PIXI_ENV,
     )
+    stdout = (
+        proc.stdout[-max_stdout:]
+        if max_stdout is not None and len(proc.stdout) > max_stdout
+        else proc.stdout
+    )
     return {
         "returncode": proc.returncode,
-        "stdout": proc.stdout[-8000:] if len(proc.stdout) > 8000 else proc.stdout,
+        "stdout": stdout,
         "stderr": proc.stderr[-4000:] if len(proc.stderr) > 4000 else proc.stderr,
     }
 
@@ -173,3 +188,86 @@ def _validate_sample_id(sample_id: str) -> bool:
     if not sample_id or sample_id in (".", ".."):
         return False
     return _SAMPLE_ID_RE.match(sample_id) is not None
+
+
+_SENSITIVE_SYSTEM_ROOTS = tuple(
+    Path(p)
+    for p in (
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+    )
+)
+_SENSITIVE_COMPONENTS = frozenset(
+    {".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store"}
+)
+
+
+def _configured_allowed_roots() -> tuple[Path, ...]:
+    """Optional explicit root allowlist from BACMAP_ALLOWED_ROOTS / BACMAP_TOOL_ALLOWED_ROOTS."""
+    raw = (
+        os.environ.get("BACMAP_TOOL_ALLOWED_ROOTS")
+        or os.environ.get("BACMAP_ALLOWED_ROOTS")
+        or ""
+    ).strip()
+    if not raw:
+        return ()
+    roots: list[Path] = []
+    for entry in raw.split(os.pathsep):
+        token = entry.strip()
+        if token:
+            roots.append(Path(token).expanduser().resolve())
+    home_root = Path(_BACMAP_HOME).expanduser().resolve()
+    if home_root not in roots:
+        roots.append(home_root)
+    return tuple(roots)
+
+
+def _validate_input_file(
+    raw_path: str,
+    *,
+    not_found_label: str = "File",
+) -> tuple[Path | None, str]:
+    """Resolve and confine a tool input file path.
+
+    Rejects control characters, sensitive system/credential paths, non-regular
+    files (directories/devices/FIFOs), and escapes outside configured allowed
+    roots when ``BACMAP_ALLOWED_ROOTS``/``BACMAP_TOOL_ALLOWED_ROOTS`` is set.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, f"{not_found_label} not found: {raw_path}"
+    if any(ord(ch) < 32 for ch in raw_path):
+        return None, f"Invalid {not_found_label.lower()} path: control characters are not allowed"
+
+    resolved = Path(raw_path).expanduser().resolve()
+    if resolved == Path(resolved.anchor):
+        return None, f"Access denied: refusing sensitive system path ({not_found_label.lower()})"
+    if any(resolved == root or root in resolved.parents for root in _SENSITIVE_SYSTEM_ROOTS):
+        return None, f"Access denied: refusing sensitive system path ({not_found_label.lower()})"
+    if {p.lower() for p in resolved.parts} & _SENSITIVE_COMPONENTS:
+        return (
+            None,
+            f"Access denied: refusing sensitive credential path ({not_found_label.lower()})",
+        )
+
+    allowed = _configured_allowed_roots()
+    if allowed and not any(resolved == root or root in resolved.parents for root in allowed):
+        return None, f"Access denied: {not_found_label.lower()} path is outside allowed roots"
+
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None, f"{not_found_label} not found: {resolved}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{not_found_label} not found (not a regular file): {resolved}"
+    return resolved, ""

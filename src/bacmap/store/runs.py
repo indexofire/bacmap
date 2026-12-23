@@ -13,13 +13,14 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
@@ -119,6 +120,22 @@ class AnalysisRun(BaseModel):
     base_run_id: str = ""
     reanalysis_steps: list[str] = []
     manifest_sha256: str = ""
+
+
+def _connect_rw(
+    db_path: Path,
+    *,
+    isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED",
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=isolation_level)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def _connect_ro(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 
 def file_sha256(path: Path, chunk: int = 1 << 20) -> str:
@@ -337,7 +354,7 @@ def create_run(
 
     target = Path(db_path or (BACMAP_HOME / "runs.sqlite"))
     migrate(target, RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(target)) as conn, conn:
+    with closing(_connect_rw(target)) as conn, conn:
         conn.execute(
             "INSERT INTO analysis_runs (run_id, task_id, strain_ids, workflow, workflow_commit,"
             " workflow_dirty, started_at, finished_at, resolved_config, config_sha256,"
@@ -373,7 +390,7 @@ def finish_run(
     from bacmap.config import BACMAP_HOME
 
     target = Path(db_path or (BACMAP_HOME / "runs.sqlite"))
-    with closing(sqlite3.connect(target)) as conn, conn:
+    with closing(_connect_rw(target)) as conn, conn:
         row = conn.execute(
             "SELECT finished_at, manifest_sha256 FROM analysis_runs WHERE run_id = ?",
             (run.run_id,),
@@ -395,7 +412,7 @@ def finish_run(
             run.manifest_sha256 = sealed.manifest_sha256
         return
     run.finished_at = datetime.now(UTC)
-    with closing(sqlite3.connect(target)) as conn, conn:
+    with closing(_connect_rw(target)) as conn, conn:
         conn.execute(
             "UPDATE analysis_runs SET finished_at = ?"
             " WHERE run_id = ? AND finished_at IS NULL AND manifest_sha256 = ''",
@@ -409,7 +426,7 @@ def mark_ingested(run_id: str, db_path: Path) -> None:
     ``ingested_at`` 属于可变生命周期字段，不进入 manifest 封存载荷；因此入库后
     无需改写 run_manifest.json 或 manifest_sha256，数据库行与 manifest 仍一致。
     """
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+    with closing(_connect_rw(db_path)) as conn, conn:
         conn.execute(
             "UPDATE analysis_runs SET ingested_at = ?"
             " WHERE run_id = ? AND ingested_at IS NULL",
@@ -443,7 +460,7 @@ def list_runs(
     clause = order_clause(
         RUN_SORT_FIELDS, sort, order, tiebreak="run_id", default="started_at"
     )
-    conn = sqlite3.connect(db_path)
+    conn = _connect_rw(db_path)
     conn.row_factory = sqlite3.Row
     # 排序列只来自白名单常量（RUN_SORT_FIELDS），值一律 ? 绑定。
     sql = (
@@ -466,7 +483,7 @@ def list_runs(
 def count_runs(db_path: Path) -> int:
     """运行记录总数（分页用）。"""
     migrate(Path(db_path), RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(_connect_rw(db_path)) as conn:
         row = conn.execute("SELECT COUNT(*) FROM analysis_runs").fetchone()
     return int(row[0]) if row else 0
 
@@ -483,7 +500,7 @@ def _task_state(home: Path, task_id: str) -> str:
             " tasks database is missing; refusing to purge artifacts"
         )
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        with closing(_connect_ro(db)) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -504,7 +521,7 @@ def _task_state(home: Path, task_id: str) -> str:
 
 def _ensure_task_exclusive(db_path: Path, run_id: str, task_id: str) -> None:
     """同一 task_id 只允许一条运行记录，防止共享产物目录被误删。"""
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(_connect_rw(db_path)) as conn:
         rows = conn.execute(
             "SELECT run_id FROM analysis_runs WHERE task_id = ?", (task_id,)
         ).fetchall()
@@ -523,9 +540,7 @@ def _gom_run_dir_references(home: Path, run_dir: Path) -> list[str]:
         return []
     run_resolved = run_dir.resolve()
     try:
-        with closing(
-            sqlite3.connect(f"file:{gom_db}?mode=ro", uri=True, timeout=10)
-        ) as conn:
+        with closing(_connect_ro(gom_db)) as conn:
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table'"
                 " AND name = 'file_artifacts'"
@@ -586,9 +601,7 @@ def _baseline_run_dir_references(
         run_rel = ""
     refs: list[str] = []
     try:
-        with closing(
-            sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
-        ) as conn:
+        with closing(_connect_ro(db)) as conn:
             tables = {
                 str(r[0])
                 for r in conn.execute(
@@ -657,7 +670,7 @@ def _purged_at(db_path: Path, run_id: str) -> str | None:
     if not Path(db_path).is_file():
         return None
     migrate(Path(db_path), RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(_connect_rw(db_path)) as conn:
         row = conn.execute(
             "SELECT purged_at FROM run_artifact_purges"
             " WHERE run_id = ? ORDER BY purged_at DESC LIMIT 1",
@@ -709,7 +722,7 @@ def _purge_quarantined(
                 f"{', '.join(late_refs[:5])}; refusing to purge artifacts"
             )
         migrate(db_path, RUNS_MIGRATIONS)
-        conn = sqlite3.connect(db_path, timeout=30)
+        conn = _connect_rw(db_path, isolation_level=None)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "INSERT INTO run_artifact_purges"
@@ -851,7 +864,7 @@ def purge_run_artifacts(
 def read_run(run_id: str, db_path: Path) -> AnalysisRun | None:
     """从 analysis_runs 表读回一条运行记录（用于封存 manifest，ADR-18）。"""
     migrate(Path(db_path), RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(_connect_rw(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT * FROM analysis_runs WHERE run_id = ?", (run_id,)
@@ -866,7 +879,7 @@ def read_run_by_task(task_id: str, db_path: Path) -> AnalysisRun | None:
     if not task_id or not Path(db_path).is_file():
         return None
     migrate(Path(db_path), RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(_connect_rw(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT * FROM analysis_runs WHERE task_id = ?"
@@ -906,27 +919,49 @@ def _row_to_run(row: sqlite3.Row) -> AnalysisRun:
 def finalize_run(run_id: str, db_path: Path, runs_root: Path) -> AnalysisRun | None:
     """封存运行记录：补 finished_at、重算 manifest_sha256、落盘 run_manifest.json。
 
-    表与文件内容一致（ADR-18 §4.6）：先写文件再用其哈希回写表，两者同源。
-    ``ingested_at`` 是可变生命周期字段，不进入封存载荷。
+    表与文件内容一致（ADR-18 §4.6）：在 ``BEGIN IMMEDIATE`` 事务内序列化封存，
+    已封存记录保持幂等不变；新封存以 ``WHERE run_id = ? AND manifest_sha256 = ''``
+    防止并发覆盖。``ingested_at`` 是可变生命周期字段，不进入封存载荷。
     """
-    run = read_run(run_id, db_path)
-    if run is None:
-        return None
-    if run.finished_at is None:
-        run.finished_at = datetime.now(UTC)
-    run.manifest_sha256 = compute_manifest_sha256(run)
-    write_manifest(run, runs_root)
-    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+    migrate(Path(db_path), RUNS_MIGRATIONS)
+    with closing(_connect_rw(db_path, isolation_level=None)) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute(
-                "UPDATE analysis_runs SET finished_at = ?, manifest_sha256 = ?"
-                " WHERE run_id = ?",
-                (run.finished_at.isoformat(), run.manifest_sha256, run.run_id),
-            )
-            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM analysis_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None
+            run = _row_to_run(row)
+            if run.manifest_sha256 and run.finished_at is not None:
+                conn.execute("COMMIT")
+                manifest_path = runs_root / run.run_id / "run_manifest.json"
+                if not manifest_path.is_file():
+                    write_manifest(run, runs_root)
+                return run
+            had_hash = bool(run.manifest_sha256)
+            if run.finished_at is None:
+                run.finished_at = datetime.now(UTC)
+            run.manifest_sha256 = compute_manifest_sha256(run)
+            write_manifest(run, runs_root)
+            if had_hash:
+                conn.execute(
+                    "UPDATE analysis_runs SET finished_at = ?, manifest_sha256 = ?"
+                    " WHERE run_id = ? AND finished_at IS NULL",
+                    (run.finished_at.isoformat(), run.manifest_sha256, run.run_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE analysis_runs SET finished_at = ?, manifest_sha256 = ?"
+                    " WHERE run_id = ? AND manifest_sha256 = ''",
+                    (run.finished_at.isoformat(), run.manifest_sha256, run.run_id),
+                )
+            conn.execute("COMMIT")
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
     return run
 
@@ -936,7 +971,7 @@ def set_baseline_version(
 ) -> bool:
     """在封存前受控写入 ``baseline_version``（已封存记录拒绝修改）。"""
     migrate(Path(db_path), RUNS_MIGRATIONS)
-    with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+    with closing(_connect_rw(db_path, isolation_level=None)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
@@ -944,10 +979,10 @@ def set_baseline_version(
                 (run_id,),
             ).fetchone()
             if row is None:
-                conn.rollback()
+                conn.execute("ROLLBACK")
                 return False
             if str(row[0] or ""):
-                conn.rollback()
+                conn.execute("ROLLBACK")
                 raise ValueError(
                     f"run {run_id!r} is already sealed; baseline_version is immutable"
                 )
@@ -955,9 +990,10 @@ def set_baseline_version(
                 "UPDATE analysis_runs SET baseline_version = ? WHERE run_id = ?",
                 (baseline_version, run_id),
             )
-            conn.commit()
+            conn.execute("COMMIT")
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
     return True
 
@@ -998,9 +1034,13 @@ def write_manifest(run: AnalysisRun, runs_root: Path) -> Path:
     payload = manifest_payload(run)
     payload["manifest_sha256"] = run.manifest_sha256
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -1010,9 +1050,7 @@ def _verify_db_matches_manifest(
     if not db_path.is_file():
         return False
     try:
-        with closing(
-            sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-        ) as conn:
+        with closing(_connect_ro(db_path)) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT * FROM analysis_runs WHERE run_id = ?", (run_id,)

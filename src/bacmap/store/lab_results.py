@@ -64,8 +64,9 @@ class LabResultService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)  # 先建表/建目录，再连接（父目录可能尚不存在）
-        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.execute("PRAGMA journal_mode = WAL")
 
     def _row_to_result(self, row: sqlite3.Row) -> LabResult:
@@ -302,13 +303,33 @@ class LabResultService:
             params.append(interpretation)
         if strain_ids is not None:
             if not strain_ids:
-                conditions.append("1 = 0")  # 显式空集 → 不返回任何行
-            else:
-                placeholders = ", ".join("?" for _ in strain_ids)
+                return []
+            unique_ids = list(dict.fromkeys(strain_ids))
+            if len(unique_ids) <= 500:
+                placeholders = ", ".join("?" for _ in unique_ids)
                 conditions.append(
                     f"(subject_type = 'isolate' AND subject_id IN ({placeholders}))"
                 )
-                params.extend(strain_ids)
+                params.extend(unique_ids)
+            else:
+                all_rows: dict[str, sqlite3.Row] = {}
+                for i in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[i : i + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    chunk_conditions = [
+                        *conditions,
+                        f"(subject_type = 'isolate' AND subject_id IN ({placeholders}))",
+                    ]
+                    where = " WHERE " + " AND ".join(chunk_conditions)
+                    sql = f"SELECT * FROM lab_results{where} ORDER BY created_at DESC LIMIT ?"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
+                    for row in self._conn.execute(sql, [*params, *chunk, limit]).fetchall():
+                        all_rows[str(row["id"])] = row
+                ordered = sorted(
+                    all_rows.values(),
+                    key=lambda r: str(r["created_at"] or ""),
+                    reverse=True,
+                )[:limit]
+                return [self._row_to_result(r) for r in ordered]
 
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         sql = f"SELECT * FROM lab_results{where} ORDER BY created_at DESC LIMIT ?"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定

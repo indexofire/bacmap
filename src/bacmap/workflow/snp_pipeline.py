@@ -14,6 +14,7 @@ def _run_bcftools_step(
     *,
     bcftools: str,
     env: dict[str, str],
+    timeout: int = 3600,
 ) -> None:
     try:
         proc = subprocess.run(
@@ -22,7 +23,12 @@ def _run_bcftools_step(
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"bcftools {step} timed out after {timeout}s"
+        ) from exc
     except OSError as exc:
         raise RuntimeError(f"failed to execute bcftools {step}: {exc}") from exc
     if proc.returncode != 0:

@@ -27,6 +27,7 @@ const signature = ref('')
 const preview = ref<{ row: DagArtifactRow; type: string; value: unknown } | null>(null)
 
 let timer: number | undefined
+let followUpTimer: number | undefined
 
 const run = computed(() => view.value?.run ?? null)
 const nodes = computed(() => view.value?.nodes ?? [])
@@ -134,7 +135,11 @@ async function act(action: 'resume' | 'cancel' | 'approve' | 'reject') {
     await load()
     if (action === 'resume' || action === 'approve') {
       // 工作流重启有一小段延迟：补一次静默刷新，避免页面停在旧状态
-      window.setTimeout(() => load(true), 1500)
+      if (followUpTimer) window.clearTimeout(followUpTimer)
+      followUpTimer = window.setTimeout(() => {
+        followUpTimer = undefined
+        void load(true)
+      }, 1500)
     }
   } catch (exc) {
     actionError.value = transportError(exc)
@@ -196,6 +201,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (timer) window.clearTimeout(timer)
+  if (followUpTimer) window.clearTimeout(followUpTimer)
+  timer = undefined
+  followUpTimer = undefined
 })
 </script>
 
@@ -471,7 +479,7 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   margin-top: 7px;
   flex: none;
-  background: var(--muted);
+  background: var(--st-pending-dot);
 }
 
 .timeline__dot--succeeded {
@@ -513,8 +521,8 @@ onBeforeUnmount(() => {
 
 .chip {
   border: 1px solid var(--border);
-  background: var(--surface-2, transparent);
-  color: var(--text);
+  background: var(--surface-faint);
+  color: var(--text-2);
   border-radius: 999px;
   padding: 2px 10px;
   font-size: var(--fs-xs);

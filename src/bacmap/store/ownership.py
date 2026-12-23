@@ -60,8 +60,10 @@ def _connect(root: Path) -> sqlite3.Connection:
 
     db = root / "data" / "bacmap.sqlite"
     ensure_data_schema(db)
-    conn = sqlite3.connect(str(db), isolation_level=None)
+    conn = sqlite3.connect(str(db), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 

@@ -29,12 +29,12 @@ frontend/
 │   ├── api.ts              # /api/v1 客户端（cookie + CSRF）
 │   ├── router.ts           # /console/ 下的客户端路由
 │   ├── types.ts
-│   ├── components/         # AppShell / 状态徽章 / 图标 / 提交抽屉 / Toast
-│   ├── composables/        # 轮询、Toast
+│   ├── components/         # AppShell / 状态徽章 / 图标 / 提交抽屉 / curate 候选面板 / 物种下拉 / Toast
+│   ├── composables/        # 轮询、Toast、全局提交抽屉（useTaskDrawer）
 │   ├── lib/                # ECharts 按需加载、格式化
 │   ├── styles/             # tokens.css + app.css + themes/（内置主题）
 │   ├── themes.ts           # 内置主题注册表（名称/顺序/色板）
-│   └── views/              # Dashboard/Tasks/TaskDetail/Plans/Samples/GOM/Research/.../Search
+│   └── views/              # Dashboard/Tasks/TaskDetail/Plans/Samples/GOM/Baselines/Research/.../Search
 └── vite.config.ts          # base=/static/console/，outDir=../src/.../static/console
 ```
 
@@ -65,6 +65,21 @@ frontend/
   窗口高度（覆盖顶栏，提交任务无需顶栏可见）、紧凑顶栏；任务类型/测序数据来源/筛查数据库
   使用按钮组与 chips（筛查库只显示已安装库，管理员默认选择也过滤为已安装项），模板下载/
   上传/移除为按钮；说明文字只放在元素的 hover `title`，页面内联只保留错误与加载/文件状态。
+  `analyze` 另含「鉴定与验证」两列原生下拉网格（`task-options`/`task-select`）：`species_mode`、
+  `species_escalation`、`species_mode_max`、`taxonomy_validation`；每项首项为「部署默认」且空值
+  不发送，只提交用户显式覆盖的选项。
+- 抽屉里的 `curate` 是「范围 → 预览 → 提交」三步（v1.10.101）：`SpeciesCombobox.vue`（手绘 ARIA 1.2
+  combobox，不引入组件库，选项来自 `/api/v1/species`）写 `scope.pathogen`，高级 JSON 折叠保留；
+  `CurateCandidatePanel.vue` 由抽屉预览与任务详情审批页共用（`POST /api/v1/curate/preview` 与
+  `GET /api/v1/tasks/{id}/baseline-candidate` 同一视图形状），交互模式下可内联补录元数据（走既有
+  wetlab 接口，`replace=false` 合并）与切换代表运行；`empty_candidate` 时禁止提交。预览步骤抽屉
+  加宽到 `min(760px, 100vw)`。
+- 提交抽屉由 `AppShell.vue` 全局挂载（`composables/useTaskDrawer.ts`）：任务页与特征库页
+  （`views/BaselinesView.vue`，v1.10.102）都经 `openTaskDrawer({ taskType, scope, onCreated })` 在
+  **当前页**打开并可预填；`TaskDrawer` 的 `initial`/`initialSeq` props 负责应用预填。
+- 特征库页：发布历史（`GET /api/v1/baselines`）、待签批/构建中的 curate 任务、版本详情
+  （`?version=N`，复用 `CurateCandidatePanel` + 聚合统计快照）；`?new=<pathogen>` 深链接直接打开
+  预填好的抽屉。服务端永不返回审批 `signature`，页面只显示发布人。
 - 任务页提供 XLSX 测序数据登记表模板下载与上传（`GET /api/v1/sample-sheet/template.xlsx` /
   `POST /api/v1/sample-sheet/import`）；上传只创建带 `sample_sheet_id` 的 `analyze` 任务，
   登记仍在任务首步完成，不在上传接口直接改 `samples.tsv`。

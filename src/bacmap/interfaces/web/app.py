@@ -539,7 +539,7 @@ def create_app(
     # v1.10.30：周期进度 + 智能体回调投递（Web 进程通常承载长任务）。
     from bacmap.tasks.notifier import start as start_task_notifier
 
-    start_task_notifier(engine.home)
+    app.state.task_notifier = start_task_notifier(engine.home)
     # v1.10.75：分析/记录任务成功后，对研究热点查询器做增量匹配。
     from bacmap.interfaces.web.hotspot_watch import start as start_hotspot_watcher
 
@@ -640,6 +640,15 @@ def create_app(
             )
         except Exception:
             logger.warning("chat runtime shutdown failed", exc_info=True)
+        for attr in ("task_notifier", "hotspot_watcher"):
+            worker = getattr(app.state, attr, None)
+            if worker is None:
+                continue
+            try:
+                worker.stop()
+                worker.join(timeout=2.0)
+            except Exception:
+                logger.warning("%s shutdown failed", attr, exc_info=True)
 
     app.router.on_shutdown.append(_shutdown_chat_runtime)
     return app

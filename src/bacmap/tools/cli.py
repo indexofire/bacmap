@@ -7,6 +7,7 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -14,12 +15,29 @@ import tempfile
 from typing import Any
 
 from ._common import (
+    _PIXI_ENV,
     _resolve_path,
     _run_cmd,
     _which_or_error,
     logger,
     tool_handler,
 )
+
+
+def _run_cmd_full(cmd: list[str], timeout: int = 3600) -> dict[str, Any]:
+    """Invoke ``_run_cmd`` without 8 KB stdout truncation (compatible with 2-arg test stubs)."""
+    sig = inspect.signature(_run_cmd)
+    if "max_stdout" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return _run_cmd(cmd, timeout=timeout, max_stdout=None)
+    return _run_cmd(cmd, timeout=timeout)
+
+
+def _decode_stderr(stderr: Any) -> str:
+    if isinstance(stderr, bytes):
+        return stderr.decode(errors="replace")
+    return str(stderr or "")
 
 
 @tool_handler
@@ -124,7 +142,7 @@ def _blast_local(
         "6",
     ]
     try:
-        r = _run_cmd(cmd)
+        r = _run_cmd_full(cmd)
     finally:
         if tmp_path:
             try:
@@ -154,7 +172,7 @@ def _blast_local(
             )
 
     if out_file:
-        with open(out_file, "w") as f:
+        with open(_resolve_path(str(out_file)), "w") as f:
             f.write(r["stdout"])
 
     return json.dumps(
@@ -380,11 +398,35 @@ def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
 
     # Index reference if needed
     if not os.path.exists(ref_path + ".fai"):
-        subprocess.run(["samtools", "faidx", ref_path], capture_output=True, timeout=120)
+        idx = subprocess.run(
+            ["samtools", "faidx", ref_path],
+            capture_output=True,
+            timeout=120,
+            env=_PIXI_ENV,
+        )
+        if idx.returncode != 0:
+            return json.dumps(
+                {
+                    "error": "bcftools mpileup/call failed: samtools faidx failed",
+                    "stderr": _decode_stderr(idx.stderr)[-2000:],
+                }
+            )
 
     # Index BAM if needed
     if not os.path.exists(inp_path + ".bai"):
-        subprocess.run(["samtools", "index", inp_path], capture_output=True, timeout=120)
+        idx = subprocess.run(
+            ["samtools", "index", inp_path],
+            capture_output=True,
+            timeout=120,
+            env=_PIXI_ENV,
+        )
+        if idx.returncode != 0:
+            return json.dumps(
+                {
+                    "error": "bcftools mpileup/call failed: samtools index failed",
+                    "stderr": _decode_stderr(idx.stderr)[-2000:],
+                }
+            )
 
     mpileup_cmd = [
         "bcftools",
@@ -399,11 +441,14 @@ def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
 
     # 管道：mpileup | call > output
     # 注意：p1 的 stderr 必须落到临时文件（不是 PIPE）——否则 stderr 写满会阻塞 mpileup、
-    # 进而 p2 读不到 stdout 而死锁；且 p2 超时必须 kill p1，避免遗留进程。
-    import tempfile
-
+    # 进而 p2 读不到 stdout 而死锁；且 p2 超时或任何异常都必须 kill+wait p1，避免遗留进程。
     with tempfile.TemporaryFile() as mpileup_err:
-        p1 = subprocess.Popen(mpileup_cmd, stdout=subprocess.PIPE, stderr=mpileup_err)
+        p1 = subprocess.Popen(
+            mpileup_cmd,
+            stdout=subprocess.PIPE,
+            stderr=mpileup_err,
+            env=_PIXI_ENV,
+        )
         if p1.stdout is None:  # pragma: no cover — stdout=PIPE 保证非空
             raise RuntimeError("mpileup stdout pipe not established")
         try:
@@ -414,16 +459,21 @@ def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
                     stdout=f,
                     stderr=subprocess.PIPE,
                     timeout=600,
+                    env=_PIXI_ENV,
                 )
         except subprocess.TimeoutExpired:
             p1.kill()
             p1.wait()
             return json.dumps({"error": "bcftools call timed out (600s)"})
+        except BaseException:
+            p1.kill()
+            p1.wait()
+            raise
         finally:
             p1.stdout.close()
         rc1 = p1.wait()
         mpileup_err.seek(0)
-        err = mpileup_err.read().decode(errors="replace") + p2.stderr.decode(errors="replace")
+        err = mpileup_err.read().decode(errors="replace") + _decode_stderr(p2.stderr)
 
     if rc1 != 0 or p2.returncode != 0:
         return json.dumps({"error": "bcftools mpileup/call failed", "stderr": err[-2000:]})
@@ -485,7 +535,7 @@ def _var_query(inp: str, args: dict[str, Any]) -> str:
     cmd = ["bcftools", "query", "-f", qfmt, inp_path]
     if extra:
         cmd += extra.split()
-    r = _run_cmd(cmd)
+    r = _run_cmd_full(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": "bcftools query failed", "stderr": r["stderr"]})
 
@@ -545,15 +595,37 @@ def _var_consensus(inp: str, args: dict[str, Any]) -> str:
 
     # Index reference if needed
     if not os.path.exists(ref_path + ".fai"):
-        subprocess.run(["samtools", "faidx", ref_path], capture_output=True, timeout=120)
+        idx = subprocess.run(
+            ["samtools", "faidx", ref_path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=_PIXI_ENV,
+        )
+        if idx.returncode != 0:
+            return json.dumps(
+                {
+                    "error": "bcftools consensus failed: samtools faidx failed",
+                    "stderr": _decode_stderr(idx.stderr),
+                }
+            )
 
     cmd = ["bcftools", "consensus", "-f", ref_path, inp_path]
     if extra:
         cmd += extra.split()
     with open(out_path, "w") as f:
-        proc = subprocess.run(cmd, stdout=f, capture_output=True, text=True, timeout=3600)
+        proc = subprocess.run(
+            cmd,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3600,
+            env=_PIXI_ENV,
+        )
     if proc.returncode != 0:
-        return json.dumps({"error": "bcftools consensus failed", "stderr": proc.stderr})
+        return json.dumps(
+            {"error": "bcftools consensus failed", "stderr": _decode_stderr(proc.stderr)}
+        )
 
     return json.dumps(
         {

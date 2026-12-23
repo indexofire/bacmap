@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 
+from bacmap.core.analysis.species_modes import SPECIES_MODES
 from bacmap.tasks.spec import Approval, TaskType
 from bacmap.tools._common import _validate_sample_id
 
@@ -46,6 +47,28 @@ def _scope_from(value: str | dict[str, Any] | None) -> dict[str, Any] | None:
     return parsed
 
 
+def _apply_species_options(
+    params: dict[str, Any],
+    *,
+    species_mode: str | None,
+    species_escalation: bool | None,
+    species_mode_max: str | None,
+    taxonomy_validation: bool | None,
+) -> None:
+    for key, value in (
+        ("species_mode", species_mode),
+        ("species_mode_max", species_mode_max),
+    ):
+        if value is not None:
+            if value not in SPECIES_MODES:
+                raise HTTPException(400, f"未知物种鉴定模式: {value}")
+            params[key] = value
+    if species_escalation is not None:
+        params["species_escalation"] = species_escalation
+    if taxonomy_validation is not None:
+        params["taxonomy_validation"] = taxonomy_validation
+
+
 def submit_task_payload(
     task_type: str,
     samples: str | list[str] = "",
@@ -53,6 +76,10 @@ def submit_task_payload(
     panel_databases: list[str] | None = None,
     *,
     sample_sheet_id: str | None = None,
+    species_mode: str | None = None,
+    species_escalation: bool | None = None,
+    species_mode_max: str | None = None,
+    taxonomy_validation: bool | None = None,
 ) -> tuple[TaskType, dict[str, Any]]:
     """提交表单/JSON → (任务类型, 引擎参数)；非法值抛 HTTPException。"""
     try:
@@ -63,6 +90,20 @@ def submit_task_payload(
     # 参数，不经此入口（防止伪造 POST 产生空任务）。
     if tt not in _WEB_TASK_TYPES:
         raise HTTPException(400, f"任务类型 {tt.value!r} 不支持 Web 提交")
+    if tt is not TaskType.ANALYZE and any(
+        value is not None
+        for value in (
+            species_mode,
+            species_escalation,
+            species_mode_max,
+            taxonomy_validation,
+        )
+    ):
+        raise HTTPException(
+            400,
+            "species_mode/species_escalation/species_mode_max/"
+            "taxonomy_validation only apply to analyze tasks",
+        )
     params: dict[str, Any] = {}
     sample_list = _samples_from(samples)
     if sample_sheet_id is not None:
@@ -85,6 +126,13 @@ def submit_task_payload(
         if bad:
             raise HTTPException(400, f"未知筛查库: {', '.join(bad)}")
         params["panel_databases"] = list(dict.fromkeys(panel_databases))
+    _apply_species_options(
+        params,
+        species_mode=species_mode,
+        species_escalation=species_escalation,
+        species_mode_max=species_mode_max,
+        taxonomy_validation=taxonomy_validation,
+    )
     return tt, params
 
 

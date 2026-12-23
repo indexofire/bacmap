@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.config import BACMAP_HOME
+from bacmap.core.analysis.species_modes import SPECIES_MODES
 from bacmap.core.tool_selection import SelectionError
 from bacmap.interfaces.cli import selection as selection_cli
 from bacmap.interfaces.cli.parsers import add_subcommands
@@ -651,6 +652,124 @@ def _run_task_show(args: argparse.Namespace) -> None:
         c.print(f"  message: {_safe(st.message)}")
 
 
+def _run_baseline_ls(args: argparse.Namespace) -> None:
+    """v1.10.102：列出本地流行特征库已发布版本（只读，不启动引擎）。"""
+    from bacmap.store import baseline
+
+    db = Path(args.home) / "baseline.sqlite"
+    items = baseline.list_releases(db) if db.is_file() else []
+    items.reverse()
+    if args.json:
+        _emit_json({"items": items, "latest": items[0]["version"] if items else None})
+        return
+    from rich import box
+    from rich.table import Table
+
+    c = _console()
+    table = Table(
+        title=T(
+            f"Baseline releases ({len(items)})",
+            f"特征库发布版本（{len(items)}）",
+        ),
+        show_lines=False,
+        box=box.SQUARE,
+    )
+    for col in ("version", "published_at", "created_by", "n_strains", "n_excluded", "scope"):
+        table.add_column(col)
+    for item in items:
+        table.add_row(
+            _safe(f"v{item['version']}"),
+            _safe(item["created_at"]),
+            _safe(item["created_by"]),
+            _safe(str(item["n_strains"])),
+            _safe(str(item["n_excluded"])),
+            _safe(_scope_label(item["scope"])),
+        )
+    c.print(table)
+    if not items:
+        c.print(
+            T(
+                "No baseline released yet; submit a curate task and approve it.",
+                "尚未发布任何特征库版本；请提交 curate 任务并签批。",
+            )
+        )
+
+
+def _scope_label(scope: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if scope.get("pathogen"):
+        parts.append(str(scope["pathogen"]))
+    strains = scope.get("strains")
+    if strains:
+        parts.append(T(f"{len(strains)} strains", f"{len(strains)} 株"))
+    return ", ".join(parts) if parts else T("all pathogens", "全部已登记病原")
+
+
+def _run_baseline_show(args: argparse.Namespace) -> None:
+    """v1.10.102：查看单个已发布版本（摘要 + 纳入菌株 + 聚合统计；不含签名）。"""
+    from bacmap.interfaces.views import candidate_view
+    from bacmap.store import baseline
+
+    db = Path(args.home) / "baseline.sqlite"
+    stored = baseline.get_release_view(db, args.version) if db.is_file() else None
+    if stored is None:
+        raise SystemExit(
+            T(f"Baseline release not found: v{args.version}", f"特征库版本不存在：v{args.version}")
+        )
+    release = stored["release"]
+    view = candidate_view(
+        stored["manifest"],
+        {
+            "gate": "baseline_release",
+            "verdict": "pass",
+            "problems": [],
+            "manifest_sha256": stored["manifest_sha256"],
+        },
+    )
+    if args.json:
+        _emit_json({"release": release, "stats": stored["stats"], "view": view})
+        return
+    from rich import box
+    from rich.table import Table
+
+    c = _console()
+    c.print(
+        f"[bold]v{release['version']}[/bold]  "
+        f"published={_safe(release['created_at'])}  by={_safe(release['created_by'])}  "
+        f"n_strains={release['n_strains']}  n_excluded={release['n_excluded']}"
+    )
+    parent = release.get("parent_version")
+    c.print(
+        f"  scope: {_safe(_scope_label(release['scope']))}"
+        f"  parent: {_safe(f'v{parent}' if parent else '-')}"
+        f"  manifest: {_safe(str(stored['manifest_sha256'])[:12])}…"
+    )
+    table = Table(
+        title=T("Included strains", "纳入菌株"),
+        show_lines=False,
+        box=box.SQUARE,
+    )
+    columns = (
+        "isolate_id",
+        "strain_id",
+        "species",
+        "serotype",
+        "mlst_st",
+        "isolation_date",
+        "run_id",
+    )
+    for col in columns:
+        table.add_column(col)
+    for row in view["strains"]:
+        table.add_row(*(_safe(str(row.get(col) or "-")) for col in columns))
+    c.print(table)
+    by = stored["stats"].get("by_species_year_region_source") or {}
+    if by:
+        c.print(T(f"Aggregate snapshot ({len(by)} cells):", f"聚合统计快照（{len(by)} 格）："))
+        for key, count in sorted(by.items(), key=lambda kv: (-kv[1], kv[0]))[:20]:
+            c.print(f"  {_safe(key)}  {count}")
+
+
 def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
     from bacmap.tasks.spec import TaskType
 
@@ -661,11 +780,20 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
                 "task submit 仅支持 analyze|reanalyze|curate（mine/write 属开放路径）",
             )
         )
-    if args.type != "analyze" and (args.annotation is not None or args.species):
+    if args.type != "analyze" and (
+        args.annotation is not None
+        or args.species
+        or args.species_mode is not None
+        or args.species_escalation is not None
+        or args.species_mode_max is not None
+        or args.taxonomy_validation is not None
+    ):
         raise SystemExit(
             T(
-                "--annotation/--species only apply to --type analyze",
-                "--annotation/--species 仅适用于 --type analyze",
+                "--annotation/--species/--species-mode/--species-escalation/"
+                "--species-mode-max/--taxonomy-validation only apply to --type analyze",
+                "--annotation/--species/--species-mode/--species-escalation/"
+                "--species-mode-max/--taxonomy-validation 仅适用于 --type analyze",
             )
         )
     if args.type != "analyze" and args.panel_databases:
@@ -734,6 +862,15 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         params["samples"] = [s.strip() for s in args.samples.split(",") if s.strip()]
     if args.type == "analyze" and args.annotation is not None:
         params["annotation"] = args.annotation
+    if args.type == "analyze":
+        if args.species_mode:
+            params["species_mode"] = args.species_mode
+        if args.species_escalation is not None:
+            params["species_escalation"] = args.species_escalation
+        if args.species_mode_max:
+            params["species_mode_max"] = args.species_mode_max
+        if args.taxonomy_validation is not None:
+            params["taxonomy_validation"] = args.taxonomy_validation
     if args.resource_profile and args.type in ("analyze", "reanalyze"):
         params["resource_profile"] = args.resource_profile
     if args.panel_databases and args.type == "analyze":
@@ -1277,6 +1414,43 @@ def build_parser() -> argparse.ArgumentParser:
             "样本物种（码或名称；省略时 FASTA 逐株自动识别）",
         ),
     )
+    t_sub.add_argument(
+        "--species-mode",
+        choices=SPECIES_MODES,
+        default=None,
+        help=T(
+            "species identification mode (marker/ani/mash/sourmash/gtdbtk/all; "
+            "default: deployed config)",
+            "物种鉴定模式（marker/ani/mash/sourmash/gtdbtk/all；缺省用部署配置）",
+        ),
+    )
+    t_sub.add_argument(
+        "--species-escalation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=T(
+            "escalate unresolved species markers (default: deployed config)",
+            "未定种时按档位升级（缺省用部署配置）",
+        ),
+    )
+    t_sub.add_argument(
+        "--species-mode-max",
+        choices=SPECIES_MODES,
+        default=None,
+        help=T(
+            "highest species mode in the escalation ladder (default: deployed config)",
+            "物种升级阶梯的最高模式（缺省用部署配置）",
+        ),
+    )
+    t_sub.add_argument(
+        "--taxonomy-validation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=T(
+            "run CheckM2 + GTDB-Tk assembly/taxonomy validation in the taxonomy env",
+            "在 taxonomy 环境运行 CheckM2 + GTDB-Tk 组装质量/分类验证",
+        ),
+    )
     t_sub.add_argument("--type", choices=["analyze", "reanalyze", "curate"], required=True)
     t_sub.add_argument(
         "--samples",
@@ -1394,6 +1568,27 @@ def build_parser() -> argparse.ArgumentParser:
     t_resume.add_argument("task_id")
     _add_home(t_resume)
     t_resume.set_defaults(func=_run_task_resume)
+
+    p_baseline = sub.add_parser(
+        "baseline",
+        help=T("local epidemiological feature library releases", "本地流行特征库发布版本"),
+    )
+    baseline_sub = add_subcommands(p_baseline, dest="baseline_command")
+
+    b_ls = baseline_sub.add_parser(
+        "list", aliases=["ls"], help=T("list baseline releases", "列出特征库发布版本")
+    )
+    _add_home(b_ls)
+    _add_json(b_ls)
+    b_ls.set_defaults(func=_run_baseline_ls)
+
+    b_show = baseline_sub.add_parser(
+        "show", help=T("show one baseline release", "查看单个特征库版本")
+    )
+    b_show.add_argument("version", type=int, help=T("release version number", "版本号"))
+    _add_home(b_show)
+    _add_json(b_show)
+    b_show.set_defaults(func=_run_baseline_show)
 
     from bacmap.interfaces.cli.plans import add_parser as add_plan_parser
 

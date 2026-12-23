@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as _dt
 import json
@@ -349,7 +350,7 @@ def _lookup_tables(
     isolate_specimen: dict[str, str] = {}
     if db.is_file():
         try:
-            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
                 for isolate_id, specimen in conn.execute(
                     "SELECT isolate_id, specimen_id FROM isolates"
                 ):

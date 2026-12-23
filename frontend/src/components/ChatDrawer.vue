@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useChat } from '../composables/useChat'
+import { safeGetStorage, safeSetStorage } from '../lib/storage'
 import ChatWorkspace from './ChatWorkspace.vue'
 
 /**
@@ -27,7 +28,7 @@ function clampWidth(value: number): number {
   return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(value)))
 }
 
-const storedWidth = Number(localStorage.getItem(WIDTH_KEY) ?? '')
+const storedWidth = Number(safeGetStorage(WIDTH_KEY) ?? '')
 const width = ref(clampWidth(Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : 420))
 const isNarrow = ref(window.matchMedia(NARROW_QUERY).matches)
 const isWide = ref(window.matchMedia(WIDE_QUERY).matches)
@@ -36,6 +37,7 @@ const resizing = ref(false)
 let restoreFocusTo: HTMLElement | null = null
 let narrowQuery: MediaQueryList | null = null
 let wideQuery: MediaQueryList | null = null
+let stopResize: (() => void) | null = null
 
 const panelStyle = computed(() => (isNarrow.value ? {} : { width: `${width.value}px` }))
 
@@ -75,9 +77,15 @@ function applyWidth(value: number) {
   syncPush()
 }
 
+function resetWidth() {
+  applyWidth(420)
+  safeSetStorage(WIDTH_KEY, String(width.value))
+}
+
 function onResizeStart(event: PointerEvent) {
   if (isNarrow.value) return
   event.preventDefault()
+  stopResize?.()
   resizing.value = true
   const startX = event.clientX
   const startWidth = width.value
@@ -87,14 +95,21 @@ function onResizeStart(event: PointerEvent) {
   const onMove = (move: PointerEvent) => {
     applyWidth(startWidth + (startX - move.clientX))
   }
-  const onUp = () => {
+  const cleanup = () => {
     resizing.value = false
-    localStorage.setItem(WIDTH_KEY, String(width.value))
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    if (stopResize === cleanup) stopResize = null
   }
+  const onUp = () => {
+    safeSetStorage(WIDTH_KEY, String(width.value))
+    cleanup()
+  }
+  stopResize = cleanup
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
 }
 
 function onResizeKey(event: KeyboardEvent) {
@@ -115,13 +130,25 @@ function onResizeKey(event: KeyboardEvent) {
   } else {
     return
   }
-  localStorage.setItem(WIDTH_KEY, String(width.value))
+  safeSetStorage(WIDTH_KEY, String(width.value))
+}
+
+function hasHigherOverlayOpen(): boolean {
+  const overlays = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"], [aria-modal="true"], .colmenu__pop, .dag-preview',
+  )
+  for (const el of overlays) {
+    if (el.id === 'chat-dock-panel') continue
+    if (el.offsetParent !== null || getComputedStyle(el).position === 'fixed') {
+      return true
+    }
+  }
+  return false
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !chat.drawerOpen.value) return
-  // 面板内的 <select>/<details> 同样由 Esc 收起，这里只在面板可见时关抽屉。
-  event.stopPropagation()
+  if (event.key !== 'Escape' || event.defaultPrevented || !chat.drawerOpen.value) return
+  if (hasHigherOverlayOpen()) return
   close()
 }
 
@@ -148,16 +175,17 @@ onMounted(() => {
   narrowQuery.addEventListener('change', onNarrowChange)
   wideQuery = window.matchMedia(WIDE_QUERY)
   wideQuery.addEventListener('change', onWideChange)
-  window.addEventListener('keydown', onKeydown, true)
+  window.addEventListener('keydown', onKeydown)
   if (chat.drawerOpen.value) void focusComposer()
   syncScrollLock()
   syncPush()
 })
 
 onBeforeUnmount(() => {
+  stopResize?.()
   narrowQuery?.removeEventListener('change', onNarrowChange)
   wideQuery?.removeEventListener('change', onWideChange)
-  window.removeEventListener('keydown', onKeydown, true)
+  window.removeEventListener('keydown', onKeydown)
   document.body.style.overflow = ''
   document.documentElement.style.setProperty('--chat-dock-push', '0px')
 })
@@ -193,7 +221,7 @@ onBeforeUnmount(() => {
             title="拖动或 ←/→ 调整宽度（双击复位）"
             @pointerdown="onResizeStart"
             @keydown="onResizeKey"
-            @dblclick="applyWidth(420)"
+            @dblclick="resetWidth"
           />
           <ChatWorkspace mode="drawer" @close="close" />
         </aside>

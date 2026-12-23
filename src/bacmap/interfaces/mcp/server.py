@@ -10,6 +10,7 @@ Profile 裁剪 ``output_data_class``（v1.5，ADR-16：默认 ``cloud``，D3/D4 
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,9 @@ logger = logging.getLogger(__name__)
 
 
 def _default_profile() -> ProfileSpec:
-    from bacmap.config import debug_mode
+    from bacmap.config import debug_allow_cloud_d4
 
-    ceiling = DataClass.D4 if debug_mode() else DataClass.D1
+    ceiling = DataClass.D4 if debug_allow_cloud_d4() else DataClass.D1
     return ProfileSpec(
         profile=McpProfile.CLOUD, max_data_class=ceiling, actor="mcp-stdio:cloud:unknown"
     )
@@ -892,9 +893,29 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
         return json.dumps({"notifications": items, "cursor": cursor}, ensure_ascii=False)
 
 
-def _register_dag_tools(server: MCPServer, engine: Any) -> None:
+def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
     """研究编排层 P1：DAG 节点状态与产物（调用方已完成 D2 门）。"""
     from pathlib import Path as _Path
+
+    from bacmap.tasks.spec import TaskId
+
+    def _check_owned_task(task_id: str) -> str | None:
+        try:
+            task = engine.get_task(TaskId(task_id))
+        except KeyError:
+            return json.dumps(
+                {"code": "not_found", "error": f"no such task: {task_id}"},
+                ensure_ascii=False,
+            )
+        if not _owns_task(engine, task, profile.actor):
+            return json.dumps(
+                {
+                    "code": "forbidden",
+                    "error": "only tasks submitted by this client can be read",
+                },
+                ensure_ascii=False,
+            )
+        return None
 
     @server.tool(
         name="bacmap_research_plan",
@@ -948,6 +969,9 @@ def _register_dag_tools(server: MCPServer, engine: Any) -> None:
     def research_dag_nodes(task_id: str) -> str:
         from bacmap.research.dagstore import DagStore
 
+        denied = _check_owned_task(task_id)
+        if denied is not None:
+            return denied
         with DagStore(_Path(engine.home)) as store:
             rows = store.node_rows(task_id)
         return json.dumps(rows, ensure_ascii=False)
@@ -962,6 +986,9 @@ def _register_dag_tools(server: MCPServer, engine: Any) -> None:
     def research_dag_artifacts(task_id: str) -> str:
         from bacmap.research.dagstore import DagStore
 
+        denied = _check_owned_task(task_id)
+        if denied is not None:
+            return denied
         with DagStore(_Path(engine.home)) as store:
             rows = store.list_artifacts(task_id)
         return json.dumps(rows, ensure_ascii=False)
@@ -1104,12 +1131,12 @@ def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpe
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps(checklist.model_dump(mode="json", by_alias=True), ensure_ascii=False)
 
-    _register_dag_tools(server, engine)
+    _register_dag_tools(server, engine, profile)
 
     _register_evidence_tools(server, engine, service)
     _register_analysis_tools(server, engine, profile)
     _register_request_tools(server, engine, profile)
-    _register_phylo_tools(server, profile)
+    _register_phylo_tools(server, engine, profile)
 
 
 def _register_evidence_tools(server: MCPServer, engine: Any, service: Any) -> None:
@@ -1260,10 +1287,67 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
         return json.dumps(record.model_dump(mode="json"), ensure_ascii=False)
 
 
-def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
+_RESEARCH_MAX_INPUT_BYTES = 100 * 1024 * 1024
+_RESEARCH_PROTECTED_DIRS = frozenset({"data", "config", "imports", "uploads", "research"})
+_RESEARCH_PROTECTED_FILES = frozenset(
+    {
+        "personal.json",
+        "config.toml",
+        "runs.sqlite",
+        "tasks.sqlite",
+        "gom.sqlite",
+        "dbos.sqlite",
+        "baseline.sqlite",
+    }
+)
+
+
+def _safe_research_input_path(home: Path, raw: str, what: str) -> Path:
+    """Confine local-trusted MCP research inputs inside bacmap home (matches web research)."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError(f"{what} path is required")
+    root = Path(home).resolve()
+    raw_path = Path(text).expanduser()
+    if not raw_path.is_absolute():
+        raw_path = root / raw_path
+    try:
+        target = raw_path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"invalid {what} path") from exc
+    if target != root and root not in target.parents:
+        raise ValueError(f"{what} path must be inside the bacmap home directory")
+    if raw_path.is_symlink():
+        raise ValueError(f"{what} path must not be a symlink")
+    try:
+        lexical = Path(os.path.abspath(raw_path)).relative_to(root)
+    except ValueError:
+        lexical = None
+    if lexical is not None:
+        probe = root
+        for part in lexical.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise ValueError(f"{what} path must not traverse a symlink")
+    relative = target.relative_to(root) if target != root else Path(".")
+    if relative.parts and relative.parts[0] in _RESEARCH_PROTECTED_DIRS:
+        raise ValueError(f"{what} path is in a protected bacmap directory")
+    if target.name in _RESEARCH_PROTECTED_FILES or target.suffix.lower() in {
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+    }:
+        raise ValueError(f"{what} path is a protected bacmap file")
+    if target.is_file() and target.stat().st_size > _RESEARCH_MAX_INPUT_BYTES:
+        raise ValueError(f"{what} file is too large")
+    return target
+
+
+def _register_phylo_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
     """D3 phylogenetic planning tools; only local-trusted profiles see them."""
     if not profile.allows(DataClass.D3):
         return
+    home = Path(engine.home)
 
     @server.tool(
         name="bacmap_research_phylo_profile",
@@ -1277,8 +1361,16 @@ def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
         from bacmap.research import phylo
 
         try:
-            result = phylo.profile_alignment(alignment, dates=dates_file or None)
-        except phylo.PhyloError as exc:
+            safe_alignment = _safe_research_input_path(home, alignment, "alignment")
+            safe_dates = (
+                _safe_research_input_path(home, dates_file, "dates_file")
+                if dates_file.strip()
+                else None
+            )
+            result = phylo.profile_alignment(
+                str(safe_alignment), dates=str(safe_dates) if safe_dates else None
+            )
+        except (phylo.PhyloError, ValueError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps(result.model_dump(mode="json", by_alias=True), ensure_ascii=False)
 
@@ -1296,9 +1388,17 @@ def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
         if goal not in {"ml", "bayesian"}:
             return json.dumps({"error": f"unknown goal: {goal!r}"}, ensure_ascii=False)
         try:
-            profile_obj = phylo.profile_alignment(alignment, dates=dates_file or None)
+            safe_alignment = _safe_research_input_path(home, alignment, "alignment")
+            safe_dates = (
+                _safe_research_input_path(home, dates_file, "dates_file")
+                if dates_file.strip()
+                else None
+            )
+            profile_obj = phylo.profile_alignment(
+                str(safe_alignment), dates=str(safe_dates) if safe_dates else None
+            )
             plan = phylo.recommend_plan(profile_obj, "ml" if goal == "ml" else "bayesian")
-        except phylo.PhyloError as exc:
+        except (phylo.PhyloError, ValueError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         return json.dumps(
             {
@@ -1320,7 +1420,10 @@ def _register_phylo_tools(server: MCPServer, profile: ProfileSpec) -> None:
         from bacmap.research import regression
 
         try:
-            rows, outcomes, dropped = regression.load_table(data_path, outcome, predictors)
+            safe_data = _safe_research_input_path(home, data_path, "data_path")
+            rows, outcomes, dropped = regression.load_table(
+                str(safe_data), outcome, predictors
+            )
             result = regression.fit_logistic(rows, outcomes, predictors)
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)

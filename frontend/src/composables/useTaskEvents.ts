@@ -188,15 +188,45 @@ function stepsFor(taskId: string): StepEntry[] {
 }
 
 let eventSource: EventSource | null = null
+let streamEpoch = 0
+let errorCount = 0
+let authCheckInFlight = false
+
+export type TaskStateListener = (ev: TaskEvent) => void
+const taskStateListeners = new Set<TaskStateListener>()
+
+/** 订阅全局 SSE 推送的实时 `task.state` 事件（不会因历史 backfill 误触发）。 */
+export function onTaskStateEvent(cb: TaskStateListener): () => void {
+  taskStateListeners.add(cb)
+  return () => {
+    taskStateListeners.delete(cb)
+  }
+}
+
+/** 主动关闭全局 SSE 连接（登出、权限下降、根壳卸载或 401 时调用）。 */
+export function closeTaskEvents(): void {
+  streamEpoch += 1
+  errorCount = 0
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
+  }
+  streaming.value = false
+}
 
 /** 全局 SSE 单例：从最新 seq 起订阅 task.step / task.state。 */
 async function ensureStream(): Promise<void> {
   if (eventSource || streaming.value) return
+  const epoch = ++streamEpoch
   streaming.value = true
   try {
     const { max_seq } = await api.listEvents({ limit: 1 })
-    eventSource = new EventSource(appUrl(`/api/v1/events/stream?after=${max_seq}`))
-    const onEvent = (event: MessageEvent<string>) => {
+    if (epoch !== streamEpoch || eventSource) return
+    const es = new EventSource(appUrl(`/api/v1/events/stream?after=${max_seq}`))
+    eventSource = es
+    errorCount = 0
+
+    const onStep = (event: MessageEvent<string>) => {
       try {
         ingestEvent(JSON.parse(event.data) as TaskEvent)
         evictIfNeeded()
@@ -204,18 +234,75 @@ async function ensureStream(): Promise<void> {
         // 非 JSON 或未知事件：SSE 连接保持。
       }
     }
-    eventSource.addEventListener('task.step', onEvent as EventListener)
-    eventSource.addEventListener('task.state', onEvent as EventListener)
-    eventSource.onerror = () => {
-      // 浏览器自动带 Last-Event-ID 重连；不额外处理。
+    const onState = (event: MessageEvent<string>) => {
+      let parsed: TaskEvent
+      try {
+        parsed = JSON.parse(event.data) as TaskEvent
+      } catch {
+        return
+      }
+      ingestEvent(parsed)
+      evictIfNeeded()
+      for (const listener of taskStateListeners) {
+        try {
+          listener(parsed)
+        } catch {
+          // 单个订阅者异常不影响其他订阅者与连接保持。
+        }
+      }
+    }
+
+    es.addEventListener('task.step', onStep as EventListener)
+    es.addEventListener('task.state', onState as EventListener)
+    es.onopen = () => {
+      if (eventSource === es) errorCount = 0
+    }
+    es.onerror = () => {
+      if (eventSource !== es) return
+      errorCount += 1
+      // EventSource 不暴露 HTTP 状态码：连续失败或 CLOSED 时查一次鉴权状态，
+      // 避免未登录/会话过期后陷入无限 401 重连风暴。
+      if (authCheckInFlight) return
+      if (errorCount >= 2 || es.readyState === EventSource.CLOSED) {
+        authCheckInFlight = true
+        void api
+          .authStatus()
+          .then((status) => {
+            if (eventSource !== es) return
+            if (status.enabled && !status.authenticated) {
+              closeTaskEvents()
+            } else if (errorCount >= 5) {
+              closeTaskEvents()
+            }
+          })
+          .catch(() => {
+            if (eventSource === es && errorCount >= 5) {
+              closeTaskEvents()
+            }
+          })
+          .finally(() => {
+            authCheckInFlight = false
+          })
+      }
     }
   } catch {
     // 未登录/旧服务：无实时流，轮询通道仍可用。
   } finally {
-    streaming.value = false
+    if (epoch === streamEpoch) streaming.value = false
   }
 }
 
 export function useTaskEvents() {
-  return { progress, states, subjectIndex, stepsFor, ingest, backfill, backfillSample, ensureStream }
+  return {
+    progress,
+    states,
+    subjectIndex,
+    stepsFor,
+    ingest,
+    backfill,
+    backfillSample,
+    ensureStream,
+    onTaskStateEvent,
+    closeTaskEvents,
+  }
 }

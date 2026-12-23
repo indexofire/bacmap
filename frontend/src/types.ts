@@ -167,6 +167,105 @@ export interface TaskRow {
   estimated?: boolean
 }
 
+/** curate 候选里一株纳入菌株的特征（服务端白名单子集；D4 已在构造时剥离）。 */
+export interface CurateCandidateStrain {
+  strain_id: string
+  isolate_id: string
+  run_id: string | null
+  species?: string
+  serotype?: string
+  mlst_st?: string
+  isolation_date?: string
+  collection_date?: string
+  province?: string
+  city?: string
+  district?: string
+  sample_source?: string
+  sample_type?: string
+  food_category?: string
+  outbreak_id?: string
+}
+
+/** curate 纳入检查要求的元数据字段（province 表示 province 或 city 至少一项）。 */
+export type CurateMissingField = 'isolation_date' | 'province' | 'sample_source'
+
+export interface CurateExcludedRow {
+  strain_id: string
+  isolate_id: string
+  /** 逗号分隔的失败检查名，如 "analysis_ok" / "metadata_ok" */
+  reason: string
+  /** 仅预览附带：metadata_ok 时缺哪些必填字段，供面板内联补录 */
+  missing?: CurateMissingField[]
+}
+
+export interface CurateRepresentativeRun {
+  dataset_id: string
+  run_id: string | null
+  object_version: number | null
+  reason: string
+  /** 同一 isolate 下通过检查但未被选为代表的 dataset，可切换 */
+  alternatives: string[]
+}
+
+/** 本地流行特征库已发布版本的摘要（v1.10.102）；服务端不返回 signature（审批凭证）。 */
+export interface BaselineScope {
+  pathogen?: string
+  strains?: string[]
+  representative_dataset?: Record<string, string>
+}
+
+export interface BaselineSummary {
+  version: number
+  created_at: string
+  created_by: string
+  status: string
+  n_strains: number
+  n_excluded: number
+  scope: BaselineScope
+  parent_version: number | null
+  source_task_id: string | null
+}
+
+export interface BaselineStats {
+  n_strains: number
+  n_excluded: number
+  /** 键为 "species|year|province|source" → 菌株数 */
+  by_species_year_region_source: Record<string, number>
+}
+
+export interface BaselineDetail {
+  release: BaselineSummary
+  view: CurateCandidateView
+  stats: BaselineStats
+}
+
+export interface BaselineList {
+  items: BaselineSummary[]
+  latest: number | null
+}
+
+/** curate 候选视图：预览（POST /curate/preview）与审批页（GET /tasks/{id}/baseline-candidate）共用。 */
+export interface CurateCandidateView {
+  schema: string
+  scope: Record<string, unknown>
+  computed_in_ms: number | null
+  n_scanned: number
+  n_strains: number
+  n_excluded: number
+  n_superseded: number
+  gate: {
+    gate: string
+    verdict: string
+    problems: string[]
+    evaluated_at: string | null
+    manifest_sha256: string | null
+  }
+  strains: CurateCandidateStrain[]
+  excluded: CurateExcludedRow[]
+  superseded: Array<{ isolate_id: string; dataset_id: string; reason: string }>
+  representative_runs: Record<string, CurateRepresentativeRun>
+}
+
 export interface TaskEvent {
   seq: number
   event_id: string
@@ -834,6 +933,7 @@ export interface ChatBackendInfo {
   protocol: string
   available: boolean
   reason: string
+  supports_attachments?: boolean
 }
 
 export interface ChatCapabilities {
@@ -867,6 +967,7 @@ export interface ChatToolCall {
   args: string
   result: string
   done?: boolean
+  phase?: 'args' | 'running' | 'done'
 }
 
 export interface ChatPlanCard {
@@ -924,6 +1025,7 @@ export interface ChatMessage {
   backend_id: string
   created_at: string
   streaming?: boolean
+  thinkingActive?: boolean
 }
 
 // AG-UI v0.1 wire events（camelCase 与后端 agui.py 一致）
@@ -958,6 +1060,24 @@ export type AgUiEvent =
     }
   | { type: 'STATE_SNAPSHOT'; snapshot: Record<string, unknown>; timestamp?: number }
   | { type: 'STATE_DELTA'; delta: Array<Record<string, unknown>>; timestamp?: number }
+  | { type: 'STEP_STARTED'; stepName: string; timestamp?: number }
+  | { type: 'STEP_FINISHED'; stepName: string; timestamp?: number }
+  | {
+      type: 'ACTIVITY_SNAPSHOT'
+      messageId: string
+      activityType: string
+      content: Record<string, unknown>
+      replace?: boolean
+      timestamp?: number
+    }
+  | {
+      type: 'ACTIVITY_DELTA'
+      messageId: string
+      activityType: string
+      patch: Array<Record<string, unknown>>
+      timestamp?: number
+    }
+  | { type: 'MESSAGES_SNAPSHOT'; messages: Array<Record<string, unknown>>; timestamp?: number }
   | { type: 'CUSTOM'; name: string; value: unknown; timestamp?: number }
 
 export interface ThemeInfo {

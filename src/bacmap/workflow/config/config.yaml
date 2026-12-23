@@ -23,6 +23,10 @@ resources:
   cgmlst_mb: 16384
   snp_mb: 4096
   iqtree_mb: 4096
+  # gside validate 顺序运行 CheckM2 与 GTDB-Tk；两个估计分别配置，
+  # taxonomy_validate 规则的 mem_mb 取两者裁剪后的较大值。
+  checkm2_mb: 8192
+  gtdbtk_mb: 65536
 # 运行记录（ADR-18）：seeds 覆盖/扩展固定种子；nondeterministic_steps 列出
 # 无法固定随机性、需在运行记录中标记的步骤名。留空即取默认。
 seeds: {}
@@ -31,9 +35,8 @@ workdir: "results"
 project_root: "../.."
 
 # 物种鉴定方法（species-id 专项）：marker 靶基因（默认）；
-# 可选 marker/ani/mash/sourmash/gtdbtk/all；兼容旧别名 simple/panel/skani_gtdb/
-# mash_refseq/standard。数据库缺失时该档落空（不崩溃），本地需
-# `gside db setup --tier <tier>`。Kraken2 reads 级预筛独立开关。
+# 可选 marker/ani/mash/sourmash/gtdbtk/all（规范模式名）。数据库缺失时该档落空
+# （不崩溃），本地需 `gside db setup -d <tier>`。Kraken2 reads 级预筛独立开关。
 species_mode: "marker"
 # 升级阶梯（v1.10.18）：起始档未定种时按 marker→ani→mash→sourmash→gtdbtk→all 升档。
 species_escalation: false
@@ -42,10 +45,19 @@ species_mode_max: "all"
 # (for example "sourmash:/data/gtdb-k31.rocksdb"). gside auto-detects zip vs
 # rocksdb; bacmap never converts or copies the database. Empty = gside default.
 species_db: ""
-# GTDB→NCBI translation metadata for gside gtdbtk/all modes. Relative paths
-# are resolved against project_root (BACMAP_HOME); default refs/gside/.
-# Missing file = translation disabled and GTDB species names are used.
+# 物种鉴定线程上限（仍受顶层 threads 与引擎主机预算裁剪；gside scan --threads）。
+species_threads: 4
+# GTDB→NCBI translation metadata for gside gtdbtk/all modes. Required whenever
+# species_mode or escalation can invoke gtdbtk/all; relative paths are resolved
+# against project_root (BACMAP_HOME); default refs/gside/. Missing file fails
+# the workflow instead of silently using GTDB species names.
 species_ncbi_metadata: "refs/gside/bac120_metadata.tsv.gz"
+# 可选组装质量/分类验证（gside validate：CheckM2 + GTDB-Tk）。默认关闭；
+# analyze 计划/CLI 可显式设置 taxonomy_validation=true（优先于本配置）。
+# 工具在独立 taxonomy 环境，数据库经 CHECKM2DB/CHECKM2_DB 与
+# GTDBTK_DATA_PATH/GTDBDB 定位；验证结果写入 {sample}/taxonomy/validation.json。
+taxonomy_validation: false
+taxonomy_threads: 4
 kraken2_prefilter: false
 
 samples_file: "config/samples.tsv"

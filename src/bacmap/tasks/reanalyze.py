@@ -7,6 +7,7 @@ summary/report，再用 Snakemake 只重建这些目标。旧 run 保持不可�
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -34,7 +35,9 @@ def _task_state(home: Path, task_id: str) -> str | None:
             "task state database (tasks.sqlite) is missing; cannot verify base run state"
         )
     try:
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        ) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()

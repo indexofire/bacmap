@@ -111,6 +111,49 @@ class TestRunAnalysisCli:
         with pytest.raises(SystemExit):
             mod.main()
 
+    def test_species_and_validation_options_forwarded(self, tmp_path, monkeypatch):
+        mod = self._load()
+        seen: dict = {}
+        monkeypatch.setattr(mod, "validate_all_sample_names", lambda: None)
+        monkeypatch.setattr(mod, "_cohort_targets", lambda *a, **k: [])
+
+        def fake_run(targets, cores=8, timeout=7200, config_overrides=None, env_overrides=None):
+            seen.update(
+                targets=targets,
+                cores=cores,
+                config_overrides=config_overrides,
+                env_overrides=env_overrides,
+            )
+            return True
+
+        monkeypatch.setattr(mod, "run_snakemake", fake_run)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_analysis.py",
+                "--snp",
+                "--cores",
+                "4",
+                "--species-mode",
+                "ani",
+                "--species-escalation",
+                "--species-mode-max",
+                "gtdbtk",
+                "--taxonomy-validation",
+            ],
+        )
+        assert mod.main() == 0
+        assert seen["cores"] == 4
+        assert seen["config_overrides"] == {
+            "species_mode": "ani",
+            "species_mode_max": "gtdbtk",
+        }
+        assert seen["env_overrides"] == {
+            "BACMAP_SPECIES_ESCALATION": "1",
+            "BACMAP_TAXONOMY_VALIDATION": "1",
+        }
+
 
 class TestCohortTargets:
     """分组目标由 registry 派生 + resolve 双接受（码/名称），并含重组目标。"""

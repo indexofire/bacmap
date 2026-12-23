@@ -7,10 +7,12 @@ import ChatFigureCard from './ChatFigureCard.vue'
 import TaskProgressSteps from './TaskProgressSteps.vue'
 import { api } from '../api'
 import { renderSafeMarkdown } from '../lib/markdown'
+import { consoleBase, consoleRootPath } from '../lib/navigation'
 import { useChat } from '../composables/useChat'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import type {
   ChatAttachmentUpload,
+  ChatCard,
   ChatFigureCard as FigureCardT,
   ChatPlanCard as PlanCardT,
   ChatTaskRefCard,
@@ -44,11 +46,19 @@ function measure() {
   if (!narrow.value) moreOpen.value = false
 }
 
+function onWorkspaceKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && moreOpen.value) {
+    event.preventDefault()
+    moreOpen.value = false
+  }
+}
+
 onMounted(async () => {
   if (typeof ResizeObserver !== 'undefined' && root.value) {
     resizeObserver = new ResizeObserver(measure)
     resizeObserver.observe(root.value)
   }
+  window.addEventListener('keydown', onWorkspaceKeydown)
   measure()
   // 抽屉关闭时本组件被卸载，重新打开会重新挂载：直接定位到最新消息，
   // 而不是停在会话最前面（会话没有变化时增量 watcher 不会触发）。
@@ -58,6 +68,7 @@ onMounted(async () => {
   pinnedBottom.value = true
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWorkspaceKeydown)
   resizeObserver?.disconnect()
   resizeObserver = null
 })
@@ -87,6 +98,14 @@ const backends = computed(() => chat.config.value?.backends ?? [])
 // 只有一个后端时下拉框没有信息量：直接不显示（不可用则用一行提示代替）
 const multiBackend = computed(() => backends.value.length > 1)
 const soleBackend = computed(() => (backends.value.length === 1 ? backends.value[0] : null))
+const activeBackend = computed(
+  () => backends.value.find((b) => b.id === chat.selectedBackendId.value) ?? null,
+)
+const supportsAttachments = computed(() => activeBackend.value?.supports_attachments !== false)
+const contextRedactedByCeiling = computed(() => {
+  const ceiling = chat.runtimeMeta.value?.data_class_ceiling?.toUpperCase()
+  return ceiling === 'D0' || ceiling === 'D1'
+})
 const pageContext = computed(() => chat.pageContextFromRoute(route))
 
 const starters = [
@@ -104,8 +123,57 @@ function isTaskRef(card: { kind: string }): card is ChatTaskRefCard {
 function isFigureRef(card: { kind: string }): card is FigureCardT {
   return card.kind === 'bacmap.figure_ref'
 }
+function cardKey(card: ChatCard, index: number): string {
+  if (isPlanCard(card)) return `plan:${card.plan_id}:${card.version}`
+  if (isTaskRef(card)) return `task:${card.task_id}`
+  if (isFigureRef(card)) return `fig:${card.run_id ?? ''}:${card.figure_id}`
+  return `${card.kind}:${index}`
+}
+
+const mdCache = new Map<string, string>()
+const MAX_MD_CACHE = 200
 function md(text: string): string {
-  return renderSafeMarkdown(text)
+  const cached = mdCache.get(text)
+  if (cached !== undefined) return cached
+  const rendered = renderSafeMarkdown(text)
+  if (mdCache.size >= MAX_MD_CACHE) {
+    const oldest = mdCache.keys().next().value
+    if (oldest !== undefined) mdCache.delete(oldest)
+  }
+  mdCache.set(text, rendered)
+  return rendered
+}
+
+function onMarkdownClick(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0) return
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  const target = event.target instanceof Element ? event.target.closest('a[href]') : null
+  if (!(target instanceof HTMLAnchorElement)) return
+  if (target.target === '_blank' || target.hasAttribute('download')) return
+  const rawHref = target.getAttribute('href') ?? ''
+  if (!rawHref.startsWith('/') || rawHref.startsWith('//')) return
+
+  const base = consoleBase()
+  const rootPath = consoleRootPath()
+  let candidate = ''
+  if (rawHref === base || rawHref === rootPath) {
+    candidate = '/'
+  } else if (rawHref.startsWith(rootPath)) {
+    candidate = `/${rawHref.slice(rootPath.length)}`
+  } else if (
+    !rawHref.startsWith('/api/') &&
+    !rawHref.startsWith('/static/') &&
+    !rawHref.startsWith('/reports/') &&
+    !rawHref.startsWith('/gvixb/')
+  ) {
+    const resolved = router.resolve(rawHref)
+    if (resolved.name && resolved.name !== 'not-found') {
+      candidate = rawHref
+    }
+  }
+  if (!candidate) return
+  event.preventDefault()
+  void router.push(candidate)
 }
 
 function onScroll() {
@@ -115,7 +183,10 @@ function onScroll() {
 }
 
 watch(
-  () => chat.messages.value.map((m) => m.content.length + m.thinking.length).join(','),
+  () =>
+    chat.messages.value
+      .map((m) => `${m.content.length}:${m.thinking.length}:${m.tool_calls.length}:${m.cards.length}`)
+      .join(','),
   async () => {
     if (!pinnedBottom.value) return
     await nextTick()
@@ -182,6 +253,7 @@ async function submit() {
 }
 
 function pickAttachment() {
+  if (!supportsAttachments.value) return
   attachInput.value?.click()
 }
 
@@ -189,7 +261,7 @@ async function onAttachment(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
   const inputEl = event.target as HTMLInputElement
   inputEl.value = ''
-  if (!file || uploading.value) return
+  if (!file || uploading.value || !supportsAttachments.value) return
   if (!/\.(csv|tsv)$/i.test(file.name)) {
     chat.error.value = '只支持 CSV/TSV 附件'
     return
@@ -467,7 +539,7 @@ function backendLabel(id: string): string {
           <div class="ws__bubble ws__bubble--user">{{ msg.content }}</div>
         </template>
         <template v-else>
-          <details v-if="msg.thinking" class="ws__thinking" :open="msg.streaming">
+          <details v-if="msg.thinking" class="ws__thinking" :open="Boolean(msg.thinkingActive)">
             <summary>思考过程（{{ msg.thinking.length }} 字符）</summary>
             <div class="ws__thinking-body">{{ msg.thinking }}</div>
           </details>
@@ -476,7 +548,9 @@ function backendLabel(id: string): string {
             <details v-for="call in msg.tool_calls" :key="call.id" class="ws__tool">
               <summary>
                 <span class="mono">{{ call.name }}</span>
-                <span v-if="!call.done" class="ws__tool-running">执行中…</span>
+                <span v-if="!call.done" class="ws__tool-running">
+                  {{ call.phase === 'args' ? '准备参数…' : '执行中…' }}
+                </span>
               </summary>
               <pre v-if="call.args" class="ws__tool-pre">{{ call.args }}</pre>
               <pre v-if="call.result" class="ws__tool-pre ws__tool-pre--result">{{ call.result.slice(0, 2000) }}</pre>
@@ -486,11 +560,12 @@ function backendLabel(id: string): string {
           <div
             v-if="msg.content"
             class="ws__bubble ws__bubble--assistant ws__md"
+            @click="onMarkdownClick"
             v-html="md(msg.content)"
           />
           <div v-else-if="msg.streaming" class="ws__bubble ws__bubble--assistant muted">…</div>
 
-          <template v-for="(card, ci) in msg.cards" :key="ci">
+          <template v-for="(card, ci) in msg.cards" :key="cardKey(card, ci)">
             <ChatPlanCard v-if="isPlanCard(card)" :card="card" />
             <template v-else-if="isTaskRef(card)">
               <RouterLink class="ws__taskref mono" :to="`/tasks/${card.task_id}`">
@@ -502,7 +577,7 @@ function backendLabel(id: string): string {
               </RouterLink>
               <TaskProgressSteps :task-id="card.task_id" />
             </template>
-            <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" />
+            <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" :session-id="msg.session_id" />
           </template>
         </template>
       </div>
@@ -517,13 +592,25 @@ function backendLabel(id: string): string {
       <button
         v-if="pageContext"
         class="ws__ctx"
-        :class="{ 'ws__ctx--on': chat.includePageContext.value }"
+        :class="{
+          'ws__ctx--on': chat.includePageContext.value && !contextRedactedByCeiling,
+          'ws__ctx--dim': contextRedactedByCeiling,
+        }"
         type="button"
-        :title="chat.includePageContext.value ? '点击不再附带页面上下文' : '点击附带页面上下文'"
+        :title="
+          contextRedactedByCeiling
+            ? `当前云端端点数据上限为 ${chat.runtimeMeta.value?.data_class_ceiling}，D2 页面上下文将被自动脱敏`
+            : chat.includePageContext.value
+              ? '点击不再附带页面上下文'
+              : '点击附带页面上下文'
+        "
         @click="chat.includePageContext.value = !chat.includePageContext.value"
       >
         附带上下文: {{ pageContext.entity_type }} {{ pageContext.entity_id }}
         <span v-if="!chat.includePageContext.value" class="muted">(已停用)</span>
+        <span v-else-if="contextRedactedByCeiling" class="muted">
+          ({{ chat.runtimeMeta.value?.data_class_ceiling }} 端点将脱敏)
+        </span>
       </button>
       <div v-if="chat.error.value" class="ws__error" role="alert">
         {{ chat.error.value }}
@@ -555,8 +642,8 @@ function backendLabel(id: string): string {
         <button
           class="btn btn--ghost ws__attach"
           type="button"
-          title="上传 CSV/TSV，用于 gaxis 出图"
-          :disabled="uploading"
+          :title="supportsAttachments ? '上传 CSV/TSV，用于 gaxis 出图' : '当前对话后端不支持上传附件'"
+          :disabled="uploading || !supportsAttachments"
           @click="pickAttachment"
         >
           <Icon :name="uploading ? 'refresh-cw' : 'upload'" :size="14" />
@@ -803,7 +890,7 @@ function backendLabel(id: string): string {
 }
 .ws__bubble--user {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   white-space: pre-wrap;
 }
 .ws__bubble--assistant {
@@ -838,6 +925,14 @@ function backendLabel(id: string): string {
   background: none;
   padding: 0;
 }
+.ws__md :deep(.md-table-wrap) {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0 0 var(--sp-2);
+}
+.ws__md :deep(.md-table-wrap:last-child) {
+  margin-bottom: 0;
+}
 .ws__md :deep(table) {
   border-collapse: collapse;
   font-size: var(--fs-caption);
@@ -852,7 +947,8 @@ function backendLabel(id: string): string {
 }
 .ws__md :deep(h3),
 .ws__md :deep(h4),
-.ws__md :deep(h5) {
+.ws__md :deep(h5),
+.ws__md :deep(h6) {
   margin: var(--sp-2) 0 var(--sp-1);
   font-size: var(--fs-body);
 }
@@ -950,6 +1046,10 @@ function backendLabel(id: string): string {
   color: var(--accent);
   border-color: var(--accent-line);
 }
+.ws__ctx--dim {
+  opacity: 0.65;
+  border-style: dashed;
+}
 .ws__error {
   display: flex;
   align-items: center;
@@ -1001,7 +1101,7 @@ function backendLabel(id: string): string {
   padding: 2px 6px;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
-  background: var(--surface-2);
+  background: var(--surface-faint);
   color: var(--text-2);
   font-size: var(--fs-2xs);
 }

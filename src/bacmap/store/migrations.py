@@ -48,7 +48,8 @@ def _validate(migrations: Sequence[Migration]) -> int:
 
 
 def schema_version(db_path: Path) -> int:
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(sqlite3.connect(db_path, timeout=30.0)) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
@@ -69,9 +70,11 @@ def _backup(db_path: Path, current: int) -> Path:
     )
     try:
         with (
-            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as src,
-            closing(sqlite3.connect(tmp)) as dst,
+            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)) as src,
+            closing(sqlite3.connect(tmp, timeout=30.0)) as dst,
         ):
+            src.execute("PRAGMA busy_timeout = 30000")
+            dst.execute("PRAGMA busy_timeout = 30000")
             src.backup(dst)
         os.replace(tmp, target)
     except BaseException:
@@ -97,8 +100,9 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
     """把 ``db_path`` 迁移到最新版本，返回迁移后的版本号。"""
     latest = _validate(migrations)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
     try:
+        conn.execute("PRAGMA busy_timeout = 30000")
         current = int(conn.execute("PRAGMA user_version").fetchone()[0])
         _validate_current_version(db_path, current, latest)
         if current == latest:

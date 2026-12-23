@@ -244,7 +244,7 @@ class TestSpeciesTierFallback:
         assert call.code == "CDI"
         assert call.method == "ani"
         assert [a["mode"] for a in call.attempts] == ["marker", "ani"]
-        assert ["gside", "species", str(tmp_path / "x.fna"), "--mode", "ani"] in calls
+        assert ["gside", "scan", str(tmp_path / "x.fna"), "--mode", "ani"] in calls
 
     def test_all_tiers_unknown_returns_empty_with_attempts(self, tmp_path, monkeypatch):
         import bacmap.workflow.samples_registry as sr

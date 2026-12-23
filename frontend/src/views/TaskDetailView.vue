@@ -3,11 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import CopyButton from '../components/CopyButton.vue'
+import CurateCandidatePanel from '../components/CurateCandidatePanel.vue'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import TaskProgressSteps from '../components/TaskProgressSteps.vue'
 import { api } from '../api'
-import type { RunRow, TaskEvent, TaskRow } from '../types'
+import type { CurateCandidateView, RunRow, TaskEvent, TaskRow } from '../types'
 import { fmtDuration, fmtTime, jsonText, runDuration, shortId, stepLabel, submitterShort, taskTypeIcon, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
 import { usePolling } from '../composables/usePolling'
@@ -35,6 +36,8 @@ const {
 } = useEventFeed({ taskId: id, displayLimit: 200 })
 const eventError = ref('')
 const run = ref<RunRow | null>(null)
+// v1.10.101：curate 任务的冻结候选（审批页展示）；非 curate 或尚未写入时为 null。
+const baselineCandidate = ref<CurateCandidateView | null>(null)
 const loading = ref(true)
 const error = ref('')
 
@@ -327,6 +330,24 @@ async function loadRun(taskId: string) {
   }
 }
 
+async function loadBaselineCandidate(taskData: TaskRow) {
+  baselineCandidate.value = null
+  // 候选在 curate 工作流结束（awaiting_approval / succeeded / failed）后才落库；运行中不请求。
+  if (
+    taskData.task_type !== 'curate' ||
+    taskData.state === 'running' ||
+    taskData.state === 'pending'
+  ) {
+    return
+  }
+  try {
+    baselineCandidate.value = await api.taskBaselineCandidate(taskData.task_id)
+  } catch {
+    // 候选尚未写入（任务刚结束但候选落库失败）或无权访问：不干扰详情页其余部分。
+    baselineCandidate.value = null
+  }
+}
+
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
@@ -350,6 +371,7 @@ async function load(silent = false) {
     } else {
       run.value = null
     }
+    await loadBaselineCandidate(taskData)
     error.value = ''
   } catch (err) {
     error.value = err instanceof Error ? err.message : '加载任务失败'
@@ -712,6 +734,13 @@ onMounted(() => {
             </div>
           </section>
 
+          <section v-if="baselineCandidate" class="card card--pad" data-testid="curate-candidate">
+            <p class="card__hint" style="margin: 0 0 12px">
+              本次发布绑定的候选清单（哈希 <span class="mono">{{ baselineCandidate.gate.manifest_sha256?.slice(0, 12) }}…</span>）；签名前请核对纳入与排除项。候选已冻结，补元数据不会改变本次发布内容。
+            </p>
+            <CurateCandidatePanel :view="baselineCandidate" />
+          </section>
+
           <section v-if="taskEvents.stepsFor(id).length" class="card">
             <div class="card__head">
               <h2 class="card__title"><Icon name="activity" /> 分析步骤进度</h2>
@@ -804,7 +833,7 @@ onMounted(() => {
             <h2 class="card__title"><Icon name="tasks" /> {{ canApprove ? '审批签名' : '等待审批' }}</h2>
             <template v-if="canApprove">
               <p class="card__hint" style="margin: 4px 0 16px">
-                该任务已到达审批门；签名提交后才会继续发布或终止。
+                该任务已到达审批门；签名提交后才会继续发布或终止。<template v-if="baselineCandidate">请先核对左侧「候选清单」。</template>
               </p>
               <form class="form" @submit.prevent="approve">
                 <div class="field">

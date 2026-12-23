@@ -49,40 +49,48 @@ class KmaBackend:
         output_dir: Path | None = None,
         **kwargs: Any,
     ) -> list[Hit]:
+        import tempfile
+
+        tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         if output_dir is None:
-            import tempfile
-
-            output_dir = Path(tempfile.mkdtemp())
+            tmp_dir = tempfile.TemporaryDirectory(prefix="bacmap_kma_")
+            work_dir = Path(tmp_dir.name)
         else:
-            output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = Path(output_dir)
+            work_dir.mkdir(parents=True, exist_ok=True)
 
-        out_prefix = output_dir / "kma_result"
+        try:
+            out_prefix = work_dir / "kma_result"
 
-        cmd = [
-            self._bin,
-            "-t",
-            str(self.threads),
-            "-t_db",
-            str(index_prefix),
-            "-res",
-            "-1t1",
-            "-cge",
-            "-apm",
-            "p",
-            "-o",
-            str(out_prefix),
-        ]
-        if reads_r2:
-            cmd.extend(["-ipe", str(reads_r1), str(reads_r2)])
-        else:
-            cmd.extend(["-i", str(reads_r1)])
+            cmd = [
+                self._bin,
+                "-t",
+                str(self.threads),
+                "-t_db",
+                str(index_prefix),
+                "-res",
+                "-1t1",
+                "-cge",
+                "-apm",
+                "p",
+                "-o",
+                str(out_prefix),
+            ]
+            if reads_r2:
+                cmd.extend(["-ipe", str(reads_r1), str(reads_r2)])
+            else:
+                cmd.extend(["-i", str(reads_r1)])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if proc.returncode != 0:
-            raise RuntimeError(f"KMA failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"KMA failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}"
+                )
 
-        return self._parse_res(out_prefix, min_coverage, min_identity)
+            return self._parse_res(out_prefix, min_coverage, min_identity)
+        finally:
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
 
     def _parse_res(self, out_prefix: Path, min_coverage: float, min_identity: float) -> list[Hit]:
         res_file = Path(f"{out_prefix}.res")

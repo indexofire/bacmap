@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -237,7 +238,7 @@ def _load_task_dag(
     if not db.is_file():
         return None
     try:
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
             row = conn.execute(
                 "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -370,7 +371,7 @@ def run_replay(args: argparse.Namespace) -> None:
     db = home / "tasks.sqlite"
     if not db.is_file():
         raise SystemExit(T("tasks.sqlite not found", "找不到 tasks.sqlite"))
-    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         row = conn.execute(
             "SELECT params_json FROM tasks WHERE task_id = ?", (args.task_id,)
         ).fetchone()

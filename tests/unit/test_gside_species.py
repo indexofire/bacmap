@@ -35,15 +35,15 @@ def _raw(species: str | None, version: str = "0.1.1") -> dict:
 class TestLadder:
     def test_no_escalation_single_mode(self):
         mod = _load()
-        assert mod._ladder("simple", False, "all") == ["marker"]
-        assert mod._ladder("panel", False, "all") == ["panel"]
+        assert mod._ladder("marker", False, "all") == ["marker"]
+        assert mod._ladder("ani", False, "all") == ["ani"]
 
     def test_escalation_full_ladder(self):
         mod = _load()
-        assert mod._ladder("simple", True, "all") == [
+        assert mod._ladder("marker", True, "all") == [
             "marker",
-            "panel",
-            "mash_refseq",
+            "ani",
+            "mash",
             "sourmash",
             "gtdbtk",
             "all",
@@ -51,18 +51,24 @@ class TestLadder:
 
     def test_escalation_capped_at_max(self):
         mod = _load()
-        assert mod._ladder("panel", True, "mash_refseq") == ["panel", "mash_refseq"]
+        assert mod._ladder("ani", True, "mash") == ["ani", "mash"]
 
-    def test_canonical_aliases(self):
+    def test_canonical_modes(self):
         mod = _load()
-        assert mod._ladder("ani", False, "all") == ["panel"]
-        assert mod._ladder("mash", False, "all") == ["mash_refseq"]
+        assert mod._ladder("ani", False, "all") == ["ani"]
+        assert mod._ladder("mash", False, "all") == ["mash"]
         assert mod._ladder("marker", False, "all") == ["marker"]
         assert mod._ladder("gtdbtk", False, "all") == ["gtdbtk"]
 
     def test_max_below_start_is_clamped(self):
         mod = _load()
-        assert mod._ladder("panel", True, "simple") == ["panel"]
+        assert mod._ladder("ani", True, "marker") == ["ani"]
+
+    @pytest.mark.parametrize("mode", ["simple", "panel", "skani_gtdb", "mash_refseq", "standard"])
+    def test_legacy_mode_names_rejected(self, mode):
+        mod = _load()
+        with pytest.raises(ValueError, match="unknown mode"):
+            mod._ladder(mode, False, "all")
 
 
 class TestRunEscalation:
@@ -74,17 +80,29 @@ class TestRunEscalation:
 
     def test_escalates_until_identified(self, tmp_path, monkeypatch):
         mod = _load()
-        table = {"marker": _raw("Unknown"), "panel": _raw("Salmonella")}
+        table = {"marker": _raw("Unknown"), "ani": _raw("Salmonella")}
 
         def fake(contigs, mode, db="", ncbi_metadata=""):
             return table.get(mode), None
 
         monkeypatch.setattr(mod, "_call_gside", fake)
-        out = self._run(mod, tmp_path, ["--mode", "simple", "--escalation", "--mode-max", "all"])
+        out = self._run(
+            mod,
+            tmp_path,
+            [
+                "--mode",
+                "marker",
+                "--escalation",
+                "--mode-max",
+                "all",
+                "--gtdbtk-ncbi-metadata",
+                "bac120_metadata.tsv.gz",
+            ],
+        )
         assert out["species"] == "Salmonella"
         assert out["escalated"] is True
-        assert out["gside_mode"] == "panel"
-        assert [a["mode"] for a in out["attempts"]] == ["marker", "panel"]
+        assert out["gside_mode"] == "ani"
+        assert [a["mode"] for a in out["attempts"]] == ["marker", "ani"]
 
     def test_all_tiers_fail_keeps_unknown_with_attempts(self, tmp_path, monkeypatch):
         mod = _load()
@@ -93,7 +111,11 @@ class TestRunEscalation:
             "_call_gside",
             lambda c, m, db="", ncbi_metadata="": (None, f"{m}: db not provisioned"),
         )
-        out = self._run(mod, tmp_path, ["--mode", "simple", "--escalation"])
+        out = self._run(
+            mod,
+            tmp_path,
+            ["--mode", "marker", "--escalation", "--gtdbtk-ncbi-metadata", "bac120.tsv.gz"],
+        )
         assert out["species"] == "Unknown"
         assert out["escalated"] is True
         assert len(out["attempts"]) == 6
@@ -106,7 +128,7 @@ class TestRunEscalation:
             "_call_gside",
             lambda c, m, db="", ncbi_metadata="": (_raw("Klebsiella_pneumoniae"), None),
         )
-        out = self._run(mod, tmp_path, ["--mode", "simple"])
+        out = self._run(mod, tmp_path, ["--mode", "marker"])
         assert out["escalated"] is False
         assert len(out["attempts"]) == 1
         assert out["species"] == "Klebsiella_pneumoniae"
@@ -185,7 +207,7 @@ class TestDbSelectorRouting:
         mod = _load()
         assert mod._db_for_mode("sourmash:/data/db", "sourmash") == "sourmash:/data/db"
         assert mod._db_for_mode("sourmash:/data/db", "marker") == ""
-        assert mod._db_for_mode("ani:/data/db", "panel") == "ani:/data/db"
+        assert mod._db_for_mode("ani:/data/db", "ani") == "ani:/data/db"
         assert mod._db_for_mode("/data/db", "marker") == "/data/db"
         assert mod._db_for_mode("", "marker") == ""
 
@@ -210,12 +232,14 @@ class TestDbSelectorRouting:
             "--escalation",
             "--db",
             "sourmash:/data/db",
+            "--gtdbtk-ncbi-metadata",
+            "bac120_metadata.tsv.gz",
         ]
         assert mod.main() == 0
         assert seen[:4] == [
             ("marker", ""),
-            ("panel", ""),
-            ("mash_refseq", ""),
+            ("ani", ""),
+            ("mash", ""),
             ("sourmash", "sourmash:/data/db"),
         ]
 
@@ -282,6 +306,64 @@ class TestNcbiSpeciesExtraction:
         monkeypatch.setattr(mod.subprocess, "run", fake_run)
         mod._call_gside("c.fasta", "marker", ncbi_metadata="bac120_metadata.tsv.gz")
         assert "--gtdbtk-ncbi-metadata" not in seen["cmd"]
+
+
+class TestNcbiMetadataRequired:
+    @pytest.mark.parametrize("mode", ["gtdbtk", "all"])
+    def test_call_gside_rejects_gtdbtk_mode_without_metadata(self, monkeypatch, mode):
+        mod = _load()
+        called = []
+        monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: called.append((a, k)))
+        with pytest.raises(ValueError, match="gtdbtk-ncbi-metadata"):
+            mod._call_gside("c.fasta", mode)
+        assert called == []
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--mode", "gtdbtk"],
+            ["--mode", "all"],
+            ["--mode", "marker", "--escalation", "--mode-max", "all"],
+        ],
+    )
+    def test_main_requires_ncbi_metadata(self, tmp_path, monkeypatch, argv):
+        mod = _load()
+        called = []
+        monkeypatch.setattr(
+            mod,
+            "_call_gside",
+            lambda *a, **k: called.append(a) or (_raw("Salmonella"), None),
+        )
+        out = tmp_path / "species_id.json"
+        sys.argv = ["gside_species.py", "--contigs", "c.fasta", "--out", str(out), *argv]
+        with pytest.raises(SystemExit) as exc:
+            mod.main()
+        assert exc.value.code == 2
+        assert called == []
+        assert not out.exists()
+
+    def test_escalation_not_reaching_gtdbtk_needs_no_metadata(self, tmp_path, monkeypatch):
+        mod = _load()
+        monkeypatch.setattr(
+            mod,
+            "_call_gside",
+            lambda *a, **k: (_raw("Salmonella"), None),
+        )
+        out = tmp_path / "species_id.json"
+        sys.argv = [
+            "gside_species.py",
+            "--contigs",
+            "c.fasta",
+            "--out",
+            str(out),
+            "--mode",
+            "marker",
+            "--escalation",
+            "--mode-max",
+            "mash",
+        ]
+        assert mod.main() == 0
+        assert json.loads(out.read_text())["species"] == "Salmonella"
 
 
 class TestMainNcbiExtraction:

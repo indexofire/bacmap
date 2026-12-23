@@ -18,11 +18,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tomllib
 from pathlib import Path
 from typing import Any, overload
+
+_logger = logging.getLogger(__name__)
 
 
 @overload
@@ -76,7 +79,11 @@ def load_config(path: Path | str | None = None) -> dict[str, Any]:
     try:
         with target.open("rb") as fh:
             return tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError):
+    except tomllib.TOMLDecodeError as exc:
+        _logger.warning("Failed to parse TOML config %s: %s", target, exc)
+        return {}
+    except OSError as exc:
+        _logger.warning("Failed to read TOML config %s: %s", target, exc)
         return {}
 
 
@@ -156,7 +163,11 @@ def _debug_from_config() -> bool:
     try:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError):
+    except tomllib.TOMLDecodeError as exc:
+        _logger.warning("Failed to parse TOML config %s: %s", path, exc)
+        return False
+    except OSError as exc:
+        _logger.warning("Failed to read TOML config %s: %s", path, exc)
         return False
     section = data.get("debug")
     return isinstance(section, dict) and section.get("enabled") is True
@@ -239,7 +250,11 @@ def ui_language() -> str:
         try:
             with path.open("rb") as fh:
                 data = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError):
+        except tomllib.TOMLDecodeError as exc:
+            _logger.warning("Failed to parse TOML config %s: %s", path, exc)
+            return "en"
+        except OSError as exc:
+            _logger.warning("Failed to read TOML config %s: %s", path, exc)
             return "en"
         section = data.get("ui")
         if isinstance(section, dict):
@@ -267,7 +282,11 @@ def system_language() -> str:
         try:
             with path.open("rb") as fh:
                 data = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError):
+        except tomllib.TOMLDecodeError as exc:
+            _logger.warning("Failed to parse TOML config %s: %s", path, exc)
+            return "en"
+        except OSError as exc:
+            _logger.warning("Failed to read TOML config %s: %s", path, exc)
             return "en"
         section = data.get("ui")
         if isinstance(section, dict):

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import signal
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ from bacmap.agent.chat.agui import (
     ToolCallResultEvent,
     ToolCallStartEvent,
     new_id,
+    sanitize_error_message,
 )
 from bacmap.agent.chat.config import ExternalAgentConfig
 from bacmap.agent.chat.external import (
@@ -59,6 +61,12 @@ logger = logging.getLogger(__name__)
 _HANDSHAKE_TIMEOUT = 30.0
 _PROMPT_TIMEOUT = 300.0
 _CLEANUP_TIMEOUT = 2.0
+_SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024
+_DRAIN_TIMEOUT = 5.0
+_CANCEL_DRAIN_TIMEOUT = 0.5
+_QUEUE_MAXSIZE = 2048
+_POOL_MAX_SIZE = 32
+_POOL_IDLE_TTL_S = 1800.0
 
 
 def _content_text(content: Any) -> str:
@@ -102,6 +110,9 @@ class AcpEventTranslator:
         self._thinking_open = False
         self._message_id: str | None = None
         self._tool_seen: set[str] = set()
+        self._tool_order: list[str] = []
+        self._tool_args_sent: set[str] = set()
+        self._tool_ended: set[str] = set()
         self._tool_done: set[str] = set()
         self._tool_names: dict[str, str] = {}
 
@@ -168,25 +179,38 @@ class AcpEventTranslator:
             or update.get("toolName")
             or ""
         )
+        raw_input = update.get("rawInput")
+        if raw_input is None:
+            raw_input = update.get("input")
         if tool_id not in self._tool_seen:
             self._tool_seen.add(tool_id)
+            self._tool_order.append(tool_id)
             name = raw_name or "tool"
             self._tool_names[tool_id] = name
             out.extend(self._close_thinking())
             out.extend(self._close_text())
             out.append(ToolCallStartEvent(toolCallId=tool_id, toolCallName=name))
-            raw_input = update.get("rawInput") or update.get("input")
-            if raw_input:
-                args = (
-                    raw_input
-                    if isinstance(raw_input, str)
-                    else json.dumps(raw_input, ensure_ascii=False)
-                )
+        elif raw_name and self._tool_names.get(tool_id) in ("", "tool"):
+            self._tool_names[tool_id] = raw_name
+
+        if (
+            raw_input is not None
+            and raw_input != ""
+            and raw_input != {}
+            and tool_id not in self._tool_args_sent
+            and tool_id not in self._tool_ended
+        ):
+            args = (
+                raw_input
+                if isinstance(raw_input, str)
+                else json.dumps(raw_input, ensure_ascii=False)
+            )
+            if args:
+                self._tool_args_sent.add(tool_id)
                 out.append(ToolCallArgsEvent(toolCallId=tool_id, delta=args))
-            out.append(ToolCallEndEvent(toolCallId=tool_id))
 
         name = raw_name or self._tool_names.get(tool_id, "tool")
-        status = str(update.get("status") or "")
+        status = str(update.get("status") or "").lower()
         output = update.get("rawOutput")
         if output is None:
             output = update.get("output")
@@ -194,10 +218,16 @@ class AcpEventTranslator:
             output = _content_text(update.get("content"))
         if tool_id in self._tool_done:
             return out
+        # 仍在执行/排队中的增量更新不得提前结束工具调用，也不得标记完成。
+        if status in ("pending", "in_progress"):
+            return out
         if status in ("completed", "failed", "error") or output:
             text = output if isinstance(output, str) else (
                 json.dumps(output, ensure_ascii=False) if output else ""
             )
+            if tool_id not in self._tool_ended:
+                self._tool_ended.add(tool_id)
+                out.append(ToolCallEndEvent(toolCallId=tool_id))
             self._tool_done.add(tool_id)
             out.append(
                 ToolCallResultEvent(
@@ -212,8 +242,20 @@ class AcpEventTranslator:
                 )
         return out
 
+    def _close_open_tools(self) -> list[AgUiEvent]:
+        out: list[AgUiEvent] = []
+        for tool_id in self._tool_order:
+            if tool_id not in self._tool_ended:
+                self._tool_ended.add(tool_id)
+                out.append(ToolCallEndEvent(toolCallId=tool_id))
+        return out
+
     def close(self) -> list[AgUiEvent]:
-        return [*self._close_thinking(), *self._close_text()]
+        return [
+            *self._close_open_tools(),
+            *self._close_thinking(),
+            *self._close_text(),
+        ]
 
 
 def _decide_permission(params: dict[str, Any], auto_approve: bool) -> dict[str, Any]:
@@ -288,6 +330,7 @@ class _AcpProcess:
             cwd=str(self.cwd),
             env=self.env,
             start_new_session=True,
+            limit=_SUBPROCESS_STREAM_LIMIT,
         )
         try:
             await self._roundtrip(
@@ -311,15 +354,22 @@ class _AcpProcess:
 
     # ---- wire 读写 ---------------------------------------------------------------
 
-    def _write(self, payload: dict[str, Any]) -> None:
+    async def _write(
+        self, payload: dict[str, Any], *, drain_timeout: float = _DRAIN_TIMEOUT
+    ) -> None:
         if self.proc is None or self.proc.stdin is None:
             raise RuntimeError("ACP 子进程未启动")
         self.proc.stdin.write(json.dumps(payload).encode() + b"\n")
+        await asyncio.wait_for(self.proc.stdin.drain(), timeout=drain_timeout)
 
     async def _readline(self) -> dict[str, Any] | None:
         if self.proc is None or self.proc.stdout is None:
             raise RuntimeError("ACP 子进程未启动")
-        line = await self.proc.stdout.readline()
+        try:
+            line = await self.proc.stdout.readline()
+        except (ValueError, asyncio.LimitOverrunError) as exc:
+            self.broken = True
+            raise RuntimeError("外部智能体单行输出超过 16 MiB 上限") from exc
         if not line:
             return None
         try:
@@ -328,14 +378,16 @@ class _AcpProcess:
             return {}
         return msg if isinstance(msg, dict) else {}
 
-    def _answer_server_request(self, msg: dict[str, Any], auto_approve: bool) -> None:
+    async def _answer_server_request(
+        self, msg: dict[str, Any], auto_approve: bool
+    ) -> None:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
         if method == "session/request_permission":
             result = _decide_permission(msg.get("params") or {}, auto_approve)
-            self._write({"jsonrpc": "2.0", "id": req_id, "result": result})
+            await self._write({"jsonrpc": "2.0", "id": req_id, "result": result})
         else:
-            self._write(
+            await self._write(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -348,7 +400,7 @@ class _AcpProcess:
     ) -> dict[str, Any]:
         """握手期请求-响应：读到匹配 id 的响应为止（总时限，不逐行重置）。"""
         req_id = self._alloc_id()
-        self._write(
+        await self._write(
             {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         )
         loop = asyncio.get_running_loop()
@@ -366,7 +418,7 @@ class _AcpProcess:
             if msg is None:
                 raise RuntimeError(f"ACP 子进程在 {method} 期间退出")
             if "id" in msg and "method" in msg:
-                self._answer_server_request(msg, auto_approve)
+                await self._answer_server_request(msg, auto_approve)
                 continue
             if msg.get("id") == req_id:
                 if "error" in msg:
@@ -404,10 +456,50 @@ class _PoolEntry:
     def __init__(self, process: _AcpProcess) -> None:
         self.process = process
         self.lock = asyncio.Lock()
+        self.last_used = time.monotonic()
 
 
 _ACP_POOL: dict[tuple[str, str, Any], _PoolEntry] = {}
 _ACP_POOL_LOCKS: dict[tuple[str, str, Any], asyncio.Lock] = {}
+
+
+def _cleanup_acp_pool_lock(key: tuple[str, str, Any]) -> None:
+    lock = _ACP_POOL_LOCKS.get(key)
+    if lock is not None and not lock.locked() and key not in _ACP_POOL:
+        _ACP_POOL_LOCKS.pop(key, None)
+
+
+async def _evict_acp_pool(exclude_key: tuple[str, str, Any] | None = None) -> None:
+    """Evict dead, idle-TTL-expired, or excess pooled ACP processes."""
+    now = time.monotonic()
+    loop = asyncio.get_running_loop()
+    doomed: list[tuple[tuple[str, str, Any], _PoolEntry]] = []
+    for key, entry in list(_ACP_POOL.items()):
+        if key == exclude_key or key[2] is not loop or entry.lock.locked():
+            continue
+        if (
+            entry.process.broken
+            or _proc_dead(entry.process.proc)
+            or (now - entry.last_used) > _POOL_IDLE_TTL_S
+        ):
+            popped = _ACP_POOL.pop(key, None)
+            if popped is not None:
+                doomed.append((key, popped))
+    if len(_ACP_POOL) >= _POOL_MAX_SIZE:
+        candidates = [
+            (entry.last_used, key, entry)
+            for key, entry in list(_ACP_POOL.items())
+            if key != exclude_key and key[2] is loop and not entry.lock.locked()
+        ]
+        candidates.sort(key=lambda item: item[0])
+        excess = len(_ACP_POOL) - _POOL_MAX_SIZE + 1
+        for _ts, key, _entry in candidates[:excess]:
+            popped = _ACP_POOL.pop(key, None)
+            if popped is not None:
+                doomed.append((key, popped))
+    for key, entry in doomed:
+        _cleanup_acp_pool_lock(key)
+        await entry.process.kill()
 
 
 def _kill_pending_pools_sync() -> None:
@@ -483,6 +575,7 @@ class AcpStdioBackend:
         self, ctx: ChatRunContext
     ) -> tuple[tuple[str, str, Any], _PoolEntry, bool]:
         key = (self._cfg.id, ctx.session_id, asyncio.get_running_loop())
+        await _evict_acp_pool(exclude_key=key)
         async with _acp_pool_lock(key):
             entry = _ACP_POOL.get(key)
             if entry is not None and self._dead(entry):
@@ -501,11 +594,13 @@ class AcpStdioBackend:
                 entry = _PoolEntry(process)
                 _ACP_POOL[key] = entry
                 fresh = True
+            entry.last_used = time.monotonic()
             return key, entry, fresh
 
     async def _drop_entry(self, key: tuple[str, str, Any], entry: _PoolEntry) -> None:
         if _ACP_POOL.get(key) is entry:
             _ACP_POOL.pop(key, None)
+        _cleanup_acp_pool_lock(key)
         await entry.process.kill()
 
     async def run_stream(self, ctx: ChatRunContext) -> AsyncGenerator[AgUiEvent, None]:
@@ -523,7 +618,9 @@ class AcpStdioBackend:
             try:
                 key, entry, fresh = await self._acquire(ctx)
             except Exception as exc:
-                yield RunErrorEvent(message=f"外部后端启动失败: {exc}")
+                logger.warning("ACP stdio start failed: %s", exc, exc_info=True)
+                msg = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                yield RunErrorEvent(message=f"外部后端启动失败: {msg}")
                 return
             retry_error: RunErrorEvent | None = None
             async with entry.lock:
@@ -547,6 +644,7 @@ class AcpStdioBackend:
                         yield event
                 finally:
                     await prompt_stream.aclose()
+                    entry.last_used = time.monotonic()
                     if (
                         entry.process.broken
                         or entry.process.proc is None
@@ -568,7 +666,7 @@ class AcpStdioBackend:
         translator = AcpEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         req_id = process._alloc_id()
         try:
-            process._write(
+            await process._write(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -579,16 +677,20 @@ class AcpStdioBackend:
                             {
                                 "type": "text",
                                 "text": format_prompt_with_context(
-                                    ctx, include_history=fresh
+                                    ctx,
+                                    include_history=fresh,
+                                    backend_id=self._cfg.id,
                                 ),
                             }
                         ],
                     },
                 }
             )
-        except (BrokenPipeError, RuntimeError, OSError) as exc:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, RuntimeError, OSError) as exc:
+            logger.warning("ACP stdin write failed: %s", exc)
             await process.kill()
-            yield RunErrorEvent(message=f"ACP 进程不可用: {exc}")
+            detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+            yield RunErrorEvent(message=f"ACP 进程不可用: {detail}")
             return
         done = False
         events = self._read_prompt_events(process, req_id, translator, ctx)
@@ -601,13 +703,16 @@ class AcpStdioBackend:
             await events.aclose()
             if not done:
                 try:
-                    with contextlib.suppress(BrokenPipeError, RuntimeError, OSError):
-                        process._write(
+                    with contextlib.suppress(
+                        BrokenPipeError, ConnectionResetError, TimeoutError, RuntimeError, OSError
+                    ):
+                        await process._write(
                             {
                                 "jsonrpc": "2.0",
                                 "method": "session/cancel",
                                 "params": {"sessionId": process.acp_session_id},
-                            }
+                            },
+                            drain_timeout=_CANCEL_DRAIN_TIMEOUT,
                         )
                     await asyncio.sleep(0.05)
                 finally:
@@ -636,6 +741,12 @@ class AcpStdioBackend:
                 process.broken = True
                 yield RunErrorEvent(message="外部智能体响应超时")
                 return
+            except RuntimeError as exc:
+                process.broken = True
+                yield RunErrorEvent(
+                    message=sanitize_error_message(str(exc), fallback="外部智能体输出异常")
+                )
+                return
             if msg is None:
                 # 子进程死亡/关闭 stdout：标记并从池中剔除（run_stream finally）
                 process.broken = True
@@ -643,12 +754,19 @@ class AcpStdioBackend:
                 return
             if "id" in msg and "method" in msg:
                 try:
-                    process._answer_server_request(
+                    await process._answer_server_request(
                         msg, self._cfg.auto_approve_permissions
                     )
-                except (BrokenPipeError, RuntimeError, OSError) as exc:
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    TimeoutError,
+                    RuntimeError,
+                    OSError,
+                ) as exc:
                     process.broken = True
-                    yield RunErrorEvent(message=f"ACP 进程不可用: {exc}")
+                    detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                    yield RunErrorEvent(message=f"ACP 进程不可用: {detail}")
                     return
                 continue
             method = str(msg.get("method") or "")
@@ -668,7 +786,9 @@ class AcpStdioBackend:
                         if isinstance(error, dict)
                         else str(error)
                     )
-                    yield RunErrorEvent(message=f"ACP prompt 失败: {note}")
+                    yield RunErrorEvent(
+                        message=f"ACP prompt 失败: {sanitize_error_message(note)}"
+                    )
                     return
                 for event in translator.close():
                     yield event
@@ -733,7 +853,9 @@ class AcpHttpBackend:
                 async for event in stream:
                     yield event
             except httpx.HTTPError as exc:
-                yield RunErrorEvent(message=f"外部后端 HTTP 错误: {exc}")
+                logger.warning("ACP HTTP error: %s", exc)
+                detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                yield RunErrorEvent(message=f"外部后端 HTTP 错误: {detail}")
             finally:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
@@ -764,18 +886,44 @@ class AcpHttpBackend:
             )
             init_resp.raise_for_status()
             conn_id = init_resp.headers.get("acp-connection-id", "")
+            if init_resp.content:
+                try:
+                    init_body = init_resp.json()
+                except ValueError:
+                    init_body = None
+                if isinstance(init_body, dict) and "error" in init_body:
+                    err = init_body["error"]
+                    note = (
+                        err.get("message", str(err))
+                        if isinstance(err, dict)
+                        else str(err)
+                    )
+                    yield RunErrorEvent(
+                        message=f"ACP initialize 失败: {sanitize_error_message(note)}"
+                    )
+                    return
         except httpx.HTTPError as exc:
-            yield RunErrorEvent(message=f"ACP initialize 失败: {exc}")
+            logger.warning("ACP initialize HTTP error: %s", exc)
+            detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+            yield RunErrorEvent(message=f"ACP initialize 失败: {detail}")
             return
 
         headers = self._headers()
         if conn_id:
             headers["Acp-Connection-Id"] = conn_id
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        stream_task = asyncio.create_task(
-            self._pump_stream(client, headers, queue)
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
+            maxsize=_QUEUE_MAXSIZE
         )
-        session_stream = self._run_session(ctx, client, headers, queue, workdir)
+        stream_ready = asyncio.Event()
+        stream_errors: list[str] = []
+        stream_task = asyncio.create_task(
+            self._pump_stream(
+                client, headers, queue, stream_ready, stream_errors
+            )
+        )
+        session_stream = self._run_session(
+            ctx, client, headers, queue, workdir, stream_ready, stream_errors
+        )
         try:
             try:
                 async for event in session_stream:
@@ -805,32 +953,65 @@ class AcpHttpBackend:
             except Exception as exc:
                 logger.debug("ACP HTTP session DELETE failed: %s", exc)
 
+    @staticmethod
+    async def _flush_sse_frame(
+        data_lines: list[str],
+        queue: asyncio.Queue[dict[str, Any] | None],
+    ) -> None:
+        if not data_lines:
+            return
+        payload = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not payload:
+            return
+        try:
+            msg = json.loads(payload)
+        except ValueError:
+            return
+        if isinstance(msg, dict):
+            await queue.put(msg)
+
     async def _pump_stream(
         self,
         client: httpx.AsyncClient,
         headers: dict[str, str],
         queue: asyncio.Queue[dict[str, Any] | None],
+        ready: asyncio.Event,
+        errors: list[str],
     ) -> None:
+        data_lines: list[str] = []
         try:
             async with client.stream(
                 "GET", self._stream_url, headers=headers
             ) as resp:
+                resp.raise_for_status()
+                ready.set()
                 async for line in resp.aiter_lines():
-                    if not line.startswith("data:"):
+                    if line == "":
+                        await self._flush_sse_frame(data_lines, queue)
                         continue
-                    payload = line[5:].strip()
-                    if not payload:
+                    if line.startswith(":"):
                         continue
-                    try:
-                        msg = json.loads(payload)
-                    except ValueError:
-                        continue
-                    if isinstance(msg, dict):
-                        await queue.put(msg)
-        except httpx.HTTPError:
-            pass
+                    if line.startswith("data:"):
+                        chunk = line[5:]
+                        if chunk.startswith(" "):
+                            chunk = chunk[1:]
+                        data_lines.append(chunk)
+                await self._flush_sse_frame(data_lines, queue)
+        except httpx.HTTPError as exc:
+            logger.debug("ACP HTTP SSE stream failed: %s", exc)
+            errors.append(
+                sanitize_error_message(str(exc), fallback=type(exc).__name__)
+            )
         finally:
-            await queue.put(None)
+            ready.set()
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(None)
 
     async def _post_rpc(
         self,
@@ -956,21 +1137,38 @@ class AcpHttpBackend:
         headers: dict[str, str],
         queue: asyncio.Queue[dict[str, Any] | None],
         workdir: Path,
+        stream_ready: asyncio.Event | None = None,
+        stream_errors: list[str] | None = None,
     ) -> AsyncGenerator[AgUiEvent, None]:
+        if stream_ready is not None:
+            try:
+                await asyncio.wait_for(
+                    stream_ready.wait(), timeout=_HANDSHAKE_TIMEOUT
+                )
+            except TimeoutError:
+                yield RunErrorEvent(message="ACP SSE 流连接超时")
+                return
+        if stream_errors:
+            yield RunErrorEvent(message=f"外部后端 SSE 错误: {stream_errors[0]}")
+            return
         try:
             await self._post_rpc(
                 client, headers, 2, "session/new",
                 {"cwd": str(workdir), "mcpServers": []},
             )
         except httpx.HTTPError as exc:
-            yield RunErrorEvent(message=f"ACP session/new 失败: {exc}")
+            detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+            yield RunErrorEvent(message=f"ACP session/new 失败: {detail}")
             return
         result = await self._wait_result(
             queue, 2, client=client, headers=headers
         )
         acp_session_id = str((result or {}).get("sessionId") or "")
         if not acp_session_id:
-            yield RunErrorEvent(message="ACP session/new 未返回 sessionId")
+            if stream_errors:
+                yield RunErrorEvent(message=f"外部后端 SSE 错误: {stream_errors[0]}")
+            else:
+                yield RunErrorEvent(message="ACP session/new 未返回 sessionId")
             return
 
         try:
@@ -982,14 +1180,17 @@ class AcpHttpBackend:
                         {
                             "type": "text",
                             "text": format_prompt_with_context(
-                                ctx, include_history=True
+                                ctx,
+                                include_history=True,
+                                backend_id=self._cfg.id,
                             ),
                         }
                     ],
                 },
             )
         except httpx.HTTPError as exc:
-            yield RunErrorEvent(message=f"ACP session/prompt 失败: {exc}")
+            detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+            yield RunErrorEvent(message=f"ACP session/prompt 失败: {detail}")
             return
 
         translator = AcpEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
@@ -1041,7 +1242,8 @@ class AcpHttpBackend:
                 try:
                     await self._answer_http_server_request(client, headers, msg)
                 except httpx.HTTPError as exc:
-                    yield RunErrorEvent(message=f"外部后端 HTTP 错误: {exc}")
+                    detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                    yield RunErrorEvent(message=f"外部后端 HTTP 错误: {detail}")
                     return
                 continue
             method = str(msg.get("method") or "")
@@ -1054,7 +1256,15 @@ class AcpHttpBackend:
                 continue
             if msg.get("id") == req_id:
                 if "error" in msg:
-                    yield RunErrorEvent(message=f"ACP prompt 失败: {msg['error']}")
+                    err = msg["error"]
+                    note = (
+                        err.get("message", str(err))
+                        if isinstance(err, dict)
+                        else str(err)
+                    )
+                    yield RunErrorEvent(
+                        message=f"ACP prompt 失败: {sanitize_error_message(note)}"
+                    )
                     return
                 for event in translator.close():
                     yield event

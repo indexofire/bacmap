@@ -17,11 +17,15 @@ contradiction rate 超过阈值 → NEEDS_HUMAN_REVIEW（CRAG 模式）。
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, assert_never
+from uuid import uuid4
 
 from bacmap.core.utils import (
     parse_mlst,
@@ -407,6 +411,29 @@ def reflect(
     )
 
 
+def _latest_analysis_object_id(conn: sqlite3.Connection, sample_id: str) -> str | None:
+    """Return latest ANALYSIS object_id for sample_id (prefer sample_analysis)."""
+    for analysis_type in ("sample_analysis", None):
+        clauses = ["g.object_type = 'analysis'", "g.strain_id = ?"]
+        params: list[Any] = [sample_id]
+        if analysis_type is not None:
+            clauses.append(
+                "COALESCE(json_extract(g.payload_json, '$.analysis_type'), '') = ?"
+            )
+            params.append(analysis_type)
+        sql = (
+            "SELECT g.object_id FROM genome_objects g WHERE "  # noqa: S608 — module constants only
+            + " AND ".join(clauses)
+            + " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+            " WHERE g2.object_id = g.object_id)"
+            " ORDER BY g.created_at DESC, g.object_id DESC LIMIT 1"
+        )
+        row = conn.execute(sql, tuple(params)).fetchone()
+        if row is not None:
+            return str(row["object_id"])
+    return None
+
+
 def record_reflection_event(
     db_path: Path,
     sample_id: str,
@@ -417,52 +444,69 @@ def record_reflection_event(
 
     payload 含完整矛盾明细（contradicted claims），供 bio_review_flags 工具
     与报告「AI 解读自检」章节读回（P1-3/P1-4 人审闭环出口）。
+    直接经 SQLite 读写 GOM 库，遵守 ADR-02（core 不向上导入 store）。
     GOM 不可用（DB 缺失/无对应样本对象/写失败）→ False，静默降级——
     审计失败不得阻断 Layer 2 校验的返回。
     """
     if not db_path.exists():
         return False
-    from bacmap.store.genome_object_service import (
-        GenomeObjectService,
-        GOMValidationError,
-    )
+
+    payload: dict[str, Any] = {
+        "sample_id": sample_id,
+        "contradiction_rate": reflection.contradiction_rate,
+        "contradicted_count": reflection.contradicted_count,
+        "needs_human_review": reflection.needs_human_review,
+        "verifiable_count": reflection.verifiable_count,
+        "corroborated_count": reflection.corroborated_count,
+        "threshold": reflection.threshold,
+        "interpretation_text": interpretation_text,
+        "contradicted_claims": [
+            {
+                "claim_type": str(cv.claim.claim_type),
+                "value": cv.claim.value,
+                "negated": cv.claim.negated,
+                "evidence": cv.evidence,
+            }
+            for cv in reflection.verdicts
+            if cv.verdict is Verdict.CONTRADICTED
+        ],
+    }
 
     try:
-        with GenomeObjectService(db_path) as gos:
-            # P3-2+：优先挂到该样本的 sample_analysis ANALYSIS 对象（单样本结果版本），
-            # 精确按 strain_id 查询，不受全局对象数量/分页影响。
-            target = gos.latest_analysis_for_strain(
-                sample_id, analysis_type="sample_analysis", fallback_any=True
-            )
-            if target is None:
-                logger.info("record_reflection_event: no ANALYSIS object for %s", sample_id)
-                return False
-            gos.log_event(
-                target.object_id,
-                "nli_reflected",
-                {
-                    "sample_id": sample_id,
-                    "contradiction_rate": reflection.contradiction_rate,
-                    "contradicted_count": reflection.contradicted_count,
-                    "needs_human_review": reflection.needs_human_review,
-                    "verifiable_count": reflection.verifiable_count,
-                    "corroborated_count": reflection.corroborated_count,
-                    "threshold": reflection.threshold,
-                    "interpretation_text": interpretation_text,
-                    "contradicted_claims": [
-                        {
-                            "claim_type": str(cv.claim.claim_type),
-                            "value": cv.claim.value,
-                            "negated": cv.claim.negated,
-                            "evidence": cv.evidence,
-                        }
-                        for cv in reflection.verdicts
-                        if cv.verdict is Verdict.CONTRADICTED
-                    ],
-                },
-            )
+        with closing(
+            sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                object_id = _latest_analysis_object_id(conn, sample_id)
+                if object_id is None:
+                    conn.execute("ROLLBACK")
+                    logger.info(
+                        "record_reflection_event: no ANALYSIS object for %s", sample_id
+                    )
+                    return False
+                timestamp = datetime.now(UTC).replace(tzinfo=None).isoformat()
+                conn.execute(
+                    "INSERT INTO events"
+                    " (event_id, object_id, event_type, event_payload, timestamp)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        str(uuid4()),
+                        object_id,
+                        "nli_reflected",
+                        json.dumps(payload, ensure_ascii=False),
+                        timestamp,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             return True
-    except (GOMValidationError, sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         logger.exception("record_reflection_event failed for %s", sample_id)
         return False
 
@@ -470,21 +514,35 @@ def record_reflection_event(
 def latest_review_flag(db_path: Path, sample_id: str) -> dict[str, Any] | None:
     """读回某样本最近一次 nli_reflected 审计事件（工具/报告共用读回面）。
 
+    直接只读查询 GOM SQLite 库，遵守 ADR-02（core 不向上导入 store）。
     无 DB / 无匹配样本 / 无事件 / 读失败 → None（调用方按"无自检记录"降级）。
     """
     if not db_path.exists():
         return None
-    from bacmap.store.genome_object_service import (
-        GenomeObjectService,
-        GOMValidationError,
-    )
-
     try:
-        with GenomeObjectService(db_path) as gos:
-            latest = gos.latest_event_for_strain(sample_id, "nli_reflected")
-            if latest is None:
+        with closing(
+            sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 30000")
+            row = conn.execute(
+                "SELECT e.timestamp, e.event_payload FROM events e"
+                " INNER JOIN genome_objects g ON g.object_id = e.object_id"
+                " WHERE g.object_type = 'analysis'"
+                " AND g.strain_id = ?"
+                " AND e.event_type = 'nli_reflected'"
+                " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+                " WHERE g2.object_id = g.object_id)"
+                " ORDER BY e.timestamp DESC, e.rowid DESC LIMIT 1",
+                (sample_id,),
+            ).fetchone()
+            if row is None:
                 return None
-            return {"timestamp": latest.timestamp.isoformat(), **latest.event_payload}
-    except (GOMValidationError, sqlite3.Error, OSError):
+            parsed = json.loads(str(row["event_payload"] or "{}"))
+            if not isinstance(parsed, dict):
+                return None
+            ts = datetime.fromisoformat(str(row["timestamp"])).isoformat()
+            return {"timestamp": ts, **parsed}
+    except (sqlite3.Error, OSError, ValueError):
         logger.exception("latest_review_flag failed for %s", sample_id)
         return None

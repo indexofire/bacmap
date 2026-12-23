@@ -45,7 +45,10 @@ def test_script_is_present_and_executable_syntax():
 def test_help_and_version():
     help_out = _run("--help")
     assert help_out.returncode == 0
-    for flag in ("--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps", "--skip-db"):
+    for flag in (
+        "--lang", "--mode", "--dry-run", "--uninstall", "--skip-deps", "--skip-db",
+        "--with-taxonomy", "--no-taxonomy",
+    ):
         assert flag in help_out.stdout
     # 默认安装目录是隐藏目录（不再污染 $HOME 顶层）
     assert "~/.bacmap" in help_out.stdout
@@ -218,3 +221,118 @@ def test_prompts_use_dev_tty_for_pipe_installs():
     src = SCRIPT.read_text(encoding="utf-8")
     assert "/dev/tty" in src
     assert "read -r ans <&" in src
+
+
+def test_with_taxonomy_installs_isolated_env_and_prints_db_guidance(tmp_path: Path):
+    """CheckM2 + GTDB-Tk：默认不动 taxonomy，显式选择后在独立环境安装并提示下载数据库。"""
+    base = [
+        "--yes",
+        "--dry-run",
+        "--mode",
+        "mcp",
+        "--skip-db",
+        "--no-start",
+        "--no-systemd",
+        "--dir",
+        str(tmp_path / "d"),
+        "--lang",
+        "en",
+    ]
+    default = _run(*base, env={"HOME": str(tmp_path / "h1")})
+    assert default.returncode == 0, default.stderr
+    assert "taxonomy: skip" in default.stdout
+    assert "-e taxonomy" not in default.stdout
+    assert "checkm2 database --download" not in default.stdout
+
+    with_tax = _run(*base, "--with-taxonomy", env={"HOME": str(tmp_path / "h2")})
+    assert with_tax.returncode == 0, with_tax.stderr
+    out = with_tax.stdout
+    assert "taxonomy: install CheckM2 + GTDB-Tk (taxonomy env)" in out
+    assert "pixi install --manifest-path" in out and "-e taxonomy" in out
+    assert "checkm2 database --download --path /srv/db/checkm2" in out
+    assert "export CHECKM2_DB=/srv/db/checkm2" in out
+    assert "export CHECKM2DB=/srv/db/checkm2" in out
+    assert "https://ecogenomics.github.io/GTDBTk/installing/index.html#gtdb-tk-reference-data" in out
+    assert "export GTDBTK_DATA_PATH=/srv/db/gtdbtk" in out
+    assert "gside validate <contigs.fasta>" in out
+    assert "Taxonomy    : installed (taxonomy env: CheckM2 + GTDB-Tk)" in out
+
+
+def _run_pty(args: list[str], env: dict[str, str]) -> tuple[int, str]:
+    import pty
+    import select
+    import time
+
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT), *args],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+    buf = bytearray()
+    answered: set[str] = set()
+    deadline = time.time() + 30
+    try:
+        while time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            text = buf.decode("utf-8", errors="replace")
+            if "Install directory" in text and "dir" not in answered:
+                os.write(master, b"\n")
+                answered.add("dir")
+            elif "Web console port" in text and "port" not in answered:
+                os.write(master, b"\n")
+                answered.add("port")
+            elif "Install CheckM2 + GTDB-Tk" in text and "taxonomy" not in answered:
+                os.write(master, b"y\n")
+                answered.add("taxonomy")
+            if proc.poll() is not None:
+                break
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+    return proc.returncode, buf.decode("utf-8", errors="replace")
+
+
+def test_interactive_installer_prompts_for_taxonomy_and_accepts_yes(tmp_path: Path):
+    """交互模式显式询问是否安装 CheckM2 + GTDB-Tk；回答 y 后安装并打印数据库提示。"""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path / "h"),
+        "BACMAP_SKIP_DOCTOR": "1",
+        "BACMAP_INSTALL_LANG": "en",
+    }
+    rc, out = _run_pty(
+        [
+            "--dry-run",
+            "--mode",
+            "mcp",
+            "--dir",
+            str(tmp_path / "d"),
+            "--skip-db",
+            "--no-start",
+            "--no-systemd",
+        ],
+        env,
+    )
+    assert rc == 0, out[-2000:]
+    assert "Install CheckM2 + GTDB-Tk for assembly quality/taxonomy validation" in out
+    assert "[y/N]" in out
+    assert "taxonomy: install CheckM2 + GTDB-Tk (taxonomy env)" in out
+    assert "-e taxonomy" in out
+    assert "checkm2 database --download --path /srv/db/checkm2" in out
+    assert "GTDBTK_DATA_PATH" in out

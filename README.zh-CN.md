@@ -57,6 +57,11 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
   `SDY`/`SFL`/`SBY`/`SSO`（痢疾/福氏/鲍氏/宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO`
   的冲突）；gside 当前 `Salmonella_enterica`/`Shigella_flexneri` 标签归一为 `SEN`/`SFL`。
   任务提交抽屉参照 AI 助手的直角右侧栏样式，采用按钮组控件，提示文字仅在 hover 时显示。
+  `curate` 在抽屉里按「范围 → 预览 → 提交」进行：病原下拉、只读候选预览
+  （`POST /api/v1/curate/preview`：漏斗 KPI、排除原因、面板内补录缺失元数据、行内切换代表运行），
+  没有可纳入菌株时禁止提交；任务详情页在左侧主栏（审批签名卡片之前）显示同一份冻结候选。
+  **特征库**页（`/console/baselines`）列出已发布的特征库版本（KPI、待签批候选、发布历史、逐版本候选面板
+  + 聚合快照）并可在页内直接构建新版本；`bacmap baseline list|show` 是对应的 CLI。两者都不显示审批签名。
 - **个人模式或本地账号** — `BACMAP_WEB_AUTH=personal` 用 `bacmap personal init` 生成的一次性
   访问密钥登录，单用户拥有全部功能；`BACMAP_WEB_AUTH=accounts` 提供
   admin/researcher/analyst/user 角色，普通用户只能看到自己提交/归属的任务、计划与数据，
@@ -90,6 +95,14 @@ bacmap start web -D      # 守护进程后台运行（PID/日志在 $BACMAP_HOME
 bacmap stop               # 停止守护进程
 bacmap restart            # 按上次参数重启
 ```
+
+可选工具不进入默认环境：`pixi run -e recomb ...` 提供 Gubbins；
+`pixi install -e taxonomy` / `pixi run -e taxonomy gside validate ...` 在独立环境中提供
+CheckM2 + GTDB-Tk 组装质量/分类验证；交互安装会询问是否安装，选择后在安装完成时打印数据库
+下载提示。物种鉴定可按 analyze 任务显式指定 `marker`/`ani`/`mash`/`sourmash`/`gtdbtk`/`all`
+任一模式（可叠加升级阶梯），`--taxonomy-validation` 额外运行 CheckM2 + GTDB-Tk 验证并写入摘要；
+省略的选项沿用部署工作流配置。详情见[安装](docs/getting-started/installation.zh.md#5-参考数据库)与
+[任务与门](docs/guide/tasks.zh.md#species-identification-and-assembly-validation)。
 
 控制台只接受回环名/绑定地址作为 `Host`（DNS rebinding 防护）；局域网或反向代理域名用
 `BACMAP_WEB_ALLOWED_HOSTS` 添加。
@@ -135,7 +148,7 @@ bacmap plan confirm <plan_id> --version 1 --hash <前12位>
 
 ```bash
 pixi install -e dev
-pixi run -e dev test        # pytest（当前基线：2061 passed）
+pixi run -e dev test        # pytest（当前基线：3603 passed）
 pixi run -e dev lint        # ruff
 pixi run -e dev typecheck   # mypy
 pixi run -e dev contracts   # import-linter（6 条契约）

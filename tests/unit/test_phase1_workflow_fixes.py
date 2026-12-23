@@ -1085,6 +1085,15 @@ class TestConfigValidationAndQuoting:
         with pytest.raises(ConfigError):
             validate_workflow_config({"cgmlst": {"thresholds": {"SAL": {"outbreak_allele_dist": "10; rm"}}}})
 
+    def test_species_mode_accepts_only_canonical_modes(self):
+        for mode in ("marker", "ani", "mash", "sourmash", "gtdbtk", "all"):
+            validate_workflow_config({"species_mode": mode, "species_mode_max": mode})
+        for mode in ("simple", "panel", "skani_gtdb", "mash_refseq", "standard"):
+            with pytest.raises(ConfigError):
+                validate_workflow_config({"species_mode": mode})
+            with pytest.raises(ConfigError):
+                validate_workflow_config({"species_mode_max": mode})
+
     def test_tax_scope_is_shell_quoted_and_invalid_enum_rejected(
         self, tmp_path, monkeypatch
     ):

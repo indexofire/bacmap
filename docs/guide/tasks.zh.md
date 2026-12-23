@@ -49,6 +49,10 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fastq_dir` | 三者之一 | 成对 `*_R1/_R2`（或 `*_1/_2`）reads 的绝对目录 |
 | `sample_sheet_id` | 仅 Web 上传（输入形式之一） | `POST /api/v1/sample-sheet/import` 生成的 32 位十六进制 ID；在 `_step_register_inputs` 合并已保存的 XLSX 登记表后运行分析（`POST /api/v1/tasks` 不接受该字段） |
 | `species` | 仅与目录同用 | 三字母物种码或名称；FASTA 省略时用 gside 自动识别；FASTQ 默认 `UNK`（需要物种特异分型时请显式给码，如 `SEN`；`SAL` 为属级兜底） |
+| `species_mode` | 否 | gside 物种鉴定模式：`marker`（部署默认）、`ani`、`mash`、`sourmash`、`gtdbtk` 或 `all`；省略时继承工作流 `config.yaml` |
+| `species_escalation` | 否 | 起始档未定种时按 `marker → ani → mash → sourmash → gtdbtk → all` 升档（受 `species_mode_max` 限制）；省略时继承配置 |
+| `species_mode_max` | 否 | 升档阶梯的最高模式；省略时继承配置（默认 `all`） |
+| `taxonomy_validation` | 否 | 额外运行 CheckM2 组装质量 + GTDB-Tk 分类验证（独立 `taxonomy` 环境的 `gside validate`）；省略时继承配置（默认关闭） |
 | `resource_profile` | 否 | `auto`（默认）/`low`/`balanced`/`max`；引擎按实时 CPU 负载与可用内存限制核数和线程 |
 | `panel_databases` | 否 | 毒力/耐药/质粒筛查库列表；省略时用管理员默认值，空列表表示本次关闭全部通用面板 |
 | `interpretation_text` | 否 | 仅内部/引擎层使用：由分析结论门校验的可选文本；不是 CLI/计划字段，也不会自动生成 |
@@ -63,6 +67,51 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 宋内志贺菌；`SBY` 用于消解与邦戈尔沙门菌 `SBO` 的冲突），以及 `ECO`、`VPA` 等。当前 gside
 的 `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` 标签分别归一为
 `SEN`/`SBO`/`SFL`。
+
+### 物种鉴定与组装验证 {#species-identification-and-assembly-validation}
+
+`species_identify` 规则经薄适配器 `workflow/scripts/gside_species.py` 调用
+`gside scan --mode ...`。`species_mode` 可选规范模式 `marker`、`ani`、`mash`、`sourmash`、
+`gtdbtk` 或 `all`；`all` 在可用方法间仲裁（包含 GTDB-Tk 档）。开启 `species_escalation: true`
+后，未定种的 verdict 会沿 `marker → ani → mash → sourmash → gtdbtk → all` 逐档升级到
+`species_mode_max`，每档结果记入 `attempts`；未就绪的档落空不崩溃，全档失败仍为 `Unknown`
+并带诊断。模式或升级阶梯会调用 `gtdbtk`/`all` 时，必须提供 GTDB→NCBI metadata 表
+`$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或 `BACMAP_GTDBTK_NCBI_METADATA`）；工作流
+自动传入 `--gtdbtk-ncbi-metadata`，缺文件时快速失败，不会静默回退 GTDB 标签。
+
+`taxonomy_validation: true` 会加入 `taxonomy_validate` 规则，在独立 `taxonomy` 环境中运行
+`gside validate`（先 CheckM2 完整度/污染，再 GTDB-Tk 分类），写出
+`{sample}/taxonomy/validation.json`；最终报告摘要把结果写入 `steps.taxonomy_validation`
+（初步摘要不等待该步）；gside 非零退出（缺库/缺工具或工具失败）会让规则失败并删除半成品输出。
+环境准备：`pixi install -e taxonomy`，并把 `CHECKM2_DB`/`CHECKM2DB`、
+`GTDBTK_DATA_PATH`/`GTDBDB` 指向对应数据库（工作流辅助同步每组别名供 gside 读取）。不要把
+`checkm2`/`gtdbtk` 并入默认环境：CheckM2 的 TensorFlow 依赖栈与 SPAdes/setuptools 冲突。
+
+逐任务示例（Web 抽屉「鉴定与验证」、CLI/API/计划，或直接 `run_analysis.py`）：
+
+```bash
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode all
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-escalation --species-mode-max gtdbtk
+bacmap task submit --type analyze --samples SAM-TYP-001 --taxonomy-validation
+```
+
+省略的选项继承部署目录的工作流配置（`config.yaml`，可用 `config.local.yaml` 覆盖，或经
+`run_analysis.py` 指定）：`species_mode`（`marker`）、`species_escalation`（`false`）、
+`species_mode_max`（`all`）、`species_db`（可选 gside `LAYER:NAME` 选择器）、
+`species_ncbi_metadata`、`species_threads`（4）、`taxonomy_validation`（`false`）、
+`taxonomy_threads`（4），以及内存估计 `resources.checkm2_mb`（8192）/
+`resources.gtdbtk_mb`（65536）。预检会在进入 Snakemake 前检查本次请求的验证或可触发 gtdbtk 的
+模式所需数据库、metadata 与工具，逐项列出缺失资源并快速失败。
+
+线程与内存：`species_identify` 使用 `species_threads`（仍受部署 `threads` 上限约束），
+`taxonomy_validate` 使用 `taxonomy_threads`（同样受 `threads` 裁剪），两者都向 gside 传
+`--threads`。CheckM2 与 GTDB-Tk 顺序执行，故 `taxonomy_validate` 的内存声明取两者较大值
+（主机预算裁剪后的 `max(checkm2_mb, gtdbtk_mb)`）。`gside_species.py` 每个 gside scan 档位超时
+3600 s；验证包装器外层规则允许 7200 s（gside 0.2.6 内部 CheckM2 600 s、GTDB-Tk 3600 s）。
+任务引擎在任务启动时按实时 CPU 负载与可用内存重新计算主机感知资源方案（`resource_profile`）；
+任务运行中不支持动态修改 Snakemake 作业的线程/内存（Snakemake 资源声明是调度估计而非 cgroup
+硬限制，`gside validate` 也没有运行中调参通道）——需要重新提交任务，或在启动前调整部署配置。
 
 ### 筛查数据库
 
@@ -185,7 +234,7 @@ bacmap task approve <task_id> --approver "Jane" --decision approve --signature "
 
 | 字段 | 含义 |
 |---|---|
-| `pathogen` | 物种子串过滤（例如 `Salmonella`） |
+| `pathogen` | 物种过滤（子串匹配；v1.10.101 起对大小写与下划线/空格不敏感——`Vibrio parahaemolyticus` 能命中 `Vibrio_parahaemolyticus` 的 verdict，只写到属的旧 verdict `Salmonella` 也会被 `Salmonella enterica` 命中） |
 | `strains` | 显式的数据集或菌株实体 ID |
 | `representative_dataset` | `{"<isolate>": "<dataset>"}`，用于覆盖默认的最新运行 |
 
@@ -198,11 +247,24 @@ bacmap task approve <task_id> --approver "Jane" --decision approve --signature "
 - `representative_dataset` 中的拼写错误会报为 `representative_dataset_missing` /
   `representative_isolate_missing`，而不是被静默忽略。
 
+三个范围字段都属于类型化模型 `CurateScope`（v1.10.101：`representative_dataset` 早已由 `build_candidate`
+实现但模型里缺失，此前经 CLI 与计划提交会被 `extra_forbidden` 拒绝）。
+
 计划示例：
 
 ```json
 {"tasks": [{"task_type": "curate", "scope": {"pathogen": "Vibrio parahaemolyticus"}}]}
 ```
+
+### 提交前预览（Web，v1.10.101）
+
+`curate` 候选是对 `results/` + 元数据的纯读计算，因此 Web 控制台在建任务之前就能预览：
+`POST /api/v1/curate/preview` 运行 `build_candidate` + 发布门，返回的视图与审批页后来展示的
+（`GET /api/v1/tasks/{id}/baseline-candidate`）完全相同。在提交抽屉里这就是**范围 → 预览 → 提交**
+三步：从下拉选病原，预览漏斗（已扫描 / 纳入 / 排除 / 被取代），对 `metadata_ok` 的行在面板内补录
+缺失元数据（经既有 wetlab 接口提交 `record` 任务，合并不覆盖），行内切换代表运行，只有至少能
+纳入一株时才允许提交（`empty_candidate` 被拦住）。详见[界面文档](interfaces.zh.md)的「提交任务」一节。
+待审批的 `curate` 任务，`bacmap task show <task_id>` 的 message 现在直接携带发布门 JSON 结论。
 
 ## 5. `mine`
 

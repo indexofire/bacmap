@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bacmap.core.analysis.database_panels import PANEL_DATABASES
+from bacmap.core.analysis.species_modes import SpeciesMode
 from bacmap.tasks.spec import TaskType
 
 if TYPE_CHECKING:
@@ -53,6 +54,28 @@ class AnalyzeParams(BaseModel):
     )
     species: str | None = Field(
         default=None, description="目录直入时的物种（码或名称；省略则 FASTA 逐株自动识别）"
+    )
+    species_mode: SpeciesMode | None = Field(
+        default=None,
+        description=(
+            "物种鉴定模式：marker/ani/mash/sourmash/gtdbtk/all；"
+            "省略使用部署配置 species_mode（默认 marker）"
+        ),
+    )
+    species_escalation: bool | None = Field(
+        default=None,
+        description="是否启用 marker→ani→… 物种鉴定升档；省略使用部署配置",
+    )
+    species_mode_max: SpeciesMode | None = Field(
+        default=None,
+        description="升档最高模式；省略使用部署配置 species_mode_max（默认 all）",
+    )
+    taxonomy_validation: bool | None = Field(
+        default=None,
+        description=(
+            "是否运行 gside validate（CheckM2 组装质量 + GTDB-Tk 分类）；"
+            "需要 taxonomy 环境与数据库，省略使用部署配置 taxonomy_validation"
+        ),
     )
     annotation: bool = Field(
         default=True,
@@ -148,11 +171,31 @@ class CurateScope(BaseModel):
 
     pathogen: str | None = Field(default=None, description="病原（物种码或名称子串）")
     strains: list[str] | None = Field(default=None, description="限定纳入的菌株 ID")
+    # v1.10.101：``baseline.build_candidate`` 早已实现该字段（docs/guide/tasks §4），但类型化
+    # 模型此前缺失，经 CLI（submission.validate_task_params）与计划路径会被 extra=forbid
+    # 拒绝；补齐后三条入口（CLI/Web/计划）与 Web 预览口径一致。
+    representative_dataset: dict[str, str] | None = Field(
+        default=None, description="isolate → dataset，覆盖默认的代表运行"
+    )
 
     @field_validator("strains")
     @classmethod
     def _strains_ok(cls, v: list[str] | None) -> list[str] | None:
         return None if v is None else _check_sample_ids(v)
+
+    @field_validator("representative_dataset")
+    @classmethod
+    def _representative_ok(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        if v is None:
+            return None
+        cleaned: dict[str, str] = {}
+        for isolate, dataset in v.items():
+            key = str(isolate).strip()
+            value = str(dataset).strip()
+            if not key or not value:
+                raise ValueError("representative_dataset keys/values must be non-empty")
+            cleaned[key] = value
+        return cleaned
 
 
 class CurateParams(BaseModel):

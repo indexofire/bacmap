@@ -10,6 +10,7 @@ import { api } from '../api'
 import type { SampleRow, SpeciesSummary } from '../types'
 import { displaySpecies } from '../lib/format'
 import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { safeGetStorage, safeSetStorage } from '../lib/storage'
 import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
@@ -78,14 +79,10 @@ function normalizeLimit(value: number): number {
 }
 const SORT_STORAGE = 'bacmap-samples-sort'
 const storedSort = (() => {
-  try {
-    const raw = localStorage.getItem(SORT_STORAGE)
-    if (!raw) return null
-    const [k, o] = raw.split(':')
-    return { key: k as SortKey, order: o === 'desc' ? 'desc' : 'asc' } as const
-  } catch {
-    return null
-  }
+  const raw = safeGetStorage(SORT_STORAGE)
+  if (!raw) return null
+  const [k, o] = raw.split(':')
+  return { key: k as SortKey, order: o === 'desc' ? 'desc' : 'asc' } as const
 })()
 const initialSortFromRoute = parseSortKey(route.query.sort)
 const sort = ref<SortKey>(initialSortFromRoute ?? storedSort?.key ?? 'sample_id')
@@ -95,11 +92,7 @@ const order = ref<'asc' | 'desc'>(
 )
 
 function rememberSort() {
-  try {
-    localStorage.setItem(SORT_STORAGE, `${sort.value}:${order.value}`)
-  } catch {
-    // 无痕模式：不记忆
-  }
+  safeSetStorage(SORT_STORAGE, `${sort.value}:${order.value}`)
 }
 
 const columns: { key: SortKey; label: string; hint?: string }[] = [
@@ -156,17 +149,17 @@ function zeroColumnKeys(): Set<string> {
 const allKeys = columns.map((c) => c.key)
 const visibleKeys = ref<string[]>(
   (() => {
-    const raw = localStorage.getItem(COLUMN_STORAGE)
+    const raw = safeGetStorage(COLUMN_STORAGE)
     return raw ? raw.split(',').filter(Boolean) : allKeys
   })(),
 )
-const explicitKeys = ref(localStorage.getItem(COLUMN_STORAGE) !== null)
+const explicitKeys = ref(safeGetStorage(COLUMN_STORAGE) !== null)
 
 async function onColumnsUpdate(keys: string[]) {
   visibleKeys.value = keys
   // ColumnMenu 在 emit 之后才写/删 localStorage；下一拍再判断是否已转为手动。
   await nextTick()
-  explicitKeys.value = localStorage.getItem(COLUMN_STORAGE) !== null
+  explicitKeys.value = safeGetStorage(COLUMN_STORAGE) !== null
 }
 
 const autoHiddenKeys = computed(() => {
@@ -184,7 +177,7 @@ const assemblyHidden = computed(() =>
 
 function showAllColumns() {
   visibleKeys.value = [...allKeys]
-  localStorage.setItem(COLUMN_STORAGE, allKeys.join(','))
+  safeSetStorage(COLUMN_STORAGE, allKeys.join(','))
   explicitKeys.value = true
 }
 

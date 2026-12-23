@@ -62,8 +62,11 @@ export BACMAP_CONFIG="$PWD/config.toml"
 | `BACMAP_DEBUG_ALLOW_CLOUD_D4` | off | **dangerous debug switch**: effective only when `BACMAP_DEBUG` is on; allows `agent.llm` and MCP `cloud` Profiles to receive D3/D4; `local-trusted` is unaffected. Off by default, environment-only (never config.toml). Egress cannot be recalled. |
 | `BACMAP_BENCHMARK_DATA` | — | local public-data snapshot for research benchmarks; may be a dataset dir or a parent containing `bvbrc_kpn_meropenem`/`osf_n78q3` |
 | `BACMAP_ALLOW_UNSANDBOXED` | off | `1` allows direct execution (dev only) |
-| `CHECKM2_DB` | — | CheckM2 database path |
-| `GTDBTK_DATA_PATH` | — | GTDB-Tk database path |
+| `CHECKM2_DB` / `CHECKM2DB` | — | CheckM2 database directory; both names are accepted by preflight/validation and synced as aliases (gside validate reads `CHECKM2DB`; preflight prefers `CHECKM2DB` when both are set) |
+| `GTDBTK_DATA_PATH` / `GTDBDB` | — | GTDB-Tk reference data directory; either alias is accepted and synced (gside reads `GTDBTK_DATA_PATH`, then `GTDBDB`) |
+| `BACMAP_TAXONOMY_BIN` | — | explicit `bin` directory of the isolated `taxonomy` environment; otherwise a sibling `.pixi/envs/taxonomy/bin` or `~/.pixi`/`~/.bacmap` fallback is detected |
+| `BACMAP_GTDBTK_NCBI_METADATA` | — | GTDB `bac120_metadata.tsv.gz` path for gtdbtk/all NCBI translation (default `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`); required when the species mode/escalation can invoke `gtdbtk`/`all` |
+| `BACMAP_SPECIES_ESCALATION` / `BACMAP_TAXONOMY_VALIDATION` | — | runtime `1`/`0` boolean overrides injected by the task engine per analyze task; normally set via task options or workflow config |
 
 `--home` overrides `BACMAP_HOME` per command. `--token-env` changes the env var name for the Web/MCP
 token.
@@ -288,6 +291,13 @@ $BACMAP_HOME/
 ```
 
 Missing or malformed files yield an empty list; bacmap does not guess versions.
+
+Workflow-level defaults live in the deployed `workflows/bacmap/config/config.yaml`
+(overridable by `config.local.yaml`): `species_mode`, `species_escalation`,
+`species_mode_max`, `species_db`, `species_ncbi_metadata`, `species_threads`,
+`taxonomy_validation`, `taxonomy_threads`, `resources.checkm2_mb` and `resources.gtdbtk_mb`.
+Per-task analyze options (CLI/API/plan/Web drawer) override them; see
+[Species identification and assembly validation](../guide/tasks.md#species-identification-and-assembly-validation).
 
 ## 9. Web and API auth
 

@@ -789,3 +789,273 @@ The revision table in [Frozen Design](frozen-design.md) is the summary of all re
 
 - Frontend rebuilt; ruff lint, mypy typecheck, import-linter contracts (6/6), docs-build and
   theme/contract tests green. No database migration or API change; test baseline stays 3527.
+
+## §10.101 curate pre-submit preview and inline metadata fixing (v1.10.101, 2026-12-19)
+
+### Decision
+
+- A `curate` candidate is a pure read over `results/` + strain metadata, so the Web console previews
+  it before any task exists. `POST /api/v1/curate/preview` runs `baseline.build_candidate` plus the
+  baseline release gate and returns the same view the approval page shows later
+  (`GET /api/v1/tasks/{id}/baseline-candidate`): what you preview is what you sign. The preview is
+  read-only (no task, no `baseline_candidates` write) and does not bypass gates — publishing still
+  goes only through the `curate` task → release gate → human signature (ADR-07/19).
+- Submission is blocked only on `empty_candidate`; every other gate verdict may still be submitted
+  (the task layer re-evaluates the gate).
+- Excluded rows failing `metadata_ok` are fixed inline in the panel through the existing
+  `/wetlab/isolates/{id}/metadata` record task with `replace=false` (merge, no new write path).
+- `CurateScope` gains the `representative_dataset` field that `build_candidate` already implemented.
+
+### Implementation evidence
+
+- `src/bacmap/interfaces/web/curate.py` (new): `candidate_view()` trims the manifest to a
+  whitelisted view (counts, gate, excluded with reasons, superseded, representative runs with
+  `alternatives`, strains with feature subset), optional `missing` hints via a read-only metadata
+  lookup that never creates the metadata DB; `build_curate_routes()` wires both endpoints with
+  `_require_csrf`, `require_permission(TASK_SUBMIT)`, the Role.USER 403 gate and `CurateParams`
+  scope validation. Wired in `api.py` next to the other route families.
+- `src/bacmap/store/baseline.py`: `metadata_db_path()` extracted; `pathogen_matches()` implements
+  the case- and underscore/space-insensitive substring with legacy genus-only verdict acceptance,
+  used by `build_candidate`'s scope filter.
+- `src/bacmap/tasks/params.py`: `CurateScope.representative_dataset: dict[str, str]` with
+  non-empty key/value validation.
+- `src/bacmap/tasks/engine/_outcomes.py`: `_map_workflow_outcome` falls back to the singular
+  `gate` when `gates` is absent (curate awaiting-approval message was `{}` before).
+- `frontend/src/components/SpeciesCombobox.vue`, `CurateCandidatePanel.vue`,
+  `frontend/src/lib/combobox.ts` (new); `TaskDrawer.vue` curate branch is scope → preview →
+  submit with step indicator, two-way synced advanced JSON, widened preview drawer;
+  `TaskDetailView.vue` shows the stored candidate in the main column right before the approval-signature card; `api.ts`/`types.ts`
+  gain `previewCurate`, `taskBaselineCandidate`, `CurateCandidateView`.
+- Tests: `tests/unit/test_web_curate_preview.py` (+18: preview == persisted view, scope filtering,
+  string JSON scope, missing hints, no-DB hints without creating the DB, bad scope 400,
+  non-curate/unknown/no-candidate 404, Role.USER 403 / analyst 200, CSRF in accounts mode,
+  `CurateScope.representative_dataset` accept/reject, singular/plural gate fallback,
+  `pathogen_matches` ×4); `tests/unit/test_theme_contracts.py` (+1 drawer/panel/combobox/detail
+  contract).
+- Headless-chromium smoke against a temporary home (copy of six real results): drawer → curate →
+  preview → inline metadata save → record task → automatic re-preview moved the row out of
+  `metadata_ok`; zero runtime exceptions.
+- Docs: bilingual README / `docs/guide/interfaces` / `docs/guide/tasks` / `docs/reference/api`,
+  `DESIGN.md` §6.10, `frontend/README.md`, CHANGELOG, frozen revision v1.10.101/evidence mirror.
+
+### Verification
+
+- Frontend rebuilt; ruff lint, mypy typecheck, import-linter contracts (6/6), docs-build green.
+  No database migration; two new read-only endpoints; test baseline 3527 → 3546 (+19).
+
+## §10.102 Feature-library page and `bacmap baseline` (v1.10.102, 2026-12-19)
+
+### Decision
+
+- The local epidemiological feature library gets a home in the console: `/console/baselines`
+  (证据链 group, admin/analyst/researcher) shows released versions, pending curate candidates and a
+  per-version detail, and starts a new build in place. Read-only endpoints and a CLI command group
+  back it. Publishing is unchanged (curate task → release gate → human signature).
+- The approval `signature` is a credential: no Web or CLI output includes it; only `created_by`.
+- The feature library aggregates every user's strains, so the endpoints are gated by
+  `DATA_READ_ALL` and the route by the manager roles.
+
+### Implementation evidence
+
+- `src/bacmap/store/baseline.py`: `release_summary()` (strips `signature`, parses scope/stats),
+  `get_release_view()` (summary + manifest + stats + manifest hash), `list_releases()` extended
+  additively (scope/stats/parent/source task; existing callers read `version` only).
+- `src/bacmap/interfaces/views.py`: `candidate_view` moved here from `web/curate.py` as the
+  interface-layer shared read-only view (Web endpoints and CLI `baseline show` use the same function).
+- `src/bacmap/interfaces/web/curate.py`: `GET /baselines` (newest first, `latest`) and
+  `GET /baselines/{version}` (summary + candidate view + stats), both `DATA_READ_ALL`, 404 when
+  missing/never published.
+- `src/bacmap/interfaces/cli/main.py`: `bacmap baseline list|ls [--json]`, `bacmap baseline show
+  <version> [--json]` (read `baseline.sqlite` under `--home`; no engine start).
+- Frontend: `composables/useTaskDrawer.ts` (global drawer state, `openTaskDrawer({taskType, scope,
+  onCreated})`), `TaskDrawer` mounted once in `AppShell.vue` with `initial`/`initialSeq` props and
+  `applyInitial()`, `TasksView.vue` switched to the composable (behaviour unchanged),
+  `views/BaselinesView.vue` (KPIs, pending card, history table, `?version=N` detail reusing
+  `CurateCandidatePanel` + aggregate `<details>` table, `?new=<pathogen>` deep link), route
+  `/baselines` (manager roles), nav item in 证据链.
+- Tests: `tests/unit/test_web_baselines.py` (+9: list newest-first without signature/path leak,
+  detail shares candidate view and stats, 404, empty home, Role.USER 403 / analyst 200, CLI list
+  JSON + table, show JSON + missing, show table, group help); `tests/unit/test_theme_contracts.py`
+  (+1 baselines page / global drawer / router / nav contract).
+- Headless-chromium smoke on a temporary home: baselines page empty state → Build new version opens
+  the drawer with curate preselected → inline metadata fix → submit → notice with task link →
+  release appears in history → 查看 shows the version detail (`?version=1`); tasks page still opens
+  the global drawer; zero runtime exceptions.
+- Docs: bilingual README / `docs/guide/interfaces` / `docs/reference/api` / `docs/reference/cli`,
+  `DESIGN.md` §6.10, `frontend/README.md`, CHANGELOG, frozen revision v1.10.102/evidence mirror.
+
+### Verification
+
+- Frontend rebuilt; ruff lint, mypy typecheck, import-linter contracts (6/6), docs-build green.
+  No database migration; two read-only endpoints, one CLI command group; baseline 3546 → 3556 (+10).
+
+## §10.103 gside legacy CLI removal and bacmap caller sync (v1.10.103, 2026-12-22)
+
+### Decision
+
+- gside's canonical interface is the only public CLI: `scan` (with canonical
+  `marker/ani/mash/sourmash/gtdbtk/all` modes and canonical `-d LAYER:NAME` prefixes),
+  `db list|setup|add|check|index` and `db setup -d`. The compatibility aliases `species`,
+  `db status`, `db setup -t/--tier`, `panel` and `mash_refseq` were removed rather than
+  carried indefinitely for downstream callers.
+- bacmap is a thin adapter and must call that interface directly: no legacy mode mapping,
+  no legacy command fallback, and no version-conditional aliases.
+
+### Implementation evidence
+
+- gside: removed `species_alias`/`db_status_cmd` from `src/gside/cli.py`, the
+  `-t/--tier` option, `MODE_ALIASES`/`_SETUP_MODE_TO_TIER` legacy entries,
+  `_LEGACY_TIER_NAMES`/`run_db_command` from `db.py`, `_FAMILY_ALIAS` from
+  `db_registry.py`, and `_MODE_ALIASES` from `ani_identifier.py`; tests now assert the
+  removed commands/options/modes are rejected (`test_scan_units.py`, `test_cli_units.py`,
+  `test_ani_units.py`, `test_db_layers_units.py`, `test_db_registry_units.py`,
+  `test_db_units.py`). Current en/zh docs, README and AGENTS updated.
+- bacmap: `workflow/samples_registry.py` now invokes `gside scan --mode <tier>` and drops
+  the `ani`/`panel` alias ladder; `workflow/scripts/gside_species.py` uses canonical
+  `MODES = marker/ani/mash/sourmash/gtdbtk/all` in the ladder, `_db_for_mode` and argparse
+  choices (legacy names rejected), and requires `--gtdbtk-ncbi-metadata` whenever a mode
+  involves `gtdbtk` or `all` (no silent GTDB fallback; checked before any gside call);
+  `workflow/rules/species.smk` resolves the metadata path and fails at DAG time when the
+  configured mode/escalation can invoke `gtdbtk`/`all` without the metadata file;
+  `workflow/config_validation.py` and `tools/_scripts/run_analysis.py` accept canonical
+  modes only; `interfaces/web/databases.py` runs `gside db setup -d <layer> -f json`.
+  Config comments, `species.smk` comments, fixtures and current docs
+  (`docs/concepts/architecture*`, `docs/reference/api*`, `docs/getting-started/installation*`)
+  synced.
+- Tests: `tests/unit/test_gside_species.py` (canonical ladder + db routing + legacy mode
+  rejection + metadata requirement/guard), `test_cli_fasta_dir.py` (`gside scan` invocation),
+  `test_database_install.py` (`db setup -d marker`), `test_phase1_workflow_fixes.py` (config
+  rejects legacy modes), `test_workflow_fasta_entry.py` (dry-run rejects gtdbtk/all without
+  metadata); net baseline 3556 → 3571 (+15).
+
+### Verification
+
+- `ruff check`, `mypy`, `lint-imports` contracts (6/6) and `mkdocs build` green; full pytest
+  baseline 3556 → 3571; no database migration and no API/JSON contract change (gside's
+  documented pin remains 0.2.6 because all callers now use its canonical CLI).
+- Field check of the other layers' naming provenance: ANI uses curated NCBI/RefSeq
+  `metadata.tsv` names (snapshot), mash derives labels from RefSeq sketch IDs
+  (`Genus_species_GCF_...`, snapshot), sourmash uses GTDB rs226 lineages (GTDB names, not
+  NCBI); no built-in NCBI↔GTDB synonym table exists in gside, so GTDB-vs-NCBI aliases
+  remain explicit exceptions unless GTDB-Tk's NCBI translation supplies `ncbi_species`.
+
+## §10.104 Snakemake species modes and optional CheckM2/GTDB-Tk validation (v1.10.104, 2026-12-22)
+
+### Decision
+
+- `species_mode` must support the canonical gside modes `marker`, `ani`, `mash`, `sourmash`,
+  `gtdbtk` and `all` (not only `marker`), with optional escalation bounded by
+  `species_mode_max`; the mode/escalation choices are per-analyze-task options that fall back
+  to deployed workflow config.
+- CheckM2 + GTDB-Tk assembly/taxonomy validation is explicitly requestable per analyze task
+  (`taxonomy_validation`) and stays out of the default environment: it runs `gside validate`
+  from the isolated `taxonomy` pixi env. Result goes to `{sample}/taxonomy/validation.json` and
+  is embedded in the final summary as `steps.taxonomy_validation` (never prelim).
+- Threads and memory are explicit: `species_threads` / `taxonomy_threads` are capped by the
+  host-aware thread budget; `taxonomy_validate` declares the larger of `checkm2_mb` and
+  `gtdbtk_mb` because the tools run sequentially. Resource plans remain start-time estimates
+  from live load/free RAM; runtime retuning is not offered (Snakemake resource declarations
+  are scheduling estimates, not cgroup limits, and gside validate has no runtime tuning API).
+
+### Implementation evidence
+
+- `src/bacmap/core/analysis/species_modes.py` (canonical mode tuple/Literal, gtdbtk ladder
+  detection) and `taxonomy_env.py` (isolated env lookup via `BACMAP_TAXONOMY_BIN`/sibling/homedir
+  plus `PATH`/`GSIDE_PIXI_BIN` ordering and CHECKM2/GTDB alias sync).
+- `tasks/params.py` `AnalyzeParams` adds optional `species_mode`, `species_escalation`,
+  `species_mode_max`, `taxonomy_validation`; `workflow/config/config.yaml` + `config_validation.py`
+  add `species_threads`, `taxonomy_threads`, `taxonomy_validation`, `resources.checkm2_mb` and
+  `resources.gtdbtk_mb` with validation.
+- `workflow/rules/species.smk` + `scripts/gside_species.py`: canonical mode forwarding,
+  `--threads`/`--timeout` plumbing, 3600 s per-tier timeout, metadata path check for
+  gtdbtk/all and escalation ladder; `gside scan` incl. `ani`/`mash`/`sourmash`.
+- New `workflow/rules/taxonomy.smk` + `scripts/run_taxonomy_validation.py`: `gside validate`
+  thin adapter, taxonomy-env gside preference, alias sync, non-zero/partial failure removes
+  output and exits non-zero; `Snakefile` includes it; `report.smk` adds validation only to final
+  summary conditionally; `scripts/collect_summary.py` writes `steps.taxonomy_validation`.
+- Task engine/CLI/Web/plan wiring: `dbos_engine._run_snakemake` writes the request manifest,
+  passes `species_mode`/`species_mode_max` as config overrides and boolean overrides as
+  `BACMAP_SPECIES_ESCALATION`/`BACMAP_TAXONOMY_VALIDATION` env vars; `preflight_databases.py`
+  and engine preflight pass options; `core/pipeline/resources.py` preflight checks taxonomy
+  DBs/tools and NCBI metadata; CLI `task submit` flags, `run_analysis.py` flags, Web
+  `TaskSubmitBody`/`submit_task_payload`/`create_task`, plus frontend `TaskDrawer` 鉴定与验证
+  selects and `api.ts` fields (static console rebuilt).
+- Tests (+27): `tests/unit/test_taxonomy_workflow.py` (params/config, ladder detection, gside
+  modes/threads/timeout, taxonomy env aliases/ordering, validation script success/failure
+  cleanup, preflight missing DBs/tools/metadata, DAG default absence + env request inclusion,
+  CLI/Web payload/engine forwarding, drawer contract), `test_scripts_and_pipeline_fixes.py`
+  (`run_analysis.py` forwarding), `test_web_api.py` (POST forwarding/invalid/non-analyze),
+  `test_collect_summary.py` (validation embedding); baseline 3576 → 3603.
+- Docs: bilingual `docs/guide/tasks`, `docs/reference/{cli,api,configuration}`,
+  `docs/guide/interfaces`, READMEs, `DESIGN.md` §6.11, `frontend/README.md`, CHANGELOG,
+  frozen revision v1.10.104/evidence mirror; no database migration and no breaking API change.
+
+### Verification
+
+- `ruff check`, `mypy`, import-linter contracts (6/6), `mkdocs build`, frontend build and full
+  pytest (3603 passed) green.
+
+
+## §10.105 Full-codebase quality and AG-UI P0–P2 remediation (v1.10.105, 2026-12-23)
+
+### Motivation
+
+A 5-subagent read-only audit across the backend AG-UI stack, Vue 3 console, foundational
+`core`/`store`/`tools`/`workflow` layers, orchestration/research/interfaces layers and
+automated quality gates identified P0–P2 security, protocol, concurrency and correctness gaps.
+
+### Key changes
+
+- **AG-UI backend (`agent/chat/*`, `agent/llm/chat.py`, `interfaces/web/chat.py`)**:
+  - Ownership check before active-run check and external subprocess teardown in
+    `DELETE /api/v1/chat/sessions/{id}`; `ChatActor.internal_role` prevents Web `Role.ANALYST`
+    from colliding with internal `analyst.role.yaml`.
+  - ADR-16 send-time gates on `_PlanTooling`, `_TaskTooling.task_result`, registry/`gaxis`
+    tool outputs, bounded CSV/TSV attachment content inspection and cross-backend external
+    history replay filtering.
+  - Offloaded blocking SQLite/DBOS calls via `asyncio.to_thread`; cached `ChatOrchestrator`
+    on `app.state` so `_builtin_availability()` executes in production; raised ACP/Pi
+    `StreamReader` limit to 16 MiB; enforced single terminal event in Pi RPC; fixed ACP tool
+    lifecycle & HTTP+SSE multiline frames/readiness; added bounded queues, `stdin.drain()`,
+    pool TTL/size eviction, session-delete temp-workspace cleanup and 15 s SSE keepalives.
+  - Extended `agui.py` with `Step*`, `Activity*`, `MessagesSnapshot` and `sanitize_error_message`;
+    added `threadId`/`runId` camelCase aliases on `RunBody`; resolved real `task_type` and RBAC
+    checks in `auto_interpret.py`.
+- **AG-UI frontend (`frontend/src/*`, `frontend/tests/*`)**:
+  - Fixed INK 2.0 user bubble contrast (`var(--on-accent)`), `useChat` monotonic `runSeq`
+    sync race, `TOOL_CALL_END` (running) vs `TOOL_CALL_RESULT` (done), `THINKING_START/END`
+    auto-collapse, multi-part text separation, SSE truncation detection and reader cleanup.
+  - Unified duplicate `/api/v1/events/stream` `EventSource` connections into `useTaskEvents`
+    with logout cleanup; wrapped `localStorage` via `lib/storage.ts`; fixed `ChatDrawer`
+    bubble-phase `Escape` and pointer listener cleanup; fixed `ChatFigureCard`/`ChatPlanCard`;
+    hardened `markdown.ts`; rebuilt `static/console` and added 11 zero-dependency Node tests.
+- **Core / Store / Tools / Workflow**:
+  - Fixed `bio_variant(consensus)` `capture_output` crash, 8 KB stdout truncation in
+    `bio_blast`/`bio_variant(query)`, FASTA `"UNK"` escalation bypass, Salmonella serotype
+    polluting `steps.dec`, ADR-04 input model drift, HTML report XSS escaping, v1.10.72 panel
+    schema drift and upward imports in `core/`.
+  - Standardized SQLite `timeout=30`/`busy_timeout=30000`/`closing()`, read-only diff before
+    `BEGIN IMMEDIATE` in `StrainGenotypeIndex`, atomic writes for `baseline.publish`,
+    `runs.finalize_run`, `samples.tsv`, `results_layout` and `runner.deploy`, subprocess
+    timeouts/cleanup, corrupt summary guard, `_find_orfs`/`_seq_kmer_count`, chunked SQL `IN`
+    and TOML parse warnings.
+- **Tasks / Research / Application / Interfaces / Agent**:
+  - Added `Role.USER` path/owned-file confinement in `sample_sheets.py`, MCP research path
+    confinement, MCP DAG `_owns_task`, `_default_profile()` `debug_allow_cloud_d4()` check and
+    `TaskType.RECORD` routing for `/api/v1/specimens/assign`.
+  - Fixed DAG checkpoint `PAUSED` terminal transition, `@DBOS.step()` determinism in
+    `analyze`/`mine`, `PlanService.confirm()` concurrency/CAS guard, parallel DAG wave
+    settlement, unified `classify_text_data_class` + `LlmGateway.structured()` send-time gate,
+    `draft_file` path/SHA-256 checks, inline SVG `sandbox` CSP, `task_type` in `TASK_STATE`
+    events, shutdown thread cleanup and bounded `TaskNotifier._last`.
+- **Tests (+75 backend pytest + 11 frontend Node tests)**:
+  `tests/unit/test_agui_p0_p2_fixes.py` (25),
+  `tests/unit/test_core_store_tools_workflow_p0_p2.py` (32),
+  `tests/unit/test_tasks_research_interfaces_p1_p2.py` (18),
+  `frontend/tests/{agui,markdown}.test.ts` (11); baseline 3603 → 3678.
+
+### Verification
+
+- `ruff check src tests`, `mypy src/bacmap`, `lint-imports` (6/6), `vue-tsc --noEmit && vite build`,
+  `node --test frontend/tests/{agui,markdown}.test.ts` (11/11), `mkdocs build` and regression
+  pytest suites (3678 collected; 0 regressions) green.

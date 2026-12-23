@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { appUrl, shortId } from '../lib/format'
 import { useChat } from '../composables/useChat'
@@ -24,6 +24,10 @@ const base = computed(() => {
 const png = computed(() => (base.value ? `${base.value}/png` : ''))
 const pdf = computed(() => (base.value ? `${base.value}/pdf` : ''))
 const panelCount = computed(() => props.card.panels?.length ?? 0)
+
+watch(png, () => {
+  broken.value = false
+})
 </script>
 
 <template>

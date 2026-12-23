@@ -159,6 +159,10 @@ def main() -> None:
     request_path = workdir / ".bacmap_request.json"
     samples: list[str] = []
     annotation = True
+    taxonomy_validation: bool | None = None
+    species_mode = ""
+    species_escalation: bool | None = None
+    species_mode_max = ""
     if request_path.is_file():
         try:
             request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -166,6 +170,12 @@ def main() -> None:
             request = {}
         samples = [str(item) for item in request.get("samples") or []]
         annotation = bool(request.get("annotation", True))
+        if isinstance(request.get("taxonomy_validation"), bool):
+            taxonomy_validation = bool(request["taxonomy_validation"])
+        species_mode = str(request.get("species_mode") or "")
+        if isinstance(request.get("species_escalation"), bool):
+            species_escalation = bool(request["species_escalation"])
+        species_mode_max = str(request.get("species_mode_max") or "")
     if not samples:
         samples = [item for item in str(snakemake.params.samples).split() if item]
     if os.environ.get("BACMAP_ANNOTATION_ENABLED", "1").strip().lower() in {
@@ -217,30 +227,42 @@ def main() -> None:
         if staged is not None:
             preflight_home = staged
     try:
-        try:
-            report = preflight_resources(
-                preflight_home,
-                samples,
-                annotation=annotation,
-                config=config_eff,
-                env=env_eff,
-                selection=selection,
-            )
-        except TypeError as exc:
-            message = str(exc)
-            # Compatibility with older core implementations / minimal test
-            # doubles that do not yet accept config/env keyword arguments.
-            if "unexpected keyword" in message and (
-                "'config'" in message or "'env'" in message
-            ):
+        kwargs: dict[str, Any] = {
+            "annotation": annotation,
+            "config": config_eff,
+            "env": env_eff,
+            "selection": selection,
+            "taxonomy_validation": taxonomy_validation,
+            "species_mode": species_mode,
+            "species_escalation": species_escalation,
+            "species_mode_max": species_mode_max,
+        }
+        optional_keys = (
+            "taxonomy_validation",
+            "species_mode",
+            "species_escalation",
+            "species_mode_max",
+            "config",
+            "env",
+        )
+        while True:
+            try:
                 report = preflight_resources(
-                    preflight_home,
-                    samples,
-                    annotation=annotation,
-                    selection=selection,
+                    preflight_home, samples, **kwargs
                 )
-            else:
-                raise
+                break
+            except TypeError as exc:
+                message = str(exc)
+                if "unexpected keyword" not in message:
+                    raise
+                removed = False
+                for key in optional_keys:
+                    if key in kwargs and f"'{key}'" in message:
+                        kwargs.pop(key)
+                        removed = True
+                        break
+                if not removed:
+                    raise
     finally:
         if staged is not None:
             shutil.rmtree(staged, ignore_errors=True)

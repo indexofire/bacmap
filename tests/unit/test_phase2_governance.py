@@ -46,7 +46,7 @@ def test_frozen_revision_table_is_sorted_unique_and_title_matches(relative: str)
     assert len(versions) == len(set(versions)), "revision versions must be unique"
     latest = versions[-1]
     latest_label = f"v{latest[0]}.{latest[1]}.{latest[2]}"
-    assert latest_label == "v1.10.100"
+    assert latest_label == "v1.10.104"
     title = next(line for line in text.splitlines()[:10] if line.startswith("# BacMAP"))
     assert latest_label in title
     for _version, columns in rows:
@@ -68,5 +68,5 @@ def test_frozen_revision_table_is_sorted_unique_and_title_matches(relative: str)
 def test_committed_evidence_mirror_covers_recent_revisions(relative: str) -> None:
     path = ROOT / relative
     text = path.read_text(encoding="utf-8")
-    for patch in range(75, 101):
+    for patch in range(75, 105):
         assert f"## §10.{patch} " in text or f"## §10.{patch}\n" in text, patch

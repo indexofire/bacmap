@@ -63,8 +63,11 @@ export BACMAP_CONFIG="$PWD/config.toml"
 | `BACMAP_DEBUG_ALLOW_CLOUD_D4` | 关 | **危险调试开关**：仅在 `BACMAP_DEBUG` 开启时生效；同时允许 `agent.llm` 与 MCP `cloud` Profile 的 D4；`local-trusted` 不受影响。默认关闭，仅环境变量（不写入 config.toml）。数据发出后不可撤回。 |
 | `BACMAP_BENCHMARK_DATA` | — | Research 科学基准的本地公共数据快照；可指向单个数据集目录，或包含 `bvbrc_kpn_meropenem`/`osf_n78q3` 的父目录 |
 | `BACMAP_ALLOW_UNSANDBOXED` | 关 | `1` 允许直接执行（仅开发） |
-| `CHECKM2_DB` | — | CheckM2 数据库路径 |
-| `GTDBTK_DATA_PATH` | — | GTDB-Tk 数据库路径 |
+| `CHECKM2_DB` / `CHECKM2DB` | — | CheckM2 数据库目录；预检/验证同时接受两个名字并同步别名（gside validate 读取 `CHECKM2DB`；两者同时设置时预检优先 `CHECKM2DB`） |
+| `GTDBTK_DATA_PATH` / `GTDBDB` | — | GTDB-Tk 参考数据目录；两个别名均可接受并同步（gside 先读 `GTDBTK_DATA_PATH`，再读 `GTDBDB`） |
+| `BACMAP_TAXONOMY_BIN` | — | 显式指定独立 `taxonomy` 环境的 `bin` 目录；否则自动探测同级 `.pixi/envs/taxonomy/bin` 或 `~/.pixi`/`~/.bacmap` 回退路径 |
+| `BACMAP_GTDBTK_NCBI_METADATA` | — | 供 `gtdbtk`/`all` 做 NCBI 翻译的 GTDB `bac120_metadata.tsv.gz` 路径（默认 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`）；模式或升级阶梯可调用 `gtdbtk`/`all` 时必填 |
+| `BACMAP_SPECIES_ESCALATION` / `BACMAP_TAXONOMY_VALIDATION` | — | 任务引擎为每次 analyze 注入的 `1`/`0` 布尔覆盖；通常通过任务选项或工作流配置设置 |
 
 `--home` 按命令覆盖 `BACMAP_HOME`。`--token-env` 更改 Web/MCP
 token 所在的环境变量名。
@@ -290,6 +293,13 @@ $BACMAP_HOME/
 ```
 
 文件缺失或格式错误时得到空列表；bacmap 不会猜测版本。
+
+工作流级默认值在部署目录的 `workflows/bacmap/config/config.yaml`（可由
+`config.local.yaml` 覆盖）：`species_mode`、`species_escalation`、`species_mode_max`、
+`species_db`、`species_ncbi_metadata`、`species_threads`、`taxonomy_validation`、
+`taxonomy_threads`、`resources.checkm2_mb` 与 `resources.gtdbtk_mb`。逐任务 analyze 选项
+（CLI/API/计划/Web 抽屉）优先于这些默认值；详见
+[物种鉴定与组装验证](../guide/tasks.zh.md#species-identification-and-assembly-validation)。
 
 ## 9. Web 与 API 鉴权
 

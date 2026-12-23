@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
-import TaskDrawer from '../components/TaskDrawer.vue'
 import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { useLatestRequest } from '../composables/useLatestRequest'
+import { useTaskDrawer } from '../composables/useTaskDrawer'
 import { sortRows } from '../lib/sortRows'
 import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
 import type { TaskRow, TaskState } from '../types'
@@ -70,7 +70,7 @@ function parseOrder(value: unknown): 'asc' | 'desc' | null {
   return raw === 'asc' || raw === 'desc' ? raw : null
 }
 
-const drawerOpen = ref(false)
+const { openTaskDrawer } = useTaskDrawer()
 const stateFilter = ref<'all' | TaskState>(stateFromQuery(route.query.state))
 const typeFilter = ref(firstQuery(route.query.type) || 'all')
 const query = ref(firstQuery(route.query.q))
@@ -424,17 +424,12 @@ function goRow(event: Event, path: string) {
 }
 
 function openDrawer() {
-  drawerOpen.value = true
+  openTaskDrawer({ onCreated: (id) => router.push(`/tasks/${id}`) })
   if (route.query.new) {
     const rest = { ...route.query }
     delete rest.new
     router.replace({ query: rest })
   }
-}
-
-function onCreated(id: string) {
-  drawerOpen.value = false
-  router.push(`/tasks/${id}`)
 }
 
 watch(
@@ -448,6 +443,13 @@ onMounted(() => {
   writeRoute()
   void load(true, true)
   if (route.query.new) openDrawer()
+})
+
+onBeforeUnmount(() => {
+  if (queryTimer) {
+    clearTimeout(queryTimer)
+    queryTimer = undefined
+  }
 })
 </script>
 
@@ -652,6 +654,5 @@ onMounted(() => {
       />
     </section>
 
-    <TaskDrawer :open="drawerOpen" @close="drawerOpen = false" @created="onCreated" />
   </div>
 </template>

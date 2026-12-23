@@ -80,10 +80,16 @@ def translate_query(
     text = question.strip()
     if not text:
         raise QueryValidationError("question is required")
-    effective_class = max(data_class, classify_text_data_class(text), DataClass.D1)
+    prompt = _prompt(text)
+    effective_class = max(
+        data_class,
+        classify_text_data_class(text),
+        classify_text_data_class(prompt),
+        DataClass.D1,
+    )
     result = gateway.structured(
         "hotspot_query",
-        _prompt(text),
+        prompt,
         HotspotQueryProposal,
         data_class=effective_class,
     )

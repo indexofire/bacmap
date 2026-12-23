@@ -48,6 +48,9 @@ class BioSeqOpsInput(ToolInput):
     frame: int | None = Field(
         default=None, ge=0, le=2, description="Reading frame for 'translate'."
     )
+    window: int | None = Field(
+        default=None, ge=1, description="Window size in bp for 'gc_skew'."
+    )
     min_orf_len: int | None = Field(
         default=None, ge=1, description="Minimum ORF length in codons for 'find_orfs'."
     )
@@ -131,6 +134,9 @@ class BioSamtoolsInput(ToolInput):
     ] = Field(description="samtools subcommand to run.")
     input: str = Field(description="Primary input file (BAM/SAM/FASTA).")
     output: str | None = Field(default=None, description="Output file path.")
+    reference: str | None = Field(
+        default=None, description="Reference FASTA path (required for 'mpileup')."
+    )
     region: str | None = Field(default=None, description="Genomic region for view.")
     flags: str | None = Field(default=None, description="samtools view flags.")
     extra_args: str | None = Field(default=None, description="Extra args passed to samtools.")

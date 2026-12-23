@@ -1,19 +1,19 @@
 """gside 物种鉴定适配器（ADR-20：bacmap 只留薄适配层）。
 
-调用 `gside species --mode <m>`，把 gside JSON 转成 species_id.json 的
+调用 `gside scan --mode <m>`，把 gside JSON 转成 species_id.json 的
 既有形状（species/confidence/detected_markers/...），保持报告与
 collect_summary 兼容；原始 gside 输出整体保留在 `gside_raw` 供溯源
 （ADR-18：版本以输出内嵌为准）。
 
 **升级阶梯（v1.10.18）**：`--escalation` 时按 `marker → ani → mash → sourmash →
 gtdbtk → all` 依次升档，直到拿到可识别 verdict；每档结果记入 `attempts`。
-config/CLI 接受 gside 0.2.4 的 canonical 名称，内部映射到 0.2.3 CLI 的
-legacy 名称（ani→panel、mash→mash_refseq），两代 gside 都可运行。
-数据库未就绪的档会自行落空（不崩溃）——全档失败则保持 `Unknown` 并带诊断，
-提示人工 `gside db setup --tier <tier>`。
+config/CLI 只接受规范模式名（marker/ani/mash/sourmash/gtdbtk/all），原样传给
+gside CLI。`gtdbtk` / `all` 档必须带 `--gtdbtk-ncbi-metadata`（否则直接拒绝，
+不回退到 GTDB 名称）。数据库未就绪的档会自行落空（不崩溃）——全档失败则保持
+`Unknown` 并带诊断，提示人工 `gside db setup -d <tier>`。
 
 gside 恒以退出码 0 结束，单法错误写入对应 method 条目——此处按 verdict 与
-attempts 决定是否降级。gtdbtk/all 档若带 NCBI 翻译，顶层 `species` 优先取
+attempts 决定是否降级。gtdbtk/all 档带 NCBI 翻译时，顶层 `species` 优先取
 `methods.gtdbtk.result.ncbi_species`，否则回退 GTDB `species`。
 """
 
@@ -24,23 +24,18 @@ import json
 import subprocess
 import sys
 
-MODE_MAP = {
-    # canonical（gside ≥0.2.4）→ 本机 gside 0.2.3 CLI 名称
-    "simple": "marker",
-    "marker": "marker",
-    "panel": "panel",
-    "ani": "panel",
-    "skani_gtdb": "panel",
-    "mash": "mash_refseq",
-    "mash_refseq": "mash_refseq",
-    "sourmash": "sourmash",
-    "gtdbtk": "gtdbtk",
-    "all": "all",
-    "standard": "all",
-}
+# gside 规范模式名（与 CLI `--mode` 完全一致；旧别名已移除）。
+MODES = ("marker", "ani", "mash", "sourmash", "gtdbtk", "all")
+LAYER_MODES = MODES[:-1]
 
 # CLI 档位从弱到强的顺序（决定升级阶梯的区间）。
-MODE_ORDER = ("marker", "panel", "mash_refseq", "sourmash", "gtdbtk", "all")
+MODE_ORDER = MODES
+_GTDBTK_MODES = frozenset({"gtdbtk", "all"})
+
+
+def _involves_gtdbtk(mode: str) -> bool:
+    """True when *mode* is gtdbtk/all or a ``+`` combination containing either."""
+    return any(part.strip() in _GTDBTK_MODES for part in mode.split("+"))
 
 FALLBACK = {
     "species": "Unknown",
@@ -53,11 +48,13 @@ FALLBACK = {
 
 def _ladder(start: str, escalation: bool, max_mode: str) -> list[str]:
     """起始档 → 最高档的 gside 模式序列（不升级时只跑起始档）。"""
-    g_start = MODE_MAP.get(start, "marker")
+    if start not in MODE_ORDER:
+        raise ValueError(f"unknown mode {start!r}; expected one of {', '.join(MODE_ORDER)}")
+    if max_mode not in MODE_ORDER:
+        raise ValueError(f"unknown mode {max_mode!r}; expected one of {', '.join(MODE_ORDER)}")
     if not escalation:
-        return [g_start]
-    g_max = MODE_MAP.get(max_mode, "all")
-    i, j = MODE_ORDER.index(g_start), MODE_ORDER.index(g_max)
+        return [start]
+    i, j = MODE_ORDER.index(start), MODE_ORDER.index(max_mode)
     return list(MODE_ORDER[i : max(i, j) + 1])
 
 
@@ -73,25 +70,39 @@ def _db_for_mode(db: str, mode: str) -> str:
     if not db:
         return ""
     prefix, sep, _ = db.partition(":")
-    if sep and prefix in MODE_MAP:
-        return db if MODE_MAP[prefix] == mode else ""
+    if sep and prefix in LAYER_MODES:
+        return db if prefix == mode else ""
     return db
 
 
 def _call_gside(
-    contigs: str, mode: str, db: str = "", ncbi_metadata: str = ""
+    contigs: str,
+    mode: str,
+    db: str = "",
+    ncbi_metadata: str = "",
+    threads: int = 4,
+    timeout: int = 600,
 ) -> tuple[dict | None, str | None]:
     cmd = ["gside", "scan", contigs, "--mode", mode]
     if db:
         cmd.extend(["-d", db])
-    if ncbi_metadata and mode in {"gtdbtk", "all"}:
+    if threads != 4:
+        cmd.extend(["--threads", str(max(1, int(threads)))])
+    if _involves_gtdbtk(mode):
+        if not ncbi_metadata:
+            raise ValueError(
+                "--gtdbtk-ncbi-metadata is required when gside mode involves gtdbtk or all"
+            )
         cmd.extend(["--gtdbtk-ncbi-metadata", ncbi_metadata])
+    from bacmap.core.analysis.taxonomy_env import taxonomy_env
+
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=timeout,
+            env=taxonomy_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"gside unavailable: {exc}"
@@ -113,7 +124,7 @@ def _gtdbtk_result(raw: dict) -> dict:
 
 def _reported_species(raw: dict, mode: str) -> str | None:
     """Prefer the NCBI translation when the GTDB-Tk tier is in play."""
-    if mode in {"gtdbtk", "all"}:
+    if _involves_gtdbtk(mode):
         ncbi = _gtdbtk_result(raw).get("ncbi_species")
         if ncbi and str(ncbi).lower() != "unknown":
             return str(ncbi)
@@ -126,7 +137,9 @@ def _payload_from_raw(raw: dict, mode: str, attempts: list[dict], escalated: boo
     methods = raw.get("methods") or {}
     marker = methods.get("marker") or {}
     species = _reported_species(raw, mode)
-    ncbi_species = _gtdbtk_result(raw).get("ncbi_species") if mode in {"gtdbtk", "all"} else None
+    ncbi_species = (
+        _gtdbtk_result(raw).get("ncbi_species") if _involves_gtdbtk(mode) else None
+    )
     interp = marker.get("interpretation") or f"Identified as {species} (gside)"
     if escalated:
         interp = f"{interp} [escalated to {mode}]"
@@ -152,14 +165,17 @@ def main() -> int:
     ap.add_argument("--contigs", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument(
-        "--mode", default="simple", help="起始档（marker/ani/mash/sourmash/gtdbtk/all；兼容旧别名）"
+        "--mode",
+        choices=MODES,
+        default="marker",
+        help="起始档（marker/ani/mash/sourmash/gtdbtk/all）",
     )
     ap.add_argument(
         "--escalation",
         action="store_true",
         help="未定种时按档位阶梯升级（marker→ani→mash→sourmash→gtdbtk→all）",
     )
-    ap.add_argument("--mode-max", default="all", help="升级上限档位")
+    ap.add_argument("--mode-max", choices=MODES, default="all", help="升级上限档位")
     ap.add_argument(
         "--db",
         default="",
@@ -168,20 +184,34 @@ def main() -> int:
     ap.add_argument(
         "--gtdbtk-ncbi-metadata",
         default="",
-        help="GTDB bac120_metadata.tsv.gz for NCBI translation (gtdbtk/all modes)",
+        help="GTDB bac120_metadata.tsv.gz for NCBI translation (required for gtdbtk/all)",
+    )
+    ap.add_argument("--threads", type=int, default=4, help="Threads per gside scan call")
+    ap.add_argument(
+        "--timeout", type=int, default=600, help="Timeout in seconds per gside scan call"
     )
     args = ap.parse_args()
 
     ladder = _ladder(args.mode, args.escalation, args.mode_max)
+    if any(_involves_gtdbtk(mode) for mode in ladder) and not args.gtdbtk_ncbi_metadata:
+        ap.error(
+            "--gtdbtk-ncbi-metadata is required when mode or escalation involves gtdbtk/all"
+        )
     attempts: list[dict] = []
     chosen: tuple[str, dict] | None = None
 
     for mode in ladder:
+        extra: dict[str, int] = {}
+        if args.threads != 4:
+            extra["threads"] = args.threads
+        if args.timeout != 600:
+            extra["timeout"] = args.timeout
         raw, err = _call_gside(
             args.contigs,
             mode,
             _db_for_mode(args.db, mode),
             args.gtdbtk_ncbi_metadata,
+            **extra,
         )
         if raw is None:
             attempts.append({"mode": mode, "species": None, "confidence": None, "error": err})

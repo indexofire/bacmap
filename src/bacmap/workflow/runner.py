@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -80,43 +82,63 @@ def deploy(force: bool = False) -> Path:
     ):
         return deployed
 
-    keeps: list[tuple[Path, Path]] = []
-    # config.local.yaml：部署侧覆盖（库路径/档位），重部署必须保留——
-    # 它在模板里不存在，若被 rmtree 掉，下一次注释就会退回默认库路径而失败。
-    for rel in ("config/samples.tsv", "config/config.local.yaml", ".snakemake"):
-        src = deployed / rel
-        if src.exists():
-            bak = deployed.parent / (src.name + ".keep")
-            if bak.exists():
-                shutil.rmtree(bak, ignore_errors=True)
-            shutil.copytree(src, bak) if src.is_dir() else shutil.copy2(src, bak)
-            keeps.append((bak, deployed / rel))
-
-    if deployed.exists():
-        shutil.rmtree(deployed)
-    shutil.copytree(WORKFLOW_PKG_DIR, deployed, ignore=shutil.ignore_patterns("__pycache__"))
-
-    for bak, dst in keeps:
-        if dst.exists():
-            shutil.rmtree(dst, ignore_errors=True)
-        shutil.move(str(bak), str(dst))
-
-    cfg = deployed / "config" / "config.yaml"
-    text = cfg.read_text()
-    marker = 'project_root: "../.."'
-    already = f'project_root: "{BACMAP_HOME}"'
-    if marker in text:
-        rewritten = text.replace(marker, already)
-    elif already in text:
-        rewritten = text  # 重部署：已指向 BACMAP_HOME
-    else:
-        # 模板缺少可重写的 project_root 标记 → 部署路径会错，快速失败而非静默。
-        raise RuntimeError(
-            f'deploy: config.yaml 缺少 {marker!r} 标记，无法重写为 BACMAP_HOME'
+    deployed.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}.{secrets.token_hex(4)}"
+    staging = deployed.parent / f".{deployed.name}.stage-{token}"
+    backup = deployed.parent / f".{deployed.name}.old-{token}"
+    try:
+        shutil.copytree(
+            WORKFLOW_PKG_DIR, staging, ignore=shutil.ignore_patterns("__pycache__")
         )
-    cfg.write_text(rewritten)
 
-    stamp.write_text(pkg_hash)
+        # config.local.yaml：部署侧覆盖（库路径/档位），重部署必须保留——
+        # 它在模板里不存在，若被 rmtree 掉，下一次注释就会退回默认库路径而失败。
+        for rel in ("config/samples.tsv", "config/config.local.yaml", ".snakemake"):
+            src = deployed / rel
+            if src.exists():
+                dst = staging / rel
+                if dst.exists():
+                    if dst.is_dir():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+
+        cfg = staging / "config" / "config.yaml"
+        text = cfg.read_text()
+        marker = 'project_root: "../.."'
+        already = f'project_root: "{BACMAP_HOME}"'
+        if marker in text:
+            rewritten = text.replace(marker, already)
+        elif already in text:
+            rewritten = text  # 重部署：已指向 BACMAP_HOME
+        else:
+            # 模板缺少可重写的 project_root 标记 → 部署路径会错，快速失败而非静默。
+            raise RuntimeError(
+                f"deploy: config.yaml 缺少 {marker!r} 标记，无法重写为 BACMAP_HOME"
+            )
+        cfg.write_text(rewritten)
+        (staging / ".bacmap_workflow_sha").write_text(pkg_hash)
+
+        if deployed.exists():
+            deployed.rename(backup)
+            try:
+                staging.rename(deployed)
+            except BaseException:
+                if backup.exists() and not deployed.exists():
+                    with contextlib.suppress(OSError):
+                        backup.rename(deployed)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            staging.rename(deployed)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return deployed
 
 
@@ -124,7 +146,9 @@ def _env_with_src() -> dict[str, str]:
     """snakemake 及其 shell 子进程必须能 import bacmap（未 pip install 的部署形态）。"""
     import os
 
-    env = dict(os.environ)
+    from bacmap.core.analysis.taxonomy_env import taxonomy_env
+
+    env = taxonomy_env(dict(os.environ))
     src_root = str(Path(__file__).resolve().parents[2])
     env["PYTHONPATH"] = src_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     bin_dir = str(Path(sys.executable).resolve().parent)

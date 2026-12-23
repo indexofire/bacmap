@@ -22,6 +22,7 @@ from bacmap.tasks.progress import compute as compute_progress
 
 logger = logging.getLogger(__name__)
 _INTERVAL = 5.0
+_MAX_LAST_ENTRIES = 2000
 _started: dict[str, TaskNotifier] = {}
 _lock = threading.Lock()
 
@@ -55,7 +56,14 @@ class TaskNotifier(threading.Thread):
         db = self.home / "tasks.sqlite"
         if not db.is_file():
             return
-        for candidate in self._running():
+        candidates = self._running()
+        active_ids = {str(item["task_id"]) for item in candidates}
+        # When the running set fits within the query cap (< 200), any task not
+        # in active_ids has finished and can be evicted from _last immediately.
+        if len(candidates) < 200:
+            for stale in [tid for tid in self._last if tid not in active_ids]:
+                del self._last[stale]
+        for candidate in candidates:
             task_id = str(candidate["task_id"])
             try:
                 # 事务内复核任务仍为非终态再写 progress 通知：若任务在读取与
@@ -73,6 +81,7 @@ class TaskNotifier(threading.Thread):
                         ).fetchone()
                         if row is None:
                             conn.execute("ROLLBACK")
+                            self._last.pop(task_id, None)
                             continue
                         progress = compute_progress(conn, row)
                         raw_pct = progress.get("progress_pct")
@@ -105,6 +114,8 @@ class TaskNotifier(threading.Thread):
                 logger.warning(
                     "progress tick failed for %s", task_id, exc_info=True
                 )
+        while len(self._last) > _MAX_LAST_ENTRIES:
+            self._last.pop(next(iter(self._last)))
 
     def run(self) -> None:
         next_progress = 0.0

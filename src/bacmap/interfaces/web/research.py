@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -18,6 +19,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from bacmap.interfaces._security import consteq
 from bacmap.interfaces.web.auth import verify_csrf
 from bacmap.interfaces.web.markdown import render_markdown
 from bacmap.interfaces.web.rbac import Permission, actor, require_permission
@@ -47,6 +49,7 @@ _EMPTY_MEMBER_FORM = Form(default=[])
 _STUDY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _DRAFT_FILE_FORM = File(...)
 MAX_DRAFT_BYTES = 10 * 1024 * 1024
+_SVG_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 _MAX_INPUT_BYTES = 100 * 1024 * 1024
 _MAX_CODE_BYTES = 2 * 1024 * 1024
 _PROTECTED_INPUT_DIRS = frozenset({"data", "config", "imports", "uploads", "research"})
@@ -556,7 +559,11 @@ def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
         except ResearchError as exc:
             _raise(exc)
             raise  # pragma: no cover
-        return FileResponse(path, media_type="image/svg+xml")
+        return FileResponse(
+            path,
+            media_type="image/svg+xml",
+            headers={"Content-Security-Policy": _SVG_SANDBOX_CSP},
+        )
 
     @app.get("/research/{session_id}/report.md", dependencies=[Depends(_research_read)])
     def research_report(session_id: str, request: Request) -> PlainTextResponse:
@@ -590,7 +597,12 @@ def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
             _raise(exc)
             raise  # pragma: no cover
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        return FileResponse(path, media_type=media_type, filename=path.name)
+        headers = (
+            {"Content-Security-Policy": _SVG_SANDBOX_CSP}
+            if media_type == "image/svg+xml" or path.suffix.lower() == ".svg"
+            else None
+        )
+        return FileResponse(path, media_type=media_type, filename=path.name, headers=headers)
 
 
 def _package_routes(
@@ -930,6 +942,26 @@ def _draft_upload_routes(
         return RedirectResponse(f"/research/{session_id}", status_code=303)
 
 
+def _resolve_draft_file_path(engine: DbosTaskEngine, draft: Any) -> Path:
+    research_root = (Path(engine.home) / "research").resolve()
+    raw_path = Path(draft.path)
+    try:
+        path = raw_path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(404, "draft file not found") from exc
+    if raw_path.is_symlink() or (
+        path != research_root and research_root not in path.parents
+    ):
+        raise HTTPException(403, "draft file path is outside research directory")
+    if not path.is_file():
+        raise HTTPException(404, "draft file not found")
+    if draft.sha256:
+        actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if not consteq(actual_sha, draft.sha256):
+            raise HTTPException(409, "draft file checksum mismatch")
+    return path
+
+
 def _draft_routes(
     app: FastAPI, engine: DbosTaskEngine, service: ResearchService
 ) -> None:
@@ -941,11 +973,16 @@ def _draft_routes(
         except ResearchError as exc:
             _raise(exc)
             raise  # pragma: no cover
-        path = Path(draft.path)
-        if not path.is_file():
-            raise HTTPException(404, "draft file not found")
+        path = _resolve_draft_file_path(engine, draft)
         media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        return FileResponse(path, media_type=media_type, filename=path.name)
+        headers = (
+            {"Content-Security-Policy": _SVG_SANDBOX_CSP}
+            if media_type == "image/svg+xml" or path.suffix.lower() == ".svg"
+            else None
+        )
+        return FileResponse(
+            path, media_type=media_type, filename=path.name, headers=headers
+        )
 
     @app.post("/research/drafts/{draft_id}/feedback", dependencies=[Depends(_research_write)])
     def draft_feedback(

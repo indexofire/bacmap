@@ -146,6 +146,10 @@ bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
                     [--species CODE] [--scope JSON] [--annotation|--no-annotation]
+                    [--species-mode {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-escalation|--no-species-escalation]
+                    [--species-mode-max {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--taxonomy-validation|--no-taxonomy-validation]
                     [--panel-databases DB1,DB2,...]
                     [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
 bacmap task approve <task_id> --approver NAME --decision {approve,reject}
@@ -164,6 +168,10 @@ bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder
+bacmap task submit --type analyze --samples SAM-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-001 --species-mode all
+bacmap task submit --type analyze --samples SAM-001 --species-escalation --species-mode-max gtdbtk
+bacmap task submit --type analyze --samples SAM-001 --taxonomy-validation
 # Re-run only MLST on an existing run; a new immutable run is produced
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst --base-run <run_id>
@@ -174,7 +182,29 @@ bacmap task cancel 3f9c2a1b
 
 Only `analyze`/`curate` can be submitted from the CLI. `mine`/`write` are plan-only; `record` has
 `--no-annotation` skips Bakta/eggNOG for this task; the report records the annotation step as disabled.
+The species/validation flags (`--species-mode`, `--species-escalation`, `--species-mode-max`,
+`--taxonomy-validation`) apply only to `analyze`; omitted values inherit the deployed workflow config.
+See [Species identification and assembly validation](../guide/tasks.md#species-identification-and-assembly-validation).
 its own command.
+
+## `bacmap baseline`
+
+```text
+bacmap baseline list|ls [--home H] [--json]
+bacmap baseline show <version> [--home H] [--json]
+```
+
+Read-only views of the local epidemiological feature library (ADR-19 `baseline_releases`): `list`
+prints every released version (newest first: version, published at, created by, included/excluded
+counts, scope); `show` prints one version's included strains and the aggregated snapshot
+(pathogen × year × region × source). Neither output contains the approval `signature`. The Web
+console's **特征库** page (`/console/baselines`) shows the same data plus the pending curate
+candidates and a "build new version" entry.
+
+```bash
+bacmap baseline list
+bacmap baseline show 2 --json
+```
 
 ## `bacmap plan`
 

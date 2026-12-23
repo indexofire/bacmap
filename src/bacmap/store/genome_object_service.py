@@ -354,10 +354,12 @@ class GenomeObjectService:
         ensure_gom_schema(db_path)
         self._conn = sqlite3.connect(
             str(db_path),
+            timeout=30.0,
             isolation_level=None,  # autocommit; we manage txns manually
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")

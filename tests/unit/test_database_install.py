@@ -108,7 +108,7 @@ print("ARGS", " ".join(sys.argv[1:]))
     job = _wait(service, "marker", 5, "gside")
     assert job["tool"] == "gside"
     assert job["action"] == "install"
-    assert "db setup --tier marker" in job["output"]
+    assert "db setup -d marker" in job["output"]
     service.start("ecoli_1", "gmlst")
     job = _wait(service, "ecoli_1", 5, "gmlst")
     assert job["tool"] == "gmlst"
@@ -154,7 +154,7 @@ print("ARGS", " ".join(sys.argv[1:]))
     job = _wait(service, "marker", 5, "gside")
     assert job["action"] == "update"
     assert job["state"] == "succeeded"
-    assert "db setup --tier marker" in job["output"]
+    assert "db setup -d marker" in job["output"]
     assert "updated gside:marker" in job["message"]
 
     service.start("ecoli_1", "gmlst", action="update")

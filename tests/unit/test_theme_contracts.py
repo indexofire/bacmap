@@ -146,3 +146,65 @@ def test_task_drawer_uses_square_ai_dock_and_hover_hints() -> None:
     assert "is-missing" not in source
     assert 'title="' in source
     assert "field__hint" not in source
+
+
+def test_task_drawer_curate_flow_is_scope_preview_submit() -> None:
+    """curate 提交抽屉（v1.10.101）：范围（物种下拉 + 高级 JSON）→ 预览候选 → 提交。
+
+    预览驱动：没有可纳入菌株（empty_candidate）时拦住提交；高级 JSON 保留；
+    预览步骤抽屉加宽；面板内补元数据走既有 wetlab 接口且 replace=false（合并不覆盖）。
+    """
+    src = FRONTEND / "src"
+    drawer = (src / "components" / "TaskDrawer.vue").read_text(encoding="utf-8")
+    assert "SpeciesCombobox" in drawer and "CurateCandidatePanel" in drawer
+    assert 'id="task-scope"' in drawer  # 高级 JSON 仍可手写 strains / representative_dataset
+    assert "task-steps" in drawer and "curateStep" in drawer
+    assert "previewCurate" in drawer and "empty_candidate" in drawer
+    assert "curateBlocked" in drawer and "drawer--task--wide" in drawer
+    assert "!== 'Unknown'" in drawer  # Unknown 物种不进下拉
+    # panel_databases 只随 analyze 提交：curate 的 CurateParams 是 extra=forbid，此前抽屉带上它会被拒。
+    assert "panelsLoaded.value && taskType.value === 'analyze'" in drawer
+
+    panel = (src / "components" / "CurateCandidatePanel.vue").read_text(encoding="utf-8")
+    assert "saveIsolateMetadata" in panel
+    assert "api.saveIsolateMetadata(" in panel and "\n      false,\n    )" in panel
+    assert "'record.write'" in panel and "waitForTask" in panel
+    assert "representative_dataset" in panel and "alternatives" in panel
+
+    combobox = (src / "components" / "SpeciesCombobox.vue").read_text(encoding="utf-8")
+    assert 'role="combobox"' in combobox and "aria-activedescendant" in combobox
+    assert 'role="listbox"' in combobox and "aria-autocomplete" in combobox
+
+    detail = (src / "views" / "TaskDetailView.vue").read_text(encoding="utf-8")
+    assert "taskBaselineCandidate" in detail and "CurateCandidatePanel" in detail
+    # 面板在审批签名卡片之前：签名前看到的就是要发布的候选
+    assert detail.index("CurateCandidatePanel :view") < detail.index("canApprove ? '审批签名'")
+
+
+def test_baselines_page_uses_global_task_drawer_and_shared_candidate_panel() -> None:
+    """特征库页（v1.10.102）：发布历史 + 版本详情复用候选面板 + 在当前页打开全局提交抽屉。
+
+    提交抽屉从任务页提升到 AppShell（任务页经 useTaskDrawer 打开，行为不变）；
+    页面不渲染审批签名（凭证）；路由与导航按管理角色门控。
+    """
+    src = FRONTEND / "src"
+    view = (src / "views" / "BaselinesView.vue").read_text(encoding="utf-8")
+    assert "listBaselines" in view and "getBaseline" in view
+    assert "CurateCandidatePanel" in view  # 版本详情与预览/审批页同一视图
+    assert "openTaskDrawer" in view and "taskType: 'curate'" in view
+    assert "by_species_year_region_source" in view
+    assert "signature" not in view.lower()  # 审批签名是凭证，页面不出现
+    assert "route.query.new" in view  # ?new=<pathogen> 深链接
+
+    router = (src / "router.ts").read_text(encoding="utf-8")
+    assert "path: '/baselines'" in router
+
+    shell = (src / "components" / "AppShell.vue").read_text(encoding="utf-8")
+    assert "<TaskDrawer" in shell and "'/baselines'" in shell
+    assert "useTaskDrawer" in shell
+
+    tasks = (src / "views" / "TasksView.vue").read_text(encoding="utf-8")
+    assert "<TaskDrawer" not in tasks and "openTaskDrawer" in tasks
+
+    drawer = (src / "components" / "TaskDrawer.vue").read_text(encoding="utf-8")
+    assert "applyInitial" in drawer and "initialSeq" in drawer

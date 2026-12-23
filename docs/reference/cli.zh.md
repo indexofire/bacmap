@@ -138,6 +138,10 @@ bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
                     [--species CODE] [--scope JSON] [--annotation|--no-annotation]
+                    [--species-mode {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-escalation|--no-species-escalation]
+                    [--species-mode-max {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--taxonomy-validation|--no-taxonomy-validation]
                     [--panel-databases DB1,DB2,...]
                     [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
 bacmap task approve <task_id> --approver NAME --decision {approve,reject}
@@ -156,6 +160,10 @@ bacmap task submit --type analyze --fastq-dir /data/run42 --species SEN
 bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder
+bacmap task submit --type analyze --samples SAM-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-001 --species-mode all
+bacmap task submit --type analyze --samples SAM-001 --species-escalation --species-mode-max gtdbtk
+bacmap task submit --type analyze --samples SAM-001 --taxonomy-validation
 # 在既有 run 上只补跑 MLST；生成新的不可变 run
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst
 bacmap task submit --type reanalyze --samples SAM-001 --steps mlst --base-run <run_id>
@@ -165,7 +173,26 @@ bacmap task cancel 3f9c2a1b
 ```
 
 只有 `analyze`/`curate` 可以从 CLI 提交。`mine`/`write` 仅支持计划；`record` 有
-自己的命令。
+自己的命令。物种/验证选项（`--species-mode`、`--species-escalation`、`--species-mode-max`、
+`--taxonomy-validation`）仅适用于 `analyze`；省略时继承部署工作流配置。详见
+[物种鉴定与组装验证](../guide/tasks.zh.md#species-identification-and-assembly-validation)。
+
+## `bacmap baseline`
+
+```text
+bacmap baseline list|ls [--home H] [--json]
+bacmap baseline show <version> [--home H] [--json]
+```
+
+本地流行特征库（ADR-19 `baseline_releases`）的只读视图：`list` 列出全部已发布版本（新→旧：版本、
+发布时间、发布人、纳入/排除数、范围）；`show` 显示单个版本的纳入菌株与聚合统计快照
+（病原 × 年份 × 地区 × 来源）。两者都**不输出审批 `signature`**。Web 控制台的**特征库**页
+（`/console/baselines`）展示同样的数据，另有待签批候选与「构建新版本」入口。
+
+```bash
+bacmap baseline list
+bacmap baseline show 2 --json
+```
 
 ## `bacmap plan`
 

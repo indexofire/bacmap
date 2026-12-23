@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-INSTALLER_VERSION="1.3.0"
+INSTALLER_VERSION="1.4.0"
 REPO_URL="${BACMAP_REPO_URL:-https://github.com/indexofire/bacmap.git}"
 DEFAULT_TARBALL_URL="https://github.com/indexofire/bacmap/archive/refs/heads/main.tar.gz"
 TARBALL_URL="${BACMAP_TARBALL_URL:-}"
@@ -42,6 +42,8 @@ TYPING_MODE="${BACMAP_TYPING_MODE:-both}"
 DB_SET=0
 NO_START=0
 WITH_ALL_ENVS=0
+WANT_TAXONOMY=""     # "" = ask (interactive); 1 = install; 0 = skip
+TAXONOMY_INSTALLED=0
 WANT_SYSTEMD=""     # "" = ask, 1 = yes, 0 = no
 ADMIN_USER="admin"
 LATEST_TAG=""
@@ -105,6 +107,23 @@ t_en() {
         db_profile) echo "Database profile: %s";;
         db_failed) echo "Database setup did not finish; existing data is kept. Retry any failed command shown above.";;
         db_more) echo "Add databases later: pixi run python scripts/setup_databases.py --profile core|standard|full";;
+        taxonomy_q) echo "Install CheckM2 + GTDB-Tk for assembly quality/taxonomy validation in the isolated taxonomy environment (several GB)?";;
+        taxonomy_label_install) echo "install CheckM2 + GTDB-Tk (taxonomy env)";;
+        taxonomy_label_all) echo "install all environments (--all-envs)";;
+        taxonomy_label_skip) echo "skip";;
+        taxonomy_label_skip_deps) echo "skip (--skip-deps)";;
+        taxonomy_step) echo "Installing CheckM2 + GTDB-Tk (taxonomy environment)";;
+        taxonomy_progress) echo "still installing the taxonomy environment (CheckM2 + GTDB-Tk)";;
+        taxonomy_ok) echo "taxonomy environment ready (CheckM2 + GTDB-Tk)";;
+        taxonomy_skip_deps) echo "Taxonomy environment skipped (--skip-deps); install later with: pixi install --manifest-path %s -e taxonomy";;
+        taxonomy_db_step) echo "Download CheckM2 and GTDB-Tk databases";;
+        taxonomy_db_checkm) echo "CheckM2 database (download once):";;
+        taxonomy_db_checkm_env) echo "Then export CHECKM2_DB (bacmap) and CHECKM2DB (gside validate):";;
+        taxonomy_db_gtdb) echo "GTDB-Tk reference data (large; download manually with the official instructions):";;
+        taxonomy_db_gtdb_env) echo "After extracting it, export GTDBTK_DATA_PATH:";;
+        taxonomy_db_validate) echo "After the databases are ready, run validation:";;
+        taxonomy_db_docs) echo "Details: https://bacmap.dev/getting-started/installation/ (section 5, Reference databases)";;
+        sum_taxonomy) echo "Taxonomy    : installed (taxonomy env: CheckM2 + GTDB-Tk)";;
         systemd_q) echo "Install a systemd user service so the web console starts with your session?";;
         start_q) echo "Start the web console now?";;
         existing_q) echo "Existing installation found at %s. Upgrade in place?";;
@@ -231,6 +250,23 @@ t_zh() {
         db_profile) echo "数据库方案：%s";;
         db_failed) echo "数据库安装未全部完成；已有数据保留。请按上方失败命令重试。";;
         db_more) echo "以后补装：pixi run python scripts/setup_databases.py --profile core|standard|full";;
+        taxonomy_q) echo "是否安装 CheckM2 + GTDB-Tk（用于组装质量/分类验证，独立 taxonomy 环境，约数 GB）？";;
+        taxonomy_label_install) echo "安装 CheckM2 + GTDB-Tk（taxonomy 环境）";;
+        taxonomy_label_all) echo "安装全部环境（--all-envs）";;
+        taxonomy_label_skip) echo "跳过";;
+        taxonomy_label_skip_deps) echo "跳过（--skip-deps）";;
+        taxonomy_step) echo "安装 CheckM2 + GTDB-Tk（taxonomy 环境）";;
+        taxonomy_progress) echo "仍在安装 taxonomy 环境（CheckM2 + GTDB-Tk）";;
+        taxonomy_ok) echo "taxonomy 环境已就绪（CheckM2 + GTDB-Tk）";;
+        taxonomy_skip_deps) echo "已跳过 taxonomy 环境（--skip-deps）；稍后可执行：pixi install --manifest-path %s -e taxonomy";;
+        taxonomy_db_step) echo "下载 CheckM2 与 GTDB-Tk 数据库";;
+        taxonomy_db_checkm) echo "CheckM2 数据库（下载一次）：";;
+        taxonomy_db_checkm_env) echo "下载后设置两个变量（bacmap 用 CHECKM2_DB，gside validate 用 CHECKM2DB）：";;
+        taxonomy_db_gtdb) echo "GTDB-Tk 参考数据库（体积很大；安装器不自动下载，请按官方说明下载解压）：";;
+        taxonomy_db_gtdb_env) echo "解压后设置 GTDBTK_DATA_PATH：";;
+        taxonomy_db_validate) echo "数据库就绪后可运行验证：";;
+        taxonomy_db_docs) echo "详见：https://bacmap.dev/zh/getting-started/installation/（第 5 节 参考数据库）";;
+        sum_taxonomy) echo "分类验证    ：已安装（taxonomy 环境：CheckM2 + GTDB-Tk）";;
         systemd_q) echo "安装 systemd 用户服务，让控制台随会话自启？";;
         start_q) echo "现在启动控制台？";;
         existing_q) echo "检测到已有安装：%s，就地升级？";;
@@ -415,7 +451,9 @@ show_help() {
   --yes                 accept defaults, never prompt
   --dry-run             print the plan, change nothing
   --skip-deps           do not run `pixi install`
-  --all-envs            run `pixi install --all` (extra dev/recomb envs)
+  --all-envs            run `pixi install --all` (extra dev/recomb/taxonomy envs)
+  --with-taxonomy       install CheckM2 + GTDB-Tk in the isolated taxonomy env
+  --no-taxonomy         skip the taxonomy env (default with --yes)
   --db-profile P        skip|core|standard|full (default: ask; --yes: skip)
   --typing-species L    comma codes/names, all/none (default: common pathogens)
   --typing-mode M       mlst|cgmlst|both|none (default: both for standard/full)
@@ -444,6 +482,8 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift;;
         --skip-deps) SKIP_DEPS=1; shift;;
         --all-envs) WITH_ALL_ENVS=1; shift;;
+        --with-taxonomy) WANT_TAXONOMY=1; shift;;
+        --no-taxonomy|--skip-taxonomy) WANT_TAXONOMY=0; shift;;
         --with-db) SKIP_DB=0; DB_PROFILE="full"; DB_SET=1; shift;;
         --skip-db) SKIP_DB=1; DB_PROFILE="skip"; DB_SET=1; shift;;
         --db-profile) DB_PROFILE="${2:-}"; DB_SET=1; shift 2;;
@@ -594,6 +634,22 @@ if [ "$UNINSTALL" = "0" ] && [ "$ASSUME_YES" != "1" ] && have_tty; then
             esac
         fi
     fi
+    if [ "$WITH_ALL_ENVS" = "0" ] && [ -z "$WANT_TAXONOMY" ]; then
+        if ask_yn "$(t taxonomy_q)" n; then
+            WANT_TAXONOMY=1
+        else
+            WANT_TAXONOMY=0
+        fi
+    fi
+fi
+
+# --all-envs installs every environment, including taxonomy.  Otherwise the
+# non-interactive default is to skip the optional taxonomy environment.
+if [ "$WITH_ALL_ENVS" = "1" ]; then
+    WANT_TAXONOMY=1
+fi
+if [ -z "$WANT_TAXONOMY" ]; then
+    WANT_TAXONOMY=0
 fi
 
 # Non-interactive default: do not download tens of GB silently.  Use
@@ -683,6 +739,17 @@ banner_plan() {
         info "console : (not installed in mcp mode)"
     fi
     info "deps    : $( [ "$SKIP_DEPS" = "1" ] && echo skip || echo "pixi install" )"
+    if [ "$WANT_TAXONOMY" = "1" ] && [ "$SKIP_DEPS" = "0" ]; then
+        if [ "$WITH_ALL_ENVS" = "1" ]; then
+            info "taxonomy: $(t taxonomy_label_all)"
+        else
+            info "taxonomy: $(t taxonomy_label_install)"
+        fi
+    elif [ "$WANT_TAXONOMY" = "1" ]; then
+        info "taxonomy: $(t taxonomy_label_skip_deps)"
+    else
+        info "taxonomy: $(t taxonomy_label_skip)"
+    fi
     if [ "$SKIP_DB" = "1" ]; then
         info "db      : skip"
     else
@@ -901,10 +968,30 @@ else
 fi
 ok "$(tf repo_ok "$INSTALL_DIR")"
 
+# Post-install guidance for the optional CheckM2 / GTDB-Tk databases.
+show_taxonomy_db_hints() {
+    step "$(t taxonomy_db_step)"
+    info "$(t taxonomy_db_checkm)"
+    printf '    %s\n' "pixi run --manifest-path \"$INSTALL_DIR/pixi.toml\" -e taxonomy checkm2 database --download --path /srv/db/checkm2"
+    info "$(t taxonomy_db_checkm_env)"
+    printf '    %s\n' "export CHECKM2_DB=/srv/db/checkm2"
+    printf '    %s\n' "export CHECKM2DB=/srv/db/checkm2"
+    info "$(t taxonomy_db_gtdb)"
+    printf '    %s\n' "https://ecogenomics.github.io/GTDBTk/installing/index.html#gtdb-tk-reference-data"
+    info "$(t taxonomy_db_gtdb_env)"
+    printf '    %s\n' "export GTDBTK_DATA_PATH=/srv/db/gtdbtk"
+    info "$(t taxonomy_db_validate)"
+    printf '    %s\n' "pixi run --manifest-path \"$INSTALL_DIR/pixi.toml\" -e taxonomy gside validate <contigs.fasta> -o <out_dir> --threads 8"
+    info "$(t taxonomy_db_docs)"
+}
+
 # ── environment ─────────────────────────────────────────────────────────────
 step "$(t deps_step)"
 if [ "$SKIP_DEPS" = "1" ]; then
     warn "$(tf deps_skip "$INSTALL_DIR")"
+    if [ "$WANT_TAXONOMY" = "1" ]; then
+        warn "$(tf taxonomy_skip_deps "$INSTALL_DIR")"
+    fi
 else
     info "$(tf deps_hint "$LOG_FILE")"
     if [ "$WITH_ALL_ENVS" = "1" ]; then
@@ -913,6 +1000,15 @@ else
         run_with_progress "$(t deps_progress)" "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml"
     fi
     ok "$(t deps_ok)"
+    if [ "$WANT_TAXONOMY" = "1" ]; then
+        if [ "$WITH_ALL_ENVS" != "1" ]; then
+            step "$(t taxonomy_step)"
+            run_with_progress "$(t taxonomy_progress)" "$PIXI" install --manifest-path "$INSTALL_DIR/pixi.toml" -e taxonomy
+        fi
+        ok "$(t taxonomy_ok)"
+        TAXONOMY_INSTALLED=1
+        show_taxonomy_db_hints
+    fi
 fi
 
 # helper: run the installed CLI (falls back to pixi run when deps were skipped)
@@ -1222,6 +1318,7 @@ else
     info "$(tf sum_mcp "$CLI_SHIM")"
 fi
 if [ "$MODE" = "mcp" ]; then info "$(t sum_cmds_mcp)"; else info "$(t sum_cmds)"; fi
+if [ "$TAXONOMY_INSTALLED" = "1" ]; then info "$(t sum_taxonomy)"; fi
 if [ "$SKIP_DB" = "1" ]; then
     info "$(t sum_db_skip)"
 else

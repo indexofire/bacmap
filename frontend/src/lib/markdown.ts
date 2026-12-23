@@ -94,11 +94,17 @@ function renderTable(rows: string[]): string {
   const trs = body
     .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)
     .join('')
-  return `<table><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table>`
+  return `<div class="md-table-wrap"><table><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>`
 }
 
 function isTableDivider(line: string): boolean {
   return /^\|?[\s:|-]+\|?$/.test(line) && line.includes('-')
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false
+  const line = lines[idx]
+  return line.includes('|') && line.trim().startsWith('|') && isTableDivider(lines[idx + 1])
 }
 
 export function renderSafeMarkdown(source: string): string {
@@ -109,7 +115,8 @@ export function renderSafeMarkdown(source: string): string {
     const line = lines[i]
     //  fenced code block
     if (/^```/.test(line.trimStart())) {
-      const lang = line.trim().slice(3).trim()
+      const rawLang = line.trim().slice(3).trim()
+      const lang = /^[A-Za-z0-9_-]+$/.test(rawLang) ? rawLang : ''
       const buf: string[] = []
       i++
       while (i < lines.length && !/^```/.test(lines[i].trimStart())) {
@@ -117,25 +124,20 @@ export function renderSafeMarkdown(source: string): string {
         i++
       }
       i++ // skip closing fence
-      const cls = lang ? ` class="lang-${escapeHtml(lang)}"` : ''
+      const cls = lang ? ` class="lang-${lang}"` : ''
       out.push(`<pre><code${cls}>${escapeHtml(buf.join('\n'))}</code></pre>`)
       continue
     }
-    // heading
-    const heading = line.match(/^(#{1,3})\s+(.*)$/)
+    // heading (h1-h6 → h3-h6，避免与页面 h1/h2 争层级)
+    const heading = line.match(/^(#{1,6})\s+(.*)$/)
     if (heading) {
-      const level = heading[1].length + 2 // h3-h5，避免与页面 h1/h2 争层级
+      const level = Math.min(6, heading[1].length + 2)
       out.push(`<h${level}>${inline(heading[2])}</h${level}>`)
       i++
       continue
     }
     // table
-    if (
-      line.includes('|') &&
-      i + 1 < lines.length &&
-      isTableDivider(lines[i + 1]) &&
-      line.trim().startsWith('|')
-    ) {
+    if (isTableStart(lines, i)) {
       const rows = [line, lines[i + 1]]
       i += 2
       while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].includes('|')) {
@@ -174,10 +176,11 @@ export function renderSafeMarkdown(source: string): string {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !/^```/.test(lines[i].trimStart()) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+[.)]\s+/.test(lines[i])
+      !/^\s*\d+[.)]\s+/.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       para.push(lines[i])
       i++

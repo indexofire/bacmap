@@ -7,22 +7,33 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from bacmap.config import DEPLOYED_WORKFLOWS_DIR as _DEPLOYED_WORKFLOWS_DIR
 from bacmap.config import GOM_DB as _REFLECTION_DB_PATH
-from bacmap.core.utils import parse_mlst
+from bacmap.core.utils import (
+    parse_mlst,
+    summary_amr_genes,
+    summary_plasmid_genes,
+    summary_virulence_genes,
+)
 
 from ._common import (
+    _PIXI_ENV,
     _RESULTS_DIR,
     _run_project_script,
+    _validate_input_file,
     _validate_sample_id,
     logger,
     tool_handler,
 )
+
+_VALID_GSPEC_DB_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _script_error(stdout: str) -> str | None:
@@ -100,10 +111,11 @@ def get_result(args: dict[str, Any], **kwargs: Any) -> str:
         serovar = "N/A"
 
     amr = steps.get("amr", {})
-    card = amr.get("abricate_card", []) if isinstance(amr, dict) else []
-    vfdb = amr.get("abricate_vfdb", []) if isinstance(amr, dict) else []
+    vir = steps.get("virulence", {})
     plas = steps.get("plasmid", {})
-    pl = plas.get("plasmidfinder", []) if isinstance(plas, dict) else []
+    card = summary_amr_genes(amr)
+    vfdb = summary_virulence_genes(vir, amr)
+    pl = summary_plasmid_genes(plas)
 
     dec = steps.get("dec", {}) if isinstance(steps.get("dec", {}), dict) else {}
     ipah = dec.get("ipaH", "N/A")
@@ -282,9 +294,9 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
     min_identity = args.get("min_identity", 80.0)
     min_coverage = args.get("min_coverage", 80.0)
 
-    contigs = Path(contigs_path)
-    if not contigs.exists():
-        return json.dumps({"error": f"Contigs not found: {contigs_path}"})
+    contigs, err = _validate_input_file(str(contigs_path or ""), not_found_label="Contigs")
+    if contigs is None:
+        return json.dumps({"error": err})
 
     columns = [
         "file", "sequence", "start", "end", "strand", "gene", "coverage",
@@ -292,13 +304,37 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
         "accession", "product", "resistance",
     ]
 
+    run_fn = subprocess.run
+    sig = inspect.signature(run_fn)
+    accepts_env = "env" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
     def run_one(db: str) -> dict[str, Any]:
+        if not db or not _VALID_GSPEC_DB_RE.fullmatch(db) or db.startswith("-"):
+            return {
+                "database": db,
+                "error": f"invalid database name: {db!r}",
+                "hits": [],
+                "n_hits": 0,
+            }
+        contigs_str = str(contigs)
+        if contigs_str.startswith("-"):
+            cmd = [
+                "gspec", "screen", "--db", db,
+                "--minid", str(min_identity), "--mincov", str(min_coverage),
+                "--", contigs_str,
+            ]
+        else:
+            cmd = [
+                "gspec", "screen", contigs_str, "--db", db,
+                "--minid", str(min_identity), "--mincov", str(min_coverage),
+            ]
+        run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 600}
+        if accepts_env:
+            run_kwargs["env"] = _PIXI_ENV
         try:
-            proc = subprocess.run(
-                ["gspec", "screen", str(contigs), "--db", db,
-                 "--minid", str(min_identity), "--mincov", str(min_coverage)],
-                capture_output=True, text=True, timeout=600,
-            )
+            proc = run_fn(cmd, **run_kwargs)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"database": db, "error": f"gspec unavailable: {exc}", "hits": [], "n_hits": 0}
         if proc.returncode != 0:
@@ -307,7 +343,7 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
         for line in proc.stdout.splitlines():
             if line.startswith("#"):
                 continue
-            fields = line.split("	")
+            fields = line.split("\t")
             if len(fields) >= 6:
                 hits.append(dict(zip(columns, fields, strict=False)))  # 行超长时截断多余列
         return {"tool": "gspec", "database": db, "hits": hits, "n_hits": len(hits)}

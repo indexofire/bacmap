@@ -54,7 +54,7 @@ def _release_approval_claim(
     db = Path(engine.home) / "data" / "bacmap.sqlite"
     now = datetime.now(UTC).isoformat()
     try:
-        with sqlite3.connect(str(db), timeout=30) as conn:
+        with contextlib.closing(sqlite3.connect(str(db), timeout=30)) as conn, conn:
             conn.execute(
                 "UPDATE import_jobs SET status = 'pending_review', reviewed_by = '',"
                 " reviewed_at = '', review_note = '', task_id = '', updated_at = ?"

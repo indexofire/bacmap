@@ -77,8 +77,8 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | PUT | `/api/v1/selection` | save administrator defaults (`system.manage`, admin; CSRF) |
 | GET | `/api/v1/selection/installs` | current/recent database install/update jobs (admin; each job reports `tool` and `action=install|update`) |
 | GET | `/api/v1/selection/gside` | gside layer status (marker/ani/mash/sourmash/gtdbtk, admin) |
-| POST | `/api/v1/selection/gside/{layer}/install` | background `gside db setup --tier <layer>` (admin; CSRF; one job at a time) |
-| POST | `/api/v1/selection/gside/{layer}/update` | background refresh of an installed gside default layer with `gside db setup --tier <layer>` (admin; CSRF; 409 if not installed) |
+| POST | `/api/v1/selection/gside/{layer}/install` | background `gside db setup -d <layer>` (admin; CSRF; one job at a time) |
+| POST | `/api/v1/selection/gside/{layer}/update` | background refresh of an installed gside default layer with `gside db setup -d <layer>` (admin; CSRF; 409 if not installed) |
 | GET | `/api/v1/selection/gmlst` | gmlst scheme catalog and download status (admin) |
 | POST | `/api/v1/selection/gmlst/{scheme}/install` | background `gmlst scheme download -f json <scheme>` (admin; CSRF; one job at a time) |
 | POST | `/api/v1/selection/gmlst/{scheme}/update` | background `gmlst scheme update -s <scheme> --format json` for a downloaded scheme (admin; CSRF; 409 if not downloaded) |
@@ -98,7 +98,7 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | sample search by keyword/serotype/ST/gene |
 | GET | `/api/v1/search/identity?q=` | unified search: specimens and isolates |
 | GET | `/api/v1/tasks?limit=` | recent tasks |
-| POST | `/api/v1/tasks` | submit analyze/curate (`task_type`, `samples`, `scope`; Web XLSX sheets use the sample-sheet upload route instead) |
+| POST | `/api/v1/tasks` | submit analyze/curate (`task_type`, `samples`, `scope`; Web XLSX sheets use the sample-sheet upload route instead); `analyze` also accepts optional `species_mode` (`marker|ani|mash|sourmash|gtdbtk|all`), `species_escalation`, `species_mode_max` and `taxonomy_validation` (omitted = deployment config; rejected for other task types) |
 | GET | `/api/v1/sample-sheet/template.xlsx` | download the sequencing-data registration XLSX template (`task.submit`; columns `sample/species/R1/R2/longread/assembly/isolate/platform/specimen` plus a `填写说明` sheet) |
 | POST | `/api/v1/sample-sheet/import` | upload a filled XLSX sheet (multipart `file`, optional `panel_databases`; `task.submit` + CSRF) → validates rows/paths/species, stores the upload under `uploads/sample_sheets/<id>/`, and creates a single `analyze` task carrying `sample_sheet_id`; registration merges into `samples.tsv` in the task's first step |
 | GET | `/api/v1/tasks/{id}` | task status and metadata |
@@ -106,6 +106,10 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | POST | `/api/v1/tasks/{id}/cancel` | cancel a non-terminal task |
 | POST | `/api/v1/tasks/{id}/pause` | pause a running task (interrupted workflows resumable) |
 | POST | `/api/v1/tasks/{id}/resume` | resume a `paused`/`failed(interrupted)`/`cancelled` task in the same run directory |
+| POST | `/api/v1/curate/preview` | preview a `curate` candidate before submitting (v1.10.101; read-only compute, no task; `scope` validated by `CurateParams`; same role gate as submitting `curate`, `task.submit` + CSRF) |
+| GET | `/api/v1/tasks/{id}/baseline-candidate` | the stored `curate` candidate view (same shape as the preview; 404 for non-curate tasks or before the candidate is written) |
+| GET | `/api/v1/baselines` | released baseline versions, newest first (`items[]`, `latest`); summaries only — never the approval `signature` (`data.read_all`) |
+| GET | `/api/v1/baselines/{version}` | one released version: `release` summary + the same candidate `view` as preview/approval + aggregated `stats` (404 when missing; `data.read_all`) |
 | POST | `/api/v1/records/{kind}` | record task (`metadata`/`lab`/`knowledge-import`/`knowledge-approve`) |
 | GET | `/api/v1/plans?limit=` | latest version of each plan |
 | GET | `/api/v1/plans/{id}?version=` | plan detail |

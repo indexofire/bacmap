@@ -260,7 +260,9 @@ class PlanService:
             )
         if record.state is PlanState.SUBMITTED:
             return record
-        if record.state is PlanState.AWAITING_CONFIRMATION:
+        entered_awaiting = record.state is PlanState.AWAITING_CONFIRMATION
+        claimed_this_call = False
+        if entered_awaiting:
             try:
                 current = {p: path_fingerprint(Path(p)) for p in record.inputs}
             except ValidationFailed as exc:
@@ -288,11 +290,26 @@ class PlanService:
                 ).rowcount
                 record = self._record_on(conn, plan_id, version)
                 if claimed:
+                    claimed_this_call = True
                     self._emit(conn, EventType.PLAN_CONFIRMED, record, actor)
         if record.state is PlanState.SUBMITTED:
             return record
         if record.state is not PlanState.CONFIRMED:
             raise Conflict(f"plan {plan_id} v{version} is {record.state.value}; cannot confirm")
+        if entered_awaiting and not claimed_this_call:
+            # Another concurrent caller claimed CONFIRMED first; wait briefly for
+            # its submission to settle instead of racing a second _submit().
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while record.state is PlanState.CONFIRMED and time.monotonic() < deadline:
+                time.sleep(0.005)
+                record = self.get(plan_id, version)
+            if record.state is PlanState.SUBMITTED:
+                return record
+            raise Conflict(
+                f"plan {plan_id} v{version} is already being confirmed ({record.state.value})"
+            )
         return self._submit(record)
 
     def _submit(self, record: PlanRecord) -> PlanRecord:
@@ -347,20 +364,25 @@ class PlanService:
         actor: str,
     ) -> PlanRecord:
         with self._txn() as conn:
-            conn.execute(
-                "UPDATE plans SET state = ?, task_ids_json = ?, message = ?, updated_at = ?"
-                " WHERE plan_id = ? AND version = ?",
-                (
-                    state.value,
-                    json.dumps(task_ids),
-                    message,
-                    _now(),
-                    record.plan_id,
-                    record.version,
-                ),
+            changed = (
+                conn.execute(
+                    "UPDATE plans SET state = ?, task_ids_json = ?, message = ?, updated_at = ?"
+                    " WHERE plan_id = ? AND version = ? AND state = ?",
+                    (
+                        state.value,
+                        json.dumps(task_ids),
+                        message,
+                        _now(),
+                        record.plan_id,
+                        record.version,
+                        PlanState.CONFIRMED.value,
+                    ),
+                ).rowcount
+                > 0
             )
             updated = self._record_on(conn, record.plan_id, record.version)
-            self._emit(conn, event_type, updated, actor)
+            if changed:
+                self._emit(conn, event_type, updated, actor)
         return updated
 
     # ---- 读 ---------------------------------------------------------------------

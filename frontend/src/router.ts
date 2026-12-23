@@ -101,6 +101,12 @@ const router = createRouter({
       meta: { title: '测序数据详情' },
     },
     {
+      path: '/baselines',
+      name: 'baselines',
+      component: () => import('./views/BaselinesView.vue'),
+      meta: { title: '特征库', roles: ['admin', 'analyst', 'researcher'] },
+    },
+    {
       path: '/gom',
       name: 'gom',
       component: () => import('./views/GomView.vue'),

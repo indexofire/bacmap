@@ -65,6 +65,7 @@ pixi run -e web web-build
 | `/console/runs`、`/console/runs/{id}` | 不可变运行记录与来源比较；列表/详情可清理物理产物（保留记录与 GOM；运行中或最新 run 拒绝） |
 | `/console/records` | 元数据、化验结果、知识导入/审核表单；元数据为逐字段编辑器（中文标签下拉 + 快捷字段片），日期须为 YYYY-MM-DD、年龄为 0–150 整数、电话仅限数字与 `+ - ( )`，行内报错并阻止提交 |
 | `/console/gom`、`/console/gom/{id}` | GOM 对象、不可变版本与载荷 |
+| `/console/baselines` | 本地流行特征库（ADR-19）：KPI（当前版本、已发布版本数、当前纳入菌株、待签批候选）、待签批/构建中的 curate 候选、发布历史表、版本详情（`?version=N`：与预览/审批页同一候选面板 + 病原×年份×地区×来源聚合快照）与「构建新版本」（在当前页打开提交抽屉并预选 curate；`?new=<pathogen>` 可深链接；管理员/分析员/研究员） |
 | `/console/research` | 研究会话与 Study/Cohort/Plan/Claim 总览 |
 | `/console/research/sessions/{id}` | 研究统计、图、产物与证据链 |
 | `/console/research/studies/{id}` | Study、Cohort、Plan、Claim（只读） |
@@ -112,6 +113,17 @@ Bakta/eggNOG 注释与 COG 功能分类（有注释数据时）、副溶血弧�
 任务详情页在非终态时每两秒轮询 `/api/v1/tasks/{id}`。所有资源（CSS、JS、图标、favicon）
 均为本地文件；不使用 CDN 或 webfont（可离线使用）。
 
+任务详情页对 `curate` 任务在左侧主栏（「审批签名」卡片之前）显示「候选清单」卡片（v1.10.101；数据来自
+`GET /api/v1/tasks/{id}/baseline-candidate`，与提交前预览是同一视图）：签名前核对的就是发布门
+绑定哈希的那一版候选。候选已冻结，在这里补元数据不会改变本次发布内容，需要重新提交 curate。
+
+**特征库**页（`/console/baselines`，v1.10.102，「证据链」分组，管理员/分析员/研究员）是已发布
+特征库的首页：KPI（当前版本、已发布版本数、当前纳入菌株、待签批候选）、构建中/待签批的 curate
+任务（带「去签批」链接）、发布历史（版本、发布时间、发布人、纳入/排除、范围、父版本、来源任务）
+以及版本详情（复用候选面板 + 病原×年份×地区×来源聚合快照）。「构建新版本」**在当前页**打开提交
+抽屉并预选 `curate`；`?new=<pathogen>` 可深链接同一入口，`?version=N` 直达某个版本。审批
+`signature` 永远不显示，只显示发布人。
+
 ### 提交任务
 
 表单接受**已登记的数据集 ID**，用半角逗号或换行分隔：
@@ -120,11 +132,28 @@ Bakta/eggNOG 注释与 COG 功能分类（有注释数据时）、副溶血弧�
 SAM-TYP-001, SAM-TYP-002
 ```
 
-路径和自然语言请求会被拒绝。对 `curate` 而言，可选的 `scope` 是一个 JSON 对象：
+路径和自然语言请求会被拒绝。`curate` 在抽屉里是**范围 → 预览 → 提交**三步（v1.10.101）：
 
-```json
-{"pathogen": "Salmonella", "strains": ["HZCPE-01"]}
-```
+1. **范围**：「病原」下拉只列出本机已有分析结果的物种（来自 `/api/v1/species`，附样本数与
+   菌株实体数；`Unknown` 不列出），选中即写入 `scope.pathogen`；「高级 scope JSON」折叠区仍可手写
+   完整范围：
+
+   ```json
+   {"pathogen": "Salmonella", "strains": ["HZCPE-01"], "representative_dataset": {"HZCPE-01": "SAM-0012"}}
+   ```
+
+2. **预览**：点「下一步：预览候选」调用 `POST /api/v1/curate/preview`（只读计算，不创建任务），
+   抽屉加宽并显示候选清单面板：漏斗 KPI（已扫描 / 纳入 / 排除 / 被取代）、发布门结论与检查项、
+   「纳入 / 排除 / 代表运行」三个页签。排除项可按原因筛选（元数据 / 其他）；`metadata_ok` 的行可以
+   **直接在面板内补录**缺失的分离日期 / 省份（或城市）/ 样本来源（走既有
+   `/wetlab/isolates/{id}/metadata` 的 record 任务，合并而不覆盖其它字段），保存成功后自动重新
+   预览；代表运行有多个候选时可在行内切换（写回 `representative_dataset`）。
+3. **提交**：没有可纳入菌株（`empty_candidate`）时「提交 curate」禁用并提示先补元数据；其余情况
+   照常提交，候选落库后进入等待审批（发布门在任务层再评估一次）。
+
+`scope.pathogen` 的匹配对大小写与下划线/空格不敏感（下拉写 `Vibrio parahaemolyticus`，结果里是
+`Vibrio_parahaemolyticus`）；结果里只写到属的旧 verdict（`Salmonella`）也会被 `Salmonella enterica`
+命中，宁可放宽候选、由审批人核对实际物种。
 
 在「任务 → 提交任务」抽屉的「测序数据 ID」中填写
 `$BACMAP_HOME/workflows/bacmap/config/samples.tsv` 的 **`sample` 列**（数据集/测序数据 ID，
@@ -135,6 +164,10 @@ SAM-TYP-001, SAM-TYP-002
 顶栏可见）；任务类型、数据来源与筛查数据库以按钮组/按钮标签组合，说明文字放在元素的
 hover 提示（title）中，不再平铺大段提示。筛查数据库 chips 只列出本机已安装的 gspec 面板库；
 未安装的库不显示（先在「数据库管理」安装），管理员默认选择也会过滤为已安装库。
+`analyze` 任务的**鉴定与验证**分区另有四个紧凑下拉框：物种鉴定模式
+（`marker`/`ani`/`mash`/`sourmash`/`gtdbtk`/`all`）、升档开关、升档上限、以及 CheckM2 + GTDB-Tk
+验证开关。每项默认都是「部署默认」，即提交时不带相应字段并沿用部署工作流配置；只有显式改动才
+会作为 `species_mode`、`species_escalation`、`species_mode_max`、`taxonomy_validation` 发送。
 
 #### 用 XLSX 登记表批量登记新测序数据
 

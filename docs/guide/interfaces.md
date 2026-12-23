@@ -76,6 +76,7 @@ Console routes:
 | `/console/runs`, `/console/runs/{id}` | immutable run records and source comparison; list/detail can purge physical artifacts (admin only; record and GOM are kept; latest/active runs are refused) |
 | `/console/records` | metadata, lab result, knowledge import/approval forms; metadata is a field-by-field editor (Chinese-labelled dropdown + quick-add chips) — dates must be YYYY-MM-DD, age an integer 0–150, phone digits and `+ - ( )` only, with inline errors blocking submit |
 | `/console/gom`, `/console/gom/{id}` | GOM objects, immutable versions and payload |
+| `/console/baselines` | local epidemiological feature library (ADR-19): KPIs (current version, releases, included strains, pending candidates), pending curate candidates awaiting signature, release history table, version detail (`?version=N`: the same candidate panel as preview/approval plus the pathogen × year × region × source snapshot) and **Build new version**, which opens the submission drawer on this page with `curate` preselected; `?new=<pathogen>` deep-links the same (admin/analyst/researcher) |
 | `/console/research` | research sessions and Study/Cohort/Plan/Claim overview |
 | `/console/research/sessions/{id}` | research statistics, figure, artifacts and ledger |
 | `/console/research/studies/{id}` | Study, cohorts, plans and claims (read-only) |
@@ -136,6 +137,20 @@ statistics show an unavailable message instead of zeroes.
 The SPA polls `/api/v1/tasks/{id}` every two seconds while a task is non-terminal. All assets
 (CSS, JS, icons, favicon) are local; no CDN or webfont is used (offline-friendly).
 
+For `curate` tasks the detail page shows the candidate list in the main column, right before the approval-signature card
+(v1.10.101; data from `GET /api/v1/tasks/{id}/baseline-candidate`, the same view as the pre-submit
+preview): what you check before signing is exactly the candidate the release gate hash-bound. The
+candidate is frozen — editing metadata here does not change this release; submit a new `curate`.
+
+The **特征库** page (`/console/baselines`, v1.10.102, 证据链 group, admin/analyst/researcher) is the
+home of the released feature library: KPIs (current version, number of releases, included strains,
+pending candidates), the curate tasks that are building or awaiting signature (with a “go sign”
+link), the release history (version, published at, created by, included/excluded, scope, parent,
+source task) and a version detail that reuses the candidate panel plus the pathogen × year × region
+× source snapshot. **Build new version** opens the submission drawer *on this page* with `curate`
+preselected; `?new=<pathogen>` deep-links the same and `?version=N` a release. The approval
+`signature` is never shown — only who published.
+
 ### Submitting a task
 
 The form accepts **registered dataset IDs**, separated by ASCII commas or newlines:
@@ -144,12 +159,33 @@ The form accepts **registered dataset IDs**, separated by ASCII commas or newlin
 SAM-TYP-001, SAM-TYP-002
 ```
 
-Paths and natural-language requests are rejected. For `curate`, the optional `scope` is a JSON
-object:
+Paths and natural-language requests are rejected. In the drawer `curate` is a three-step
+**scope → preview → submit** flow (v1.10.101):
 
-```json
-{"pathogen": "Salmonella", "strains": ["HZCPE-01"]}
-```
+1. **Scope**: the pathogen combobox lists only species with local analysis results (from
+   `/api/v1/species`, with sample and isolate counts; `Unknown` is omitted) and writes the choice
+   into `scope.pathogen`; the collapsed “Advanced scope JSON” area still accepts the full scope:
+
+   ```json
+   {"pathogen": "Salmonella", "strains": ["HZCPE-01"], "representative_dataset": {"HZCPE-01": "SAM-0012"}}
+   ```
+
+2. **Preview**: “Next: preview candidate” calls `POST /api/v1/curate/preview` (read-only compute; no
+   task is created), the drawer widens and shows the candidate panel: funnel KPIs (scanned /
+   included / excluded / superseded), the release-gate verdict and problems, and three tabs
+   (included / excluded / representative runs). Excluded rows filter by reason (metadata / other);
+   rows failing `metadata_ok` can be **fixed inline** (missing isolation date / province or city /
+   sample source) through the existing `/wetlab/isolates/{id}/metadata` record task (merged, other
+   fields untouched), after which the preview refreshes automatically; isolates with several
+   candidate datasets get an inline switch (written back to `representative_dataset`).
+3. **Submit**: when nothing can be included (`empty_candidate`) “Submit curate” is disabled with a
+   hint to fix metadata first; otherwise the task is submitted and the stored candidate waits for
+   approval (the release gate is evaluated again in the task layer).
+
+`scope.pathogen` matching ignores case and underscore/space differences (the combobox writes
+`Vibrio parahaemolyticus`, results carry `Vibrio_parahaemolyticus`); a legacy genus-only verdict
+(`Salmonella`) is also matched by `Salmonella enterica` — the candidate is deliberately widened and
+the approver checks the recorded species.
 
 Enter values from the **`sample` column** of
 `$BACMAP_HOME/workflows/bacmap/config/samples.tsv` (the dataset/library ID, not the `isolate`
@@ -162,6 +198,11 @@ type, data source and screening databases are button groups/chips, and explanato
 element hover tooltips instead of inline paragraphs. The screening-database chips list only
 locally installed gspec panel databases; uninstalled databases stay hidden (install them from
 **Database management** first), and administrator defaults are filtered to installed databases.
+For `analyze`, the **鉴定与验证** section adds four compact selects — species mode
+(`marker`/`ani`/`mash`/`sourmash`/`gtdbtk`/`all`), escalation on/off, escalation maximum, and
+CheckM2 + GTDB-Tk validation on/off. Every select defaults to **部署默认**, meaning the option is
+omitted from `POST /api/v1/tasks` and the deployed workflow config applies; only explicit changes
+are sent as `species_mode`, `species_escalation`, `species_mode_max` and `taxonomy_validation`.
 
 #### Register new sequencing data with an XLSX sheet
 

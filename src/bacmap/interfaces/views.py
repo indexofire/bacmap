@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3 as _sqlite3
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -209,10 +210,9 @@ def list_runs(
     for row in rows:
         state = task_states.get(str(row.get("task_id", "")), "")
         row["task_state"] = state or "unknown"
-        row["usable"] = (
-            state == "succeeded"
-            and bool(row.get("finished_at"))
-        ) or (not state and bool(row.get("finished_at")))
+        row["usable"] = (state == "succeeded" and bool(row.get("finished_at"))) or (
+            not state and bool(row.get("finished_at"))
+        )
     return rows
 
 
@@ -446,9 +446,7 @@ def _summary_candidates(results: Path) -> list[tuple[str, Path | None, Path | No
         sid = p.parent.parent.name
         if p.name == f"{sid}_summary.prelim.json":
             prelims[sid] = p
-    return [
-        (sid, finals.get(sid), prelims.get(sid)) for sid in sorted(set(finals) | set(prelims))
-    ]
+    return [(sid, finals.get(sid), prelims.get(sid)) for sid in sorted(set(finals) | set(prelims))]
 
 
 def sample_page(
@@ -493,9 +491,7 @@ def sort_samples(
 ) -> list[dict[str, Any]]:
     """按列表字段排序；缺失值恒排最后（升/降序都不把空值顶到前面）。"""
     if sort not in SAMPLE_SORT_FIELDS:
-        raise ValueError(
-            f"unknown sort field {sort!r}; allowed: {', '.join(SAMPLE_SORT_FIELDS)}"
-        )
+        raise ValueError(f"unknown sort field {sort!r}; allowed: {', '.join(SAMPLE_SORT_FIELDS)}")
     present = [row for row in rows if row.get(sort) is not None]
     missing = [row for row in rows if row.get(sort) is None]
     if sort == "sample_id":
@@ -533,9 +529,7 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
     digest = sample_digest(data)
     digest["prelim"] = prelim
     digest["has_report"] = (base / "report" / f"{sample_id}_report.html").is_file()
-    digest["has_prelim_report"] = (
-        base / "report" / f"{sample_id}_report.prelim.html"
-    ).is_file()
+    digest["has_prelim_report"] = (base / "report" / f"{sample_id}_report.prelim.html").is_file()
     steps = data.get("steps", {})
     if isinstance(steps, dict):
         # 旧运行（v1.10.28 前）没有逐 contig 统计，或 v1.10.29 前 GC 被误乘
@@ -750,9 +744,7 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
                 except ValueError:
                     data = {}
                 if isinstance(data, dict):
-                    row["sample_type"] = str(
-                        data.get("sample_type") or data.get("样本类型") or ""
-                    )
+                    row["sample_type"] = str(data.get("sample_type") or data.get("样本类型") or "")
         except _sqlite3.Error:
             pass
     gom_db = Path(home) / "gom.sqlite"
@@ -795,9 +787,7 @@ def _enriched_isolates(
     from bacmap.store.isolates import IsolateService
 
     with IsolateService(db) as svc:
-        rows = svc.list(
-            limit=SORT_FETCH_CAP, offset=0, query=query, owner_user_id=owner_user_id
-        )
+        rows = svc.list(limit=SORT_FETCH_CAP, offset=0, query=query, owner_user_id=owner_user_id)
     _attach_library_counts(home, rows)
     _enrich_isolates(home, rows)
     wanted = species.strip().lower()
@@ -835,22 +825,16 @@ def isolate_rows(
     wanted_species = species.strip().lower()
     with IsolateService(db) as svc:
         if key == "isolate_id" and not descending and not wanted_species:
-            page = svc.list(
-                limit_n, start, query=query, owner_user_id=owner_user_id
-            )
+            page = svc.list(limit_n, start, query=query, owner_user_id=owner_user_id)
             _attach_library_counts(home, page)
             _enrich_isolates(home, page)
             return page
-        rows = svc.list(
-            SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id
-        )
+        rows = svc.list(SORT_FETCH_CAP, 0, query=query, owner_user_id=owner_user_id)
     needs_enrich = bool(wanted_species) or key in _ISOLATE_ENRICH_SORTS
     if needs_enrich:
         _enrich_isolates(home, rows)
         if wanted_species:
-            rows = [
-                row for row in rows if str(row.get("species", "")).lower() == wanted_species
-            ]
+            rows = [row for row in rows if str(row.get("species", "")).lower() == wanted_species]
         if key == "n_libraries":
             _attach_library_counts(home, rows)
         ordered = sort_dicts(
@@ -898,9 +882,7 @@ def _enrich_isolates(home: Path | str, rows: list[dict[str, Any]]) -> None:
         row["last_analysis"] = data.get("last_analysis", "")
 
 
-def count_specimens(
-    home: Path | str, *, query: str = "", owner_user_id: str | None = None
-) -> int:
+def count_specimens(home: Path | str, *, query: str = "", owner_user_id: str | None = None) -> int:
     from bacmap.store.specimens import SpecimenService
 
     db = _identity_db(home)
@@ -919,9 +901,7 @@ def count_isolates(
 ) -> int:
     if species.strip():
         return len(
-            _enriched_isolates(
-                home, query=query, owner_user_id=owner_user_id, species=species
-            )
+            _enriched_isolates(home, query=query, owner_user_id=owner_user_id, species=species)
         )
     from bacmap.store.isolates import IsolateService
 
@@ -968,9 +948,7 @@ def specimen_detail(home: Path | str, specimen_id: str) -> dict[str, Any] | None
     with SpecimenMetadataService(db) as specimen_meta:
         metadata = specimen_meta.get(specimen_id)
     with LabResultService(db) as lab_svc:
-        lab_results = [
-            row.to_dict() for row in lab_svc.get_by_subject("specimen", specimen_id)
-        ]
+        lab_results = [row.to_dict() for row in lab_svc.get_by_subject("specimen", specimen_id)]
     return {
         "specimen": specimen,
         "isolates": isolates,
@@ -1093,9 +1071,7 @@ def identity_page(
     }
 
 
-def identity_search(
-    home: Path | str, query: str = "", limit: int = 200
-) -> dict[str, Any]:
+def identity_search(home: Path | str, query: str = "", limit: int = 200) -> dict[str, Any]:
     """统一检索的样本/菌株部分（测序数据仍走原有的结构化 search）。"""
     q = query.strip()
     if not q:
@@ -1104,4 +1080,146 @@ def identity_search(
     return {
         "specimens": specimen_rows(home, limit_n, 0, query=q),
         "isolates": isolate_rows(home, limit_n, 0, query=q),
+    }
+
+
+# ---------------------------------------------------------------------------
+# curate 候选视图（v1.10.101）：提交前预览 / 审批页 / 发布版本详情 / CLI 共用。
+# 只做裁剪与整形，不读文件；D4 在候选构造时已剥离，这里按白名单再收一次口。
+# ---------------------------------------------------------------------------
+CURATE_VIEW_SCHEMA = "bacmap.curate_candidate_view/1"
+
+# 特征表里对纳入/审批有意义的字段（manifest ``features`` 的子集）。
+_FEATURE_FIELDS: tuple[str, ...] = (
+    "species",
+    "serotype",
+    "mlst_st",
+    "isolation_date",
+    "collection_date",
+    "province",
+    "city",
+    "district",
+    "sample_source",
+    "sample_type",
+    "food_category",
+    "outbreak_id",
+)
+# ``baseline.strain_checks`` 的 metadata_ok 条件；missing 用这些名字告诉前端该补什么
+# （``province`` 表示 province 或 city 至少一项）。
+_REQUIRED_METADATA: tuple[tuple[str, Callable[[dict[str, Any]], bool]], ...] = (
+    ("isolation_date", lambda m: bool(m.get("isolation_date"))),
+    ("province", lambda m: bool(m.get("province") or m.get("city"))),
+    ("sample_source", lambda m: bool(m.get("sample_source"))),
+)
+_REPRESENTATIVE_REASONS = ("representative_dataset_missing", "representative_isolate_missing")
+
+
+def _records(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _missing_metadata(meta: dict[str, Any] | None) -> list[str]:
+    if not meta:
+        return [name for name, _ in _REQUIRED_METADATA]
+    return [name for name, ok in _REQUIRED_METADATA if not ok(meta)]
+
+
+def candidate_view(
+    manifest: dict[str, Any],
+    gate: dict[str, Any],
+    *,
+    computed_in_ms: int | None = None,
+    meta_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """manifest + gate → 前端视图（预览与审批页共用）。
+
+    ``meta_lookup`` 仅预览传入：为 ``metadata_ok`` 排除项补 ``missing`` 字段提示，供面板
+    内联补录；审批页不传——候选已冻结，补元数据不会改变本次发布内容。
+    """
+    strains = _records(manifest.get("strains"))
+    excluded = _records(manifest.get("excluded"))
+    superseded = _records(manifest.get("superseded"))
+    raw_rep = manifest.get("representative_runs")
+    representative_in: dict[str, Any] = raw_rep if isinstance(raw_rep, dict) else {}
+
+    alternatives: dict[str, list[str]] = {}
+    for row in superseded:
+        isolate = str(row.get("isolate_id") or "")
+        dataset = str(row.get("dataset_id") or "")
+        if isolate and dataset:
+            alternatives.setdefault(isolate, []).append(dataset)
+
+    excluded_out: list[dict[str, Any]] = []
+    for row in excluded:
+        item: dict[str, Any] = {
+            "strain_id": str(row.get("strain_id") or ""),
+            "isolate_id": str(row.get("isolate_id") or row.get("strain_id") or ""),
+            "reason": str(row.get("reason") or ""),
+        }
+        reasons = {part for part in item["reason"].split(",") if part}
+        if "metadata_ok" in reasons and meta_lookup is not None:
+            item["missing"] = _missing_metadata(
+                meta_lookup(item["isolate_id"] or item["strain_id"])
+            )
+        excluded_out.append(item)
+
+    strains_out: list[dict[str, Any]] = []
+    for rec in strains:
+        raw_features = rec.get("features")
+        features: dict[str, Any] = raw_features if isinstance(raw_features, dict) else {}
+        entry: dict[str, Any] = {
+            "strain_id": str(rec.get("strain_id") or ""),
+            "isolate_id": str(rec.get("isolate_id") or rec.get("strain_id") or ""),
+            "run_id": str(rec["run_id"]) if rec.get("run_id") else None,
+        }
+        for name in _FEATURE_FIELDS:
+            value = features.get(name)
+            if value not in (None, ""):
+                entry[name] = value
+        strains_out.append(entry)
+
+    representative: dict[str, dict[str, Any]] = {}
+    for isolate, info in representative_in.items():
+        data = info if isinstance(info, dict) else {}
+        representative[str(isolate)] = {
+            "dataset_id": str(data.get("dataset_id") or ""),
+            "run_id": str(data["run_id"]) if data.get("run_id") else None,
+            "object_version": data.get("object_version"),
+            "reason": str(data.get("reason") or ""),
+            "alternatives": alternatives.get(str(isolate), []),
+        }
+
+    raw_details = gate.get("details")
+    details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+    raw_problems_value = details.get("problems")
+    raw_problems: list[Any] = raw_problems_value if isinstance(raw_problems_value, list) else []
+    n_rep_excluded = sum(1 for item in excluded_out if item["reason"] in _REPRESENTATIVE_REASONS)
+    return {
+        "schema": CURATE_VIEW_SCHEMA,
+        "scope": manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {},
+        "computed_in_ms": computed_in_ms,
+        "n_scanned": len(strains_out) + len(superseded) + (len(excluded_out) - n_rep_excluded),
+        "n_strains": len(strains_out),
+        "n_excluded": len(excluded_out),
+        "n_superseded": len(superseded),
+        "gate": {
+            "gate": str(gate.get("gate") or "baseline_release"),
+            "verdict": str(gate.get("verdict") or ""),
+            "problems": [str(problem) for problem in raw_problems],
+            "evaluated_at": gate.get("evaluated_at"),
+            "manifest_sha256": gate.get("manifest_sha256"),
+        },
+        "strains": strains_out,
+        "excluded": excluded_out,
+        "superseded": [
+            {
+                "isolate_id": str(row.get("isolate_id") or ""),
+                "dataset_id": str(row.get("dataset_id") or ""),
+                "reason": str(row.get("reason") or ""),
+            }
+            for row in superseded
+        ],
+        "representative_runs": representative,
     }

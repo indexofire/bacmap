@@ -385,6 +385,41 @@ The dashboard (`views/DashboardView.vue`) opens with `.dash-hero` after the page
   across pages, drawers, pager controls, empty states and confirmation dialogs; icon-only
   buttons always carry `aria-label`/`title`.
 
+### 6.10 Curate preview flow (v1.10.101)
+
+- The task drawer's `curate` branch is a two-step **scope → preview** flow with a compact step
+  indicator (`task-steps`, numbered mono chips, current step on `--accent-soft`). Scope uses a
+  hand-rolled searchable combobox (`SpeciesCombobox`, ARIA 1.2: `role=combobox`,
+  `aria-activedescendant`, listbox options with count subtitles) in the square drawer control
+  language; the advanced `scope` JSON textarea folds into a `task-advanced` disclosure.
+- `CurateCandidatePanel` is shared by the drawer preview step and the task detail approval page:
+  four flat KPI tiles (scanned / included / excluded / superseded; the excluded tile takes the
+  amber alert tone only when nothing is includable), a gate verdict badge with problem chips, a
+  `segmented` three-tab switch (included / excluded / representative runs), reason badges reusing
+  the six-state badge palette, and row actions as ghost buttons. Inline metadata editing is a
+  dashed-top grid form inside the excluded row (date input, text inputs, primary "save and
+  refresh"); the panel dims to 55% opacity while re-previewing. The drawer widens to
+  `min(760px, 100vw)` during preview (`drawer--task--wide`, `--t-panel` width transition) and
+  returns to 460px in the scope step. Empty-candidate state is an amber left-border callout,
+  never a blocking dialog.
+- **特征库 page** (`/console/baselines`, v1.10.102): standard page head with an `layers` icon tile
+  and an inline info glyph carrying the ADR-19 definition as its hover title; four KPI tiles
+  (current version / releases / included strains / pending candidates, the last taking the amber
+  alert tone only when something awaits signature); the pending-candidates card is marked by a
+  2px `--st-await-dot` top border like the approval card; release history is a `.table` with
+  `row-click` rows (Enter opens `?version=N`); the version detail card reuses `CurateCandidatePanel`
+  and folds the aggregate snapshot into a native `<details>`. “Build new version” opens the global
+  task drawer in place (the drawer now lives in `AppShell` via `useTaskDrawer`).
+
+### 6.11 Species and validation controls (v1.10.104)
+
+- The `analyze` branch of `TaskDrawer` adds a **鉴定与验证** section under the screening-database
+  chips: a two-column grid (`task-options`) of four native square selects (`select task-select`,
+  thin labels with hover `title` explanations only) for species mode, escalation, escalation
+  maximum and CheckM2 + GTDB-Tk validation. Each select starts at **部署默认**; untouched fields
+  are omitted from the submit payload so the deployed workflow config remains authoritative.
+  On narrow screens (<420px) the grid collapses to one column.
+
 ## 7. Responsive Behavior
 
 - **≥1280px**: 252px sidebar visible; hero two columns; KPI grids 4/6 columns; three-column

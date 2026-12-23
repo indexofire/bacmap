@@ -3,7 +3,7 @@
 管理员在控制台点击「安装」或「更新」后，后台执行对应工具的命令：
 
 - gspec: ``gspec db fetch -d <name>``（更新追加 ``--force``）
-- gside: ``gside db setup --tier <layer> -f json``（安装或更新）
+- gside: ``gside db setup -d <layer> -f json``（安装或更新）
 - gmlst: ``gmlst scheme download -f json <scheme>``；
   更新为 ``gmlst scheme update -s <scheme> --format json``
 
@@ -145,7 +145,7 @@ class DatabaseInstallService:
             with self._lock:
                 job.state = "running"
             if job.tool == "gside":
-                cmd = [binary, "db", "setup", "--tier", job.name, "-f", "json"]
+                cmd = [binary, "db", "setup", "-d", job.name, "-f", "json"]
             elif job.tool == "gmlst":
                 if job.action == "update":
                     cmd = [

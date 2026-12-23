@@ -22,6 +22,7 @@ def _run(
     panels: dict[str, list[str]] | None = None,
     sistr: dict | None = None,
     contig_stats: list[tuple[str, int, float]] | None = None,
+    taxonomy_validation: dict | None = None,
 ) -> dict:
     rep = tmp_path / "results" / "S1" / "report"
     rep.mkdir(parents=True, exist_ok=True)
@@ -72,6 +73,10 @@ def _run(
         sistr_path = str(tmp_path / "sistr.json")
         Path(sistr_path).write_text(json.dumps(sistr), encoding="utf-8")
     panel_attrs: dict[str, str] = {}
+    if taxonomy_validation is not None:
+        validation_path = tmp_path / "taxonomy_validation.json"
+        validation_path.write_text(json.dumps(taxonomy_validation), encoding="utf-8")
+        panel_attrs["taxonomy_validation"] = str(validation_path)
     for db, genes in (panels or {}).items():
         panel_path = tmp_path / f"panel_{db}.json"
         panel_path.write_text(
@@ -123,6 +128,23 @@ def _run(
         {"snakemake": snakemake, "__name__": "collect_summary"},
     )
     return json.loads(out.read_text())
+
+
+def test_taxonomy_validation_is_embedded_when_requested(tmp_path):
+    payload = {
+        "schema": "gside.validate/1",
+        "status": "ok",
+        "quality": {"completeness": 99.0, "contamination": 0.5, "verdict": "PASS"},
+        "taxonomy": {"classification": "d__Bacteria;p__Proteobacteria", "note": ""},
+        "tools": {"checkm2": "ok", "gtdbtk": "ok"},
+        "errors": [],
+    }
+    summary = _run(
+        tmp_path,
+        {"species": "Salmonella"},
+        taxonomy_validation=payload,
+    )
+    assert summary["steps"]["taxonomy_validation"] == payload
 
 
 def test_lowercase_ipah_marker_is_positive(tmp_path):

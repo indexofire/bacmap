@@ -77,8 +77,8 @@ Origin: http://127.0.0.1:8800
 | PUT | `/api/v1/selection` | 保存管理员默认值：`{panels:{virulence,amr,plasmid}, species:{CODE:[库]}}`（`system.manage`，admin；需 CSRF） |
 | GET | `/api/v1/selection/installs` | 当前/最近的数据库安装与更新任务状态（admin；每个任务包含 `tool` 与 `action=install|update`） |
 | GET | `/api/v1/selection/gside` | gside 分层数据库状态（marker/ani/mash/sourmash/gtdbtk，admin） |
-| POST | `/api/v1/selection/gside/{layer}/install` | 后台 `gside db setup --tier <layer>`（admin；需 CSRF；单任务） |
-| POST | `/api/v1/selection/gside/{layer}/update` | 对已就绪的 gside default 层后台执行 `gside db setup --tier <layer>` 更新（admin；需 CSRF；未安装返回 409） |
+| POST | `/api/v1/selection/gside/{layer}/install` | 后台 `gside db setup -d <layer>`（admin；需 CSRF；单任务） |
+| POST | `/api/v1/selection/gside/{layer}/update` | 对已就绪的 gside default 层后台执行 `gside db setup -d <layer>` 更新（admin；需 CSRF；未安装返回 409） |
 | GET | `/api/v1/selection/gmlst` | gmlst 方案目录与下载状态（admin） |
 | POST | `/api/v1/selection/gmlst/{scheme}/install` | 后台 `gmlst scheme download -f json <scheme>`（admin；需 CSRF；单任务） |
 | POST | `/api/v1/selection/gmlst/{scheme}/update` | 对已下载方案后台执行 `gmlst scheme update -s <scheme> --format json`（admin；需 CSRF；未下载返回 409） |
@@ -125,7 +125,7 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | 按关键词/血清型/ST/基因检索样本 |
 | GET | `/api/v1/search/identity?q=` | 统一检索：样本与菌株 |
 | GET | `/api/v1/tasks?limit=` | 最近的任务 |
-| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`；Web XLSX 登记表改走 sample-sheet 上传接口） |
+| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`；Web XLSX 登记表改走 sample-sheet 上传接口）；`analyze` 另接受可选 `species_mode`（`marker|ani|mash|sourmash|gtdbtk|all`）、`species_escalation`、`species_mode_max`、`taxonomy_validation`（省略用部署配置；其他任务类型会返回 400） |
 | GET | `/api/v1/sample-sheet/template.xlsx` | 下载测序数据登记表 XLSX 模板（`task.submit`；标准列 `sample/species/R1/R2/longread/assembly/isolate/platform/specimen`，附「填写说明」工作表） |
 | POST | `/api/v1/sample-sheet/import` | 上传填写后的 XLSX 登记表（multipart `file`，可选 `panel_databases`；`task.submit` + CSRF）→ 校验行/路径/物种，保存到 `uploads/sample_sheets/<id>/`，创建一个携带 `sample_sheet_id` 的 `analyze` 任务；登记在任务首步合并进 `samples.tsv` |
 | GET | `/api/v1/tasks/{id}` | 任务状态与元数据 |
@@ -133,6 +133,10 @@ Origin: http://127.0.0.1:8800
 | POST | `/api/v1/tasks/{id}/cancel` | 取消非终态任务 |
 | POST | `/api/v1/tasks/{id}/pause` | 暂停运行中任务（中断的工作流可续跑） |
 | POST | `/api/v1/tasks/{id}/resume` | 在同一 run 目录恢复 `paused`/`failed(interrupted)`/`cancelled` 任务 |
+| POST | `/api/v1/curate/preview` | 提交前预览 `curate` 候选（v1.10.101；只读计算、不建任务；`scope` 经 `CurateParams` 校验；角色门与提交 `curate` 一致，`task.submit` + CSRF） |
+| GET | `/api/v1/tasks/{id}/baseline-candidate` | `curate` 任务已持久化的候选视图（与预览同形；非 curate 任务或候选尚未写入时 404） |
+| GET | `/api/v1/baselines` | 已发布的特征库版本，新→旧（`items[]`、`latest`）；只有摘要，**绝不返回审批 `signature`**（`data.read_all`） |
+| GET | `/api/v1/baselines/{version}` | 单个已发布版本：`release` 摘要 + 与预览/审批页同形的候选 `view` + 聚合 `stats`（不存在 404；`data.read_all`） |
 | POST | `/api/v1/records/{kind}` | 记录任务（`metadata`/`lab`/`knowledge-import`/`knowledge-approve`） |
 | GET | `/api/v1/plans?limit=` | 每个计划的最新版本 |
 | GET | `/api/v1/plans/{id}?version=` | 计划详情 |

@@ -32,6 +32,10 @@ def _report_inputs(wc):
     )
     if _CGMLST_SAMPLE_SCHEME.get(wc.sample, ""):
         files["cgmlst"] = f"{WORKDIR}/{wc.sample}/typing/cgmlst.json"
+    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False):
+        files["taxonomy_validation"] = (
+            f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"
+        )
     for _group, _members in _GROUP_SAMPLES.items():
         if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
             files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
@@ -48,7 +52,13 @@ def _prelim_inputs(wc):
     return {
         k: v
         for k, v in files.items()
-        if k not in {"annotation", "cgmlst", "recombination"}
+        if k
+        not in {
+            "annotation",
+            "cgmlst",
+            "recombination",
+            "taxonomy_validation",
+        }
     }
 
 

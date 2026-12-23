@@ -40,7 +40,9 @@ _TIER_RANK = {"T0": 0, "T1": 1, "T2": 2}
 _D4_KEYWORDS_RE = re.compile(
     r"patient[\s_-]*(?:name|phone|id|age|gender|address)"
     r"|患者|病人|姓名|联系电话|手机号|手机号码|身份证|家庭住址|住址|邮箱"
-    r"|patient\s+name|phone\s+number|e-?mail",
+    r"|住院号|门诊号|病历号|诊断|症状|发病|住院|医院|采样人|送检人|送检单位"
+    r"|patient\s+name|phone\s+number|e-?mail"
+    r"|\b(?:diagnosis|symptoms?|onset_date|hospital|submitting_lab|mrn|dob)\b",
     re.IGNORECASE,
 )
 _MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -61,7 +63,7 @@ _LABELED_SEQUENCE_RE = re.compile(
 )
 _SAMPLE_ID_RE = re.compile(
     r"\b(?:(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
-    r"|OUTBREAK)[-_][A-Za-z0-9]{1,}"
+    r"|OUTBREAK)[-_](?=[A-Za-z0-9]*\d)[A-Za-z0-9]{1,}"
     r"|(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
     r"|OUTBREAK)\d{1,}|S\d{1,})\b",
     re.IGNORECASE,
@@ -102,6 +104,35 @@ def classify_text_data_class(text: str) -> DataClass:
     ):
         return DataClass.D2
     return DataClass.D0
+
+
+def _classify_outbound_prompt(
+    purpose: str, prompt: str, declared: DataClass
+) -> DataClass:
+    """Send-time ADR-16 text classifier for structured LLM prompts.
+
+    For ``import_mapping`` schema-only D1 prompts (where static instructions and
+    ``target_fields`` intentionally name schema columns such as ``patient_name``
+    while all source columns/values under ``layers`` are redacted), inspect the
+    untrusted ``layers`` payload; fail-closed to full-prompt scanning if the
+    envelope cannot be parsed.
+    """
+    if (
+        purpose == "import_mapping"
+        and declared <= DataClass.D1
+        and "schema-and-aggregates" in prompt
+    ):
+        marker = "批次（JSON）：\n"
+        if marker in prompt:
+            raw_json = prompt.split(marker, 1)[1].strip()
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("scope") == "schema-and-aggregates":
+                layers_json = json.dumps(parsed.get("layers", {}), ensure_ascii=False)
+                return classify_text_data_class(layers_json)
+    return classify_text_data_class(prompt)
 
 
 def audit_llm_event(event: str, **fields: Any) -> None:
@@ -456,7 +487,11 @@ class LlmGateway:
         data_class: DataClass = DataClass.D0,
         role: str | None = None,
     ) -> BaseModel:
-        endpoint, instructions = self._resolve_checked(purpose, data_class, role)
+        effective_class = max(
+            data_class,
+            _classify_outbound_prompt(purpose, prompt, data_class),
+        )
+        endpoint, instructions = self._resolve_checked(purpose, effective_class, role)
         try:
             agent = self._agent_for(endpoint, output_type, role, instructions)
         except LlmUnavailableError:

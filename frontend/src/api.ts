@@ -7,7 +7,10 @@ import {
 } from './lib/navigation'
 import type {
   AuthStatus,
+  BaselineDetail,
+  BaselineList,
   Capabilities,
+  CurateCandidateView,
   Page,
   DatabaseStats,
   GomObject,
@@ -468,11 +471,23 @@ export const api = {
       `/records?offset=${offset}&limit=${limit}&sort=${encodeURIComponent(sort)}&order=${order}`,
     ),
   getTask: (id: string) => request<TaskRow>(`/tasks/${encodeURIComponent(id)}`),
+  // v1.10.101：curate 候选——提交前预览（只读计算）与审批页持久化候选，同一视图形状。
+  previewCurate: (scope: Record<string, unknown>) =>
+    request<CurateCandidateView>('/curate/preview', json({ scope })),
+  taskBaselineCandidate: (id: string) =>
+    request<CurateCandidateView>(`/tasks/${encodeURIComponent(id)}/baseline-candidate`),
+  // v1.10.102：特征库发布历史与单个版本（与 CLI `bacmap baseline list|show` 同源）。
+  listBaselines: () => request<BaselineList>('/baselines'),
+  getBaseline: (version: number) => request<BaselineDetail>(`/baselines/${version}`),
   submitTask: (body: {
     task_type: string
     samples: string
     scope: string
     panel_databases?: string[]
+    species_mode?: string
+    species_escalation?: boolean
+    species_mode_max?: string
+    taxonomy_validation?: boolean
   }) => request<TaskRow>('/tasks', json(body)),
   importSampleSheet: async (file: File, panelDatabases?: string[]) => {
     const body = new FormData()

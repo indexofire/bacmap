@@ -11,18 +11,26 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
 
 from bacmap.agent.chat.agui import encode_sse
 from bacmap.agent.chat.attachments import ChatAttachmentError, ChatAttachmentStore
 from bacmap.agent.chat.config import load_chat_config
-from bacmap.agent.chat.service import ChatOrchestrator
+from bacmap.agent.chat.isolation import cleanup_external_workspace
+from bacmap.agent.chat.service import (
+    MAX_MESSAGE_CHARS,
+    ChatOrchestrator,
+    ChatRunConflictError,
+)
 from bacmap.agent.chat.types import ChatActor, PageContext
 from bacmap.interfaces.web.auth import principal_of, require_csrf
 from bacmap.interfaces.web.rbac import (
@@ -34,6 +42,8 @@ from bacmap.store.chat import ChatStore
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 
 logger = logging.getLogger(__name__)
+
+_SSE_KEEPALIVE_SECONDS = 15.0
 
 
 def _require_csrf(request: Request) -> None:
@@ -50,6 +60,7 @@ def _chat_actor(request: Request) -> ChatActor:
             can_read_all=has_permission(principal, Permission.DATA_READ_ALL),
             can_confirm_plans=has_permission(principal, Permission.PLAN_CONFIRM),
             is_admin=principal.is_admin,
+            internal_role="",
         )
     return ChatActor(
         user_id="local",
@@ -58,6 +69,7 @@ def _chat_actor(request: Request) -> ChatActor:
         can_read_all=True,
         can_confirm_plans=True,
         is_admin=True,
+        internal_role="",
     )
 
 
@@ -70,15 +82,33 @@ def _orchestrator(request: Request, engine: DbosTaskEngine) -> ChatOrchestrator:
         from bacmap.config import config_path as _active_config_path
 
         config = load_chat_config(_active_config_path(engine.home))
-    return ChatOrchestrator(
+    web_auth = getattr(request.app.state, "web_auth", None)
+    web_auth_enabled = (
+        bool(getattr(web_auth, "enabled", False)) if web_auth is not None else None
+    )
+    cache_key = (id(engine), id(config))
+    cached = getattr(request.app.state, "_chat_orchestrator_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return cached[1]
+    orch = ChatOrchestrator(
         Path(engine.home),
         engine,
         config,
-        builtin_backend_factory=lambda: _builtin_backend(engine, config),
+        builtin_backend_factory=lambda: _builtin_backend(
+            engine, config, web_auth_enabled=web_auth_enabled
+        ),
+        check_builtin_availability=True,
     )
+    request.app.state._chat_orchestrator_cache = (cache_key, orch)
+    return orch
 
 
-def _builtin_backend(engine: DbosTaskEngine, config: Any) -> Any:
+def _builtin_backend(
+    engine: DbosTaskEngine,
+    config: Any,
+    *,
+    web_auth_enabled: bool | None = None,
+) -> Any:
     from bacmap.agent.llm.chat import BuiltinChatBackend
     from bacmap.agent.llm.endpoints import load_llm_config
     from bacmap.config import config_path as _active_config_path
@@ -88,6 +118,7 @@ def _builtin_backend(engine: DbosTaskEngine, config: Any) -> Any:
         engine,
         load_llm_config(_active_config_path(engine.home)),
         config.builtin,
+        web_auth_enabled=web_auth_enabled,
     )
 
 
@@ -107,11 +138,13 @@ class SessionPatchBody(BaseModel):
 
 
 class RunBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     message: str = ""
     backend_id: str | None = None
     page_context: PageContext | None = None
-    thread_id: str | None = None
-    run_id: str | None = None
+    thread_id: str | None = Field(default=None, alias="threadId")
+    run_id: str | None = Field(default=None, alias="runId")
     # AG-UI RunAgentInput 兼容形状：messages 末条 user 消息作为输入。
     messages: list[dict[str, Any]] | None = None
     attachment_ids: list[str] = Field(default_factory=list)
@@ -217,21 +250,32 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
         target_backend = (body.backend_id or "").strip() or None
         if target_backend is not None:
             _validate_backend_or_http(orch, target_backend, actor)
-        changed_backend = False
-        with _store(engine) as store:
-            before = store.get_session(session_id, actor.user_id)
-            if before is None:
-                raise HTTPException(404, "chat session not found")
-            changed_backend = (
-                target_backend is not None
-                and target_backend != before.backend_id
+
+        def _get_before() -> Any:
+            with _store(engine) as store:
+                return store.get_session(session_id, actor.user_id)
+
+        before = await asyncio.to_thread(_get_before)
+        if before is None:
+            raise HTTPException(404, "chat session not found")
+        changed_backend = (
+            target_backend is not None and target_backend != before.backend_id
+        )
+        if changed_backend and orch.is_session_active(session_id):
+            raise HTTPException(
+                409, "会话仍有运行中的对话请求，无法切换后端，请先取消或等待完成"
             )
-            session = store.update_session(
-                session_id,
-                actor.user_id,
-                title=body.title,
-                backend_id=target_backend,
-            )
+
+        def _do_update() -> Any:
+            with _store(engine) as store:
+                return store.update_session(
+                    session_id,
+                    actor.user_id,
+                    title=body.title,
+                    backend_id=target_backend,
+                )
+
+        session = await asyncio.to_thread(_do_update)
         if session is None:
             raise HTTPException(404, "chat session not found")
         if changed_backend:
@@ -251,6 +295,14 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
         require_permission(request, Permission.DATA_READ)
         actor = _chat_actor(request)
         orch = _orchestrator(request, engine)
+
+        # 先校验会话归属（防跨用户存在性探测与跨用户强杀外部子进程）。
+        def _is_owned() -> bool:
+            with _store(engine) as store:
+                return store.get_session(session_id, actor.user_id) is not None
+
+        if not await asyncio.to_thread(_is_owned):
+            raise HTTPException(404, "chat session not found")
         if orch.is_session_active(session_id):
             raise HTTPException(409, "会话仍有运行中的对话请求，请先取消或等待完成")
         try:
@@ -268,12 +320,86 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
                     ChatAttachmentStore(engine.home).delete_session(session_id)
                 except Exception:
                     logger.debug("chat: attachment cleanup failed", exc_info=True)
+                try:
+                    cleanup_external_workspace(Path(engine.home), session_id)
+                except Exception:
+                    logger.debug("chat: workspace cleanup failed", exc_info=True)
             return deleted_row
 
         deleted = await asyncio.to_thread(_delete_rows)
         if not deleted:
             raise HTTPException(404, "chat session not found")
         return {"deleted": True, "session_id": session_id}
+
+
+async def _sse_with_keepalive(
+    stream: Any,
+    *,
+    release_cb: Any,
+) -> Any:
+    """Forward AG-UI events as SSE frames with periodic keepalive comments.
+
+    The upstream async generator is consumed inside a single dedicated task so
+    anyio cancel scopes and pydantic-ai ContextVars always enter and exit in
+    the exact same Task/Context while keepalive timeouts safely wait on a queue.
+    """
+    sentinel = object()
+    queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
+
+    async def _pump() -> None:
+        try:
+            async for event in stream:
+                await queue.put(event)
+        except Exception as exc:  # SSE 已开始，错误只能进流（脱敏不透出路径）
+            from bacmap.agent.chat.agui import RunErrorEvent
+
+            logger.warning("chat run failed: %s", exc, exc_info=True)
+            await queue.put(
+                RunErrorEvent(message=f"对话运行异常（{type(exc).__name__}）")
+            )
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    await aclose()
+            try:
+                queue.put_nowait(sentinel)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(sentinel)
+
+    producer = asyncio.create_task(_pump())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(
+                    queue.get(), timeout=_SSE_KEEPALIVE_SECONDS
+                )
+            except TimeoutError:
+                yield ": keepalive\n\n"
+                continue
+            if item is sentinel:
+                break
+            yield encode_sse(item)
+    finally:
+        if not producer.done():
+            producer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await producer
+        release_cb()
+
+
+def _claim_session_run(orch: ChatOrchestrator, session_id: str) -> tuple[str, str] | None:
+    if hasattr(orch, "claim_active_run"):
+        try:
+            return orch.claim_active_run(session_id)
+        except ChatRunConflictError:
+            raise HTTPException(409, "该会话已有运行中的对话请求") from None
+    if orch.is_session_active(session_id):
+        raise HTTPException(409, "该会话已有运行中的对话请求")
+    return None
 
 
 def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
@@ -285,52 +411,63 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
         orch = _orchestrator(request, engine)
         if not orch.capabilities_payload(actor)["enabled"]:
             raise HTTPException(400, "chat is disabled (web.chat.mode = off)")
-        with _store(engine) as store:
-            session = store.get_session(session_id, actor.user_id)
-            if session is None:
-                raise HTTPException(404, "chat session not found")
+
+        def _load_session_and_attachments() -> tuple[Any, list[Any]]:
+            with _store(engine) as store:
+                sess = store.get_session(session_id, actor.user_id)
+            if sess is None:
+                return None, []
+            attachment_store = ChatAttachmentStore(engine.home)
+            loaded = []
+            for attachment_id in body.attachment_ids:
+                attachment = attachment_store.get(session_id, attachment_id)
+                if attachment is None:
+                    raise HTTPException(404, "chat attachment not found")
+                loaded.append(attachment)
+            return sess, loaded
+
+        session, attachments = await asyncio.to_thread(_load_session_and_attachments)
+        if session is None:
+            raise HTTPException(404, "chat session not found")
         message = body.effective_message()
         if not message.strip():
             raise HTTPException(400, "message must not be empty")
-        attachment_store = ChatAttachmentStore(engine.home)
-        attachments = []
-        for attachment_id in body.attachment_ids:
-            attachment = attachment_store.get(session_id, attachment_id)
-            if attachment is None:
-                raise HTTPException(404, "chat attachment not found")
-            attachments.append(attachment)
+        if len(message.strip()) > MAX_MESSAGE_CHARS:
+            raise HTTPException(
+                400, f"message too long (>{MAX_MESSAGE_CHARS} chars)"
+            )
         effective_backend = orch.effective_backend_id(
             body.backend_id, session.backend_id
         )
         _validate_backend_or_http(orch, effective_backend, actor)
         if attachments and not orch.supports_attachments(effective_backend):
             raise HTTPException(400, "该聊天后端不支持附件（仅内置助手支持 CSV/TSV 附件）")
-        if orch.is_session_active(session_id):
-            raise HTTPException(409, "该会话已有运行中的对话请求")
 
-        async def events() -> Any:
-            try:
-                async for event in orch.stream_run(
-                    session_id,
-                    message,
-                    actor,
-                    backend_id=body.backend_id,
-                    page_context=body.page_context,
-                    thread_id=body.thread_id,
-                    run_id=body.run_id,
-                    attachments=attachments,
-                ):
-                    yield encode_sse(event)
-            except Exception as exc:  # SSE 已开始，错误只能进流
-                from bacmap.agent.chat.agui import RunErrorEvent
+        claimed_key = _claim_session_run(orch, session_id)
 
-                logger.warning("chat run failed: %s", exc, exc_info=True)
-                yield encode_sse(RunErrorEvent(message=f"{type(exc).__name__}: {exc}"[:300]))
+        def _release_claimed() -> None:
+            if claimed_key is not None and hasattr(orch, "release_active_run"):
+                orch.release_active_run(claimed_key)
 
+        stream_kwargs: dict[str, Any] = {
+            "backend_id": body.backend_id,
+            "page_context": body.page_context,
+            "thread_id": body.thread_id,
+            "run_id": body.run_id,
+            "attachments": attachments,
+        }
+        if (
+            claimed_key is not None
+            and "_claimed_key" in inspect.signature(orch.stream_run).parameters
+        ):
+            stream_kwargs["_claimed_key"] = claimed_key
+
+        stream = orch.stream_run(session_id, message, actor, **stream_kwargs)
         return StreamingResponse(
-            events(),
+            _sse_with_keepalive(stream, release_cb=_release_claimed),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            background=BackgroundTask(_release_claimed),
         )
 
 
@@ -343,6 +480,7 @@ def _run_readable(engine: DbosTaskEngine, actor: ChatActor, run_id: str) -> bool
     try:
         run = read_run(run_id, Path(engine.home) / "runs.sqlite")
     except Exception:
+        logger.debug("chat figure: run lookup failed for %s", run_id, exc_info=True)
         return False
     if run is None or not run.task_id:
         return False
@@ -351,6 +489,7 @@ def _run_readable(engine: DbosTaskEngine, actor: ChatActor, run_id: str) -> bool
 
         task = engine.get_task(TaskId(run.task_id))
     except Exception:
+        logger.debug("chat figure: task lookup failed for run %s", run_id, exc_info=True)
         return False
     return str(task.get("submitted_by", "")) == actor.username
 
@@ -417,6 +556,9 @@ def _attachment_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         _require_csrf(request)
         require_permission(request, Permission.DATA_READ)
         actor = _chat_actor(request)
+        orch = _orchestrator(request, engine)
+        if not orch.capabilities_payload(actor)["enabled"]:
+            raise HTTPException(403, "chat is disabled (web.chat.mode = off)")
         with _store(engine) as store:
             if store.get_session(session_id, actor.user_id) is None:
                 raise HTTPException(404, "chat session not found")

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import PlanBadge from './PlanBadge.vue'
@@ -61,6 +61,12 @@ function taskRow(task: Record<string, unknown>): TaskRow {
 }
 
 const rows = computed(() => props.card.tasks.map(taskRow))
+
+onMounted(() => {
+  if (props.card.state === 'awaiting_confirmation') {
+    void chat.refreshPlanCard(props.card)
+  }
+})
 
 async function confirm() {
   if (busy.value) return

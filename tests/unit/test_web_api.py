@@ -115,6 +115,43 @@ class TestTasks:
             == 400
         )
 
+    def test_submit_analyze_forwards_species_and_taxonomy_options(self, env, monkeypatch):
+        engine, c, _ = env
+        seen: dict = {}
+        original_submit = engine.submit
+
+        def spy(task_type, params, submitted_by, **kwargs):
+            seen.update(task_type=task_type, params=dict(params))
+            return original_submit(task_type, params, submitted_by, **kwargs)
+
+        monkeypatch.setattr(engine, "submit", spy)
+        r = c.post(
+            "/api/v1/tasks",
+            json={
+                "task_type": "analyze",
+                "samples": "S1",
+                "species_mode": "ani",
+                "species_escalation": True,
+                "species_mode_max": "gtdbtk",
+                "taxonomy_validation": True,
+            },
+        )
+        assert r.status_code == 200, r.text
+        assert seen["params"]["species_mode"] == "ani"
+        assert seen["params"]["species_escalation"] is True
+        assert seen["params"]["species_mode_max"] == "gtdbtk"
+        assert seen["params"]["taxonomy_validation"] is True
+        bad = c.post(
+            "/api/v1/tasks",
+            json={"task_type": "analyze", "samples": "S1", "species_mode": "panel"},
+        )
+        assert bad.status_code == 400
+        curate = c.post(
+            "/api/v1/tasks",
+            json={"task_type": "curate", "scope": {}, "taxonomy_validation": True},
+        )
+        assert curate.status_code == 400
+
     def test_approve_validation(self, env):
         engine, c, _ = env
         tid = engine.submit(TaskType.CURATE, {"scope": {}}, "cli")

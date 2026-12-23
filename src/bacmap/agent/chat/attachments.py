@@ -17,6 +17,8 @@ from pathlib import Path
 from bacmap.agent.chat.types import ChatAttachment
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_SESSION_ATTACHMENTS = 20
+MAX_SESSION_ATTACHMENT_BYTES = 100 * 1024 * 1024
 _ALLOWED_SUFFIXES = {".csv", ".tsv"}
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -44,10 +46,35 @@ class ChatAttachmentStore:
             raise ChatAttachmentError("invalid session id")
         return self._root / session_id
 
+    def _session_usage(self, session_id: str) -> tuple[int, int]:
+        attachments_root = self.session_dir(session_id) / "attachments"
+        if not attachments_root.is_dir():
+            return 0, 0
+        count = 0
+        total_bytes = 0
+        for child in attachments_root.iterdir():
+            if not child.is_dir():
+                continue
+            count += 1
+            for item in child.iterdir():
+                if item.is_file() and item.name != "meta.json":
+                    with contextlib.suppress(OSError):
+                        total_bytes += item.stat().st_size
+        return count, total_bytes
+
     def save(self, session_id: str, filename: str, data: bytes) -> ChatAttachment:
         if len(data) > MAX_ATTACHMENT_BYTES:
             raise ChatAttachmentError("attachment too large (max 20 MB)")
         name = _safe_name(filename)
+        existing_count, existing_bytes = self._session_usage(session_id)
+        if existing_count >= MAX_SESSION_ATTACHMENTS:
+            raise ChatAttachmentError(
+                f"session attachment limit reached (max {MAX_SESSION_ATTACHMENTS} files)"
+            )
+        if existing_bytes + len(data) > MAX_SESSION_ATTACHMENT_BYTES:
+            raise ChatAttachmentError(
+                "session attachment total size limit exceeded (max 100 MB)"
+            )
         attachment_id = "att_" + secrets.token_hex(8)
         directory = self.session_dir(session_id) / "attachments" / attachment_id
         directory.mkdir(parents=True, mode=0o700)

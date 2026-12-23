@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import logging
 import sqlite3
 import threading
@@ -62,6 +63,7 @@ def _legacy_actor() -> ChatActor:
         can_read_all=True,
         can_confirm_plans=True,
         is_admin=True,
+        internal_role="",
     )
 
 
@@ -81,15 +83,38 @@ def actor_for_owner(db_path: Path, owner_user_id: str) -> ChatActor | None:
         return None
     if user is None or user.disabled:
         return None
-    privileged = user.role in (Role.ADMIN, Role.ANALYST, Role.RESEARCHER)
+    from bacmap.interfaces.web.auth import Principal
+    from bacmap.interfaces.web.rbac import Permission, has_permission
+
+    principal = Principal(
+        user_id=user.user_id,
+        username=user.username,
+        role=user.role,
+    )
     return ChatActor(
         user_id=user.user_id,
         username=user.username,
         role=user.role.value,
-        can_read_all=privileged,
-        can_confirm_plans=privileged,
+        can_read_all=has_permission(principal, Permission.DATA_READ_ALL),
+        can_confirm_plans=has_permission(principal, Permission.PLAN_CONFIRM),
         is_admin=user.role == Role.ADMIN,
+        internal_role="",
     )
+
+
+def _lookup_task_type(events_db: Path, task_id: str) -> str:
+    """Resolve actual task_type from tasks.sqlite when omitted from event payload."""
+    if not task_id or not events_db.is_file():
+        return ""
+    try:
+        with contextlib.closing(sqlite3.connect(events_db, timeout=30)) as conn:
+            row = conn.execute(
+                "SELECT task_type FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return str(row[0] or "") if row else ""
+    except (sqlite3.Error, OSError) as exc:
+        log.debug("auto-interpret: task_type lookup failed for %s: %s", task_id, exc)
+        return ""
 
 
 def scan_pending(
@@ -115,8 +140,10 @@ def scan_pending(
                 continue
             if str(event.payload.get("state", "")) != MILESTONE_SUCCEEDED:
                 continue
-            task_type = str(event.payload.get("task_type", "")) or (
-                task_types(event.task_id) if task_types else ""
+            task_type = (
+                str(event.payload.get("task_type", ""))
+                or (task_types(event.task_id) if task_types else "")
+                or _lookup_task_type(events_db, event.task_id)
             )
             for session in store.sessions_for_task(event.task_id):
                 backend = session.backend_id or "builtin"
@@ -185,7 +212,9 @@ class AutoInterpreter:
             log.debug("auto-interpret: events db not ready: %s", self._events_db)
             return None
         try:
-            with sqlite3.connect(self._events_db, timeout=30) as conn:
+            with contextlib.closing(
+                sqlite3.connect(self._events_db, timeout=30)
+            ) as conn:
                 row = conn.execute("SELECT MAX(seq) FROM events").fetchone()
             return int(row[0] or 0) if row else 0
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -197,7 +226,12 @@ class AutoInterpreter:
     def _scan_once(self, cursor: int) -> int:
         if not self._db.is_file() or not self._events_db.is_file():
             return cursor
-        pending, cursor = scan_pending(self._db, self._events_db, after=cursor)
+        pending, cursor = scan_pending(
+            self._db,
+            self._events_db,
+            after=cursor,
+            task_types=lambda tid: _lookup_task_type(self._events_db, tid),
+        )
         for session_id, task_id, task_type, owner in pending:
             if self._stop.is_set():
                 break

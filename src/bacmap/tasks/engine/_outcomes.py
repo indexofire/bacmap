@@ -386,7 +386,7 @@ def _finalize_research_approval(
     db = Path(home) / "tasks.sqlite"
     if db.is_file():
         try:
-            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
                 row = conn.execute(
                     "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
                 ).fetchone()
@@ -451,12 +451,26 @@ def complete_finalization(
             if not changed:
                 conn.execute("COMMIT")
                 return False
+            task_type_row = conn.execute(
+                "SELECT task_type FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            task_type = (
+                str(task_type_row[0])
+                if task_type_row is not None and task_type_row[0]
+                else ""
+            )
+            payload: dict[str, Any] = {
+                "state": new_state.value,
+                "message": message or "",
+            }
+            if task_type:
+                payload["task_type"] = task_type
             event_log.append_on(
                 conn,
                 EventType.TASK_STATE,
                 task_id=task_id,
                 actor="engine",
-                payload={"state": new_state.value, "message": message or ""},
+                payload=payload,
                 data_class=DataClass.D2,
             )
             if new_state.value in {"succeeded", "failed", "cancelled"}:
@@ -578,7 +592,10 @@ def _map_workflow_outcome(
             return TaskState.FAILED, message
         state = mapping[status_val]
         message = str(result.get("message") or "") or json.dumps(
-            result.get("gates", {}), ensure_ascii=False
+            # v1.10.101：curate 的门结果在 ``gate``（单数），analyze 逐样本门在 ``gates``；
+            # 此前只读复数，curate 待审批任务的 message 落成 "{}"，CLI/Web 都看不到门结论。
+            result.get("gates") or result.get("gate") or {},
+            ensure_ascii=False,
         )
         return state, message
     if ws == "CANCELLED":

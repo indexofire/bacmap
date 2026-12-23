@@ -2,6 +2,8 @@ import { ref } from 'vue'
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
 import { api } from '../api'
 import { streamChatRun } from '../lib/agui'
+import { safeGetStorage, safeSetStorage } from '../lib/storage'
+import { useTaskEvents } from './useTaskEvents'
 import { useToast } from './useToast'
 import type {
   AgUiEvent,
@@ -17,7 +19,7 @@ import type {
 } from '../types'
 
 const config = ref<ChatCapabilities | null>(null)
-const drawerOpen = ref(localStorage.getItem('bacmap-chat-drawer') === '1')
+const drawerOpen = ref(safeGetStorage('bacmap-chat-drawer') === '1')
 const sessions = ref<ChatSession[]>([])
 const sessionsLoading = ref(false)
 const sessionsHasMore = ref(false)
@@ -41,11 +43,13 @@ let initialized = false
 let controller: AbortController | null = null
 /** Bumped on every user-initiated session switch/new so late responses are ignored. */
 let sessionGeneration = 0
+/** Monotonic token per sendMessage / session transition so late post-stream syncs cannot clobber newer runs. */
+let runSeq = 0
 let ensureSessionPromise: Promise<string | null> | null = null
 let sessionsRequestGeneration = 0
 
 function persistDrawer() {
-  localStorage.setItem('bacmap-chat-drawer', drawerOpen.value ? '1' : '0')
+  safeSetStorage('bacmap-chat-drawer', drawerOpen.value ? '1' : '0')
 }
 
 function toggleDrawer() {
@@ -161,9 +165,11 @@ async function selectSession(id: string): Promise<boolean> {
     return false
   }
   const generation = ++sessionGeneration
+  runSeq += 1
   ensureSessionPromise = null
   activeSessionId.value = id
   messages.value = []
+  runtimeMeta.value = null
   error.value = ''
   loadingSession.value = true
   try {
@@ -171,6 +177,7 @@ async function selectSession(id: string): Promise<boolean> {
     if (generation !== sessionGeneration || activeSessionId.value !== id) return false
     messages.value = body.messages
     if (body.session.backend_id) selectedBackendId.value = body.session.backend_id
+    void hydratePendingPlanCards(body.messages, id, generation)
     return true
   } catch (exc) {
     if (generation !== sessionGeneration || activeSessionId.value !== id) return false
@@ -189,9 +196,11 @@ function newSession(): boolean {
     return false
   }
   sessionGeneration += 1
+  runSeq += 1
   ensureSessionPromise = null
   activeSessionId.value = ''
   messages.value = []
+  runtimeMeta.value = null
   error.value = ''
   loadingSession.value = false
   queueWaiting.value = false
@@ -224,6 +233,7 @@ async function removeSession(id: string) {
 
 async function setBackend(id: string) {
   selectedBackendId.value = id
+  runtimeMeta.value = null
   const sessionId = activeSessionId.value
   if (!sessionId) return
   try {
@@ -286,8 +296,24 @@ function upsertCard(cards: ChatCard[], card: ChatCard): void {
   cards.push(card)
 }
 
+function finalizeOpenTools(draft: ChatMessage): void {
+  for (const call of draft.tool_calls) {
+    if (!call.done) {
+      call.done = true
+      call.phase = 'done'
+    }
+  }
+}
+
 function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
   switch (ev.type) {
+    case 'RUN_STARTED':
+      draft.streaming = true
+      break
+    case 'RUN_FINISHED':
+      draft.thinkingActive = false
+      finalizeOpenTools(draft)
+      break
     case 'STATE_SNAPSHOT': {
       const snap = ev.snapshot as Record<string, unknown>
       runtimeMeta.value = {
@@ -298,29 +324,62 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       }
       break
     }
+    case 'THINKING_START':
+    case 'THINKING_TEXT_MESSAGE_START':
+      draft.thinkingActive = true
+      break
     case 'THINKING_TEXT_MESSAGE_CONTENT':
+      draft.thinkingActive = true
       draft.thinking += ev.delta
       break
+    case 'THINKING_TEXT_MESSAGE_END':
+    case 'THINKING_END':
+      draft.thinkingActive = false
+      break
+    case 'TEXT_MESSAGE_START':
+      draft.thinkingActive = false
+      if (draft.content && !draft.content.endsWith('\n')) {
+        draft.content += '\n\n'
+      }
+      break
     case 'TEXT_MESSAGE_CONTENT':
+      draft.thinkingActive = false
       draft.content += ev.delta
       break
-    case 'TOOL_CALL_START':
-      draft.tool_calls.push({
-        id: ev.toolCallId,
-        name: ev.toolCallName,
-        args: '',
-        result: '',
-        done: false,
-      })
+    case 'TEXT_MESSAGE_END':
       break
+    case 'TOOL_CALL_START': {
+      const existing = draft.tool_calls.find((c) => c.id === ev.toolCallId)
+      if (existing) {
+        existing.name = ev.toolCallName || existing.name
+        existing.done = false
+        existing.phase = 'args'
+      } else {
+        draft.tool_calls.push({
+          id: ev.toolCallId,
+          name: ev.toolCallName,
+          args: '',
+          result: '',
+          done: false,
+          phase: 'args',
+        })
+      }
+      break
+    }
     case 'TOOL_CALL_ARGS': {
       const call = draft.tool_calls.find((c) => c.id === ev.toolCallId)
-      if (call) call.args += ev.delta
+      if (call) {
+        call.args += ev.delta
+        call.phase = 'args'
+      }
       break
     }
     case 'TOOL_CALL_END': {
+      // 参数流结束 -> 工具开始执行；直到 TOOL_CALL_RESULT（或 RUN_FINISHED/RUN_ERROR）才标记 done。
       const call = draft.tool_calls.find((c) => c.id === ev.toolCallId)
-      if (call) call.done = true
+      if (call && !call.done) {
+        call.phase = 'running'
+      }
       break
     }
     case 'TOOL_CALL_RESULT': {
@@ -328,6 +387,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       if (call) {
         call.result = ev.content
         call.done = true
+        call.phase = 'done'
       }
       break
     }
@@ -347,6 +407,8 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
     }
     case 'RUN_ERROR':
       error.value = ev.message
+      draft.thinkingActive = false
+      finalizeOpenTools(draft)
       break
     default:
       break
@@ -396,6 +458,7 @@ async function sendMessage(
   }
   // Lock synchronously before any await so rapid double submits cannot create
   // two sessions or two concurrent streams.
+  const mySeq = ++runSeq
   streaming.value = true
   queueWaiting.value = false
   error.value = ''
@@ -406,7 +469,7 @@ async function sendMessage(
   let draft: ChatMessage | null = null
   try {
     const sessionId = await ensureSession()
-    if (!sessionId) return false
+    if (!sessionId || runSeq !== mySeq) return false
     if (localController.signal.aborted) return false
     runSessionId = sessionId
     const names = attachments.map((item) => item.filename).join('、')
@@ -416,6 +479,7 @@ async function sendMessage(
     )
     draft = localMessage('assistant', '', runSessionId)
     draft.streaming = true
+    draft.thinkingActive = false
     draft.backend_id = selectedBackendId.value
     messages.value.push(draft)
     accepted = true
@@ -427,26 +491,38 @@ async function sendMessage(
       pageContext: includePageContext.value ? pageContext : null,
       attachmentIds: attachments.map((item) => item.attachment_id),
       signal: localController.signal,
-      onEvent: (ev) => applyEvent(ev, currentDraft),
+      onEvent: (ev) => {
+        if (runSeq === mySeq) applyEvent(ev, currentDraft)
+      },
     })
   } catch (exc) {
     if (exc instanceof DOMException && exc.name === 'AbortError') {
       // 用户主动停止：保留已收到的内容。
-    } else {
+    } else if (runSeq === mySeq) {
       error.value = exc instanceof Error ? exc.message : String(exc)
     }
   } finally {
-    if (draft) draft.streaming = false
+    if (draft) {
+      draft.streaming = false
+      draft.thinkingActive = false
+      finalizeOpenTools(draft)
+    }
     if (controller === localController) controller = null
-    streaming.value = false
-    queueWaiting.value = false
+    if (runSeq === mySeq) {
+      streaming.value = false
+      queueWaiting.value = false
+    }
     void refreshSessions()
-    if (accepted && runSessionId) {
+    if (accepted && runSessionId && runSeq === mySeq) {
       // 与服务端持久化对齐（真实 message_id / tool_calls / cards）。
-      // 只更新发起请求时绑定的会话，防止切换后覆盖其它会话。
+      // 用 runSeq 防御竞态：若用户已发起下一轮对话或切换会话，绝不覆盖 messages.value。
+      const expectedGen = sessionGeneration
       try {
         const body = await api.getChatSession(runSessionId)
-        if (activeSessionId.value === runSessionId) messages.value = body.messages
+        if (runSeq === mySeq && activeSessionId.value === runSessionId && !streaming.value) {
+          messages.value = body.messages
+          void hydratePendingPlanCards(body.messages, runSessionId, expectedGen)
+        }
       } catch {
         // 保留本地草稿，不打断。
       }
@@ -459,16 +535,103 @@ function stopStreaming() {
   controller?.abort()
 }
 
+function patchPlanCardInMessages(
+  planId: string,
+  version: number | undefined,
+  patch: Partial<ChatPlanCard>,
+): void {
+  let changed = false
+  const nextMessages = messages.value.map((msg) => {
+    if (!msg.cards.length) return msg
+    let msgChanged = false
+    const nextCards = msg.cards.map((c) => {
+      if (c.kind !== 'bacmap.plan_card') return c
+      const plan = c as ChatPlanCard
+      if (plan.plan_id !== planId) return c
+      if (version !== undefined && plan.version !== version) return c
+      msgChanged = true
+      changed = true
+      return { ...plan, ...patch }
+    })
+    return msgChanged ? { ...msg, cards: nextCards } : msg
+  })
+  if (changed) messages.value = nextMessages
+}
+
+const planRefreshInFlight = new Set<string>()
+
+async function refreshPlanCard(card: ChatPlanCard): Promise<void> {
+  if (!card.plan_id || card.state !== 'awaiting_confirmation') return
+  const key = `${card.plan_id}:${card.version}`
+  if (planRefreshInFlight.has(key)) return
+  planRefreshInFlight.add(key)
+  const expectedSessionId = activeSessionId.value
+  const expectedGen = sessionGeneration
+  try {
+    const rec = await api.getPlan(card.plan_id, card.version)
+    if (sessionGeneration !== expectedGen || activeSessionId.value !== expectedSessionId) return
+    const nextTaskIds = rec.task_ids ?? []
+    const unchanged =
+      rec.state === card.state &&
+      nextTaskIds.length === (card.task_ids?.length ?? 0) &&
+      nextTaskIds.every((tid, idx) => tid === card.task_ids?.[idx])
+    if (!unchanged) {
+      patchPlanCardInMessages(card.plan_id, card.version, {
+        state: rec.state,
+        task_ids: nextTaskIds,
+      })
+    }
+    const taskEvents = useTaskEvents()
+    for (const tid of nextTaskIds) {
+      void taskEvents.backfill(tid)
+    }
+  } catch {
+    // 计划已清理或无权访问时静默，不打断消息渲染。
+  } finally {
+    planRefreshInFlight.delete(key)
+  }
+}
+
+async function hydratePendingPlanCards(
+  sessionMessages: ChatMessage[],
+  expectedSessionId: string,
+  expectedGen: number,
+): Promise<void> {
+  const pending = new Map<string, ChatPlanCard>()
+  for (const msg of sessionMessages) {
+    for (const c of msg.cards) {
+      if (c.kind !== 'bacmap.plan_card') continue
+      const plan = c as ChatPlanCard
+      if (plan.state !== 'awaiting_confirmation' || !plan.plan_id) continue
+      pending.set(`${plan.plan_id}:${plan.version}`, plan)
+    }
+  }
+  if (!pending.size) return
+  await Promise.allSettled(
+    [...pending.values()].map(async (card) => {
+      if (sessionGeneration !== expectedGen || activeSessionId.value !== expectedSessionId) return
+      await refreshPlanCard(card)
+    }),
+  )
+}
+
 async function confirmPlanCard(card: ChatPlanCard) {
   const toast = useToast()
+  const taskEvents = useTaskEvents()
   try {
     const rec = await api.confirmPlan(card.plan_id, {
       version: card.version,
       plan_hash: card.plan_hash,
       confirmer: 'web',
     })
-    card.state = rec.state
-    card.task_ids = rec.task_ids ?? []
+    const taskIds = rec.task_ids ?? []
+    patchPlanCardInMessages(card.plan_id, card.version, {
+      state: rec.state,
+      task_ids: taskIds,
+    })
+    for (const tid of taskIds) {
+      void taskEvents.backfill(tid)
+    }
     toast.ok(`计划 ${card.plan_id.slice(0, 8)} 已确认提交`)
   } catch (exc) {
     toast.err(exc instanceof Error ? exc.message : String(exc))
@@ -479,7 +642,7 @@ async function rejectPlanCard(card: ChatPlanCard, reason: string) {
   const toast = useToast()
   try {
     const rec = await api.rejectPlan(card.plan_id, { version: card.version, reason })
-    card.state = rec.state
+    patchPlanCardInMessages(card.plan_id, card.version, { state: rec.state })
     toast.info(`计划 ${card.plan_id.slice(0, 8)} 已拒绝`)
   } catch (exc) {
     toast.err(exc instanceof Error ? exc.message : String(exc))
@@ -519,5 +682,6 @@ export function useChat() {
     stopStreaming,
     confirmPlanCard,
     rejectPlanCard,
+    refreshPlanCard,
   }
 }

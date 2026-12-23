@@ -50,6 +50,10 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 | `fastq_dir` | one of three | absolute directory of paired `*_R1/_R2` (or `*_1/_2`) reads |
 | `sample_sheet_id` | Web upload only (one of the input forms) | 32-hex id created by `POST /api/v1/sample-sheet/import`; merges rows from the stored XLSX registration sheet in `_step_register_inputs` before analysis (not accepted by `POST /api/v1/tasks`) |
 | `species` | only with a directory | 3-letter code or name; for FASTA it is auto-detected with gside when omitted; for FASTQ it defaults to `UNK` (give a code such as `SEN` to route species-specific typing; `SAL` is the genus fallback) |
+| `species_mode` | no | gside species identification mode: `marker` (deployment default), `ani`, `mash`, `sourmash`, `gtdbtk` or `all`; omitted inherits workflow `config.yaml` |
+| `species_escalation` | no | escalate an unresolved species call along `marker → ani → mash → sourmash → gtdbtk → all` (bounded by `species_mode_max`); omitted inherits config |
+| `species_mode_max` | no | highest mode of the escalation ladder; omitted inherits config (default `all`) |
+| `taxonomy_validation` | no | additionally run CheckM2 assembly quality + GTDB-Tk taxonomy validation (`gside validate` in the isolated `taxonomy` environment); omitted inherits config (default off) |
 | `resource_profile` | no | `auto` (default), `low`, `balanced` or `max`; the engine caps threads/cores by live CPU load and free RAM |
 | `panel_databases` | no | virulence/AMR/plasmid screening databases; omitted = administrator defaults, empty list = disable all generic panels for this run |
 | `interpretation_text` | no | internal/engine-level only: optional text checked by the analysis-claims gate; not a CLI/plan field and not generated automatically |
@@ -65,6 +69,58 @@ genus-level `SAL` (Salmonella) and `SHI` (Shigella); species-level `SEN` (Salmon
 sonnei; `SBY` resolves the `SBO` collision with S. bongori), plus `ECO`, `VPA`, …. Current
 gside `Salmonella_enterica`/`Salmonella_bongori`/`Shigella_flexneri` labels resolve to
 `SEN`/`SBO`/`SFL`.
+
+### Species identification and assembly validation {#species-identification-and-assembly-validation}
+
+The `species_identify` rule calls `gside scan --mode ...` through the thin adapter
+`workflow/scripts/gside_species.py`. `species_mode` selects one canonical mode:
+`marker`, `ani`, `mash`, `sourmash`, `gtdbtk` or `all`; `all` arbitrates across available
+methods (including the GTDB-Tk tier). With `species_escalation: true` an unresolved verdict is
+retried up the ladder (`marker → ani → mash → sourmash → gtdbtk → all`) up to
+`species_mode_max`, recording every attempt in `attempts`; unprovisioned tiers fall through and
+all-fail keeps `Unknown` with diagnostics. Modes that involve `gtdbtk`/`all` require the
+GTDB→NCBI metadata table at `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or
+`BACMAP_GTDBTK_NCBI_METADATA`); the workflow passes `--gtdbtk-ncbi-metadata` and fails fast when
+it is missing instead of silently falling back to GTDB labels.
+
+`taxonomy_validation: true` adds the `taxonomy_validate` rule, which runs `gside validate`
+(CheckM2 completeness/contamination followed by GTDB-Tk classification) in the isolated
+`taxonomy` environment and writes `{sample}/taxonomy/validation.json`. The report summary embeds
+the validation object at `steps.taxonomy_validation` (final summary only; the prelim summary does
+not wait for it); a non-zero gside exit (missing database/tool or a failed tool) fails the rule
+and removes partial output. Prepare that environment with `pixi install -e taxonomy` and point
+`CHECKM2_DB`/`CHECKM2DB` and `GTDBTK_DATA_PATH`/`GTDBDB` at the databases (the workflow helper
+syncs each alias pair for gside). Do not merge `checkm2`/`gtdbtk` into the default environment:
+CheckM2's TensorFlow stack conflicts with SPAdes/setuptools.
+
+Per-task examples (Web drawer **鉴定与验证**, CLI/API/plan, or direct `run_analysis.py`):
+
+```bash
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode all
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-escalation --species-mode-max gtdbtk
+bacmap task submit --type analyze --samples SAM-TYP-001 --taxonomy-validation
+```
+
+Omitted options inherit the deployed workflow config (`config.yaml`, overridable in
+`config.local.yaml` or via `run_analysis.py`): `species_mode` (`marker`), `species_escalation`
+(`false`), `species_mode_max` (`all`), `species_db` (optional gside `LAYER:NAME` selector),
+`species_ncbi_metadata`, `species_threads` (4), `taxonomy_validation` (`false`), `taxonomy_threads`
+(4), and memory estimates `resources.checkm2_mb` (8192) / `resources.gtdbtk_mb` (65536).
+Preflight fails fast before Snakemake when a requested validation or gtdbtk-capable mode lacks its
+database, metadata file or tools, naming each missing resource.
+
+Threads and memory: `species_identify` uses `species_threads` capped by the deployment
+`threads` budget, and `taxonomy_validate` uses `taxonomy_threads` capped the same way; both pass
+`--threads` to gside. CheckM2 and GTDB-Tk run sequentially, so `taxonomy_validate` declares the
+larger of the two memory estimates (`max(checkm2_mb, gtdbtk_mb)` after host-budget clipping).
+`gside_species.py` allows 3600 s per gside scan tier; the validation wrapper allows 7200 s for the
+outer rule (gside 0.2.6 itself uses 600 s for CheckM2 and 3600 s for GTDB-Tk). The task engine
+recomputes the host-aware resource plan at task start from live CPU load and free RAM
+(`resource_profile`); changing threads/memory while a Snakemake job is already running is not
+supported (Snakemake resource declarations are scheduling estimates rather than cgroup limits, and
+`gside validate` exposes no runtime tuning channel) — resubmit the task or adjust the deployment
+config before starting it.
 
 ### Screening databases
 
@@ -194,7 +250,7 @@ Scope fields:
 
 | Field | Meaning |
 |---|---|
-| `pathogen` | species substring filter (e.g. `Salmonella`) |
+| `pathogen` | species filter (substring; case and underscore/space insensitive, v1.10.101 — `Vibrio parahaemolyticus` matches a `Vibrio_parahaemolyticus` verdict, and a legacy genus-only `Salmonella` verdict is matched by `Salmonella enterica`) |
 | `strains` | explicit dataset or isolate IDs |
 | `representative_dataset` | `{"<isolate>": "<dataset>"}` to override the default newest run |
 
@@ -207,11 +263,27 @@ Selection details:
 - A typo in `representative_dataset` is reported as `representative_dataset_missing` /
   `representative_isolate_missing`, not silently ignored.
 
+All three scope fields are part of the typed `CurateScope` model (v1.10.101 — `representative_dataset`
+was implemented by `build_candidate` but missing from the model, so CLI and plan submissions used to
+reject it with `extra_forbidden`).
+
 Plan example:
 
 ```json
 {"tasks": [{"task_type": "curate", "scope": {"pathogen": "Vibrio parahaemolyticus"}}]}
 ```
+
+### Previewing before submission (Web, v1.10.101)
+
+A `curate` candidate is a pure read over `results/` + metadata, so the Web console previews it before any
+task exists: `POST /api/v1/curate/preview` runs `build_candidate` + the release gate and returns the same
+view the approval page later shows (`GET /api/v1/tasks/{id}/baseline-candidate`). In the submission
+drawer this is the **scope → preview → submit** flow: pick a pathogen from the combobox, preview the
+funnel (scanned / included / excluded / superseded), fix missing metadata inline for `metadata_ok`
+rows (a `record` task via the existing wetlab endpoint, merged), switch representative runs inline,
+and submit only when at least one strain can be included (`empty_candidate` is blocked). See
+[Interfaces → Submitting a task](interfaces.md#submitting-a-task). `bacmap task show <task_id>`
+now carries the release-gate JSON in the task message for an awaiting-approval `curate` task.
 
 ## 5. `mine`
 

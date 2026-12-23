@@ -19,7 +19,11 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from bacmap.agent.llm.gateway import LlmGateway, LlmUnavailableError
+from bacmap.agent.llm.gateway import (
+    LlmGateway,
+    LlmUnavailableError,
+    classify_text_data_class,
+)
 from bacmap.tasks.gates import GateResult, GateVerdict, evaluate_analysis_claims
 from bacmap.tools.spec import DataClass
 
@@ -244,6 +248,7 @@ def generate_interpretation_result(
     shown or exported by accident.
     """
     prompt = _build_prompt(summary, sample_id, baseline_context)
+    effective_class = max(DataClass.D2, classify_text_data_class(prompt))
     from bacmap.agent import roledef
 
     analyst = roledef.load_role_def("analyst")
@@ -253,7 +258,7 @@ def generate_interpretation_result(
             purpose="interpretation",
             prompt=prompt,
             output_type=InterpretationOutput,
-            data_class=DataClass.D2,
+            data_class=effective_class,
             role="analyst",
         )
     except LlmUnavailableError:
@@ -263,7 +268,7 @@ def generate_interpretation_result(
     else:
         candidate = InterpretationOutput.model_validate(result)
     gate = evaluate_analysis_claims(candidate.interpretation_text, summary, sample_id)
-    provenance = _build_provenance(gateway)
+    provenance = _build_provenance(gateway, data_class=effective_class)
     enriched = candidate.model_copy(update={"gate": gate, "provenance": provenance})
     if gate.verdict is not GateVerdict.PASS:
         logger.warning(

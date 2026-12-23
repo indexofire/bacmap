@@ -7,6 +7,7 @@
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
+import { safeRemoveStorage, safeSetStorage } from '../lib/storage'
 
 const props = defineProps<{
   columns: Array<{ key: string; label: string }>
@@ -27,13 +28,13 @@ function toggle(key: string) {
   // 至少保留一列，避免把表清空
   if (!next.length) return
   emit('update:modelValue', next)
-  localStorage.setItem(props.storageKey, next.join(','))
+  safeSetStorage(props.storageKey, next.join(','))
 }
 
 function reset() {
   const all = props.columns.map((c) => c.key)
   emit('update:modelValue', all)
-  localStorage.removeItem(props.storageKey)
+  safeRemoveStorage(props.storageKey)
 }
 
 function onDocClick(event: MouseEvent) {

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import Icon from './Icon.vue'
 import StatusBadge from './StatusBadge.vue'
 import SpeciesName from './SpeciesName.vue'
 import { api } from '../api'
 import { displaySpecies, shortId, taskTypeLabel } from '../lib/format'
+import { safeGetStorage, safeSetStorage } from '../lib/storage'
 import type { TaskRow } from '../types'
 
 interface PaletteItem {
@@ -45,7 +46,7 @@ interface RecentEntry {
 
 function readRecent(): RecentEntry[] {
   try {
-    const raw = localStorage.getItem('bacmap-palette-recent')
+    const raw = safeGetStorage('bacmap-palette-recent')
     const list = raw ? (JSON.parse(raw) as RecentEntry[]) : []
     return Array.isArray(list) ? list.filter((item) => item && typeof item.to === 'string') : []
   } catch {
@@ -56,7 +57,7 @@ function readRecent(): RecentEntry[] {
 function recordRecent(item: PaletteItem) {
   const list = readRecent().filter((entry) => entry.to !== item.to)
   list.unshift({ label: item.label, sub: item.sub, to: item.to })
-  localStorage.setItem('bacmap-palette-recent', JSON.stringify(list.slice(0, 6)))
+  safeSetStorage('bacmap-palette-recent', JSON.stringify(list.slice(0, 6)))
 }
 
 const pageItems = computed<PaletteItem[]>(() => {
@@ -209,7 +210,15 @@ watch(query, () => {
 watch(
   () => props.open,
   async (open) => {
-    if (!open) return
+    if (!open) {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        debounceTimer = undefined
+      }
+      seq += 1
+      loading.value = false
+      return
+    }
     query.value = ''
     active.value = 0
     samples.value = []
@@ -225,6 +234,13 @@ watch(
     input.value?.focus()
   },
 )
+
+onBeforeUnmount(() => {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+})
 
 watch(active, async () => {
   await nextTick()

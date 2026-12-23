@@ -11,6 +11,7 @@ MCP（ADR-21）。事件流 SSE 支持 ``Last-Event-ID`` 续传；事件不是�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -77,6 +78,7 @@ from bacmap.interfaces.web.auth import (
     require_csrf,
     revoke_principal_session,
 )
+from bacmap.interfaces.web.curate import build_curate_routes
 from bacmap.interfaces.web.imports import build_import_routes
 from bacmap.interfaces.web.payloads import (
     approval_payload,
@@ -172,6 +174,10 @@ class TaskSubmitBody(BaseModel):
     samples: list[str] | str = ""
     scope: dict[str, Any] | str | None = None
     panel_databases: list[str] | None = None
+    species_mode: str | None = None
+    species_escalation: bool | None = None
+    species_mode_max: str | None = None
+    taxonomy_validation: bool | None = None
 
 
 class SelectionUpdateBody(BaseModel):
@@ -504,6 +510,7 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     build_import_routes(router, engine)
     build_sample_sheet_routes(router, engine)
     build_wetlab_routes(router, engine)
+    build_curate_routes(router, engine)
     from bacmap.interfaces.web.chat import build_chat_routes
 
     build_chat_routes(router, engine)
@@ -1559,7 +1566,14 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
         _require_csrf(request)
         principal = require_permission(request, Permission.TASK_SUBMIT)
         tt, params = submit_task_payload(
-            body.task_type, body.samples, body.scope, body.panel_databases
+            body.task_type,
+            body.samples,
+            body.scope,
+            body.panel_databases,
+            species_mode=body.species_mode,
+            species_escalation=body.species_escalation,
+            species_mode_max=body.species_mode_max,
+            taxonomy_validation=body.taxonomy_validation,
         )
         if principal is not None:
             from bacmap.store.catalog import sample_owner
@@ -2066,10 +2080,10 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
 
     @router.post("/specimens/assign")
     def assign_specimen(request: Request, body: SpecimenAssignBody) -> dict[str, Any]:
-        """把菌株/测序数据关联到样本（可信界面写操作，需 CSRF）。"""
+        """把菌株/测序数据关联到样本（可信界面写操作，经 TaskType.RECORD 审计落库，需 CSRF）。"""
         _require_csrf(request)
         require_permission(request, Permission.SPECIMEN_WRITE)
-        from bacmap.workflow.samples_registry import assign_specimens
+        from bacmap.tasks.engine.dbos_engine import wait_record_task
 
         db = Path(engine.home) / "data" / "bacmap.sqlite"
         owner: str | None = None
@@ -2088,25 +2102,25 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 raise HTTPException(400, f"unknown account: {body.owner_user_id}")
             owner = account.username
 
-        results: list[dict[str, Any]] = []
-        if body.datasets:
-            results.append(
-                assign_specimens(
-                    engine.home,
-                    {dataset: body.specimen_id for dataset in body.datasets},
-                    by="dataset",
-                )
-            )
-        if body.isolates:
-            results.append(
-                assign_specimens(
-                    engine.home,
-                    {isolate: body.specimen_id for isolate in body.isolates},
-                    by="isolate",
-                )
-            )
-        if not results:
+        if not body.datasets and not body.isolates:
             raise HTTPException(400, "give at least one isolate or dataset")
+
+        record_params: dict[str, Any] = {
+            "kind": "specimen_assign",
+            "specimen_id": body.specimen_id,
+            "isolates": list(body.isolates),
+            "datasets": list(body.datasets),
+            "owner_user_id": owner or "",
+        }
+        actor_name = actor(request)
+        try:
+            tid = engine.submit(TaskType.RECORD, record_params, actor_name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        result = wait_record_task(engine, tid, record_params, actor_name)
+        if str(result.get("status") or "") == "FAILED":
+            raise HTTPException(400, str(result.get("message") or "specimen assign failed"))
+
         if owner is not None:
             from bacmap.store.specimens import SpecimenService
             from bacmap.store.strain_index import StrainGenotypeIndex
@@ -2120,8 +2134,9 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                     index.set_owner(owner, specimen_id=body.specimen_id)
         return {
             "specimen_id": body.specimen_id,
-            "updated": sum(int(r["updated"]) for r in results),
-            "missing": sorted({m for r in results for m in r["missing"]}),
+            "updated": int(result.get("updated", 0)),
+            "missing": sorted(str(m) for m in (result.get("missing") or [])),
+            "task_id": str(tid),
         }
 
     @router.get("/search/identity")
@@ -2363,7 +2378,15 @@ def _research_artifact_routes(router: APIRouter, engine: DbosTaskEngine) -> None
     @router.get("/research/sessions/{session_id}/figure.svg")
     def research_figure(request: Request, session_id: str) -> FileResponse:
         require_permission(request, Permission.RESEARCH_READ)
-        return FileResponse(_artifact_response(session_id, "figure"), media_type="image/svg+xml")
+        return FileResponse(
+            _artifact_response(session_id, "figure"),
+            media_type="image/svg+xml",
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+                )
+            },
+        )
 
     @router.get("/research/sessions/{session_id}/report.md")
     def research_report(request: Request, session_id: str) -> PlainTextResponse:
@@ -2409,7 +2432,9 @@ def _research_worklist(engine: DbosTaskEngine, actor_name: str) -> dict[str, Any
     tasks_db = Path(engine.home) / "tasks.sqlite"
     if tasks_db.is_file():
         try:
-            with sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True) as conn:
+            with contextlib.closing(
+                sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True)
+            ) as conn:
                 conn.row_factory = sqlite3.Row
                 task_rows = [
                     dict(row)
