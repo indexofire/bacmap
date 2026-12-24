@@ -26,6 +26,7 @@ from uuid import uuid4
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.migrations import Migration, migrate
 
 _SCHEMA_SQL = """
@@ -127,15 +128,25 @@ def _connect_rw(
     *,
     isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED",
 ) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=isolation_level)
-    conn.execute("PRAGMA busy_timeout = 30000")
-    return conn
+    return connect_sqlite(
+        db_path,
+        timeout=30.0,
+        wal=True,
+        foreign_keys=True,
+        isolation_level=isolation_level,
+        row_factory=False,
+    )
 
 
 def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
-    conn.execute("PRAGMA busy_timeout = 30000")
-    return conn
+    return connect_sqlite(
+        db_path,
+        timeout=30.0,
+        wal=False,
+        foreign_keys=False,
+        row_factory=False,
+        read_only=True,
+    )
 
 
 def file_sha256(path: Path, chunk: int = 1 << 20) -> str:

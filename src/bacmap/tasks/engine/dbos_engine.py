@@ -2596,6 +2596,58 @@ def _delete_lab_record(home: Path, record: Any) -> dict[str, Any]:
     }
 
 
+def _delete_isolate_record(home: Path, record: Any) -> dict[str, Any]:
+    from bacmap.workflow.samples_registry import delete_isolate
+
+    try:
+        result = delete_isolate(home, record.isolate_id)
+    except ValueError as exc:
+        return {
+            "status": "FAILED",
+            "kind": record.kind,
+            "isolate_id": record.isolate_id,
+            "error_code": "conflict",
+            "message": str(exc),
+        }
+    return {
+        "status": "SUCCEEDED",
+        "kind": record.kind,
+        **result,
+        "message": (
+            f"deleted isolate {record.isolate_id}"
+            if result.get("deleted")
+            else f"no such isolate: {record.isolate_id}"
+        ),
+    }
+
+
+def _delete_specimen_record(home: Path, record: Any) -> dict[str, Any]:
+    from bacmap.workflow.samples_registry import delete_specimen
+
+    affected_before = _resolve_affected_strains(home, specimens={record.specimen_id})
+    try:
+        result = delete_specimen(home, record.specimen_id, force=bool(record.force))
+    except ValueError as exc:
+        return {
+            "status": "FAILED",
+            "kind": record.kind,
+            "specimen_id": record.specimen_id,
+            "error_code": "conflict",
+            "message": str(exc),
+        }
+    return {
+        "status": "SUCCEEDED",
+        "kind": record.kind,
+        **result,
+        "affected_strain_ids": affected_before if result.get("deleted") else [],
+        "message": (
+            f"deleted specimen {record.specimen_id}"
+            if result.get("deleted")
+            else f"no such specimen: {record.specimen_id}"
+        ),
+    }
+
+
 def _resolve_affected_strains(
     home: Path,
     *,
@@ -2650,6 +2702,7 @@ def _record_affected_strain_ids(
     from bacmap.tasks.records import (
         BatchRecord,
         IsolateCreate,
+        IsolateDelete,
         LabResultRecord,
         LibraryMetadataDelete,
         LibraryMetadataRecord,
@@ -2657,6 +2710,7 @@ def _record_affected_strain_ids(
         MetadataRecord,
         SpecimenAssign,
         SpecimenCreate,
+        SpecimenDelete,
         SpecimenMetadataDelete,
         SpecimenMetadataRecord,
     )
@@ -2669,7 +2723,9 @@ def _record_affected_strain_ids(
     for item in entries:
         if isinstance(item, (MetadataRecord, MetadataDelete)):
             direct.add(item.strain_id)
-        elif isinstance(item, (SpecimenMetadataRecord, SpecimenMetadataDelete, SpecimenCreate)):
+        elif isinstance(
+            item, (SpecimenMetadataRecord, SpecimenMetadataDelete, SpecimenCreate, SpecimenDelete)
+        ):
             specimens.add(item.specimen_id)
         elif isinstance(item, (LibraryMetadataRecord, LibraryMetadataDelete)):
             libraries.add(item.library_id)
@@ -2679,6 +2735,8 @@ def _record_affected_strain_ids(
             isolates.add(item.isolate_id)
             if item.specimen_id:
                 specimens.add(item.specimen_id)
+        elif isinstance(item, IsolateDelete):
+            isolates.add(item.isolate_id)
         elif isinstance(item, SpecimenAssign):
             direct.update(item.isolates)
             libraries.update(item.datasets)
@@ -3130,6 +3188,7 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 â€” åˆ
     from bacmap.tasks.records import (
         BatchRecord,
         IsolateCreate,
+        IsolateDelete,
         KnowledgeApprove,
         KnowledgeImport,
         LabResultDelete,
@@ -3141,6 +3200,7 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 â€” åˆ
         MetadataRecord,
         SpecimenAssign,
         SpecimenCreate,
+        SpecimenDelete,
         SpecimenMetadataDelete,
         SpecimenMetadataRecord,
         parse_record,
@@ -3188,6 +3248,12 @@ def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 â€” åˆ
 
     if isinstance(record, IsolateCreate):
         return _create_isolate(home, record)
+
+    if isinstance(record, IsolateDelete):
+        return _delete_isolate_record(home, record)
+
+    if isinstance(record, SpecimenDelete):
+        return _delete_specimen_record(home, record)
 
     if isinstance(record, BatchRecord):
         return _write_batch_records(

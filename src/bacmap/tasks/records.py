@@ -33,6 +33,8 @@ class RecordKind(StrEnum):
     LIBRARY_METADATA_DELETE = "library_metadata_delete"
     SPECIMEN_CREATE = "specimen_create"
     ISOLATE_CREATE = "isolate_create"
+    SPECIMEN_DELETE = "specimen_delete"
+    ISOLATE_DELETE = "isolate_delete"
     BATCH = "batch"
     KNOWLEDGE_IMPORT = "knowledge_import"
     KNOWLEDGE_APPROVE = "knowledge_approve"
@@ -168,6 +170,25 @@ class IsolateCreate(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
+class IsolateDelete(BaseModel):
+    """安全删除空菌株（无测序数据/元数据/化验/GOM/运行记录；经任务层审计写入）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["isolate_delete"] = "isolate_delete"
+    isolate_id: str = Field(min_length=1, max_length=128)
+
+
+class SpecimenDelete(BaseModel):
+    """删除样本（默认仅空样本，force=true 先解除菌株关联再删除；经任务层审计写入）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["specimen_delete"] = "specimen_delete"
+    specimen_id: str = Field(min_length=1, max_length=128)
+    force: bool = False
+
+
 class SpecimenMetadataRecord(BaseModel):
     """样本级湿实验信息（患者/采样/来源）；与 specimen 挂钩。"""
 
@@ -259,6 +280,8 @@ RecordTask = Annotated[
     | LibraryMetadataDelete
     | SpecimenCreate
     | IsolateCreate
+    | SpecimenDelete
+    | IsolateDelete
     | BatchRecord
     | KnowledgeImport
     | KnowledgeApprove
@@ -277,6 +300,8 @@ RecordModel = (
     | LibraryMetadataDelete
     | SpecimenCreate
     | IsolateCreate
+    | SpecimenDelete
+    | IsolateDelete
     | BatchRecord
     | KnowledgeImport
     | KnowledgeApprove

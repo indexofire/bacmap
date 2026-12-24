@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timezone
 from pathlib import Path
@@ -14,7 +13,9 @@ from bacmap.core.analysis.database_panels import (
     PLASMID_PANEL_DATABASES,
     VIRULENCE_PANEL_DATABASES,
 )
+from bacmap.core.summary_schema import SummaryView
 from bacmap.core.utils import parse_mlst
+from bacmap.store._sqlite import connect_sqlite, sqlite_session
 from bacmap.store.schema import STRAIN_INDEX_DDL
 
 _AMRFINDER_LABEL = "amrfinderplus"
@@ -70,11 +71,14 @@ class StrainGenotypeIndex:
         # 索引与 GOM 同库（gom.sqlite）：先迁移后开连接——迁移走独立连接并
         # 推进 user_version/WAL，先开连接会持有迁移前的陈旧视图。
         ensure_gom_schema(db_path)
-        self._conn: sqlite3.Connection = sqlite3.connect(str(db_path), timeout=30.0)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn: sqlite3.Connection = connect_sqlite(
+            db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level="",
+            row_factory=True,
+        )
 
     def upsert(
         self,
@@ -451,11 +455,14 @@ class StrainGenotypeIndex:
         data_db = self._db_path.parent / "data" / "bacmap.sqlite"
         if not data_db.is_file():
             return None
-        with closing(
-            sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=30.0)
+        with sqlite_session(
+            data_db,
+            timeout=30.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=True,
+            read_only=True,
         ) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 30000")
             specimen_owner = ""
             isolate_owner = ""
             if specimen_id:
@@ -495,11 +502,14 @@ class StrainGenotypeIndex:
         specimen_rows: dict[str, str] = {}
         # isolate_id -> (specimen_id, owner_user_id)
         isolate_rows: dict[str, tuple[str, str]] = {}
-        with closing(
-            sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=30.0)
+        with sqlite_session(
+            data_db,
+            timeout=30.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=True,
+            read_only=True,
         ) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 30000")
             for chunk in _chunked(specimen_ids):
                 marks = ",".join("?" for _ in chunk)
                 for row in conn.execute(
@@ -1137,10 +1147,14 @@ class StrainGenotypeIndex:
         if not runs_db.is_file():
             return {}
         try:
-            with closing(
-                sqlite3.connect(f"file:{runs_db}?mode=ro", uri=True, timeout=30.0)
+            with sqlite_session(
+                runs_db,
+                timeout=30.0,
+                wal=False,
+                foreign_keys=False,
+                row_factory=False,
+                read_only=True,
             ) as conn:
-                conn.execute("PRAGMA busy_timeout = 30000")
                 rows = conn.execute(
                     "SELECT run_id, started_at FROM analysis_runs"
                 ).fetchall()
@@ -1190,16 +1204,14 @@ class StrainGenotypeIndex:
             steps = payload["steps"]
         if not isinstance(steps, dict):
             return {}
-        from bacmap.core.analysis.assembly_qc import summary_metrics
-
         try:
-            metrics = summary_metrics(steps)
+            view = SummaryView.from_payload({"steps": steps})
         except (TypeError, ValueError):
             return {}
         return {
-            "genome_size": metrics.get("genome_size"),
-            "contigs": metrics.get("contigs"),
-            "gc_pct": metrics.get("gc_pct"),
+            "genome_size": view.genome_size,
+            "contigs": view.contig_count,
+            "gc_pct": view.gc_percent,
         }
 
     def _resolve_rebuild_identity(
@@ -1249,11 +1261,14 @@ class StrainGenotypeIndex:
             )
         iso_owner = ""
         spec_owner = ""
-        with closing(
-            sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=30.0)
+        with sqlite_session(
+            data_db,
+            timeout=30.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=True,
+            read_only=True,
         ) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 30000")
             if isolate_id:
                 row = conn.execute(
                     "SELECT specimen_id, owner_user_id FROM isolates"

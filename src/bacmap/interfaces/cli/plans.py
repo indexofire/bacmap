@@ -35,32 +35,8 @@ def _service(args: argparse.Namespace) -> PlanService:
 
 
 def _resolve_plan_id(service: PlanService, raw: str) -> str:
-    """PLAN #12：完整 ID 或短前缀（plan list 显示 16 位）查库解析。"""
-    from bacmap.application.errors import NotFound
-
-    prefix = raw.strip().lower()
-    # plan_id 恒为 16 hex：非十六进制输入直接按不存在处理，避免 LIKE 通配符
-    # （% / _）把非法输入解析成前缀命中（与 TaskEngine.resolve_task_id 一致）。
-    if not prefix or any(c not in "0123456789abcdef" for c in prefix):
-        raise NotFound(f"no such plan: {raw}")
-    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    with service._conn() as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT plan_id FROM plans WHERE plan_id LIKE ? ESCAPE '\\'"
-            " ORDER BY plan_id",
-            (escaped + "%",),
-        ).fetchall()
-    if not rows:
-        raise NotFound(f"no such plan: {raw}")
-    if len(rows) > 1:
-        candidates = ", ".join(r["plan_id"][:12] for r in rows[:5])
-        raise SystemExit(
-            T(
-                f"Ambiguous plan prefix, lengthen it: {candidates}",
-                f"计划前缀多义，请加长：{candidates}",
-            )
-        )
-    return str(rows[0]["plan_id"])
+    """PLAN #12：完整 ID 或短前缀（plan list 显示 16 位）委托 PlanService 解析。"""
+    return service.resolve_plan_id(raw)
 
 
 def _run(fn: Callable[[], Any]) -> Any:

@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import Icon from './Icon.vue'
 import ChatPlanCard from './ChatPlanCard.vue'
 import ChatFigureCard from './ChatFigureCard.vue'
+import ChatUiActionCard from './ChatUiActionCard.vue'
+import ChatDataCard from './ChatDataCard.vue'
 import TaskProgressSteps from './TaskProgressSteps.vue'
 import { api } from '../api'
 import { renderSafeMarkdown } from '../lib/markdown'
@@ -13,14 +15,16 @@ import { useTaskEvents } from '../composables/useTaskEvents'
 import type {
   ChatAttachmentUpload,
   ChatCard,
+  ChatDataCard as DataCardT,
   ChatFigureCard as FigureCardT,
   ChatPlanCard as PlanCardT,
   ChatTaskRefCard,
+  ChatUiActionCard as UiActionCardT,
 } from '../types'
 import { shortId } from '../lib/format'
 
 const props = defineProps<{ mode: 'drawer' | 'page' }>()
-const emit = defineEmits<{ close: []; expand: []; dock: [] }>()
+const emit = defineEmits<{ close: [] }>()
 
 const chat = useChat()
 const taskEvents = useTaskEvents()
@@ -102,11 +106,58 @@ const activeBackend = computed(
   () => backends.value.find((b) => b.id === chat.selectedBackendId.value) ?? null,
 )
 const supportsAttachments = computed(() => activeBackend.value?.supports_attachments !== false)
+const contextRedacted = computed(() => chat.runtimeMeta.value?.context_redacted === true)
 const contextRedactedByCeiling = computed(() => {
   const ceiling = chat.runtimeMeta.value?.data_class_ceiling?.toUpperCase()
   return ceiling === 'D0' || ceiling === 'D1'
 })
-const pageContext = computed(() => chat.pageContextFromRoute(route))
+const pageContext = computed(() => chat.effectivePageContext(route))
+
+const contextLabel = computed(() => {
+  const ctx = pageContext.value
+  if (!ctx) return ''
+  const head = ctx.title || ctx.entity_type
+  return ctx.entity_id ? `${head} · ${ctx.entity_id}` : head
+})
+
+const contextTooltip = computed(() => {
+  const ctx = pageContext.value
+  if (!ctx) return ''
+  const lines: string[] = []
+  if (contextRedacted.value) {
+    lines.push('上下文已按策略脱敏（端点数据分级限制）')
+  } else if (contextRedactedByCeiling.value) {
+    lines.push(
+      `当前端点数据上限为 ${chat.runtimeMeta.value?.data_class_ceiling}，敏感页面上下文将被自动脱敏`,
+    )
+  } else {
+    lines.push(chat.includePageContext.value ? '点击不再附带页面上下文' : '点击附带页面上下文')
+  }
+  lines.push(`页面：${ctx.title || ctx.entity_type}（${ctx.route}）`)
+  if (ctx.data_class) lines.push(`数据级别：${ctx.data_class}`)
+  if (ctx.filters && Object.keys(ctx.filters).length) {
+    const pairs = Object.entries(ctx.filters)
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `${k}=${String(v)}`)
+    if (pairs.length) lines.push(`筛选：${pairs.join('，')}`)
+  }
+  if (ctx.selected_ids?.length) {
+    lines.push(`焦点对象：${ctx.selected_ids.slice(0, 6).join(', ')}${ctx.selected_ids.length > 6 ? '…' : ''}`)
+  }
+  if (ctx.summary && Object.keys(ctx.summary).length) {
+    const pairs = Object.entries(ctx.summary)
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .slice(0, 6)
+      .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(',') : String(v)}`)
+    if (pairs.length) lines.push(`摘要：${pairs.join(' · ')}`)
+  }
+  return lines.join('\n')
+})
+
+const livePhaseLabel = computed(() => {
+  if (!chat.streaming.value) return ''
+  return chat.activeStep.value || chat.runtimeMeta.value?.phase || ''
+})
 
 const starters = [
   '查看最近的分析任务状态',
@@ -114,20 +165,32 @@ const starters = [
   '帮我规划一次基因组分析',
 ]
 
-function isPlanCard(card: { kind: string }): card is PlanCardT {
+function isPlanCard(card: ChatCard): card is PlanCardT {
   return card.kind === 'bacmap.plan_card'
 }
-function isTaskRef(card: { kind: string }): card is ChatTaskRefCard {
+function isTaskRef(card: ChatCard): card is ChatTaskRefCard {
   return card.kind === 'bacmap.task_ref'
 }
-function isFigureRef(card: { kind: string }): card is FigureCardT {
+function isFigureRef(card: ChatCard): card is FigureCardT {
   return card.kind === 'bacmap.figure_ref'
+}
+function isUiActionCard(card: ChatCard): card is UiActionCardT {
+  return ('type' in card && card.type === 'bacmap.ui_action') || card.kind === 'bacmap.ui_action'
+}
+function isDataCard(card: ChatCard): card is DataCardT {
+  return 'type' in card && card.type === 'bacmap.data_card'
 }
 function cardKey(card: ChatCard, index: number): string {
   if (isPlanCard(card)) return `plan:${card.plan_id}:${card.version}`
   if (isTaskRef(card)) return `task:${card.task_id}`
   if (isFigureRef(card)) return `fig:${card.run_id ?? ''}:${card.figure_id}`
-  return `${card.kind}:${index}`
+  if (isUiActionCard(card)) {
+    return `ui:${card.action}:${card.route ?? ''}:${card.entity_type ?? ''}:${card.entity_id ?? ''}:${card.task_type ?? ''}:${card.label}:${index}`
+  }
+  if (isDataCard(card)) {
+    return `data:${card.kind}:${card.title}:${card.rows?.length ?? card.items?.length ?? 0}:${index}`
+  }
+  return `${card.type ?? card.kind ?? 'card'}:${index}`
 }
 
 const mdCache = new Map<string, string>()
@@ -301,11 +364,9 @@ function onEnter(event: KeyboardEvent) {
 
 function switchMode() {
   if (props.mode === 'drawer') {
-    emit('expand')
     chat.setDrawer(false)
     void router.push('/chat')
   } else {
-    emit('dock')
     chat.setDrawer(true)
     void router.push('/')
   }
@@ -566,7 +627,7 @@ function backendLabel(id: string): string {
           <div v-else-if="msg.streaming" class="ws__bubble ws__bubble--assistant muted">…</div>
 
           <template v-for="(card, ci) in msg.cards" :key="cardKey(card, ci)">
-            <ChatPlanCard v-if="isPlanCard(card)" :card="card" />
+            <ChatPlanCard v-if="isPlanCard(card)" :card="card" :page-context="pageContext" />
             <template v-else-if="isTaskRef(card)">
               <RouterLink class="ws__taskref mono" :to="`/tasks/${card.task_id}`">
                 <Icon name="tasks" :size="12" />
@@ -578,6 +639,8 @@ function backendLabel(id: string): string {
               <TaskProgressSteps :task-id="card.task_id" />
             </template>
             <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" :session-id="msg.session_id" />
+            <ChatUiActionCard v-else-if="isUiActionCard(card)" :card="card" />
+            <ChatDataCard v-else-if="isDataCard(card)" :card="card" />
           </template>
         </template>
       </div>
@@ -586,28 +649,28 @@ function backendLabel(id: string): string {
     </div>
 
     <div class="ws__composer">
-      <div v-if="chat.queueWaiting.value" class="ws__queue">
-        <span class="ws__queue-dot" /> 模型槽位排队中…
+      <div v-if="chat.queueWaiting.value || livePhaseLabel" class="ws__status-row">
+        <span v-if="chat.queueWaiting.value" class="ws__queue">
+          <span class="ws__queue-dot" /> 模型槽位排队中…
+        </span>
+        <span v-if="livePhaseLabel" class="ws__phase mono" title="当前执行阶段">
+          <span class="ws__phase-dot" /> {{ livePhaseLabel }}
+        </span>
       </div>
       <button
         v-if="pageContext"
         class="ws__ctx"
         :class="{
-          'ws__ctx--on': chat.includePageContext.value && !contextRedactedByCeiling,
-          'ws__ctx--dim': contextRedactedByCeiling,
+          'ws__ctx--on': chat.includePageContext.value && !contextRedacted && !contextRedactedByCeiling,
+          'ws__ctx--dim': contextRedacted || contextRedactedByCeiling,
         }"
         type="button"
-        :title="
-          contextRedactedByCeiling
-            ? `当前云端端点数据上限为 ${chat.runtimeMeta.value?.data_class_ceiling}，D2 页面上下文将被自动脱敏`
-            : chat.includePageContext.value
-              ? '点击不再附带页面上下文'
-              : '点击附带页面上下文'
-        "
+        :title="contextTooltip"
         @click="chat.includePageContext.value = !chat.includePageContext.value"
       >
-        附带上下文: {{ pageContext.entity_type }} {{ pageContext.entity_id }}
+        附带上下文: {{ contextLabel }}
         <span v-if="!chat.includePageContext.value" class="muted">(已停用)</span>
+        <span v-else-if="contextRedacted" class="muted">(上下文已按策略脱敏)</span>
         <span v-else-if="contextRedactedByCeiling" class="muted">
           ({{ chat.runtimeMeta.value?.data_class_ceiling }} 端点将脱敏)
         </span>
@@ -1013,6 +1076,12 @@ function backendLabel(id: string): string {
   flex-direction: column;
   gap: var(--sp-2);
 }
+.ws__status-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
 .ws__queue {
   display: inline-flex;
   align-items: center;
@@ -1025,6 +1094,24 @@ function backendLabel(id: string): string {
   height: 8px;
   border-radius: 50%;
   background: var(--st-await-dot);
+  animation: ws-pulse 1.2s infinite;
+}
+.ws__phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-faint);
+  color: var(--st-running-text);
+  font-size: var(--fs-2xs);
+}
+.ws__phase-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--st-running-dot);
   animation: ws-pulse 1.2s infinite;
 }
 @keyframes ws-pulse {

@@ -369,13 +369,14 @@ pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
 # writes validation/validation.json (CheckM2 completeness/contamination + GTDB-Tk classification)
 ```
 
-GTDB-Tk species calls can include NCBI names. Place the GTDB metadata table at
+GTDB-Tk species calls use GTDB nomenclature. Place the GTDB metadata table at
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or override
 `BACMAP_GTDBTK_NCBI_METADATA`); whenever `species_mode` or its escalation
-ladder invokes `gtdbtk`/`all`, the workflow requires this file, passes
-`--gtdbtk-ncbi-metadata` automatically, and records `ncbi_species` as the
-species call. Without the file those modes fail fast instead of silently
-falling back to GTDB labels.
+ladder invokes `gtdbtk`/`all`, the workflow requires this file and passes
+`--gtdbtk-ncbi-metadata` automatically. The NCBI translation is recorded in
+the auxiliary `ncbi_species` field while the primary `species` call follows
+gside's GTDB naming (sourmash and GTDB-Tk are GTDB-nomenclature layers).
+Without the file those modes fail fast.
 
 Register external tool databases in `$BACMAP_HOME/refs/manifest.json` so every run record can name
 the exact versions used:

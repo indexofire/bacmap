@@ -1,6 +1,238 @@
 import { ApiError, csrfToken, handleUnauthorized, parseApiError, readResponseBody } from '../api'
 import { appUrl } from './format'
-import type { AgUiEvent, ChatPageContext } from '../types'
+import type { AgUiEvent, ChatPageContext, JsonPatchOp } from '../types'
+
+const FORBIDDEN_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function decodePointerSegment(raw: string): string {
+  return raw.replace(/~1/g, '/').replace(/~0/g, '~')
+}
+
+function parsePointer(path: string): string[] {
+  if (path === '') return []
+  if (!path.startsWith('/')) {
+    throw new Error(`Invalid JSON Pointer: ${path}`)
+  }
+  const segments = path.slice(1).split('/').map(decodePointerSegment)
+  for (const seg of segments) {
+    if (FORBIDDEN_PATCH_KEYS.has(seg)) {
+      throw new Error(`Forbidden JSON Patch path segment: ${seg}`)
+    }
+  }
+  return segments
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseArrayIndex(segment: string): number | null {
+  if (!/^(?:0|[1-9]\d*)$/.test(segment)) return null
+  const idx = Number(segment)
+  return Number.isSafeInteger(idx) ? idx : null
+}
+
+/**
+ * 纯函数实现 RFC 6902 JSON Patch（支持 add / replace / remove）：
+ * - 对修改路径做浅拷贝，绝不原地修改输入 target；
+ * - 严格拒绝 `__proto__` / `constructor` / `prototype` 路径段（防原型链污染）。
+ */
+export function applyJsonPatch<T extends Record<string, unknown>>(
+  target: T,
+  ops: JsonPatchOp[],
+): T {
+  let root: Record<string, unknown> = { ...target }
+  for (const op of ops) {
+    if (!op || typeof op.path !== 'string') continue
+    const segments = parsePointer(op.path)
+    if (op.op !== 'add' && op.op !== 'replace' && op.op !== 'remove') continue
+
+    if (segments.length === 0) {
+      if ((op.op === 'add' || op.op === 'replace') && isPlainRecord(op.value)) {
+        const next: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(op.value)) {
+          if (FORBIDDEN_PATCH_KEYS.has(k)) {
+            throw new Error(`Forbidden JSON Patch key: ${k}`)
+          }
+          next[k] = v
+        }
+        root = next
+      } else if (op.op === 'remove') {
+        root = {}
+      }
+      continue
+    }
+
+    const nextRoot: Record<string, unknown> = { ...root }
+    let parent: Record<string, unknown> | unknown[] = nextRoot
+    let validParent = true
+
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const seg = segments[i]
+      if (Array.isArray(parent)) {
+        const idx = parseArrayIndex(seg)
+        if (idx === null || idx >= parent.length) {
+          validParent = false
+          break
+        }
+        const child: unknown = parent[idx]
+        if (Array.isArray(child)) {
+          const cloned: unknown[] = [...child]
+          parent[idx] = cloned
+          parent = cloned
+        } else if (isPlainRecord(child)) {
+          const cloned: Record<string, unknown> = { ...child }
+          parent[idx] = cloned
+          parent = cloned
+        } else {
+          validParent = false
+          break
+        }
+      } else {
+        if (!Object.prototype.hasOwnProperty.call(parent, seg)) {
+          validParent = false
+          break
+        }
+        const child: unknown = parent[seg]
+        if (Array.isArray(child)) {
+          const cloned: unknown[] = [...child]
+          parent[seg] = cloned
+          parent = cloned
+        } else if (isPlainRecord(child)) {
+          const cloned: Record<string, unknown> = { ...child }
+          parent[seg] = cloned
+          parent = cloned
+        } else {
+          validParent = false
+          break
+        }
+      }
+    }
+
+    if (!validParent) continue
+
+    const last = segments[segments.length - 1]
+    if (Array.isArray(parent)) {
+      if (op.op === 'add') {
+        if (last === '-') {
+          parent.push(op.value)
+        } else {
+          const idx = parseArrayIndex(last)
+          if (idx !== null && idx <= parent.length) {
+            parent.splice(idx, 0, op.value)
+          }
+        }
+      } else if (op.op === 'replace') {
+        const idx = parseArrayIndex(last)
+        if (idx !== null && idx < parent.length) {
+          parent[idx] = op.value
+        }
+      } else if (op.op === 'remove') {
+        const idx = parseArrayIndex(last)
+        if (idx !== null && idx < parent.length) {
+          parent.splice(idx, 1)
+        }
+      }
+    } else {
+      if (op.op === 'add' || op.op === 'replace') {
+        parent[last] = op.value
+      } else if (op.op === 'remove') {
+        if (Object.prototype.hasOwnProperty.call(parent, last)) {
+          delete parent[last]
+        }
+      }
+    }
+
+    root = nextRoot
+  }
+  return root as T
+}
+
+/** 校验站内路由：必须以单个 `/` 开头，拒绝协议相对路径 `//`、反斜杠、控制字符与外链 scheme。 */
+export function isSafeInternalRoute(route: string): boolean {
+  if (!route || !route.startsWith('/')) return false
+  if (route.startsWith('//') || route.startsWith('/\\')) return false
+  if (/[\u0000-\u001f]/.test(route)) return false
+  const pathPart = route.split(/[?#]/, 1)[0] ?? ''
+  if (pathPart.includes('://') || pathPart.includes('\\')) return false
+  return true
+}
+
+/** 将实体类型 + 实体 ID 映射为安全的站内路由；未知实体或空 ID 返回 null。 */
+export function entityRoutePath(entityType: string, entityId: string): string | null {
+  const kind = entityType.trim().toLowerCase()
+  const id = entityId.trim()
+  if (!kind) return null
+  if (kind === 'research_reference' || kind === 'reference') {
+    return '/research/references'
+  }
+  if (!id) return null
+  const enc = encodeURIComponent(id)
+  switch (kind) {
+    case 'sample':
+      return `/samples/${enc}`
+    case 'specimen':
+      return `/specimens/${enc}`
+    case 'isolate':
+      return `/isolates/${enc}`
+    case 'run':
+      return `/runs/${enc}`
+    case 'task':
+      return `/tasks/${enc}`
+    case 'plan':
+      return `/plans/${enc}`
+    case 'gom':
+      return `/gom/${enc}`
+    case 'baseline': {
+      const ver = id.replace(/^v/i, '')
+      return /^\d+$/.test(ver) ? `/baselines?version=${ver}` : '/baselines'
+    }
+    case 'study':
+    case 'research_study':
+      return `/research/studies/${enc}`
+    case 'session':
+    case 'research_session':
+      return `/research/sessions/${enc}`
+    case 'hotspot':
+    case 'research_hotspot':
+      return `/research/hotspots/${enc}`
+    case 'claim':
+    case 'research_claim':
+      return `/research/claims/${enc}`
+    case 'dag':
+      return `/research/dag/${enc}`
+    default:
+      return null
+  }
+}
+
+/** RFC 4180 CSV 单元格格式化，并对公式注入前缀（= / + / - / @ / TAB / CR）做单引号中和。 */
+export function formatCsvCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) return ''
+  let text = String(value)
+  if (/^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}
+
+/** 将表格列与行序列化为 RFC 4180 CSV 文本（CRLF 行尾）。 */
+export function serializeCsv(
+  columns: string[],
+  rows: Array<Array<string | number | boolean | null>>,
+): string {
+  const lines: string[] = []
+  if (columns.length) {
+    lines.push(columns.map(formatCsvCell).join(','))
+  }
+  for (const row of rows) {
+    lines.push(row.map(formatCsvCell).join(','))
+  }
+  return lines.join('\r\n')
+}
 
 /**
  * 解析单条 SSE 帧中的 `data:` 行并返回 AG-UI 事件对象。

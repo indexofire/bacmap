@@ -391,7 +391,7 @@ def request_authenticated(request: Request, cfg: WebAuthConfig) -> bool:
     header = request.headers.get("authorization", "")
     if header and cfg.bearer_ok(header):
         return True
-    if cfg.mode in ("cookie", "personal"):
+    if cfg.mode == "cookie":
         return cfg.cookie_ok(request.cookies.get(SESSION_COOKIE, ""))
     return False
 
@@ -583,7 +583,7 @@ class WebAuthMiddleware:
                 state["principal"] = principal
                 return True
             return False
-        if self._cfg.mode in ("cookie", "personal"):
+        if self._cfg.mode == "cookie":
             return self._cfg.cookie_ok(_cookies(scope).get(SESSION_COOKIE, ""))
         return False
 

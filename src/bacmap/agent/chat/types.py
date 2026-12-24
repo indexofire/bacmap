@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap.agent.chat.agui import AgUiEvent
 from bacmap.store.chat import ChatMessage
+
+_VALID_DATA_CLASSES = frozenset({"D0", "D1", "D2", "D3", "D4"})
 
 
 class ChatActor(BaseModel):
@@ -36,6 +38,31 @@ class PageContext(BaseModel):
     entity_type: str = ""
     entity_id: str = ""
     title: str = ""
+    filters: dict[str, Any] = Field(default_factory=dict)
+    selected_ids: list[str] = Field(default_factory=list)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    data_class: Literal["D0", "D1", "D2", "D3", "D4"] = "D2"
+
+    @field_validator("data_class", mode="before")
+    @classmethod
+    def _validate_data_class(cls, value: Any) -> str:
+        if value is None:
+            return "D2"
+        cleaned = str(value).strip().upper()
+        if not cleaned:
+            return "D2"
+        if cleaned not in _VALID_DATA_CLASSES:
+            raise ValueError(f"invalid data_class: {value!r}")
+        return cleaned
+
+    @field_validator("selected_ids", mode="before")
+    @classmethod
+    def _clean_selected_ids(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("selected_ids must be a list of strings")
+        return [str(item).strip()[:128] for item in value[:100] if str(item).strip()]
 
 
 class BackendInfo(BaseModel):
@@ -69,6 +96,9 @@ class ChatRunContext(BaseModel):
     page_context: PageContext | None = None
     attachments: list[ChatAttachment] = Field(default_factory=list)
     backend_id: str = "builtin"
+    client_context: list[dict[str, str]] = Field(default_factory=list)
+    client_state: dict[str, Any] = Field(default_factory=dict)
+    client_tools: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ChatBackend(Protocol):

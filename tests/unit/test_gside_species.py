@@ -257,16 +257,25 @@ class TestNcbiSpeciesExtraction:
         raw["verdict"]["basis"] = ["gtdbtk"]
         return raw
 
-    def test_gtdbtk_payload_uses_ncbi_species(self):
+    def test_gtdbtk_payload_keeps_gtdb_species(self):
         mod = _load()
         payload = mod._payload_from_raw(self._raw_with_ncbi(), "gtdbtk", [], False)
-        assert payload["species"] == "Clostridium_perfringens"
+        assert payload["species"] == "Sarcina_perfringens"
         assert payload["ncbi_species"] == "Clostridium_perfringens"
 
-    def test_all_mode_uses_ncbi_when_gtdbtk_wins(self):
+    def test_all_mode_uses_gtdb_when_gtdbtk_wins(self):
         mod = _load()
         payload = mod._payload_from_raw(self._raw_with_ncbi(), "all", [], True)
-        assert payload["species"] == "Clostridium_perfringens"
+        assert payload["species"] == "Sarcina_perfringens"
+        assert payload["ncbi_species"] == "Clostridium_perfringens"
+
+    def test_sourmash_payload_keeps_gtdb_species(self):
+        mod = _load()
+        raw = _raw("Sarcina_perfringens")
+        raw["verdict"]["basis"] = ["sourmash"]
+        payload = mod._payload_from_raw(raw, "sourmash", [], False)
+        assert payload["species"] == "Sarcina_perfringens"
+        assert payload["ncbi_species"] is None
 
     def test_without_ncbi_falls_back_to_gtdb_species(self):
         mod = _load()
@@ -396,6 +405,6 @@ class TestMainNcbiExtraction:
         assert mod.main() == 0
         payload = json.loads(out.read_text())
         assert seen["ncbi"] == "bac120_metadata.tsv.gz"
-        assert payload["species"] == "Clostridium_perfringens"
+        assert payload["species"] == "Sarcina_perfringens"
         assert payload["ncbi_species"] == "Clostridium_perfringens"
-        assert payload["attempts"][0]["species"] == "Clostridium_perfringens"
+        assert payload["attempts"][0]["species"] == "Sarcina_perfringens"

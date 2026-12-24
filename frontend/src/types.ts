@@ -949,6 +949,36 @@ export interface ChatPageContext {
   entity_type: string
   entity_id: string
   title: string
+  filters?: Record<string, unknown>
+  selected_ids?: string[]
+  summary?: Record<string, unknown>
+  data_class?: string
+}
+
+export interface JsonPatchOp {
+  op: 'add' | 'replace' | 'remove' | string
+  path: string
+  value?: unknown
+  from?: string
+}
+
+export interface ChatRuntimeMeta {
+  endpoint?: string
+  location?: string
+  data_class_ceiling?: string
+  context_redacted?: boolean
+  active_route?: string
+  phase?: string
+  queue_waiting?: boolean
+  [key: string]: unknown
+}
+
+export interface ChatInterrupt {
+  type: string
+  plan_id?: string
+  version?: number
+  plan_hash?: string
+  [key: string]: unknown
 }
 
 export interface ChatSession {
@@ -982,6 +1012,8 @@ export interface ChatPlanCard {
   task_ids: string[]
   created_by: string
   can_confirm?: boolean
+  interrupted?: boolean
+  interrupt?: ChatInterrupt
 }
 
 export interface ChatTaskRefCard {
@@ -1002,11 +1034,45 @@ export interface ChatFigureCard {
   panels?: Array<Record<string, unknown>>
 }
 
+export interface ChatUiActionCard {
+  type: 'bacmap.ui_action'
+  kind?: string
+  action: 'ui_navigate' | 'ui_open_entity' | 'ui_prefill_task_drawer'
+  label: string
+  route?: string
+  query?: Record<string, string>
+  entity_type?: string
+  entity_id?: string
+  task_type?: 'analyze' | 'curate'
+  scope?: Record<string, unknown>
+}
+
+export interface ChatDataCardEntityItem {
+  entity_type: string
+  entity_id: string
+  label?: string
+  badge?: string
+}
+
+export interface ChatDataCard {
+  type: 'bacmap.data_card'
+  kind: 'table' | 'entities' | 'curate_preview'
+  title: string
+  columns?: string[]
+  rows?: Array<Array<string | number | boolean | null>>
+  note?: string
+  items?: ChatDataCardEntityItem[]
+  scope?: Record<string, unknown>
+  candidate?: Record<string, unknown>
+}
+
 export type ChatCard =
   | ChatPlanCard
   | ChatTaskRefCard
   | ChatFigureCard
-  | ({ kind: string } & Record<string, unknown>)
+  | ChatUiActionCard
+  | ChatDataCard
+  | ({ kind?: string; type?: string } & Record<string, unknown>)
 
 export interface ChatAttachmentUpload {
   attachment_id: string
@@ -1026,12 +1092,23 @@ export interface ChatMessage {
   created_at: string
   streaming?: boolean
   thinkingActive?: boolean
+  interrupt?: ChatInterrupt
+}
+
+export interface RunFinishedEvent {
+  type: 'RUN_FINISHED'
+  threadId: string
+  runId: string
+  result?: unknown
+  outcome?: 'success' | 'interrupt'
+  interrupt?: ChatInterrupt
+  timestamp?: number
 }
 
 // AG-UI v0.1 wire events（camelCase 与后端 agui.py 一致）
 export type AgUiEvent =
   | { type: 'RUN_STARTED'; threadId: string; runId: string; timestamp?: number }
-  | { type: 'RUN_FINISHED'; threadId: string; runId: string; result?: unknown; timestamp?: number }
+  | RunFinishedEvent
   | { type: 'RUN_ERROR'; message: string; code?: string; timestamp?: number }
   | { type: 'THINKING_START'; title?: string; timestamp?: number }
   | { type: 'THINKING_TEXT_MESSAGE_START'; timestamp?: number }
@@ -1059,7 +1136,7 @@ export type AgUiEvent =
       timestamp?: number
     }
   | { type: 'STATE_SNAPSHOT'; snapshot: Record<string, unknown>; timestamp?: number }
-  | { type: 'STATE_DELTA'; delta: Array<Record<string, unknown>>; timestamp?: number }
+  | { type: 'STATE_DELTA'; delta: JsonPatchOp[]; timestamp?: number }
   | { type: 'STEP_STARTED'; stepName: string; timestamp?: number }
   | { type: 'STEP_FINISHED'; stepName: string; timestamp?: number }
   | {
@@ -1074,7 +1151,7 @@ export type AgUiEvent =
       type: 'ACTIVITY_DELTA'
       messageId: string
       activityType: string
-      patch: Array<Record<string, unknown>>
+      patch: JsonPatchOp[]
       timestamp?: number
     }
   | { type: 'MESSAGES_SNAPSHOT'; messages: Array<Record<string, unknown>>; timestamp?: number }

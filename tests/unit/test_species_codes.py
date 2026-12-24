@@ -32,7 +32,7 @@ EXPECTED = {
     "Clostridioides_difficile": "CDI",
     "Cronobacter_sakazakii": "CSA",
     "Legionella_pneumophila": "LPN",
-    "Mycoplasma_pneumoniae": "MPN",
+    "Mycoplasmoides_pneumoniae": "MPN",
     "Helicobacter_pylori": "HPY",
     "Bordetella_pertussis": "BPE",
     "Corynebacterium_diphtheriae": "CDP",
@@ -89,6 +89,10 @@ class TestRulesAndOverrides:
         assert species_code("Salmonella_enterica") == "SEN"
         assert species_code("Salmonella bongori") == "SBO"
         assert species_code("Salmonella_bongori") == "SBO"
+
+    def test_mycoplasmoides_marker_label_keeps_mpn_code(self):
+        assert species_code("Mycoplasmoides_pneumoniae") == "MPN"
+        assert species_code("Mycoplasma_pneumoniae") == "MPN"
 
     def test_shigella_genus_and_four_group_codes(self):
         assert species_code("Shigella") == "SHI"

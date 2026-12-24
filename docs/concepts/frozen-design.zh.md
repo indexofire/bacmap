@@ -1,4 +1,4 @@
-# BacMAP Standalone 框架设计（冻结版 v1.10.105）
+# BacMAP Standalone 框架设计（冻结版 v1.10.107）
 
 - **日期**：2026-10-09（v1.1–v1.4.7 同日修订，见第 10 节）
 - **状态**：冻结（Frozen）。第 8 节的验证项全部通过后，转为"已确认"
@@ -14,9 +14,9 @@
 | 问题 | 回答 |
 |---|---|
 | bacmap 是 Python 实现的 AI 智能体吗？ | 是，但智能体只是其中一层。核心是确定性分析内核（管线、GOM、校验、门）；智能体层（pydantic-ai + 本地模型或 LLM API，按数据分级路由）负责理解用户意图、解读结果、执行开放任务。去掉智能体层，确定性功能照常可用（C3） |
-| 需要 Hermes 等平台吗？ | **不需要。** bacmap 自带 Web 界面、CLI 与**任务内**智能体（解读/开放路径），直连本地模型服务（默认 Strata）或 LLM API（ADR-08），独立完成全部功能。（v1.5：日常对话交互推荐经外部 Harness——Hermes / Pi / DSH——的原生界面进行，见 ADR-21；确定性功能与可信确认面仍由 bacmap 自带的 CLI/Web 提供。）Hermes 是可选的外部客户端之一（ADR-15） |
+| 需要 Hermes 等平台吗？ | **不需要。** bacmap 自带 Web 界面、CLI 与**任务内**智能体（解读/开放路径），直连本地模型服务（默认 Strata）或 LLM API（ADR-08），独立完成全部功能。（v1.5：日常对话交互推荐经外部 Harness——Hermes / Pi / DSH——的原生界面进行，见 ADR-21；确定性功能与可信确认面仍由 bacmap 自带的 CLI/Web 提供。）（已于 v1.10.58–v1.10.59 修订：Web 控制台另提供可选的原生 AG-UI 对话 `[web.chat]`，默认 `off`，支持内置 `pydantic-ai` 与外部 ACP/Pi 适配器，与外部 Harness 并存。）Hermes 是可选的外部客户端之一（ADR-15） |
 | 多个专家角色是"多智能体"吗？ | 不是多个智能体自主对话。是**代码编排的多角色**：同一个模型，按任务步骤用不同的角色配置（说明书 + 工具白名单 + 权限）临时创建智能体实例，做完即结束，角色之间只通过 GOM 和任务工作区交换结果（ADR-10） |
-| 智能体层用什么实现？ | pydantic-ai 负责单个智能体内部的"调用模型—执行工具—校验输出"循环；多角色编排、任务状态机、门、请求队列由 bacmap 自己的代码实现（ADR-08、ADR-10）。v1.5 起 pydantic-ai 只承担**任务内**智能体（解读、开放路径）；面向用户的对话由外部 Harness 承担（ADR-21） |
+| 智能体层用什么实现？ | pydantic-ai 负责单个智能体内部的"调用模型—执行工具—校验输出"循环；多角色编排、任务状态机、门、请求队列由 bacmap 自己的代码实现（ADR-08、ADR-10）。v1.5 起 pydantic-ai 只承担**任务内**智能体（解读、开放路径）；面向用户的对话由外部 Harness 承担（ADR-21）（已于 v1.10.58 修订：显式开启 `[web.chat]` 时内置 `pydantic-ai` 后端亦可选承担 Web 原生 AG-UI 对话，计划确认与写门仍留在 bacmap 自有界面） |
 | 生信分析怎么做？ | 标准分析一律走 Snakemake 工作流（L1，唯一权威来源）；LLM 写的 Python/R 脚本只用于沙箱内的探索性挖掘（L2），其结果不能成为权威事实，可经人工改写验证后晋升为 L1（ADR-11） |
 | 本地流行特征库是什么？ | 不是分析用的参考数据库，而是**本地菌株的流行病学特征集合**：存于 GOM，汇总本地菌株的分型、耐药、cgMLST 谱与时间/地点/来源，用于新分离株的特征比对与地方流行特征挖掘（ADR-19） |
 | 通过 MCP 整合 AI 智能体工具吗？ | **方向相反：bacmap 是 MCP 服务端，不靠 MCP 组装自己。** 内置智能体在进程内直接调用工具注册表；MCP 是对外通道，让 Hermes、Claude、Codex、Cursor、Strata 聊天页等任何 MCP 客户端使用 bacmap 的工具。bacmap 也可以作为 MCP 客户端接入少量可选的外部能力（如 GBrain 知识库），但不依赖它们 |
@@ -76,6 +76,8 @@
         依赖方向只能自上而下；core / store / tools 不得导入 agent
 ```
 
+> 注（已于 v1.4.8 / v1.10.13 修订）：上图中 Hermes 插件适配器通道已于 v1.4.8 取消（仅保留 MCP 单通道）；Web 主控制台已于 v1.10.13 迁至 Vue 3 SPA（编译产物静态托管，运行时无 Node），Jinja2 仅保留用于研究工作台工具页与报告模板。
+
 两条路径（第二轮裁决，本轮确认）：
 
 | 路径 | 任务类型 | 驱动者 | LLM 的作用 |
@@ -126,7 +128,7 @@
 
 ### ADR-06 任务状态机 —— 冻结（接口与表）/ 可替换（执行库）
 - **决策**：
-  - 封闭任务类型：`analyze`、`curate`、`mine`、`write`、`record`（v1.7 新增）（第 4.3 节；v1.2 将 `build_db` 更名为 `curate`，含义改为本地流行特征库构建，见 ADR-19）；新增类型需修订本 ADR
+  - 封闭任务类型：`analyze`、`curate`、`mine`、`write`、`record`（v1.7 新增）（第 4.3 节；v1.2 将 `build_db` 更名为 `curate`，含义改为本地流行特征库构建，见 ADR-19；已于 v1.10.11 / v1.10.39 修订：先后增补 `research`（ADR-23）与 `reanalyze`，共七类任务）；新增类型需修订本 ADR
   - `TaskEngine` 接口的默认实现为 **DBOS Transact**（嵌入式、SQLite 系统库、MIT）
   - `tasks`、`approvals`、`analysis_runs`（ADR-18）、`baseline_releases`（ADR-19）四张表以及 GOM `events` 由 bacmap 自有，是对外可见的唯一状态；DBOS 系统库是内部实现细节，使用独立的 SQLite 文件
   - （v1.5.1）新增 `plans` 表（版本化分析计划，`tasks.sqlite` 迁移 2）；可计划任务（analyze/curate）的参数由类型化模型 `tasks/params.py` 定义；`TaskEngine.submit` 增加可选关键字参数 `task_id`，显式 ID 提交幂等
@@ -255,7 +257,7 @@ v1.2 起，"能力档位"与"部署位置"是两个独立维度：档位决定�
 - **理由**：GOM 已经过七个版本验证。GBrain 以独立进程经 MCP 接入，Bun 运行时只存在于选择部署 GBrain 的机器上，**不进入 bacmap 运行时**，因此与 ADR-01（运行时不引入 Node/Bun）不冲突；代价是启用该后端的机器需额外维护一个 Bun 服务，故仅为可选项。
 
 ### ADR-14 Web UI —— 可替换
-- **决策**：FastAPI + Jinja2 + htmx + SSE；从只读看板升级为主交互入口（任务提交、对话、审批、签名）；默认只绑定本机，局域网访问需开启鉴权。
+- **决策**：FastAPI + Jinja2 + htmx + SSE；从只读看板升级为主交互入口（任务提交、对话、审批、签名）；默认只绑定本机，局域网访问需开启鉴权。（已于 v1.10.13 修订：主控制台迁至 Vue 3 + Vite + TypeScript SPA，构建产物随仓提交并由 FastAPI 静态托管，运行时仍不引入 Node；Jinja2 仅保留研究工作台/报告页面。）
 - **理由**：一线用户不使用终端（第二轮）；不引入前端工程（ADR-01）。
 - **v1.5.2 补充**：新增版本化 JSON API `/api/v1`（任务、计划确认/拒绝、事件轮询与 SSE 续传、样本游标分页），与页面共用鉴权；它是可信界面，令牌不得交给外部 Harness（ADR-21）。
 - **v1.10.49 补充**：可选 `accounts` 模式（本地账号 + admin/analyst/user），服务端会话与权限点；普通用户只读自己提交/归属的数据。单令牌 `bearer`/`cookie` 仍是默认，MCP 令牌体系不变。
@@ -386,6 +388,7 @@ v1.2 起，"能力档位"与"部署位置"是两个独立维度：档位决定�
   - **数据红线由操作系统隔离兜底**：Harness 自带 Shell/文件工具，MCP Profile 只保护经 MCP 的数据。推荐部署：bacmap 以独立系统账户运行、`BACMAP_HOME` 仅该账户可读；Harness 以普通用户运行，仅经 Streamable HTTP（回环或 unix socket）+ Profile token 访问 bacmap（ADR-16）
   - **支持矩阵**：Hermes、Pi（≥0.99）、DSH（rc 阶段固定版本）为 v1.5 一等支持的 Harness，发布前均需真实联调（发现、只读、提交、状态、错误与退出）；Harness 的 Node/Python 运行时由用户自行安装，不进入 bacmap 运行时（与 ADR-13 对 GBrain/Bun 的处理一致，不违反 ADR-01）
   - **嵌入式 Runtime**（在 bacmap Web 内驱动外部 Harness）不在 v1.5 必交付范围；如需实现，优先 ACP（Agent Client Protocol，Hermes/DSH 原生支持），Pi RPC 为后备
+- **已于 v1.10.58–v1.10.59 修订（有限放宽）**：Web 控制台新增可选的原生 AG-UI 对话（`[web.chat]`，默认 `off`），支持内置 `pydantic-ai` 后端与外部 ACP/Pi 适配器（DSH/OpenCode/Hermes/Pi），按用户严格隔离会话，与外部 Harness MCP 通道并存；计划确认（`PlanService`）与写门仍严格留在 bacmap 自有 Web/CLI 界面。
 - **否决**：继续在 bacmap 内维护完整对话 TUI（与 Harness 能力重复）；把确认/审批交给 Harness（不可信）；把任务内智能体交给 Harness（无法受门约束）；为每个 Harness 写核心业务插件（违反 ToolSpec 单一事实来源）。
 - **反转成本**：中——内置会话助手在移除前保持可用；移除后如需恢复，可由 pydantic-ai 重新挂接同一 MCP/应用服务契约。
 
@@ -486,6 +489,7 @@ class TaskType(StrEnum):
     MINE = "mine"
     WRITE = "write"
     RECORD = "record"   # v1.7：元数据/化验/知识库记录（写操作仍只经任务层）
+    # 已于 v1.10.11 / v1.10.39 修订：另增 RESEARCH = "research"（ADR-23）与 REANALYZE = "reanalyze"（共七类）
 
 class TaskState(StrEnum):
     PENDING = "pending"
@@ -673,7 +677,7 @@ bacmap/
 │   │   ├── intent.py            # 意图 → 任务类型
 │   │   └── sandbox/             # Apptainer / Podman 后端（ADR-11）
 │   ├── interfaces/
-│   │   ├── web/                 # FastAPI + Jinja2 + htmx
+│   │   ├── web/                 # FastAPI + Jinja2 + htmx（已于 v1.10.13 修订：主控制台迁至 Vue 3 SPA 静态产物 + /api/v1）
 │   │   ├── cli/
 │   │   └── mcp/                 # MCPServer（ADR-12）
 ├── sandbox/                     # SIF 镜像定义文件
@@ -894,3 +898,5 @@ bacmap/
 | v1.10.103 | 2026-12-22 | **gside 旧版 CLI 清理与 bacmap 调用同步**：gside 移除隐藏的 `species`、`db status` 命令、`db setup -t/--tier` 以及 `panel`/`mash_refseq` 旧模式与层前缀；仅保留 `scan`、`db list|setup|add|check|index`、规范 `-m` 模式、规范 `-d LAYER:NAME` 与 `db setup -d`。bacmap 改用 `gside scan --mode ...` 登记 FASTA 物种；`gside_species.py` 原样传递规范模式（配置/命令行拒绝旧别名）；当模式或升级阶梯可调用 `gtdbtk`/`all` 时强制要求 `--gtdbtk-ncbi-metadata`（工作流解析期与适配器双重校验，缺 metadata 快速失败，不再回退 GTDB 标签）；Web 数据库安装改用 `gside db setup -d <layer> -f json`。当前文档同步；无数据库/API 迁移；测试基线 3556 → 3571（+15）；lint/typecheck/contracts/docs-build 全绿。 | 用户要求（移除 gside species 等旧版命令，并让 bacmap 调用方改用最新 CLI；gtdbtk 模式必须带 NCBI metadata） |
 | v1.10.104 | 2026-12-22 | **Snakemake 物种鉴定多模式与可选 CheckM2/GTDB-Tk 验证**：①`AnalyzeParams`/计划/CLI/Web API 新增 `species_mode`（`marker/ani/mash/sourmash/gtdbtk/all`）、`species_escalation`、`species_mode_max`、`taxonomy_validation`，省略继承部署 `config.yaml`；CLI `task submit` 增加对应开关，`run_analysis.py` 同步；Web `POST /api/v1/tasks` 仅 analyze 接受（其他任务 400），提交抽屉新增「鉴定与验证」原生下拉网格（首项部署默认，未改不发送），静态控制台重建。②`species_identify` 经 `gside_species.py` 原样转发规范模式、`--threads`（`species_threads`，受顶层 `threads`/主机预算裁剪）与超时（每档 3600 s）；模式或阶梯可达 `gtdbtk`/`all` 时仍强制 `--gtdbtk-ncbi-metadata`（`species.smk` + 适配器双校验，缺文件快速失败）。③恢复可选 `rules/taxonomy.smk` + `scripts/run_taxonomy_validation.py`（澄清 v1.4.10：不作算法、仅薄适配）：显式请求时在独立 `taxonomy` 环境调用 `gside validate`（CheckM2 完整度/污染 + GTDB-Tk 分类），写 `{sample}/taxonomy/validation.json` 并嵌入最终 `summary.steps.taxonomy_validation`（prelim 不含）；非零退出/缺库/缺工具使规则失败并删除半成品输出；helper 同步 `CHECKM2_DB`/`CHECKM2DB` 与 `GTDBTK_DATA_PATH`/`GTDBDB` 别名、优先 taxonomy 环境 `gside`；`taxonomy_env.py` 探测独立环境（`BACMAP_TAXONOMY_BIN` 可覆盖）。④config/校验新增 `species_threads`、`taxonomy_threads`、`taxonomy_validation`、`resources.checkm2_mb`（8192）、`resources.gtdbtk_mb`（65536）；验证规则内存取 `max(checkm2_mb, gtdbtk_mb)`（顺序执行且经主机预算裁剪）。预检检查验证/gtdbtk 模式所需 CheckM2/GTDB-Tk 数据库、metadata 与工具箱工具并逐项命名缺失。资源方案仍只在任务启动时按实时 CPU 负载/可用内存计算；运行中动态调线程/内存不支持（Snakemake 资源声明是调度估计、非 cgroup 限制，`gside validate` 无运行中调参接口），文档明确需重新提交或启动前改配置。迁移成本：无数据库迁移、无破坏性 API 变更；新增可选任务参数与工作流规则；测试基线 3576 → 3603（+27）；lint/typecheck/contracts/docs-build 与前端构建全绿。 | 用户要求（Snakemake 支持显式请求 CheckM2+GTDB-Tk 组装质量/分类验证，以及 ani/mash/sourmash/gtdbtk/all 物种鉴定模式而非仅 marker；关注多线程/内存管理与负载调整可行性） |
 | v1.10.105 | 2026-12-23 | **全仓代码质量与 AG-UI 专项审计 P0–P2 修复批次**：不改变既定冻结架构方向，集中关闭 5 路并行代码审计与 AG-UI 评估发现的全部 P0/P1/P2 安全、协议、并发与可靠性缺陷。①AG-UI 后端：`DELETE /chat/sessions/{id}` 先校验属主再查活跃与杀子进程；新增 `ChatActor.internal_role` 解除 Web `Role.ANALYST` 与内部 `analyst.role.yaml` 碰撞；补齐 `_PlanTooling`/`_TaskTooling`/工具返回发送前分级、CSV/TSV 附件抽样分级及跨后端外部历史过滤；事件循环内同步 SQLite/DBOS 下沉 `asyncio.to_thread`、`ChatOrchestrator` 按应用缓存使 `_builtin_availability()` 生效；ACP/Pi 提至 16 MiB `StreamReader`、消 Pi 双终态、修 ACP 过早结束工具与 HTTP+SSE 多行帧/就绪竞态、补有界队列/`stdin.drain`/池 TTL 与上限回收/删会话清工作目录/15 s SSE 心跳；`agui.py` 补齐 `Step*`/`Activity*`/`MessagesSnapshot` 与错误脱敏，`RunBody` 支持 `threadId`/`runId` camelCase 别名；`auto_interpret` 读真实 `task_type` 并复用 RBAC。②AG-UI 前端：修 INK 2.0 气泡对比度（`var(--on-accent)`）、`useChat` 单调 `runSeq` 同步竞态、`TOOL_CALL_END` 与 `TOOL_CALL_RESULT` 分离、思考自动折叠与多段文本分段、`agui.ts` 断流检测/异常隔离/keepalive；合并双 `EventSource` 为单例并收口登出清理；新增 `lib/storage.ts` 封装 `localStorage`；修 `ChatDrawer` `Escape` 劫持、`ChatFigureCard`/`ChatPlanCard` 缺陷、加固 `markdown.ts` 并清多视图计时器；重建静态控制台并新增 11 项 Node 原生单测（零新增 npm 依赖）。③Core/Store/Tools/Workflow：修 `bio_variant(consensus)` 崩溃与 `bio_blast`/`bio_variant(query)` 8 KB 截断、FASTA `"UNK"` 跳过升级、沙门氏菌血清型污染 `steps.dec`、ADR-04 模型缺字段、报告 HTML 未转义、v1.10.72 面板 schema 漂移、`core/` 逆向导入；统一 SQLite 超时/锁/原子写与 `closing()`、子进程超时/进程组清理、损坏摘要容错、`_find_orfs`/`_seq_kmer_count` 修正、SQL `IN` 分批与 TOML 告警。④Tasks/Research/Interfaces/Agent：XLSX `Role.USER` 路径与跨用户文件占用校验、MCP 科研路径隔离/DAG 属主校验/`_default_profile()` 双开关、`/specimens/assign` 经 `TaskType.RECORD`；修 DAG Checkpoint `PAUSED` 终态化、`analyze`/`mine` `@DBOS.step()` 确定性、`PlanService.confirm()` 并发防重提与 CAS、`dag_engine` 并行波次竞态；统一文本分级与 `LlmGateway.structured()` 发送前复核、`draft_file` 路径与 SHA-256 校验、内联 SVG `sandbox` CSP、`TASK_STATE` 携带 `task_type`、停机回收后台线程与有界 `TaskNotifier._last`。迁移成本：无数据库迁移、无破坏性 API 变更；测试基线 3603 → 3678（+75 后端 pytest + 11 前端 Node 单测）；lint/typecheck/contracts/docs-build 与前端构建全绿。 | 5 路并行代码质量审计与 AG-UI 专项评估 P0–P2 整改 + 实施验证 |
+| v1.10.106 | 2026-12-23 | **分类命名标准化（gside ↔ bacmap）**：gside marker `default` 按当前 NCBI 分类名审计并更新两个陈旧标签：`Mycoplasma_pneumoniae` → `Mycoplasmoides_pneumoniae`（taxid 2104）、`Haemophilus_parainfluenzae` → `Parahaemophilus_parainfluenzae`（taxid 729）；48 条 default 规则全部核对，`cpin` 保留识别网/上报标签不动。ANI 面板 78 个规范标签全部确认当前 NCBI 科学名；mash 确认来自 RefSeq/NCBI 快照。bacmap `pathogens.yaml` 的 MPN 增加 `Mycoplasmoides_pneumoniae` 为当前标签并保留 `Mycoplasma_pneumoniae` 迁移别名；`species_codes.GSIDE_MARKER_LABELS` 与测试同步。`gside_species.py` 顶层 `species` 始终采用 gside `verdict.species`（各层原生命名：sourmash/GTDB-Tk 为 GTDB 命名层）；GTDB-Tk 即使带 NCBI 翻译也保持 GTDB 物种名，`ncbi_species` 仅作辅助字段保留，`--gtdbtk-ncbi-metadata` 对 gtdbtk/all 仍为必填。迁移成本：无数据库迁移、无破坏性 API 变更（保留 `ncbi_species`，旧 MPN 标签仍接受）；基线 3678 → 3680（+2 回归测试）；lint/typecheck/contracts/docs-build 全绿。 | 用户要求（marker default 全部采用 NCBI 物种名，cpin 暂不处理；确认 ANI/mash 采用 NCBI 名称；sourmash 与 GTDB-Tk 采用 GTDB 命名）+ 实施验证 |
+| v1.10.107 | 2026-12-24 | **P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口**：在严守 ADR-02/ADR-07/ADR-16/ADR-21 红线前提下完成第三阶段 AG-UI 交互能力升级与 P3 结构治理。①AG-UI 能力升级：`PageContext`/`RunBody` 支持结构化 `filters`/`selected_ids`/`summary`/`data_class` 及标准 `context`/`state`/`tools`，云端 D1 细粒度脱敏并在 `STATE_SNAPSHOT` 上报 `context_redacted`，前端新增 `usePageContext.ts` 接入 5 大工作台视图；新增白名单只读/预填 UI 工具（`bacmap.ui_action`：`ui_navigate`/`ui_open_entity`/`ui_prefill_task_drawer`，前端 `ChatUiActionCard.vue`，严禁写库与确认）；内置后端发射 `STEP_*`、RFC 6902 `STATE_DELTA` 与 `RunFinishedEvent(outcome="interrupt")`，前端实现零依赖 `applyJsonPatch`（防原型污染）与计划卡「确认并继续对话」；新增 `EventType.CHAT_MESSAGE`（服务端严格按 `owner_user_id` 隔离，管理员亦不可见他人对话通知）驱动 `auto_interpret` 实时刷新与未读角标；新增 `bacmap.data_card`（交互表格+CSV 导出/实体芯片/只读 Curate 预览，`ChatDataCard.vue`）。②P3 治理：补齐最后 21 个未标注函数并全局开启 `mypy disallow_untyped_defs = true`；`import-linter` 由 6 条扩至 8 条（纳入 `bacmap.agent.chat` 与 `core`/`store`/`tools` 域内分层）；新增 `store/_sqlite.py` 与 `core/summary_schema.py`；从 `web/api.py` 拆出 `web/api_research.py`；新增 `PlanService.resolve_plan_id()` 消除 CLI `_conn()` 直连；清理 `auth.py`/`web/research.py`/孤立 `SpeciesView.vue`、`ChatView` 接线重命名会话、`SamplesView`/`PlansView` 统一复用 `useTableSort`；同步 `AGENTS.md` 与冻结文档正文修订注释。③ADR-07 收口：`tasks/records.py` 新增 `IsolateDelete`/`SpecimenDelete`，`POST /api/v1/isolates/{id}/delete` 与 `/specimens/{id}/delete` 经 `TaskType.RECORD` 审计落库（保持原有响应与 404/409 语义并附 `task_id`）。迁移成本：无数据库迁移、无破坏性 API 变更；测试基线 3680 → 3711（+31 后端 pytest + 5 前端 Node 单测，总计 16 项前端单测）；lint/typecheck/contracts(8/8)/docs-build 与前端构建全绿。 | 用户确认推进 P3 治理、AG-UI 能力升级与身份删除 RECORD 收口 + 实施验证 |

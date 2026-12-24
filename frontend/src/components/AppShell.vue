@@ -107,6 +107,12 @@ const canUseManagerApis = computed(
     (!auth.value.enabled || auth.value.authenticated),
 )
 const chatEnabled = computed(() => chat.config.value?.enabled === true)
+const canUseSse = computed(
+  () =>
+    (canUseManagerApis.value || chatEnabled.value) &&
+    auth.value !== null &&
+    (!auth.value.enabled || auth.value.authenticated),
+)
 const showChatToggle = computed(() => chatEnabled.value && route.path !== '/chat')
 
 type NavItem = { to: string; label: string; icon: string; exact?: boolean }
@@ -177,9 +183,15 @@ watch(
 watch(canUseManagerApis, (ready) => {
   if (ready) {
     void loadPending()
-    void taskEvents.ensureStream()
   } else {
     pendingApprovals.value = 0
+  }
+})
+
+watch(canUseSse, (ready) => {
+  if (ready) {
+    void taskEvents.ensureStream()
+  } else {
     taskEvents.closeTaskEvents()
   }
 })
@@ -190,6 +202,8 @@ onMounted(async () => {
   void ensureAuth()
   if (canUseManagerApis.value) {
     void loadPending()
+  }
+  if (canUseSse.value) {
     void taskEvents.ensureStream()
   }
   pendingTimer = setInterval(() => void loadPending(), 60_000)
@@ -293,6 +307,13 @@ async function logout() {
               :title="`${pendingApprovals} 个任务等待审批`"
             >
               {{ pendingApprovals }}
+            </span>
+            <span
+              v-else-if="item.to === '/chat' && chat.unreadCount.value"
+              class="nav-link__count nav-link__count--alert"
+              :title="`${chat.unreadCount.value} 个会话有新消息`"
+            >
+              {{ chat.unreadCount.value > 99 ? '99+' : chat.unreadCount.value }}
             </span>
           </RouterLink>
         </div>
@@ -409,6 +430,13 @@ async function logout() {
         >
           <Icon name="message-square" :size="14" />
           <span>AI 助手</span>
+          <span
+            v-if="chat.unreadCount.value"
+            class="chat-toggle__badge"
+            :title="`${chat.unreadCount.value} 个会话有新消息`"
+          >
+            {{ chat.unreadCount.value > 99 ? '99+' : chat.unreadCount.value }}
+          </span>
         </button>
 
       </header>
@@ -441,3 +469,20 @@ async function logout() {
     <ToastHost />
   </div>
 </template>
+
+<style scoped>
+.chat-toggle__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--st-await-dot);
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+</style>

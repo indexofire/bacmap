@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
 _SCHEMA_SQL = [
@@ -64,10 +65,14 @@ class LabResultService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)  # 先建表/建目录，再连接（父目录可能尚不存在）
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn = connect_sqlite(
+            self.db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
+        )
 
     def _row_to_result(self, row: sqlite3.Row) -> LabResult:
         d = dict(row)

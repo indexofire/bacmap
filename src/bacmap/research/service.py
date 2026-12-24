@@ -31,11 +31,15 @@ from bacmap.research.figures import (
 )
 from bacmap.research.generic import analyze_association
 from bacmap.research.models import (
+    AnalysisPlan,
     AnalysisSession,
     Artifact,
     ArtifactKind,
     AssociationResult,
+    Claim,
+    Cohort,
     CreateSessionRequest,
+    Experiment,
     FigureDraft,
     FigureDraftStatus,
     ResearchCapabilities,
@@ -45,6 +49,7 @@ from bacmap.research.models import (
     ResearchRequestStatus,
     SessionStatus,
     SessionView,
+    Study,
 )
 from bacmap.research.render import (
     render_association_svg,
@@ -1092,24 +1097,24 @@ class ResearchObjectService:
     def create_study(
         self, question: str, pathogen_scope: str = "", data_class: int = 2,
         actor: str = "cli",
-    ):
+    ) -> Study:
         with self._bound() as svc, svc._object_store() as store:
             study = store.create_study(question, pathogen_scope, data_class, actor)
             store._ledger("study", study.study_id, "study.created", actor, {})
             return study
 
-    def list_studies(self, limit: int = 50):
+    def list_studies(self, limit: int = 50) -> list[Study]:
         with self._object_store() as store:
             return store.list_studies(limit)
 
-    def get_study(self, study_id: str):
+    def get_study(self, study_id: str) -> Study:
         with self._object_store() as store:
             return store.get_study(study_id)
 
     def create_cohort(
         self, study_id: str, members: list[dict], rules: dict | None = None,
         name: str = "", actor: str = "cli",
-    ):
+    ) -> Cohort:
         with self._bound() as svc, svc._object_store() as store:
             try:
                 cohort = store.create_cohort(
@@ -1160,7 +1165,7 @@ class ResearchObjectService:
             "ok": not (dup_iso or dup_ds or missing_runs),
         }
 
-    def freeze_cohort(self, cohort_id: str, actor: str = "cli"):
+    def freeze_cohort(self, cohort_id: str, actor: str = "cli") -> Cohort:
         with self._bound() as svc, svc._object_store() as store:
             try:
                 return store.freeze_cohort(cohort_id, actor)
@@ -1173,7 +1178,7 @@ class ResearchObjectService:
 
     def create_plan(
         self, study_id: str, cohort_id: str, spec: dict, actor: str = "cli"
-    ):
+    ) -> AnalysisPlan:
         with self._bound() as svc, svc._object_store() as store:
             plan = store.create_plan(study_id, cohort_id, spec, actor)
             store.ensure_edge(
@@ -1187,7 +1192,7 @@ class ResearchObjectService:
             store._ledger("plan", plan.plan_id, "plan.created", actor, {})
             return plan
 
-    def update_plan(self, plan_id: str, spec: dict, actor: str = "cli"):
+    def update_plan(self, plan_id: str, spec: dict, actor: str = "cli") -> AnalysisPlan:
         try:
             with self._bound() as svc, svc._object_store() as store:
                 return store.update_plan(plan_id, spec, actor)
@@ -1198,7 +1203,7 @@ class ResearchObjectService:
                 raise ResearchError("conflict", str(exc)) from exc
             raise ResearchError("validation_error", str(exc)) from exc
 
-    def freeze_plan(self, plan_id: str, actor: str = "cli"):
+    def freeze_plan(self, plan_id: str, actor: str = "cli") -> AnalysisPlan:
         try:
             with self._bound() as svc, svc._object_store() as store:
                 return store.freeze_plan(plan_id, actor)
@@ -1219,7 +1224,7 @@ class ResearchObjectService:
     def create_claim(
         self, study_id: str, claim_type: str, wording: str,
         evidence_level: str = "E0", evidence: dict | None = None, actor: str = "cli",
-    ):
+    ) -> Claim:
         from bacmap.research.models import ClaimType, EvidenceLevel
 
         try:
@@ -1275,7 +1280,7 @@ class ResearchObjectService:
         wording: str,
         evidence_level: str = "E2",
         actor: str = "cli",
-    ):
+    ) -> Claim:
         """把一个已复核会话转成 association Claim 草案（不自动 support）。"""
         from bacmap.research.models import EvidenceLevel
 
@@ -1526,7 +1531,7 @@ class ResearchObjectService:
 
     def review_claim(
         self, claim_id: str, decision: str, message: str = "", actor: str = "cli"
-    ):
+    ) -> Claim:
         try:
             with self._bound() as svc, svc._object_store() as store:
                 return store.review_claim(claim_id, decision, message, actor)
@@ -1543,7 +1548,7 @@ class ResearchObjectService:
         outcome: dict | None = None,
         deviation: str = "",
         actor: str = "cli",
-    ):
+    ) -> Experiment:
         """记录一次实际执行：成功/失败/阴性/偏离，并绑定冻结计划哈希。"""
         from bacmap.research.models import ExperimentStatus
 
@@ -1631,7 +1636,7 @@ class ResearchObjectService:
 
     def list_experiments(
         self, study_id: str | None = None, plan_id: str | None = None, limit: int = 100
-    ):
+    ) -> list[Experiment]:
         with self._object_store() as store:
             return store.list_experiments(study_id, plan_id, limit)
 
@@ -1642,7 +1647,7 @@ class ResearchObjectService:
 
     def run_plan(  # noqa: C901
         self, plan_id: str, actor: str = "cli", profile: ResearchProfile | None = None
-    ):
+    ) -> SessionView:
         """执行已冻结计划：P1 AMR recipe 绑定到 Study/Cohort/Plan。"""
         with self._bound() as svc, svc._object_store() as store:
             try:

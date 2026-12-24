@@ -53,8 +53,9 @@ _NCBI_ARG = (
     else ""
 )
 
-# bacmap requires NCBI translation whenever the configured species ladder can
-# invoke gtdbtk/all; never silently fall back to GTDB labels in that case.
+# bacmap requires the GTDB→NCBI translation metadata whenever the configured
+# species ladder can invoke gtdbtk/all (for the auxiliary ncbi_species field);
+# the primary species call follows gside's GTDB naming.
 _SPECIES_ORDER = ("marker", "ani", "mash", "sourmash", "gtdbtk", "all")
 
 
@@ -71,7 +72,8 @@ if any(mode in {"gtdbtk", "all"} for mode in _species_ladder()) and not _NCBI_ME
     raise ValueError(
         "species_ncbi_metadata is required when species_mode or escalation involves"
         " gtdbtk/all; place GTDB metadata at refs/gside/bac120_metadata.tsv.gz or set"
-        " BACMAP_GTDBTK_NCBI_METADATA (the workflow must pass --gtdbtk-ncbi-metadata)"
+        " BACMAP_GTDBTK_NCBI_METADATA (the workflow must pass --gtdbtk-ncbi-metadata"
+        " for the auxiliary ncbi_species field)"
     )
 
 def _species_thread_cap() -> int:

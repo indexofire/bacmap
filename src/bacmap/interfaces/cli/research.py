@@ -27,6 +27,7 @@ from bacmap.research.models import (
 )
 from bacmap.research.references import ReferenceService
 from bacmap.research.service import (
+    ResearchObjectService,
     ResearchRequestService,
     ResearchService,
     default_profile,
@@ -806,13 +807,11 @@ def run_evidence(args: argparse.Namespace) -> None:
         )
 
 
-def _object_service(args: argparse.Namespace):
-    from bacmap.research.service import ResearchObjectService
-
+def _object_service(args: argparse.Namespace) -> ResearchObjectService:
     return ResearchObjectService(Path(args.home))
 
 
-def _load_json_arg(raw: str, what: str):
+def _load_json_arg(raw: str, what: str) -> Any:
     """Accept inline JSON or a path to a JSON file."""
     text = raw.strip()
     if not text:

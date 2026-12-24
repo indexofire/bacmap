@@ -8,7 +8,7 @@ the commands are, and where the boundaries lie.
 ## Golden rules (violating any one means rework)
 
 1. **The frozen document is the constitution**: decisions marked "frozen" in
-   `docs/concepts/frozen-design.zh.md` (v1.10.105) may only be changed by adding a
+   `docs/concepts/frozen-design.zh.md` (v1.10.107) may only be changed by adding a
    new `v1.10.x` revision entry in section 10 of that document (reason, evidence,
    migration cost), and by synchronizing the corresponding §10.x evidence
    subsection in `dev/research-framework-evidence.md` (local working log) plus
@@ -16,7 +16,7 @@ the commands are, and where the boundaries lie.
 2. **Dependency-direction contracts (ADR-02)**: `core/store/tools` must not import
    `agent/tasks/interfaces/workflow`; LLM libraries only in `agent.llm`, DBOS only
    in `tasks.engine`, the MCP SDK only in `interfaces.mcp`/`store.knowledge`/`agent.llm`.
-   import-linter (6 contracts) + `tests/unit/test_import_boundaries.py` enforce this;
+   import-linter (8 contracts) + `tests/unit/test_import_boundaries.py` enforce this;
    after changing imports run `pixi run -e dev contracts`.
 3. **Type safety**: no `as any` / `@ts-ignore` equivalents (`# type: ignore`,
    silent excepts, faked optionality). pydantic models sit at trust boundaries;
@@ -34,7 +34,7 @@ the commands are, and where the boundaries lie.
    gspec = gene screening/serotyping, gmlst = MLST/cgMLST/MST); bacmap only does
    orchestration, adaptation, and "judgments that need local data". Do not write
    bioinformatics algorithms inside bacmap.
-7. **The test baseline must not regress**: currently 3678 passed. Deleting tests
+7. **The test baseline must not regress**: currently 3711 passed. Deleting tests
    to "pass" is the most serious violation.
    (v1.6.0 adjusted the baseline from 1546 to 1500, and v1.6.1 further to 1489:
    the former because removing the built-in conversational assistant under ADR-21
@@ -221,7 +221,7 @@ the commands are, and where the boundaries lie.
    loopback/capabilities, core species/NLI/cgMLST/gspec fixes, task/workflow
    guards/idempotency/CAS, store/web/frontend/research/hotspot/reference/DAG
    fixes, baseline migration 2/research migration 19, frozen revision table
-   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514; v1.10.95 admin database update actions (gspec fetch --force / gside setup / gmlst scheme update, admin API endpoints, console update buttons and polling) added 2 tests, baseline 3514 → 3516; v1.10.96 INK 2.0 bioluminescent observatory console redesign (new tokens/ink.css, observatory dashboard hero, LOCAL NODE card, split login, shared component polish; other built-in themes preserved) added 2 theme-contract tests, baseline 3516 → 3518; v1.10.97 Web Tasks-page XLSX sample-sheet registration (template download/upload, shared row normalisation/merge inside the analyze workflow first step, `sample_sheet_id`, Role.USER target-ownership/CSRF checks, species code `SAL` / gside `Salmonella_enterica` clarification) added 6 tests, baseline 3518 → 3524; v1.10.98 Salmonella/Shigella species-code split (genus SAL/SHI, species SEN/SBO/SDY/SFL/SBY/SSO with SBY collision override for Shigella boydii, registry entries/thresholds/canonical aliases/docs) and task-submission drawer redesign (square AI-assistant-style right dock, button-group/chip controls, hover-only hints) added 3 tests (2 species-code + 1 drawer contract), baseline 3524 → 3527; v1.10.99 full-window-height task drawer clarification (top: 0 / height: 100dvh, covers top bar) 0 new tests, baseline stays 3527; v1.10.100 task drawer screening databases filtered to installed-only (defaults filtered too) 0 new tests, baseline stays 3527; v1.10.101 Web curate preview-first flow (read-only `POST /api/v1/curate/preview` + `GET /api/v1/tasks/{id}/baseline-candidate` sharing one `candidate_view`, drawer scope → preview → submit with hand-rolled species combobox and shared candidate panel, inline metadata fixing via the existing wetlab record path, `CurateScope.representative_dataset`, normalised `pathogen` matching and the singular `gate` message fallback) added 19 tests (18 API/scope/matching + 1 drawer/panel/combobox contract), baseline 3527 → 3546; v1.10.102 feature-library page `/console/baselines` (release history + pending curate candidates + version detail reusing the candidate panel + in-place “build new version” via the global `useTaskDrawer`), read-only `GET /api/v1/baselines[/{version}]` and `bacmap baseline list|show` (never exposing the approval signature; `candidate_view` moved to `interfaces/views.py`) added 10 tests (9 API/CLI + 1 page/drawer contract), baseline 3546 → 3556; v1.10.103 gside legacy CLI removal and caller sync added 15 tests, baseline 3556 → 3571; pixi `taxonomy` environment (CheckM2 + GTDB-Tk isolated from default) added 3 tests, baseline 3571 → 3574; interactive installer CheckM2/GTDB-Tk choice + database download guidance added 2 tests, baseline 3574 → 3576; workflow species-identification modes (`marker/ani/mash/sourmash/gtdbtk/all`, optional escalation) + optional CheckM2/GTDB-Tk validation (`taxonomy_validate` rule in the isolated taxonomy env, per-task/CLI/Web/plan options, preflight DB/metadata/tool checks, thread/memory budgets, task-drawer 鉴定与验证 controls) added 27 tests, baseline 3576 → 3603; v1.10.105 full-codebase quality & AG-UI P0–P2 remediation (AG-UI backend ownership-first delete, Web Role.ANALYST vs internal roledef separation, ADR-16 tool-result/attachment/cross-backend egress gates, event-loop SQLite/DBOS offload, 16 MiB StreamReader/pool eviction/keepalive/AG-UI wire alignment; frontend INK 2.0 bubble contrast, useChat runSeq sync guard, TOOL_CALL_END vs RESULT, hardened SSE/markdown, unified EventSource, safe localStorage, 11 Node unit tests; bio_variant consensus crash & 8 KB stdout truncation fixes, UNK escalation, ADR-04 model parity, report XSS escaping, v1.10.72 schema alignment, SQLite busy_timeout/closing/atomic writes, core ADR-02 decoupling; XLSX/MCP path confinement, MCP DAG ownership & dual-switch, DBOS checkpoint PAUSED & step determinism, PlanService CAS, unified LLM text classification, draft/SVG CSP & thread/FD cleanup) added 75 backend tests (+11 frontend Node tests), baseline 3603 → 3678;
+   governance and evidence mirror) added 431 tests, baseline 3081 → 3512; v1.10.94 ADR-04 typed tool contract (26 tools pydantic input models + model-generated schemas + ToolResult typed handlers; schemas.py removed; legacy wire compatibility kept) added 2 tests, baseline 3512 → 3514; v1.10.95 admin database update actions (gspec fetch --force / gside setup / gmlst scheme update, admin API endpoints, console update buttons and polling) added 2 tests, baseline 3514 → 3516; v1.10.96 INK 2.0 bioluminescent observatory console redesign (new tokens/ink.css, observatory dashboard hero, LOCAL NODE card, split login, shared component polish; other built-in themes preserved) added 2 theme-contract tests, baseline 3516 → 3518; v1.10.97 Web Tasks-page XLSX sample-sheet registration (template download/upload, shared row normalisation/merge inside the analyze workflow first step, `sample_sheet_id`, Role.USER target-ownership/CSRF checks, species code `SAL` / gside `Salmonella_enterica` clarification) added 6 tests, baseline 3518 → 3524; v1.10.98 Salmonella/Shigella species-code split (genus SAL/SHI, species SEN/SBO/SDY/SFL/SBY/SSO with SBY collision override for Shigella boydii, registry entries/thresholds/canonical aliases/docs) and task-submission drawer redesign (square AI-assistant-style right dock, button-group/chip controls, hover-only hints) added 3 tests (2 species-code + 1 drawer contract), baseline 3524 → 3527; v1.10.99 full-window-height task drawer clarification (top: 0 / height: 100dvh, covers top bar) 0 new tests, baseline stays 3527; v1.10.100 task drawer screening databases filtered to installed-only (defaults filtered too) 0 new tests, baseline stays 3527; v1.10.101 Web curate preview-first flow (read-only `POST /api/v1/curate/preview` + `GET /api/v1/tasks/{id}/baseline-candidate` sharing one `candidate_view`, drawer scope → preview → submit with hand-rolled species combobox and shared candidate panel, inline metadata fixing via the existing wetlab record path, `CurateScope.representative_dataset`, normalised `pathogen` matching and the singular `gate` message fallback) added 19 tests (18 API/scope/matching + 1 drawer/panel/combobox contract), baseline 3527 → 3546; v1.10.102 feature-library page `/console/baselines` (release history + pending curate candidates + version detail reusing the candidate panel + in-place “build new version” via the global `useTaskDrawer`), read-only `GET /api/v1/baselines[/{version}]` and `bacmap baseline list|show` (never exposing the approval signature; `candidate_view` moved to `interfaces/views.py`) added 10 tests (9 API/CLI + 1 page/drawer contract), baseline 3546 → 3556; v1.10.103 gside legacy CLI removal and caller sync added 15 tests, baseline 3556 → 3571; pixi `taxonomy` environment (CheckM2 + GTDB-Tk isolated from default) added 3 tests, baseline 3571 → 3574; interactive installer CheckM2/GTDB-Tk choice + database download guidance added 2 tests, baseline 3574 → 3576; workflow species-identification modes (`marker/ani/mash/sourmash/gtdbtk/all`, optional escalation) + optional CheckM2/GTDB-Tk validation (`taxonomy_validate` rule in the isolated taxonomy env, per-task/CLI/Web/plan options, preflight DB/metadata/tool checks, thread/memory budgets, task-drawer 鉴定与验证 controls) added 27 tests, baseline 3576 → 3603; v1.10.105 full-codebase quality & AG-UI P0–P2 remediation (AG-UI backend ownership-first delete, Web Role.ANALYST vs internal roledef separation, ADR-16 tool-result/attachment/cross-backend egress gates, event-loop SQLite/DBOS offload, 16 MiB StreamReader/pool eviction/keepalive/AG-UI wire alignment; frontend INK 2.0 bubble contrast, useChat runSeq sync guard, TOOL_CALL_END vs RESULT, hardened SSE/markdown, unified EventSource, safe localStorage, 11 Node unit tests; bio_variant consensus crash & 8 KB stdout truncation fixes, UNK escalation, ADR-04 model parity, report XSS escaping, v1.10.72 schema alignment, SQLite busy_timeout/closing/atomic writes, core ADR-02 decoupling; XLSX/MCP path confinement, MCP DAG ownership & dual-switch, DBOS checkpoint PAUSED & step determinism, PlanService CAS, unified LLM text classification, draft/SVG CSP & thread/FD cleanup) added 75 backend tests (+11 frontend Node tests), baseline 3603 → 3678; v1.10.106 taxonomy nomenclature standardization (gside marker default NCBI labels audited/renamed, ANI/mash confirmed, bacmap MPN current+legacy labels, gside_species always reports layer-native/GTDB verdict species while retaining auxiliary ncbi_species) added 2 tests, baseline 3678 → 3680; v1.10.107 P3 structural governance, AG-UI capability upgrades & identity-delete RECORD closure (rich bidirectional page context & `usePageContext()`, allowlisted read-only/prefill UI tools `bacmap.ui_action`, live RFC 6902 `STATE_DELTA`/`STEP_*`/HITL `RunFinishedEvent(outcome="interrupt")` confirm-and-resume, `EventType.CHAT_MESSAGE` owner-isolated auto-interpret push, generative `bacmap.data_card` tables/entity chips/curate preview; repo-wide `mypy disallow_untyped_defs`, `import-linter` 6→8 contracts, centralized `store/_sqlite.py`, typed `core/summary_schema.py`, `web/api_research.py` split, `PlanService.resolve_plan_id()`, frontend P3 cleanup + 5 new Node tests; `IsolateDelete`/`SpecimenDelete` `RecordKind` closing ADR-07 on `/isolates/{id}/delete` & `/specimens/{id}/delete`) added 31 backend tests (+5 frontend Node tests, 16 total), baseline 3680 → 3711;
    legitimate adjustments caused by feature removal must be documented in the
    frozen document's revision log and the CHANGELOG; tests of retained features
    must not be deleted under this pretext.)
@@ -272,9 +272,9 @@ errors — the code is not broken, the environment is wrong.
 |---|---|---|
 | `core/` | Domain models, table definitions | Bottom layer, depends on nothing above it |
 | `store/` | GOM/knowledge-base persistence | Depends only on core |
-| `tools/` | Tool registry + 28 bio_* tools | Depends only on core/store |
-| `workflow/` | Snakemake rules (12 .smk) and scripts | External tools incl. pending_gspec placeholders; species identification entirely delegated to gside |
-| `tasks/` | DBOS task engine, gates, feature store | The only module importing dbos (ADR-02); six task types (analyze/curate/mine/write/record/research, ADR-23) |
+| `tools/` | Tool registry + 26 bio_* tools | Depends only on core/store |
+| `workflow/` | Snakemake rules (15 .smk) and scripts | External tools (gside/gspec/gmlst/Bakta/eggNOG); species identification entirely delegated to gside |
+| `tasks/` | DBOS task engine, gates, feature store | The only module importing dbos (ADR-02); seven task types (analyze/curate/mine/write/record/research/reanalyze, ADR-23/v1.10.39) |
 | `agent/` | Intent classification, LLM gateway, in-task agents (interpretation), sandbox, arbitration | Only `agent.llm` imports pydantic-ai |
 | `application/` | Application services (v1.5): `PlanService` versioned plans, unified errors | Must not import interfaces/agent |
 | `research/` | Research workbench: session store, research objects (Study/Cohort/Plan/Claim), regression and statistics adapters | Must not import agent/tasks/application/interfaces (ADR-02 contract) |
@@ -285,19 +285,20 @@ Frontend source lives in `frontend/` (Vue 3 + Vite + TS); build artifacts land i
 `web` pixi environment; at runtime FastAPI serves the static files (ADR-01: no
 runtime Node).
 
-## v1.6 direction (ADR-21, read before making changes)
+## v1.6 direction (ADR-21, revised v1.10.58–v1.10.59, read before making changes)
 
-- User-facing conversational interaction is handled by external Harnesses (Hermes /
-  Pi / DSH) via MCP; **the built-in conversational assistant was removed in v1.6.0**
-  (CLI ask/chat, Web /assistant, TUI chat and plan confirmation). Do not rebuild
-  conversational UI; the in-task pydantic-ai agents (interpretation, sandbox) are
-  retained.
-- Plan confirmation and approval happen only in bacmap's own interfaces (Web/CLI);
-  MCP elicitation and Harness tool approval are not confirmation evidence.
-  The write path for external agents is `bacmap_create_plan` → a human confirms in
-  `bacmap plan confirm` or Web `/plans` (`application/plans.py::PlanService` is the
-  implementation shared by CLI/Web/MCP — do not write another one at the interface
-  layer).
+- User-facing conversational interaction is supported through two coexisting
+  channels: external Harnesses (Hermes / Pi / DSH / OpenCode) via MCP, and
+  (under the v1.10.58–v1.10.59 limited relaxation of ADR-21) the opt-in Web
+  console native AG-UI chat (`[web.chat]`, default `off`, supporting both the
+  built-in `pydantic-ai` backend and external ACP/Pi adapters with per-user
+  session isolation). The legacy v1.5 conversational surfaces (CLI `ask`/`chat`,
+  Web `/assistant`, TUI chat) were removed in v1.6.0; the in-task pydantic-ai
+  agents (interpretation, sandbox) remain retained.
+- Plan confirmation and approval happen strictly in bacmap's own Web/CLI
+  interfaces (`application/plans.py::PlanService` is the single implementation
+  shared by CLI/Web/MCP — do not write another one at the interface layer);
+  MCP elicitation and Harness tool approval are never confirmation evidence.
 - Key plan/task transitions write domain events (`tasks/events.py`); external JSON
   interfaces go in `/api/v1` (`interfaces/web/api.py`), and errors use the unified
   codes from `application/errors.py`.
@@ -317,7 +318,7 @@ runtime Node).
 - `taxonomy` pixi environment (isolated, `no-default-feature`): `checkm2 1.1.*`,
   `gtdbtk 2.9.*` and `gside ==0.2.6` for `gside validate`; never merge into
   `default` (CheckM2 TensorFlow conflicts with default SPAdes/setuptools)
-- `gaxis` (git rev `3db0d47`): optional charting MCP upstream, exposes
+- `gaxis` (git rev `d6d8821`): optional charting MCP upstream, exposes
   `bacmap_chart_*` tools only when `BACMAP_GAXIS_URL` is configured; silently
   skipped when uninstalled/unconfigured
 - After upgrading these tools you must re-verify: CLI interface signatures +
@@ -340,7 +341,6 @@ runtime Node).
 
 | Location | Placeholder value | Waiting for |
 |---|---|---|
-| `workflow/rules/dec_shigella.smk` serotyping | `pending_gspec` | gspec serotyping subcommand |
 | `collect_summary.py` VPA virulence (tdh/trh/tlh) | falls back to VFDB screen when no `vpa_vf` hit (`database: vfdb`) | a new gspec release providing the `vpa_vf` library |
 
 > Species and taxonomic identification are entirely handled by gside

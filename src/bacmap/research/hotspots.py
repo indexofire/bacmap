@@ -21,12 +21,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from bacmap.research.store import RESEARCH_MIGRATIONS, research_db_path
 from bacmap.store.migrations import migrate
+
+if TYPE_CHECKING:
+    from bacmap.research.models import Claim
 
 MAX_CONDITIONS = 32
 MAX_VALUES = 100
@@ -2531,7 +2534,7 @@ class HotspotService:
         evidence_level: str = "E0",
         report_id: str | None = None,
         actor: str = "cli",
-    ):
+    ) -> Claim:
         """人工触发：用热点报告作为证据，创建一条待审核 Claim 草案。"""
         from bacmap.research.hotspot_report import read_hotspot_report
         from bacmap.research.models import ClaimType, EvidenceLevel

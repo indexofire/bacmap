@@ -5,6 +5,7 @@ import Icon from '../components/Icon.vue'
 import PlanBadge from '../components/PlanBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { api } from '../api'
+import { useTableSort } from '../composables/useTableSort'
 import { sortRows } from '../lib/sortRows'
 import type { PlanRecord, PlanTask } from '../types'
 import { fmtRelative, fmtTime, shortId } from '../lib/format'
@@ -34,33 +35,29 @@ const counts = computed(() => ({
 }))
 
 type PlanSortKey = 'created_at' | 'updated_at' | 'state' | 'intent'
-const PLAN_SORT_STORAGE = 'bacmap-plans-sort'
-const planSort = ref<PlanSortKey>('created_at')
-const planOrder = ref<'asc' | 'desc'>('desc')
-try {
-  const raw = localStorage.getItem(PLAN_SORT_STORAGE)
-  if (raw) {
-    const [key, value] = raw.split(':')
-    if (key) planSort.value = key as PlanSortKey
-    planOrder.value = value === 'asc' ? 'asc' : 'desc'
-  }
-} catch {
-  // 无痕模式：不记忆
-}
-
 const PLAN_SORTS: { key: PlanSortKey; label: string }[] = [
   { key: 'created_at', label: '创建时间' },
   { key: 'updated_at', label: '更新时间' },
   { key: 'state', label: '状态' },
   { key: 'intent', label: '意图' },
 ]
+const { sort: planSort, order: planOrder, changeSort: applyPlanSort } = useTableSort<PlanSortKey>(
+  'bacmap-plans-sort',
+  'created_at',
+  'desc',
+)
+if (!PLAN_SORTS.some((option) => option.key === planSort.value)) {
+  planSort.value = 'created_at'
+}
 
-function changePlanSort() {
-  try {
-    localStorage.setItem(PLAN_SORT_STORAGE, `${planSort.value}:${planOrder.value}`)
-  } catch {
-    // 同上
-  }
+function onPlanSortSelect(event: Event) {
+  const next = (event.target as HTMLSelectElement).value as PlanSortKey
+  if (!PLAN_SORTS.some((option) => option.key === next)) return
+  if (next !== planSort.value) applyPlanSort(next)
+}
+
+function togglePlanOrder() {
+  applyPlanSort(planSort.value)
 }
 
 const filtered = computed(() => {
@@ -149,7 +146,7 @@ onMounted(() => void load(true))
         <span class="filters__spacer" />
         <label class="filters__sort">
           排序
-          <select v-model="planSort" class="input input--sm" @change="changePlanSort">
+          <select :value="planSort" class="input input--sm" @change="onPlanSortSelect">
             <option v-for="option in PLAN_SORTS" :key="option.key" :value="option.key">
               {{ option.label }}
             </option>
@@ -158,7 +155,7 @@ onMounted(() => void load(true))
             type="button"
             class="btn btn--ghost btn--sm"
             :title="planOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
-            @click="planOrder = planOrder === 'desc' ? 'asc' : 'desc'; changePlanSort()"
+            @click="togglePlanOrder"
           >
             <Icon :name="planOrder === 'desc' ? 'arrow-down' : 'arrow-up'" />
             {{ planOrder === 'desc' ? '降序' : '升序' }}

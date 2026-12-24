@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,64 @@ from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 logger = logging.getLogger(__name__)
 
 _SSE_KEEPALIVE_SECONDS = 15.0
+_CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _CONTROL_WS_RE.sub(" ", value).strip()[:limit]
+
+
+def _sanitize_client_context(raw: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    if not raw:
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw[:20]:
+        if not isinstance(item, dict):
+            continue
+        desc = _clean_text(item.get("description"), 200)
+        val = _clean_text(item.get("value"), 1000)
+        if desc or val:
+            out.append({"description": desc, "value": val})
+    return out
+
+
+def _sanitize_client_tools(raw: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[:20]:
+        if not isinstance(item, dict):
+            continue
+        name = _clean_text(item.get("name"), 100)
+        if not name:
+            continue
+        entry: dict[str, Any] = {"name": name}
+        desc = _clean_text(item.get("description"), 300)
+        if desc:
+            entry["description"] = desc
+        params = item.get("parameters")
+        if isinstance(params, dict):
+            try:
+                if len(json.dumps(params, ensure_ascii=False)) <= 4000:
+                    entry["parameters"] = params
+            except (TypeError, ValueError):
+                pass
+        out.append(entry)
+    return out
+
+
+def _sanitize_client_state(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    trimmed = dict(list(raw.items())[:50])
+    try:
+        if len(json.dumps(trimmed, ensure_ascii=False, default=str)) > 8000:
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    return trimmed
 
 
 def _require_csrf(request: Request) -> None:
@@ -147,6 +207,9 @@ class RunBody(BaseModel):
     run_id: str | None = Field(default=None, alias="runId")
     # AG-UI RunAgentInput 兼容形状：messages 末条 user 消息作为输入。
     messages: list[dict[str, Any]] | None = None
+    context: list[dict[str, str]] | None = None
+    state: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
     attachment_ids: list[str] = Field(default_factory=list)
 
     def effective_message(self) -> str:
@@ -402,6 +465,31 @@ def _claim_session_run(orch: ChatOrchestrator, session_id: str) -> tuple[str, st
     return None
 
 
+def _build_stream_kwargs(
+    orch: ChatOrchestrator,
+    body: RunBody,
+    attachments: list[Any],
+    claimed_key: tuple[str, str] | None,
+) -> dict[str, Any]:
+    stream_kwargs: dict[str, Any] = {
+        "backend_id": body.backend_id,
+        "page_context": body.page_context,
+        "thread_id": body.thread_id,
+        "run_id": body.run_id,
+        "attachments": attachments,
+    }
+    sig_params = inspect.signature(orch.stream_run).parameters
+    if "client_context" in sig_params and body.context:
+        stream_kwargs["client_context"] = _sanitize_client_context(body.context)
+    if "client_state" in sig_params and body.state:
+        stream_kwargs["client_state"] = _sanitize_client_state(body.state)
+    if "client_tools" in sig_params and body.tools:
+        stream_kwargs["client_tools"] = _sanitize_client_tools(body.tools)
+    if claimed_key is not None and "_claimed_key" in sig_params:
+        stream_kwargs["_claimed_key"] = claimed_key
+    return stream_kwargs
+
+
 def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
     @router.post("/chat/sessions/{session_id}/run")
     async def chat_run(session_id: str, request: Request, body: RunBody) -> StreamingResponse:
@@ -449,19 +537,7 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
             if claimed_key is not None and hasattr(orch, "release_active_run"):
                 orch.release_active_run(claimed_key)
 
-        stream_kwargs: dict[str, Any] = {
-            "backend_id": body.backend_id,
-            "page_context": body.page_context,
-            "thread_id": body.thread_id,
-            "run_id": body.run_id,
-            "attachments": attachments,
-        }
-        if (
-            claimed_key is not None
-            and "_claimed_key" in inspect.signature(orch.stream_run).parameters
-        ):
-            stream_kwargs["_claimed_key"] = claimed_key
-
+        stream_kwargs = _build_stream_kwargs(orch, body, attachments, claimed_key)
         stream = orch.stream_run(session_id, message, actor, **stream_kwargs)
         return StreamingResponse(
             _sse_with_keepalive(stream, release_cb=_release_claimed),

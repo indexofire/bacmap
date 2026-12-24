@@ -342,12 +342,12 @@ pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
 # 输出 validation/validation.json（CheckM2 完整度/污染 + GTDB-Tk 分类）
 ```
 
-GTDB-Tk 物种结果可同时给出 NCBI 名称。把 GTDB metadata 表放在
+GTDB-Tk 物种结果采用 GTDB 命名。把 GTDB metadata 表放在
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或用
 `BACMAP_GTDBTK_NCBI_METADATA` 覆盖）；当 `species_mode` 或升级阶梯会调用
-`gtdbtk`/`all` 时，工作流要求该文件存在，自动传入 `--gtdbtk-ncbi-metadata`，
-并把 `ncbi_species` 作为物种结果；缺少文件时这些模式会快速失败，而不是静默
-回退到 GTDB 标签。
+`gtdbtk`/`all` 时，工作流要求该文件存在并自动传入 `--gtdbtk-ncbi-metadata`。
+NCBI 译名记入辅助字段 `ncbi_species`，顶层 `species` 仍遵循 gside 的 GTDB
+命名（sourmash 与 GTDB-Tk 为 GTDB 命名层）；缺少文件时这些模式会快速失败。
 
 在 `$BACMAP_HOME/refs/manifest.json` 中登记外部工具数据库，这样每条运行记录都能写明所用
 的确切版本：

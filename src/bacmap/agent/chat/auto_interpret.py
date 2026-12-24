@@ -29,6 +29,7 @@ from bacmap.agent.chat.types import ChatActor
 from bacmap.store.chat import ChatStore
 from bacmap.store.users import Role, UserService
 from bacmap.tasks.events import EventLog, EventType
+from bacmap.tools.spec import DataClass
 
 if TYPE_CHECKING:
     from bacmap.agent.chat.service import ChatOrchestrator
@@ -268,9 +269,35 @@ class AutoInterpreter:
             store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
         prompt = PROMPT_TEMPLATE.format(task_id=task_id, task_type=task_type or "analyze")
         try:
-            asyncio.run(self._drain(orchestrator, session_id, prompt, actor))
+            succeeded = asyncio.run(self._drain(orchestrator, session_id, prompt, actor))
         except Exception:
             log.exception("auto-interpret run failed for session %s", session_id)
+            return
+        if succeeded:
+            self._emit_chat_message_event(session_id, task_id, owner)
+
+    def _emit_chat_message_event(
+        self, session_id: str, task_id: str, owner_user_id: str
+    ) -> None:
+        try:
+            EventLog(self._events_db).append(
+                EventType.CHAT_MESSAGE,
+                task_id=task_id,
+                actor="auto_interpret",
+                data_class=DataClass.D2,
+                payload={
+                    "session_id": session_id,
+                    "task_id": task_id,
+                    "owner_user_id": owner_user_id,
+                    "role": "assistant",
+                },
+            )
+        except Exception:
+            log.warning(
+                "auto-interpret: failed to emit chat.message event for session %s",
+                session_id,
+                exc_info=True,
+            )
 
     @staticmethod
     async def _drain(
@@ -278,9 +305,12 @@ class AutoInterpreter:
         session_id: str,
         prompt: str,
         actor: ChatActor,
-    ) -> None:
-        async for _event in orchestrator.stream_run(session_id, prompt, actor):
-            pass  # 耗尽迭代器即完成持久化（_RunCollector 在 finally 中落库）
+    ) -> bool:
+        errored = False
+        async for event in orchestrator.stream_run(session_id, prompt, actor):
+            if getattr(event, "type", "") == "RUN_ERROR":
+                errored = True
+        return not errored
 
 
 def start_auto_interpreter(

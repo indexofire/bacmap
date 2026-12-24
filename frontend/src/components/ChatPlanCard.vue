@@ -5,9 +5,12 @@ import Icon from './Icon.vue'
 import PlanBadge from './PlanBadge.vue'
 import { shortId } from '../lib/format'
 import { useChat } from '../composables/useChat'
-import type { ChatPlanCard } from '../types'
+import type { ChatPageContext, ChatPlanCard } from '../types'
 
-const props = defineProps<{ card: ChatPlanCard }>()
+const props = withDefaults(
+  defineProps<{ card: ChatPlanCard; pageContext?: ChatPageContext | null }>(),
+  { pageContext: null },
+)
 const chat = useChat()
 const rejecting = ref(false)
 const rejectReason = ref('')
@@ -16,6 +19,7 @@ const busy = ref(false)
 const canConfirm = computed(
   () => props.card.can_confirm !== false && props.card.state === 'awaiting_confirmation',
 )
+const isInterrupted = computed(() => props.card.interrupted === true)
 
 interface TaskRow {
   type: string
@@ -78,6 +82,16 @@ async function confirm() {
   }
 }
 
+async function confirmAndResume() {
+  if (busy.value || chat.streaming.value) return
+  busy.value = true
+  try {
+    await chat.confirmAndResumePlanCard(props.card, props.pageContext)
+  } finally {
+    busy.value = false
+  }
+}
+
 async function reject() {
   const reason = rejectReason.value.trim()
   if (!reason || busy.value) return
@@ -100,6 +114,13 @@ async function reject() {
         <span class="mono muted">v{{ card.version }}</span>
       </span>
       <PlanBadge :state="card.state" />
+      <span
+        v-if="isInterrupted && card.state === 'awaiting_confirmation'"
+        class="badge badge--awaiting_approval"
+        title="本轮对话因等待计划确认而暂停，确认后将自动继续"
+      >
+        待确认继续
+      </span>
       <span class="plan-card__hash mono" :title="card.plan_hash">{{ card.short_hash }}</span>
       <RouterLink class="plan-card__link" :to="`/plans/${card.plan_id}`">
         <Icon name="external-link" :size="12" />
@@ -131,8 +152,36 @@ async function reject() {
     </div>
 
     <div v-if="canConfirm" class="plan-card__actions">
-      <button class="btn btn--primary btn--sm" type="button" :disabled="busy" @click="confirm"><Icon name="check" :size="14" />
-        确认并提交
+      <button
+        v-if="isInterrupted"
+        class="btn btn--primary btn--sm"
+        type="button"
+        :disabled="busy || chat.streaming.value"
+        @click="confirmAndResume"
+      >
+        <Icon name="play" :size="13" />
+        确认并继续对话
+      </button>
+      <button
+        class="btn btn--sm"
+        :class="isInterrupted ? 'btn--ghost' : 'btn--primary'"
+        type="button"
+        :disabled="busy"
+        @click="confirm"
+      >
+        <Icon name="check" :size="14" />
+        {{ isInterrupted ? '仅确认提交' : '确认并提交' }}
+      </button>
+      <button
+        v-if="!isInterrupted"
+        class="btn btn--ghost btn--sm"
+        type="button"
+        :disabled="busy || chat.streaming.value"
+        title="确认提交计划并自动继续当前对话"
+        @click="confirmAndResume"
+      >
+        <Icon name="play" :size="13" />
+        确认并继续对话
       </button>
       <button
         class="btn btn--ghost btn--sm"

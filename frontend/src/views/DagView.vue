@@ -10,6 +10,7 @@ import type { DagArtifactRow, DagNodeRow, DagView } from '../types'
 import { fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useToast } from '../composables/useToast'
+import { publishPageContext } from '../composables/usePageContext'
 
 const route = useRoute()
 const toast = useToast()
@@ -189,6 +190,28 @@ const previewSvg = computed(() => {
 const previewJson = computed(() => {
   if (!preview.value) return ''
   return jsonText(preview.value.value)
+})
+
+publishPageContext(() => {
+  const failedNodes = nodes.value.filter((n) => n.state === 'failed').map((n) => n.node_id)
+  const pausedNodes = nodes.value.filter((n) => n.state === 'paused').map((n) => n.node_id)
+  const focusNodes = [...failedNodes, ...pausedNodes]
+  return {
+    route: route.fullPath,
+    entity_type: 'dag',
+    entity_id: id,
+    title: '研究 DAG',
+    selected_ids: focusNodes.length ? focusNodes : undefined,
+    summary: {
+      task_id: id,
+      state: run.value?.state ?? '',
+      node_count: nodes.value.length,
+      cache_hits: cacheHits.value,
+      failed_nodes: failedNodes,
+      paused_nodes: pausedNodes,
+    },
+    data_class: run.value ? `D${run.value.data_class}` : 'D2',
+  }
 })
 
 onMounted(() => {

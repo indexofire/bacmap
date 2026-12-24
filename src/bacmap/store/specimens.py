@@ -16,11 +16,11 @@
 from __future__ import annotations
 
 import re
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
 # 与 dataset/isolate 一致的宽松白名单（不含路径分隔符，拒绝 . / ..）
@@ -50,10 +50,14 @@ class SpecimenService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn = connect_sqlite(
+            self.db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
+        )
 
     def close(self) -> None:
         self._conn.close()

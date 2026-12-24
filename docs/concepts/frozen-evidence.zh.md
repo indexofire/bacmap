@@ -1026,3 +1026,88 @@ automated quality gates identified P0–P2 security, protocol, concurrency and c
 - `ruff check src tests`, `mypy src/bacmap`, `lint-imports` (6/6), `vue-tsc --noEmit && vite build`,
   `node --test frontend/tests/{agui,markdown}.test.ts` (11/11), `mkdocs build` and regression
   pytest suites (3678 collected; 0 regressions) green.
+
+## §10.106 分类命名标准化（v1.10.106，2026-12-23）
+
+### 决策
+
+- gside 默认 marker 数据库采用当前 NCBI 分类名；`cpin` 因包含识别网/上报标签而不在本次
+  NCBI 种名统一范围内。
+- 各层保持原生命名体系：marker/ANI/mash 使用 NCBI 名称（ANI 已核对为当前 NCBI 名；mash
+  为 RefSeq 快照）；sourmash 与 GTDB-Tk 使用 GTDB 名称。GTDB-Tk 的可选 NCBI 翻译仅作辅助字段
+  `ncbi_species`，不替换主物种判定。
+- bacmap 注册新的 MPN 标签并保留旧标签作为迁移别名；marker 标签按 NCBI Datasets 分类离线核对。
+
+### 实施证据
+
+- gside `data/db/D1_marker/default/marker_rules.yaml`：48 条规则标签全部按 NCBI Datasets
+  taxonomy 审计；更新 `Mycoplasma_pneumoniae` → `Mycoplasmoides_pneumoniae`（taxid 2104）、
+  `Haemophilus_parainfluenzae` → `Parahaemophilus_parainfluenzae`（taxid 729）；
+  `metadata.yaml` 推荐区/控制文档与 FASTA note 同步；`cpin` 未改动。`src/gside/cli.py`
+  近似种复合集加入新标签（保留旧名）；单元测试（`test_multigene_units.py`、
+  `test_species_name_units.py`、`test_sourmash_units.py`、`test_gtdbtk_units.py`）固定默认标签、
+  ANI 命名与 GTDB sourmash/gtdbtk 输出。
+- gside ANI 面板：`data/db/D2_ani/default/metadata.tsv` 的 78 个规范标签全部匹配当前 NCBI
+  科学名（`datasets summary taxonomy taxon`）；mash sketch ID 确认来自 RefSeq 快照
+  （仍保留 `Parahaemophilus_parainfluenzae` 历史 ID）。
+- bacmap：`src/bacmap/core/pathogens.yaml` MPN 标签改为
+  `[Mycoplasmoides_pneumoniae, Mycoplasma_pneumoniae]`；`src/bacmap/core/species_codes.py`
+  `GSIDE_MARKER_LABELS` 同步。`src/bacmap/workflow/scripts/gside_species.py` 的
+  `_reported_species` 改为返回 `verdict.species`；`test_gside_species.py` 断言 GTDB 物种名保持
+  为主结果并保留 `ncbi_species`，`test_species_codes.py`/`test_phase0_core_correctness.py`
+  固定新的 MPN 标签与旧别名。`species.smk`/配置注释与双语文档同步；gtdbtk/all 仍强制 metadata
+  以保留辅助 `ncbi_species`。
+
+### 验证
+
+- gside 定向测试（marker 命名、sourmash/gtdbtk GTDB 命名）通过；完整 gside 测试与
+  ruff/format/pyright/mkdocs 在交付前执行。
+- bacmap 定向测试（`test_species_codes`、`test_phase0_core_correctness`、`test_gside_species`、
+  `test_phase2_governance`）通过；测试基线 3678 → 3680（+2 回归测试）；无数据库迁移。
+
+
+## §10.107 P3 governance, AG-UI capability upgrades and identity-delete RECORD closure (v1.10.107, 2026-12-24)
+
+### Motivation
+
+Following the v1.10.105 P0–P2 remediation and v1.10.106 nomenclature standardization, this batch delivers the planned P3 structural
+governance improvements, third-phase AG-UI workbench capabilities, and ADR-07 write-path
+closure for isolate and specimen deletion.
+
+### Key changes
+
+- **AG-UI capability upgrades**:
+  - Bidirectional rich page context (`PageContext` `filters`/`selected_ids`/`summary`/`data_class`,
+    standard `RunBody` `context`/`state`/`tools`, fine-grained D1 redaction + `context_redacted`
+    in `STATE_SNAPSHOT`, frontend `usePageContext.ts` across Samples/Tasks/Baselines/DAG/Dashboard).
+  - Allowlisted read-only/prefill UI tools (`bacmap.ui_action`: `ui_navigate`, `ui_open_entity`,
+    `ui_prefill_task_drawer` via `ChatUiActionCard.vue`, preserving ADR-21).
+  - Live `STEP_*`, RFC 6902 `STATE_DELTA` (zero-dependency `applyJsonPatch` with prototype-pollution
+    guard), HITL `RunFinishedEvent(outcome="interrupt")` with `ChatPlanCard` confirm-and-resume,
+    and owner-isolated `EventType.CHAT_MESSAGE` live refresh/unread notifications for `auto_interpret`.
+  - Generative `bacmap.data_card` (`ChatDataCard.vue`: sortable/filterable CSV-safe tables,
+    clickable entity chips, and read-only inline `CurateCandidatePanel` preview).
+- **P3 structural governance**:
+  - Annotated final 21 functions and enabled repo-wide `mypy disallow_untyped_defs = true`.
+  - Expanded `import-linter` 6→8 contracts (`bacmap.agent.chat` in LLM/MCP contracts plus
+    `core` below `store`/`tools` and `store` below `tools`).
+  - Added centralized `store/_sqlite.py` (13 store modules) and typed `core/summary_schema.py`
+    (`SummaryView`), extracted `interfaces/web/api_research.py` from `api.py`, added public
+    `PlanService.resolve_plan_id()` removing CLI `_conn()` access, cleaned `auth.py`/`web/research.py`,
+    deleted orphaned `SpeciesView.vue`, wired `renameSession` UI, unified `useTableSort` in
+    `SamplesView`/`PlansView`, and synced `AGENTS.md` and frozen-design body notes.
+- **ADR-07 identity-delete RECORD closure**:
+  - Added `IsolateDelete` (`isolate_delete`) and `SpecimenDelete` (`specimen_delete`) to
+    `tasks/records.py` and `dbos_engine.py`, routing `POST /api/v1/isolates/{id}/delete` and
+    `POST /api/v1/specimens/{id}/delete` through `TaskType.RECORD` with `task_id` audit trail.
+- **Tests (+31 backend pytest + 5 frontend Node tests)**:
+  `tests/unit/test_agui_upgrades_backend.py` (13),
+  `tests/unit/test_p3_structural_contracts.py` (11),
+  `tests/unit/test_p3_interfaces_plans.py` (6 + `TestIdentityDeleteRecordTasks`),
+  `frontend/tests/agui.test.ts` (+5, 16 frontend Node tests total); baseline 3680 → 3711.
+
+### Verification
+
+- `ruff check src tests`, `mypy src/bacmap` (repo-wide `disallow_untyped_defs`),
+  `lint-imports` (8/8), `vue-tsc --noEmit && vite build`, `node --test` (16/16),
+  `mkdocs build` and regression pytest suites (3711 collected) green.

@@ -130,7 +130,7 @@ GSIDE_MARKER_LABELS: tuple[str, ...] = (
     "Clostridioides_difficile",
     "Cronobacter_sakazakii",
     "Legionella_pneumophila",
-    "Mycoplasma_pneumoniae",
+    "Mycoplasmoides_pneumoniae",
     "Helicobacter_pylori",
     "Bordetella_pertussis",
     "Corynebacterium_diphtheriae",

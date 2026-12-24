@@ -17,6 +17,7 @@ import { api } from '../api'
 import { useAuth } from '../composables/useAuth'
 import { useTaskDrawer } from '../composables/useTaskDrawer'
 import { useToast } from '../composables/useToast'
+import { publishPageContext } from '../composables/usePageContext'
 import { fmtTime, shortId } from '../lib/format'
 import type { BaselineDetail, BaselineList, BaselineScope, BaselineSummary, TaskRow } from '../types'
 
@@ -161,6 +162,37 @@ function openBuildDrawer(pathogen = '') {
 }
 
 watch(selectedVersion, (value) => void loadDetail(value))
+
+publishPageContext(() => {
+  const pathogens = new Set<string>()
+  for (const item of list.value?.items ?? []) {
+    if (item.scope.pathogen) pathogens.add(item.scope.pathogen)
+  }
+  for (const row of detail.value?.view.strains ?? []) {
+    if (row.species) pathogens.add(row.species)
+  }
+  return {
+    route: route.fullPath,
+    entity_type: 'baseline',
+    entity_id:
+      selectedVersion.value !== null
+        ? `v${selectedVersion.value}`
+        : latest.value
+          ? `v${latest.value.version}`
+          : '',
+    title: '特征库',
+    filters: selectedVersion.value !== null ? { version: selectedVersion.value } : undefined,
+    summary: {
+      selected_version: selectedVersion.value,
+      latest_version: latest.value?.version ?? null,
+      release_count: list.value?.items.length ?? 0,
+      pathogen_count: pathogens.size,
+      pending_curate_count: pending.value.length,
+      awaiting_approval_count: pendingApproval.value.length,
+    },
+    data_class: 'D1',
+  }
+})
 
 onMounted(() => {
   void load()

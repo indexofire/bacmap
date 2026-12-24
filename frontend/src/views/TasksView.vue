@@ -11,6 +11,7 @@ import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { useLatestRequest } from '../composables/useLatestRequest'
 import { useTaskDrawer } from '../composables/useTaskDrawer'
+import { publishPageContext } from '../composables/usePageContext'
 import { sortRows } from '../lib/sortRows'
 import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
 import type { TaskRow, TaskState } from '../types'
@@ -438,6 +439,30 @@ watch(
     if (value) openDrawer()
   },
 )
+
+publishPageContext(() => {
+  const source = needsFullScan.value ? orderedAll.value : serverTasks.value
+  const runningCount = source.filter((task) => task.state === 'running').length
+  const awaitingCount = source.filter((task) => task.state === 'awaiting_approval').length
+  const filters: Record<string, unknown> = {}
+  if (stateFilter.value !== 'all') filters.state = stateFilter.value
+  if (typeFilter.value !== 'all') filters.type = typeFilter.value
+  if (range.value !== 'all') filters.range = range.value
+  if (query.value.trim()) filters.q = query.value.trim()
+  return {
+    route: route.fullPath,
+    entity_type: 'tasks',
+    entity_id: '',
+    title: '任务',
+    filters: Object.keys(filters).length ? filters : undefined,
+    summary: {
+      total: filteredCount.value,
+      running: runningCount,
+      awaiting_approval: awaitingCount,
+    },
+    data_class: 'D1',
+  }
+})
 
 onMounted(() => {
   writeRoute()

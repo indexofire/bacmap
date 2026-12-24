@@ -19,9 +19,10 @@ import os
 import secrets
 import sqlite3
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+
+from bacmap.store._sqlite import sqlite_session
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,9 @@ def _validate(migrations: Sequence[Migration]) -> int:
 
 
 def schema_version(db_path: Path) -> int:
-    with closing(sqlite3.connect(db_path, timeout=30.0)) as conn:
-        conn.execute("PRAGMA busy_timeout = 30000")
+    with sqlite_session(
+        db_path, wal=False, foreign_keys=False, row_factory=False
+    ) as conn:
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
@@ -70,11 +72,17 @@ def _backup(db_path: Path, current: int) -> Path:
     )
     try:
         with (
-            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)) as src,
-            closing(sqlite3.connect(tmp, timeout=30.0)) as dst,
+            sqlite_session(
+                db_path,
+                read_only=True,
+                wal=False,
+                foreign_keys=False,
+                row_factory=False,
+            ) as src,
+            sqlite_session(
+                tmp, wal=False, foreign_keys=False, row_factory=False
+            ) as dst,
         ):
-            src.execute("PRAGMA busy_timeout = 30000")
-            dst.execute("PRAGMA busy_timeout = 30000")
             src.backup(dst)
         os.replace(tmp, target)
     except BaseException:
@@ -100,9 +108,13 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
     """把 ``db_path`` 迁移到最新版本，返回迁移后的版本号。"""
     latest = _validate(migrations)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
-    try:
-        conn.execute("PRAGMA busy_timeout = 30000")
+    with sqlite_session(
+        db_path,
+        wal=False,
+        foreign_keys=False,
+        isolation_level=None,
+        row_factory=False,
+    ) as conn:
         current = int(conn.execute("PRAGMA user_version").fetchone()[0])
         _validate_current_version(db_path, current, latest)
         if current == latest:
@@ -128,5 +140,3 @@ def migrate(db_path: Path, migrations: Sequence[Migration]) -> int:
                 conn.execute("ROLLBACK")
             raise
         return latest
-    finally:
-        conn.close()

@@ -20,7 +20,8 @@ from typing import Any
 
 from bacmap.core.analysis.species_canon import UNKNOWN as SPECIES_UNKNOWN
 from bacmap.core.analysis.species_canon import canonical_from_verdict
-from bacmap.core.utils import parse_mlst
+from bacmap.core.summary_schema import SummaryView
+from bacmap.store._sqlite import sqlite_session
 from bacmap.store.catalog import identity_index, list_libraries
 from bacmap.store.migrations import Migration, migrate
 from bacmap.store.strain_index import extract_gene_hits, gene_database_category
@@ -65,25 +66,15 @@ FEATURE_METADATA_FIELDS = (
 
 
 def _summary_species(summary: dict[str, Any]) -> str:
-    sp = ((summary.get("steps", {}) or {}).get("species", {})) or {}
-    if isinstance(sp, dict):
-        return str(sp.get("verdict") or sp.get("species") or "")
-    return ""
+    return SummaryView.from_payload(summary).species_name
 
 
 def _summary_serotype(summary: dict[str, Any]) -> str:
-    sero = ((summary.get("steps", {}) or {}).get("serotype", {})) or {}
-    if isinstance(sero, dict):
-        return str(sero.get("value") or sero.get("sistr") or "")
-    return ""
+    return SummaryView.from_payload(summary).serotype
 
 
 def _summary_mlst_st(summary: dict[str, Any]) -> str:
-    raw = (summary.get("steps", {}) or {}).get("mlst", "")
-    if not raw:
-        return ""
-    st = str(parse_mlst(raw).get("st", ""))
-    return "" if st in ("N/A", "-") else st
+    return SummaryView.from_payload(summary).mlst_st
 
 
 def _gene_names(rows: Any) -> list[str]:
@@ -402,13 +393,15 @@ def _load_analysis_objects(home: Path) -> list[dict[str, Any]]:
 
 @contextmanager
 def _ro_conn(db: Path, *, timeout: float = 30.0) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=timeout)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    try:
+    with sqlite_session(
+        db,
+        timeout=timeout,
+        wal=False,
+        foreign_keys=False,
+        row_factory=True,
+        read_only=True,
+    ) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def _result_summary_sha256(path: Path) -> str:
@@ -676,6 +669,7 @@ def build_candidate(  # noqa: C901
                 )
                 continue
 
+            view = SummaryView.from_payload(summary)
             amr_genes, virulence_genes = _summary_gene_features(summary)
             features: dict[str, Any] = {
                 "species": canonical_from_verdict(
@@ -683,13 +677,11 @@ def build_candidate(  # noqa: C901
                     str(((summary.get("steps", {}).get("dec", {})) or {}).get("ipaH", "")),
                 ),
                 "species_raw": species,
-                "serotype": _summary_serotype(summary),
-                "mlst_st": _summary_mlst_st(summary),
+                "serotype": view.serotype,
+                "mlst_st": view.mlst_st,
                 "amr_genes": amr_genes,
                 "virulence_genes": virulence_genes,
-                "plasmids": _gene_names(
-                    ((summary.get("steps", {}).get("plasmid", {})) or {}).get("plasmidfinder")
-                ),
+                "plasmids": view.plasmid_types,
             }
             for f in FEATURE_METADATA_FIELDS:
                 if meta.get(f):
@@ -893,14 +885,14 @@ BASELINE_MIGRATIONS: tuple[Migration, ...] = (
 def _conn(db_path: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     """sqlite3 的 with 块只提交事务不关闭连接——必须显式 close。"""
     migrate(Path(db_path), BASELINE_MIGRATIONS)
-    conn = sqlite3.connect(
+    with sqlite_session(
         db_path,
         timeout=30.0,
+        wal=True,
+        foreign_keys=True,
         isolation_level=None if immediate else "DEFERRED",
-    )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    try:
+        row_factory=True,
+    ) as conn:
         if immediate:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -913,8 +905,6 @@ def _conn(db_path: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connect
         else:
             with conn:
                 yield conn
-    finally:
-        conn.close()
 
 
 def save_candidate(db_path: Path, task_id: str, manifest: dict, gate: dict) -> None:
@@ -953,23 +943,24 @@ def _stored_candidate_gate_problem(db_path: Path, manifest: dict[str, Any]) -> s
     except (TypeError, ValueError):
         return None
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
-        conn.execute("PRAGMA busy_timeout = 30000")
+        with sqlite_session(
+            db,
+            timeout=30.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        ) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'baseline_candidates'"
+            ).fetchone()
+            if exists is None:
+                return None
+            rows = conn.execute(
+                "SELECT task_id, manifest_json, gate_json FROM baseline_candidates"
+            ).fetchall()
     except sqlite3.Error:
         return None
-    try:
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'baseline_candidates'"
-        ).fetchone()
-        if exists is None:
-            return None
-        rows = conn.execute(
-            "SELECT task_id, manifest_json, gate_json FROM baseline_candidates"
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
     for task_id, raw_manifest, raw_gate in rows:
         try:
             stored_manifest = json.loads(str(raw_manifest or "{}"))

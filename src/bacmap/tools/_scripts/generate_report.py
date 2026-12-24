@@ -37,7 +37,10 @@ from bacmap.core.utils import (
     parse_cgmlst_profile,
     parse_mlst,
 )
-from bacmap.core.verify.deterministic_verifier import DeterministicVerifier
+from bacmap.core.verify.deterministic_verifier import (
+    DeterministicVerifier,
+    VerificationResult,
+)
 
 RESULTS_DIR = RESULTS_DIR
 # Module-level so tests can monkey-patch without touching disk.
@@ -1027,7 +1030,12 @@ def _render_annotation_section(summary: dict) -> str:
     return "\n".join(parts)
 
 
-def generate_html(sample_id: str, summary: dict, verification, output_path: Path):
+def generate_html(
+    sample_id: str,
+    summary: dict,
+    verification: VerificationResult,
+    output_path: Path,
+) -> None:
     steps = summary.get("steps", {})
 
     # gside 版 summary 用 "species" 键（_extract_species 双键兼容旧 fixtures 的 verdict）。
@@ -1711,7 +1719,7 @@ if (typeof d3 !== 'undefined' && typeof phylotree !== 'undefined') {{
 </script>"""
 
 
-def generate_cohort_html(snp_summary: dict, output_path: Path):
+def generate_cohort_html(snp_summary: dict, output_path: Path) -> None:
 
     newick = snp_summary.get("tree_newick", "")
     n_sites = snp_summary.get("n_snp_sites", 0)

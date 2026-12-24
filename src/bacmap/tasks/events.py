@@ -49,6 +49,7 @@ class EventType(StrEnum):
     IMPORT_APPROVED = "import.approved"
     IMPORT_REJECTED = "import.rejected"
     HOTSPOT_MATCH = "hotspot.match"
+    CHAT_MESSAGE = "chat.message"
 
 
 class Event(BaseModel):

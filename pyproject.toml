@@ -96,14 +96,9 @@ exclude_also = [
 python_version = "3.12"
 ignore_missing_imports = true
 warn_unused_ignores = true
+disallow_untyped_defs = true
 # Snakemake 脚本注入全局 snakemake 对象，非普通模块；由运行时契约保证。
 exclude = ['^src/bacmap/workflow/scripts/']
-
-# 领域层（core/store）函数签名必须完整标注——信任边界的 pydantic 模型
-# 与 SQLite 访问都集中在这两层（ADR-02 下层）。上层逐步跟进。
-[[tool.mypy.overrides]]
-module = ["bacmap.core.*", "bacmap.store.*"]
-disallow_untyped_defs = true
 
 # ADR-02：依赖方向契约。core/store/tools 不得导入 agent/tasks/interfaces/workflow。
 [tool.importlinter]
@@ -127,6 +122,19 @@ forbidden_modules = [
     # bacmap.workflow 为命名空间包（无 __init__，grimp 不可见），
     # 其边界由 tests/unit/test_import_boundaries.py 补足。
 ]
+
+# ADR-02：领域底层分层——core 不依赖 store/tools；store 不依赖 tools。
+[[tool.importlinter.contracts]]
+name = "Core layer stays below store and tools"
+type = "forbidden"
+source_modules = ["bacmap.core"]
+forbidden_modules = ["bacmap.store", "bacmap.tools"]
+
+[[tool.importlinter.contracts]]
+name = "Store layer stays below tools"
+type = "forbidden"
+source_modules = ["bacmap.store"]
+forbidden_modules = ["bacmap.tools"]
 
 # v1.5 应用服务层：不得依赖接口层，也不得依赖智能体层（C3：无 LLM 时计划闭环可用）。
 [[tool.importlinter.contracts]]
@@ -164,6 +172,7 @@ source_modules = [
     "bacmap.tasks",
     "bacmap.interfaces",
     "bacmap.research",
+    "bacmap.agent.chat",
     "bacmap.agent.harnesses",
     "bacmap.agent.instructions",
     "bacmap.agent.interpret",
@@ -218,6 +227,7 @@ source_modules = [
     "bacmap.interfaces.i18n",
     "bacmap.interfaces._auth",
     "bacmap.interfaces._security",
+    "bacmap.agent.chat",
     "bacmap.agent.harnesses",
     "bacmap.agent.instructions",
     "bacmap.agent.interpret",

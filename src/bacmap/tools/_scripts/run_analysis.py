@@ -21,8 +21,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from _common import validate_all_sample_names
+
+if TYPE_CHECKING:
+    from bacmap.core.pathogen_registry import WorkflowTables
 
 from bacmap.config import RESULTS_DIR, WORKFLOWS_DIR
 from bacmap.core.analysis.species_modes import SPECIES_MODES
@@ -163,7 +167,7 @@ def interpret_summary(sample: str) -> None:
 
 # 分组一律由 registry 派生（单一事实来源），不再手抄 species 列表；
 # samples.tsv 的 species 值经 resolve_species 双接受（码/标签/显示名）。
-def _registry_tables():
+def _registry_tables() -> WorkflowTables:
     from bacmap.core.pathogen_registry import get_workflow_tables
 
     return get_workflow_tables()

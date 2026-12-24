@@ -17,11 +17,13 @@ import functools
 import json
 import logging
 import re
+import sqlite3
 import threading
+import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from pydantic_ai import (
     Agent,
@@ -50,7 +52,10 @@ from bacmap.agent.chat.agui import (
     RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
+    StateDeltaEvent,
     StateSnapshotEvent,
+    StepFinishedEvent,
+    StepStartedEvent,
     TextMessageContentEvent,
     TextMessageEndEvent,
     TextMessageStartEvent,
@@ -66,6 +71,7 @@ from bacmap.agent.chat.agui import (
     new_id,
 )
 from bacmap.agent.chat.config import BuiltinChatConfig
+from bacmap.agent.chat.external import validate_data_card, validate_ui_action
 from bacmap.agent.chat.types import ChatRunContext
 from bacmap.agent.llm.concurrency import endpoint_limiter
 from bacmap.agent.llm.endpoints import (
@@ -92,6 +98,52 @@ logger = logging.getLogger(__name__)
 _TOOL_RESULT_WIRE_LIMIT = 16_000
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WEB_RBAC_ROLES = frozenset({"admin", "analyst", "researcher", "user"})
+_D1_SAFE_FILTER_KEYS = frozenset(
+    {
+        "species",
+        "species_code",
+        "pathogen",
+        "task_type",
+        "state",
+        "status",
+        "mode",
+        "tab",
+        "view",
+        "sort",
+        "order",
+        "object_type",
+        "panel",
+        "category",
+        "verdict",
+    }
+)
+_DATA_CLASS_BY_NAME: dict[str, DataClass] = {
+    "D0": DataClass.D0,
+    "D1": DataClass.D1,
+    "D2": DataClass.D2,
+    "D3": DataClass.D3,
+    "D4": DataClass.D4,
+}
+_CURATE_FEATURE_FIELDS: tuple[str, ...] = (
+    "species",
+    "serotype",
+    "mlst_st",
+    "isolation_date",
+    "collection_date",
+    "province",
+    "city",
+    "district",
+    "sample_source",
+    "sample_type",
+    "food_category",
+    "outbreak_id",
+)
+_CURATE_REQUIRED_METADATA: tuple[tuple[str, Callable[[dict[str, Any]], bool]], ...] = (
+    ("isolation_date", lambda m: bool(m.get("isolation_date"))),
+    ("province", lambda m: bool(m.get("province") or m.get("city"))),
+    ("sample_source", lambda m: bool(m.get("sample_source"))),
+)
+_CURATE_REP_REASONS = ("representative_dataset_missing", "representative_isolate_missing")
 _ATTACHMENT_SAMPLE_BYTES = 32 * 1024
 _ATTACHMENT_SAMPLE_LINES = 50
 _HOST_PATH_SCRUB_RE = re.compile(
@@ -241,6 +293,254 @@ def _guard_tool_result(fn: Any) -> Any:
     return wrapper
 
 
+class _FilteredTurnContext(NamedTuple):
+    page: dict[str, Any] | None
+    client_context: list[dict[str, str]]
+    redacted: bool
+    active_route: str | None
+    included_class: DataClass
+    max_redacted_class: DataClass
+
+
+def _parse_data_class(raw: Any) -> DataClass:
+    return _DATA_CLASS_BY_NAME.get(str(raw or "D2").strip().upper(), DataClass.D2)
+
+
+def _scrub_route_for_ceiling(
+    route: str, entity_id: str, ceiling: DataClass
+) -> tuple[str, bool]:
+    cleaned = _sanitize_prompt_field(route, 200)
+    if not cleaned:
+        return "", False
+    if ceiling >= DataClass.D2:
+        if classify_text_data_class(cleaned) > ceiling:
+            return "", True
+        return cleaned, False
+    # Below D2: strip entity_id or any D2+ path segment while keeping the safe route prefix.
+    raw_eid = entity_id.strip()
+    leading = "/" if cleaned.startswith("/") else ""
+    parts = [seg for seg in cleaned.split("/") if seg]
+    kept: list[str] = []
+    modified = False
+    for seg in parts:
+        if (raw_eid and seg == raw_eid) or classify_text_data_class(seg) > ceiling:
+            modified = True
+            break
+        kept.append(seg)
+    fallback_root = leading if leading and not modified else ""
+    candidate = f"{leading}{'/'.join(kept)}" if kept else fallback_root
+    if candidate and classify_text_data_class(candidate) > ceiling:
+        return "", True
+    return candidate, modified
+
+
+def _filter_page_filters(
+    raw_filters: Any, ceiling: DataClass, strict_d1: bool
+) -> tuple[dict[str, Any], bool, DataClass, DataClass]:
+    if not isinstance(raw_filters, dict) or not raw_filters:
+        return {}, False, DataClass.D0, DataClass.D0
+    kept: dict[str, Any] = {}
+    redacted = False
+    included = DataClass.D0
+    max_red = DataClass.D0
+    for k, v in list(raw_filters.items())[:30]:
+        key = _sanitize_prompt_field(str(k), 64)
+        if not key:
+            continue
+        if strict_d1:
+            if (
+                key.lower() in _D1_SAFE_FILTER_KEYS
+                and isinstance(v, (bool, int, float, str))
+                and classify_text_data_class(key) <= ceiling
+            ):
+                if isinstance(v, str):
+                    val = _sanitize_prompt_field(v, 64)
+                    v_cls = classify_text_data_class(val)
+                    if v_cls <= ceiling:
+                        kept[key] = val
+                        included = max(included, v_cls)
+                        continue
+                    redacted = True
+                    max_red = max(max_red, v_cls)
+                else:
+                    kept[key] = v
+                continue
+            redacted = True
+            max_red = max(max_red, DataClass.D2, classify_text_data_class(f"{key}={v}"))
+        else:
+            f_cls = classify_text_data_class(f"{key}={v}")
+            if f_cls > ceiling:
+                redacted = True
+                max_red = max(max_red, f_cls)
+            else:
+                kept[key] = _sanitize_prompt_field(v, 120) if isinstance(v, str) else v
+                included = max(included, f_cls)
+    return kept, redacted, included, max_red
+
+
+def _filter_page_summary(
+    raw_summary: Any, ceiling: DataClass, strict_d1: bool
+) -> tuple[dict[str, Any], bool, DataClass, DataClass]:
+    if not isinstance(raw_summary, dict) or not raw_summary:
+        return {}, False, DataClass.D0, DataClass.D0
+    kept: dict[str, Any] = {}
+    redacted = False
+    included = DataClass.D0
+    max_red = DataClass.D0
+    for k, v in list(raw_summary.items())[:30]:
+        key = _sanitize_prompt_field(str(k), 64)
+        if not key:
+            continue
+        if strict_d1:
+            k_cls = classify_text_data_class(key)
+            if isinstance(v, (int, float, bool)) and k_cls <= ceiling:
+                kept[key] = v
+                included = max(included, k_cls)
+            else:
+                redacted = True
+                max_red = max(max_red, DataClass.D2, classify_text_data_class(f"{key}={v}"))
+        else:
+            s_cls = classify_text_data_class(f"{key}={v}")
+            if s_cls > ceiling:
+                redacted = True
+                max_red = max(max_red, s_cls)
+            else:
+                kept[key] = _sanitize_prompt_field(v, 120) if isinstance(v, str) else v
+                included = max(included, s_cls)
+    return kept, redacted, included, max_red
+
+
+def _filter_page_context(
+    page: Any, ceiling: DataClass
+) -> tuple[dict[str, Any] | None, bool, str | None, DataClass, DataClass]:
+    if page is None:
+        return None, False, None, DataClass.D0, DataClass.D0
+    declared = _parse_data_class(getattr(page, "data_class", "D2"))
+    strict_d1 = ceiling < DataClass.D2 or (declared >= DataClass.D3 and ceiling < declared)
+    raw_eid = _sanitize_prompt_field(str(getattr(page, "entity_id", "") or ""), 120)
+    safe: dict[str, Any] = {}
+    redacted = False
+    included = DataClass.D0
+    max_red = DataClass.D0
+
+    raw_route = str(getattr(page, "route", "") or "")
+    safe_route, route_red = _scrub_route_for_ceiling(raw_route, raw_eid, ceiling)
+    if route_red:
+        redacted = True
+        max_red = max(max_red, DataClass.D2, classify_text_data_class(raw_route))
+    if safe_route:
+        safe["route"] = safe_route
+        included = max(included, classify_text_data_class(safe_route))
+
+    raw_etype = _sanitize_prompt_field(str(getattr(page, "entity_type", "") or ""), 40)
+    if raw_etype:
+        et_cls = classify_text_data_class(raw_etype)
+        if et_cls <= ceiling:
+            safe["entity_type"] = raw_etype
+            included = max(included, et_cls)
+        else:
+            redacted = True
+            max_red = max(max_red, et_cls)
+
+    raw_title = _sanitize_prompt_field(str(getattr(page, "title", "") or ""), 120)
+    if raw_title:
+        t_cls = classify_text_data_class(raw_title)
+        if t_cls <= ceiling and not (strict_d1 and raw_eid and raw_eid in raw_title):
+            safe["title"] = raw_title
+            included = max(included, t_cls)
+        else:
+            redacted = True
+            max_red = max(max_red, DataClass.D2 if strict_d1 else t_cls, t_cls)
+
+    if raw_eid:
+        eid_cls = max(DataClass.D2, classify_text_data_class(raw_eid))
+        if strict_d1 or eid_cls > ceiling:
+            redacted = True
+            max_red = max(max_red, eid_cls)
+        else:
+            safe["entity_id"] = raw_eid
+            included = max(included, eid_cls)
+
+    raw_selected = getattr(page, "selected_ids", None) or []
+    if raw_selected:
+        sel_list = [
+            _sanitize_prompt_field(str(x), 120)
+            for x in raw_selected[:50]
+            if str(x).strip()
+        ]
+        sel_cls = max(DataClass.D2, classify_text_data_class(" ".join(sel_list)))
+        if strict_d1 or sel_cls > ceiling:
+            redacted = True
+            max_red = max(max_red, sel_cls)
+        elif sel_list:
+            safe["selected_ids"] = sel_list
+            included = max(included, sel_cls)
+
+    f_kept, f_red, f_inc, f_mred = _filter_page_filters(
+        getattr(page, "filters", None), ceiling, strict_d1
+    )
+    if f_kept:
+        safe["filters"] = f_kept
+    redacted = redacted or f_red
+    included = max(included, f_inc)
+    max_red = max(max_red, f_mred)
+
+    s_kept, s_red, s_inc, s_mred = _filter_page_summary(
+        getattr(page, "summary", None), ceiling, strict_d1
+    )
+    if s_kept:
+        safe["summary"] = s_kept
+    redacted = redacted or s_red
+    included = max(included, s_inc)
+    max_red = max(max_red, s_mred)
+
+    active_route = safe.get("route") or None
+    return (safe or None), redacted, active_route, included, max_red
+
+
+def _filter_client_context(
+    items: list[dict[str, str]], ceiling: DataClass
+) -> tuple[list[dict[str, str]], bool, DataClass, DataClass]:
+    kept: list[dict[str, str]] = []
+    redacted = False
+    included = DataClass.D0
+    max_red = DataClass.D0
+    for item in items[:20]:
+        if not isinstance(item, dict):
+            continue
+        desc = _sanitize_prompt_field(str(item.get("description", "") or ""), 200)
+        val = _sanitize_prompt_field(str(item.get("value", "") or ""), 1000)
+        if not (desc or val):
+            continue
+        item_cls = classify_text_data_class(f"{desc}: {val}")
+        if item_cls > ceiling:
+            redacted = True
+            max_red = max(max_red, item_cls)
+        else:
+            kept.append({"description": desc, "value": val})
+            included = max(included, item_cls)
+    return kept, redacted, included, max_red
+
+
+def _filter_turn_context(
+    ctx: ChatRunContext, ceiling: DataClass
+) -> _FilteredTurnContext:
+    page, page_red, active_route, page_inc, page_mred = _filter_page_context(
+        ctx.page_context, ceiling
+    )
+    c_items, c_red, c_inc, c_mred = _filter_client_context(
+        ctx.client_context, ceiling
+    )
+    return _FilteredTurnContext(
+        page=page,
+        client_context=c_items,
+        redacted=page_red or c_red,
+        active_route=active_route,
+        included_class=max(page_inc, c_inc),
+        max_redacted_class=max(page_mred, c_mred),
+    )
+
+
 def _page_context_class(page: Any) -> DataClass:
     parts = [
         str(getattr(page, "entity_type", "") or ""),
@@ -249,7 +549,7 @@ def _page_context_class(page: Any) -> DataClass:
         str(getattr(page, "title", "") or ""),
     ]
     classified = classify_text_data_class("\n".join(parts))
-    if getattr(page, "entity_id", ""):
+    if getattr(page, "entity_id", "") or getattr(page, "selected_ids", None):
         classified = max(classified, DataClass.D2)
     return classified
 
@@ -1055,6 +1355,488 @@ class _GaxisChatTooling:
         return tools
 
 
+def _build_curate_preview_view(
+    home: Path,
+    manifest: dict[str, Any],
+    gate: dict[str, Any],
+    *,
+    computed_in_ms: int | None = None,
+) -> dict[str, Any]:
+    """Project curate manifest + gate to the CurateCandidatePanel shape (ADR-02 pure)."""
+    from bacmap.store import baseline
+    from bacmap.store.strain_metadata import StrainMetadataService
+
+    meta_path = baseline.metadata_db_path(home)
+    meta_svc: StrainMetadataService | None = (
+        StrainMetadataService(meta_path) if meta_path.is_file() else None
+    )
+
+    def _missing_meta(isolate: str) -> list[str]:
+        if meta_svc is None:
+            return [name for name, _ in _CURATE_REQUIRED_METADATA]
+        try:
+            rec = meta_svc.get(isolate)
+        except sqlite3.Error:
+            return [name for name, _ in _CURATE_REQUIRED_METADATA]
+        data = rec.to_dict() if rec is not None else None
+        if not data:
+            return [name for name, _ in _CURATE_REQUIRED_METADATA]
+        return [name for name, ok in _CURATE_REQUIRED_METADATA if not ok(data)]
+
+    try:
+        raw_strains = manifest.get("strains")
+        strains = (
+            [r for r in raw_strains if isinstance(r, dict)]
+            if isinstance(raw_strains, list)
+            else []
+        )
+        raw_excluded = manifest.get("excluded")
+        excluded = (
+            [r for r in raw_excluded if isinstance(r, dict)]
+            if isinstance(raw_excluded, list)
+            else []
+        )
+        raw_superseded = manifest.get("superseded")
+        superseded = (
+            [r for r in raw_superseded if isinstance(r, dict)]
+            if isinstance(raw_superseded, list)
+            else []
+        )
+        raw_rep = manifest.get("representative_runs")
+        rep_in: dict[str, Any] = raw_rep if isinstance(raw_rep, dict) else {}
+
+        alternatives: dict[str, list[str]] = {}
+        for row in superseded:
+            iso = str(row.get("isolate_id") or "")
+            ds = str(row.get("dataset_id") or "")
+            if iso and ds:
+                alternatives.setdefault(iso, []).append(ds)
+
+        excluded_out: list[dict[str, Any]] = []
+        for row in excluded:
+            item: dict[str, Any] = {
+                "strain_id": str(row.get("strain_id") or ""),
+                "isolate_id": str(row.get("isolate_id") or row.get("strain_id") or ""),
+                "reason": str(row.get("reason") or ""),
+            }
+            reasons = {p for p in item["reason"].split(",") if p}
+            if "metadata_ok" in reasons:
+                item["missing"] = _missing_meta(item["isolate_id"] or item["strain_id"])
+            excluded_out.append(item)
+
+        strains_out: list[dict[str, Any]] = []
+        for rec in strains:
+            raw_features = rec.get("features")
+            features: dict[str, Any] = raw_features if isinstance(raw_features, dict) else {}
+            entry: dict[str, Any] = {
+                "strain_id": str(rec.get("strain_id") or ""),
+                "isolate_id": str(rec.get("isolate_id") or rec.get("strain_id") or ""),
+                "run_id": str(rec["run_id"]) if rec.get("run_id") else None,
+            }
+            for fname in _CURATE_FEATURE_FIELDS:
+                val = features.get(fname)
+                if val not in (None, ""):
+                    entry[fname] = val
+            strains_out.append(entry)
+
+        representative: dict[str, dict[str, Any]] = {}
+        for iso, info in rep_in.items():
+            data = info if isinstance(info, dict) else {}
+            representative[str(iso)] = {
+                "dataset_id": str(data.get("dataset_id") or ""),
+                "run_id": str(data["run_id"]) if data.get("run_id") else None,
+                "object_version": data.get("object_version"),
+                "reason": str(data.get("reason") or ""),
+                "alternatives": alternatives.get(str(iso), []),
+            }
+
+        raw_details = gate.get("details")
+        details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+        raw_problems = details.get("problems")
+        problems = [str(p) for p in raw_problems] if isinstance(raw_problems, list) else []
+        n_rep_ex = sum(1 for item in excluded_out if item["reason"] in _CURATE_REP_REASONS)
+        return {
+            "schema": "bacmap.curate_candidate_view/1",
+            "scope": manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {},
+            "computed_in_ms": computed_in_ms,
+            "n_scanned": len(strains_out) + len(superseded) + (len(excluded_out) - n_rep_ex),
+            "n_strains": len(strains_out),
+            "n_excluded": len(excluded_out),
+            "n_superseded": len(superseded),
+            "gate": {
+                "gate": str(gate.get("gate") or "baseline_release"),
+                "verdict": str(gate.get("verdict") or ""),
+                "problems": problems,
+                "evaluated_at": gate.get("evaluated_at"),
+                "manifest_sha256": gate.get("manifest_sha256"),
+            },
+            "strains": strains_out,
+            "excluded": excluded_out,
+            "superseded": [
+                {
+                    "isolate_id": str(row.get("isolate_id") or ""),
+                    "dataset_id": str(row.get("dataset_id") or ""),
+                    "reason": str(row.get("reason") or ""),
+                }
+                for row in superseded
+            ],
+            "representative_runs": representative,
+        }
+    finally:
+        if meta_svc is not None:
+            meta_svc.close()
+
+
+class _UiActionTooling:
+    """只读 / 预填前端 UI 动作工具（ADR-21：严禁写操作或自动确认计划）。"""
+
+    def __init__(
+        self,
+        actor: Any,
+        ceiling: DataClass,
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
+        role: str | None = None,
+    ) -> None:
+        self._actor = actor
+        self._ceiling = ceiling
+        self._side = side
+        self._endpoint = endpoint
+        self._purpose = purpose
+        self._role = role
+
+    def _emit_action(self, raw: dict[str, Any], tool_name: str) -> str:
+        validated = validate_ui_action(raw, can_read_all=bool(self._actor.can_read_all))
+        if validated is None:
+            return _dump({"error": "invalid or disallowed ui action"})
+        self._side.append(CustomEvent(name="bacmap.ui_action", value=validated))
+        reply = _dump(
+            {
+                "ok": True,
+                "action": validated["action"],
+                "label": validated["label"],
+            }
+        )
+        return _guard_tool_output_for_ceiling(
+            reply,
+            self._ceiling,
+            tool_name=tool_name,
+            endpoint=self._endpoint,
+            purpose=self._purpose,
+            role=self._role,
+        )
+
+    @_guard_tool_result
+    def ui_navigate(
+        self,
+        route: str,
+        label: str = "",
+        query: dict[str, str] | None = None,
+    ) -> str:
+        """向前端发送只读导航动作卡片，引导用户跳转到控制台内部页面。"""
+        return self._emit_action(
+            {
+                "action": "ui_navigate",
+                "label": label or f"打开 {route}",
+                "route": route,
+                "query": query,
+            },
+            "bacmap_ui_navigate",
+        )
+
+    @_guard_tool_result
+    def ui_open_entity(
+        self,
+        entity_type: str,
+        entity_id: str,
+        label: str = "",
+    ) -> str:
+        """向前端发送只读实体打开动作卡片（样本/菌株/运行/任务/计划等）。"""
+        return self._emit_action(
+            {
+                "action": "ui_open_entity",
+                "label": label or f"查看 {entity_type} {entity_id}",
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+            },
+            "bacmap_ui_open_entity",
+        )
+
+    @_guard_tool_result
+    def ui_prefill_task_drawer(
+        self,
+        task_type: Literal["analyze", "curate"],
+        label: str = "",
+        scope: dict[str, Any] | None = None,
+    ) -> str:
+        """预填任务提交抽屉（只填表单不自动提交；curate 仅对全库只读角色开放）。"""
+        if task_type == "curate" and not self._actor.can_read_all:
+            return _dump(
+                {"error": "curate task drawer prefill requires full-library read access"}
+            )
+        return self._emit_action(
+            {
+                "action": "ui_prefill_task_drawer",
+                "label": label or f"预填 {task_type} 任务",
+                "task_type": task_type,
+                "scope": scope or {},
+            },
+            "bacmap_ui_prefill_task_drawer",
+        )
+
+    def tools(self) -> list[Tool]:
+        return [
+            Tool(
+                self.ui_navigate,
+                name="bacmap_ui_navigate",
+                description=(
+                    "Emit a read-only navigation card pointing to an allowlisted "
+                    "bacmap console route (e.g. /samples, /tasks, /baselines)."
+                ),
+            ),
+            Tool(
+                self.ui_open_entity,
+                name="bacmap_ui_open_entity",
+                description=(
+                    "Emit a read-only card to open a specific bacmap entity "
+                    "(sample, isolate, specimen, run, task, plan, study, hotspot, claim, gom)."
+                ),
+            ),
+            Tool(
+                self.ui_prefill_task_drawer,
+                name="bacmap_ui_prefill_task_drawer",
+                description=(
+                    "Emit a card that prefills the task drawer form for analyze or curate "
+                    "without submitting or confirming anything."
+                ),
+            ),
+        ]
+
+
+class _DataCardTooling:
+    """生成式领域 UI 卡片工具（表格 / 实体芯片 / 特征库候选预览，全只读）。"""
+
+    def __init__(
+        self,
+        home: Path,
+        actor: Any,
+        ceiling: DataClass,
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
+        purpose: str = "chat",
+        role: str | None = None,
+    ) -> None:
+        self._home = Path(home)
+        self._actor = actor
+        self._ceiling = ceiling
+        self._side = side
+        self._endpoint = endpoint
+        self._purpose = purpose
+        self._role = role
+
+    def _check_card_ceiling(self, payload: dict[str, Any], tool_name: str) -> str | None:
+        if self._ceiling >= DataClass.D4:
+            return None
+        classified = classify_text_data_class(_dump(payload))
+        if classified <= self._ceiling:
+            return None
+        audit_llm_event(
+            "llm.tool_redact",
+            purpose=self._purpose,
+            endpoint=self._endpoint.name if self._endpoint is not None else "unknown",
+            location=self._endpoint.location if self._endpoint is not None else "unknown",
+            tool=tool_name,
+            data_class=classified,
+            ceiling=self._ceiling,
+            role=self._role,
+            reason="data_card_exceeds_effective_ceiling",
+        )
+        return _dump(
+            {
+                "withheld": True,
+                "tool": tool_name,
+                "reason": (
+                    f"data card classified as {classified.name} exceeds "
+                    f"effective data ceiling {self._ceiling.name}"
+                ),
+            }
+        )
+
+    @_guard_tool_result
+    def present_table(
+        self,
+        title: str,
+        columns: list[str],
+        rows: list[list[str | int | float | bool | None]],
+        note: str = "",
+    ) -> str:
+        """在对话中渲染结构化只读数据表卡片（受当前数据级别上限约束）。"""
+        validated = validate_data_card(
+            {
+                "kind": "table",
+                "title": title,
+                "columns": columns,
+                "rows": rows,
+                "note": note or None,
+            },
+            can_read_all=bool(self._actor.can_read_all),
+        )
+        if validated is None:
+            return _dump({"error": "invalid table card payload"})
+        blocked = self._check_card_ceiling(validated, "bacmap_present_table")
+        if blocked is not None:
+            return blocked
+        self._side.append(CustomEvent(name="bacmap.data_card", value=validated))
+        return _dump(
+            {
+                "ok": True,
+                "kind": "table",
+                "title": validated["title"],
+                "row_count": len(validated["rows"]),
+            }
+        )
+
+    @_guard_tool_result
+    def present_entities(
+        self,
+        title: str,
+        items: list[dict[str, str]],
+    ) -> str:
+        """在对话中渲染可点击实体芯片列表卡片（受当前数据级别上限约束）。"""
+        validated = validate_data_card(
+            {
+                "kind": "entities",
+                "title": title,
+                "items": items,
+            },
+            can_read_all=bool(self._actor.can_read_all),
+        )
+        if validated is None:
+            return _dump({"error": "invalid entities card payload"})
+        blocked = self._check_card_ceiling(validated, "bacmap_present_entities")
+        if blocked is not None:
+            return blocked
+        self._side.append(CustomEvent(name="bacmap.data_card", value=validated))
+        return _dump(
+            {
+                "ok": True,
+                "kind": "entities",
+                "title": validated["title"],
+                "count": len(validated["items"]),
+            }
+        )
+
+    @_guard_tool_result
+    def preview_curate_candidate(
+        self,
+        pathogen: str = "",
+        strains: list[str] | None = None,
+        representative_dataset: dict[str, str] | None = None,
+    ) -> str:
+        """只读预览特征库候选清单与发布门结论（零写库，仅 D2+ 全库只读角色可用）。"""
+        if not self._actor.can_read_all:
+            return _dump({"error": "curate preview requires full-library read access"})
+        if self._ceiling < DataClass.D2:
+            return _dump({"withheld": True, "reason": "data ceiling below D2"})
+        from pydantic import ValidationError
+
+        from bacmap.store import baseline
+        from bacmap.tasks import gates
+        from bacmap.tasks.params import CurateParams
+
+        raw_scope: dict[str, Any] = {}
+        if pathogen.strip():
+            raw_scope["pathogen"] = pathogen.strip()
+        if strains:
+            raw_scope["strains"] = list(strains)
+        if representative_dataset:
+            raw_scope["representative_dataset"] = dict(representative_dataset)
+        try:
+            params = CurateParams.model_validate({"scope": raw_scope})
+        except ValidationError as exc:
+            errors = exc.errors()
+            detail = str(errors[0].get("msg", "")) if errors else str(exc)
+            return _dump({"error": f"invalid curate scope: {detail}"})
+        scope = params.scope.model_dump(mode="json", exclude_none=True)
+        started = time.perf_counter()
+        manifest = baseline.build_candidate(self._home, scope)
+        gate = gates.evaluate_baseline_release(manifest).model_dump(mode="json")
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        view = _build_curate_preview_view(
+            self._home, manifest, gate, computed_in_ms=elapsed_ms
+        )
+        pathogen_label = scope.get("pathogen")
+        title = f"特征库候选预览（{pathogen_label}）" if pathogen_label else "特征库候选预览"
+        validated = validate_data_card(
+            {
+                "kind": "curate_preview",
+                "title": title,
+                "scope": scope,
+                "candidate": view,
+            },
+            can_read_all=True,
+        )
+        if validated is None:
+            return _dump({"error": "failed to validate curate preview card"})
+        self._side.append(CustomEvent(name="bacmap.data_card", value=validated))
+        summary = _dump(
+            {
+                "ok": True,
+                "kind": "curate_preview",
+                "scope": scope,
+                "n_scanned": view["n_scanned"],
+                "n_strains": view["n_strains"],
+                "n_excluded": view["n_excluded"],
+                "n_superseded": view["n_superseded"],
+                "gate_verdict": view["gate"]["verdict"],
+                "problems": view["gate"]["problems"][:20],
+            }
+        )
+        return _guard_tool_output_for_ceiling(
+            summary,
+            self._ceiling,
+            tool_name="bacmap_preview_curate_candidate",
+            endpoint=self._endpoint,
+            purpose=self._purpose,
+            role=self._role,
+        )
+
+    def tools(self) -> list[Tool]:
+        tools = [
+            Tool(
+                self.present_table,
+                name="bacmap_present_table",
+                description=(
+                    "Present a structured interactive read-only table card inline "
+                    "in chat (<= 20 columns, <= 100 rows)."
+                ),
+            ),
+            Tool(
+                self.present_entities,
+                name="bacmap_present_entities",
+                description=(
+                    "Present a list of clickable entity chip links inline in chat "
+                    "(<= 50 items)."
+                ),
+            ),
+        ]
+        if self._actor.can_read_all and self._ceiling >= DataClass.D2:
+            tools.append(
+                Tool(
+                    self.preview_curate_candidate,
+                    name="bacmap_preview_curate_candidate",
+                    description=(
+                        "Read-only preview of a baseline curate candidate and release gate "
+                        "evaluation (zero DB writes; requires D2+ full-library read access)."
+                    ),
+                )
+            )
+        return tools
+
+
 class BuiltinChatBackend:
     """内置对话后端：pydantic-ai 流式智能体 + bacmap 工具面。"""
 
@@ -1099,6 +1881,39 @@ class BuiltinChatBackend:
         return endpoint, ceiling
 
     # ---- 说明书 -----------------------------------------------------------------
+
+    @staticmethod
+    def _format_context_instructions(filtered: _FilteredTurnContext) -> list[str]:
+        sections: list[str] = []
+        if filtered.page:
+            page_bits: list[str] = []
+            etype = filtered.page.get("entity_type", "")
+            eid = filtered.page.get("entity_id", "")
+            route = filtered.page.get("route", "")
+            title = filtered.page.get("title", "")
+            head = " ".join(x for x in (etype, eid) if x)
+            if route:
+                head = f"{head} ({route})".strip()
+            if title:
+                head = f"{head} {title}".strip()
+            if head:
+                page_bits.append(f"当前用户正在浏览: {head}")
+            if filtered.page.get("filters"):
+                page_bits.append(f"页面过滤条件: {_dump(filtered.page['filters'])}")
+            if filtered.page.get("selected_ids"):
+                page_bits.append(f"已选实体: {_dump(filtered.page['selected_ids'])}")
+            if filtered.page.get("summary"):
+                page_bits.append(f"页面统计摘要: {_dump(filtered.page['summary'])}")
+            if page_bits:
+                sections.append("\n".join(page_bits))
+        if filtered.client_context:
+            ctx_lines = ["页面补充上下文:"]
+            for item in filtered.client_context:
+                desc = item.get("description", "")
+                val = item.get("value", "")
+                ctx_lines.append(f"- {desc}: {val}" if desc and val else f"- {desc or val}")
+            sections.append("\n".join(ctx_lines))
+        return sections
 
     def _instructions(
         self, ctx: ChatRunContext, *, ceiling: DataClass | None = None
@@ -1156,19 +1971,11 @@ class BuiltinChatBackend:
         extra = self._chat_config.system_prompt_extra.strip()
         if extra:
             parts.append(extra)
-        page = ctx.page_context
-        if (
-            page is not None
-            and effective_ceiling >= DataClass.D2
-            and _page_context_class(page) <= effective_ceiling
-            and (page.entity_type or page.route)
-        ):
-            entity_type = _sanitize_prompt_field(page.entity_type, 40)
-            entity_id = _sanitize_prompt_field(page.entity_id, 120)
-            route = _sanitize_prompt_field(page.route, 200)
-            parts.append(
-                f"当前用户正在浏览: {entity_type} {entity_id} ({route})".strip()
+        parts.extend(
+            self._format_context_instructions(
+                _filter_turn_context(ctx, effective_ceiling)
             )
+        )
         return "\n".join(parts)
 
     # ---- 工具面 -----------------------------------------------------------------
@@ -1379,6 +2186,43 @@ class BuiltinChatBackend:
             ),
         ]
 
+    def _ui_action_tools(
+        self,
+        ctx: ChatRunContext,
+        ceiling: DataClass,
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
+    ) -> list[Tool]:
+        tooling = _UiActionTooling(
+            ctx.actor,
+            ceiling,
+            side,
+            endpoint=endpoint,
+            purpose=self._chat_config.purpose or "chat",
+            role=self._policy_role(ctx.actor),
+        )
+        return tooling.tools()
+
+    def _data_card_tools(
+        self,
+        ctx: ChatRunContext,
+        ceiling: DataClass,
+        side: Any,
+        *,
+        endpoint: LlmEndpoint | None = None,
+    ) -> list[Tool]:
+        tooling = _DataCardTooling(
+            self._home,
+            ctx.actor,
+            ceiling,
+            side,
+            endpoint=endpoint,
+            purpose=self._chat_config.purpose or "chat",
+            role=self._policy_role(ctx.actor),
+        )
+        return tooling.tools()
+
     def _build_tools(
         self,
         ctx: ChatRunContext,
@@ -1403,6 +2247,8 @@ class BuiltinChatBackend:
         tools.extend(
             self._plan_tools(ctx, side, ceiling=ceiling, endpoint=endpoint)
         )
+        tools.extend(self._ui_action_tools(ctx, ceiling, side, endpoint=endpoint))
+        tools.extend(self._data_card_tools(ctx, ceiling, side, endpoint=endpoint))
         return tools
 
     # ---- 历史转换 -----------------------------------------------------------------
@@ -1438,32 +2284,31 @@ class BuiltinChatBackend:
         history: list[Any],
         *,
         role: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Classify the exact current-turn payload before any model call.
 
         The user message and replayed history must fit the effective ceiling;
-        page context / attachment metadata are auxiliary and are stripped when
-        they exceed it (fail-closed omission, never sent).
+        rich page context / client context / attachment metadata are filtered
+        down to fields within the ceiling (fail-closed omission, never sent).
+        Returns True when any page-context or client-context field was redacted.
         """
         purpose = self._chat_config.purpose or "chat"
         message_class = classify_text_data_class(ctx.message)
         included_classes: list[DataClass] = [message_class]
-        page = ctx.page_context
-        if page is not None:
-            page_class = _page_context_class(page)
-            if ceiling < DataClass.D2 or page_class > ceiling:
-                audit_llm_event(
-                    "llm.redact",
-                    purpose=purpose,
-                    endpoint=endpoint.name,
-                    location=endpoint.location,
-                    data_class=page_class,
-                    ceiling=ceiling,
-                    role=role,
-                    reason="page_context",
-                )
-            else:
-                included_classes.append(page_class)
+        filtered = _filter_turn_context(ctx, ceiling)
+        if filtered.redacted:
+            audit_llm_event(
+                "llm.redact",
+                purpose=purpose,
+                endpoint=endpoint.name,
+                location=endpoint.location,
+                data_class=filtered.max_redacted_class,
+                ceiling=ceiling,
+                role=role,
+                reason="page_context",
+            )
+        if filtered.included_class > DataClass.D0:
+            included_classes.append(filtered.included_class)
         for item in ctx.attachments:
             metadata_class = _attachment_metadata_class(item)
             if ceiling < DataClass.D2 or metadata_class > ceiling:
@@ -1531,6 +2376,7 @@ class BuiltinChatBackend:
             self._llm_config.policy,
             role=role,
         )
+        return filtered.redacted
 
     # ---- 流式运行 -----------------------------------------------------------------
 
@@ -1550,6 +2396,7 @@ class BuiltinChatBackend:
             logger.warning("chat endpoint policy rejected: %s", exc)
             yield RunErrorEvent(message=_safe_error(exc))
             return
+        preview_context = _filter_turn_context(ctx, ceiling)
         yield StateSnapshotEvent(
             snapshot={
                 "session_id": ctx.session_id,
@@ -1558,23 +2405,44 @@ class BuiltinChatBackend:
                 "endpoint": endpoint.name,
                 "location": endpoint.location,
                 "data_class_ceiling": ceiling.name,
+                "context_redacted": False,
+                "active_route": preview_context.active_route,
+                "phase": "policy",
+                "queue_waiting": False,
             }
         )
+        yield StepStartedEvent(stepName="policy_check")
         history = self._model_history(ctx.history, ceiling=ceiling)
         try:
-            self._enforce_turn_policy(
+            context_redacted = self._enforce_turn_policy(
                 endpoint, ceiling, ctx, history, role=role
             )
         except DataClassViolationError as exc:
+            yield StepFinishedEvent(stepName="policy_check")
             logger.warning("chat data policy blocked: %s", exc)
             yield RunErrorEvent(message=str(exc), code="data_policy")
             return
+        yield StepFinishedEvent(stepName="policy_check")
         limiter = endpoint_limiter(endpoint)
         was_queued = limiter.is_full()
         if was_queued:
+            yield StateDeltaEvent(
+                delta=[
+                    {"op": "replace", "path": "/context_redacted", "value": context_redacted},
+                    {"op": "replace", "path": "/phase", "value": "queued"},
+                    {"op": "replace", "path": "/queue_waiting", "value": True},
+                ]
+            )
             yield CustomEvent(
                 name="bacmap.queue_status",
                 value={"queued": True, "endpoint": endpoint.name},
+            )
+        else:
+            yield StateDeltaEvent(
+                delta=[
+                    {"op": "replace", "path": "/context_redacted", "value": context_redacted},
+                    {"op": "replace", "path": "/phase", "value": "running"},
+                ]
             )
         try:
             async with limiter.async_slot(
@@ -1584,6 +2452,12 @@ class BuiltinChatBackend:
                     yield CustomEvent(
                         name="bacmap.queue_status",
                         value={"queued": False, "endpoint": endpoint.name},
+                    )
+                    yield StateDeltaEvent(
+                        delta=[
+                            {"op": "replace", "path": "/queue_waiting", "value": False},
+                            {"op": "replace", "path": "/phase", "value": "running"},
+                        ]
                     )
                 side = _SideEventBuffer()
                 agent = Agent(
@@ -1615,17 +2489,66 @@ class BuiltinChatBackend:
     ) -> AsyncIterator[AgUiEvent]:
         if history is None:
             history = self._model_history(ctx.history, ceiling=ceiling)
+        phase = "running"
+        pending_interrupt: dict[str, Any] | None = None
         async with agent.iter(ctx.message, message_history=history) as run:
             async for node in run:
                 if isinstance(node, ModelRequestNode):
+                    if phase != "running":
+                        phase = "running"
+                        yield StateDeltaEvent(
+                            delta=[{"op": "replace", "path": "/phase", "value": "running"}]
+                        )
+                    yield StepStartedEvent(stepName="model_turn")
                     async with node.stream(run.ctx) as req_stream:
                         async for event in self._stream_model_events(req_stream, ctx):
                             yield event
+                    yield StepFinishedEvent(stepName="model_turn")
                 elif isinstance(node, CallToolsNode):
+                    tool_step_open = False
                     async with node.stream(run.ctx) as handle_stream:
                         async for event in self._stream_tool_events(handle_stream, side):
+                            if not tool_step_open:
+                                tool_step_open = True
+                                if phase != "tools":
+                                    phase = "tools"
+                                    yield StateDeltaEvent(
+                                        delta=[
+                                            {
+                                                "op": "replace",
+                                                "path": "/phase",
+                                                "value": "tools",
+                                            }
+                                        ]
+                                    )
+                                yield StepStartedEvent(stepName="tool_execution")
+                            if (
+                                isinstance(event, CustomEvent)
+                                and event.name == "bacmap.plan_card"
+                                and isinstance(event.value, dict)
+                                and event.value.get("state") == "awaiting_confirmation"
+                            ):
+                                pending_interrupt = {
+                                    "type": "plan_confirmation",
+                                    "plan_id": str(event.value.get("plan_id") or ""),
+                                    "version": event.value.get("version"),
+                                    "plan_hash": str(event.value.get("plan_hash") or ""),
+                                }
                             yield event
-        yield RunFinishedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
+                    if tool_step_open:
+                        yield StepFinishedEvent(stepName="tool_execution")
+        yield StateDeltaEvent(
+            delta=[{"op": "replace", "path": "/phase", "value": "done"}]
+        )
+        if pending_interrupt is not None:
+            yield RunFinishedEvent(
+                threadId=ctx.thread_id,
+                runId=ctx.run_id,
+                outcome="interrupt",
+                interrupt=pending_interrupt,
+            )
+        else:
+            yield RunFinishedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
 
     async def _stream_model_events(
         self, req_stream: Any, ctx: ChatRunContext

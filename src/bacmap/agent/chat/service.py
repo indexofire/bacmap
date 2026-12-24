@@ -31,9 +31,11 @@ from bacmap.agent.chat.agui import (
 )
 from bacmap.agent.chat.config import WebChatConfig
 from bacmap.agent.chat.external import (
+    validate_data_card,
     validate_figure_ref,
     validate_plan_card_ref,
     validate_task_ref,
+    validate_ui_action,
 )
 from bacmap.agent.chat.types import (
     BackendInfo,
@@ -48,7 +50,13 @@ from bacmap.store.chat import ChatStore
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 16_000
-_CARD_EVENTS = ("bacmap.plan_card", "bacmap.task_ref", "bacmap.figure_ref")
+_CARD_EVENTS = (
+    "bacmap.plan_card",
+    "bacmap.task_ref",
+    "bacmap.figure_ref",
+    "bacmap.ui_action",
+    "bacmap.data_card",
+)
 _STREAM_CLOSE_TIMEOUT = 2.0
 
 _ACTIVE_RUNS: set[tuple[str, str]] = set()
@@ -352,6 +360,9 @@ class ChatOrchestrator:
         thread_id: str | None = None,
         run_id: str | None = None,
         attachments: list[ChatAttachment] | None = None,
+        client_context: list[dict[str, str]] | None = None,
+        client_state: dict[str, Any] | None = None,
+        client_tools: list[dict[str, Any]] | None = None,
         _claimed_key: tuple[str, str] | None = None,
     ) -> AsyncIterator[AgUiEvent]:
         text = message.strip()
@@ -413,6 +424,9 @@ class ChatOrchestrator:
                 page_context=page_context,
                 attachments=attachments or [],
                 backend_id=resolved_backend_id,
+                client_context=client_context or [],
+                client_state=client_state or {},
+                client_tools=client_tools or [],
             )
             collector = _RunCollector(
                 self._db,
@@ -483,13 +497,13 @@ class _RunCollector:
     def collect(self, event: AgUiEvent) -> AgUiEvent | None:
         if isinstance(event, CustomEvent):
             if event.name in _CARD_EVENTS:
-                card = self._project_card(event)
-                if card is None:
+                projected = self._project_card(event)
+                if projected is None:
                     return None
+                card, sse_value = projected
                 self._cards.append(card)
                 self._link_tasks(card)
-                value = {key: item for key, item in card.items() if key != "kind"}
-                return CustomEvent(name=event.name, value=value)
+                return CustomEvent(name=event.name, value=sse_value)
             if event.name == "bacmap.queue_status":
                 raw = event.value if isinstance(event.value, dict) else {}
                 queued = raw.get("queued")
@@ -667,17 +681,38 @@ class _RunCollector:
                 return None
         return {"kind": "bacmap.figure_ref", **value}
 
-    def _project_card(self, event: CustomEvent) -> dict[str, Any] | None:
+    def _project_card(
+        self, event: CustomEvent
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         raw_value = event.value if isinstance(event.value, dict) else {}
         if event.name == "bacmap.plan_card":
-            return self._plan_card(raw_value)
+            card = self._plan_card(raw_value)
+            if card is None:
+                return None
+            return card, {k: v for k, v in card.items() if k != "kind"}
         if event.name == "bacmap.task_ref":
             value = validate_task_ref(raw_value)
             if value is None or not self._task_visible(value["task_id"]):
                 return None
-            return {"kind": "bacmap.task_ref", **value}
+            return {"kind": "bacmap.task_ref", **value}, value
         if event.name == "bacmap.figure_ref":
-            return self._figure_card(raw_value)
+            card = self._figure_card(raw_value)
+            if card is None:
+                return None
+            return card, {k: v for k, v in card.items() if k != "kind"}
+        if event.name == "bacmap.ui_action":
+            can_read_all = self._actor.can_read_all if self._actor is not None else False
+            value = validate_ui_action(raw_value, can_read_all=can_read_all)
+            if value is None:
+                return None
+            return {"type": "bacmap.ui_action", "kind": "bacmap.ui_action", **value}, value
+        if event.name == "bacmap.data_card":
+            can_read_all = self._actor.can_read_all if self._actor is not None else False
+            value = validate_data_card(raw_value, can_read_all=can_read_all)
+            if value is None:
+                return None
+            persisted: dict[str, Any] = {"type": "bacmap.data_card", **value}
+            return persisted, value
         return None
 
     def _link_tasks(self, card: dict[str, Any]) -> None:

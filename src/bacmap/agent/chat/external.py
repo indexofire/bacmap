@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 from collections.abc import Mapping
@@ -23,6 +24,66 @@ from bacmap.agent.chat.types import ChatBackend, ChatRunContext
 
 TOOL_RESULT_WIRE_LIMIT = 16_000
 _SAFE_RESOURCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_ENTITY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_QUERY_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+_UI_NAVIGATE_PREFIXES: tuple[str, ...] = (
+    "/samples",
+    "/isolates",
+    "/specimens",
+    "/runs",
+    "/tasks",
+    "/plans",
+    "/baselines",
+    "/research",
+    "/gom",
+    "/imports",
+    "/records",
+    "/search",
+)
+UI_ENTITY_TYPES: frozenset[str] = frozenset(
+    {
+        "sample",
+        "isolate",
+        "specimen",
+        "run",
+        "task",
+        "plan",
+        "study",
+        "hotspot",
+        "claim",
+        "gom",
+    }
+)
+_UI_PREFILL_TASK_TYPES: frozenset[str] = frozenset({"analyze", "curate"})
+_FORBIDDEN_ROUTE_TOKENS: tuple[str, ...] = (
+    "//",
+    "..",
+    "\\",
+    "http:",
+    "https:",
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "%2e",
+    "%2f",
+    "%5c",
+)
+_CURATE_FEATURE_KEYS: tuple[str, ...] = (
+    "species",
+    "serotype",
+    "mlst_st",
+    "isolation_date",
+    "collection_date",
+    "province",
+    "city",
+    "district",
+    "sample_source",
+    "sample_type",
+    "food_category",
+    "outbreak_id",
+)
+_DATA_CARD_MAX_BYTES = 64_000
 HISTORY_REPLAY_MESSAGES = 40
 HISTORY_REPLAY_CHARS = 4000
 
@@ -275,6 +336,384 @@ def validate_task_ref(value: Mapping[str, Any]) -> dict[str, Any] | None:
     if data.plan_id:
         payload["plan_id"] = data.plan_id
     return payload
+
+
+def _clean_card_text(raw: Any, limit: int) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return _CTRL_CHARS.sub(" ", raw).strip()[:limit]
+
+
+def _validate_ui_route(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    route = raw.strip()
+    if not route or len(route) > 256 or not route.startswith("/"):
+        return None
+    if any(ch.isspace() for ch in route) or "?" in route or "#" in route:
+        return None
+    lowered = route.lower()
+    if any(token in lowered for token in _FORBIDDEN_ROUTE_TOKENS):
+        return None
+    if route == "/":
+        return "/"
+    if any(route == p or route.startswith(p + "/") for p in _UI_NAVIGATE_PREFIXES):
+        return route
+    return None
+
+
+def _validate_entity_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    eid = raw.strip()
+    if not eid or ".." in eid or not _SAFE_ENTITY_ID.fullmatch(eid):
+        return None
+    return eid
+
+
+def _validate_ui_query(raw: Any) -> dict[str, str] | None:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or len(raw) > 16:
+        return None
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not _SAFE_QUERY_KEY.fullmatch(k):
+            return None
+        if isinstance(v, bool):
+            out[k] = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            if isinstance(v, float) and not math.isfinite(v):
+                return None
+            out[k] = str(v)
+        elif isinstance(v, str):
+            out[k] = _clean_card_text(v, 200)
+        else:
+            return None
+    return out
+
+
+def _clean_scalar_value(value: Any, *, str_limit: int = 256) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float")
+        return value
+    if isinstance(value, str):
+        return _clean_card_text(value, str_limit)
+    raise ValueError("unsupported scalar type")
+
+
+def _validate_bounded_scope(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or len(raw) > 16:
+        return None
+    out: dict[str, Any] = {}
+    try:
+        for k, v in raw.items():
+            if not isinstance(k, str) or not _SAFE_QUERY_KEY.fullmatch(k):
+                return None
+            if isinstance(v, list):
+                if len(v) > 50:
+                    return None
+                out[k] = [_clean_scalar_value(item) for item in v]
+            elif isinstance(v, Mapping):
+                if len(v) > 32:
+                    return None
+                inner: dict[str, Any] = {}
+                for ik, iv in v.items():
+                    key = _clean_card_text(ik, 128)
+                    if not key:
+                        return None
+                    inner[key] = _clean_scalar_value(iv)
+                out[k] = inner
+            else:
+                out[k] = _clean_scalar_value(v)
+        if len(json.dumps(out, ensure_ascii=False)) > 4000:
+            return None
+    except (ValueError, TypeError):
+        return None
+    return out
+
+
+def validate_ui_action(
+    value: Mapping[str, Any], *, can_read_all: bool = True
+) -> dict[str, Any] | None:
+    """Strictly validate allowlisted read-only / prefill UI actions."""
+    action = value.get("action")
+    label = _clean_card_text(value.get("label"), 120)
+    if not isinstance(action, str) or not label:
+        return None
+    if action == "ui_navigate":
+        route = _validate_ui_route(value.get("route"))
+        query = _validate_ui_query(value.get("query"))
+        if route is None or query is None:
+            return None
+        out: dict[str, Any] = {"action": "ui_navigate", "label": label, "route": route}
+        if query:
+            out["query"] = query
+        return out
+    if action == "ui_open_entity":
+        etype = value.get("entity_type")
+        eid = _validate_entity_id(value.get("entity_id"))
+        if not isinstance(etype, str) or etype not in UI_ENTITY_TYPES or eid is None:
+            return None
+        return {
+            "action": "ui_open_entity",
+            "label": label,
+            "entity_type": etype,
+            "entity_id": eid,
+        }
+    if action == "ui_prefill_task_drawer":
+        task_type = value.get("task_type")
+        if not isinstance(task_type, str) or task_type not in _UI_PREFILL_TASK_TYPES:
+            return None
+        if task_type == "curate" and not can_read_all:
+            return None
+        scope = _validate_bounded_scope(value.get("scope"))
+        if scope is None:
+            return None
+        out = {
+            "action": "ui_prefill_task_drawer",
+            "label": label,
+            "task_type": task_type,
+        }
+        if scope:
+            out["scope"] = scope
+        return out
+    return None
+
+
+def _validate_table_card(title: str, value: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw_cols = value.get("columns")
+    raw_rows = value.get("rows")
+    if not isinstance(raw_cols, list) or not raw_cols or len(raw_cols) > 20:
+        return None
+    if not isinstance(raw_rows, list) or len(raw_rows) > 100:
+        return None
+    columns: list[str] = []
+    for col in raw_cols:
+        cleaned = _clean_card_text(col, 80)
+        if not cleaned:
+            return None
+        columns.append(cleaned)
+    rows: list[list[str | int | float | bool | None]] = []
+    try:
+        for row in raw_rows:
+            if not isinstance(row, list) or len(row) > len(columns):
+                return None
+            clean_row = [_clean_scalar_value(cell, str_limit=500) for cell in row]
+            while len(clean_row) < len(columns):
+                clean_row.append(None)
+            rows.append(clean_row)
+    except ValueError:
+        return None
+    out: dict[str, Any] = {
+        "kind": "table",
+        "title": title,
+        "columns": columns,
+        "rows": rows,
+    }
+    raw_note = value.get("note")
+    if raw_note is not None:
+        if not isinstance(raw_note, str):
+            return None
+        note = _clean_card_text(raw_note, 500)
+        if note:
+            out["note"] = note
+    if len(json.dumps(out, ensure_ascii=False)) > _DATA_CARD_MAX_BYTES:
+        return None
+    return out
+
+
+def _validate_entities_card(title: str, value: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw_items = value.get("items")
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 50:
+        return None
+    items: list[dict[str, str]] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, Mapping):
+            return None
+        etype = raw_item.get("entity_type")
+        eid = _validate_entity_id(raw_item.get("entity_id"))
+        if not isinstance(etype, str) or etype not in UI_ENTITY_TYPES or eid is None:
+            return None
+        entry: dict[str, str] = {"entity_type": etype, "entity_id": eid}
+        if raw_item.get("label") is not None:
+            label = _clean_card_text(raw_item.get("label"), 120)
+            if label:
+                entry["label"] = label
+        if raw_item.get("badge") is not None:
+            badge = _clean_card_text(raw_item.get("badge"), 40)
+            if badge:
+                entry["badge"] = badge
+        items.append(entry)
+    return {"kind": "entities", "title": title, "items": items}
+
+
+def _non_neg_int(raw: Any, default: int = 0) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return default
+    return max(0, raw)
+
+
+def _sanitize_curate_strains(raw_strains: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_strains, list):
+        return out
+    for rec in raw_strains[:200]:
+        if not isinstance(rec, Mapping):
+            continue
+        item: dict[str, Any] = {
+            "strain_id": _clean_card_text(rec.get("strain_id"), 128),
+            "isolate_id": _clean_card_text(
+                rec.get("isolate_id") or rec.get("strain_id"), 128
+            ),
+            "run_id": _clean_card_text(rec.get("run_id"), 128) or None,
+        }
+        for key in _CURATE_FEATURE_KEYS:
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                item[key] = _clean_card_text(val, 128)
+        out.append(item)
+    return out
+
+
+def _sanitize_curate_excluded(raw_excluded: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_excluded, list):
+        return out
+    for rec in raw_excluded[:200]:
+        if not isinstance(rec, Mapping):
+            continue
+        ex: dict[str, Any] = {
+            "strain_id": _clean_card_text(rec.get("strain_id"), 128),
+            "isolate_id": _clean_card_text(
+                rec.get("isolate_id") or rec.get("strain_id"), 128
+            ),
+            "reason": _clean_card_text(rec.get("reason"), 160),
+        }
+        missing = rec.get("missing")
+        if isinstance(missing, list):
+            ex["missing"] = [
+                _clean_card_text(m, 64) for m in missing[:10] if _clean_card_text(m, 64)
+            ]
+        out.append(ex)
+    return out
+
+
+def _sanitize_curate_rep_runs(raw_rep: Any) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_rep, Mapping):
+        return out
+    for isolate, info in list(raw_rep.items())[:200]:
+        iso_key = _clean_card_text(isolate, 128)
+        if not iso_key or not isinstance(info, Mapping):
+            continue
+        alts = info.get("alternatives")
+        obj_ver = info.get("object_version")
+        out[iso_key] = {
+            "dataset_id": _clean_card_text(info.get("dataset_id"), 128),
+            "run_id": _clean_card_text(info.get("run_id"), 128) or None,
+            "object_version": (
+                obj_ver if isinstance(obj_ver, int) and not isinstance(obj_ver, bool) else None
+            ),
+            "reason": _clean_card_text(info.get("reason"), 64),
+            "alternatives": (
+                [_clean_card_text(a, 128) for a in alts[:20] if _clean_card_text(a, 128)]
+                if isinstance(alts, list)
+                else []
+            ),
+        }
+    return out
+
+
+def _sanitize_curate_candidate(raw: Mapping[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+    raw_gate_val = raw.get("gate")
+    raw_gate: Mapping[str, Any] = raw_gate_val if isinstance(raw_gate_val, Mapping) else {}
+    raw_problems = raw_gate.get("problems")
+    problems = (
+        [_clean_card_text(p, 200) for p in raw_problems[:50] if _clean_card_text(p, 200)]
+        if isinstance(raw_problems, list)
+        else []
+    )
+    strains_out = _sanitize_curate_strains(raw.get("strains"))
+    excluded_out = _sanitize_curate_excluded(raw.get("excluded"))
+    raw_superseded = raw.get("superseded")
+    superseded_out = [
+        {
+            "isolate_id": _clean_card_text(rec.get("isolate_id"), 128),
+            "dataset_id": _clean_card_text(rec.get("dataset_id"), 128),
+            "reason": _clean_card_text(rec.get("reason"), 64),
+        }
+        for rec in (raw_superseded[:200] if isinstance(raw_superseded, list) else [])
+        if isinstance(rec, Mapping)
+    ]
+    rep_out = _sanitize_curate_rep_runs(raw.get("representative_runs"))
+    computed_ms = raw.get("computed_in_ms")
+    cand_scope = _validate_bounded_scope(raw.get("scope"))
+    return {
+        "schema": "bacmap.curate_candidate_view/1",
+        "scope": cand_scope if cand_scope is not None else scope,
+        "computed_in_ms": (
+            computed_ms
+            if isinstance(computed_ms, int) and not isinstance(computed_ms, bool)
+            else None
+        ),
+        "n_scanned": _non_neg_int(raw.get("n_scanned"), len(strains_out) + len(excluded_out)),
+        "n_strains": _non_neg_int(raw.get("n_strains"), len(strains_out)),
+        "n_excluded": _non_neg_int(raw.get("n_excluded"), len(excluded_out)),
+        "n_superseded": _non_neg_int(raw.get("n_superseded"), len(superseded_out)),
+        "gate": {
+            "gate": _clean_card_text(raw_gate.get("gate"), 64) or "baseline_release",
+            "verdict": _clean_card_text(raw_gate.get("verdict"), 64),
+            "problems": problems,
+            "evaluated_at": _clean_card_text(raw_gate.get("evaluated_at"), 64) or None,
+            "manifest_sha256": _clean_card_text(raw_gate.get("manifest_sha256"), 128) or None,
+        },
+        "strains": strains_out,
+        "excluded": excluded_out,
+        "superseded": superseded_out,
+        "representative_runs": rep_out,
+    }
+
+
+def validate_data_card(
+    value: Mapping[str, Any], *, can_read_all: bool = True
+) -> dict[str, Any] | None:
+    """Strictly validate generative domain UI cards (table / entities / curate_preview)."""
+    kind = value.get("kind")
+    title = _clean_card_text(value.get("title"), 200)
+    if not isinstance(kind, str) or not title:
+        return None
+    if kind == "table":
+        return _validate_table_card(title, value)
+    if kind == "entities":
+        return _validate_entities_card(title, value)
+    if kind == "curate_preview":
+        if not can_read_all:
+            return None
+        scope = _validate_bounded_scope(value.get("scope"))
+        raw_cand = value.get("candidate")
+        if scope is None or not isinstance(raw_cand, Mapping):
+            return None
+        candidate = _sanitize_curate_candidate(raw_cand, scope)
+        out: dict[str, Any] = {
+            "kind": "curate_preview",
+            "title": title,
+            "scope": scope,
+            "candidate": candidate,
+        }
+        if len(json.dumps(out, ensure_ascii=False)) > _DATA_CARD_MAX_BYTES:
+            return None
+        return out
+    return None
 
 
 def extract_bacmap_cards(

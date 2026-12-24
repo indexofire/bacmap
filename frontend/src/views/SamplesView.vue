@@ -12,6 +12,8 @@ import { displaySpecies } from '../lib/format'
 import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
 import { safeGetStorage, safeSetStorage } from '../lib/storage'
 import { useLatestRequest } from '../composables/useLatestRequest'
+import { useTableSort } from '../composables/useTableSort'
+import { publishPageContext } from '../composables/usePageContext'
 
 const route = useRoute()
 const router = useRouter()
@@ -77,23 +79,17 @@ function parseOrder(value: unknown): 'asc' | 'desc' | null {
 function normalizeLimit(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 50
 }
-const SORT_STORAGE = 'bacmap-samples-sort'
-const storedSort = (() => {
-  const raw = safeGetStorage(SORT_STORAGE)
-  if (!raw) return null
-  const [k, o] = raw.split(':')
-  return { key: k as SortKey, order: o === 'desc' ? 'desc' : 'asc' } as const
-})()
-const initialSortFromRoute = parseSortKey(route.query.sort)
-const sort = ref<SortKey>(initialSortFromRoute ?? storedSort?.key ?? 'sample_id')
-const order = ref<'asc' | 'desc'>(
-  parseOrder(route.query.order) ??
-    (initialSortFromRoute ? 'asc' : storedSort?.order ?? 'asc'),
+const { sort, order, changeSort: applySort, ariaSort, sortArrow } = useTableSort<SortKey>(
+  'bacmap-samples-sort',
+  'sample_id',
+  'asc',
 )
-
-function rememberSort() {
-  safeSetStorage(SORT_STORAGE, `${sort.value}:${order.value}`)
-}
+if (!SORT_KEYS.includes(sort.value)) sort.value = 'sample_id'
+const initialSortFromRoute = parseSortKey(route.query.sort)
+if (initialSortFromRoute) sort.value = initialSortFromRoute
+const initialOrderFromRoute = parseOrder(route.query.order)
+if (initialOrderFromRoute) order.value = initialOrderFromRoute
+else if (initialSortFromRoute) order.value = 'asc'
 
 const columns: { key: SortKey; label: string; hint?: string }[] = [
   { key: 'sample_id', label: '测序数据', hint: '一条测序数据（library）及其所属菌株' },
@@ -232,8 +228,8 @@ function stateFromRoute(): SamplesQueryState {
     gene: firstQuery(route.query.amr_gene),
     offset: intQuery(route.query.offset, 0, 0),
     limit: normalizeLimit(intQuery(route.query.limit, 50, 1)),
-    sort: routeSort ?? storedSort?.key ?? 'sample_id',
-    order: parseOrder(route.query.order) ?? (routeSort ? 'asc' : storedSort?.order ?? 'asc'),
+    sort: routeSort ?? sort.value,
+    order: parseOrder(route.query.order) ?? (routeSort ? 'asc' : order.value),
   }
 }
 
@@ -367,27 +363,33 @@ function changeLimit(value: number) {
 }
 
 function changeSort(key: SortKey) {
-  if (sort.value === key) {
-    order.value = order.value === 'asc' ? 'desc' : 'asc'
-  } else {
-    sort.value = key
-    order.value = 'asc'
-  }
-  rememberSort()
+  applySort(key)
   offset.value = 0
   writeRoute()
   void load()
 }
 
-function ariaSort(key: SortKey): 'ascending' | 'descending' | 'none' {
-  if (sort.value !== key) return 'none'
-  return order.value === 'asc' ? 'ascending' : 'descending'
-}
-
-function sortArrow(key: SortKey): string {
-  if (sort.value !== key) return '↕'
-  return order.value === 'asc' ? '↑' : '↓'
-}
+publishPageContext(() => {
+  const filters: Record<string, unknown> = {}
+  if (species.value) filters.species = species.value
+  if (query.value.trim()) filters.q = query.value.trim()
+  if (st.value.trim()) filters.mlst_st = st.value.trim()
+  if (serotype.value.trim()) filters.serotype = serotype.value.trim()
+  if (gene.value.trim()) filters.amr_gene = gene.value.trim()
+  return {
+    route: route.fullPath,
+    entity_type: 'samples',
+    entity_id: species.value || '',
+    title: '测序数据',
+    filters: Object.keys(filters).length ? filters : undefined,
+    summary: {
+      total: total.value,
+      showing: rows.value.length,
+      ...(singleSpecies.value ? { single_species: singleSpecies.value } : {}),
+    },
+    data_class: 'D2',
+  }
+})
 
 function resetFilters() {
   if (timer) clearTimeout(timer)

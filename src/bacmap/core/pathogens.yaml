@@ -216,7 +216,9 @@ pathogens:
     plan: {snp: true}
   MPN:
     display_name: 肺炎支原体
-    gside_labels: [Mycoplasma_pneumoniae]
+    # gside marker default now uses the current NCBI name; keep the old label
+    # as a migration alias for historical results.
+    gside_labels: [Mycoplasmoides_pneumoniae, Mycoplasma_pneumoniae]
   HPY:
     display_name: 幽门螺杆菌
     gside_labels: [Helicobacter_pylori]

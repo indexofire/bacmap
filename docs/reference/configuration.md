@@ -65,7 +65,7 @@ export BACMAP_CONFIG="$PWD/config.toml"
 | `CHECKM2_DB` / `CHECKM2DB` | — | CheckM2 database directory; both names are accepted by preflight/validation and synced as aliases (gside validate reads `CHECKM2DB`; preflight prefers `CHECKM2DB` when both are set) |
 | `GTDBTK_DATA_PATH` / `GTDBDB` | — | GTDB-Tk reference data directory; either alias is accepted and synced (gside reads `GTDBTK_DATA_PATH`, then `GTDBDB`) |
 | `BACMAP_TAXONOMY_BIN` | — | explicit `bin` directory of the isolated `taxonomy` environment; otherwise a sibling `.pixi/envs/taxonomy/bin` or `~/.pixi`/`~/.bacmap` fallback is detected |
-| `BACMAP_GTDBTK_NCBI_METADATA` | — | GTDB `bac120_metadata.tsv.gz` path for gtdbtk/all NCBI translation (default `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`); required when the species mode/escalation can invoke `gtdbtk`/`all` |
+| `BACMAP_GTDBTK_NCBI_METADATA` | — | GTDB `bac120_metadata.tsv.gz` path for gtdbtk/all NCBI translation (default `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`); required when the species mode/escalation can invoke `gtdbtk`/`all`; recorded as auxiliary `ncbi_species` while primary `species` stays GTDB |
 | `BACMAP_SPECIES_ESCALATION` / `BACMAP_TAXONOMY_VALIDATION` | — | runtime `1`/`0` boolean overrides injected by the task engine per analyze task; normally set via task options or workflow config |
 
 `--home` overrides `BACMAP_HOME` per command. `--token-env` changes the env var name for the Web/MCP

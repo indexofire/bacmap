@@ -59,6 +59,8 @@ class RunFinishedEvent(AgUiBase):
     thread_id: str = Field(alias="threadId")
     run_id: str = Field(alias="runId")
     result: Any = None
+    outcome: Literal["success", "interrupt"] | None = None
+    interrupt: dict[str, Any] | None = None
 
 
 class RunErrorEvent(AgUiBase):

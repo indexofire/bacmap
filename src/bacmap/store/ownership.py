@@ -19,6 +19,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from bacmap.store._sqlite import connect_sqlite
+
 _ClaimResult = tuple[bool, str, str]  # (claimed, sync_specimen_id, sync_isolate_id)
 
 
@@ -60,11 +62,14 @@ def _connect(root: Path) -> sqlite3.Connection:
 
     db = root / "data" / "bacmap.sqlite"
     ensure_data_schema(db)
-    conn = sqlite3.connect(str(db), timeout=30.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    return conn
+    return connect_sqlite(
+        db,
+        timeout=30.0,
+        wal=True,
+        foreign_keys=True,
+        isolation_level=None,
+        row_factory=True,
+    )
 
 
 def _claim_in_tx(

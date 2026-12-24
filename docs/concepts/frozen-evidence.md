@@ -1059,3 +1059,90 @@ automated quality gates identified P0–P2 security, protocol, concurrency and c
 - `ruff check src tests`, `mypy src/bacmap`, `lint-imports` (6/6), `vue-tsc --noEmit && vite build`,
   `node --test frontend/tests/{agui,markdown}.test.ts` (11/11), `mkdocs build` and regression
   pytest suites (3678 collected; 0 regressions) green.
+
+## §10.106 Taxonomy nomenclature standardization (v1.10.106, 2026-12-23)
+
+### Decision
+
+- The gside default marker database uses current NCBI taxon names; `cpin` is intentionally
+  exempt because it includes identification-network/reporting labels beyond NCBI species names.
+- Layer-native nomenclature is preserved end to end: marker/ANI/mash use NCBI names (ANI verified
+  current; mash is a RefSeq snapshot); sourmash and GTDB-Tk use GTDB names. The optional GTDB-Tk
+  NCBI translation is auxiliary (`ncbi_species`) and never replaces the primary GTDB call.
+- bacmap registers the renamed MPN label while accepting the old label for migration; marker
+  labels are verified against NCBI Datasets taxonomy offline as part of this change.
+
+### Implementation evidence
+
+- gside `data/db/D1_marker/default/marker_rules.yaml`: audited all 48 rule labels against NCBI
+  Datasets taxonomy; renamed `Mycoplasma_pneumoniae` → `Mycoplasmoides_pneumoniae` (taxid 2104)
+  and `Haemophilus_parainfluenzae` → `Parahaemophilus_parainfluenzae` (taxid 729);
+  `metadata.yaml` recommendations/control docs and FASTA notes updated; `cpin` unchanged.
+  `src/gside/cli.py` close-species complex includes the new label (legacy kept); unit tests
+  (`test_multigene_units.py`, `test_species_name_units.py`, `test_sourmash_units.py`,
+  `test_gtdbtk_units.py`) pin default labels, ANI naming, and GTDB sourmash/gtdbtk output.
+- gside ANI panel: 78 canonical labels in `data/db/D2_ani/default/metadata.tsv` all matched
+  current NCBI scientific names (`datasets summary taxonomy taxon`); mash sketch IDs confirmed
+  RefSeq-derived snapshot (`Parahaemophilus_parainfluenzae` historical ID still present).
+- bacmap: `src/bacmap/core/pathogens.yaml` MPN labels
+  `[Mycoplasmoides_pneumoniae, Mycoplasma_pneumoniae]`; `src/bacmap/core/species_codes.py`
+  `GSIDE_MARKER_LABELS` updated. `src/bacmap/workflow/scripts/gside_species.py` `_reported_species`
+  now returns `verdict.species`; tests in `test_gside_species.py` assert GTDB species stays primary
+  with `ncbi_species` retained, `test_species_codes.py`/`test_phase0_core_correctness.py` pin the
+  new MPN label and legacy alias. `species.smk`/config comments and bilingual docs updated;
+  metadata remains required for gtdbtk/all because `ncbi_species` is still populated.
+
+### Verification
+
+- gside targeted tests (marker nomenclature, sourmash/gtdbtk GTDB naming) green; full gside suite
+  and ruff/format/pyright/mkdocs checks run before handoff.
+- bacmap targeted tests (`test_species_codes`, `test_phase0_core_correctness`,
+  `test_gside_species`, `test_phase2_governance`) green; baseline 3678 → 3680 (+2 regression
+  tests); no database migration.
+
+
+## §10.107 P3 governance, AG-UI capability upgrades and identity-delete RECORD closure (v1.10.107, 2026-12-24)
+
+### Motivation
+
+Following the v1.10.105 P0–P2 remediation and v1.10.106 nomenclature standardization, this batch delivers the planned P3 structural
+governance improvements, third-phase AG-UI workbench capabilities, and ADR-07 write-path
+closure for isolate and specimen deletion.
+
+### Key changes
+
+- **AG-UI capability upgrades**:
+  - Bidirectional rich page context (`PageContext` `filters`/`selected_ids`/`summary`/`data_class`,
+    standard `RunBody` `context`/`state`/`tools`, fine-grained D1 redaction + `context_redacted`
+    in `STATE_SNAPSHOT`, frontend `usePageContext.ts` across Samples/Tasks/Baselines/DAG/Dashboard).
+  - Allowlisted read-only/prefill UI tools (`bacmap.ui_action`: `ui_navigate`, `ui_open_entity`,
+    `ui_prefill_task_drawer` via `ChatUiActionCard.vue`, preserving ADR-21).
+  - Live `STEP_*`, RFC 6902 `STATE_DELTA` (zero-dependency `applyJsonPatch` with prototype-pollution
+    guard), HITL `RunFinishedEvent(outcome="interrupt")` with `ChatPlanCard` confirm-and-resume,
+    and owner-isolated `EventType.CHAT_MESSAGE` live refresh/unread notifications for `auto_interpret`.
+  - Generative `bacmap.data_card` (`ChatDataCard.vue`: sortable/filterable CSV-safe tables,
+    clickable entity chips, and read-only inline `CurateCandidatePanel` preview).
+- **P3 structural governance**:
+  - Annotated final 21 functions and enabled repo-wide `mypy disallow_untyped_defs = true`.
+  - Expanded `import-linter` 6→8 contracts (`bacmap.agent.chat` in LLM/MCP contracts plus
+    `core` below `store`/`tools` and `store` below `tools`).
+  - Added centralized `store/_sqlite.py` (13 store modules) and typed `core/summary_schema.py`
+    (`SummaryView`), extracted `interfaces/web/api_research.py` from `api.py`, added public
+    `PlanService.resolve_plan_id()` removing CLI `_conn()` access, cleaned `auth.py`/`web/research.py`,
+    deleted orphaned `SpeciesView.vue`, wired `renameSession` UI, unified `useTableSort` in
+    `SamplesView`/`PlansView`, and synced `AGENTS.md` and frozen-design body notes.
+- **ADR-07 identity-delete RECORD closure**:
+  - Added `IsolateDelete` (`isolate_delete`) and `SpecimenDelete` (`specimen_delete`) to
+    `tasks/records.py` and `dbos_engine.py`, routing `POST /api/v1/isolates/{id}/delete` and
+    `POST /api/v1/specimens/{id}/delete` through `TaskType.RECORD` with `task_id` audit trail.
+- **Tests (+31 backend pytest + 5 frontend Node tests)**:
+  `tests/unit/test_agui_upgrades_backend.py` (13),
+  `tests/unit/test_p3_structural_contracts.py` (11),
+  `tests/unit/test_p3_interfaces_plans.py` (6 + `TestIdentityDeleteRecordTasks`),
+  `frontend/tests/agui.test.ts` (+5, 16 frontend Node tests total); baseline 3680 → 3711.
+
+### Verification
+
+- `ruff check src tests`, `mypy src/bacmap` (repo-wide `disallow_untyped_defs`),
+  `lint-imports` (8/8), `vue-tsc --noEmit && vite build`, `node --test` (16/16),
+  `mkdocs build` and regression pytest suites (3711 collected) green.

@@ -77,7 +77,9 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 `species_mode_max`，每档结果记入 `attempts`；未就绪的档落空不崩溃，全档失败仍为 `Unknown`
 并带诊断。模式或升级阶梯会调用 `gtdbtk`/`all` 时，必须提供 GTDB→NCBI metadata 表
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或 `BACMAP_GTDBTK_NCBI_METADATA`）；工作流
-自动传入 `--gtdbtk-ncbi-metadata`，缺文件时快速失败，不会静默回退 GTDB 标签。
+自动传入 `--gtdbtk-ncbi-metadata`，缺文件时快速失败。上报物种遵循各 gside 层的原生命名
+（marker/ANI/mash 用 NCBI 名称，sourmash/GTDB-Tk 用 GTDB 名称）；GTDB-Tk 的 NCBI 译名保留在
+辅助字段 `ncbi_species` 中。
 
 `taxonomy_validation: true` 会加入 `taxonomy_validate` 规则，在独立 `taxonomy` 环境中运行
 `gside validate`（先 CheckM2 完整度/污染，再 GTDB-Tk 分类），写出

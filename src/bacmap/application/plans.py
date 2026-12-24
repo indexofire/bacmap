@@ -387,6 +387,37 @@ class PlanService:
 
     # ---- 读 ---------------------------------------------------------------------
 
+    def resolve_plan_id(self, plan_id_or_prefix: str) -> str:
+        """完整 ID 或唯一十六进制短前缀 → 规范 plan_id。
+
+        精确命中优先；非十六进制或无命中抛 ``NotFound``；匹配多个计划抛 ``Conflict``。
+        """
+        prefix = plan_id_or_prefix.strip().lower()
+        # plan_id 恒为 16 位小写 hex：非十六进制输入直接按不存在处理，避免 LIKE
+        # 通配符（% / _）把非法输入解析成前缀命中（与 TaskEngine.resolve_task_id 一致）。
+        if not prefix or any(c not in "0123456789abcdef" for c in prefix):
+            raise NotFound(f"no such plan: {plan_id_or_prefix}")
+        with self._conn() as conn:
+            exact = conn.execute(
+                "SELECT plan_id FROM plans WHERE plan_id = ? LIMIT 1",
+                (prefix,),
+            ).fetchone()
+            if exact is not None:
+                return str(exact["plan_id"])
+            rows = conn.execute(
+                "SELECT DISTINCT plan_id FROM plans WHERE plan_id LIKE ?"
+                " ORDER BY plan_id",
+                (prefix + "%",),
+            ).fetchall()
+        if not rows:
+            raise NotFound(f"no such plan: {plan_id_or_prefix}")
+        if len(rows) > 1:
+            candidates = ", ".join(str(r["plan_id"])[:12] for r in rows[:5])
+            raise Conflict(
+                f"ambiguous plan prefix {plan_id_or_prefix!r}; matches: {candidates}"
+            )
+        return str(rows[0]["plan_id"])
+
     def get(self, plan_id: str, version: int | None = None) -> PlanRecord:
         with self._conn() as conn:
             if version is None:

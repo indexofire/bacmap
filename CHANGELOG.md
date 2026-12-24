@@ -7,8 +7,33 @@
 
 本版本汇集 Web 控制台 INK 2.0 视觉/图标重设计与任务提交抽屉重设计、任务页 XLSX 测序数据登记表、
 沙门菌/志贺菌物种码细分（冻结修订 v1.10.96–v1.10.100）、curate 提交前预览与特征库页、
-gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-Tk 验证，以及全仓代码质量与
-AG-UI 专项审计 P0–P2 修复（v1.10.101–v1.10.105）。
+gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-Tk 验证、分类命名标准化、
+全仓代码质量与 AG-UI 专项审计 P0–P2 修复，以及 P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口（v1.10.101–v1.10.107）。
+
+### P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口（冻结修订 v1.10.107）
+
+- **AG-UI 第三阶段能力升级**：
+  - **双向丰富页面上下文**：`PageContext` 与 `RunBody` 支持结构化 `filters`/`selected_ids`/`summary`/`data_class` 及标准 AG-UI `context`/`state`/`tools`；云端 D1 端点按密级细粒度脱敏（保留 D0/D1 路由与聚合计数，剥离 D2+ 实体与自由搜索词）并在 `STATE_SNAPSHOT` 上报 `context_redacted`；前端新增 `usePageContext.ts` 接入 Samples/Tasks/Baselines/DAG/Dashboard 5 大视图。
+  - **白名单只读/预填 UI 工具（`bacmap.ui_action`）**：新增 `bacmap_ui_navigate`、`bacmap_ui_open_entity`、`bacmap_ui_prefill_task_drawer`（严守 ADR-21，绝不暴露写库或确认操作），前后端强校验内部路由安全，新增 `ChatUiActionCard.vue` 联动 Vue Router 与全局 `TaskDrawer`。
+  - **实时 `STATE_DELTA` / `STEP_*` / HITL 中断续跑 / 自动解读通知**：内置后端发射 `STEP_STARTED`/`STEP_FINISHED`、RFC 6902 `STATE_DELTA` 与 `RunFinishedEvent(outcome="interrupt")`；前端零依赖实现 `applyJsonPatch`（含原型链污染防护），`ChatPlanCard.vue` 新增「确认并继续对话」（用真实登录操作者调用 `PlanService` 确认后自动续跑）；新增 `EventType.CHAT_MESSAGE`（服务端严格按 `owner_user_id` 隔离下发），后台 `auto_interpret` 完成后实时刷新打开会话或点亮未读角标。
+  - **生成式领域数据卡（`bacmap.data_card`）**：新增 `bacmap_present_table`、`bacmap_present_entities` 与只读 `bacmap_preview_curate_candidate`；前端新增 `ChatDataCard.vue` 支持排序/筛选/防公式注入 CSV 导出表格、可点击实体芯片与内联 `CurateCandidatePanel` 预览。
+- **P3 架构与质量治理**：补全全仓最后 21 个未标注函数并全局开启 `mypy disallow_untyped_defs = true`（255 文件 0 错）；`import-linter` 契约由 6 条扩至 8 条（纳入 `bacmap.agent.chat` 与 `core`/`store`/`tools` 域内分层）；新增 `store/_sqlite.py`（13 个 store 接入）与 `core/summary_schema.py`（`SummaryView`）；从 `web/api.py` 拆出 `web/api_research.py`；新增公共 `PlanService.resolve_plan_id()` 消除 CLI 访问 `_conn()`；清理 `auth.py`/`web/research.py` 冗余代码、`ChatView.vue` 接线重命名会话、删除孤立 `SpeciesView.vue`、`SamplesView`/`PlansView` 复用 `useTableSort`；同步 `AGENTS.md` 与 `frozen-design*.md` 正文过时表述。
+- **ADR-07 身份删除写路径收口**：`tasks/records.py` 新增 `IsolateDelete`（`isolate_delete`）与 `SpecimenDelete`（`specimen_delete`）两种 `RecordKind`，`POST /api/v1/isolates/{id}/delete` 与 `POST /api/v1/specimens/{id}/delete` 统一经 `TaskType.RECORD` 提交与审计落库（保持原有 HTTP 响应与 404/409 状态码并附加 `task_id`）。
+- 测试 +31 后端 pytest（`test_agui_upgrades_backend.py` 13、`test_p3_structural_contracts.py` 11、`test_p3_interfaces_plans.py` 6、`test_p3_interfaces_plans` 含 `TestIdentityDeleteRecordTasks` 等）+ 5 前端 Node 单测（总计 16 项），基线 3680 → 3711；无数据库迁移、无破坏性接口变化；`ruff`/`mypy`/`lint-imports`(8/8)/`mkdocs build` 与前端构建全绿。
+
+### 分类命名标准化（冻结修订 v1.10.106）
+
+- gside marker `default` 的 48 条规则标签按当前 NCBI 分类名审计：更新
+  `Mycoplasma_pneumoniae` → `Mycoplasmoides_pneumoniae`（taxid 2104）、
+  `Haemophilus_parainfluenzae` → `Parahaemophilus_parainfluenzae`（taxid 729）；
+  `cpin` 因含识别网/上报标签保持不动。gside `metadata.yaml` 推荐项、FASTA note 与双语文档同步。
+- ANI 面板 78 个规范标签确认全部匹配当前 NCBI 科学名；mash 确认来自 RefSeq/NCBI 快照。
+- bacmap `pathogens.yaml` MPN 增加 `Mycoplasmoides_pneumoniae` 为当前标签（保留旧标签迁移别名），
+  `species_codes.GSIDE_MARKER_LABELS` 与测试同步。
+- `gside_species.py` 顶层 `species` 改为始终遵循 gside `verdict.species`（各层原生命名，
+  sourmash/GTDB-Tk 为 GTDB 命名层）；GTDB-Tk 的 GTDB 物种名不再被 NCBI 翻译覆盖，
+  `ncbi_species` 仅作辅助字段保留，`gtdbtk`/`all` 的 `--gtdbtk-ncbi-metadata` 必填校验不变。
+  双语文档、配置注释、冻结修订与证据镜像同步；测试基线 3678 → 3680（+2）；无数据库迁移。
 
 ### 全仓代码质量与 AG-UI 专项审计 P0–P2 修复（冻结修订 v1.10.105）
 

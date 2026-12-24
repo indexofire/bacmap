@@ -16,9 +16,17 @@ registerHooks({
   },
 })
 
-const { consumeSseStream, drainSseFrames, parseSseFrame, parseSseFrames } = await import(
-  '../src/lib/agui.ts'
-)
+const {
+  applyJsonPatch,
+  consumeSseStream,
+  drainSseFrames,
+  entityRoutePath,
+  formatCsvCell,
+  isSafeInternalRoute,
+  parseSseFrame,
+  parseSseFrames,
+  serializeCsv,
+} = await import('../src/lib/agui.ts')
 
 function streamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
   let i = 0
@@ -170,5 +178,121 @@ describe('agui SSE parser', () => {
     await consumeSseStream(errStream, { onEvent: (ev) => errEvents.push(ev) })
     assert.equal(errEvents.length, 1)
     assert.equal(errEvents[0].type, 'RUN_ERROR')
+  })
+
+  it('parses STATE_DELTA, STEP_STARTED/FINISHED, interrupt RUN_FINISHED, ui_action, and data_card frames', () => {
+    const raw = [
+      'data: {"type":"STEP_STARTED","stepName":"query_samples"}',
+      '',
+      'data: {"type":"STATE_DELTA","delta":[{"op":"replace","path":"/phase","value":"screening"},{"op":"add","path":"/context_redacted","value":true},{"op":"replace","path":"/queue_waiting","value":true}]}',
+      '',
+      'data: {"type":"STEP_FINISHED","stepName":"query_samples"}',
+      '',
+      'data: {"type":"CUSTOM","name":"bacmap.ui_action","value":{"action":"ui_navigate","label":"查看样本","route":"/samples","query":{"species":"Salmonella"}}}',
+      '',
+      'data: {"type":"CUSTOM","name":"bacmap.data_card","value":{"kind":"table","title":"耐药汇总","columns":["sample","amr"],"rows":[["S1",3]]}}',
+      '',
+      'data: {"type":"RUN_FINISHED","threadId":"t1","runId":"r1","outcome":"interrupt","interrupt":{"type":"plan_confirmation","plan_id":"plan-1","version":2,"plan_hash":"abc123"}}',
+      '',
+    ].join('\n')
+
+    const events = parseSseFrames(raw)
+    assert.equal(events.length, 6)
+    assert.equal(events[0].type, 'STEP_STARTED')
+    assert.equal(events[1].type, 'STATE_DELTA')
+    assert.equal(events[2].type, 'STEP_FINISHED')
+    assert.equal(events[3].type, 'CUSTOM')
+    assert.equal(events[4].type, 'CUSTOM')
+    assert.equal(events[5].type, 'RUN_FINISHED')
+    if (events[5].type === 'RUN_FINISHED') {
+      assert.equal(events[5].outcome, 'interrupt')
+      assert.equal(events[5].interrupt?.plan_id, 'plan-1')
+      assert.equal(events[5].interrupt?.version, 2)
+    }
+  })
+})
+
+describe('applyJsonPatch (RFC 6902)', () => {
+  it('applies add, replace, and remove immutably across objects and arrays', () => {
+    const original: Record<string, unknown> = {
+      endpoint: 'local',
+      phase: 'idle',
+      nested: { a: 1, b: 2 },
+      tags: ['x', 'y'],
+      'a/b': 'slash',
+      'c~d': 'tilde',
+    }
+    const patched = applyJsonPatch(original, [
+      { op: 'add', path: '/context_redacted', value: true },
+      { op: 'replace', path: '/phase', value: 'tool_call' },
+      { op: 'replace', path: '/nested/b', value: 20 },
+      { op: 'add', path: '/tags/-', value: 'z' },
+      { op: 'remove', path: '/tags/0' },
+      { op: 'replace', path: '/a~1b', value: 'slash2' },
+      { op: 'remove', path: '/c~0d' },
+      { op: 'remove', path: '/endpoint' },
+    ])
+
+    assert.deepEqual(patched, {
+      phase: 'tool_call',
+      context_redacted: true,
+      nested: { a: 1, b: 20 },
+      tags: ['y', 'z'],
+      'a/b': 'slash2',
+    })
+    // Original object and nested references must remain completely unmutated.
+    assert.equal(original.endpoint, 'local')
+    assert.equal(original.phase, 'idle')
+    assert.deepEqual(original.nested, { a: 1, b: 2 })
+    assert.deepEqual(original.tags, ['x', 'y'])
+    assert.equal(original['c~d'], 'tilde')
+  })
+
+  it('strictly rejects prototype pollution paths without polluting Object.prototype', () => {
+    const base: Record<string, unknown> = { safe: 1, nested: {} }
+    const attacks = [
+      [{ op: 'add', path: '/__proto__/polluted', value: 'yes' }],
+      [{ op: 'replace', path: '/constructor/prototype/polluted', value: 'yes' }],
+      [{ op: 'add', path: '/nested/prototype/polluted', value: 'yes' }],
+      [{ op: 'remove', path: '/__proto__' }],
+      [{ op: 'replace', path: '', value: JSON.parse('{"__proto__":{"polluted":true}}') }],
+    ]
+
+    for (const ops of attacks) {
+      assert.throws(() => applyJsonPatch(base, ops), /Forbidden JSON Patch/)
+    }
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  })
+})
+
+describe('AG-UI route safety and CSV serialization helpers', () => {
+  it('validates safe internal routes and builds entity routes', () => {
+    assert.equal(isSafeInternalRoute('/samples'), true)
+    assert.equal(isSafeInternalRoute('/tasks/abc-123?tab=steps'), true)
+    assert.equal(isSafeInternalRoute('//evil.example/phish'), false)
+    assert.equal(isSafeInternalRoute('https://evil.example'), false)
+    assert.equal(isSafeInternalRoute('javascript:alert(1)'), false)
+    assert.equal(isSafeInternalRoute('/\\evil'), false)
+    assert.equal(isSafeInternalRoute(''), false)
+
+    assert.equal(entityRoutePath('sample', 'S-01'), '/samples/S-01')
+    assert.equal(entityRoutePath('baseline', 'v3'), '/baselines?version=3')
+    assert.equal(entityRoutePath('dag', 'task-9'), '/research/dag/task-9')
+    assert.equal(entityRoutePath('unknown_kind', 'x'), null)
+  })
+
+  it('formats CSV cells per RFC 4180 and neutralizes formula prefixes', () => {
+    assert.equal(formatCsvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)")
+    assert.equal(formatCsvCell('+cmd'), "'+cmd")
+    assert.equal(formatCsvCell('-1+2'), "'-1+2")
+    assert.equal(formatCsvCell('@foo'), "'@foo")
+    assert.equal(formatCsvCell('a, "b"\nc'), '"a, ""b""\nc"')
+    assert.equal(formatCsvCell(null), '')
+
+    const csv = serializeCsv(['ID', 'Note'], [
+      ['S1', 'ok'],
+      ['S2', '=1+1, "quoted"'],
+    ])
+    assert.equal(csv, 'ID,Note\r\nS1,ok\r\nS2,"\'=1+1, ""quoted"""')
   })
 })

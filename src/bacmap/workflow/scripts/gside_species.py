@@ -8,13 +8,14 @@ collect_summary 兼容；原始 gside 输出整体保留在 `gside_raw` 供溯�
 **升级阶梯（v1.10.18）**：`--escalation` 时按 `marker → ani → mash → sourmash →
 gtdbtk → all` 依次升档，直到拿到可识别 verdict；每档结果记入 `attempts`。
 config/CLI 只接受规范模式名（marker/ani/mash/sourmash/gtdbtk/all），原样传给
-gside CLI。`gtdbtk` / `all` 档必须带 `--gtdbtk-ncbi-metadata`（否则直接拒绝，
-不回退到 GTDB 名称）。数据库未就绪的档会自行落空（不崩溃）——全档失败则保持
-`Unknown` 并带诊断，提示人工 `gside db setup -d <tier>`。
+gside CLI。`gtdbtk` / `all` 档必须带 `--gtdbtk-ncbi-metadata`（否则直接拒绝）；
+metadata 仅用于保留辅助 `ncbi_species`，顶层 `species` 仍遵循 GTDB 命名
+（sourmash/gtdbtk 为 GTDB 命名层）。数据库未就绪的档会自行落空（不崩溃）——
+全档失败则保持 `Unknown` 并带诊断，提示人工 `gside db setup -d <tier>`。
 
 gside 恒以退出码 0 结束，单法错误写入对应 method 条目——此处按 verdict 与
-attempts 决定是否降级。gtdbtk/all 档带 NCBI 翻译时，顶层 `species` 优先取
-`methods.gtdbtk.result.ncbi_species`，否则回退 GTDB `species`。
+attempts 决定是否降级。顶层 `species` 始终取 `verdict.species`（gside 已按
+各方法原生命名规范化）；`ncbi_species` 保留为 GTDB-Tk 辅助字段。
 """
 
 from __future__ import annotations
@@ -123,11 +124,13 @@ def _gtdbtk_result(raw: dict) -> dict:
 
 
 def _reported_species(raw: dict, mode: str) -> str | None:
-    """Prefer the NCBI translation when the GTDB-Tk tier is in play."""
-    if _involves_gtdbtk(mode):
-        ncbi = _gtdbtk_result(raw).get("ncbi_species")
-        if ncbi and str(ncbi).lower() != "unknown":
-            return str(ncbi)
+    """Report the gside verdict species (layer-native nomenclature).
+
+    Sourmash and GTDB-Tk are GTDB-nomenclature layers; the optional
+    ``ncbi_species`` translation stays available as a separate payload field
+    and never replaces the GTDB species call.
+    """
+    del mode
     verdict = raw.get("verdict") or {}
     return verdict.get("species")
 

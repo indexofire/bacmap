@@ -12,6 +12,7 @@ import { fmtRelative, fmtTime, shortId, submitterShort, taskTypeIcon, taskTypeLa
 import { mountChart } from '../lib/echarts'
 import { useThemeColors } from '../lib/themeColors'
 import { useAuth } from '../composables/useAuth'
+import { publishPageContext } from '../composables/usePageContext'
 
 const colors = useThemeColors()
 const route = useRoute()
@@ -506,6 +507,22 @@ onBeforeUnmount(() => {
 watch([statusItems, trend, colors], () => {
   void renderCharts()
 })
+
+publishPageContext(() => ({
+  route: route.fullPath,
+  entity_type: 'dashboard',
+  entity_id: '',
+  title: '仪表盘',
+  summary: {
+    strains_total: stats.value?.strains.total ?? 0,
+    species_count: speciesList.value.length,
+    tasks_total: total.value,
+    tasks_running: stateCount('running'),
+    tasks_awaiting_approval: awaitingCount.value,
+    tasks_failed: stateCount('failed'),
+  },
+  data_class: 'D1',
+}))
 </script>
 
 <template>

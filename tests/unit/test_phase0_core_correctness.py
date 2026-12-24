@@ -94,6 +94,8 @@ def test_specific_ncbi_binomials_map_consistently():
     assert canonical_from_verdict("Listeria monocytogenes") == "Listeria monocytogenes"
     assert canonical_from_verdict("Vibrio parahaemolyticus") == VPARA
     assert canonical_from_verdict("V. parahaemolyticus") == VPARA
+    assert canonical_from_verdict("Mycoplasmoides_pneumoniae") == "Mycoplasmoides pneumoniae"
+    assert canonical_from_verdict("Mycoplasma_pneumoniae") == "Mycoplasmoides pneumoniae"
     assert collapse_binomial("Escherichia coli") == ECOLI
     assert collapse_binomial("Klebsiella_pneumoniae") == "Klebsiella pneumoniae"
 

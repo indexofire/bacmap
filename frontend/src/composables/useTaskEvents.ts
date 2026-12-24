@@ -192,14 +192,36 @@ let streamEpoch = 0
 let errorCount = 0
 let authCheckInFlight = false
 
+export interface ChatMessageSseEvent {
+  seq?: number
+  event_id?: string
+  type: string
+  occurred_at?: string
+  actor?: string
+  session_id: string
+  message_id?: string
+  task_id?: string | null
+  payload?: Record<string, unknown> | null
+}
+
 export type TaskStateListener = (ev: TaskEvent) => void
+export type ChatMessageListener = (ev: ChatMessageSseEvent) => void
 const taskStateListeners = new Set<TaskStateListener>()
+const chatMessageListeners = new Set<ChatMessageListener>()
 
 /** 订阅全局 SSE 推送的实时 `task.state` 事件（不会因历史 backfill 误触发）。 */
 export function onTaskStateEvent(cb: TaskStateListener): () => void {
   taskStateListeners.add(cb)
   return () => {
     taskStateListeners.delete(cb)
+  }
+}
+
+/** 订阅全局 SSE 推送的实时 `chat.message` 事件（共享同一条 EventSource）。 */
+export function onChatMessageEvent(cb: ChatMessageListener): () => void {
+  chatMessageListeners.add(cb)
+  return () => {
+    chatMessageListeners.delete(cb)
   }
 }
 
@@ -252,8 +274,54 @@ async function ensureStream(): Promise<void> {
       }
     }
 
+    const onChatMessage = (event: MessageEvent<string>) => {
+      let raw: Record<string, unknown>
+      try {
+        const parsed: unknown = JSON.parse(event.data)
+        if (!parsed || typeof parsed !== 'object') return
+        raw = parsed as Record<string, unknown>
+      } catch {
+        return
+      }
+      const payload =
+        raw.payload && typeof raw.payload === 'object'
+          ? (raw.payload as Record<string, unknown>)
+          : null
+      const sessionId =
+        typeof raw.session_id === 'string' && raw.session_id
+          ? raw.session_id
+          : typeof payload?.session_id === 'string'
+            ? payload.session_id
+            : ''
+      if (!sessionId) return
+      const normalized: ChatMessageSseEvent = {
+        seq: typeof raw.seq === 'number' ? raw.seq : undefined,
+        event_id: typeof raw.event_id === 'string' ? raw.event_id : undefined,
+        type: typeof raw.type === 'string' ? raw.type : 'chat.message',
+        occurred_at: typeof raw.occurred_at === 'string' ? raw.occurred_at : undefined,
+        actor: typeof raw.actor === 'string' ? raw.actor : undefined,
+        session_id: sessionId,
+        message_id:
+          typeof raw.message_id === 'string'
+            ? raw.message_id
+            : typeof payload?.message_id === 'string'
+              ? payload.message_id
+              : undefined,
+        task_id: typeof raw.task_id === 'string' ? raw.task_id : null,
+        payload,
+      }
+      for (const listener of chatMessageListeners) {
+        try {
+          listener(normalized)
+        } catch {
+          // 单个订阅者异常不影响其他订阅者与连接保持。
+        }
+      }
+    }
+
     es.addEventListener('task.step', onStep as EventListener)
     es.addEventListener('task.state', onState as EventListener)
+    es.addEventListener('chat.message', onChatMessage as EventListener)
     es.onopen = () => {
       if (eventSource === es) errorCount = 0
     }
@@ -303,6 +371,7 @@ export function useTaskEvents() {
     backfillSample,
     ensureStream,
     onTaskStateEvent,
+    onChatMessageEvent,
     closeTaskEvents,
   }
 }

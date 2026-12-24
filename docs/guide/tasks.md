@@ -81,7 +81,9 @@ retried up the ladder (`marker → ani → mash → sourmash → gtdbtk → all`
 all-fail keeps `Unknown` with diagnostics. Modes that involve `gtdbtk`/`all` require the
 GTDB→NCBI metadata table at `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or
 `BACMAP_GTDBTK_NCBI_METADATA`); the workflow passes `--gtdbtk-ncbi-metadata` and fails fast when
-it is missing instead of silently falling back to GTDB labels.
+it is missing. The reported species follows each gside layer's native nomenclature
+(marker/ANI/mash use NCBI names; sourmash and GTDB-Tk use GTDB names); the GTDB-Tk NCBI
+translation stays available in the auxiliary `ncbi_species` field.
 
 `taxonomy_validation: true` adds the `taxonomy_validate` rule, which runs `gside validate`
 (CheckM2 completeness/contamination followed by GTDB-Tk classification) in the isolated

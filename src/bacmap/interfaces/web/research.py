@@ -290,7 +290,6 @@ def build_research_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
 
     @app.get("/research", response_class=HTMLResponse, dependencies=[Depends(_research_read)])
     def research_page(request: Request) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         return _TEMPLATES.TemplateResponse(
             request,
             "research.html",
@@ -313,7 +312,6 @@ def build_research_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         dependencies=[Depends(_research_read)],
     )
     def study_detail(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         context = _study_context(engine, objects, study_id)
         context["packages"] = packages.list_packages(study_id, limit=20)
         return _TEMPLATES.TemplateResponse(request, "research_study.html", context)
@@ -331,7 +329,6 @@ def build_research_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         note: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -367,7 +364,6 @@ def build_research_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         dependencies=[Depends(_research_read)],
     )
     def research_detail(request: Request, session_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         return _TEMPLATES.TemplateResponse(
             request,
             "research_detail.html",
@@ -408,7 +404,6 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
         data_class: int = Form(2),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -428,7 +423,6 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
         rules: str = Form("{}"),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -444,7 +438,6 @@ def _study_cohort_form_routes(app: FastAPI, objects: ResearchObjectService) -> N
     def freeze_cohort_form(
         request: Request, cohort_id: str, csrf: str = Form("")
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -462,7 +455,6 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
         spec: str = Form("{}"),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -475,7 +467,6 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
 
     @app.post("/research/plans/{plan_id}/freeze", dependencies=[Depends(_research_write)])
     def freeze_plan_form(request: Request, plan_id: str, csrf: str = Form("")) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -494,7 +485,6 @@ def _plan_experiment_form_routes(app: FastAPI, objects: ResearchObjectService) -
         deviation: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -521,7 +511,6 @@ def _claim_form_routes(app: FastAPI, objects: ResearchObjectService) -> None:
         evidence: str = Form("{}"),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -541,7 +530,6 @@ def _claim_form_routes(app: FastAPI, objects: ResearchObjectService) -> None:
         message: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -553,7 +541,6 @@ def _claim_form_routes(app: FastAPI, objects: ResearchObjectService) -> None:
 def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
     @app.get("/research/{session_id}/figure.svg", dependencies=[Depends(_research_read)])
     def research_figure(session_id: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             path = service.read_artifact(session_id, "figure")
         except ResearchError as exc:
@@ -567,7 +554,6 @@ def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
 
     @app.get("/research/{session_id}/report.md", dependencies=[Depends(_research_read)])
     def research_report(session_id: str, request: Request) -> PlainTextResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             path = service.read_artifact(session_id, "report")
         except ResearchError as exc:
@@ -577,7 +563,6 @@ def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
 
     @app.get("/research/{session_id}/manuscript.md", dependencies=[Depends(_research_read)])
     def research_manuscript(session_id: str, request: Request) -> PlainTextResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             path = service.read_artifact(session_id, "manuscript")
         except ResearchError as exc:
@@ -587,7 +572,6 @@ def _artifact_routes(app: FastAPI, service: ResearchService) -> None:
 
     @app.get("/research/{session_id}/artifact/{kind}", dependencies=[Depends(_research_read)])
     def research_artifact(session_id: str, kind: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         allowed = {item.value for item in ArtifactKind}
         if kind not in allowed:
             raise HTTPException(404, f"unknown artifact kind: {kind}")
@@ -639,7 +623,6 @@ def _package_routes(
         dependencies=[Depends(_research_read)],
     )
     def research_package_page(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         _package_dir(study_id)  # validate id without touching package history
         study = _check_study(study_id)
         with tempfile.TemporaryDirectory(prefix="bacmap-legacy-package-") as tmp:
@@ -656,7 +639,6 @@ def _package_routes(
 
     @app.get("/research/studies/{study_id}/package.zip", dependencies=[Depends(_research_read)])
     def research_package_zip(study_id: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         _package_dir(study_id)  # validate id without touching package history
         _check_study(study_id)
         temp_root = Path(tempfile.mkdtemp(prefix="bacmap-legacy-package-"))
@@ -686,7 +668,6 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
 
     @app.get("/research/phylo", response_class=HTMLResponse, dependencies=[Depends(_research_read)])
     def phylo_page(request: Request) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         return _TEMPLATES.TemplateResponse(
             request,
             "research_phylo.html",
@@ -711,7 +692,6 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         study_id: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         context: dict[str, Any] = {
@@ -800,7 +780,6 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
 
     @app.get("/research/phylo/download/{name}", dependencies=[Depends(_research_read)])
     def phylo_download(name: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         if Path(name).name != name or not name.endswith(".xml"):
             raise HTTPException(400, "invalid XML name")
         path = output_dir / name
@@ -813,7 +792,6 @@ def _stats_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     analyses = ResearchAnalysisService(engine.home)
     @app.get("/research/stats", response_class=HTMLResponse, dependencies=[Depends(_research_read)])
     def stats_page(request: Request) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         return _TEMPLATES.TemplateResponse(
             request,
             "research_stats.html",
@@ -833,7 +811,6 @@ def _stats_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         study_id: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         context: dict[str, Any] = {
@@ -902,7 +879,6 @@ def _draft_upload_routes(
         note: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         suffix = Path(file.filename or "").suffix.lower()
@@ -967,7 +943,6 @@ def _draft_routes(
 ) -> None:
     @app.get("/research/drafts/{draft_id}/file", dependencies=[Depends(_research_read)])
     def draft_file(draft_id: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             draft = service.get_draft(draft_id)
         except ResearchError as exc:
@@ -991,7 +966,6 @@ def _draft_routes(
         feedback: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -1011,7 +985,6 @@ def _draft_routes(
         code_path: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         safe_code: str | None = None
@@ -1040,7 +1013,6 @@ def _draft_routes(
         note: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -1098,7 +1070,6 @@ def _cohort_builder_routes(
         "/research/studies/{study_id}/cohorts/builder", response_class=HTMLResponse
     , dependencies=[Depends(_research_read)])
     def cohort_builder(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             return _render(request, study_id)
         except KeyError as exc:
@@ -1116,7 +1087,6 @@ def _cohort_builder_routes(
         action: str = Form("preview"),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         members = _members_from_form(member)
@@ -1176,7 +1146,6 @@ def _request_routes(app: FastAPI, requests: ResearchRequestService) -> None:
         note: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -1202,7 +1171,6 @@ def _request_routes(app: FastAPI, requests: ResearchRequestService) -> None:
         note: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -1234,7 +1202,6 @@ def _package_history_routes(
         dependencies=[Depends(_research_read)],
     )
     def package_history(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             study = objects.get_study(study_id)
         except KeyError as exc:
@@ -1252,7 +1219,6 @@ def _package_history_routes(
         label: str = Form(""),
         csrf: str = Form(""),
     ) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         if not verify_csrf(request, csrf):
             raise HTTPException(403, "CSRF 校验失败")
         try:
@@ -1270,7 +1236,6 @@ def _package_history_routes(
         dependencies=[Depends(_research_read)],
     )
     def package_detail(request: Request, package_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             record = packages.get_package(package_id)
             study = objects.get_study(record.study_id)
@@ -1296,7 +1261,6 @@ def _package_history_routes(
 
     @app.get("/research/packages/{package_id}/download.zip", dependencies=[Depends(_research_read)])
     def package_zip(package_id: str, request: Request) -> FileResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             record = packages.get_package(package_id)
             archive = packages.zip_path(record)
@@ -1328,7 +1292,6 @@ def _checklist_routes(
         "/research/studies/{study_id}/checklist", response_class=HTMLResponse
     , dependencies=[Depends(_research_read)])
     def checklist_page(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             context = _context(study_id)
         except KeyError as exc:
@@ -1339,7 +1302,6 @@ def _checklist_routes(
         "/research/studies/{study_id}/checklist", response_class=HTMLResponse
     , dependencies=[Depends(_research_write)])
     async def checklist_submit(request: Request, study_id: str) -> Any:
-        require_permission(request, Permission.RESEARCH_WRITE)
         form = await request.form()
         if not verify_csrf(request, str(form.get("csrf", ""))):
             raise HTTPException(403, "CSRF 校验失败")
@@ -1413,7 +1375,6 @@ def _analysis_routes(
         "/research/studies/{study_id}/analyses", response_class=HTMLResponse
     , dependencies=[Depends(_research_read)])
     def analyses_page(request: Request, study_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             study = objects.get_study(study_id)
         except KeyError as exc:
@@ -1430,7 +1391,6 @@ def _analysis_routes(
         dependencies=[Depends(_research_read)],
     )
     def analysis_detail(request: Request, analysis_id: str) -> HTMLResponse:
-        require_permission(request, Permission.RESEARCH_READ)
         try:
             record = service.get_analysis(analysis_id)
             study = objects.get_study(record.study_id)
@@ -1452,7 +1412,7 @@ def _analysis_routes(
         )
 
 
-def _claims(objects: ResearchObjectService) -> list:
+def _claims(objects: ResearchObjectService) -> list[Any]:
     from bacmap.research.store import ResearchObjectStore
 
     with ResearchObjectStore(objects.home) as store:
