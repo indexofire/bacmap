@@ -10,6 +10,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
+import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,9 @@ _CARD_EVENTS = (
 )
 _STREAM_CLOSE_TIMEOUT = 2.0
 
-_ACTIVE_RUNS: set[tuple[str, str]] = set()
+ActiveRunKey = tuple[str, str] | tuple[str, str, str]
+
+_ACTIVE_RUNS: dict[tuple[str, str], str] = {}
 _ACTIVE_RUNS_LOCK = threading.Lock()
 
 BuiltinFactory = Callable[[], ChatBackend]
@@ -78,18 +81,22 @@ def _run_key(home: Path, session_id: str) -> tuple[str, str]:
     return home_key, session_id
 
 
-def _claim_active_run(home: Path, session_id: str) -> tuple[str, str]:
+def _claim_active_run(home: Path, session_id: str) -> tuple[str, str, str]:
     key = _run_key(home, session_id)
+    token = uuid.uuid4().hex
     with _ACTIVE_RUNS_LOCK:
         if key in _ACTIVE_RUNS:
             raise ChatRunConflictError("a chat run is already active for this session")
-        _ACTIVE_RUNS.add(key)
-    return key
+        _ACTIVE_RUNS[key] = token
+    return key[0], key[1], token
 
 
-def _release_active_run(key: tuple[str, str]) -> None:
+def _release_active_run(key: ActiveRunKey) -> None:
+    pair = (key[0], key[1])
+    token = key[2] if len(key) >= 3 else None
     with _ACTIVE_RUNS_LOCK:
-        _ACTIVE_RUNS.discard(key)
+        if token is None or _ACTIVE_RUNS.get(pair) == token:
+            _ACTIVE_RUNS.pop(pair, None)
 
 
 def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
@@ -228,10 +235,10 @@ class ChatOrchestrator:
         with _ACTIVE_RUNS_LOCK:
             return key in _ACTIVE_RUNS
 
-    def claim_active_run(self, session_id: str) -> tuple[str, str]:
+    def claim_active_run(self, session_id: str) -> tuple[str, str, str]:
         return _claim_active_run(self._home, session_id)
 
-    def release_active_run(self, key: tuple[str, str]) -> None:
+    def release_active_run(self, key: ActiveRunKey) -> None:
         _release_active_run(key)
 
     def _check_builtin_status(self) -> tuple[bool, str]:
@@ -363,7 +370,7 @@ class ChatOrchestrator:
         client_context: list[dict[str, str]] | None = None,
         client_state: dict[str, Any] | None = None,
         client_tools: list[dict[str, Any]] | None = None,
-        _claimed_key: tuple[str, str] | None = None,
+        _claimed_key: ActiveRunKey | None = None,
     ) -> AsyncIterator[AgUiEvent]:
         text = message.strip()
         if not text:

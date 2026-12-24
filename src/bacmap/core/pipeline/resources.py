@@ -409,7 +409,7 @@ def preflight_resources(  # noqa: C901
     env: Mapping[str, str] | None = None,
     registry: PathogenRegistry | None = None,
     selection: ToolSelection | None = None,
-    stages: set[str] | None = None,
+    stages: set[str] | frozenset[str] | None = None,
     gmlst_catalog: Mapping[str, GmlstScheme] | None = None,
     gmlst_catalog_loader: Callable[[], Mapping[str, GmlstScheme]] | None = None,
     taxonomy_validation: bool | None = None,
@@ -654,12 +654,17 @@ def preflight_resources(  # noqa: C901
             present=present,
         ))
 
-    if wants("gspec"):
+    if wants("gspec") or wants("panel_screens"):
         # v1.10.72：通用面板由管理员/用户选择，不再固定三库。
         for database in selection.effective_panel_databases():
             require_gspec(database, all_samples)
 
-    typing_wanted = wants("mlst") or wants("cgmlst")
+    allowed_gmlst_modes: set[str] = set()
+    if wants("mlst"):
+        allowed_gmlst_modes.add("mlst")
+    if wants("cgmlst"):
+        allowed_gmlst_modes.update({"cgmlst", "wgmlst"})
+    typing_wanted = bool(allowed_gmlst_modes)
 
     def note_undeclared(sample: str, code: str | None, labels: list[str]) -> None:
         """记录"catalog 有、但本物种没声明"的分型方案（每 scheme 只记一次）。"""
@@ -685,7 +690,7 @@ def preflight_resources(  # noqa: C901
 
         plan = selection.effective_gmlst(code, sample=sample, registry=registry)
         if typing_wanted:
-            modes = [mode for mode in plan.modes if mode in {"mlst", "cgmlst", "wgmlst"}]
+            modes = [mode for mode in plan.modes if mode in allowed_gmlst_modes]
         else:
             modes = []
         for mode in modes:
@@ -708,7 +713,7 @@ def preflight_resources(  # noqa: C901
             if labels:
                 note_undeclared(sample, code, labels)
 
-        if wants("gspec"):
+        if wants("gspec") or wants("gspec_typing"):
             databases = selection.effective_gspec_databases(
                 code, sample=sample, registry=registry
             )

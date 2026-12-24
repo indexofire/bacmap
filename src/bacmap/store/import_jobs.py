@@ -92,7 +92,7 @@ def _check_json(
     if not isinstance(value, expected):
         raise ValueError(f"{name} has invalid type")
     try:
-        text = json.dumps(value, ensure_ascii=False)
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} is not JSON-serializable: {exc}") from exc
     if len(text.encode("utf-8")) > max_bytes:

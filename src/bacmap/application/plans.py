@@ -120,6 +120,8 @@ def _input_paths(tasks: Sequence[PlanTask]) -> list[str]:
     for t in tasks:
         if isinstance(t, AnalyzeParams):
             paths.extend(d for d in (t.fasta_dir, t.fastq_dir) if d)
+            if t.pipeline and t.pipeline.startswith("/"):
+                paths.append(t.pipeline)
         elif isinstance(t, MineParams):
             paths.extend(t.input_paths)
         elif isinstance(t, ResearchParams) and t.data_path:

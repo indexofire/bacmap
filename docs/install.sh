@@ -876,6 +876,7 @@ else
     info "$(t pixi_get)"
     if [ "$DRY_RUN" = "1" ]; then
         info "$C_DIM+\$ curl -fsSL $PIXI_URL | bash$C_RESET"
+        PIXI="$HOME/.pixi/bin/pixi"
     else
         if ! curl -fsSL "$PIXI_URL" | bash; then
             die "$(t pixi_fail)"
@@ -887,7 +888,7 @@ else
         fi
     fi
 fi
-if [ -n "$PIXI" ]; then ok "$(tf pixi_have "$("$PIXI" --version 2>/dev/null || echo '?')")"; fi
+if [ -n "$PIXI" ] && [ -x "$PIXI" ]; then ok "$(tf pixi_have "$("$PIXI" --version 2>/dev/null || echo '?')")"; fi
 
 # ── repo ────────────────────────────────────────────────────────────────────
 step "$(t repo_step)"

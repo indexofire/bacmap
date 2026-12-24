@@ -248,26 +248,43 @@ def register_watch(home: Path, scope: str, target_id: str, callback_url: str) ->
     if scope not in {"task", "plan"}:
         raise ValueError("scope must be 'task' or 'plan'")
     url = validate_callback_url(callback_url)
+    from bacmap.store._sqlite import connect_sqlite
+    from bacmap.store.migrations import migrate
+    from bacmap.tasks.spec import TASKS_MIGRATIONS
+
     db = _db(home)
     db.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
-        row = conn.execute(
-            "SELECT watch_id FROM task_watches WHERE scope=? AND target_id=? AND callback_url=?",
-            (scope, target_id, url),
-        ).fetchone()
-        if row is not None:
-            conn.execute(
-                "UPDATE task_watches SET last_error='', updated_at=? WHERE watch_id=?",
-                (_now(), int(row[0])),
+    migrate(db, TASKS_MIGRATIONS)
+    with closing(
+        connect_sqlite(db, timeout=30.0, wal=True, isolation_level=None)
+    ) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT watch_id FROM task_watches"
+                " WHERE scope=? AND target_id=? AND callback_url=?",
+                (scope, target_id, url),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "UPDATE task_watches SET last_error='', updated_at=? WHERE watch_id=?",
+                    (_now(), int(row[0])),
+                )
+                conn.execute("COMMIT")
+                return int(row[0])
+            cur = conn.execute(
+                "INSERT INTO task_watches"
+                " (scope, target_id, callback_url, created_at, updated_at)"
+                " VALUES (?,?,?,?,?)",
+                (scope, target_id, url, _now(), _now()),
             )
-            return int(row[0])
-        cur = conn.execute(
-            "INSERT INTO task_watches"
-            " (scope, target_id, callback_url, created_at, updated_at)"
-            " VALUES (?,?,?,?,?)",
-            (scope, target_id, url, _now(), _now()),
-        )
-        return int(cur.lastrowid or 0)
+            watch_id = int(cur.lastrowid or 0)
+            conn.execute("COMMIT")
+            return watch_id
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
 
 def _watch_payload(watch: sqlite3.Row, notification: dict[str, Any]) -> dict[str, Any]:

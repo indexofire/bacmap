@@ -218,7 +218,7 @@ class LibraryMetadataService:
                     library_id,
                     resolved_specimen or None,
                     resolved_isolate or None,
-                    json.dumps(merged, ensure_ascii=False),
+                    json.dumps(merged, ensure_ascii=False, allow_nan=False),
                     now,
                     now,
                 ),

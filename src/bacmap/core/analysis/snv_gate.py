@@ -325,17 +325,19 @@ def parse_ska_distance_tsv(text: str) -> list[dict[str, Any]]:
         shared_fraction: float | None = None
         if shared_i is not None and shared_i < len(parts):
             shared_fraction = _as_float(parts[shared_i])
-        elif mismatches is not None and 0.0 <= mismatches <= 1.0:
+        if shared_fraction is None and mismatches is not None and 0.0 <= mismatches <= 1.0:
             shared_fraction = max(0.0, min(1.0, 1.0 - mismatches))
-        elif (
-            match_cnt_i is not None
+        if (
+            shared_fraction is None
+            and match_cnt_i is not None
             and mismatch_cnt_i is not None
             and max(match_cnt_i, mismatch_cnt_i) < len(parts)
         ):
             m_cnt = _as_float(parts[match_cnt_i])
             mm_cnt = _as_float(parts[mismatch_cnt_i])
-            if m_cnt is not None and mm_cnt is not None and (m_cnt + mm_cnt) > 0:
-                shared_fraction = max(0.0, min(1.0, m_cnt / (m_cnt + mm_cnt)))
+            if m_cnt is not None and mm_cnt is not None and m_cnt >= 0.0 and mm_cnt >= 0.0:
+                total = m_cnt + mm_cnt
+                shared_fraction = max(0.0, min(1.0, m_cnt / total)) if total > 0 else 0.0
         rows.append(
             {
                 "sample_a": sample_a,
@@ -352,6 +354,8 @@ def compute_snp_addresses(
     pairs: Sequence[Mapping[str, Any]],
     sample_ids: Sequence[str],
     thresholds: Sequence[int] = DEFAULT_SNP_ADDRESS_THRESHOLDS,
+    *,
+    min_shared_fraction: float = 0.8,
 ) -> dict[str, str]:
     """按单链接并查集计算 UKHSA 风格分层 SNP Address（无树、确定性编号）。"""
     ordered = sorted({str(s).strip() for s in sample_ids if str(s).strip()})
@@ -373,7 +377,12 @@ def compute_snp_addresses(
             a = str(pair.get("sample_a") or "").strip()
             b = str(pair.get("sample_b") or "").strip()
             snps = _as_int(pair.get("snps"))
-            if a in parent and b in parent and snps is not None and snps <= thr:
+            if snps is None or snps < 0 or snps > thr:
+                continue
+            shared = _as_float(pair.get("shared_fraction"))
+            if shared is not None and shared < min_shared_fraction:
+                continue
+            if a in parent and b in parent:
                 ra, rb = _find(a), _find(b)
                 if ra != rb:
                     # 字典序小者为根，保证跨运行编号稳定可复现

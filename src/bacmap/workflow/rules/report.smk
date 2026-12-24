@@ -52,8 +52,11 @@ def _report_inputs(wc):
         active_mods is None or "cgmlst" in active_mods
     ):
         files["cgmlst"] = f"{WORKDIR}/{wc.sample}/typing/cgmlst.json"
+    _tax_env_on = str(os.environ.get("BACMAP_TAXONOMY_VALIDATION") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
     if globals().get("TAXONOMY_VALIDATION_ACTIVE", False) and (
-        active_mods is None or "taxonomy_validate" in active_mods
+        active_mods is None or "taxonomy_validate" in active_mods or _tax_env_on
     ):
         files["taxonomy_validation"] = (
             f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"

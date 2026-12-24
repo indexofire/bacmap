@@ -194,15 +194,51 @@ class EventLog:
         """按保留期删除事件，返回删除条数（审计保留策略由管理员决定；见文档）。"""
         from datetime import timedelta
 
-        cutoff = (datetime.now(UTC) - timedelta(days=older_than_days)).isoformat()
+        if isinstance(older_than_days, bool) or older_than_days < 0:
+            raise ValueError(
+                f"older_than_days must be >= 0, got {older_than_days!r}"
+            )
         with self._conn() as conn:
-            cur = conn.execute("DELETE FROM events WHERE occurred_at < ?", (cutoff,))
-            return int(cur.rowcount)
+            if older_than_days == 0:
+                cur = conn.execute("DELETE FROM events")
+                return int(cur.rowcount)
+            cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
+            rows = conn.execute("SELECT seq, occurred_at FROM events").fetchall()
+            to_delete: list[int] = []
+            for row in rows:
+                parsed = _parse_utc_instant(str(row["occurred_at"] or ""))
+                if parsed is not None and parsed < cutoff:
+                    to_delete.append(int(row["seq"]))
+            deleted = 0
+            for start in range(0, len(to_delete), 500):
+                chunk = to_delete[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM events WHERE seq IN ({placeholders})",  # noqa: S608
+                    chunk,
+                )
+                deleted += int(cur.rowcount)
+            return deleted
 
     def last_seq(self) -> int:
         with self._conn() as conn:
             row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
         return int(row[0])
+
+
+def _parse_utc_instant(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _event(row: sqlite3.Row) -> Event:

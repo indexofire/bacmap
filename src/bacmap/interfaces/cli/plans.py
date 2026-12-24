@@ -92,17 +92,26 @@ def run_show(args: argparse.Namespace) -> None:
     plan_id = _run(lambda: _resolve_plan_id(service, args.plan_id))
     rec = _run(lambda: service.get(plan_id, args.version))
     # PLAN #3：流程图 SVG（可选输出）
+    diagram_path = ""
     if getattr(args, "diagram", ""):
         from bacmap.research.plan_flow import render_plan_svg
 
         svg = render_plan_svg(rec.tasks, rec.plan_id, rec.state.value)
-        Path(args.diagram).expanduser().write_text(svg, encoding="utf-8")
-        safe_print(T(
-            f"diagram written to {args.diagram}",
-            f"流程图已写入 {args.diagram}",
-        ))
+        out_path = Path(args.diagram).expanduser()
+        out_path.write_text(svg, encoding="utf-8")
+        diagram_path = str(out_path)
+        if not args.json:
+            safe_print(
+                T(
+                    f"diagram written to {args.diagram}",
+                    f"流程图已写入 {args.diagram}",
+                )
+            )
     if args.json:
-        safe_print(json.dumps(_as_json(rec), ensure_ascii=False, indent=2))
+        payload = _as_json(rec)
+        if diagram_path:
+            payload["diagram"] = diagram_path
+        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     _print(rec)
     if rec.state.value == "awaiting_confirmation":
@@ -122,6 +131,13 @@ def run_confirm(args: argparse.Namespace) -> None:
     rec = _run(lambda: service.get(plan_id, args.version))
     expected = args.hash
     if not expected:
+        if args.json:
+            raise SystemExit(
+                T(
+                    "--json requires --hash (non-interactive confirmation)",
+                    "--json 模式必须提供 --hash（非交互确认）",
+                )
+            )
         # 交互确认：先展示被确认的确切版本，再以其哈希确认（人看到什么就确认什么）。
         from rich.prompt import Confirm
 

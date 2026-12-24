@@ -8,6 +8,7 @@ bacmap 只做聚合与呈现（Nx 曲线、长度/GC 直方图），不产生生
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,9 @@ def summarize(
         )
 
     gc_values: list[tuple[float, int]] = [
-        (gc, length) for _name, length, gc in rows if gc is not None
+        (gc, length)
+        for _name, length, gc in rows
+        if gc is not None and math.isfinite(gc)
     ]
     gc_bins: list[dict[str, Any]] = []
     for gc_low, gc_high, gc_label in GC_BINS:
@@ -109,7 +112,7 @@ def summarize(
             {
                 "name": (name.split()[0] if name else ""),
                 "length": length,
-                "gc": round(gc, 2) if gc is not None else None,
+                "gc": round(gc, 2) if gc is not None and math.isfinite(gc) else None,
             }
             for name, length, gc in top
         ],
@@ -134,8 +137,9 @@ def from_seqkit_tsv(path: Path | str) -> dict[str, Any]:
         if length <= 0:
             continue
         try:
-            # seqkit -g 已是百分数（如 45.38），不再乘 100。
-            gc = float(cells[2])
+            # seqkit -g 已是百分数（如 45.38），不再乘 100；全 N contig 输出 NaN 时置空。
+            gc_val = float(cells[2])
+            gc = gc_val if math.isfinite(gc_val) else None
         except ValueError:
             gc = None
         contigs.append((cells[0], length, gc))

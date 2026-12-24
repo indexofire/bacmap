@@ -77,7 +77,8 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
     from bacmap.core.analysis.assembly_qc import summary_metrics
     from bacmap.core.utils import parse_mlst
 
-    steps = summary.get("steps", {}) or {}
+    raw_steps = summary.get("steps")
+    steps = raw_steps if isinstance(raw_steps, dict) else {}
     sp = steps.get("species", {}) or {}
     # 真实 summary 存 steps.species.species（gside）；旧 fixtures 用 verdict。
     if isinstance(sp, dict):
@@ -144,7 +145,9 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
         "n_plasmid": len(plasmid) if isinstance(plasmid, list) else 0,
         "ipaH": dec.get("ipaH", "N/A"),
         "pathotype": dec.get("pathotype", "N/A"),
-        "prelim": summary.get("_prelim", False),
+        "prelim": bool(
+            summary.get("_prelim") if "_prelim" in summary else summary.get("prelim", False)
+        ),
         "card_genes": card_genes,
         "vfdb_genes": vfdb_genes,
         "victors_genes": victors_genes,
@@ -225,7 +228,7 @@ def _task_states(home: Path | str, task_ids: list[str]) -> dict[str, str]:
     import sqlite3
 
     try:
-        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
         try:
             placeholders = ",".join("?" for _ in ids)
             rows = conn.execute(
@@ -483,7 +486,27 @@ def count_samples(home: Path | str) -> int:
     return len(_summary_candidates(results))
 
 
-SAMPLE_SORT_FIELDS = ("sample_id", "genome_size", "contigs", "gc_pct")
+SAMPLE_SORT_FIELDS = (
+    "sample_id",
+    "st",
+    "serovar",
+    "genome_size",
+    "contigs",
+    "gc_pct",
+    "n_card",
+    "n_vfdb",
+    "n_plasmid",
+)
+_STRING_SORT_FIELDS = frozenset({"sample_id", "st", "serovar"})
+
+
+def _is_missing_sort_value(sort: str, value: Any) -> bool:
+    if value is None:
+        return True
+    if sort in _STRING_SORT_FIELDS:
+        text = str(value).strip()
+        return not text or text.upper() == "N/A"
+    return False
 
 
 def sort_samples(
@@ -492,9 +515,9 @@ def sort_samples(
     """按列表字段排序；缺失值恒排最后（升/降序都不把空值顶到前面）。"""
     if sort not in SAMPLE_SORT_FIELDS:
         raise ValueError(f"unknown sort field {sort!r}; allowed: {', '.join(SAMPLE_SORT_FIELDS)}")
-    present = [row for row in rows if row.get(sort) is not None]
-    missing = [row for row in rows if row.get(sort) is None]
-    if sort == "sample_id":
+    present = [row for row in rows if not _is_missing_sort_value(sort, row.get(sort))]
+    missing = [row for row in rows if _is_missing_sort_value(sort, row.get(sort))]
+    if sort in _STRING_SORT_FIELDS:
         present.sort(key=lambda row: str(row[sort]), reverse=descending)
     else:
         present.sort(key=lambda row: float(row[sort]), reverse=descending)
@@ -516,7 +539,14 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
         return None
     if "/" in sample_id or "\\" in sample_id or "\x00" in sample_id:
         return None
+    results_dir = (Path(home) / "results").resolve()
     base = Path(home) / "results" / sample_id
+    try:
+        resolved_base = base.resolve()
+    except OSError:
+        return None
+    if not resolved_base.is_relative_to(results_dir):
+        return None
     summary_file = base / "report" / f"{sample_id}_summary.json"
     prelim = False
     data = _read_summary(summary_file)
@@ -526,14 +556,10 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
         prelim = data is not None
     if data is None:
         return None
-    digest = sample_digest(data)
-    digest["prelim"] = prelim
-    digest["has_report"] = (base / "report" / f"{sample_id}_report.html").is_file()
-    digest["has_prelim_report"] = (base / "report" / f"{sample_id}_report.prelim.html").is_file()
     steps = data.get("steps", {})
     if isinstance(steps, dict):
         # 旧运行（v1.10.28 前）没有逐 contig 统计，或 v1.10.29 前 GC 被误乘
-        # 100：只读回退到 assembly TSV/FASTA，让概览立刻有正确的 Nx/GC 图。
+        # 100：在计算 digest 前只读回退到 assembly TSV/FASTA，保证概览与摘要一致。
         from bacmap.core.analysis.assembly_qc import (
             is_usable as assembly_stats_usable,
         )
@@ -545,6 +571,10 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
             contig_stats = load_assembly_qc(base)
             if contig_stats:
                 steps["assembly_contig_stats"] = contig_stats
+    digest = sample_digest(data)
+    digest["prelim"] = prelim
+    digest["has_report"] = (base / "report" / f"{sample_id}_report.html").is_file()
+    digest["has_prelim_report"] = (base / "report" / f"{sample_id}_report.prelim.html").is_file()
     return {
         "digest": digest,
         "steps": steps,
@@ -725,7 +755,7 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
         row.setdefault("sample_type", "")
     if db.is_file():
         try:
-            con = _sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            con = _sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
             try:
                 marks = ",".join("?" for _ in ids)
                 found = dict(
@@ -1160,9 +1190,14 @@ def candidate_view(
         }
         reasons = {part for part in item["reason"].split(",") if part}
         if "metadata_ok" in reasons and meta_lookup is not None:
-            item["missing"] = _missing_metadata(
-                meta_lookup(item["isolate_id"] or item["strain_id"])
-            )
+            meta_row = meta_lookup(item["isolate_id"]) if item["isolate_id"] else None
+            if (
+                meta_row is None
+                and item["strain_id"]
+                and item["strain_id"] != item["isolate_id"]
+            ):
+                meta_row = meta_lookup(item["strain_id"])
+            item["missing"] = _missing_metadata(meta_row)
         excluded_out.append(item)
 
     strains_out: list[dict[str, Any]] = []

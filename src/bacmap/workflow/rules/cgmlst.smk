@@ -89,7 +89,7 @@ rule typing_cgmlst_batch:
         "{params.python:q} {params.py_script:q} --mode cgmlst_batch "
         "--output {output.combined:q} --scheme {wildcards.scheme:q} "
         "--samples {params.sample_list:q} --max-workers {threads} "
-        "--candidate-cap {params.candidate_cap:q} {input.contigs:q}"
+        "--candidate-cap {params.candidate_cap:q} --contigs {input.contigs:q}"
 
 
 def _cgmlst_combined_input(wc):

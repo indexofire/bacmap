@@ -502,6 +502,10 @@ def count_runs(db_path: Path) -> int:
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
+def _is_safe_id(value: str) -> bool:
+    return bool(_TASK_ID_RE.fullmatch(value)) and value not in {".", ".."}
+
+
 def _task_state(home: Path, task_id: str) -> str:
     """读取任务状态；任务库/任务行缺失或不可读一律 fail-closed 抛 ValueError。"""
     db = home / "tasks.sqlite"
@@ -650,9 +654,53 @@ def _baseline_run_dir_references(
     return refs
 
 
+def _snv_run_dir_references(
+    home: Path, run_id: str, run_dir: Path
+) -> list[str]:
+    """SNV 索引中仍指向 run_dir 的 .skf 文件引用（存在则拒绝清理）。"""
+    snv_db = home / "data" / "snv.sqlite"
+    if not snv_db.is_file():
+        return []
+    run_resolved = run_dir.resolve()
+    try:
+        with closing(_connect_ro(snv_db)) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'snv_profiles'"
+            ).fetchone()
+            if has_table is None:
+                return []
+            rows = conn.execute(
+                "SELECT sample_id, run_id, skf_path, gate_status FROM snv_profiles"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError(
+            f"cannot inspect snv references for {run_dir}: {exc};"
+            " refusing to purge artifacts"
+        ) from exc
+    refs: list[str] = []
+    for sample_id, row_run_id, raw_path, gate_status in rows:
+        raw_text = str(raw_path or "").strip()
+        if not raw_text:
+            continue
+        if str(gate_status or "") != "ok" and str(row_run_id or "") != run_id:
+            continue
+        path = Path(raw_text)
+        if not path.is_absolute():
+            path = home / path
+        try:
+            resolved = path.resolve(strict=False)
+        except OSError:
+            continue
+        if resolved == run_resolved or run_resolved in resolved.parents:
+            refs.append(f"snv_profile:{sample_id}")
+    return refs
+
+
 def _run_dir_references(home: Path, run_id: str, run_dir: Path) -> list[str]:
     refs = _gom_run_dir_references(home, run_dir)
     refs.extend(_baseline_run_dir_references(home, run_id, run_dir))
+    refs.extend(_snv_run_dir_references(home, run_id, run_dir))
     return refs
 
 
@@ -796,7 +844,7 @@ def purge_run_artifacts(
     task_id = run.task_id
     if not task_id:
         raise ValueError(f"run {run_id!r} has no task_id; there are no artifacts to purge")
-    if not _TASK_ID_RE.fullmatch(task_id):
+    if not _is_safe_id(task_id):
         raise ValueError(f"invalid task id on run {run_id!r}: {task_id!r}")
 
     _ensure_task_exclusive(db_path, run_id, task_id)
@@ -1039,7 +1087,12 @@ def write_manifest(run: AnalysisRun, runs_root: Path) -> Path:
     文件带 ``manifest_sha256``；校验时移除该字段、按规范 JSON 复算即可比对
     （``verify_run_manifest``）。写入经临时文件 + ``os.replace``，避免半截文件。
     """
-    d = runs_root / run.run_id
+    if not _is_safe_id(run.run_id):
+        raise ValueError(f"invalid run_id: {run.run_id!r}")
+    root = Path(runs_root).resolve()
+    d = Path(runs_root) / run.run_id
+    if not d.resolve().is_relative_to(root):
+        raise ValueError(f"run_id escapes runs_root: {run.run_id!r}")
     d.mkdir(parents=True, exist_ok=True)
     path = d / "run_manifest.json"
     payload = manifest_payload(run)
@@ -1113,15 +1166,25 @@ def verify_run_manifest(
             db_path = None
     else:
         db_path = Path(db_path) if db_path is not None else None
+    if not _is_safe_id(run_id):
+        return False
     runs_root = Path(runs_root)
+    root_resolved = runs_root.resolve()
     path = runs_root / run_id / "run_manifest.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        if not path.resolve().is_relative_to(root_resolved):
+            return False
+    except OSError:
         return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(payload, dict):
+        return False
+    if payload.get("run_id") != run_id:
         return False
     claimed = payload.pop("manifest_sha256", None)
     if not isinstance(claimed, str):
@@ -1149,7 +1212,7 @@ _PROVENANCE_DIMS: dict[str, tuple[str, ...]] = {
     "databases": ("ref_databases",),
     "tools": ("tool_versions", "env_lock_sha256"),
     "inputs": ("input_files",),
-    "workflow": ("workflow_commit", "workflow_dirty"),
+    "workflow": ("workflow", "workflow_commit", "workflow_dirty"),
     "baseline": ("baseline_version",),
     "reanalysis": ("base_run_id", "reanalysis_steps"),
     "determinism": ("nondeterministic_steps",),

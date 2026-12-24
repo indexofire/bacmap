@@ -116,6 +116,26 @@ class AnalyzeParams(BaseModel):
             raise ValueError(f"unknown panel database(s): {bad!r}")
         return list(dict.fromkeys(v))
 
+    @field_validator("pipeline")
+    @classmethod
+    def _pipeline_ok(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        token = v.strip()
+        if not token:
+            return None
+        from bacmap.core.pipeline.definitions import SAFE_PIPELINE_NAME_RE
+
+        if SAFE_PIPELINE_NAME_RE.match(token.lower()):
+            return token.lower()
+        p = PurePosixPath(token)
+        if p.is_absolute() and ".." not in p.parts and p.suffix.lower() in {".yaml", ".yml"}:
+            return token
+        raise ValueError(
+            "pipeline must be a registered template name or an absolute .yaml/.yml path: "
+            f"{v!r}"
+        )
+
     @field_validator("fasta_dir", "fastq_dir")
     @classmethod
     def _absolute(cls, v: str | None) -> str | None:

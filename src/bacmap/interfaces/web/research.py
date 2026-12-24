@@ -663,6 +663,16 @@ def _package_routes(
         )
 
 
+def _validated_phylo_profile(
+    engine: DbosTaskEngine, alignment_path: Path, profile_json: str
+) -> phylo.AlignmentProfile:
+    profile = phylo.AlignmentProfile.model_validate(json.loads(profile_json))
+    profile_alignment_path = _safe_input_path(engine, profile.alignment, "alignment")
+    if profile_alignment_path != alignment_path:
+        raise ValueError("profile alignment does not match alignment path")
+    return profile
+
+
 def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     output_dir = engine.home / "research" / "phylo"
 
@@ -722,7 +732,7 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                     profile.model_dump(mode="json", by_alias=True)
                 )
             else:
-                profile = phylo.AlignmentProfile.model_validate(json.loads(profile_json))
+                profile = _validated_phylo_profile(engine, alignment_path, profile_json)
                 context["profile"] = profile
 
             if action in {"plan", "xml", "iqtree", "save"}:
@@ -1091,49 +1101,52 @@ def _cohort_builder_routes(
             raise HTTPException(403, "CSRF 校验失败")
         members = _members_from_form(member)
         try:
-            rules_obj = _json_field(rules, "rules")
-        except HTTPException as exc:
-            return _render(
-                request,
-                study_id,
-                members=members,
-                name=name,
-                rules_raw=rules,
-                error=str(exc.detail),
-            )
-        if not members:
-            return _render(
-                request,
-                study_id,
-                members=members,
-                name=name,
-                rules_raw=rules,
-                error="至少选择一个样本",
-            )
-        preview = objects.preview_cohort(study_id, members, rules_obj)
-        if action == "create":
-            if not preview["ok"]:
+            try:
+                rules_obj = _json_field(rules, "rules")
+            except HTTPException as exc:
                 return _render(
                     request,
                     study_id,
                     members=members,
                     name=name,
                     rules_raw=rules,
-                    preview=preview,
-                    error="预检未通过：请先处理重复成员或缺失 run",
+                    error=str(exc.detail),
                 )
-            objects.create_cohort(study_id, members, rules_obj, name, actor(request))
-            return RedirectResponse(
-                f"/research/studies/{study_id}", status_code=303
+            if not members:
+                return _render(
+                    request,
+                    study_id,
+                    members=members,
+                    name=name,
+                    rules_raw=rules,
+                    error="至少选择一个样本",
+                )
+            preview = objects.preview_cohort(study_id, members, rules_obj)
+            if action == "create":
+                if not preview["ok"]:
+                    return _render(
+                        request,
+                        study_id,
+                        members=members,
+                        name=name,
+                        rules_raw=rules,
+                        preview=preview,
+                        error="预检未通过：请先处理重复成员或缺失 run",
+                    )
+                objects.create_cohort(study_id, members, rules_obj, name, actor(request))
+                return RedirectResponse(
+                    f"/research/studies/{study_id}", status_code=303
+                )
+            return _render(
+                request,
+                study_id,
+                members=members,
+                name=name,
+                rules_raw=rules,
+                preview=preview,
             )
-        return _render(
-            request,
-            study_id,
-            members=members,
-            name=name,
-            rules_raw=rules,
-            preview=preview,
-        )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
 
 def _request_routes(app: FastAPI, requests: ResearchRequestService) -> None:

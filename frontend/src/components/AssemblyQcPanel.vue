@@ -179,19 +179,45 @@ const kpis = computed(() => {
   ]
 })
 
+let unmounted = false
+let renderSeq = 0
+
 async function renderCharts() {
+  const seq = ++renderSeq
   await nextTick()
+  if (unmounted || seq !== renderSeq) return
   if (lengthEl.value) {
     if (lengthChart) lengthChart.setOption(lengthOption.value)
-    else lengthChart = await mountChart(lengthEl.value, lengthOption.value)
+    else {
+      const mounted = await mountChart(lengthEl.value, lengthOption.value)
+      if (unmounted || seq !== renderSeq) {
+        if (mounted !== lengthChart) mounted.dispose()
+        return
+      }
+      lengthChart = mounted
+    }
   }
   if (gcEl.value) {
     if (gcChart) gcChart.setOption(gcOption.value)
-    else gcChart = await mountChart(gcEl.value, gcOption.value)
+    else {
+      const mounted = await mountChart(gcEl.value, gcOption.value)
+      if (unmounted || seq !== renderSeq) {
+        if (mounted !== gcChart) mounted.dispose()
+        return
+      }
+      gcChart = mounted
+    }
   }
   if (nxEl.value) {
     if (nxChart) nxChart.setOption(nxOption.value)
-    else nxChart = await mountChart(nxEl.value, nxOption.value)
+    else {
+      const mounted = await mountChart(nxEl.value, nxOption.value)
+      if (unmounted || seq !== renderSeq) {
+        if (mounted !== nxChart) mounted.dispose()
+        return
+      }
+      nxChart = mounted
+    }
   }
 }
 
@@ -207,10 +233,15 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  renderSeq += 1
   window.removeEventListener('resize', onResize)
   lengthChart?.dispose()
+  lengthChart = undefined
   gcChart?.dispose()
+  gcChart = undefined
   nxChart?.dispose()
+  nxChart = undefined
 })
 
 watch([() => props.stats, colors], () => {

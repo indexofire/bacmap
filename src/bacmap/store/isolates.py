@@ -198,11 +198,12 @@ class IsolateService:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def delete(self, isolate_id: str) -> bool:
+    def delete(self, isolate_id: str, *, force: bool = False) -> bool:
         """删除 isolates 行（仅空菌株；关联检查在 workflow/samples_registry）。
 
-        删除时在同一事务内清掉 ``library_metadata.isolate_id`` 悬空链接，避免
-        只存在于 library_metadata 的引用在菌株删除后变成孤儿。
+        默认 ``force=False`` 时在同一事务内拒绝删除仍有关联元数据或菌株化验结果的菌株；
+        同时清掉 ``library_metadata.isolate_id`` 悬空链接，避免只存在于 library_metadata
+        的引用在菌株删除后变成孤儿。
         """
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -212,6 +213,31 @@ class IsolateService:
             if exists is None:
                 self._conn.execute("ROLLBACK")
                 return False
+            if not force:
+                n_meta = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM strain_metadata WHERE strain_id = ?",
+                        (isolate_id,),
+                    ).fetchone()[0]
+                )
+                n_lab = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM lab_results"
+                        " WHERE COALESCE(subject_type, 'isolate') = 'isolate'"
+                        " AND (subject_id = ? OR strain_id = ?)",
+                        (isolate_id, isolate_id),
+                    ).fetchone()[0]
+                )
+                if n_meta or n_lab:
+                    details = []
+                    if n_meta:
+                        details.append(f"metadata={n_meta}")
+                    if n_lab:
+                        details.append(f"lab_results={n_lab}")
+                    raise ValueError(
+                        f"isolate {isolate_id!r} has linked data ({', '.join(details)}); "
+                        "remove or archive those records first"
+                    )
             self._conn.execute(
                 "UPDATE library_metadata SET isolate_id = NULL WHERE isolate_id = ?",
                 (isolate_id,),

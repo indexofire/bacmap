@@ -73,12 +73,28 @@ class ResourcePlan:
         }
 
 
-def _cgroup_limit_mb() -> tuple[int | None, int | None]:
-    """Return (limit_mb, current_mb) for cgroup v2/v1, when present."""
-    for base, limit_name, current_name in (
-        (Path("/sys/fs/cgroup"), "memory.max", "memory.current"),
-        (Path("/sys/fs/cgroup/memory"), "memory.limit_in_bytes", "memory.usage_in_bytes"),
-    ):
+def _walk_cgroup_dirs(root: Path, rel_path: str) -> list[Path]:
+    """Return cgroup directories from leaf up to *root* (inclusive), staying inside *root*."""
+    rel = rel_path.strip().lstrip("/")
+    candidates: list[Path] = []
+    if rel and ".." not in Path(rel).parts:
+        cur = root / rel
+        while True:
+            candidates.append(cur)
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+    if root not in candidates:
+        candidates.append(root)
+    return candidates
+
+
+def _read_cgroup_chain(
+    dirs: list[Path], limit_name: str, current_name: str
+) -> tuple[int | None, int | None]:
+    best_limit: int | None = None
+    best_current: int | None = None
+    for base in dirs:
         try:
             limit_raw = (base / limit_name).read_text().strip()
             current_raw = (base / current_name).read_text().strip()
@@ -88,13 +104,53 @@ def _cgroup_limit_mb() -> tuple[int | None, int | None]:
             continue
         limit = int(limit_raw)
         if limit <= 0 or limit >= 2**60:  # "max" / unlimited sentinel
-            return None, None
-        return limit // (1024 * 1024), int(current_raw) // (1024 * 1024)
-    return None, None
+            continue
+        limit_mb = limit // (1024 * 1024)
+        current_mb = int(current_raw) // (1024 * 1024)
+        if best_limit is None or limit_mb < best_limit:
+            best_limit = limit_mb
+            best_current = current_mb
+    return best_limit, best_current
 
 
-def _meminfo_mb() -> tuple[int, int] | None:
-    """Linux /proc/meminfo → (total, available) MB."""
+def _cgroup_limit_mb(
+    *,
+    cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
+    cgroup_v1_root: Path = Path("/sys/fs/cgroup/memory"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+) -> tuple[int | None, int | None]:
+    """Return (limit_mb, current_mb) for cgroup v2/v1, walking /proc/self/cgroup."""
+    v2_rel = ""
+    v1_rel = ""
+    try:
+        for line in proc_cgroup.read_text().splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier_id, controllers, cg_path = parts
+            if hier_id == "0" and controllers == "":
+                v2_rel = cg_path
+            elif "memory" in controllers.split(","):
+                v1_rel = cg_path
+    except OSError:
+        pass
+
+    lim, cur = _read_cgroup_chain(
+        _walk_cgroup_dirs(cgroup_v2_root, v2_rel),
+        "memory.max",
+        "memory.current",
+    )
+    if lim is not None:
+        return lim, cur
+    return _read_cgroup_chain(
+        _walk_cgroup_dirs(cgroup_v1_root, v1_rel),
+        "memory.limit_in_bytes",
+        "memory.usage_in_bytes",
+    )
+
+
+def _meminfo_mb() -> tuple[int, int | None] | None:
+    """Linux /proc/meminfo → (total_mb, available_mb | None)."""
     try:
         lines = Path("/proc/meminfo").read_text().splitlines()
     except OSError:
@@ -107,19 +163,27 @@ def _meminfo_mb() -> tuple[int, int] | None:
         except (IndexError, ValueError):
             continue
     total_kb = values.get("MemTotal", 0)
-    avail_kb = values.get("MemAvailable") or values.get("MemFree", 0)
     if total_kb <= 0:
         return None
-    return total_kb // 1024, avail_kb // 1024
+    if "MemAvailable" in values:
+        avail_kb: int | None = max(0, values["MemAvailable"])
+    elif "MemFree" in values:
+        avail_kb = max(0, values["MemFree"])
+    else:
+        avail_kb = None
+    return total_kb // 1024, (avail_kb // 1024 if avail_kb is not None else None)
 
 
 def detect_resources(path: Path | str | None = None) -> HostResources:
     """Best-effort host probe (Linux primary; safe fallbacks elsewhere)."""
-    cpu = (
-        len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else (os.cpu_count() or 1)
-    )
+    try:
+        cpu = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 1)
+        )
+    except OSError:
+        cpu = os.cpu_count() or 1
     cpu = max(1, int(cpu))
 
     source = "proc"
@@ -129,22 +193,23 @@ def detect_resources(path: Path | str | None = None) -> HostResources:
         try:
             page = os.sysconf("SC_PAGE_SIZE")
             pages = os.sysconf("SC_PHYS_PAGES")
-            total = int(page * pages) // (1024 * 1024)
+            total = int(page * pages) // (1024 * 1024) if page > 0 and pages > 0 else 0
         except (ValueError, OSError):
             total = 0
-        # No portable "available" value: assume half is usable.
-        mem = (total, int(total * 0.5)) if total else (0, 0)
-    total_mb, available_mb = mem
+        total_mb = max(0, total)
+        avail_opt: int | None = None
+    else:
+        total_mb, avail_opt = mem
+    # Only estimate half RAM when no MemAvailable/MemFree was reported; a
+    # genuine 0 MB reading on an OOMing host must stay 0.
+    available_mb = max(0, total_mb // 2) if avail_opt is None else max(0, avail_opt)
     limit_mb, current_mb = _cgroup_limit_mb()
-    cgroup_limited = False
     if limit_mb:
-        cgroup_limited = True
         total_mb = min(total_mb, limit_mb) if total_mb else limit_mb
         available_mb = min(available_mb, max(0, limit_mb - (current_mb or 0)))
     if total_mb <= 0:
         total_mb = 0
-    if available_mb <= 0 and not cgroup_limited:
-        available_mb = max(0, total_mb // 2)
+        available_mb = 0
 
     try:
         load1, load5, load15 = os.getloadavg()
@@ -169,11 +234,23 @@ def detect_resources(path: Path | str | None = None) -> HostResources:
 
 
 def _as_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
     try:
         result = int(value)
     except (TypeError, ValueError):
         return default
     return result if result > 0 else default
+
+
+def _as_nonneg_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, result)
 
 
 def plan_resources(
@@ -199,29 +276,38 @@ def plan_resources(
         selected = _DEFAULT_PROFILE
     cfg_cores = _as_int(configured_cores, 8)
     cfg_threads = _as_int(configured_threads, cfg_cores)
+    safe_reserve_cores = _as_nonneg_int(reserve_cores, 1)
+    safe_reserve_mb = _as_nonneg_int(reserve_mb, 2048)
 
     cpu = max(1, host.cpu_count)
     # Fractions leave headroom for the Web console, file cache and the OS.
     cores_fraction = {"auto": 0.75, "low": 0.40, "balanced": 0.70, "max": 0.90}[selected]
     mem_fraction = {"auto": 0.75, "low": 0.50, "balanced": 0.70, "max": 0.85}[selected]
     reserves = {
-        "auto": (reserve_cores, reserve_mb),
-        "low": (max(reserve_cores, 2), max(reserve_mb, 4096)),
-        "balanced": (reserve_cores, max(reserve_mb, 3072)),
-        "max": (reserve_cores, max(1024, reserve_mb // 2)),
+        "auto": (safe_reserve_cores, safe_reserve_mb),
+        "low": (max(safe_reserve_cores, 2), max(safe_reserve_mb, 4096)),
+        "balanced": (safe_reserve_cores, max(safe_reserve_mb, 3072)),
+        "max": (safe_reserve_cores, max(1024, safe_reserve_mb // 2)),
     }
     reserve_cores_use, reserve_mb_use = reserves[selected]
 
     # Load is a 1-minute average; ceil() keeps at least one core free when the
     # machine is already busy.  On an idle machine this removes one core of
     # headroom, which is intentional: the console and LLM need it.
-    busy_cores = max(0, math.ceil(host.load1))
+    raw_load1 = float(host.load1)
+    if math.isnan(raw_load1):
+        busy_cores = 0
+    elif math.isinf(raw_load1):
+        busy_cores = cpu if raw_load1 > 0 else 0
+    else:
+        busy_cores = max(0, math.ceil(max(0.0, raw_load1)))
     cpu_capacity = max(1, cpu - reserve_cores_use)
     cpu_free = max(1, cpu_capacity - busy_cores)
     cpu_budget = max(1, int(cpu_capacity * cores_fraction))
     cpu_budget = min(cpu_budget, cpu_free)
 
-    mem_capacity_mb = max(512, host.available_mb - reserve_mb_use)
+    avail_mb = max(0, host.available_mb)
+    mem_capacity_mb = max(512, avail_mb - reserve_mb_use)
     mem_budget = max(512, int(mem_capacity_mb * mem_fraction))
     # A conservative per-concurrent-thread estimate; heavy rules declare
     # their own mem_mb, which Snakemake schedules against the same budget.
@@ -229,23 +315,25 @@ def plan_resources(
     mem_cores = max(1, mem_budget // per_thread_mb)
 
     cores = min(cfg_cores, cpu_budget, mem_cores)
-    if requested_cores:
-        cores = min(cores, max(1, int(requested_cores)))
+    req_cores = _as_int(requested_cores, 0)
+    if req_cores > 0:
+        cores = min(cores, req_cores)
     threads = min(cfg_threads, cores)
-    if requested_threads:
-        threads = min(threads, max(1, int(requested_threads)))
+    req_threads = _as_int(requested_threads, 0)
+    if req_threads > 0:
+        threads = min(threads, req_threads)
     cores = max(1, cores)
     threads = max(1, min(threads, cores))
 
     reasons = [
-        f"{host.cpu_count} CPUs, load1={host.load1:.1f}",
+        f"{host.cpu_count} CPUs, load1={raw_load1:.1f}",
         f"{host.available_mb} / {host.total_mb} MB available",
     ]
     if busy_cores:
         reasons.append(f"load reserves {busy_cores} core(s)")
     if host.available_mb < reserve_mb_use + 2048:
         reasons.append("low memory: plan reduced")
-    if requested_cores or requested_threads:
+    if req_cores > 0 or req_threads > 0:
         reasons.append("explicit request capped to safe budget")
     reasons.append(f"profile={selected}")
     return ResourcePlan(

@@ -10,16 +10,19 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import math
 import os
 import re
 import stat
 import zipfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap.core.analysis.cgmlst_types import CgmlstProfile
 
@@ -27,9 +30,25 @@ TRACE_BUNDLE_SCHEMA = "bacmap.trace_bundle/1"
 TRACE_BUNDLE_SUFFIX = ".bacmap-trace.zip"
 ALLOWED_ZIP_ENTRIES = frozenset({"manifest.json", "cgmlst_profile.json", "sketch.skf"})
 ALLOWED_TAG_KEYS = frozenset({"year", "region", "source_type", "serotype", "note"})
+ALLOWED_CHECKM2_KEYS = frozenset(
+    {
+        "completeness",
+        "contamination",
+        "source",
+        "coding_density",
+        "contig_n50",
+        "genome_size",
+        "gc_content",
+        "total_coding_sequences",
+    }
+)
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB 防 zip bomb
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_DECOMPRESSION_RATIO = 100
 MAX_TAG_VALUE_LEN = 128
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class CgmlstModalityMeta(BaseModel):
@@ -72,7 +91,7 @@ class TraceBundleManifest(BaseModel):
     schema_version: Literal["bacmap.trace_bundle/1"] = Field(
         default="bacmap.trace_bundle/1", alias="schema"
     )
-    bundle_id: str = Field(min_length=1, max_length=128)
+    bundle_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]{1,128}$")
     exported_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     source_lab: str = Field(default="", max_length=128)
     sample_id: str = Field(min_length=1, max_length=128)
@@ -87,6 +106,58 @@ class TraceBundleManifest(BaseModel):
     )
     modalities: TraceBundleModalities = Field(default_factory=TraceBundleModalities)
     tags: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("bundle_id")
+    @classmethod
+    def _validate_bundle_id(cls, value: str) -> str:
+        if value in {".", ".."} or not _SAFE_ID_RE.fullmatch(value):
+            raise ValueError(f"invalid bundle_id: {value!r}")
+        return value
+
+    @field_validator("sample_id")
+    @classmethod
+    def _validate_sample_id(cls, value: str) -> str:
+        if value in {".", ".."} or not _SAFE_ID_RE.fullmatch(value):
+            raise ValueError(f"invalid sample_id: {value!r}")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for raw_k, raw_v in value.items():
+            key = str(raw_k).strip().lower()
+            if key not in ALLOWED_TAG_KEYS:
+                raise ValueError(f"disallowed trace tag key: {raw_k!r}")
+            text = str(raw_v)
+            if len(text) > MAX_TAG_VALUE_LEN:
+                raise ValueError(f"trace tag value exceeds {MAX_TAG_VALUE_LEN} chars: {key!r}")
+            cleaned[key] = text
+        return cleaned
+
+    @field_validator("checkm2")
+    @classmethod
+    def _validate_checkm2(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key = str(raw_k).strip()
+            if key not in ALLOWED_CHECKM2_KEYS:
+                raise ValueError(f"disallowed checkm2 field: {raw_k!r}")
+            if raw_v is None:
+                cleaned[key] = None
+            elif isinstance(raw_v, bool):
+                raise ValueError(f"invalid checkm2 value for {key!r}")
+            elif isinstance(raw_v, (int, float)):
+                if not math.isfinite(float(raw_v)):
+                    raise ValueError(f"non-finite checkm2 value for {key!r}")
+                cleaned[key] = raw_v
+            elif isinstance(raw_v, str):
+                cleaned[key] = raw_v[:128]
+            else:
+                raise ValueError(f"unsupported checkm2 value type for {key!r}")
+        return cleaned
 
     def to_wire_dict(self) -> dict[str, Any]:
         return self.model_dump(by_alias=True)
@@ -125,20 +196,33 @@ def sanitize_trace_tags(
 
 
 def _validate_zip_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
-    """校验压缩包成员白名单、路径安全、无符号链接且解压体积不超限。"""
+    """校验压缩包成员白名单、路径安全、无符号链接/特殊文件且解压体积/压缩比不超限。"""
     members: dict[str, zipfile.ZipInfo] = {}
     total_size = 0
     for info in zf.infolist():
         name = info.filename
+        if info.flag_bits & 0x1:
+            raise ValueError(f"encrypted entry is forbidden in trace bundle: {name!r}")
         if name.startswith("/") or "\\" in name or ".." in Path(name).parts:
             raise ValueError(f"unsafe zip member path: {name!r}")
-        mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode):
-            raise ValueError(f"symlink entry is forbidden in trace bundle: {name!r}")
+        file_type = stat.S_IFMT(info.external_attr >> 16)
+        if file_type not in (0, stat.S_IFREG):
+            raise ValueError(f"non-regular entry is forbidden in trace bundle: {name!r}")
         if name not in ALLOWED_ZIP_ENTRIES:
             raise ValueError(f"unexpected member in trace bundle: {name!r}")
         if name in members:
             raise ValueError(f"duplicate member in trace bundle: {name!r}")
+        if name == "manifest.json" and int(info.file_size) > MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"manifest.json exceeds max size ({MAX_MANIFEST_BYTES} bytes)"
+            )
+        if int(info.file_size) > 65536 and (
+            info.compress_size <= 0
+            or (info.file_size / info.compress_size) > MAX_DECOMPRESSION_RATIO
+        ):
+            raise ValueError(
+                f"trace bundle entry {name!r} exceeds max decompression ratio"
+            )
         total_size += int(info.file_size)
         if total_size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
             raise ValueError(
@@ -151,12 +235,85 @@ def _validate_zip_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
     return members
 
 
-def _read_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-    with zf.open(info, "r") as fh:
-        data = fh.read(MAX_BUNDLE_UNCOMPRESSED_BYTES + 1)
-    if len(data) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
-        raise ValueError(f"trace bundle entry {info.filename!r} exceeds size limit")
+def _read_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int = MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    budget: list[int] | None = None,
+) -> bytes:
+    limit = max_bytes
+    if budget is not None:
+        limit = min(limit, budget[0])
+    chunks: list[bytes] = []
+    read_total = 0
+    try:
+        with zf.open(info, "r") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                read_total += len(chunk)
+                if read_total > limit:
+                    raise ValueError(
+                        f"trace bundle entry {info.filename!r} exceeds size limit"
+                    )
+                chunks.append(chunk)
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ValueError(f"corrupt trace bundle entry {info.filename!r}: {exc}") from exc
+    data = b"".join(chunks)
+    if len(data) > 65536 and (
+        info.compress_size <= 0
+        or (len(data) / info.compress_size) > MAX_DECOMPRESSION_RATIO
+    ):
+        raise ValueError(
+            f"trace bundle entry {info.filename!r} exceeds max decompression ratio"
+        )
+    if budget is not None:
+        budget[0] -= len(data)
     return data
+
+
+def _verify_modality_consistency(
+    manifest: TraceBundleManifest, members: dict[str, zipfile.ZipInfo]
+) -> None:
+    cg_meta = manifest.modalities.cgmlst
+    if cg_meta.included:
+        if "cgmlst_profile.json" not in members:
+            raise ValueError("manifest declares cgmlst but cgmlst_profile.json is missing")
+        if not _HEX64_RE.fullmatch(cg_meta.sha256):
+            raise ValueError("cgmlst_profile.json sha256 is missing or invalid")
+    elif "cgmlst_profile.json" in members:
+        raise ValueError(
+            "archive contains cgmlst_profile.json but manifest declares cgmlst.included=false"
+        )
+
+    skf_meta = manifest.modalities.skf
+    if skf_meta.included:
+        if "sketch.skf" not in members:
+            raise ValueError("manifest declares skf but sketch.skf is missing")
+        if not _HEX64_RE.fullmatch(skf_meta.sha256):
+            raise ValueError("sketch.skf sha256 is missing or invalid")
+    elif "sketch.skf" in members:
+        raise ValueError(
+            "archive contains sketch.skf but manifest declares skf.included=false"
+        )
+
+
+def _load_manifest_and_members(
+    zf: zipfile.ZipFile, budget: list[int]
+) -> tuple[TraceBundleManifest, dict[str, zipfile.ZipInfo], bytes]:
+    members = _validate_zip_members(zf)
+    manifest_bytes = _read_bounded(
+        zf, members["manifest.json"], max_bytes=MAX_MANIFEST_BYTES, budget=budget
+    )
+    try:
+        manifest_raw = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid trace bundle manifest.json: {exc}") from exc
+    manifest = TraceBundleManifest.model_validate(manifest_raw)
+    _verify_modality_consistency(manifest, members)
+    return manifest, members, manifest_bytes
 
 
 def write_trace_bundle(
@@ -274,24 +431,24 @@ def inspect_trace_bundle(
         raise FileNotFoundError(f"trace bundle not found: {path.name}")
     try:
         zf = zipfile.ZipFile(path, "r")
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
         raise ValueError(f"invalid trace bundle zip archive: {exc}") from exc
 
+    budget = [MAX_BUNDLE_UNCOMPRESSED_BYTES]
     with zf:
-        members = _validate_zip_members(zf)
-        manifest_raw = json.loads(_read_bounded(zf, members["manifest.json"]).decode("utf-8"))
-        manifest = TraceBundleManifest.model_validate(manifest_raw)
+        manifest, members, _manifest_bytes = _load_manifest_and_members(zf, budget)
 
         cg_summary: dict[str, Any] | None = None
         if manifest.modalities.cgmlst.included:
-            if "cgmlst_profile.json" not in members:
-                raise ValueError("manifest declares cgmlst but cgmlst_profile.json is missing")
-            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"])
+            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"], budget=budget)
             actual_cg_sha = sha256_bytes(cg_bytes)
             expected_cg_sha = manifest.modalities.cgmlst.sha256
-            if expected_cg_sha and actual_cg_sha != expected_cg_sha:
+            if not hmac.compare_digest(actual_cg_sha, expected_cg_sha):
                 raise ValueError("cgmlst_profile.json sha256 mismatch")
-            cg_data = json.loads(cg_bytes.decode("utf-8"))
+            try:
+                cg_data = json.loads(cg_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
             alleles_map = cg_data.get("alleles") if isinstance(cg_data.get("alleles"), dict) else {}
             cg_summary = {
                 "scheme": str(cg_data.get("scheme") or manifest.modalities.cgmlst.scheme),
@@ -311,11 +468,9 @@ def inspect_trace_bundle(
 
         skf_summary: dict[str, Any] | None = None
         if manifest.modalities.skf.included:
-            if "sketch.skf" not in members:
-                raise ValueError("manifest declares skf but sketch.skf is missing")
-            skf_bytes = _read_bounded(zf, members["sketch.skf"])
+            skf_bytes = _read_bounded(zf, members["sketch.skf"], budget=budget)
             actual_skf_sha = sha256_bytes(skf_bytes)
-            if manifest.modalities.skf.sha256 and actual_skf_sha != manifest.modalities.skf.sha256:
+            if not hmac.compare_digest(actual_skf_sha, manifest.modalities.skf.sha256):
                 raise ValueError("sketch.skf sha256 mismatch")
             skf_summary = {
                 "profile_key": manifest.modalities.skf.profile_key,
@@ -343,30 +498,28 @@ def extract_trace_bundle_part(
     path = Path(bundle_path)
     if not path.is_file():
         raise FileNotFoundError(f"trace bundle not found: {path.name}")
-    with zipfile.ZipFile(path, "r") as zf:
-        members = _validate_zip_members(zf)
-        manifest_bytes = _read_bounded(zf, members["manifest.json"])
-        manifest = TraceBundleManifest.model_validate(json.loads(manifest_bytes.decode("utf-8")))
+    try:
+        zf = zipfile.ZipFile(path, "r")
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ValueError(f"invalid trace bundle zip archive: {exc}") from exc
+
+    budget = [MAX_BUNDLE_UNCOMPRESSED_BYTES]
+    with zf:
+        manifest, members, manifest_bytes = _load_manifest_and_members(zf, budget)
         if part == "manifest":
             return manifest_bytes, "application/json", f"{manifest.sample_id}_manifest.json"
         if part == "cgmlst":
-            if not manifest.modalities.cgmlst.included or "cgmlst_profile.json" not in members:
+            if not manifest.modalities.cgmlst.included:
                 raise FileNotFoundError("trace bundle does not include cgmlst_profile.json")
-            data = _read_bounded(zf, members["cgmlst_profile.json"])
-            if (
-                manifest.modalities.cgmlst.sha256
-                and sha256_bytes(data) != manifest.modalities.cgmlst.sha256
-            ):
+            data = _read_bounded(zf, members["cgmlst_profile.json"], budget=budget)
+            if not hmac.compare_digest(sha256_bytes(data), manifest.modalities.cgmlst.sha256):
                 raise ValueError("cgmlst_profile.json sha256 mismatch")
             return data, "application/json", f"{manifest.sample_id}_cgmlst_profile.json"
         if part == "skf":
-            if not manifest.modalities.skf.included or "sketch.skf" not in members:
+            if not manifest.modalities.skf.included:
                 raise FileNotFoundError("trace bundle does not include sketch.skf")
-            data = _read_bounded(zf, members["sketch.skf"])
-            if (
-                manifest.modalities.skf.sha256
-                and sha256_bytes(data) != manifest.modalities.skf.sha256
-            ):
+            data = _read_bounded(zf, members["sketch.skf"], budget=budget)
+            if not hmac.compare_digest(sha256_bytes(data), manifest.modalities.skf.sha256):
                 raise ValueError("sketch.skf sha256 mismatch")
             return data, "application/octet-stream", f"{manifest.sample_id}.skf"
         raise ValueError(f"unsupported trace bundle part: {part!r}")
@@ -380,21 +533,24 @@ def load_trace_bundle_for_compare(
     path = Path(bundle_path)
     if not path.is_file():
         raise FileNotFoundError(f"trace bundle not found: {path.name}")
-    with zipfile.ZipFile(path, "r") as zf:
-        members = _validate_zip_members(zf)
-        manifest = TraceBundleManifest.model_validate(
-            json.loads(_read_bounded(zf, members["manifest.json"]).decode("utf-8"))
-        )
+    try:
+        zf = zipfile.ZipFile(path, "r")
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ValueError(f"invalid trace bundle zip archive: {exc}") from exc
+
+    budget = [MAX_BUNDLE_UNCOMPRESSED_BYTES]
+    with zf:
+        manifest, members, _manifest_bytes = _load_manifest_and_members(zf, budget)
 
         cg_profile: CgmlstProfile | None = None
-        if manifest.modalities.cgmlst.included and "cgmlst_profile.json" in members:
-            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"])
-            if (
-                manifest.modalities.cgmlst.sha256
-                and sha256_bytes(cg_bytes) != manifest.modalities.cgmlst.sha256
-            ):
+        if manifest.modalities.cgmlst.included:
+            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"], budget=budget)
+            if not hmac.compare_digest(sha256_bytes(cg_bytes), manifest.modalities.cgmlst.sha256):
                 raise ValueError("cgmlst_profile.json sha256 mismatch")
-            raw = json.loads(cg_bytes.decode("utf-8"))
+            try:
+                raw = json.loads(cg_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
             raw_alleles = raw.get("alleles") if isinstance(raw.get("alleles"), dict) else {}
             alleles: dict[str, int | None] = {}
             for k, v in raw_alleles.items():
@@ -419,12 +575,9 @@ def load_trace_bundle_for_compare(
             )
 
         skf_out: Path | None = None
-        if manifest.modalities.skf.included and "sketch.skf" in members:
-            skf_bytes = _read_bounded(zf, members["sketch.skf"])
-            if (
-                manifest.modalities.skf.sha256
-                and sha256_bytes(skf_bytes) != manifest.modalities.skf.sha256
-            ):
+        if manifest.modalities.skf.included:
+            skf_bytes = _read_bounded(zf, members["sketch.skf"], budget=budget)
+            if not hmac.compare_digest(sha256_bytes(skf_bytes), manifest.modalities.skf.sha256):
                 raise ValueError("sketch.skf sha256 mismatch")
             safe_name = (
                 manifest.sample_id if _SAFE_TOKEN_RE.match(manifest.sample_id) else "query"

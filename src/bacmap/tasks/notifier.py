@@ -34,11 +34,18 @@ class TaskNotifier(threading.Thread):
         super().__init__(name=f"bacmap-notifier-{home.name}")
         self.home = Path(home)
         self.progress_interval = max(30.0, progress_interval)
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._last: dict[str, tuple[int, str]] = {}
 
+    def is_stopping(self) -> bool:
+        return self._stop_event.is_set()
+
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
+        key = str(self.home.resolve())
+        with _lock:
+            if _started.get(key) is self:
+                _started.pop(key, None)
 
     def _running(self) -> list[sqlite3.Row]:
         db = self.home / "tasks.sqlite"
@@ -119,7 +126,7 @@ class TaskNotifier(threading.Thread):
 
     def run(self) -> None:
         next_progress = 0.0
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             try:
                 notifications.deliver_pending(self.home)
             except Exception:
@@ -130,7 +137,7 @@ class TaskNotifier(threading.Thread):
                 except Exception:
                     logger.warning("progress tick failed", exc_info=True)
                 next_progress = time.monotonic() + self.progress_interval
-            self._stop.wait(_INTERVAL)
+            self._stop_event.wait(_INTERVAL)
 
 
 def start(home: Path, *, progress_interval: float | None = None) -> TaskNotifier | None:
@@ -147,7 +154,7 @@ def start(home: Path, *, progress_interval: float | None = None) -> TaskNotifier
     key = str(Path(home).resolve())
     with _lock:
         existing = _started.get(key)
-        if existing is not None and existing.is_alive():
+        if existing is not None and existing.is_alive() and not existing.is_stopping():
             return existing
         interval = progress_interval
         if interval is None:
@@ -165,6 +172,7 @@ def start(home: Path, *, progress_interval: float | None = None) -> TaskNotifier
 
 def stop_all() -> None:
     with _lock:
-        for thread in _started.values():
-            thread.stop()
+        threads = list(_started.values())
         _started.clear()
+    for thread in threads:
+        thread.stop()

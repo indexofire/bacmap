@@ -67,18 +67,25 @@ class HotspotWatcher(threading.Thread):
         super().__init__(name=f"bacmap-hotspot-watch-{Path(home).name}")
         self.home = Path(home)
         self._poll = max(1.0, poll_seconds)
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._service = HotspotService(self.home)
         self._events_db = self.home / "tasks.sqlite"
         self._runs_db = self.home / "runs.sqlite"
         self.warnings: list[dict[str, Any]] = []
 
+    def is_stopping(self) -> bool:
+        return self._stop_event.is_set()
+
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
+        key = str(self.home.resolve())
+        with _LOCK:
+            if _STARTED.get(key) is self:
+                _STARTED.pop(key, None)
 
     def run(self) -> None:
         cursor = self._initial_cursor()
-        while not self._stop.wait(self._poll):
+        while not self._stop_event.wait(self._poll):
             try:
                 cursor = self.scan_once(cursor)
             except Exception:
@@ -345,7 +352,9 @@ class HotspotWatcher(threading.Thread):
         db = self.home / "data" / "bacmap.sqlite"
         if not db.is_file():
             return None
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
+        )
         try:
             try:
                 row = conn.execute(
@@ -395,7 +404,9 @@ class HotspotWatcher(threading.Thread):
             return []
         ordered = sorted(values)
         found: list[str] = []
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
+        )
         try:
             for chunk in _chunks(ordered):
                 placeholders = ",".join("?" for _ in chunk)
@@ -530,7 +541,7 @@ def start(home: Path, *, poll_seconds: float = 5.0) -> HotspotWatcher | None:
     key = str(Path(home).resolve())
     with _LOCK:
         existing = _STARTED.get(key)
-        if existing is not None and existing.is_alive():
+        if existing is not None and existing.is_alive() and not existing.is_stopping():
             return existing
         watcher = HotspotWatcher(Path(home), poll_seconds=poll_seconds)
         _STARTED[key] = watcher
@@ -540,6 +551,7 @@ def start(home: Path, *, poll_seconds: float = 5.0) -> HotspotWatcher | None:
 
 def stop_all() -> None:
     with _LOCK:
-        for watcher in _STARTED.values():
-            watcher.stop()
+        watchers = list(_STARTED.values())
         _STARTED.clear()
+    for watcher in watchers:
+        watcher.stop()

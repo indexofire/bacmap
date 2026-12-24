@@ -271,10 +271,11 @@ def _mixed_logistic(spec: AnalysisSpec) -> str:
     # 结局在左，固定效应在右；随机截距按分组列
     rhs = " + ".join(spec.predictors) if spec.predictors else "1"
     return f"""
+suppressPackageStartupMessages({{ library(lme4) }})
 fit <- glmer({spec.outcome} ~ {rhs} + (1 | {spec.group}),
              data = df, family = binomial())
 if (!is.null(fit@optinfo$conv$lme4$messages)) {{
-  emit(list(ok=FALSE, error=paste(fit@optinfo$conv$lme4$messages, collapse="; "))))
+  emit(list(ok=FALSE, error=paste(fit@optinfo$conv$lme4$messages, collapse="; ")))
   quit(save="no", status=1)
 }}
 co <- as.data.frame(summary(fit)$coefficients)
@@ -284,7 +285,7 @@ estimates <- lapply(seq_len(nrow(co)), function(i) list(
   odds_ratio=exp(unname(co[i,1])),
   ci_low=exp(unname(co[i,1]) - z_alpha*unname(co[i,2])),
   ci_high=exp(unname(co[i,1]) + z_alpha*unname(co[i,2])),
-  p_value=unname(co[i, ncol(co)]))))
+  p_value=unname(co[i, ncol(co)])))
 vc <- as.data.frame(VarCorr(fit))
 emit(list(ok=TRUE, n=nrow(df), n_used=nobs(fit), estimates=estimates,
           diagnostics=list(random_group="{spec.group}",

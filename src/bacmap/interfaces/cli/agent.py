@@ -30,24 +30,29 @@ def run_list(args: argparse.Namespace) -> None:
 
 
 def run_export(args: argparse.Namespace) -> None:
-    spec = harnesses.get_harness(args.harness)
-    if args.format == "skill":
-        if not args.role:
-            raise SystemExit("--format skill requires --role")
-        safe_print(harnesses.export_skill(args.role), end="")
-        return
-    if args.format == "mcp-config":
-        safe_print(harnesses.mcp_config_example(spec), end="")
-        return
-    text = harnesses.instructions_markdown(spec, inline_roles=args.inline_role or None)
+    try:
+        spec = harnesses.get_harness(args.harness)
+        if args.format == "skill":
+            if not args.role:
+                raise SystemExit("--format skill requires --role")
+            text = harnesses.export_skill(args.role)
+        elif args.format == "mcp-config":
+            text = harnesses.mcp_config_example(spec)
+        else:
+            text = harnesses.instructions_markdown(
+                spec, inline_roles=args.inline_role or None
+            )
+    except harnesses.InstallError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
-        _emit(
-            {
-                "harness": spec.name,
-                "format": args.format,
-                "content": text,
-            }
-        )
+        payload: dict[str, Any] = {
+            "harness": spec.name,
+            "format": args.format,
+            "content": text,
+        }
+        if args.format == "skill":
+            payload["role"] = args.role
+        _emit(payload)
         return
     safe_print(text, end="")
 

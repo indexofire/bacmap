@@ -12,6 +12,7 @@ AI 只负责把自然语言翻译成 DSL，不执行 SQL、不运行任意代码
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -386,15 +387,19 @@ def _date_key(value: Any) -> tuple[int, str]:
 
 
 def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _scalar_match(actual: Any, op: QueryOp, expected: Any, kind: str) -> bool:
     if op is QueryOp.EXISTS:
-        return bool(actual) is bool(expected)
+        present = _number(actual) is not None if kind == "number" else bool(actual)
+        return present is bool(expected)
     if op in {QueryOp.IN, QueryOp.NOT_IN}:
         values = expected if isinstance(expected, list) else [expected]
         if kind in {"date", "number"}:
@@ -676,7 +681,11 @@ def _list_prefilter(condition: QueryCondition) -> tuple[list[str], list[Any]]:
     if condition.op is QueryOp.CONTAINS_NONE:
         if not safe or not needles:
             return [], []
-        parts = " OR ".join(match_sql for _ in needles)
+        # NOT EXISTS 内部必须使用保守子集（排除非 ASCII 基因行），避免德摩根反转误删命中。
+        strict_match_sql = (
+            f"(INSTR(LOWER(TRIM(COALESCE({gene_expr},''))), ?) > 0 AND NOT ({fallback}))"
+        )
+        parts = " OR ".join(strict_match_sql for _ in needles)
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM strain_amr_genes ag"  # noqa: S608 — 常量片段 + ? 占位符
             " WHERE ag.strain_id = g.strain_id"
@@ -702,6 +711,10 @@ def _list_prefilter(condition: QueryCondition) -> tuple[list[str], list[Any]]:
         clauses.append(clause)
         params.extend(clause_params)
     return clauses, params
+
+
+def _is_missing_table_error(exc: sqlite3.Error) -> bool:
+    return "no such table" in str(exc).lower()
 
 
 def _read_index_rows(
@@ -757,14 +770,18 @@ def _read_index_rows(
         + limit_sql
     )
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
+        )
         conn.row_factory = sqlite3.Row
         try:
             return conn.execute(sql, params).fetchall()
         finally:
             conn.close()
-    except sqlite3.Error:
-        return []
+    except sqlite3.OperationalError as exc:
+        if _is_missing_table_error(exc):
+            return []
+        raise
 
 
 def _load_strain_metadata_chunk(
@@ -775,11 +792,16 @@ def _load_strain_metadata_chunk(
     metadata: dict[str, dict[str, Any]],
 ) -> None:
     placeholders = ",".join("?" for _ in chunk)
-    rows = conn.execute(
-        "SELECT * FROM strain_metadata"  # noqa: S608
-        f" WHERE strain_id IN ({placeholders})",
-        chunk,
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM strain_metadata"  # noqa: S608
+            f" WHERE strain_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not _is_missing_table_error(exc):
+            raise
+        rows = []
     for row in rows:
         metadata[str(row["strain_id"])] = {
             key: row[key]
@@ -794,11 +816,16 @@ def _load_strain_metadata_chunk(
     ))
     for chunk_s in _chunks(specimen_chunk):
         placeholders_s = ",".join("?" for _ in chunk_s)
-        rows_s = conn.execute(
-            "SELECT specimen_id, data_json FROM specimen_metadata"  # noqa: S608
-            f" WHERE specimen_id IN ({placeholders_s})",
-            chunk_s,
-        ).fetchall()
+        try:
+            rows_s = conn.execute(
+                "SELECT specimen_id, data_json FROM specimen_metadata"  # noqa: S608
+                f" WHERE specimen_id IN ({placeholders_s})",
+                chunk_s,
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not _is_missing_table_error(exc):
+                raise
+            rows_s = []
         for row_s in rows_s:
             try:
                 data = json.loads(str(row_s["data_json"] or "{}"))
@@ -871,14 +898,19 @@ def _load_lab_chunk(
             f" ({placeholders_i})"
         )
         lab_params.extend(isolate_chunk)
-    rows_lab = conn.execute(
-        "SELECT strain_id, subject_type, subject_id, category, test_name,"  # noqa: S608
-        " result, interpretation"
-        " FROM lab_results WHERE ("
-        + ") OR (".join(lab_clauses)
-        + ") ORDER BY created_at DESC, rowid DESC",
-        lab_params,
-    ).fetchall()
+    try:
+        rows_lab = conn.execute(
+            "SELECT strain_id, subject_type, subject_id, category, test_name,"  # noqa: S608
+            " result, interpretation"
+            " FROM lab_results WHERE ("
+            + ") OR (".join(lab_clauses)
+            + ") ORDER BY created_at DESC, rowid DESC",
+            lab_params,
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not _is_missing_table_error(exc):
+            raise
+        return
     strain_set = set(chunk)
     for row_lab in rows_lab:
         targets = _lab_target_strains(
@@ -914,7 +946,9 @@ def _read_metadata(
         if isolate_id:
             strains_by_isolate.setdefault(isolate_id, []).append(strain_id)
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
+        )
         conn.row_factory = sqlite3.Row
         try:
             for chunk in _chunks(strain_ids):
@@ -932,8 +966,10 @@ def _read_metadata(
                 )
         finally:
             conn.close()
-    except sqlite3.Error:
-        return metadata, labs
+    except sqlite3.OperationalError as exc:
+        if _is_missing_table_error(exc):
+            return metadata, labs
+        raise
     return metadata, labs
 
 
@@ -947,7 +983,9 @@ def _identity_ids(
     specimens: dict[str, str] = {}
     isolates: dict[str, str] = {}
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
+        )
         conn.row_factory = sqlite3.Row
         try:
             for chunk in _chunks(strain_ids):
@@ -963,8 +1001,10 @@ def _identity_ids(
                     isolates[strain_id] = str(row["isolate_id"] or "")
         finally:
             conn.close()
-    except sqlite3.Error:
-        return {}, {}
+    except sqlite3.OperationalError as exc:
+        if _is_missing_table_error(exc):
+            return {}, {}
+        raise
     return specimens, isolates
 
 
@@ -2675,12 +2715,30 @@ class HotspotService:
         selected_match_ids = [m.match_id for m in matches]
         members: list[dict[str, str]] = []
         seen: set[str] = set()
+        seen_datasets: set[str] = set()
         for match in matches:
             isolate_id = match.isolate_id or match.subject_id
             if not isolate_id or isolate_id in seen:
                 continue
             seen.add(isolate_id)
-            members.append({"isolate_id": isolate_id, "run_id": match.run_id})
+            dataset_id = (
+                match.subject_id
+                if (
+                    match.subject_id
+                    and match.subject_id != isolate_id
+                    and match.subject_id not in seen_datasets
+                )
+                else ""
+            )
+            if dataset_id:
+                seen_datasets.add(dataset_id)
+            members.append(
+                {
+                    "isolate_id": isolate_id,
+                    "dataset_id": dataset_id,
+                    "run_id": match.run_id,
+                }
+            )
         service = ResearchObjectService(self.home)
         study = service.create_study(
             question or hotspot.question or hotspot.title,

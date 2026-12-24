@@ -73,13 +73,30 @@ def _strip_braces(value: str) -> str:
 
 def _read_braced(text: str, start: int, open_char: str, close_char: str) -> tuple[str, int]:
     depth = 0
+    brace_depth = 0
+    in_quotes = False
     index = start
     while index < len(text):
         char = text[index]
         if char == "\\":
             index += 2
             continue
-        if char == open_char:
+        if open_char == "(":
+            if char == '"' and brace_depth == 0:
+                in_quotes = not in_quotes
+            elif char == "{":
+                brace_depth += 1
+            elif char == "}":
+                if brace_depth > 0:
+                    brace_depth -= 1
+            elif not in_quotes and brace_depth == 0:
+                if char == open_char:
+                    depth += 1
+                elif char == close_char:
+                    depth -= 1
+                    if depth == 0:
+                        return text[start + 1 : index], index + 1
+        elif char == open_char:
             depth += 1
         elif char == close_char:
             depth -= 1
@@ -131,7 +148,10 @@ def _read_bibtex_value(text: str, index: int) -> tuple[str, int]:
     if index >= length:
         return "", index
     if text[index] == "{":
-        value, index = _read_braced(text, index, "{", "}")
+        try:
+            value, index = _read_braced(text, index, "{", "}")
+        except ValueError as exc:
+            raise _BibtexEntryError(str(exc)) from exc
     elif text[index] == '"':
         value, index = _read_quoted_bibtex_value(text, index)
     else:
@@ -242,6 +262,7 @@ def _bibtex_record(fields: dict[str, str]) -> dict[str, Any]:
 
 
 def parse_bibtex(text: str) -> list[dict[str, Any]]:
+    text = text.lstrip("\ufeff")
     refs: list[dict[str, Any]] = []
     index = 0
     while True:
@@ -292,19 +313,31 @@ def _first_ris_year(record: dict[str, list[str]]) -> int | None:
     return None
 
 
+_RIS_CONTINUATION_TAGS = frozenset({"TI", "T1", "AB", "N2"})
+
+
 def parse_ris(text: str) -> list[dict[str, Any]]:
+    text = text.lstrip("\ufeff")
     records: list[dict[str, list[str]]] = []
     current: dict[str, list[str]] = {}
+    last_tag: str | None = None
     for raw_line in text.splitlines():
-        match = _RIS_LINE.match(raw_line.rstrip())
+        stripped_right = raw_line.rstrip()
+        match = _RIS_LINE.match(stripped_right)
         if not match:
+            cont = sanitize_inline(stripped_right)
+            if cont and last_tag in _RIS_CONTINUATION_TAGS and current.get(last_tag):
+                current[last_tag][-1] = f"{current[last_tag][-1]} {cont}".strip()
             continue
         tag, parsed_value = match.group(1), sanitize_inline(match.group(2))
         if tag == "ER":
-            records.append(current)
-            current = {}
+            if current:
+                records.append(current)
+                current = {}
+            last_tag = None
             continue
         current.setdefault(tag, []).append(parsed_value)
+        last_tag = tag
     if current:
         records.append(current)
 
@@ -354,6 +387,7 @@ def parse_ris(text: str) -> list[dict[str, Any]]:
 def parse_references(text: str, fmt: str = "auto") -> list[dict[str, Any]]:
     if len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
         raise ValueError("reference import exceeds 2 MB")
+    text = text.lstrip("\ufeff")
     normalized = fmt.strip().lower()
     has_bibtex = _BIBTEX_DETECT.search(text) is not None
     has_ris = _RIS_DETECT.search(text) is not None

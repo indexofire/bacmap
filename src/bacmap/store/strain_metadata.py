@@ -227,7 +227,9 @@ class StrainMetadataService:
             now = datetime.now(UTC).isoformat()
             core["strain_id"] = strain_id
             core["extra"] = (
-                json.dumps(merged_extra, ensure_ascii=False) if merged_extra else None
+                json.dumps(merged_extra, ensure_ascii=False, allow_nan=False)
+                if merged_extra
+                else None
             )
             core["updated_at"] = now
 

@@ -97,10 +97,10 @@ def _resolve_checkm2_db_path(raw: str) -> Path | None:
     if cand.is_file():
         return cand
     if cand.is_dir():
-        dmnd = sorted(cand.glob("*.dmnd"))
+        dmnd = sorted(cand.glob("*.dmnd")) or sorted(cand.glob("*/*.dmnd"))
         if dmnd:
             return dmnd[0]
-        return cand
+        return None
     return None
 
 

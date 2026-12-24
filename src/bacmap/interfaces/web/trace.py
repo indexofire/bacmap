@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,11 +58,14 @@ def _download_urls(bundle_id: str, manifest: dict[str, Any]) -> dict[str, str | 
     modalities = manifest.get("modalities") or {}
     cg_inc = bool((modalities.get("cgmlst") or {}).get("included"))
     skf_inc = bool((modalities.get("skf") or {}).get("included"))
+    encoded_id = quote(bundle_id, safe="")
     return {
-        "bundle": f"/api/v1/trace/exports/{bundle_id}/download?part=bundle",
-        "manifest": f"/api/v1/trace/exports/{bundle_id}/download?part=manifest",
-        "cgmlst": f"/api/v1/trace/exports/{bundle_id}/download?part=cgmlst" if cg_inc else None,
-        "skf": f"/api/v1/trace/exports/{bundle_id}/download?part=skf" if skf_inc else None,
+        "bundle": f"/api/v1/trace/exports/{encoded_id}/download?part=bundle",
+        "manifest": f"/api/v1/trace/exports/{encoded_id}/download?part=manifest",
+        "cgmlst": (
+            f"/api/v1/trace/exports/{encoded_id}/download?part=cgmlst" if cg_inc else None
+        ),
+        "skf": f"/api/v1/trace/exports/{encoded_id}/download?part=skf" if skf_inc else None,
     }
 
 
@@ -84,7 +89,7 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
             upload = form.get("file")
             if upload is None or not hasattr(upload, "read"):
                 raise HTTPException(400, "multipart upload must provide a 'file' field")
-            raw_bytes = await upload.read()
+            raw_bytes = await upload.read(_MAX_UPLOAD_BYTES + 1)
             if not raw_bytes:
                 raise HTTPException(400, "uploaded trace bundle is empty")
             if len(raw_bytes) > _MAX_UPLOAD_BYTES:
@@ -221,7 +226,7 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
             raise NotFound(str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        safe_fn = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).lstrip(".") or "trace_download"
         return Response(
             content=data,
             media_type=media_type,

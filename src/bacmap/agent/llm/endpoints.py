@@ -12,6 +12,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import socket
 import stat
 import tomllib
 from pathlib import Path
@@ -31,32 +32,115 @@ MAX_CONCURRENCY = 64
 Tier = Literal["T0", "T1", "T2"]
 
 
+def _normalize_host(host: str) -> str:
+    return host.strip().lower().rstrip(".")
+
+
 def _parse_host(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        return ipaddress.ip_address(host)
-    except ValueError:
+    norm = _normalize_host(host)
+    if not norm:
         return None
+    try:
+        return ipaddress.ip_address(norm)
+    except ValueError:
+        pass
+    if ":" not in norm:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(norm))
+        except OSError:
+            return None
+    return None
 
 
 def _is_loopback_host(host: str) -> bool:
-    if host == "localhost":
+    norm = _normalize_host(host)
+    if norm == "localhost" or norm.endswith(".localhost"):
         return True
-    address = _parse_host(host)
-    return address is not None and address.is_loopback
+    address = _parse_host(norm)
+    if address is None:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped is not None and mapped.is_loopback
 
 
 def _is_private_network_host(host: str) -> bool:
-    address = _parse_host(host)
+    norm = _normalize_host(host)
+    address = _parse_host(norm)
     if address is None:
-        return host.endswith(".local") or host == "localhost"
+        return (
+            norm.endswith(".local")
+            or norm == "localhost"
+            or norm.endswith(".localhost")
+        )
     if address.is_loopback or address.is_private or address.is_link_local:
         return True
     mapped = getattr(address, "ipv4_mapped", None)
-    return mapped is not None and (mapped.is_loopback or mapped.is_private)
+    return mapped is not None and (
+        mapped.is_loopback or mapped.is_private or mapped.is_link_local
+    )
+
+
+def _is_non_global_ip(host: str) -> bool:
+    address = _parse_host(host)
+    if address is None:
+        return False
+    if not address.is_global:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped is not None and not mapped.is_global
 
 
 def _is_single_label_host(host: str) -> bool:
-    return bool(host) and "." not in host and ":" not in host
+    norm = _normalize_host(host)
+    if not norm or "." in norm or ":" in norm:
+        return False
+    # Numeric/hex/octal IPv4 integers (e.g. 134744072, 0x08080808) are IP literals,
+    # never single-label local hostnames.
+    return _parse_host(norm) is None and not norm[0].isdigit()
+
+
+def _validate_boundary_url(
+    raw_url: str,
+    location: Literal["local", "lan", "cloud"],
+    *,
+    field_name: str,
+) -> None:
+    stripped = raw_url.strip()
+    try:
+        parts = urlsplit(stripped)
+        _port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 解析失败：{raw_url!r}") from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError(
+            f"{field_name} 必须是带主机的 http(s) URL，收到 {raw_url!r}"
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{field_name} 不得内嵌凭据（用户名/密码）")
+    host = _normalize_host(parts.hostname)
+    if location == "cloud":
+        if parts.scheme != "https":
+            raise ValueError("cloud 端点必须使用 https://（ADR-16）")
+        if (
+            _is_loopback_host(host)
+            or _is_private_network_host(host)
+            or _is_non_global_ip(host)
+            or _is_single_label_host(host)
+        ):
+            raise ValueError(
+                f"cloud 端点不得指向本机/私网主机 {host!r}（ADR-16）"
+            )
+    elif location == "local":
+        if not (_is_loopback_host(host) or _is_single_label_host(host)):
+            raise ValueError(
+                f"local 端点必须指向回环/本机主机，收到 {host!r}"
+            )
+    elif location == "lan" and not (
+        _is_private_network_host(host) or _is_single_label_host(host)
+    ):
+        raise ValueError(f"lan 端点必须指向私网/本机主机，收到 {host!r}")
 
 
 class LlmEndpoint(BaseModel):
@@ -88,40 +172,14 @@ class LlmEndpoint(BaseModel):
     @model_validator(mode="after")
     def _validate_transport_boundary(self) -> LlmEndpoint:
         """ADR-16/17：location 是出境边界，URL scheme/host 必须与之一致。"""
-        raw_url = self.base_url.strip()
-        try:
-            parts = urlsplit(raw_url)
-            _port = parts.port
-        except ValueError as exc:
-            raise ValueError(f"base_url 解析失败：{self.base_url!r}") from exc
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError(
-                f"base_url 必须是带主机的 http(s) URL，收到 {self.base_url!r}"
-            )
-        if parts.username is not None or parts.password is not None:
-            raise ValueError("base_url 不得内嵌凭据（用户名/密码）")
-        host = parts.hostname.lower()
-        if self.location == "cloud":
-            if parts.scheme != "https":
-                raise ValueError("cloud 端点必须使用 https://（ADR-16）")
-            if (
-                _is_loopback_host(host)
-                or _is_private_network_host(host)
-                or _is_single_label_host(host)
-            ):
-                raise ValueError(
-                    f"cloud 端点不得指向本机/私网主机 {host!r}（ADR-16）"
-                )
-        elif self.location == "local":
-            if not (_is_loopback_host(host) or _is_single_label_host(host)):
-                raise ValueError(
-                    f"local 端点必须指向回环/本机主机，收到 {host!r}"
-                )
-        elif self.location == "lan" and not (
-            _is_private_network_host(host) or _is_single_label_host(host)
-        ):
-            raise ValueError(
-                f"lan 端点必须指向私网/本机主机，收到 {host!r}"
+        _validate_boundary_url(
+            self.base_url, self.location, field_name="base_url"
+        )
+        if self.admin_url is not None and self.admin_url.strip():
+            if self.location == "cloud":
+                raise ValueError("cloud 端点不得配置本地管理端点 admin_url（ADR-17）")
+            _validate_boundary_url(
+                self.admin_url, self.location, field_name="admin_url"
             )
         return self
 

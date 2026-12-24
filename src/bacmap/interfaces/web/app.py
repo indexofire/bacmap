@@ -558,7 +558,9 @@ def create_app(
                 Path(engine.home),
                 engine,
                 chat_cfg,
-                builtin_backend_factory=lambda: _builtin_backend(engine, chat_cfg),
+                builtin_backend_factory=lambda: _builtin_backend(
+                    engine, chat_cfg, web_auth_enabled=cfg.enabled
+                ),
             )
 
         app.state.chat_auto_interpreter = start_auto_interpreter(engine.home, _orch_factory)

@@ -1622,11 +1622,37 @@ class ResearchObjectStore:
         pmid: str = "",
         actor: str = "",
     ) -> Reference:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(
+                    self.home, conn=conn
+                ).update_reference_identifiers(
+                    reference_id, doi=doi, pmid=pmid, actor=actor
+                )
+        from bacmap.research.reference_format import normalize_pmid
+        from bacmap.research.references import normalize_doi
+
         existing = self.get_reference(reference_id)
-        new_doi = existing.doi or doi
-        new_pmid = existing.pmid or pmid
+        norm_doi = normalize_doi(doi.strip()) if doi.strip() else ""
+        norm_pmid = normalize_pmid(pmid.strip()) if pmid.strip() else ""
+        new_doi = existing.doi or norm_doi
+        new_pmid = existing.pmid or norm_pmid
         if new_doi == existing.doi and new_pmid == existing.pmid:
             return existing
+        locked = self._conn.execute(
+            "SELECT c.claim_id, c.status FROM research_claim_references rcr"
+            " INNER JOIN claims c ON c.claim_id = rcr.claim_id"
+            " WHERE rcr.reference_id = ?"
+            " AND c.status IN ('approved_for_export', 'rejected')"
+            " LIMIT 1",
+            (reference_id,),
+        ).fetchone()
+        if locked is not None:
+            raise ValueError(
+                f"reference {reference_id} is cited by locked claim "
+                f"{locked['claim_id']} ({locked['status']}); "
+                "identifiers cannot be modified"
+            )
         try:
             self._conn.execute(
                 "UPDATE research_references SET doi = ?, pmid = ?, updated_at = ?"

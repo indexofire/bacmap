@@ -59,7 +59,11 @@ def find_ska_binary() -> str | None:
     return None
 
 
-def load_snv_config(home: Path) -> SnvGateConfig:
+def load_snv_config(
+    home: Path,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+) -> SnvGateConfig:
     """从部署工作流 ``config.yaml`` + ``config.local.yaml`` 加载生效的 ``snv`` 配置。"""
     merged: dict[str, Any] = {}
     base_dir = Path(home) / "workflows" / "bacmap" / "config"
@@ -85,7 +89,29 @@ def load_snv_config(home: Path) -> SnvGateConfig:
                 if isinstance(snv_raw.get("alert_thresholds"), Mapping):
                     prev_thr.update(snv_raw["alert_thresholds"])
                     merged["alert_thresholds"] = prev_thr
+    if isinstance(overrides, Mapping) and overrides:
+        prev_thr = (
+            dict(merged.get("alert_thresholds", {}))
+            if isinstance(merged.get("alert_thresholds"), Mapping)
+            else {}
+        )
+        merged.update(overrides)
+        if isinstance(overrides.get("alert_thresholds"), Mapping):
+            prev_thr.update(overrides["alert_thresholds"])
+            merged["alert_thresholds"] = prev_thr
     return SnvGateConfig.from_workflow_config({"snv": merged})
+
+
+def resolve_live_skf_path(home: Path, sample_id: str, recorded_path: str) -> Path | None:
+    """定位样本当前有效的 ``.skf`` 路径（原 run 路径已 purge 时回退扁平 results 别名）。"""
+    if recorded_path:
+        cand = Path(recorded_path)
+        if cand.is_file():
+            return cand
+    fallback = Path(home) / "results" / sample_id / "snv" / f"{sample_id}.skf"
+    if fallback.is_file():
+        return fallback
+    return None
 
 
 def compare_skf_with_cohort(
@@ -199,13 +225,30 @@ def ingest_sample_snv(
     mlst_st = str(mlst.get("st") or "") if isinstance(mlst, Mapping) else str(mlst or "")
 
     store = SnvIndexStore(Path(home) / "data" / "snv.sqlite")
+    prev = store.get_profile(sample_id)
+    prev_bucket: tuple[str, str] | None = None
+    if (
+        prev is not None
+        and prev.get("gate_status") == "ok"
+        and prev.get("species_code")
+        and prev.get("profile_key")
+    ):
+        prev_bucket = (str(prev["species_code"]), str(prev["profile_key"]))
+
+    live_skf = (
+        resolve_live_skf_path(Path(home), sample_id, skf_path_s)
+        if gate_status == "ok"
+        else None
+    )
+    effective_skf_str = str(live_skf) if live_skf is not None else skf_path_s
+
     store.upsert_profile(
         sample_id=sample_id,
         run_id=run_id,
         species_code=species_code,
         species_name=species_name,
         mlst_st=mlst_st,
-        skf_path=skf_path_s,
+        skf_path=effective_skf_str,
         skf_sha256=skf_sha256,
         profile_key=profile_key,
         checkm2_completeness=float(comp) if isinstance(comp, (int, float)) else None,
@@ -215,8 +258,17 @@ def ingest_sample_snv(
         gate_reasons=reasons,
         owner_user_id=owner_user_id,
     )
+    # 重分析或门控退化时先清除旧距离，避免残留历史近邻污染图谱。
+    store.clear_sample_distances(sample_id)
 
-    if gate_status != "ok" or not species_code or not profile_key or not skf_path_s:
+    if gate_status != "ok" or not species_code or not profile_key or not effective_skf_str:
+        store.supersede_stale_alerts(sample_id)
+        if prev_bucket is not None:
+            store.recompute_snp_addresses(
+                prev_bucket[0],
+                prev_bucket[1],
+                thresholds=conf.snp_address_thresholds,
+            )
         return {
             "indexed": True,
             "status": gate_status,
@@ -225,12 +277,25 @@ def ingest_sample_snv(
             "alerts": [],
         }
 
+    if prev_bucket is not None and prev_bucket != (species_code, profile_key):
+        store.recompute_snp_addresses(
+            prev_bucket[0],
+            prev_bucket[1],
+            thresholds=conf.snp_address_thresholds,
+        )
+
     peers = store.list_comparable_profiles(
-        species_code, profile_key, exclude_sample=sample_id
+        species_code, profile_key, exclude_sample=sample_id, limit=50_000
     )
-    peer_skfs = [Path(p["skf_path"]) for p in peers if p.get("skf_path")]
+    peer_skfs: list[Path] = []
+    for p in peers:
+        resolved_peer = resolve_live_skf_path(
+            Path(home), str(p["sample_id"]), str(p.get("skf_path") or "")
+        )
+        if resolved_peer is not None:
+            peer_skfs.append(resolved_peer)
     all_pairs = compare_skf_with_cohort(
-        Path(skf_path_s),
+        Path(effective_skf_str),
         peer_skfs,
         ska_bin=ska_bin,
         threads=conf.threads,
@@ -276,6 +341,9 @@ def ingest_sample_snv(
                 }
             )
     stored_alerts = store.record_alerts(triggered)
+    store.supersede_stale_alerts(
+        sample_id, keep_alert_ids=[str(a["alert_id"]) for a in stored_alerts]
+    )
     return {
         "indexed": True,
         "status": "ok",

@@ -278,7 +278,29 @@ def main() -> int:
             ):
                 failed_samples = list(meta_payload["failed_samples"])
 
-    samples = matrix_payload.get("samples") or matrix_payload.get("labels") or []
+    nodes = matrix_payload.get("nodes")
+    flat = matrix_payload.get("matrix")
+    expanded_members: list[tuple[str, int]] = []
+    if (
+        isinstance(nodes, list)
+        and nodes
+        and all(isinstance(n, dict) for n in nodes)
+        and any(isinstance(n.get("members"), list) and n.get("members") for n in nodes)
+    ):
+        for idx, node in enumerate(nodes):
+            raw_members = node.get("members")
+            if isinstance(raw_members, list) and raw_members:
+                members = [str(m) for m in raw_members if str(m).strip()]
+            else:
+                fallback = str(node.get("label") or node.get("id") or "").strip()
+                members = [fallback] if fallback else []
+            for member in members:
+                expanded_members.append((member, idx))
+
+    if expanded_members:
+        samples = [name for name, _ in expanded_members]
+    else:
+        samples = matrix_payload.get("samples") or matrix_payload.get("labels") or []
     scheme = args.scheme or matrix_payload.get("scheme", "")
     n_loci = matrix_payload.get("n_loci", 0)
     if not n_loci:
@@ -292,15 +314,24 @@ def main() -> int:
     allele_distances = matrix_payload.get("allele_distances")
     if not allele_distances:
         distances = matrix_payload.get("distances", {})
-        flat = matrix_payload.get("matrix")
         allele_distances = {}
-        for i in range(len(samples)):
-            for j in range(i + 1, len(samples)):
-                a, b = samples[i], samples[j]
-                if distances:
-                    allele_distances[f"{a}|{b}"] = distances.get(a, {}).get(b, 0)
-                elif flat:
-                    allele_distances[f"{a}|{b}"] = flat[i][j]
+        if expanded_members and isinstance(flat, list):
+            for i in range(len(expanded_members)):
+                a, idx_a = expanded_members[i]
+                for j in range(i + 1, len(expanded_members)):
+                    b, idx_b = expanded_members[j]
+                    if idx_a == idx_b:
+                        allele_distances[f"{a}|{b}"] = 0
+                    elif idx_a < len(flat) and idx_b < len(flat[idx_a]):
+                        allele_distances[f"{a}|{b}"] = flat[idx_a][idx_b]
+        else:
+            for i in range(len(samples)):
+                for j in range(i + 1, len(samples)):
+                    a, b = samples[i], samples[j]
+                    if distances:
+                        allele_distances[f"{a}|{b}"] = distances.get(a, {}).get(b, 0)
+                    elif isinstance(flat, list) and i < len(flat) and j < len(flat[i]):
+                        allele_distances[f"{a}|{b}"] = flat[i][j]
 
     try:
         thresholds_applied, thresholds_source, thresholds_sha256 = (

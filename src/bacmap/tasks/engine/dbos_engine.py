@@ -108,7 +108,7 @@ def _run_targets_with_retry(
         if result.returncode == 0:
             from bacmap.store.results_layout import link_run_results
 
-            if link_alias and not _task_state_cancelled(task_id, str(home)):
+            if link_alias and task_id and not _task_state_cancelled(task_id, str(home)):
                 link_run_results(home, task_id, params["samples"])
             return result
         if "LockException" not in (result.stderr or ""):
@@ -121,9 +121,16 @@ def _run_targets_with_retry(
     return result
 
 
-def _panel_selection(home: Path, params: dict[str, Any]) -> Any:
-    """本次运行的 panel 覆盖（None = 使用管理员默认值）。"""
+def _panel_selection(
+    home: Path,
+    params: dict[str, Any],
+    *,
+    fallback_panels: list[str] | None = None,
+) -> Any:
+    """本次运行的 panel 覆盖（任务参数 > 流程模板编译配置 > 管理员默认值）。"""
     selected = params.get("panel_databases")
+    if selected is None and fallback_panels:
+        selected = list(fallback_panels)
     if selected is None:
         return None
     from bacmap.core.analysis.database_panels import groups_from_databases
@@ -345,17 +352,11 @@ def _prepare_pipeline_runtime(
     manifest = build_runtime_manifest(home, params.get("pipeline"))
     compiled = dict(manifest.get("compiled_config") or {})
     mods = set(manifest.get("enabled_modules") or [])
-    manifest_path = run_dir / ".bacmap_pipeline.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
 
-    annotation = (
-        bool(params.get("annotation"))
-        if "annotation" in params and params.get("annotation") is not None
-        else bool(compiled.get("annotation", True))
-    )
+    # 模板未包含 annotation 节点时（如 fast-surveillance/qc-assembly-only）即使
+    # AnalyzeParams 默认落出 annotation=True 也保持关闭；包含 annotation 节点时仍
+    # 允许任务显式传 annotation=False 临时跳过注释。
+    annotation = bool(params.get("annotation", True)) and ("annotation" in mods)
     species_mode = str(
         params.get("species_mode")
         or compiled.get("species_mode")
@@ -373,11 +374,33 @@ def _prepare_pipeline_runtime(
         or cfg.get("species_mode_max")
         or "all"
     )
-    taxonomy_validation = (
-        bool(params.get("taxonomy_validation"))
-        if params.get("taxonomy_validation") is not None
-        else bool(compiled.get("taxonomy_validation", cfg.get("taxonomy_validation", False)))
+    if params.get("taxonomy_validation") is not None:
+        taxonomy_validation = bool(params["taxonomy_validation"])
+    elif "taxonomy_validate" in mods:
+        taxonomy_validation = True
+    else:
+        taxonomy_validation = bool(
+            compiled.get("taxonomy_validation", cfg.get("taxonomy_validation", False))
+        )
+    if taxonomy_validation:
+        mods.add("taxonomy_validate")
+    else:
+        mods.discard("taxonomy_validate")
+
+    compiled["annotation"] = annotation
+    compiled["species_mode"] = species_mode
+    compiled["species_escalation"] = species_escalation
+    compiled["species_mode_max"] = species_mode_max
+    compiled["taxonomy_validation"] = taxonomy_validation
+    manifest["enabled_modules"] = sorted(mods)
+    manifest["compiled_config"] = compiled
+
+    manifest_path = run_dir / ".bacmap_pipeline.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
+
     env_overrides = {
         "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
         "BACMAP_HOME": str(home),
@@ -385,11 +408,12 @@ def _prepare_pipeline_runtime(
     }
     if params.get("species_escalation") is not None or "species_escalation" in compiled:
         env_overrides["BACMAP_SPECIES_ESCALATION"] = "1" if species_escalation else "0"
-    if params.get("taxonomy_validation") is not None or "taxonomy_validation" in compiled:
+    if params.get("taxonomy_validation") is not None or taxonomy_validation:
         env_overrides["BACMAP_TAXONOMY_VALIDATION"] = "1" if taxonomy_validation else "0"
     request_meta = {
         "samples": list(params.get("samples") or []),
         "pipeline": manifest["pipeline_name"],
+        "enabled_modules": sorted(mods),
         "annotation": annotation,
         "species_mode": species_mode,
         "species_escalation": species_escalation,
@@ -448,16 +472,22 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
 
     overrides = {"workdir": f"results/runs/{task_id}"} if task_id else {}
     overrides["project_root"] = str(home)
-    if params.get("species_mode"):
-        overrides["species_mode"] = str(params["species_mode"])
-    if params.get("species_mode_max"):
-        overrides["species_mode_max"] = str(params["species_mode_max"])
+    if request_meta.get("species_mode"):
+        overrides["species_mode"] = str(request_meta["species_mode"])
+    if request_meta.get("species_mode_max"):
+        overrides["species_mode_max"] = str(request_meta["species_mode_max"])
     run_samples = _write_run_samples(deployed, params, run_dir)
     if run_samples is not None:
         overrides["samples_file"] = str(run_samples)
-    # v1.10.72：用户在提交时勾选的毒力/耐药/质粒面板 → 运行专属
+    # v1.10.72：用户在提交时勾选或流程模板指定的毒力/耐药/质粒面板 → 运行专属
     # tool_selection.yaml（保留管理员默认的物种特异库与 gmlst 选择）。
-    selection = _panel_selection(home, params)
+    raw_compiled_panels = (_pm.get("compiled_config") or {}).get("panel_databases")
+    fallback_panels = (
+        [str(d) for d in raw_compiled_panels]
+        if isinstance(raw_compiled_panels, list) and raw_compiled_panels
+        else None
+    )
+    selection = _panel_selection(home, params, fallback_panels=fallback_panels)
     if selection is not None:
         from bacmap.core.tool_selection import write_selection
 
@@ -530,7 +560,7 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         # stop() 收尾会做最后一次强制扫描，补齐末段落盘产物的步级事件。
         watcher.stop()
     if result.returncode == 0:
-        if not _task_state_cancelled(task_id, str(home)):
+        if task_id and not _task_state_cancelled(task_id, str(home)):
             link_run_results(home, task_id, params["samples"])
         return result
     return result
@@ -1033,7 +1063,23 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
 
     # CheckM2 + gside 双门控 SKA2 增量 SNV 溯源索引与预警（失败不阻断主分析入库）。
     try:
-        from bacmap.workflow.snv_surveillance import ingest_sample_snv
+        from bacmap.store import runs as run_store
+        from bacmap.store.results_layout import run_results_dir
+        from bacmap.workflow.snv_surveillance import ingest_sample_snv, load_snv_config
+
+        snv_overrides: dict[str, Any] | None = None
+        run_rec = run_store.read_run(run_id, home / "runs.sqlite")
+        if run_rec is not None and run_rec.task_id:
+            pm_file = run_results_dir(home, run_rec.task_id) / ".bacmap_pipeline.json"
+            if pm_file.is_file():
+                try:
+                    pm_data = json.loads(pm_file.read_text(encoding="utf-8"))
+                    snv_raw = (pm_data.get("compiled_config") or {}).get("snv")
+                    if isinstance(snv_raw, dict):
+                        snv_overrides = snv_raw
+                except (OSError, ValueError):
+                    snv_overrides = None
+        snv_cfg = load_snv_config(home, overrides=snv_overrides)
 
         snv_res = ingest_sample_snv(
             home,
@@ -1041,6 +1087,7 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
             run_id=run_id,
             summary_payload=summary,
             owner_user_id=identity["owner_user_id"],
+            cfg=snv_cfg,
         )
         alerts = snv_res.get("alerts") or []
         if alerts:
@@ -1436,30 +1483,69 @@ def _stopped_output(params: dict[str, Any]) -> dict[str, Any] | None:
 @DBOS.step()
 def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
     """analyze 资源预检（DBOS 步骤：重放必须看到同一结果，不能在工作流体读盘分支）。"""
+    from bacmap.core.pipeline.definitions import pipeline_preflight_stages
     from bacmap.core.pipeline.resources import preflight_resources, workflow_config
+    from bacmap.store.pipelines import build_runtime_manifest
 
     home = Path(str(params["home"]))
 
     cfg = workflow_config(home)
-    taxonomy_validation = params.get("taxonomy_validation")
-    if taxonomy_validation is None:
-        taxonomy_validation = bool(cfg.get("taxonomy_validation", False))
-    species_mode = str(params.get("species_mode") or cfg.get("species_mode") or "marker")
-    species_escalation = params.get("species_escalation")
-    if species_escalation is None:
-        species_escalation = bool(cfg.get("species_escalation", False))
-    species_mode_max = str(
-        params.get("species_mode_max") or cfg.get("species_mode_max") or "all"
+    try:
+        manifest = build_runtime_manifest(home, params.get("pipeline"))
+    except (FileNotFoundError, ValueError) as exc:
+        return {
+            "ok": False,
+            "failure_message": f"分析流程配置无效：{exc}",
+            "decisions": [],
+            "warning": str(exc),
+        }
+    compiled = dict(manifest.get("compiled_config") or {})
+    mods = set(manifest.get("enabled_modules") or [])
+    annotation = bool(params.get("annotation", True)) and ("annotation" in mods)
+    if params.get("taxonomy_validation") is not None:
+        taxonomy_validation = bool(params["taxonomy_validation"])
+    elif "taxonomy_validate" in mods:
+        taxonomy_validation = True
+    else:
+        taxonomy_validation = bool(
+            compiled.get("taxonomy_validation", cfg.get("taxonomy_validation", False))
+        )
+    species_mode = str(
+        params.get("species_mode")
+        or compiled.get("species_mode")
+        or cfg.get("species_mode")
+        or "marker"
     )
+    species_escalation = (
+        bool(params.get("species_escalation"))
+        if params.get("species_escalation") is not None
+        else bool(compiled.get("species_escalation", cfg.get("species_escalation", False)))
+    )
+    species_mode_max = str(
+        params.get("species_mode_max")
+        or compiled.get("species_mode_max")
+        or cfg.get("species_mode_max")
+        or "all"
+    )
+    raw_compiled_panels = compiled.get("panel_databases")
+    fallback_panels = (
+        [str(d) for d in raw_compiled_panels]
+        if isinstance(raw_compiled_panels, list) and raw_compiled_panels
+        else None
+    )
+    stages = pipeline_preflight_stages(mods)
+    if not annotation:
+        stages = stages - {"annotation"}
     try:
         preflight = preflight_resources(
             home,
             list(params.get("samples") or []),
-            annotation=bool(params.get("annotation", True)),
-            selection=_panel_selection(home, params),
-            taxonomy_validation=bool(taxonomy_validation),
+            annotation=annotation,
+            selection=_panel_selection(home, params, fallback_panels=fallback_panels),
+            stages=stages,
+            taxonomy_validation=taxonomy_validation,
             species_mode=species_mode,
-            species_escalation=bool(species_escalation),
+            species_escalation=species_escalation,
             species_mode_max=species_mode_max,
         )
     except Exception:  # 预检自身异常不应把可运行的分析判死
@@ -3228,39 +3314,76 @@ def _write_batch_records(
     }
 
 
-@DBOS.step()
 def _validate_record_cas(home: Path, params: dict[str, Any]) -> None:
-    """Recheck approval-time target existence/owner/version before writing."""
+    """Recheck approval-time target existence/owner/version/members before writing."""
     target_type = str(params.get("expected_target_type") or "").strip()
     target_id = str(params.get("expected_target_id") or "").strip()
-    if not target_type or not target_id:
-        return
+    kind = str(params.get("kind") or "").strip()
     from bacmap.store.wetlab_targets import target_exists, target_owner, target_version
 
-    expected_exists_raw = params.get("expected_target_exists")
-    expected_exists = (
-        bool(expected_exists_raw) if isinstance(expected_exists_raw, bool) else None
-    )
-    current_exists = target_exists(home, target_type, target_id)
-    if expected_exists is not None and current_exists != expected_exists:
-        raise ValueError(
-            f"record target {target_type}:{target_id} existence changed since approval"
+    if target_type and target_id:
+        expected_exists_raw = params.get("expected_target_exists")
+        expected_exists = (
+            bool(expected_exists_raw) if isinstance(expected_exists_raw, bool) else None
         )
-    if not current_exists:
-        return
-    expected_owner = str(params.get("expected_owner_user_id") or "").strip()
-    current_owner = target_owner(home, target_type, target_id).strip()
-    if current_owner != expected_owner:
-        raise ValueError(
-            f"record target {target_type}:{target_id} owner changed since approval"
-        )
-    expected_version = str(params.get("expected_base_version") or "").strip()
-    if expected_version and target_version(home, target_type, target_id) != expected_version:
-        raise ValueError(
-            f"record target {target_type}:{target_id} version changed since approval"
-        )
+        current_exists = target_exists(home, target_type, target_id)
+        if kind == "lab_result" and not current_exists:
+            raise ValueError(
+                f"record target {target_type}:{target_id} no longer exists"
+            )
+        if expected_exists is not None and current_exists != expected_exists:
+            raise ValueError(
+                f"record target {target_type}:{target_id} existence changed since approval"
+            )
+        if current_exists:
+            expected_owner = str(params.get("expected_owner_user_id") or "").strip()
+            current_owner = target_owner(home, target_type, target_id).strip()
+            if current_owner != expected_owner:
+                raise ValueError(
+                    f"record target {target_type}:{target_id} owner changed since approval"
+                )
+            expected_version = str(params.get("expected_base_version") or "").strip()
+            if (
+                expected_version
+                and target_version(home, target_type, target_id) != expected_version
+            ):
+                raise ValueError(
+                    f"record target {target_type}:{target_id} version changed since approval"
+                )
+
+    member_targets = params.get("expected_member_targets")
+    if isinstance(member_targets, list):
+        for item in member_targets:
+            if not isinstance(item, dict):
+                raise ValueError("invalid expected_member_targets entry")
+            m_type = str(item.get("target_type") or "").strip()
+            m_id = str(item.get("target_id") or "").strip()
+            if not m_type or not m_id:
+                raise ValueError("invalid expected_member_targets entry")
+            m_expected_exists = bool(item.get("exists", True))
+            m_current_exists = target_exists(home, m_type, m_id)
+            if m_current_exists != m_expected_exists:
+                raise ValueError(
+                    f"record member target {m_type}:{m_id} existence changed since approval"
+                )
+            if not m_current_exists:
+                continue
+            m_expected_owner = str(item.get("owner") or "").strip()
+            if target_owner(home, m_type, m_id).strip() != m_expected_owner:
+                raise ValueError(
+                    f"record member target {m_type}:{m_id} owner changed since approval"
+                )
+            m_expected_version = str(item.get("version") or "").strip()
+            if (
+                m_expected_version
+                and target_version(home, m_type, m_id) != m_expected_version
+            ):
+                raise ValueError(
+                    f"record member target {m_type}:{m_id} version changed since approval"
+                )
 
 
+@DBOS.step()
 def _step_record(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — 判别联合分支集中
     """把一条记录写入对应 store；知识库导入只入暂存，审核另起一条记录任务。"""
     from bacmap.tasks.records import (
@@ -3535,6 +3658,7 @@ def _step_prepare_reanalysis(params: dict[str, Any]) -> dict[str, Any]:
         list(params["steps"]),
         str(params["task_id"]),
         str(params.get("base_run_id") or ""),
+        resumed=bool(params.get("resumed", False)),
     )
     return {
         "base_run_id": result["base"]["run_id"],

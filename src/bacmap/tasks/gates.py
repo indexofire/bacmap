@@ -244,27 +244,13 @@ _UNKNOWN_SPECIES_TOKENS = frozenset(
 
 
 def _canonical_species(value: str) -> str:
-    """基线特征库物种归一（拒绝否定/未知/无法识别；兼容大小写）。"""
+    """基线特征库物种归一（拒绝否定/未知/未注册物种；直接复用注册表规范化）。"""
     raw = value.strip()
     if not raw or raw.casefold().startswith("not_"):
         return SPECIES_UNKNOWN
     if raw.casefold() in _UNKNOWN_SPECIES_TOKENS:
         return SPECIES_UNKNOWN
-    canonical = canonical_from_verdict(raw)
-    if canonical != SPECIES_UNKNOWN:
-        return canonical
-    folded = raw.casefold()
-    aliases = (
-        ("salmonella", "Salmonella"),
-        ("parahaemolyticus", "V. parahaemolyticus"),
-        ("shigella", "Shigella"),
-        ("e. coli", "E. coli"),
-        ("e.coli", "E. coli"),
-    )
-    for needle, label in aliases:
-        if needle in folded:
-            return label
-    return SPECIES_UNKNOWN
+    return canonical_from_verdict(raw)
 
 
 def _record_list(value: Any) -> list[dict[str, Any]]:

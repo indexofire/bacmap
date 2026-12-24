@@ -162,6 +162,21 @@ def render_claim_evidence(
                 "",
             ]
         )
+        assoc_rows = list(result.get("rows") or [])
+        stat = session.get("stat")
+        if not assoc_rows and isinstance(stat, dict) and stat:
+            assoc_rows = [
+                {
+                    "exposure": session_row.get("gene") or "—",
+                    "outcome": session_row.get("test_name") or "—",
+                    "odds_ratio": stat.get("odds_ratio"),
+                    "ci_low": stat.get("ci_low"),
+                    "ci_high": stat.get("ci_high"),
+                    "p_value": stat.get("p_value"),
+                    "q_value": stat.get("q_value"),
+                    "n": stat.get("n", 0),
+                }
+            ]
         lines.append(
             _table(
                 ["暴露", "结局", "OR", "95% CI", "p", "q", "n"],
@@ -175,7 +190,7 @@ def render_claim_evidence(
                         row.get("q_value"),
                         row.get("n", 0),
                     ]
-                    for row in result.get("rows", [])
+                    for row in assoc_rows
                 ],
             )
         )

@@ -73,7 +73,18 @@ from bacmap.store import runs
 from bacmap.tools.spec import DataClass
 
 _SENSITIVE_METADATA_FIELDS = frozenset(
-    {"isolation_date", "city", "district", "facility", "hospital"}
+    {
+        "isolation_date",
+        "city",
+        "district",
+        "facility",
+        "hospital",
+        "patient_gender",
+        "symptoms",
+        "diagnosis",
+        "outcome",
+        "submitting_lab",
+    }
 )
 
 
@@ -113,9 +124,9 @@ def _required_metadata_data_class(spec: dict) -> int:
     for item in exposures:
         if not isinstance(item, dict):
             continue
-        if str(item.get("kind") or "") != "metadata":
+        if str(item.get("kind") or "").strip().casefold() != "metadata":
             continue
-        field = str(item.get("name") or "").strip()
+        field = str(item.get("name") or item.get("test_name") or "").strip().casefold()
         if field in _SENSITIVE_METADATA_FIELDS:
             return int(DataClass.D4)
     return 0
@@ -1875,10 +1886,20 @@ class ResearchRequestService:
                 generic = bool(effective_spec.get("exposures")) or effective_spec.get(
                     "analysis_type"
                 ) not in (None, "", "association")
+                p1_run_id = str(
+                    effective_spec.get("run_id")
+                    or (request.run_ids[0] if request.run_ids else "")
+                ).strip()
+                p1_gene = str(
+                    effective_spec.get("gene") or request.gene or ""
+                ).strip()
+                p1_test_name = str(
+                    effective_spec.get("test_name") or request.test_name or ""
+                ).strip()
                 if (
                     request.analysis in {"association", "logistic"}
                     and not generic
-                    and not (request.gene and request.test_name)
+                    and not (p1_gene and p1_test_name)
                 ):
                     raise ResearchError(
                         "validation_error",
@@ -1925,12 +1946,12 @@ class ResearchRequestService:
                     )
                     session_id = view.session.session_id
                     created_dirs.append(self.home / "research" / session_id)
-                elif request.gene and request.test_name and request.run_ids:
+                elif p1_gene and p1_test_name and p1_run_id:
                     view = service.create_session(
                         CreateSessionRequest(
-                            run_id=request.run_ids[0],
-                            gene=request.gene,
-                            test_name=request.test_name,
+                            run_id=p1_run_id,
+                            gene=p1_gene,
+                            test_name=p1_test_name,
                             profile=ResearchProfile.RESEARCH,
                             study_id=study.study_id,
                             cohort_id=cohort_id,
@@ -1980,10 +2001,15 @@ class ResearchRequestService:
         from bacmap.store import runs as runs_store
 
         members: list[dict] = []
+        seen: set[str] = set()
         for run_id in run_ids:
             run = runs_store.read_run(run_id, self.home / "runs.sqlite")
             if run is None:
                 raise ResearchError("not_found", f"no such run: {run_id}")
             for strain_id in run.strain_ids:
-                members.append({"isolate_id": str(strain_id), "run_id": run_id})
+                iso = str(strain_id)
+                if iso in seen:
+                    continue
+                seen.add(iso)
+                members.append({"isolate_id": iso, "run_id": run_id})
         return members

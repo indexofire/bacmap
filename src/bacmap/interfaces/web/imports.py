@@ -31,13 +31,15 @@ from bacmap.interfaces.web.wetlab import assert_rows_owned
 from bacmap.store.import_jobs import ImportJobService
 from bacmap.store.users import Role, UserService
 from bacmap.store.wetlab_targets import (
+    assign_member_targets,
+    assign_target_version,
     target_exists,
     target_owner,
     target_version,
 )
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tasks.events import EventLog, EventType
-from bacmap.tasks.records import ENGINE_KEYS, parse_record
+from bacmap.tasks.records import ENGINE_KEYS, LabResultRecord, SpecimenAssign, parse_record
 from bacmap.tasks.spec import TaskId, TaskType
 from bacmap.tools.spec import DataClass
 
@@ -127,20 +129,15 @@ def _with_cas_constraints(
     job: dict[str, Any],
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Attach approval-time target/version/owner constraints for the record task.
-
-    The task engine/store side must re-check these inside the write transaction
-    (compare-and-set); until it accepts the reserved keys we keep the payload
-    parseable for the current record models and report the store/tasks follow-up.
-    """
+    """Attach approval-time target/version/owner/member constraints for the record task."""
     target_type = str(job.get("target_type") or "")
     target_id = str(job.get("target_id") or "")
     summary = job.get("summary") or {}
+    kind = str(params.get("kind") or "")
     # LabResultRecord create proposals carry the subject in owner_target_*.
     if (
         target_type == "lab"
-        and target_id
-        and not target_exists(home, "lab", target_id)
+        and (not target_id or not target_exists(home, "lab", target_id))
         and summary.get("owner_target_type")
     ):
         target_type = str(summary.get("owner_target_type") or "")
@@ -149,16 +146,25 @@ def _with_cas_constraints(
         return params
     exists = target_exists(home, target_type, target_id)
     expected_owner = target_owner(home, target_type, target_id) if exists else ""
-    expected_version = str(job.get("base_version") or "") or target_version(
-        home, target_type, target_id
-    )
-    constraints = {
+    if kind == "specimen_assign":
+        expected_version = target_version(home, target_type, target_id)
+    else:
+        expected_version = str(job.get("base_version") or "") or target_version(
+            home, target_type, target_id
+        )
+    constraints: dict[str, Any] = {
         "expected_base_version": expected_version,
         "expected_target_type": target_type,
         "expected_target_id": target_id,
-        "expected_target_exists": bool(exists),
+        "expected_target_exists": True if kind == "lab_result" else bool(exists),
         "expected_owner_user_id": expected_owner,
     }
+    if kind == "specimen_assign":
+        constraints["expected_member_targets"] = assign_member_targets(
+            home,
+            params.get("isolates") or [],
+            params.get("datasets") or [],
+        )
     candidate = {**params, **constraints}
     try:
         parse_record(candidate)
@@ -541,10 +547,38 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                     record = parse_record(params)
                 except ValueError as exc:
                     raise HTTPException(409, f"proposal no longer valid: {exc}") from exc
-                if job.get("base_version"):
-                    current = target_version(
-                        Path(engine.home), job["target_type"], job["target_id"]
+                job_summary = job.get("summary") or {}
+                if isinstance(record, LabResultRecord):
+                    subj_type = (
+                        "specimen" if record.subject_type == "specimen" else "isolate"
                     )
+                    subj_id = record.subject_id or record.strain_id
+                    if not target_exists(Path(engine.home), subj_type, subj_id):
+                        raise HTTPException(
+                            409, f"target {subj_type}:{subj_id} no longer exists"
+                        )
+                if job.get("base_version"):
+                    if isinstance(record, SpecimenAssign) and job_summary.get("assign_cas"):
+                        current = assign_target_version(
+                            Path(engine.home),
+                            record.specimen_id,
+                            record.isolates,
+                            record.datasets,
+                        )
+                    elif (
+                        isinstance(record, LabResultRecord)
+                        and job_summary.get("owner_target_type")
+                        and job_summary.get("owner_target_id")
+                    ):
+                        current = target_version(
+                            Path(engine.home),
+                            str(job_summary["owner_target_type"]),
+                            str(job_summary["owner_target_id"]),
+                        )
+                    else:
+                        current = target_version(
+                            Path(engine.home), job["target_type"], job["target_id"]
+                        )
                     if current != job["base_version"]:
                         raise HTTPException(
                             409,

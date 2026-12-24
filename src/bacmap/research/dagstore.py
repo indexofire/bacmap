@@ -214,6 +214,10 @@ class DagStore:
                 (key, op, json.dumps(outputs, sort_keys=True), now, now),
             )
 
+    def cache_delete(self, key: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM dag_cache WHERE cache_key = ?", (key,))
+
     # ---- artifacts ----------------------------------------------------
 
     def put_artifact(
@@ -364,6 +368,13 @@ class DagStore:
             referenced |= {
                 str(v) for v in json.loads(row["outputs_json"] or "{}").values()
             }
+        for row in self._conn.execute(
+            "SELECT a.artifact_id FROM dag_artifacts a "
+            "JOIN dag_nodes n "
+            "  ON n.task_id = a.producer_task AND n.node_id = a.producer_node "
+            "WHERE n.state = 'running'"
+        ):
+            referenced.add(str(row["artifact_id"]))
         for row in self._conn.execute(
             "SELECT artifact_id FROM dag_artifacts WHERE type = 'Text'"
         ):

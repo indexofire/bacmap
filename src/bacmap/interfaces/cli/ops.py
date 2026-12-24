@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import zipfile
@@ -25,6 +28,7 @@ from typing import Any
 from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.cli.terminal import safe_print
 from bacmap.interfaces.i18n import T
+from bacmap.store._sqlite import sqlite_ro_uri
 
 _DB_NAMES = (
     "tasks.sqlite",
@@ -35,6 +39,7 @@ _DB_NAMES = (
     "baseline.sqlite",
     "data/bacmap.sqlite",
     "data/knowledge.sqlite",
+    "data/snv.sqlite",
 )
 
 
@@ -251,42 +256,84 @@ def doctor(args: argparse.Namespace) -> None:
 
 
 _BACKUP_MANIFEST = "backup_manifest.json"
-_BACKUP_SELECTION_FILES = (
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_BACKUP_EXTRA_FILES = (
+    Path("personal.json"),
     Path("config") / "tool_selection.yaml",
     Path("config") / "db_selection.yaml",
+    Path("workflows") / "bacmap" / "config" / "samples.tsv",
+    Path("workflows") / "bacmap" / "config" / "config.local.yaml",
 )
-_RESEARCH_BACKUP_DIRS = ("research", "artifacts")
+_BACKUP_RECURSIVE_DIRS = (
+    Path("themes"),
+    Path("research"),
+    Path("artifacts"),
+    Path("config") / "pipelines",
+    Path("workflows") / "custom_rules",
+    Path("imports"),
+)
+_SENSITIVE_MODE_PATHS = frozenset({"personal.json", "web.env"})
 
 
 def _iter_backup_files(home: Path) -> list[Path]:
     files: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p.is_symlink() or not p.is_file():
+            return
+        resolved = p.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            files.append(p)
+
     from bacmap.config import config_path
 
     cfg = config_path(home)
-    if cfg.is_file():
-        files.append(cfg)
-    files.extend(p for p in (home / n for n in _DB_NAMES) if p.is_file())
-    manifest = home / "refs" / "manifest.json"
-    if manifest.is_file():
-        files.append(manifest)
+    _add(cfg)
+    for name in _DB_NAMES:
+        _add(home / name)
+    _add(home / "refs" / "manifest.json")
     runs_dir = home / "runs"
-    if runs_dir.is_dir():
-        files.extend(p for p in runs_dir.rglob("run_manifest.json") if p.is_file())
-    themes_dir = home / "themes"
-    if themes_dir.is_dir():
-        files.extend(p for p in themes_dir.rglob("*") if p.is_file())
-    # Research evidence tree (session artifacts/reports/manuscripts/drafts,
-    # Claim exports, hotspot reports, submission packages, advstats workspaces)
-    # plus content-addressed DAG artifacts referenced by research.sqlite.
-    for dirname in _RESEARCH_BACKUP_DIRS:
-        root = home / dirname
-        if root.is_dir():
-            files.extend(p for p in root.rglob("*") if p.is_file())
-    for rel in _BACKUP_SELECTION_FILES:
-        selection = home / rel
-        if selection.is_file():
-            files.append(selection)
+    if runs_dir.is_dir() and not runs_dir.is_symlink():
+        for p in sorted(runs_dir.rglob("run_manifest.json")):
+            _add(p)
+    for rel_dir in _BACKUP_RECURSIVE_DIRS:
+        root = home / rel_dir
+        if root.is_dir() and not root.is_symlink():
+            for p in sorted(root.rglob("*")):
+                _add(p)
+    for rel_file in _BACKUP_EXTRA_FILES:
+        _add(home / rel_file)
     return files
+
+
+def _collect_result_links(home: Path) -> list[dict[str, str]]:
+    """收集 results/ 下指向 runs/ 的顶层相对符号链接（供 restore 重建）。"""
+    results = home / "results"
+    if not results.is_dir() or results.is_symlink():
+        return []
+    results_root = results.resolve()
+    links: list[dict[str, str]] = []
+    for entry in sorted(results.iterdir()):
+        if not entry.is_symlink():
+            continue
+        raw_target = os.readlink(entry)
+        if os.path.isabs(raw_target):
+            continue
+        try:
+            resolved = entry.resolve()
+            if not resolved.is_relative_to(results_root):
+                continue
+        except OSError:
+            continue
+        links.append(
+            {
+                "link": f"results/{entry.name}",
+                "target": raw_target,
+            }
+        )
+    return links
 
 
 def _sha256_file(path: Path) -> str:
@@ -300,6 +347,9 @@ def _sha256_file(path: Path) -> str:
 def _snapshot(db: Path, target: Path) -> None:
     with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
+        # 确保备份快照为自包含 DELETE 日志模式，不携带 WAL 模式头。
+        dst.execute("PRAGMA journal_mode = DELETE")
+        dst.commit()
 
 
 def backup(args: argparse.Namespace) -> None:
@@ -309,6 +359,7 @@ def backup(args: argparse.Namespace) -> None:
         raise SystemExit(T(f"Directory not found: {home}", f"目录不存在：{home}"))
     out.parent.mkdir(parents=True, exist_ok=True)
     entries: list[dict[str, Any]] = []
+    result_links: list[dict[str, str]] = []
 
     def add_file(z: zipfile.ZipFile, path: Path, rel: str) -> None:
         if path.suffix == ".sqlite":
@@ -341,15 +392,18 @@ def backup(args: argparse.Namespace) -> None:
         if args.with_results:
             results = home / "results"
             if results.is_dir():
-                for p in results.rglob("*"):
-                    if p.is_file():
+                for p in sorted(results.rglob("*")):
+                    if p.is_file() and not p.is_symlink():
                         add_file(z, p, p.relative_to(home).as_posix())
-        manifest = {
+                result_links = _collect_result_links(home)
+        manifest: dict[str, Any] = {
             "schema": "bacmap.backup_manifest/1",
             "created_at": datetime.now(UTC).isoformat(),
             "source_home": str(home.expanduser().resolve()),
             "files": entries,
         }
+        if result_links:
+            manifest["result_links"] = result_links
         z.writestr(
             _BACKUP_MANIFEST,
             json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -358,16 +412,87 @@ def backup(args: argparse.Namespace) -> None:
     safe_print(T(f"Backed up {count} files → {out}", f"已备份 {count} 个文件 → {out}"))
 
 
-def _safe_extract(z: zipfile.ZipFile, target: Path) -> None:
+def _validate_archive_member_path(raw_name: str) -> str:
+    if not raw_name or "\\" in raw_name or "\x00" in raw_name:
+        raise SystemExit(
+            T(
+                f"backup contains an illegal path: {raw_name!r}",
+                f"备份包含非法路径：{raw_name!r}",
+            )
+        )
+    stripped = raw_name.rstrip("/")
+    if not stripped:
+        raise SystemExit(
+            T(
+                f"backup contains an illegal path: {raw_name!r}",
+                f"备份包含非法路径：{raw_name!r}",
+            )
+        )
+    rel = Path(stripped)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+        raise SystemExit(
+            T(
+                f"backup contains an illegal path: {raw_name!r}",
+                f"备份包含非法路径：{raw_name!r}",
+            )
+        )
+    return rel.as_posix()
+
+
+def _safe_extract(z: zipfile.ZipFile, target: Path) -> set[str]:
     target.mkdir(parents=True, exist_ok=True)
     root = target.resolve()
-    for name in z.namelist():
-        dest = (target / name).resolve()
-        if not str(dest).startswith(str(root) + "/") and dest != root:
+    extracted: set[str] = set()
+    for info in z.infolist():
+        if info.flag_bits & 0x1:
             raise SystemExit(
-                T(f"backup contains an illegal path: {name!r}", f"备份包含非法路径：{name!r}")
+                T(
+                    f"backup contains an encrypted entry: {info.filename!r}",
+                    f"备份包含加密条目：{info.filename!r}",
+                )
             )
-    z.extractall(target)
+        file_type = stat.S_IFMT(info.external_attr >> 16)
+        if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise SystemExit(
+                T(
+                    f"backup contains an unsupported special file: {info.filename!r}",
+                    f"备份包含不支持的特殊文件或符号链接：{info.filename!r}",
+                )
+            )
+        if info.is_dir():
+            if info.filename.rstrip("/"):
+                norm = _validate_archive_member_path(info.filename)
+                dest_dir = (target / norm).resolve()
+                if not dest_dir.is_relative_to(root):
+                    raise SystemExit(
+                        T(
+                            f"backup contains an illegal path: {info.filename!r}",
+                            f"备份包含非法路径：{info.filename!r}",
+                        )
+                    )
+                dest_dir.mkdir(parents=True, exist_ok=True)
+            continue
+        norm = _validate_archive_member_path(info.filename)
+        if norm in extracted:
+            raise SystemExit(
+                T(
+                    f"backup contains duplicate entry: {norm!r}",
+                    f"备份包含重复条目：{norm!r}",
+                )
+            )
+        dest = (target / norm).resolve()
+        if not dest.is_relative_to(root) or dest == root:
+            raise SystemExit(
+                T(
+                    f"backup contains an illegal path: {info.filename!r}",
+                    f"备份包含非法路径：{info.filename!r}",
+                )
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with z.open(info, "r") as src, dest.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted.add(norm)
+    return extracted
 
 
 def _verify_dbs(target: Path) -> None:
@@ -375,8 +500,16 @@ def _verify_dbs(target: Path) -> None:
         db = target / name
         if not db.is_file():
             continue
-        with closing(sqlite3.connect(db)) as conn:
-            row = conn.execute("PRAGMA integrity_check").fetchone()
+        try:
+            with closing(sqlite3.connect(db)) as conn:
+                row = conn.execute("PRAGMA integrity_check").fetchone()
+        except sqlite3.Error as exc:
+            raise SystemExit(
+                T(
+                    f"post-restore integrity check failed: {name} ({exc})",
+                    f"恢复后完整性检查失败：{name}（{exc}）",
+                )
+            ) from exc
         if row is None or row[0] != "ok":
             raise SystemExit(
                 T(f"post-restore integrity check failed: {name}", f"恢复后完整性检查失败：{name}")
@@ -401,62 +534,144 @@ def _load_backup_manifest(target: Path) -> dict[str, Any] | None:
     return data
 
 
-def _verify_backup_manifest(target: Path, manifest: dict[str, Any]) -> None:
+def _verify_backup_manifest(
+    target: Path, manifest: dict[str, Any], extracted_paths: set[str]
+) -> None:
     root = target.resolve()
+    manifest_paths: set[str] = set()
     for entry in manifest.get("files", []):
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             raise SystemExit(T("backup manifest entry is invalid", "备份清单条目非法"))
-        rel = Path(entry["path"])
-        if rel.is_absolute() or ".." in rel.parts:
+        norm = _validate_archive_member_path(entry["path"])
+        if norm in manifest_paths:
+            raise SystemExit(
+                T(
+                    f"backup manifest contains duplicate entry: {norm!r}",
+                    f"备份清单包含重复条目：{norm!r}",
+                )
+            )
+        file = (target / norm).resolve()
+        if not file.is_relative_to(root) or file == root:
             raise SystemExit(
                 T(
                     f"backup manifest contains an illegal path: {entry['path']!r}",
                     f"备份清单包含非法路径：{entry['path']!r}",
                 )
             )
-        file = (target / rel).resolve()
-        if not str(file).startswith(str(root) + "/") and file != root:
+        if file.is_symlink() or not file.is_file():
             raise SystemExit(
                 T(
-                    f"backup manifest contains an illegal path: {entry['path']!r}",
-                    f"备份清单包含非法路径：{entry['path']!r}",
+                    f"post-restore verification failed: missing {norm}",
+                    f"恢复后校验失败：缺少 {norm}",
                 )
             )
-        if not file.is_file():
+        expected = entry.get("sha256")
+        if not isinstance(expected, str) or not _HEX64_RE.fullmatch(expected):
             raise SystemExit(
                 T(
-                    f"post-restore verification failed: missing {rel.as_posix()}",
-                    f"恢复后校验失败：缺少 {rel.as_posix()}",
+                    f"post-restore verification failed: invalid hash for {norm}",
+                    f"恢复后校验失败：{norm} 哈希格式非法",
                 )
             )
-        expected = str(entry.get("sha256") or "")
         actual = _sha256_file(file)
-        if expected and actual != expected:
+        if not hmac.compare_digest(actual, expected):
             raise SystemExit(
                 T(
-                    f"post-restore verification failed: hash mismatch for {rel.as_posix()}",
-                    f"恢复后校验失败：{rel.as_posix()} 哈希不匹配",
+                    f"post-restore verification failed: hash mismatch for {norm}",
+                    f"恢复后校验失败：{norm} 哈希不匹配",
                 )
             )
         expected_size = entry.get("size")
-        if isinstance(expected_size, int) and file.stat().st_size != expected_size:
+        if (
+            isinstance(expected_size, int)
+            and not isinstance(expected_size, bool)
+            and file.stat().st_size != expected_size
+        ):
             raise SystemExit(
                 T(
-                    f"post-restore verification failed: size mismatch for {rel.as_posix()}",
-                    f"恢复后校验失败：{rel.as_posix()} 大小不匹配",
+                    f"post-restore verification failed: size mismatch for {norm}",
+                    f"恢复后校验失败：{norm} 大小不匹配",
                 )
             )
+        manifest_paths.add(norm)
+    extra = sorted(extracted_paths - manifest_paths - {_BACKUP_MANIFEST})
+    if extra:
+        raise SystemExit(
+            T(
+                f"post-restore verification failed: unlisted archive files: {', '.join(extra[:5])}",
+                f"恢复后校验失败：归档包含未在清单中声明的文件：{', '.join(extra[:5])}",
+            )
+        )
 
 
-def _relocate_research_db(target: Path, source_home: str | None) -> None:
-    db = target / "research.sqlite"
+def _restore_result_links(stage: Path, manifest: dict[str, Any] | None) -> None:
+    if manifest is None:
+        return
+    links = manifest.get("result_links")
+    if not isinstance(links, list):
+        return
+    results_dir = stage / "results"
+    if not results_dir.is_dir():
+        return
+    results_root = results_dir.resolve()
+    for item in links:
+        if not isinstance(item, dict):
+            raise SystemExit(T("backup result_links entry is invalid", "备份结果链接条目非法"))
+        raw_link = item.get("link")
+        raw_target = item.get("target")
+        if not isinstance(raw_link, str) or not isinstance(raw_target, str):
+            raise SystemExit(T("backup result_links entry is invalid", "备份结果链接条目非法"))
+        norm_link = _validate_archive_member_path(raw_link)
+        parts = Path(norm_link).parts
+        if len(parts) != 2 or parts[0] != "results":
+            raise SystemExit(
+                T(
+                    f"backup contains an illegal result link: {raw_link!r}",
+                    f"备份包含非法结果链接：{raw_link!r}",
+                )
+            )
+        if (
+            not raw_target
+            or os.path.isabs(raw_target)
+            or "\\" in raw_target
+            or "\x00" in raw_target
+        ):
+            raise SystemExit(
+                T(
+                    f"backup contains an illegal result link target: {raw_target!r}",
+                    f"备份包含非法结果链接目标：{raw_target!r}",
+                )
+            )
+        link_path = stage / norm_link
+        resolved_target = (link_path.parent / raw_target).resolve()
+        if not resolved_target.is_relative_to(results_root):
+            raise SystemExit(
+                T(
+                    f"backup contains an illegal result link target: {raw_target!r}",
+                    f"备份包含非法结果链接目标：{raw_target!r}",
+                )
+            )
+        if not link_path.exists() and not link_path.is_symlink():
+            link_path.symlink_to(raw_target, target_is_directory=True)
+
+
+def _relocate_research_db(
+    stage: Path, source_home: str | None, *, final_target: Path | None = None
+) -> None:
+    db = stage / "research.sqlite"
     if not source_home or not db.is_file():
         return
+    dest_root = final_target if final_target is not None else stage
     try:
         old = str(Path(source_home).expanduser().resolve()).rstrip("/")
-        new = str(target.resolve()).rstrip("/")
-    except OSError:
-        return
+        new = str(dest_root.expanduser().resolve()).rstrip("/")
+    except OSError as exc:
+        raise SystemExit(
+            T(
+                f"failed to resolve research relocation paths: {exc}",
+                f"解析研究路径迁移目录失败：{exc}",
+            )
+        ) from exc
     if not old or old == new:
         return
     tables_and_columns = (
@@ -498,33 +713,49 @@ def _relocate_research_db(target: Path, source_home: str | None) -> None:
                         )
         finally:
             conn.close()
-    except sqlite3.Error:
-        return
+    except sqlite3.Error as exc:
+        raise SystemExit(
+            T(
+                f"failed to relocate research.sqlite: {exc}",
+                f"迁移 research.sqlite 路径失败：{exc}",
+            )
+        ) from exc
 
 
-def _resolve_restored_path(target: Path, raw: str, source_home: str | None) -> Path:
+def _resolve_staged_research_path(
+    stage: Path, final_target: Path, raw: str, source_home: str | None
+) -> Path | None:
+    stage_root = stage.resolve()
+    final_root = final_target.expanduser().resolve()
     path = Path(raw)
+    candidate: Path | None = None
     if not path.is_absolute():
-        return target.resolve() / path
-    try:
-        if path.resolve().is_relative_to(target.resolve()):
-            return path.resolve()
-    except OSError:
-        pass
-    if source_home:
+        candidate = (stage_root / path).resolve()
+    else:
         try:
-            base = Path(source_home).expanduser().resolve()
-            if path.is_relative_to(base):
-                return target.resolve() / path.relative_to(base)
+            resolved = path.resolve()
+            if resolved.is_relative_to(stage_root):
+                candidate = resolved
+            elif resolved.is_relative_to(final_root):
+                candidate = (stage_root / resolved.relative_to(final_root)).resolve()
+            elif source_home:
+                src_base = Path(source_home).expanduser().resolve()
+                if resolved.is_relative_to(src_base):
+                    candidate = (stage_root / resolved.relative_to(src_base)).resolve()
         except (OSError, ValueError):
-            pass
-    return path
+            return None
+    if candidate is None or not candidate.is_relative_to(stage_root):
+        return None
+    return candidate
 
 
-def _verify_research_references(target: Path, source_home: str | None) -> int:
-    db = target / "research.sqlite"
+def _verify_research_references(
+    stage: Path, source_home: str | None, *, final_target: Path | None = None
+) -> int:
+    db = stage / "research.sqlite"
     if not db.is_file():
         return 0
+    dest_root = final_target if final_target is not None else stage
     tables_and_columns = (
         ("research_artifacts", "path", "sha256", False),
         ("figure_drafts", "path", "sha256", False),
@@ -536,7 +767,7 @@ def _verify_research_references(target: Path, source_home: str | None) -> int:
     problems: list[str] = []
     checked = 0
     try:
-        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_ro_uri(db), uri=True)
         try:
             present = {
                 str(row[0])
@@ -553,26 +784,34 @@ def _verify_research_references(target: Path, source_home: str | None) -> int:
                 for raw_path, expected in rows:
                     if not raw_path:
                         continue
-                    candidate = _resolve_restored_path(
-                        target, str(raw_path), source_home
+                    candidate = _resolve_staged_research_path(
+                        stage, dest_root, str(raw_path), source_home
                     )
+                    checked += 1
+                    if candidate is None:
+                        problems.append(f"out-of-root {table}: {raw_path}")
+                        continue
                     target_file = (
                         candidate / "submission_manifest.json"
                         if is_package
                         else candidate
                     )
-                    checked += 1
-                    if not target_file.is_file():
+                    if target_file.is_symlink() or not target_file.is_file():
                         problems.append(f"missing {table}: {raw_path}")
                         continue
                     if expected:
                         actual = _sha256_file(target_file)
-                        if actual != str(expected):
+                        if not hmac.compare_digest(actual, str(expected)):
                             problems.append(f"hash mismatch {table}: {raw_path}")
         finally:
             conn.close()
-    except sqlite3.Error:
-        return checked
+    except sqlite3.Error as exc:
+        raise SystemExit(
+            T(
+                f"post-restore research reference verification failed: {exc}",
+                f"恢复后研究引用校验失败：{exc}",
+            )
+        ) from exc
     if problems:
         detail = "; ".join(problems[:5])
         if len(problems) > 5:
@@ -584,6 +823,49 @@ def _verify_research_references(target: Path, source_home: str | None) -> int:
             )
         )
     return checked
+
+
+def _promote_staged_restore(stage: Path, target: Path) -> None:
+    """将已通过全部校验的暂存目录落入目标 home，先清理陈旧 SQLite sidecar。"""
+    target.mkdir(parents=True, exist_ok=True)
+    # 1. 先清理即将被覆盖的 SQLite 库的陈旧 -wal/-shm/-journal 旁路文件，
+    #    避免旧 WAL 帧在下次打开时覆盖刚恢复的干净快照。
+    for dirpath, _dirnames, filenames in os.walk(stage, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(stage)
+        for fname in filenames:
+            if not fname.endswith(".sqlite"):
+                continue
+            dest_db = target / rel_dir / fname
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{dest_db}{suffix}")
+                sidecar.unlink(missing_ok=True)
+    # 2. 逐项原子移入（--force 时保留目标目录中与备份无关的其它文件）。
+    for dirpath, dirnames, filenames in os.walk(stage, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(stage)
+        dest_dir = target / rel_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # 处理符号链接目录（如 results/<sample>）并阻止 os.walk 深入其中
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            src_sub = current / dname
+            dest_sub = dest_dir / dname
+            if src_sub.is_symlink():
+                if dest_sub.is_dir() and not dest_sub.is_symlink():
+                    shutil.rmtree(dest_sub)
+                os.replace(src_sub, dest_sub)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            src_item = current / fname
+            dest_item = dest_dir / fname
+            if dest_item.is_dir() and not dest_item.is_symlink():
+                shutil.rmtree(dest_item)
+            os.replace(src_item, dest_item)
+            rel_posix = (rel_dir / fname).as_posix()
+            if rel_posix in _SENSITIVE_MODE_PATHS and not dest_item.is_symlink():
+                os.chmod(dest_item, 0o600)
 
 
 def restore(args: argparse.Namespace) -> None:
@@ -601,18 +883,30 @@ def restore(args: argparse.Namespace) -> None:
                 f"目标目录非空：{target}（确认覆盖请加 --force）",
             )
         )
-    with zipfile.ZipFile(src) as z:
-        has_manifest = _BACKUP_MANIFEST in z.namelist()
-        _safe_extract(z, target)
-    _verify_dbs(target)
-    manifest = _load_backup_manifest(target) if has_manifest else None
-    if manifest is not None:
-        _verify_backup_manifest(target, manifest)
-    source_home = (
-        str(manifest.get("source_home") or "") if manifest is not None else None
-    ) or None
-    _relocate_research_db(target, source_home)
-    _verify_research_references(target, source_home)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=".bacmap-restore-", dir=str(target.parent)
+    ) as td:
+        stage = Path(td)
+        try:
+            with zipfile.ZipFile(src) as z:
+                has_manifest = _BACKUP_MANIFEST in z.namelist()
+                extracted_paths = _safe_extract(z, stage)
+        except zipfile.BadZipFile as exc:
+            raise SystemExit(
+                T(f"backup archive is corrupt: {exc}", f"备份压缩包损坏：{exc}")
+            ) from exc
+        manifest = _load_backup_manifest(stage) if has_manifest else None
+        if manifest is not None:
+            _verify_backup_manifest(stage, manifest, extracted_paths)
+        _verify_dbs(stage)
+        source_home = (
+            str(manifest.get("source_home") or "") if manifest is not None else None
+        ) or None
+        _relocate_research_db(stage, source_home, final_target=target)
+        _verify_research_references(stage, source_home, final_target=target)
+        _restore_result_links(stage, manifest)
+        _promote_staged_restore(stage, target)
     safe_print(
         T(
             f"Restored → {target} (SQLite integrity check passed)",
@@ -624,10 +918,17 @@ def restore(args: argparse.Namespace) -> None:
 def events_prune(args: argparse.Namespace) -> None:
     from bacmap.tasks.events import EventLog
 
+    if isinstance(args.days, bool) or args.days < 0:
+        raise SystemExit(
+            T(
+                f"--days must be >= 0, got {args.days!r}",
+                f"--days 不能为负：{args.days!r}",
+            )
+        )
     db = Path(args.home) / "tasks.sqlite"
     if not db.is_file():
         raise SystemExit(T(f"tasks.sqlite not found: {db}", f"tasks.sqlite 不存在：{db}"))
-    pruned = EventLog(db).prune(older_than_days=max(0, args.days))
+    pruned = EventLog(db).prune(older_than_days=args.days)
     if args.json:
         safe_print(json.dumps({"pruned": pruned, "days": args.days}))
     else:

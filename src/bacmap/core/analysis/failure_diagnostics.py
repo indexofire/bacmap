@@ -330,7 +330,11 @@ def diagnose_from_log(
     error_lines = [
         ln
         for ln in text.split("\n")
-        if any(kw in ln.lower() for kw in ("error", "exception", "failed", "traceback"))
+        if (
+            any(kw in ln.lower() for kw in ("error", "exception", "failed", "traceback"))
+            or any(pattern.search(ln) for _, pattern, _, _, _ in _PATTERNS)
+            or _EXIT_RE.search(ln)
+        )
     ]
 
     if not error_lines:

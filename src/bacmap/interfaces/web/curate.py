@@ -25,7 +25,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -78,25 +79,31 @@ def _curate_scope(raw: dict[str, Any] | str | None) -> dict[str, Any]:
     return params.scope.model_dump(mode="json", exclude_none=True)
 
 
-def _metadata_lookup(engine: DbosTaskEngine) -> Callable[[str], dict[str, Any] | None]:
-    """预览用的元数据读取（只读已存在的库；缺库时返回空提示而非建库）。"""
+@contextmanager
+def _metadata_lookup(
+    engine: DbosTaskEngine,
+) -> Iterator[Callable[[str], dict[str, Any] | None]]:
+    """预览用的元数据读取（只读已存在的库；退出上下文自动关闭连接）。"""
     from bacmap.store.strain_metadata import StrainMetadataService
 
     meta_path = baseline.metadata_db_path(Path(engine.home))
     if not meta_path.is_file():
-        return lambda _isolate: None
-    service = StrainMetadataService(meta_path)
+        yield lambda _isolate: None
+        return
+    with StrainMetadataService(meta_path) as service:
 
-    def lookup(isolate: str) -> dict[str, Any] | None:
-        try:
-            record = service.get(isolate)
-        except sqlite3.Error:
-            # 提示是尽力而为：元数据库读失败只影响 missing 提示，不影响候选本身。
-            logger.warning("curate preview: metadata lookup failed for %s", isolate, exc_info=True)
-            return None
-        return record.to_dict() if record is not None else None
+        def lookup(isolate: str) -> dict[str, Any] | None:
+            try:
+                record = service.get(isolate)
+            except sqlite3.Error:
+                # 提示是尽力而为：元数据库读失败只影响 missing 提示，不影响候选本身。
+                logger.warning(
+                    "curate preview: metadata lookup failed for %s", isolate, exc_info=True
+                )
+                return None
+            return record.to_dict() if record is not None else None
 
-    return lookup
+        yield lookup
 
 
 def build_curate_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
@@ -112,9 +119,10 @@ def build_curate_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
         manifest = baseline.build_candidate(Path(engine.home), scope)
         gate = gates.evaluate_baseline_release(manifest).model_dump(mode="json")
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        return candidate_view(
-            manifest, gate, computed_in_ms=elapsed_ms, meta_lookup=_metadata_lookup(engine)
-        )
+        with _metadata_lookup(engine) as lookup:
+            return candidate_view(
+                manifest, gate, computed_in_ms=elapsed_ms, meta_lookup=lookup
+            )
 
     @app.get("/tasks/{task_id}/baseline-candidate")
     def task_baseline_candidate(request: Request, task_id: str) -> dict[str, Any]:

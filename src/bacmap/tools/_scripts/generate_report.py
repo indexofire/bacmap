@@ -764,7 +764,7 @@ def _render_quast_section(text: str, contig_stats: dict | None = None) -> str:
             + "</code></td><td>"
             + html.escape(_fmt_bp(item.get("length")))
             + "</td><td>"
-            + (f"{item.get('gc')}%" if item.get("gc") is not None else "—")
+            + (f"{_esc(item.get('gc'))}%" if item.get("gc") is not None else "—")
             + "</td></tr>"
             for item in top
             if isinstance(item, dict)
@@ -888,7 +888,7 @@ def _render_pai_section(sample_id: str, summary: dict) -> str:
             ticks.append(
                 f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}"'
                 f' stroke="{tick_color}" stroke-width="2.2" stroke-linecap="round">'
-                f"<title>{html.escape(str(gene.get('gene_id', '')))} · {verdict}</title></line>"
+                f"<title>{html.escape(str(gene.get('gene_id', '')))} · {html.escape(verdict)}</title></line>"
             )
         lx, ly = _polar(cx, cy, r_outer + 26, mid)
         labels.append(
@@ -1686,35 +1686,44 @@ def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str
             elif i < j:
                 d = distances.get(f"{s1}|{s2}", 0)
                 color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;'>{d}</td>"
+                cells += f"<td style='background:{color};text-align:right;'>{_esc(d)}</td>"
             else:
                 d = distances.get(f"{s2}|{s1}", 0)
                 color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{d}</td>"
+                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{_esc(d)}</td>"
         rows += f"<tr>{cells}</tr>\n"
     return f"<tr><th>样本</th>{header}</tr>\n{rows}"
+
+
+def _js_str(value: str) -> str:
+    """Serialize a Python string as a safe JS string literal (escapes ``<``, ``>``, ``&``)."""
+    return (
+        json.dumps(str(value))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def _phylotree_block_html(container_id: str, fallback_id: str, newick: str) -> str:
     """Render a phylotree.js + D3 v7 widget from a Newick string.
 
     Reused by the SNP and cgMLST cohort reports. The rendering pattern
-    (``d3.layout.phylotree()`` + ``newick_escaped`` injection) is Newick-
+    (``d3.layout.phylotree()`` + JSON-quoted Newick literal) is Newick-
     agnostic: any valid Newick drops straight in, so the cgMLST MST/NJ tree
     and the SNP IQ-TREE share the same JS path -- no new JS dependency.
     """
-    newick_escaped = newick.replace("\\", "\\\\").replace("'", "\\'")
     return f"""
 <div id="{_esc(container_id)}"></div>
 <div class="fallback-tree" id="{_esc(fallback_id)}">{_esc(newick)}</div>
 <script>
 if (typeof d3 !== 'undefined' && typeof phylotree !== 'undefined') {{
     var tree = d3.layout.phylotree()
-        .svg(d3.select("#{container_id}").append("svg:svg"))
+        .svg(d3.select({_js_str('#' + container_id)}).append("svg:svg"))
         .options({{'selectable': false, 'collapsible': false}});
-    tree({newick_escaped});
+    tree({_js_str(newick)});
     tree.layout();
-    document.getElementById('{fallback_id}').style.display = 'none';
+    document.getElementById({_js_str(fallback_id)}).style.display = 'none';
 }}
 </script>"""
 
@@ -1741,22 +1750,19 @@ def generate_cohort_html(snp_summary: dict, output_path: Path) -> None:
                 key = f"{s1}|{s2}"
                 d = distances.get(key, 0)
                 color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;'>{d}</td>"
+                cells += f"<td style='background:{color};text-align:right;'>{_esc(d)}</td>"
             else:
                 key = f"{s2}|{s1}"
                 d = distances.get(key, 0)
                 color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{d}</td>"
+                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{_esc(d)}</td>"
         dist_rows += f"<tr>{cells}</tr>\n"
 
-    newick_escaped = newick.replace("\\", "\\\\").replace("'", "\\'")
+    tree_block = _phylotree_block_html("tree-container", "fallback", newick)
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><title>SNP 系统发育分析报告</title>
-<script src="https://d3js.org/d3.v7.min.js"></script>
-<script src="https://raw.githack.com/rdvelin/phylotree.js/master/dist/phylotree.js"></script>
-<link rel="stylesheet" href="https://raw.githack.com/rdvelin/phylotree.js/master/dist/phylotree.css">
 <style>
 body {{ font-family: -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 1100px; margin: 2em auto; padding: 0 1em; color: #333; }}
 h1 {{ color: #1a5276; border-bottom: 3px solid #2980b9; padding-bottom: 0.3em; }}
@@ -1777,32 +1783,20 @@ td.label {{ font-weight: bold; background: #f8f9fa; }}
 <p>生成时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
 
 <div class="stats-box">
-<div class="stat-card"><div class="value">{n_samples}</div><div class="label">样本数</div></div>
+<div class="stat-card"><div class="value">{_esc(n_samples)}</div><div class="label">样本数</div></div>
 <div class="stat-card"><div class="value">{n_sites:,}</div><div class="label">SNP 位点数</div></div>
 <div class="stat-card"><div class="value">{missing * 100:.1f}%</div><div class="label">缺失率</div></div>
 <div class="stat-card"><div class="value">{len(distances)}</div><div class="label">比较对数</div></div>
 </div>
 
 <h2>🌳 系统发育树 (Maximum Likelihood, GTR+UFBoot1000)</h2>
-<div id="tree-container"></div>
-<div class="fallback-tree" id="fallback">{newick}</div>
+{tree_block}
 
 <h2>📊 SNP 距离矩阵</h2>
 <table>
 <tr><th>样本</th>{dist_header}</tr>
 {dist_rows}
 </table>
-
-<script>
-if (typeof d3 !== 'undefined' && typeof phylotree !== 'undefined') {{
-    var tree = d3.layout.phylotree()
-        .svg(d3.select("#tree-container").append("svg:svg"))
-        .options({{'selectable': false, 'collapsible': false}});
-    tree({newick_escaped});
-    tree.layout();
-    document.getElementById('fallback').style.display = 'none';
-}}
-</script>
 
 </body></html>"""
 
@@ -1819,7 +1813,7 @@ def _thresholds_html(thresholds: dict[str, object]) -> str:
     """Render the ``thresholds_applied`` audit-trail block (empty if absent)."""
     if not thresholds:
         return ""
-    items = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in thresholds.items())
+    items = "".join(f"<dt>{_esc(k)}</dt><dd>{_esc(v)}</dd>" for k, v in thresholds.items())
     return f'<div class="cgmlst-thresholds"><h3>Applied thresholds</h3><dl>{items}</dl></div>'
 
 
@@ -1858,10 +1852,7 @@ def generate_cgmlst_cohort_html(cgmlst_summary: dict, output_path: Path) -> None
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="UTF-8"><title>cgMLST 等位基因距离分析报告 [{group}]</title>
-<script src="https://d3js.org/d3.v7.min.js"></script>
-<script src="https://raw.githack.com/rdvelin/phylotree.js/master/dist/phylotree.js"></script>
-<link rel="stylesheet" href="https://raw.githack.com/rdvelin/phylotree.js/master/dist/phylotree.css">
+<head><meta charset="UTF-8"><title>cgMLST 等位基因距离分析报告 [{_esc(group)}]</title>
 <style>
 body {{ font-family: -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 1100px; margin: 2em auto; padding: 0 1em; color: #333; }}
 h1 {{ color: #1a5276; border-bottom: 3px solid #2980b9; padding-bottom: 0.3em; }}
@@ -1882,13 +1873,13 @@ td.label {{ font-weight: bold; background: #f8f9fa; }}
 .cgmlst-thresholds dd {{ margin: 0; }}
 </style></head>
 <body>
-<h1>🧭 cgMLST 等位基因距离分析报告 [{group}]{title_organism}</h1>
+<h1>🧭 cgMLST 等位基因距离分析报告 [{_esc(group)}]{_esc(title_organism)}</h1>
 <p>生成时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
 
 <div class="stats-box">
-<div class="stat-card"><div class="value">{scheme}</div><div class="label">Scheme</div></div>
+<div class="stat-card"><div class="value">{_esc(scheme)}</div><div class="label">Scheme</div></div>
 <div class="stat-card"><div class="value">{n_loci:,}</div><div class="label">Loci</div></div>
-<div class="stat-card"><div class="value">{n_samples}</div><div class="label">样本数</div></div>
+<div class="stat-card"><div class="value">{_esc(n_samples)}</div><div class="label">样本数</div></div>
 <div class="stat-card"><div class="value">{missing * 100:.1f}%</div><div class="label">缺失率</div></div>
 <div class="stat-card"><div class="value">{len(int_distances)}</div><div class="label">比较对数</div></div>
 </div>

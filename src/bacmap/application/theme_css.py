@@ -83,16 +83,25 @@ def _check_url(value: str, theme_id: str) -> None:
         )
 
 
+_URL_FUNCS = frozenset(
+    {"image-set", "-webkit-image-set", "cross-fade", "-webkit-cross-fade", "image", "src"}
+)
+
+
 def _walk_value(tokens: list[Any], theme_id: str) -> None:
     for token in tokens:
         kind = token.type
+        if kind == "error":
+            raise ValidationFailed(
+                f"theme CSS contains an invalid token: {getattr(token, 'message', '')}"
+            )
         if kind == "url":
             _check_url(str(token.value or ""), theme_id)
         elif kind == "ident" and str(token.value or "").lower() in _BAD_IDENTS:
             raise ValidationFailed(f"theme CSS uses forbidden identifier: {token.value!r}")
         elif kind == "string":
             text = str(token.value or "")
-            low = text.lower()
+            low = text.strip().lower()
             if any(marker in low for marker in _BAD_TEXT):
                 raise ValidationFailed("theme CSS contains a forbidden string value")
             if low.startswith(("http:", "https:", "ftp:", "file:", "//")):
@@ -104,7 +113,7 @@ def _walk_value(tokens: list[Any], theme_id: str) -> None:
             args = getattr(token, "arguments", None) or []
             if lower == "url":
                 _check_url(_tokens_text(args), theme_id)
-            elif lower in {"image-set", "-webkit-image-set", "cross-fade"}:
+            elif lower in _URL_FUNCS:
                 for arg in args:
                     if arg.type == "string":
                         _check_url(str(arg.value or ""), theme_id)
@@ -128,6 +137,11 @@ def _check_declarations(content: list[Any], theme_id: str) -> None:
             raise ValidationFailed(f"theme CSS declaration error: {declaration.message}")
         if declaration.type != "declaration":
             raise ValidationFailed("theme CSS contains an unsupported rule")
+        prop_name = str(
+            getattr(declaration, "lower_name", None) or getattr(declaration, "name", "")
+        ).lower()
+        if prop_name in _BAD_IDENTS:
+            raise ValidationFailed(f"theme CSS uses forbidden property: {prop_name!r}")
         _walk_value(declaration.value, theme_id)
 
 

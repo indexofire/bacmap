@@ -23,6 +23,8 @@ from bacmap.research.models import (
     CohortStatus,
     Experiment,
     PlanStatus,
+    ResearchProfile,
+    SessionStatus,
     Study,
 )
 from bacmap.research.store import (
@@ -214,6 +216,8 @@ def _gate_g3(
                 for session in sessions
                 if session.plan_id == plan.plan_id
                 and session.study_id == study.study_id
+                and session.profile is not ResearchProfile.OPEN_TEST
+                and session.status is not SessionStatus.COMPLETE_TEST
             ]
             if experiment.run_ids:
                 linked_sessions = [

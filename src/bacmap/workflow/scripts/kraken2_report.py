@@ -117,16 +117,25 @@ def _species_tokens(value: str) -> tuple[str, ...]:
     )
 
 
+_EXTRA_SPECIES_TOKENS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "ECO": (("escherichia", "coli"),),
+}
+
+
 def _declared_candidates(declared: str) -> set[tuple[str, ...]]:
-    """All tokenized names for the declared species (code/label/display name)."""
+    """All tokenized names for the declared species (label/display/scientific name)."""
     names: set[tuple[str, ...]] = set()
     raw = _species_tokens(declared)
-    if raw:
-        names.add(raw)
     from bacmap.core.pathogen_registry import load_registry, resolve_species
 
     code = resolve_species(declared)
+    # 仅在未解析到注册物种码或用户输入了完整双名/多词名时保留原文 token，
+    # 避免把三字母缩写码（如 SAL/SHI）当成属名前缀去误匹配 Salinibacter/Shinella。
+    if raw and (code is None or len(raw) >= 2):
+        names.add(raw)
     if code:
+        for extra in _EXTRA_SPECIES_TOKENS.get(code, ()):
+            names.add(extra)
         spec = load_registry().pathogens.get(code)
         if spec is not None:
             for value in (spec.display_name, *spec.gside_labels):
@@ -143,10 +152,17 @@ def _tokens_match_prefix(shorter: tuple[str, ...], longer: tuple[str, ...]) -> b
         zip(shorter, longer, strict=False)
     ):
         if index == 0:
-            # gside labels abbreviate the genus (V_parahaemolyticus vs
-            # Vibrio parahaemolyticus); accept a prefix on the genus token.
-            if not (left.startswith(right) or right.startswith(left)):
-                return False
+            if left == right:
+                continue
+            # gside 标签对二名法允许单字母属名缩写（如 V_parahaemolyticus ↔ Vibrio parahaemolyticus），
+            # 但禁止普通前缀匹配把 SAL 误配到 Salinibacter。
+            if (
+                len(shorter) >= 2
+                and (len(left) == 1 or len(right) == 1)
+                and (left.startswith(right) or right.startswith(left))
+            ):
+                continue
+            return False
         elif left != right:
             return False
     return True

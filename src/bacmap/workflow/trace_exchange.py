@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 import tempfile
 import uuid
 from collections.abc import Mapping
@@ -39,16 +40,20 @@ from bacmap.core.analysis.trace_bundle import (
 )
 from bacmap.core.pathogen_registry import resolve_species
 from bacmap.core.species_codes import species_code
-from bacmap.core.utils import parse_cgmlst_profile
-from bacmap.store._sqlite import connect_sqlite
+from bacmap.core.utils import parse_cgmlst_profile, parse_mlst
+from bacmap.store._sqlite import sqlite_session
 from bacmap.store.snv_index import SnvIndexStore
-from bacmap.workflow.snv_surveillance import compare_skf_with_cohort, load_snv_config
+from bacmap.workflow.snv_surveillance import (
+    compare_skf_with_cohort,
+    find_ska_binary,
+    load_snv_config,
+    resolve_live_skf_path,
+)
 
 logger = logging.getLogger(__name__)
 
 EXPORTS_REL_DIR = Path("exports") / "trace"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_SAFE_BUNDLE_ID_RE = re.compile(r"^trc_[a-f0-9]{12,32}$")
 _DEFAULT_MIN_CGMLST_RATIO = 0.80
 _UNUSABLE_ST_TOKENS = frozenset(
     {"", "-", "n/a", "na", "none", "unknown", "novel", "new", "unassigned"}
@@ -61,8 +66,13 @@ def _normalize_st(raw: Any) -> str:
     val = str(raw or "").strip()
     if val.lower() in _UNUSABLE_ST_TOKENS:
         return ""
-    if val.upper().startswith("ST") and val[2:].isdigit():
-        return val[2:]
+    m = re.fullmatch(r"(?i)st[\s:\-_]*(\d+)", val)
+    if m:
+        return str(int(m.group(1)))
+    if val.isdigit():
+        return str(int(val))
+    if re.fullmatch(r"(?i)st[\s:\-_]*", val):
+        return ""
     return val
 
 
@@ -87,7 +97,12 @@ def _payload_to_cgmlst_profile(
                 alleles[str(locus)] = int(allele)
             except (TypeError, ValueError):
                 alleles[str(locus)] = None
-    n_total = int(payload.get("n_total", len(alleles)))
+    raw_total = payload.get("n_total")
+    if raw_total is None:
+        raw_total = payload.get("n_loci")
+    if raw_total is None:
+        raw_total = len(alleles)
+    n_total = int(raw_total)
     if n_total <= 0:
         return None
     n_called = int(payload.get("n_called", sum(1 for v in alleles.values() if v is not None)))
@@ -113,24 +128,35 @@ def _load_gom_cgmlst_profiles(
         return {}
     out: dict[str, dict[str, Any]] = {}
     try:
-        with connect_sqlite(db) as conn:
+        with sqlite_session(db, read_only=True, wal=False, foreign_keys=False) as conn:
             if sample_id is not None:
                 rows = conn.execute(
                     """
-                    SELECT strain_id, payload
-                    FROM objects
-                    WHERE object_type = 'analysis' AND strain_id = ?
-                    ORDER BY created_at DESC, version DESC
+                    SELECT g.strain_id, g.payload_json
+                    FROM genome_objects g
+                    WHERE g.object_type = 'analysis'
+                      AND g.strain_id = ?
+                      AND g.version = (
+                          SELECT MAX(g2.version) FROM genome_objects g2
+                          WHERE g2.object_id = g.object_id
+                      )
+                      AND json_extract(g.payload_json, '$.analysis_type') = 'cgmlst_profile'
+                    ORDER BY g.created_at DESC, g.version DESC, g.object_id DESC
                     """,
                     (sample_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
-                    SELECT strain_id, payload
-                    FROM objects
-                    WHERE object_type = 'analysis'
-                    ORDER BY created_at DESC, version DESC
+                    SELECT g.strain_id, g.payload_json
+                    FROM genome_objects g
+                    WHERE g.object_type = 'analysis'
+                      AND g.version = (
+                          SELECT MAX(g2.version) FROM genome_objects g2
+                          WHERE g2.object_id = g.object_id
+                      )
+                      AND json_extract(g.payload_json, '$.analysis_type') = 'cgmlst_profile'
+                    ORDER BY g.created_at DESC, g.version DESC, g.object_id DESC
                     """
                 ).fetchall()
     except Exception:
@@ -142,10 +168,13 @@ def _load_gom_cgmlst_profiles(
         if not sid or sid in out:
             continue
         try:
-            payload = json.loads(row["payload"])
+            raw_payload = json.loads(row["payload_json"])
         except (TypeError, json.JSONDecodeError):
             continue
-        if isinstance(payload, dict) and payload.get("analysis_type") == "cgmlst_profile":
+        if isinstance(raw_payload, dict) and raw_payload.get("analysis_type") == "cgmlst_profile":
+            payload = {
+                k: v for k, v in raw_payload.items() if not str(k).startswith("__gom_")
+            }
             payload.setdefault("sample_id", sid)
             out[sid] = payload
     return out
@@ -254,8 +283,10 @@ def _fill_ctx_from_summary(ctx: dict[str, Any], sample_dir: Path, sample_id: str
         if sp_name and not ctx["species_code"]:
             ctx["species_code"] = resolve_species(sp_name) or species_code(sp_name) or ""
     mlst = steps.get("mlst")
-    if isinstance(mlst, dict) and not ctx["mlst_st"]:
-        ctx["mlst_st"] = str(mlst.get("st") or "")
+    if mlst and not ctx["mlst_st"]:
+        parsed_st = _normalize_st(parse_mlst(mlst).get("st"))
+        if parsed_st:
+            ctx["mlst_st"] = parsed_st
     cm2 = steps.get("checkm2")
     if ctx["checkm2"] is None and isinstance(cm2, dict) and cm2.get("completeness") is not None:
         ctx["checkm2"] = {
@@ -293,10 +324,10 @@ def _load_sample_snv_and_context(home: Path, sample_id: str) -> dict[str, Any]:
                     "source": str(prof.get("checkm2_source") or "checkm2_qc"),
                 }
             skf_s = str(prof.get("skf_path") or "").strip()
-            if skf_s and ctx["gate_status"] == "ok":
-                cand = Path(skf_s)
-                if cand.is_file():
-                    ctx["skf_path"] = cand
+            if ctx["gate_status"] == "ok":
+                live = resolve_live_skf_path(home, sample_id, skf_s)
+                if live is not None:
+                    ctx["skf_path"] = live
 
     sample_dir = Path(home) / "results" / sample_id
     _fill_ctx_from_ska_status(ctx, sample_dir, sample_id)
@@ -399,8 +430,8 @@ def resolve_exported_bundle(home: Path, bundle_ref: str) -> Path:
     if direct.parent == root and direct.is_file() and direct.name.endswith(TRACE_BUNDLE_SUFFIX):
         return direct
 
-    # 2) 按 bundle_id（例如 trc_xxxxxxxxxxxxxxxx）匹配
-    if _SAFE_BUNDLE_ID_RE.match(ref):
+    # 2) 按 bundle_id（trc_... 或外部规范标识）匹配
+    if _SAFE_NAME_RE.match(ref):
         matches = sorted(root.glob(f"*_{ref}{TRACE_BUNDLE_SUFFIX}"))
         if matches:
             cand = matches[0].resolve()
@@ -504,7 +535,6 @@ def _compare_cgmlst_modality(
     query_cgmlst: CgmlstProfile | None,
     *,
     max_cgmlst_dist: int,
-    top_limit: int,
     notes: list[str],
 ) -> tuple[list[dict[str, Any]], int, dict[str, int], set[str]]:
     if query_cgmlst is None:
@@ -539,7 +569,7 @@ def _compare_cgmlst_modality(
     matches.sort(
         key=lambda r: (r["allele_distance"], -r["comparable_loci"], r["local_sample_id"])
     )
-    return matches[:top_limit], len(local_profiles), all_distances, local_ids
+    return matches, len(local_profiles), all_distances, local_ids
 
 
 def _select_snv_candidates(
@@ -567,13 +597,18 @@ def _select_snv_candidates(
     if cohort_total == 0 or prefilter == "none":
         return peers, meta
 
-    has_cg = bool(manifest.modalities.cgmlst.included and cg_local_ids)
+    # 必须有实际可比（≥80% 共享位点）的 cgMLST 距离才启用 cgMLST 预筛；
+    # 否则在 auto 模式下优雅回退到 ST 或全物种队列，避免低覆盖度导致候选归零。
+    has_cg = bool(manifest.modalities.cgmlst.included and cg_distances)
     has_peer_st = any(_normalize_st(p.get("mlst_st")) for p in peers)
 
     use_cg = prefilter == "cgmlst" or (prefilter == "auto" and has_cg)
     if use_cg:
         if not has_cg:
-            notes.append("prefilter=cgmlst unavailable; fell back to full species cohort")
+            notes.append(
+                "prefilter=cgmlst unavailable (no comparable local cgMLST profiles); "
+                "fell back to full species cohort"
+            )
             meta["applied"] = "none_fallback"
             return peers, meta
         cg_cap = max(0, int(prefilter_cgmlst_max))
@@ -583,8 +618,8 @@ def _select_snv_candidates(
             if sid in cg_distances:
                 if cg_distances[sid] <= cg_cap:
                     selected.append(p)
-            elif sid not in cg_local_ids:
-                # 本地该株无 cgMLST 谱时：若双方同 ST 或本地无 ST 则兜底保留，避免漏检
+            else:
+                # 本地该株无 cgMLST 谱或共享位点不足 <80%：回退 ST 兜底保留，避免漏检
                 p_st = _normalize_st(p.get("mlst_st"))
                 if not query_st or not p_st or p_st == query_st:
                     selected.append(p)
@@ -614,13 +649,151 @@ def _select_snv_candidates(
     return peers, meta
 
 
+def _kmer_size_for_manifest(manifest: TraceBundleManifest, fallback: int) -> int:
+    if manifest.modalities.skf.kmer_size > 0:
+        return int(manifest.modalities.skf.kmer_size)
+    m = re.search(r"k(\d+)", manifest.modalities.skf.profile_key)
+    if m:
+        return int(m.group(1))
+    return int(fallback)
+
+
+def _compare_colliding_peer(
+    home: Path,
+    query_skf: Path,
+    peer_meta: dict[str, Any],
+    peer_skf: Path,
+    manifest: TraceBundleManifest,
+    *,
+    ska_bin: str | None,
+    threads: int,
+    default_kmer: int,
+    notes: list[str],
+) -> dict[str, Any] | None:
+    """当外来溯源包的 ``sample_id`` 与本实验室本地菌株重名时，安全计算二者 SKA2 距离。"""
+    q_id = manifest.sample_id
+    q_sha = sha256_file(query_skf)
+    local_sha = str(peer_meta.get("skf_sha256") or "") or sha256_file(peer_skf)
+    if q_sha and local_sha and q_sha == local_sha:
+        return {
+            "sample_a": q_id,
+            "sample_b": q_id,
+            "snps": 0,
+            "shared_fraction": 1.0,
+        }
+
+    candidates = [
+        peer_skf.parents[1] / "assembly" / f"{q_id}.fasta"
+        if len(peer_skf.parents) >= 2
+        else None,
+        home / "results" / q_id / "assembly" / f"{q_id}.fasta",
+    ]
+    contigs = next((c for c in candidates if c is not None and c.is_file()), None)
+    binary = ska_bin or find_ska_binary()
+    if contigs is None or binary is None:
+        notes.append(
+            f"local sample {q_id!r} shares sample_id with query and its assembly FASTA "
+            "or ska binary is unavailable for disambiguated SKA2 comparison"
+        )
+        return None
+
+    alias = (
+        "__bacmap_local_peer__"
+        if q_id != "__bacmap_local_peer__"
+        else "__bacmap_local_peer_alt__"
+    )
+    kmer = _kmer_size_for_manifest(manifest, default_kmer)
+    with tempfile.TemporaryDirectory(prefix="bacmap-ska-alias-") as tmpdir:
+        tmp = Path(tmpdir)
+        in_tsv = tmp / "in.tsv"
+        in_tsv.write_text(f"{alias}\t{contigs.resolve()}\n", encoding="utf-8")
+        prefix = tmp / "peer"
+        cmd = [
+            binary,
+            "build",
+            "-k",
+            str(kmer),
+            "--threads",
+            str(max(1, int(threads))),
+            "-o",
+            str(prefix),
+            "-f",
+            str(in_tsv),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("aliased ska build failed for %s: %s", q_id, exc)
+            return None
+        alias_skf = prefix.with_suffix(".skf")
+        if proc.returncode != 0 or not alias_skf.is_file():
+            logger.warning(
+                "aliased ska build exited %s for %s: %s",
+                proc.returncode,
+                q_id,
+                (proc.stderr or proc.stdout or "")[-300:],
+            )
+            return None
+        pairs = compare_skf_with_cohort(
+            query_skf, [alias_skf], ska_bin=binary, threads=threads
+        )
+        for pair in pairs:
+            a, b = str(pair["sample_a"]), str(pair["sample_b"])
+            if {a, b} == {q_id, alias}:
+                return {
+                    "sample_a": q_id,
+                    "sample_b": q_id,
+                    "snps": int(pair["snps"]),
+                    "shared_fraction": pair.get("shared_fraction"),
+                }
+    return None
+
+
+def _collect_snv_matches(
+    all_pairs: list[dict[str, Any]],
+    q_id: str,
+    peer_by_id: dict[str, dict[str, Any]],
+    *,
+    max_snps: int,
+    snp_threshold: int,
+    min_shared_fraction: float,
+) -> list[dict[str, Any]]:
+    matches: list[dict[str, Any]] = []
+    cap = max(0, int(max_snps))
+    for pair in all_pairs:
+        a, b = str(pair["sample_a"]), str(pair["sample_b"])
+        if a != q_id and b != q_id:
+            continue
+        local_id = b if a == q_id else a
+        peer_meta = peer_by_id.get(local_id)
+        if peer_meta is None:
+            continue
+        snps = int(pair["snps"])
+        shared = pair.get("shared_fraction")
+        if shared is not None and float(shared) < min_shared_fraction:
+            continue
+        if snps <= cap:
+            matches.append(
+                {
+                    "local_sample_id": local_id,
+                    "snps": snps,
+                    "shared_fraction": shared,
+                    "snp_address": str(peer_meta.get("snp_address") or ""),
+                    "mlst_st": str(peer_meta.get("mlst_st") or ""),
+                    "alert_threshold": snp_threshold,
+                    "within_alert_threshold": snps <= snp_threshold,
+                }
+            )
+    matches.sort(key=lambda r: (r["snps"], r["local_sample_id"]))
+    return matches
+
+
 def _compare_snv_modality(
     home: Path,
     manifest: TraceBundleManifest,
     query_skf: Path | None,
     *,
     max_snps: int,
-    top_limit: int,
     snp_threshold: int,
     snv_cfg: Any,
     ska_bin: str | None,
@@ -650,14 +823,19 @@ def _compare_snv_modality(
         notes.append("local snv.sqlite not initialized")
         return [], 0, empty_pf
 
-    all_peers = [
-        p
-        for p in SnvIndexStore(snv_db).list_comparable_profiles(
-            manifest.species_code,
-            manifest.modalities.skf.profile_key,
-        )
-        if Path(str(p.get("skf_path") or "")).is_file()
-    ]
+    all_peers: list[dict[str, Any]] = []
+    live_skf_by_id: dict[str, Path] = {}
+    species_key = manifest.species_code.strip().upper()
+    for p in SnvIndexStore(snv_db).list_comparable_profiles(
+        species_key,
+        manifest.modalities.skf.profile_key,
+        limit=50_000,
+    ):
+        sid = str(p["sample_id"])
+        live = resolve_live_skf_path(home, sid, str(p.get("skf_path") or ""))
+        if live is not None:
+            all_peers.append(p)
+            live_skf_by_id[sid] = live
     if not all_peers:
         notes.append(
             f"no local SKA2 profiles matching ({manifest.species_code}, "
@@ -674,50 +852,56 @@ def _compare_snv_modality(
         cg_local_ids=cg_local_ids,
         notes=notes,
     )
-    peer_by_id = {str(p["sample_id"]): p for p in selected_peers}
-    peer_skfs = [Path(str(p["skf_path"])) for p in selected_peers]
-    if not peer_skfs:
+    if not selected_peers:
         notes.append(
             f"prefilter ({pf_meta['applied']}) excluded all {len(all_peers)} local SKA2 profiles"
         )
         return [], 0, pf_meta
 
-    pairs = compare_skf_with_cohort(
-        query_skf, peer_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
-    )
-    if not pairs:
-        notes.append("ska2 comparison unavailable or returned no pairs")
-        return [], len(peer_skfs), pf_meta
-
-    matches: list[dict[str, Any]] = []
     q_id = manifest.sample_id
-    cap = max(0, int(max_snps))
-    for pair in pairs:
-        a, b = str(pair["sample_a"]), str(pair["sample_b"])
-        if a != q_id and b != q_id:
-            continue
-        local_id = b if a == q_id else a
-        peer_meta = peer_by_id.get(local_id)
-        if peer_meta is None:
-            continue
-        snps = int(pair["snps"])
-        shared = pair.get("shared_fraction")
-        if shared is not None and float(shared) < snv_cfg.min_shared_fraction:
-            continue
-        if snps <= cap:
-            matches.append(
-                {
-                    "local_sample_id": local_id,
-                    "snps": snps,
-                    "shared_fraction": shared,
-                    "snp_address": str(peer_meta.get("snp_address") or ""),
-                    "mlst_st": str(peer_meta.get("mlst_st") or ""),
-                    "alert_threshold": snp_threshold,
-                    "within_alert_threshold": snps <= snp_threshold,
-                }
+    peer_by_id = {str(p["sample_id"]): p for p in selected_peers}
+    other_skfs = [
+        live_skf_by_id[str(p["sample_id"])]
+        for p in selected_peers
+        if str(p["sample_id"]) != q_id
+    ]
+    colliding_peers = [p for p in selected_peers if str(p["sample_id"]) == q_id]
+
+    all_pairs: list[dict[str, Any]] = []
+    if other_skfs:
+        all_pairs.extend(
+            compare_skf_with_cohort(
+                query_skf, other_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
             )
-    matches.sort(key=lambda r: (r["snps"], r["local_sample_id"]))
-    return matches[:top_limit], len(peer_skfs), pf_meta
+        )
+    for cp in colliding_peers:
+        c_pair = _compare_colliding_peer(
+            home,
+            query_skf,
+            cp,
+            live_skf_by_id[q_id],
+            manifest,
+            ska_bin=ska_bin,
+            threads=snv_cfg.threads,
+            default_kmer=snv_cfg.kmer_size,
+            notes=notes,
+        )
+        if c_pair is not None:
+            all_pairs.append(c_pair)
+
+    if not all_pairs:
+        notes.append("ska2 comparison unavailable or returned no pairs")
+        return [], len(selected_peers), pf_meta
+
+    matches = _collect_snv_matches(
+        all_pairs,
+        q_id,
+        peer_by_id,
+        max_snps=max_snps,
+        snp_threshold=snp_threshold,
+        min_shared_fraction=snv_cfg.min_shared_fraction,
+    )
+    return matches, len(selected_peers), pf_meta
 
 
 def _merge_modality_matches(
@@ -812,11 +996,10 @@ def compare_trace_bundle(
             if manifest.species_code
             else snv_cfg.alert_snp_threshold
         )
-        cg_matches, cg_compared, cg_distances, cg_local_ids = _compare_cgmlst_modality(
+        cg_matches_all, cg_compared, cg_distances, cg_local_ids = _compare_cgmlst_modality(
             home,
             query_cgmlst,
             max_cgmlst_dist=max_cgmlst_dist,
-            top_limit=top_limit,
             notes=notes,
         )
         effective_pf_max = (
@@ -824,12 +1007,11 @@ def compare_trace_bundle(
             if prefilter == "auto"
             else max(0, int(prefilter_cgmlst_max))
         )
-        snv_matches, snv_compared, prefilter_meta = _compare_snv_modality(
+        snv_matches_all, snv_compared, prefilter_meta = _compare_snv_modality(
             home,
             manifest,
             query_skf,
             max_snps=max_snps,
-            top_limit=top_limit,
             snp_threshold=snp_threshold,
             snv_cfg=snv_cfg,
             ska_bin=ska_bin,
@@ -841,8 +1023,10 @@ def compare_trace_bundle(
         )
 
     combined, close_count = _merge_modality_matches(
-        cg_matches, snv_matches, top_limit=top_limit
+        cg_matches_all, snv_matches_all, top_limit=top_limit
     )
+    cg_matches = cg_matches_all[:top_limit]
+    snv_matches = snv_matches_all[:top_limit]
     return {
         "ephemeral": True,
         "local_db_modified": False,

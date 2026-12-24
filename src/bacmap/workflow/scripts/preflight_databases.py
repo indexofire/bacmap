@@ -163,6 +163,8 @@ def main() -> None:
     species_mode = ""
     species_escalation: bool | None = None
     species_mode_max = ""
+    enabled_modules: list[str] | None = None
+    manifest_panels: list[str] | None = None
     if request_path.is_file():
         try:
             request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -176,6 +178,36 @@ def main() -> None:
         if isinstance(request.get("species_escalation"), bool):
             species_escalation = bool(request["species_escalation"])
         species_mode_max = str(request.get("species_mode_max") or "")
+        raw_mods = request.get("enabled_modules")
+        if isinstance(raw_mods, list):
+            enabled_modules = [str(m) for m in raw_mods]
+    manifest_env = str(os.environ.get("BACMAP_PIPELINE_MANIFEST") or "").strip()
+    if manifest_env:
+        m_path = Path(manifest_env)
+        if m_path.is_file():
+            try:
+                m_data = json.loads(m_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                m_data = {}
+            if enabled_modules is None and isinstance(m_data.get("enabled_modules"), list):
+                enabled_modules = [str(m) for m in m_data["enabled_modules"]]
+            cc = m_data.get("compiled_config")
+            if isinstance(cc, dict):
+                if isinstance(cc.get("panel_databases"), list) and cc["panel_databases"]:
+                    manifest_panels = [str(d).strip() for d in cc["panel_databases"] if str(d).strip()]
+                if not request_path.is_file():
+                    if "annotation" in cc:
+                        annotation = bool(cc["annotation"])
+                    if "taxonomy_validation" in cc and taxonomy_validation is None:
+                        taxonomy_validation = bool(cc["taxonomy_validation"])
+                    if cc.get("species_mode") and not species_mode:
+                        species_mode = str(cc["species_mode"])
+                    if "species_escalation" in cc and species_escalation is None:
+                        species_escalation = bool(cc["species_escalation"])
+                    if cc.get("species_mode_max") and not species_mode_max:
+                        species_mode_max = str(cc["species_mode_max"])
+    if enabled_modules is not None and "annotation" not in enabled_modules:
+        annotation = False
     if not samples:
         samples = [item for item in str(snakemake.params.samples).split() if item]
     if os.environ.get("BACMAP_ANNOTATION_ENABLED", "1").strip().lower() in {
@@ -183,9 +215,11 @@ def main() -> None:
     }:
         annotation = False
 
+    from bacmap.core.analysis.database_panels import groups_from_databases
     from bacmap.core.pathogen_registry import resolve_species
+    from bacmap.core.pipeline.definitions import pipeline_preflight_stages
     from bacmap.core.pipeline.resources import preflight_resources
-    from bacmap.core.tool_selection import load_selection
+    from bacmap.core.tool_selection import PanelSelection, load_selection
     from bacmap.workflow.selection_path import resolve_tool_selection_path
 
     config_raw = getattr(snakemake, "config", {})
@@ -219,6 +253,13 @@ def main() -> None:
     env_eff, config_eff = _effective_env_and_config(home, config, dict(os.environ))
     selection_path = resolve_tool_selection_path(config_eff, home)
     selection = load_selection(selection_path, home=home)
+    if (
+        manifest_panels
+        and not str(config_eff.get("tool_selection") or config_eff.get("db_selection") or "").strip()
+    ):
+        selection = selection.model_copy(
+            update={"panels": PanelSelection(**groups_from_databases(manifest_panels))}
+        )
 
     staged = None
     preflight_home = home
@@ -227,17 +268,24 @@ def main() -> None:
         if staged is not None:
             preflight_home = staged
     try:
+        stages = (
+            pipeline_preflight_stages(enabled_modules)
+            if enabled_modules is not None
+            else None
+        )
         kwargs: dict[str, Any] = {
             "annotation": annotation,
             "config": config_eff,
             "env": env_eff,
             "selection": selection,
+            "stages": stages,
             "taxonomy_validation": taxonomy_validation,
             "species_mode": species_mode,
             "species_escalation": species_escalation,
             "species_mode_max": species_mode_max,
         }
         optional_keys = (
+            "stages",
             "taxonomy_validation",
             "species_mode",
             "species_escalation",

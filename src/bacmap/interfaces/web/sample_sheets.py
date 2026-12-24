@@ -542,6 +542,17 @@ def _read_upload(file: UploadFile) -> tuple[str, bytes]:
     return filename, data
 
 
+def _parse_opt_bool(raw: str | None, field: str) -> bool | None:
+    if raw is None or not str(raw).strip():
+        return None
+    token = str(raw).strip().lower()
+    if token in {"1", "true", "yes", "on"}:
+        return True
+    if token in {"0", "false", "no", "off"}:
+        return False
+    raise HTTPException(400, f"非法布尔参数 {field}: {raw!r}")
+
+
 def _create_sample_sheet_task(
     engine: DbosTaskEngine,
     request: Request,
@@ -550,14 +561,40 @@ def _create_sample_sheet_task(
     filename: str,
     data: bytes,
     rows: list[dict[str, str]],
+    *,
+    species_mode: str | None = None,
+    species_escalation: bool | None = None,
+    species_mode_max: str | None = None,
+    taxonomy_validation: bool | None = None,
+    pipeline: str | None = None,
 ) -> dict[str, Any]:
     from bacmap.interfaces.web.payloads import submit_task_payload
 
     home = Path(engine.home)
     upload_id = uuid.uuid4().hex
     tt, params = submit_task_payload(
-        "analyze", "", None, panels, sample_sheet_id=upload_id
+        "analyze",
+        "",
+        None,
+        panels,
+        sample_sheet_id=upload_id,
+        species_mode=species_mode,
+        species_escalation=species_escalation,
+        species_mode_max=species_mode_max,
+        taxonomy_validation=taxonomy_validation,
+        pipeline=pipeline,
     )
+    if params.get("pipeline"):
+        from bacmap.store.pipelines import resolve_pipeline
+
+        try:
+            _pdef, pval = resolve_pipeline(home, str(params["pipeline"]))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(400, f"未知或无效分析流程模板: {exc}") from exc
+        if not pval.valid:
+            raise HTTPException(
+                400, f"分析流程模板校验失败: {'; '.join(pval.errors)}"
+            )
     owner = principal.username if principal is not None else ""
     if principal is not None and principal.role is Role.USER:
         denied = denied_owned_targets(home, rows, principal.username)
@@ -614,6 +651,11 @@ def build_sample_sheet_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
         file: UploadFile = File(...),  # noqa: B008 — FastAPI 依赖注入签名
         panel_databases: str | None = Form(None),
         panel_databases_set: bool = Form(False),
+        pipeline: str | None = Form(None),
+        species_mode: str | None = Form(None),
+        species_escalation: str | None = Form(None),
+        species_mode_max: str | None = Form(None),
+        taxonomy_validation: str | None = Form(None),
     ) -> dict[str, Any]:
         require_csrf(request)
         principal = require_permission(request, Permission.TASK_SUBMIT)
@@ -633,5 +675,20 @@ def build_sample_sheet_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
             raw_panels = panel_databases or ""
             panels = [item.strip() for item in raw_panels.split(",") if item.strip()]
         return _create_sample_sheet_task(
-            engine, request, principal, panels, filename, data, rows
+            engine,
+            request,
+            principal,
+            panels,
+            filename,
+            data,
+            rows,
+            species_mode=species_mode.strip() if species_mode and species_mode.strip() else None,
+            species_escalation=_parse_opt_bool(species_escalation, "species_escalation"),
+            species_mode_max=(
+                species_mode_max.strip()
+                if species_mode_max and species_mode_max.strip()
+                else None
+            ),
+            taxonomy_validation=_parse_opt_bool(taxonomy_validation, "taxonomy_validation"),
+            pipeline=pipeline.strip() if pipeline and pipeline.strip() else None,
         )

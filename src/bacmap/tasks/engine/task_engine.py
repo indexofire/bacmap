@@ -416,6 +416,19 @@ class DbosTaskEngine:
             raise
         return TaskId(new_id)
 
+    def _has_pending_finalization(self, task_id: TaskId) -> bool:
+        """检查该任务是否正处于审批发布 finalization 窗口（此时不得按旧工作流回退状态）。"""
+        with self._conn() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM approval_finalizations"
+                    " WHERE task_id = ? AND status = 'pending'",
+                    (str(task_id),),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return False
+        return row is not None
+
     def status(self, task_id: TaskId) -> TaskStatus:
         with self._conn() as conn:
             row = conn.execute(
@@ -428,24 +441,41 @@ class DbosTaskEngine:
         state = TaskState(row["state"])
         message: str | None = row["message"]
 
-        if state == TaskState.RUNNING and row["workflow_id"]:
+        if (
+            state == TaskState.RUNNING
+            and row["workflow_id"]
+            and not self._has_pending_finalization(task_id)
+        ):
+            outcome: tuple[TaskState, str | None] | None = None
             try:
                 handle: Any = DBOS.retrieve_workflow(row["workflow_id"])
+                if handle is not None:
+                    raw_status = handle.get_status()
+                    ws = str(getattr(raw_status, "status", raw_status)).upper()
+                    if ws == "SUCCESS":
+                        raw_result = handle.get_result()
+                        result = raw_result if isinstance(raw_result, dict) else {}
+                    else:
+                        result = {}
+                    outcome = _map_workflow_outcome(ws, result, message)
             except Exception:  # 工作流尚未注册/已清理：保持 RUNNING，不炸查询
                 logger.warning("retrieve_workflow failed for %s", row["workflow_id"], exc_info=True)
-                handle = None
-            if handle is not None:
-                raw_status = handle.get_status()
-                ws = str(getattr(raw_status, "status", raw_status)).upper()
-                if ws == "SUCCESS":
-                    raw_result = handle.get_result()
-                    result = raw_result if isinstance(raw_result, dict) else {}
+            if outcome is not None:
+                next_state, next_message = outcome
+                if self._transition_from_running(task_id, next_state.value, next_message):
+                    state, message = next_state, next_message
                 else:
-                    result = {}
-                outcome = _map_workflow_outcome(ws, result, message)
-                if outcome is not None:
-                    state, message = outcome
-                    self._transition_from_running(task_id, state.value, message)
+                    # 并发 cancel/pause/approve 抢先改写了任务行：以库内当前状态为准，
+                    # 避免返回陈旧状态或在 debug_mode 下对已取消任务误调 approve()。
+                    with self._conn() as conn:
+                        cur_row = conn.execute(
+                            "SELECT state, message, current_step FROM tasks WHERE task_id = ?",
+                            (task_id,),
+                        ).fetchone()
+                    if cur_row is not None:
+                        state = TaskState(cur_row["state"])
+                        message = cur_row["message"]
+                        row = cur_row
 
         from bacmap.config import debug_mode
 
@@ -684,6 +714,10 @@ class DbosTaskEngine:
                 f"task {task_id} is already {row['state']!r}; "
                 "only non-terminal tasks can be cancelled"
             )
+        if self._has_pending_finalization(task_id):
+            raise ValueError(
+                f"task {task_id} is finalizing approval publication; cannot cancel mid-publish"
+            )
         changed = self._transition(
             task_id,
             TaskState.CANCELLED,
@@ -731,6 +765,10 @@ class DbosTaskEngine:
         if row["state"] not in (TaskState.RUNNING.value, TaskState.PENDING.value):
             raise ValueError(
                 f"task {task_id} state is {row['state']!r}; only running tasks can pause"
+            )
+        if self._has_pending_finalization(task_id):
+            raise ValueError(
+                f"task {task_id} is finalizing approval publication; cannot pause mid-publish"
             )
         changed = self._transition(
             task_id,
@@ -1015,7 +1053,17 @@ class DbosTaskEngine:
                         "INSERT INTO approval_finalizations"
                         " (task_id, task_type, approver, signature, manifest_sha256,"
                         " status, created_at, updated_at)"
-                        " VALUES (?,?,?,?,?,'pending',?,?)",
+                        " VALUES (?,?,?,?,?,'pending',?,?)"
+                        " ON CONFLICT(task_id) DO UPDATE SET"
+                        " task_type = excluded.task_type,"
+                        " approver = excluded.approver,"
+                        " signature = excluded.signature,"
+                        " manifest_sha256 = excluded.manifest_sha256,"
+                        " status = 'pending',"
+                        " release_version = NULL,"
+                        " error = '',"
+                        " created_at = excluded.created_at,"
+                        " updated_at = excluded.updated_at",
                         (
                             str(task_id),
                             task_type,

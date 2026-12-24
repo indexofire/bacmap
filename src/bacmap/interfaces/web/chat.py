@@ -454,7 +454,9 @@ async def _sse_with_keepalive(
         release_cb()
 
 
-def _claim_session_run(orch: ChatOrchestrator, session_id: str) -> tuple[str, str] | None:
+def _claim_session_run(
+    orch: ChatOrchestrator, session_id: str
+) -> tuple[str, str] | tuple[str, str, str] | None:
     if hasattr(orch, "claim_active_run"):
         try:
             return orch.claim_active_run(session_id)
@@ -469,7 +471,7 @@ def _build_stream_kwargs(
     orch: ChatOrchestrator,
     body: RunBody,
     attachments: list[Any],
-    claimed_key: tuple[str, str] | None,
+    claimed_key: tuple[str, str] | tuple[str, str, str] | None,
 ) -> dict[str, Any]:
     stream_kwargs: dict[str, Any] = {
         "backend_id": body.backend_id,

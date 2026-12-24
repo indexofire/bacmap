@@ -55,6 +55,7 @@ from bacmap.core.analysis.database_panels import PANEL_DATABASES
 _HANDLED_ELSEWHERE = frozenset({"eco_dec", *PANEL_DATABASES})
 
 _NO_SCHEME_CODES = frozenset({"TYPING_NO_SCHEME"})
+_NO_DATA_CODES = frozenset({"TYPING_NO_DATA"})
 
 
 def _phenotypes(payload: dict[str, Any]) -> dict[str, str]:
@@ -470,6 +471,8 @@ def _screen_and_type(
             code, message = err
             if code in _NO_SCHEME_CODES:
                 status = "no_scheme"
+            elif code in _NO_DATA_CODES:
+                status = "no_hits"
             elif code == "DATABASE_NOT_FOUND":
                 status = "unavailable"
             else:
@@ -486,6 +489,8 @@ def _screen_and_type(
                 # 库可筛查（screen 已成功）、仅无表型 scheme —— 基因命中仍然有效
                 # （如 vpa_vf 的 tdh/trh/tlh 存在性判定只依赖 screen）。
                 out["genes"] = _screen_tsv_genes(screen_json)
+            elif status == "no_hits":
+                out["genes"] = []
             return out
         if tp.returncode != 0:
             return {"kind": "gene", "status": "failed", "stage": "typing",
@@ -580,9 +585,15 @@ def run(
         status = "failed"
     elif "ran" in statuses:
         status = "ran"
+    elif statuses == {"no_hits"} or (
+        "no_hits" in statuses and not (statuses - {"no_hits", "no_scheme"})
+    ):
+        status = "no_hits"
     elif statuses == {"no_scheme"}:
         status = "no_scheme"
-    elif "unavailable" in statuses and not (statuses - {"unavailable", "no_scheme"}):
+    elif "unavailable" in statuses and not (
+        statuses - {"unavailable", "no_scheme", "no_hits"}
+    ):
         status = "unavailable"
     else:
         status = "empty"

@@ -25,7 +25,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bacmap.application.errors import ApplicationError, Conflict, NotFound
@@ -183,7 +183,14 @@ class RecordBody(BaseModel):
     title: str = ""
     identifier: str = ""
     content: str = ""
-    entry_id: str = ""
+    entry_id: int | str = ""
+
+    @field_validator("entry_id", mode="before")
+    @classmethod
+    def _reject_bool_entry_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("entry_id must be an integer or numeric string")
+        return value
 
 
 class SpecimenDeleteBody(BaseModel):
@@ -1470,10 +1477,16 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             pipeline=body.pipeline,
         )
         if params.get("pipeline"):
-            from bacmap.store.pipelines import get_pipeline
+            from bacmap.store.pipelines import resolve_pipeline
 
-            if get_pipeline(engine.home, str(params["pipeline"])) is None:
-                raise HTTPException(400, f"未知分析流程模板: {params['pipeline']}")
+            try:
+                _pdef, pval = resolve_pipeline(engine.home, str(params["pipeline"]))
+            except (FileNotFoundError, ValueError) as exc:
+                raise HTTPException(400, f"未知或无效分析流程模板: {exc}") from exc
+            if not pval.valid:
+                raise HTTPException(
+                    400, f"分析流程模板校验失败: {'; '.join(pval.errors)}"
+                )
         if principal is not None:
             from bacmap.store.catalog import sample_owner
             from bacmap.store.users import Role
@@ -1644,8 +1657,15 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
                 "content": body.content.strip(),
             }
         elif kind == "knowledge-approve":
+            if isinstance(body.entry_id, bool):
+                raise HTTPException(400, "entry_id 必须是整数")
             try:
-                params = {"kind": "knowledge_approve", "entry_id": int(body.entry_id)}
+                raw_eid = (
+                    body.entry_id
+                    if isinstance(body.entry_id, int)
+                    else str(body.entry_id).strip()
+                )
+                params = {"kind": "knowledge_approve", "entry_id": int(raw_eid)}
             except ValueError as exc:
                 raise HTTPException(400, "entry_id 必须是整数") from exc
         else:

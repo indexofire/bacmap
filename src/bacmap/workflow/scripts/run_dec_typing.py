@@ -76,6 +76,8 @@ def _nonready_status(code: str) -> str | None:
         return "unavailable"
     if code == "TYPING_NO_SCHEME":
         return "no_scheme"
+    if code == "TYPING_NO_DATA":
+        return "no_hits"
     return None
 
 

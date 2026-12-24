@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -166,10 +166,7 @@ class SnvIndexStore:
                     checkm2_source = excluded.checkm2_source,
                     gate_status = excluded.gate_status,
                     gate_reasons_json = excluded.gate_reasons_json,
-                    snp_address = CASE
-                        WHEN excluded.snp_address != '' THEN excluded.snp_address
-                        ELSE snv_profiles.snp_address
-                    END,
+                    snp_address = excluded.snp_address,
                     owner_user_id = CASE
                         WHEN excluded.owner_user_id != '' THEN excluded.owner_user_id
                         ELSE snv_profiles.owner_user_id
@@ -209,10 +206,10 @@ class SnvIndexStore:
         profile_key: str,
         *,
         exclude_sample: str = "",
-        limit: int = 500,
+        limit: int = 5000,
     ) -> list[dict[str, Any]]:
         """只返回同物种、同 ``profile_key`` 且已通过门控产出 ``.skf`` 的可比历史菌株。"""
-        bounded = max(1, min(int(limit), 5000))
+        bounded = max(1, min(int(limit), 50_000))
         with self._conn() as conn:
             rows = conn.execute(
                 """
@@ -228,6 +225,48 @@ class SnvIndexStore:
                 (species_code, profile_key, exclude_sample, bounded),
             ).fetchall()
         return [_profile_dict(r) for r in rows]
+
+    def clear_sample_distances(self, sample_id: str) -> int:
+        """清除指定菌株在 ``snv_distances`` 中的全部历史两两距离（用于重分析/门控失败清理）。"""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM snv_distances WHERE sample_a = ? OR sample_b = ?",
+                (sample_id, sample_id),
+            )
+            return int(cur.rowcount or 0)
+
+    def supersede_stale_alerts(
+        self,
+        sample_id: str,
+        *,
+        keep_alert_ids: Collection[str] = (),
+    ) -> int:
+        """把指定菌株已不再成立的 ``open`` 预警标记为 ``superseded``。"""
+        keep = sorted({str(a) for a in keep_alert_ids if str(a)})
+        with self._conn() as conn:
+            if keep:
+                placeholders = ", ".join("?" for _ in keep)
+                cur = conn.execute(
+                    f"""
+                    UPDATE snv_alerts
+                    SET status = 'superseded'
+                    WHERE status = 'open'
+                      AND (sample_id = ? OR neighbor_id = ?)
+                      AND alert_id NOT IN ({placeholders})
+                    """,  # noqa: S608 — parameterized placeholders only
+                    (sample_id, sample_id, *keep),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE snv_alerts
+                    SET status = 'superseded'
+                    WHERE status = 'open'
+                      AND (sample_id = ? OR neighbor_id = ?)
+                    """,
+                    (sample_id, sample_id),
+                )
+            return int(cur.rowcount or 0)
 
     def record_distances(
         self,
@@ -288,7 +327,7 @@ class SnvIndexStore:
                 return {}
             dist_rows = conn.execute(
                 """
-                SELECT sample_a, sample_b, snps FROM snv_distances
+                SELECT sample_a, sample_b, snps, shared_fraction FROM snv_distances
                 WHERE species_code = ? AND profile_key = ?
                 """,
                 (species_code, profile_key),
@@ -310,7 +349,11 @@ class SnvIndexStore:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         profile = self.get_profile(sample_id)
-        if profile is None or not profile.get("profile_key"):
+        if (
+            profile is None
+            or profile.get("gate_status") != "ok"
+            or not profile.get("profile_key")
+        ):
             return []
         bounded = max(1, min(int(limit), 500))
         params: list[Any] = [
@@ -340,8 +383,9 @@ class SnvIndexStore:
                     p.checkm2_completeness,
                     p.checkm2_contamination
                 FROM snv_distances d
-                LEFT JOIN snv_profiles p
+                INNER JOIN snv_profiles p
                   ON p.sample_id = CASE WHEN d.sample_a = ? THEN d.sample_b ELSE d.sample_a END
+                 AND p.gate_status = 'ok'
                 WHERE d.species_code = ?
                   AND d.profile_key = ?
                   AND (d.sample_a = ? OR d.sample_b = ?)
@@ -394,7 +438,8 @@ class SnvIndexStore:
                         shared_fraction = excluded.shared_fraction,
                         snp_address = excluded.snp_address,
                         run_id = excluded.run_id,
-                        task_id = excluded.task_id
+                        task_id = excluded.task_id,
+                        status = 'open'
                     """,
                     (
                         record["alert_id"],

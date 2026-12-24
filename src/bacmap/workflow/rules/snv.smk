@@ -6,6 +6,7 @@
 #   gside 物种鉴定门，双门全通过才对 `contigs.fasta` 运行 `ska build`；
 #   未通过门控或本机尚未安装 `checkm2`/`ska` 时写出结构化状态 JSON 并优雅跳过。
 
+import shlex
 import sys
 
 from bacmap.core.analysis.snv_gate import SnvGateConfig  # noqa: E402
@@ -42,7 +43,7 @@ rule checkm2_qc:
         py_script = str(PROJECT_ROOT / "workflows/bacmap/scripts/run_checkm2_qc.py"),
         python = sys.executable,
         validation_arg = lambda wc, input: (
-            f"--validation-json {input.validation}"
+            f"--validation-json {shlex.quote(str(input.validation))}"
             if hasattr(input, "validation") and input.validation
             else ""
         ),
@@ -67,7 +68,7 @@ rule snv_ska_build:
         py_script = str(PROJECT_ROOT / "workflows/bacmap/scripts/run_ska2_build.py"),
         python = sys.executable,
         skf = str(WORKDIR) + "/{sample}/snv/{sample}.skf",
-        enabled = "true" if _SNV_CFG.enabled else "false",
+        enabled = "true" if SNV_SKA_ACTIVE else "false",
         kmer_size = int(_SNV_CFG.kmer_size),
         min_completeness = float(_SNV_CFG.checkm2_min_completeness),
         max_contamination = float(_SNV_CFG.checkm2_max_contamination),

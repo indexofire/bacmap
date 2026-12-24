@@ -41,12 +41,15 @@ _PLACEHOLDER_TOKENS = frozenset(
 _OVERRIDES: dict[tuple[str, ...], str] = {
     ("dec",): "ECO",
     ("enterococcus", "faecium"): "EFM",
+    ("e", "faecium"): "EFM",
     ("corynebacterium", "diphtheriae"): "CDP",
+    ("c", "diphtheriae"): "CDP",
     # 旧 gside（0.1.x）属级标签，保持 SHI 兼容。
     ("shigella", "eiec"): "SHI",
     # 显式消歧：Salmonella bongori 已按用户规则占用 SBO；Shigella boydii
     # 规则结果同为 SBO，故以 SBY（Shigella BoYdii）区分，避免两物种同码。
     ("shigella", "boydii"): "SBY",
+    ("s", "boydii"): "SBY",
 }
 
 # 有意合并的码：同码多个标签是**设计如此**（区别于需要消除的意外冲突）。

@@ -25,6 +25,11 @@ def _normalize_isolation_level(isolation_level: str | None) -> IsolationLevel:
     raise ValueError(f"unsupported SQLite isolation_level: {isolation_level!r}")
 
 
+def sqlite_ro_uri(db_path: Path | str) -> str:
+    """Build a percent-encoded ``file://...?mode=ro`` URI safe for ``#``/``?`` paths."""
+    return f"{Path(db_path).resolve().as_uri()}?mode=ro"
+
+
 def connect_sqlite(
     db_path: Path | str,
     *,
@@ -48,7 +53,7 @@ def connect_sqlite(
     busy_ms = max(0, int(timeout * 1000))
     if read_only:
         conn = sqlite3.connect(
-            f"file:{Path(db_path)}?mode=ro",
+            sqlite_ro_uri(db_path),
             uri=True,
             timeout=timeout,
             check_same_thread=check_same_thread,

@@ -8,6 +8,7 @@ library 元数据与化验结果的新增、替换和删除。
 from __future__ import annotations
 
 import json
+import math
 import threading
 import uuid
 from pathlib import Path
@@ -22,7 +23,12 @@ from bacmap.store.import_jobs import ImportJobService
 from bacmap.store.lab_results import LabResultService
 from bacmap.store.strain_metadata import METADATA_FIELDS
 from bacmap.store.users import Role
-from bacmap.store.wetlab_targets import target_exists, target_owner, target_version
+from bacmap.store.wetlab_targets import (
+    assign_target_version,
+    target_exists,
+    target_owner,
+    target_version,
+)
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tasks.records import (
     ENGINE_KEYS,
@@ -61,6 +67,8 @@ def _clean_map(value: dict[str, Scalar]) -> dict[str, Scalar]:
         text = str(key).strip()
         if not text or len(text) > 100:
             raise ValueError("field names must be 1-100 characters")
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError(f"non-finite float value is not allowed for {text!r}")
         if isinstance(item, str) and len(item) > _MAX_VALUE_CHARS:
             raise ValueError(f"value for {text!r} is too long")
         out[text] = item
@@ -87,14 +95,18 @@ def _validate_proposal_bounds(value: Any, *, depth: int = 0) -> None:
     elif isinstance(value, str):
         if len(value) > _MAX_VALUE_CHARS:
             raise ValueError(f"value is too long (max {_MAX_VALUE_CHARS} characters)")
-    elif value is None or isinstance(value, (bool, int, float)):
+    elif value is None or isinstance(value, (bool, int)):
+        return
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float values are not allowed")
         return
     else:
         raise ValueError("unsupported proposal value")
 
 
 class DataBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     data: dict[str, Scalar] = Field(default_factory=dict)
     replace: bool = True
@@ -110,7 +122,7 @@ class IsolateDataBody(DataBody):
 
 
 class AssignBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     isolates: list[str] = Field(default_factory=list)
     datasets: list[str] = Field(default_factory=list)
@@ -140,7 +152,7 @@ def _audit_proposal(
 
 
 class ProposalBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     params: dict[str, Any]
     base_version: str = ""
@@ -336,7 +348,7 @@ def _proposal_target(record: Any) -> tuple[str, str, str, str, str, str]:
     if isinstance(record, LabResultRecord):
         subject_type = "specimen" if record.subject_type == "specimen" else "isolate"
         subject_id = record.subject_id or record.strain_id
-        return ("lab", "", "", "", subject_type, subject_id)
+        return ("lab", "", subject_type, subject_id, subject_type, subject_id)
     if isinstance(record, SpecimenAssign):
         return (
             "specimen",
@@ -380,7 +392,7 @@ def _assert_proposal_access(home: Any, request: Request, record: Any) -> None:
 
 
 class SpecimenCreateBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     specimen_id: str = Field(min_length=1, max_length=128)
     origin: str = Field(default="manual", max_length=64)
@@ -388,7 +400,7 @@ class SpecimenCreateBody(BaseModel):
 
 
 class IsolateCreateBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     isolate_id: str = Field(min_length=1, max_length=128)
     specimen_id: str = Field(default="", max_length=128)
@@ -397,7 +409,7 @@ class IsolateCreateBody(BaseModel):
 
 
 class LabAddBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     strain_id: str = Field(default="", max_length=128)
     subject_type: Literal["isolate", "specimen"] = "isolate"
@@ -422,7 +434,7 @@ class LabAddBody(BaseModel):
 
 
 class LabUpdateBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     category: str | None = Field(default=None, max_length=64)
     test_name: str | None = Field(default=None, max_length=128)
@@ -501,6 +513,58 @@ def _submit(
     }
 
 
+def _resolve_proposal_version(
+    home: Path,
+    record: Any,
+    *,
+    base_type: str,
+    base_id: str,
+    owner_type: str,
+    owner_id: str,
+    submitted_base_version: str,
+) -> tuple[str, bool]:
+    """Validate proposal target existence & compute its CAS version."""
+    if base_id and not target_exists(home, base_type, base_id):
+        raise HTTPException(404, f"no such {base_type}: {base_id}")
+    if isinstance(record, SpecimenAssign):
+        for isolate_id in record.isolates:
+            if not target_exists(home, "isolate", isolate_id):
+                raise HTTPException(404, f"no such isolate: {isolate_id}")
+        for dataset_id in record.datasets:
+            if not target_exists(home, "library", dataset_id):
+                raise HTTPException(404, f"no such library: {dataset_id}")
+        spec_ver = target_version(home, "specimen", record.specimen_id)
+        current = assign_target_version(
+            home, record.specimen_id, record.isolates, record.datasets
+        )
+        if submitted_base_version and submitted_base_version not in {spec_ver, current}:
+            raise HTTPException(
+                409, "target changed since the editor was opened; reload and retry"
+            )
+        return current, True
+    if isinstance(record, LabResultRecord) and not target_exists(
+        home, owner_type, owner_id
+    ):
+        raise HTTPException(404, f"no such {owner_type}: {owner_id}")
+    if isinstance(record, LabResultUpdate) and (
+        record.subject_type is not None or record.subject_id is not None
+    ):
+        effective = _effective_lab_subject(home, record)
+        if effective is None:
+            raise HTTPException(404, f"no such lab result: {record.result_id}")
+        subject_type, subject_id = effective
+        if not subject_id:
+            raise HTTPException(400, "subject_id cannot be empty")
+        if not target_exists(home, subject_type, subject_id):
+            raise HTTPException(404, f"no such {subject_type}: {subject_id}")
+    current = target_version(home, base_type, base_id) if base_id else ""
+    if submitted_base_version and submitted_base_version != current:
+        raise HTTPException(
+            409, "target changed since the editor was opened; reload and retry"
+        )
+    return current, False
+
+
 def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C901 — 路由族内聚
     @app.post("/wetlab/proposals")
     def create_wetlab_proposal(
@@ -517,7 +581,7 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         try:
             _validate_proposal_bounds(proposal_params)
             encoded = json.dumps(
-                proposal_params, ensure_ascii=False, default=str
+                proposal_params, ensure_ascii=False, allow_nan=False
             ).encode("utf-8")
             if len(encoded) > _MAX_PROPOSAL_JSON_BYTES:
                 raise HTTPException(
@@ -532,32 +596,15 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         target_type, target_id, base_type, base_id, owner_type, owner_id = (
             _proposal_target(record)
         )
-        if base_id and not target_exists(Path(engine.home), base_type, base_id):
-            raise HTTPException(404, f"no such {base_type}: {base_id}")
-        if isinstance(record, LabResultRecord) and not target_exists(
-            Path(engine.home), owner_type, owner_id
-        ):
-            raise HTTPException(404, f"no such {owner_type}: {owner_id}")
-        if isinstance(record, LabResultUpdate) and (
-            record.subject_type is not None or record.subject_id is not None
-        ):
-            effective = _effective_lab_subject(Path(engine.home), record)
-            if effective is None:
-                raise HTTPException(404, f"no such lab result: {record.result_id}")
-            subject_type, subject_id = effective
-            if not subject_id:
-                raise HTTPException(400, "subject_id cannot be empty")
-            if not target_exists(Path(engine.home), subject_type, subject_id):
-                raise HTTPException(404, f"no such {subject_type}: {subject_id}")
-        current = (
-            target_version(Path(engine.home), base_type, base_id)
-            if base_id
-            else ""
+        current, assign_cas = _resolve_proposal_version(
+            Path(engine.home),
+            record,
+            base_type=base_type,
+            base_id=base_id,
+            owner_type=owner_type,
+            owner_id=owner_id,
+            submitted_base_version=body.base_version,
         )
-        if body.base_version and body.base_version != current:
-            raise HTTPException(
-                409, "target changed since the editor was opened; reload and retry"
-            )
         # 引擎注入参数（home/submitted_by/task_id/cores）永远由服务端决定，
         # 回调地址也不属于提案载荷；不得携带它们进入待审核队列。
         params = dict(proposal_params)
@@ -565,8 +612,8 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         params.pop("owner_user_id", None)
         created_by = principal.username if principal is not None else "web"
         job_id = "wet_" + uuid.uuid4().hex[:16]
-        summary = {
-            "operation": str(params.get("kind") or ""),
+        summary: dict[str, Any] = {
+            "operation": operation,
             "target_type": target_type or owner_type,
             "target_id": target_id or owner_id,
             "owner_target_type": owner_type,
@@ -579,23 +626,27 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             ),
             "base_version": current,
         }
-        # 查重 + 创建串行化（同进程）；数据库部分唯一索引仍由 store 侧跟进。
+        if assign_cas:
+            summary["assign_cas"] = True
+        # 查重 + 创建串行化（同进程）；与 ImportJobService 一致，
+        # lab_result 新增允许同主体多条并行提案。
         with _PROPOSAL_CREATE_LOCK:
-            with _job_service(engine) as service:
-                pending = [
-                    item
-                    for item in service.pending_for_target(
-                        target_type or owner_type, target_id or owner_id
+            if operation != "lab_result":
+                with _job_service(engine) as service:
+                    pending = [
+                        item
+                        for item in service.pending_for_target(
+                            target_type or owner_type, target_id or owner_id
+                        )
+                        if str((item.get("summary") or {}).get("operation") or "")
+                        == operation
+                    ]
+                if pending:
+                    raise HTTPException(
+                        409,
+                        "a pending proposal already exists for this target: "
+                        + pending[0]["job_id"],
                     )
-                    if str((item.get("summary") or {}).get("operation") or "")
-                    == operation
-                ]
-            if pending:
-                raise HTTPException(
-                    409,
-                    "a pending proposal already exists for this target: "
-                    + pending[0]["job_id"],
-                )
             with _job_service(engine) as service:
                 try:
                     job = service.create(

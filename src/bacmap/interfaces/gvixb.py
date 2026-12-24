@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +48,7 @@ _TREE_SUPPORT_RE = re.compile(r"\)(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)")
 
 
 class GvixbModel(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, allow_inf_nan=False)
 
 
 class GvixbLink(GvixbModel):
@@ -448,8 +449,11 @@ def _read_fasta(path: Path) -> list[Contig]:
                     continue
                 if line.startswith(">"):
                     finish()
-                    header = line[1:]
-                    current_id = header.split()[0]
+                    header = line[1:].strip()
+                    parts = header.split()
+                    if not parts:
+                        raise ValueError("组装 FASTA 含空序列头")
+                    current_id = parts[0]
                     current_name = header or current_id
                     chunks = []
                     if any(contig.id == current_id for contig in contigs):
@@ -491,7 +495,8 @@ def _fasta_gc_by_id(path: Path) -> dict[str, float]:
                     continue
                 if line.startswith(">"):
                     finish()
-                    current = line[1:].split()[0]
+                    parts = line[1:].split()
+                    current = parts[0] if parts else ""
                     continue
                 total_bp += len(line)
                 if total_bp > _MAX_FASTA_BYTES:
@@ -519,8 +524,11 @@ def _annotation_gc_by_id(scope: _Scope, sample_id: str) -> dict[str, float]:
 
 def _optional_float(row: dict[str, str], key: str) -> float | None:
     try:
-        return float(row[key]) if row.get(key) else None
-    except ValueError:
+        if not row.get(key):
+            return None
+        val = float(row[key])
+        return val if math.isfinite(val) else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -574,7 +582,14 @@ def _screen_features(
             contig_id = row.get("SEQUENCE", "")
             if contig_id not in known:
                 raise ValueError("基因筛查结果引用了组装中不存在的 contig")
-            start, end = int(row["START"]) - 1, int(row["END"])
+            try:
+                raw_start = row["START"]
+                raw_end = row["END"]
+                if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                    raise ValueError("invalid bool coordinate")
+                start, end = int(raw_start) - 1, int(raw_end)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("基因筛查结果缺少有效坐标") from exc
             if start < 0 or end <= start or end > known[contig_id].length:
                 raise ValueError("基因筛查结果坐标超出 contig 边界")
             features.append(
@@ -623,8 +638,19 @@ def _assembly_payload(scope: _Scope, sample_id: str) -> AssemblyPayload:
     features = _screen_features(scope, sample_id, contigs)
     summary_path = _sample_relative(scope, sample_id, Path("report") / f"{sample_id}_summary.json")
     summary = _read_json(scope, summary_path, required=False)
-    annotation_path = _sample_relative(scope, sample_id, Path("annotation") / "annotation.json")
-    annotation = _read_json(scope, annotation_path, required=False) or {}
+    annotation_file = _resolve_sample_artifact(
+        scope, sample_id, (Path("annotation") / "annotation.json",)
+    )
+    annotation: dict[str, Any] = {}
+    if annotation_file is not None:
+        try:
+            loaded_ann = json.loads(
+                _read_text(annotation_file, _MAX_JSON_BYTES, "注释汇总 JSON")
+            )
+            if isinstance(loaded_ann, dict):
+                annotation = loaded_ann
+        except ValueError:
+            annotation = {}
     status = str(annotation.get("status") or "unavailable")
     source = (
         f"bacmap 运行 {scope.run_id} · 同一运行的组装与筛查结果"
@@ -989,7 +1015,10 @@ def _gff_sequence_line(
     if line.startswith("##FASTA"):
         return False
     if line.startswith(">"):
-        seq_id = line[1:].split()[0]
+        parts = line[1:].split()
+        if not parts:
+            return True
+        seq_id = parts[0]
         if seq_id not in seq_ids:
             seq_ids.append(seq_id)
         return True
@@ -1290,11 +1319,22 @@ def latest_annotation_link(engine: Any, sample_id: str) -> GvixbLink | None:
 
 
 def _optional_int(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return None
 
 
 def _optional_float_value(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    return None
 
 
 def _profiles_meta(scope: Any, group: str) -> tuple[list[str], dict[str, dict[str, str]]]:
@@ -1327,7 +1367,10 @@ def _mst_member(entry: Any, sample_meta: dict[str, dict[str, str]]) -> MstMember
 
 def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> MstNode:
     label = str(node.get("label") or node["id"])
-    meta = dict(node.get("meta") or {})
+    raw_meta = node.get("meta")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise ValueError("gmlst MST 节点 meta 必须是对象")
+    meta = dict(raw_meta or {})
     members_raw = node.get("members")
     members = (
         [_mst_member(m, sample_meta) for m in members_raw]
@@ -1351,9 +1394,16 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
             breakdown = counts
     profile = node.get("profile")
     profile_key = node.get("profile_key")
-    member_count = node.get("member_count")
-    if not member_count:
+    raw_mc = node.get("member_count")
+    if raw_mc is None or raw_mc == 0:
         member_count = len(members_raw) if isinstance(members_raw, list) else 1
+    elif isinstance(raw_mc, bool):
+        raise ValueError("gmlst MST 节点 member_count 格式无效")
+    else:
+        try:
+            member_count = int(raw_mc)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("gmlst MST 节点 member_count 格式无效") from exc
     if isinstance(profile, list):
         alleles = [str(a) for a in profile]
     elif profile_key:
@@ -1363,7 +1413,7 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
     return MstNode(
         id=str(node["id"]),
         label=label,
-        member_count=int(member_count) or 1,
+        member_count=member_count or 1,
         members=members,
         meta=meta,
         meta_breakdown=dict(breakdown) if isinstance(breakdown, dict) else None,
@@ -1400,12 +1450,21 @@ def mst_payload(engine: Any, run_id: str, group: str) -> MstPayload:
         source, target = str(edge.get("source")), str(edge.get("target"))
         if source not in known or target not in known:
             raise ValueError("gmlst MST 边引用未知节点")
+        raw_weight = edge.get("weight")
+        if raw_weight is None or isinstance(raw_weight, bool):
+            raise ValueError("gmlst MST 边缺少有效权重")
+        try:
+            weight = float(raw_weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("gmlst MST 边权重格式无效") from exc
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("gmlst MST 边权重必须为非负有限数")
         mismatch = edge.get("mismatch_loci")
         edges.append(
             MstEdge(
                 source=source,
                 target=target,
-                weight=float(edge["weight"]),
+                weight=weight,
                 mismatch_loci=(
                     [str(x) for x in mismatch] if isinstance(mismatch, list) else None
                 ),
@@ -1413,6 +1472,12 @@ def mst_payload(engine: Any, run_id: str, group: str) -> MstPayload:
         )
     summary_path = Path("cgmlst") / group / "cgmlst_summary.json"
     summary = _read_json(scope, summary_path, required=False) or {}
+    raw_samples = summary.get("samples")
+    samples_list = (
+        [str(value) for value in raw_samples if value is not None]
+        if isinstance(raw_samples, list)
+        else []
+    )
     return MstPayload(
         source=f"bacmap 运行 {run_id} · gmlst visual mst 原始拓扑",
         run_id=run_id,
@@ -1420,7 +1485,7 @@ def mst_payload(engine: Any, run_id: str, group: str) -> MstPayload:
         organism=str(summary.get("organism") or ""),
         scheme=str(summary.get("scheme") or ""),
         n_loci=_optional_int(summary.get("n_loci")) or 0,
-        samples=[str(value) for value in summary.get("samples", [])],
+        samples=samples_list,
         loci=loci or None,
         nodes=nodes,
         edges=edges,

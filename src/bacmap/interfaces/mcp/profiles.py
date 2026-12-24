@@ -59,11 +59,31 @@ def _local_trusted_enabled(config: dict[str, Any]) -> bool:
     return isinstance(section, dict) and section.get("allow_local_trusted") is True
 
 
+def _ai_max_ceiling(config_path: Path) -> DataClass:
+    """读取全站 ``[llm.data_policy].ai_max_data_class`` 硬上限（默认 D4）。"""
+    from bacmap.agent.llm.endpoints import load_llm_config
+
+    try:
+        return load_llm_config(config_path).policy.ai_max_data_class
+    except ValueError:
+        raw = _read_toml(config_path)
+        llm = raw.get("llm")
+        policy = llm.get("data_policy") if isinstance(llm, dict) else None
+        val = policy.get("ai_max_data_class") if isinstance(policy, dict) else None
+        if isinstance(val, str):
+            try:
+                return DataClass[val.strip().upper()]
+            except KeyError:
+                return DataClass.D1
+        return DataClass.D4
+
+
 def _cloud_ceiling(config_path: Path) -> DataClass:
     # 与 LLM 网关共用同一数据策略（单一事实来源）；D4 仅调试双开关例外。
     from bacmap.agent.llm.endpoints import load_llm_config
 
-    return load_llm_config(config_path).policy.cloud_max_data_class
+    policy = load_llm_config(config_path).policy
+    return min(policy.cloud_max_data_class, policy.ai_max_data_class)
 
 
 def resolve_profile(name: str, home: Path, transport: str) -> ProfileSpec:
@@ -74,21 +94,27 @@ def resolve_profile(name: str, home: Path, transport: str) -> ProfileSpec:
     from bacmap.config import config_path as active_config_path
 
     config_path = active_config_path(home)
+    ai_ceiling = _ai_max_ceiling(config_path)
     if debug_mode():
         # 开发模式：跳过 local-trusted 的配置开关。cloud Profile 的 D4 仍需
         # 第二把开关；否则 debug 单独开启即可把 D4 交给外部模型，和新 ADR-16
-        # 例外的双开关语义不一致。local-trusted 本身就是受控本地 Profile。
+        # 例外的双开关语义不一致。local-trusted 本身就是受控本地 Profile，但仍受
+        # 全站 ai_max_data_class 硬上限约束。
         from bacmap.config import debug_allow_cloud_d4
 
         if profile is McpProfile.LOCAL_TRUSTED:
-            ceiling = DataClass.D4
+            ceiling = min(DataClass.D4, ai_ceiling)
         else:
             try:
                 configured = _cloud_ceiling(config_path)
             except ValueError:  # 配置里残留 D4 但运行期开关关闭：fail-closed
-                configured = DataClass.D1
+                configured = min(DataClass.D1, ai_ceiling)
             # 与 agent.llm 一致：第二开关只是放行 D4，实际上限仍取数据策略。
-            ceiling = configured if debug_allow_cloud_d4() else min(configured, DataClass.D2)
+            ceiling = (
+                min(configured, ai_ceiling)
+                if debug_allow_cloud_d4()
+                else min(configured, DataClass.D2, ai_ceiling)
+            )
         return ProfileSpec(
             profile=profile, max_data_class=ceiling, actor=_actor(profile, transport)
         )
@@ -98,7 +124,7 @@ def resolve_profile(name: str, home: Path, transport: str) -> ProfileSpec:
                 "MCP Profile 'local-trusted' 未开启：管理员需在 "
                 f"{config_path} 中设置 [mcp] allow_local_trusted = true（ADR-16）"
             )
-        ceiling = DataClass.D4
+        ceiling = min(DataClass.D4, ai_ceiling)
     else:
         ceiling = _cloud_ceiling(config_path)
     return ProfileSpec(profile=profile, max_data_class=ceiling, actor=_actor(profile, transport))

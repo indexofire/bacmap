@@ -17,8 +17,10 @@ import logging
 import os
 import re
 import shutil
+import stat
 import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -177,15 +179,12 @@ class ThemeService:
             raise ValidationFailed("theme package must be a zip file") from exc
         with archive:
             files = self._package_files(archive)
-            try:
-                manifest_bytes = archive.read(files["theme.json"])
-                css_bytes = archive.read(files["theme.css"])
-            except (KeyError, RuntimeError, zipfile.BadZipFile) as exc:
-                raise ValidationFailed(f"cannot read theme package: {exc}") from exc
-        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
-            raise ValidationFailed("theme.json is too large (max 32 KiB)")
-        if len(css_bytes) > MAX_CSS_BYTES:
-            raise ValidationFailed("theme.css is too large (max 512 KiB)")
+            manifest_bytes = self._read_bounded(
+                archive, files["theme.json"], MAX_MANIFEST_BYTES, "theme.json"
+            )
+            css_bytes = self._read_bounded(
+                archive, files["theme.css"], MAX_CSS_BYTES, "theme.css"
+            )
         try:
             manifest = ThemeManifest.model_validate_json(manifest_bytes)
         except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -230,6 +229,31 @@ class ThemeService:
         return ThemeManifest.model_validate_json(path.read_text(encoding="utf-8"))
 
     @staticmethod
+    def _read_bounded(
+        archive: zipfile.ZipFile, name: str, limit: int, label: str
+    ) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            with archive.open(name, "r") as handle:
+                while True:
+                    to_read = min(65536, limit - total + 1)
+                    chunk = handle.read(to_read)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValidationFailed(
+                            f"{label} is too large (max {limit} bytes)"
+                        )
+                    chunks.append(chunk)
+        except ValidationFailed:
+            raise
+        except (KeyError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
+            raise ValidationFailed(f"cannot read theme package: {exc}") from exc
+        return b"".join(chunks)
+
+    @staticmethod
     def _package_files(archive: zipfile.ZipFile) -> dict[str, str]:
         """Return ``{'theme.json': name, 'theme.css': name}`` for a package.
 
@@ -248,6 +272,11 @@ class ThemeService:
             if path.is_absolute() or ".." in path.parts or name.startswith("/") or "\\" in name:
                 raise ValidationFailed(f"unsafe theme package entry: {name!r}")
             info = archive.getinfo(name)
+            if info.flag_bits & 0x1:
+                raise ValidationFailed(f"encrypted theme package entry: {name!r}")
+            file_type = stat.S_IFMT(info.external_attr >> 16)
+            if file_type not in (0, stat.S_IFREG):
+                raise ValidationFailed(f"non-regular theme package entry: {name!r}")
             limit = MAX_MANIFEST_BYTES if name.endswith("theme.json") else MAX_CSS_BYTES
             if info.file_size > limit:
                 raise ValidationFailed(f"theme package entry is too large: {name!r}")

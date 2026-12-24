@@ -49,8 +49,11 @@ def _validate(migrations: Sequence[Migration]) -> int:
 
 
 def schema_version(db_path: Path) -> int:
+    path = Path(db_path)
+    if not path.is_file():
+        return 0
     with sqlite_session(
-        db_path, wal=False, foreign_keys=False, row_factory=False
+        path, read_only=True, wal=False, foreign_keys=False, row_factory=False
     ) as conn:
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
 

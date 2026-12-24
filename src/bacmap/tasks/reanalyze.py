@@ -156,12 +156,17 @@ def _annotation_preserved(target: Path, sample: str) -> bool:
     return bool(loaded)
 
 
+_REANALYZE_MARKER = ".bacmap_reanalyze_prepared.json"
+
+
 def prepare_reanalysis(
     home: Path,
     samples: list[str],
     steps: list[str],
     task_id: str,
     base_run_id: str = "",
+    *,
+    resumed: bool = False,
 ) -> dict[str, Any]:
     """快照 base run 并删除选中阶段/summary/report；返回 base 与新目录。
 
@@ -169,11 +174,37 @@ def prepare_reanalysis(
     在新 run 目录内解压为独立明文副本（不会写穿 base 的硬链接），避免
     partial reanalyze 仅补跑 mlst/amr 时 Snakemake 把未选中的 annotation
     判定为缺失并用 disabled 占位覆盖 summary。
+
+    恢复模式（``resumed=True``）：若目标目录已由本任务成功准备完毕（存在
+    ``.bacmap_reanalyze_prepared.json`` 且样本/阶段一致），直接复用目录让
+    Snakemake 断点续跑；若快照中途崩溃无标记，则清空残目录重新快照。
     """
     stages: list[StageSpec] = [get_stage(step) for step in steps]
     stage_names = [stage.name for stage in stages]
     base = resolve_base_run(home, samples, base_run_id)
     target = run_results_dir(home, task_id)
+    marker = target / _REANALYZE_MARKER
+    if resumed and target.exists() and any(target.iterdir()):
+        if marker.is_file():
+            try:
+                saved = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = {}
+            if (
+                isinstance(saved, dict)
+                and saved.get("samples") == list(samples)
+                and saved.get("stages") == stage_names
+                and (not base_run_id or saved.get("base_run_id") == base_run_id)
+            ):
+                return {
+                    "base": base,
+                    "run_dir": target,
+                    "stages": stage_names,
+                    "expanded_cold_artifacts": int(saved.get("expanded_cold_artifacts", 0)),
+                    "annotation_preserved": bool(saved.get("annotation_preserved", False)),
+                }
+        shutil.rmtree(target)
+
     snapshot_run(base["run_dir"], target)
     # 预检 marker 属于 base run 的样本集合，不能带给新任务。
     _remove(target / ".database_preflight.json")
@@ -194,6 +225,23 @@ def prepare_reanalysis(
         annotation_preserved = any(
             _annotation_preserved(target, sample) for sample in samples
         )
+    marker_tmp = target / f"{_REANALYZE_MARKER}.{os.getpid()}.tmp"
+    marker_tmp.write_text(
+        json.dumps(
+            {
+                "base_run_id": base["run_id"],
+                "base_task_id": base["task_id"],
+                "samples": list(samples),
+                "stages": stage_names,
+                "expanded_cold_artifacts": expanded,
+                "annotation_preserved": annotation_preserved,
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.replace(marker_tmp, marker)
     return {
         "base": base,
         "run_dir": target,

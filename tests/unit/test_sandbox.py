@@ -239,6 +239,7 @@ class TestSandboxHardening:
         import subprocess as sp
 
         monkeypatch.setenv("BACMAP_ALLOW_UNSANDBOXED", "1")
+        monkeypatch.setattr("bacmap.agent.sandbox._which", lambda b: None)  # 密闭：强制 direct
         from bacmap.agent.sandbox import SandboxExecutor, SandboxSpec
 
         spec = SandboxSpec(

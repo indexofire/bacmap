@@ -154,8 +154,22 @@ def run_submit(args: argparse.Namespace) -> None:
     from bacmap.interfaces.cli.main import _engine
     from bacmap.tasks.params import ResearchParams
 
-    dag = _load(args.file)
-    dag.validate_dag()
+    try:
+        dag = _load(args.file)
+        dag.validate_dag()
+    except DagValidationError as exc:
+        if args.json:
+            _emit({"ok": False, "problems": exc.problems}, True)
+        else:
+            safe_print(T("DAG invalid:", "DAG 校验失败："))
+            for problem in exc.problems:
+                safe_print(f"  - {problem}")
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        if args.json:
+            _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, True)
+            raise SystemExit(1) from exc
+        raise SystemExit(f"{type(exc).__name__}: {exc}") from exc
     engine = _engine(args.home)
     service = PlanService(engine, Path(args.home) / "tasks.sqlite")
     params = ResearchParams(analysis="dag", dag=dag.model_dump(mode="json", by_alias=True))
@@ -377,8 +391,17 @@ def run_replay(args: argparse.Namespace) -> None:
         ).fetchone()
     if row is None:
         raise SystemExit(T(f"no such task: {args.task_id}", f"无此任务：{args.task_id}"))
-    params = json.loads(row[0])
-    dag = ResearchDag.model_validate(params.get("dag") or {})
+    try:
+        params = json.loads(row[0])
+        raw_dag = params.get("dag") if isinstance(params, dict) else None
+        if not isinstance(raw_dag, dict) or not raw_dag:
+            raise ValueError(f"task {args.task_id} is not a research DAG task")
+        dag = ResearchDag.model_validate(raw_dag)
+    except Exception as exc:
+        if getattr(args, "json", False):
+            _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, True)
+            raise SystemExit(1) from exc
+        raise SystemExit(f"{type(exc).__name__}: {exc}") from exc
     node = next((item for item in dag.nodes if item.id == args.node), None)
     if node is None:
         raise SystemExit(T(f"no such node: {args.node}", f"无此节点：{args.node}"))

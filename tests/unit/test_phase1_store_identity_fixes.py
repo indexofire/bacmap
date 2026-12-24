@@ -605,7 +605,7 @@ def test_target_version_covers_entity_owner_and_link_state(tmp_path: Path):
         assert specimens.set_owner("SP", "bob") is True
     assert target_version(home, "lab", lab.id) != lab_v0
     with IsolateService(db) as isolates:
-        assert isolates.delete("ISO") is True
+        assert isolates.delete("ISO", force=True) is True
     assert target_version(home, "isolate", "ISO") == ABSENT
     assert target_version(home, "lab", lab.id) != lab_v0
     tsv.write_text("sample\tisolate\tspecimen\n", encoding="utf-8")

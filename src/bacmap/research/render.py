@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from html import escape
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from bacmap.research.figures import FigureSpec, build_association_spec
 from bacmap.research.models import AnalysisSession, AssociationResult, StatResult
@@ -60,19 +60,32 @@ ASSOCIATION_ROWS: tuple[tuple[str, str], ...] = (
 ASSOCIATION_PALETTE: tuple[str, ...] = ("#c44e52", "#dd8452", "#4c72b0", "#55a868")
 
 
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _is_pos_finite(value: Any) -> TypeGuard[int | float]:
+    return _is_finite_number(value) and float(value) > 0.0
+
+
 def format_stat_value(
     value: float | None, *, digits: int = 2, missing: str = "NA"
 ) -> str:
     """Canonical report/manuscript number formatting (fixed decimals)."""
-    if value is None:
+    if not _is_finite_number(value):
         return missing
-    return f"{value:.{digits}f}"
+    return f"{float(value):.{digits}f}"
 
 
 def format_p_value(value: float | None, *, missing: str = "NA") -> str:
-    if value is None:
+    if not _is_finite_number(value):
         return missing
-    return "<0.001" if value < 0.001 else f"{value:.3f}"
+    num = float(value)
+    return "<0.001" if num < 0.001 else f"{num:.3f}"
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -154,18 +167,19 @@ def build_stat_slots(
 def _fmt_num(value: float | None) -> str:
     """Publication-friendly numbers: never scientific notation, never a bare "0"
     for a small nonzero estimate."""
-    if value is None:
+    if not _is_finite_number(value):
         return "NA"
-    magnitude = abs(value)
+    num = float(value)
+    magnitude = abs(num)
     if magnitude >= 1000:
-        return f"{value:,.0f}"
+        return f"{num:,.0f}"
     if magnitude >= 100:
-        return f"{value:.0f}"
+        return f"{num:.0f}"
     if magnitude >= 0.01 or magnitude == 0:
-        return f"{value:.2f}".rstrip("0").rstrip(".")
+        return f"{num:.2f}".rstrip("0").rstrip(".")
     if magnitude >= 0.0001:
-        return f"{value:.4f}".rstrip("0").rstrip(".")
-    return "<0.0001" if value > 0 else ">-0.0001"
+        return f"{num:.4f}".rstrip("0").rstrip(".")
+    return "<0.0001" if num > 0 else ">-0.0001"
 
 
 def _svg_header(width: int, height: int) -> list[str]:
@@ -243,7 +257,7 @@ def render_forest_svg(spec: FigureSpec) -> str:
     for effect in effects:
         for key in ("odds_ratio", "ci_low", "ci_high"):
             value = effect.get(key)
-            if isinstance(value, (int, float)) and value > 0:
+            if _is_pos_finite(value):
                 values.append(float(value))
     if values:
         xmin = min(min(values), 1.0) / 1.15
@@ -296,8 +310,7 @@ def render_forest_svg(spec: FigureSpec) -> str:
             f'<text x="{label_x}" y="{y + 4}" text-anchor="end" '
             f'font-family="system-ui,sans-serif" font-size="12">{escape(label)}</text>'
         )
-        if isinstance(ci_low, (int, float)) and isinstance(ci_high, (int, float)) \
-                and 0 < ci_low <= ci_high:
+        if _is_pos_finite(ci_low) and _is_pos_finite(ci_high) and float(ci_low) <= float(ci_high):
             x1, x2 = x_of(float(ci_low)), x_of(float(ci_high))
             parts.append(
                 f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" '
@@ -308,7 +321,7 @@ def render_forest_svg(spec: FigureSpec) -> str:
                     f'<line x1="{x:.1f}" y1="{y - 5:.1f}" x2="{x:.1f}" y2="{y + 5:.1f}" '
                     f'stroke="#333333" stroke-width="1.5"/>'
                 )
-        if isinstance(odds_ratio, (int, float)) and odds_ratio > 0:
+        if _is_pos_finite(odds_ratio):
             cx = x_of(float(odds_ratio))
             parts.append(
                 f'<rect x="{cx - 5:.1f}" y="{y - 5:.1f}" width="10" height="10" '
@@ -316,12 +329,12 @@ def render_forest_svg(spec: FigureSpec) -> str:
             )
         parts.append(
             f'<text x="{stat_x}" y="{y + 4}" font-family="system-ui,sans-serif" '
-            f'font-size="12">{_fmt_num(odds_ratio)} '
-            f'({_fmt_num(ci_low)}–{_fmt_num(ci_high)})</text>'
+            f'font-size="12">{escape(_fmt_num(odds_ratio))} '
+            f'({escape(_fmt_num(ci_low))}–{escape(_fmt_num(ci_high))})</text>'
         )
         parts.append(
             f'<text x="{p_x}" y="{y + 4}" font-family="system-ui,sans-serif" '
-            f'font-size="12">{_fmt_p(p_value)}</text>'
+            f'font-size="12">{escape(_fmt_p(p_value))}</text>'
         )
 
     if xmin <= 1.0 <= xmax:

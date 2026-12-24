@@ -187,7 +187,11 @@ class TestPlanPrefixResolution:
         from bacmap.interfaces.cli.plans import _resolve_plan_id
 
         service = MagicMock(spec=PlanService)
+        service.resolve_plan_id.side_effect = lambda raw: PlanService.resolve_plan_id(
+            service, raw
+        )
         conn = service._conn.return_value.__enter__.return_value
+        conn.execute.return_value.fetchone.return_value = None
         conn.execute.return_value.fetchall.return_value = [
             {"plan_id": "0123456789abcdef"}
         ]

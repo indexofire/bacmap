@@ -93,7 +93,8 @@ _META: dict[str, tuple[TrustLayer, Effect, DataClass, bool]] = {
     # 只返回表/列结构，不含任何行数据 → D0，可在 D1 云端 Profile 使用。
     "bio_describe_schema": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
     "bio_review_flags": (TrustLayer.L1, Effect.READ, DataClass.D2, False),
-    "bio_inspect_dataset": (TrustLayer.L1, Effect.READ, DataClass.D3, False),
+    # 数据集清单可含 D4 临床/患者文件路径与元信息；按 ADR-16 归入 D4。
+    "bio_inspect_dataset": (TrustLayer.L1, Effect.READ, DataClass.D4, False),
     "bio_list_reference_genomes": (TrustLayer.L1, Effect.READ, DataClass.D0, False),
     # 日志诊断输出可能含样本 ID/宿主路径；按 D2 裁剪，cloud D1 不注册。
     "bio_diagnose": (TrustLayer.L1, Effect.READ, DataClass.D2, False),

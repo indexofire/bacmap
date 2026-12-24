@@ -34,15 +34,16 @@ def _current_app_version() -> str:
     return str(GlobalParams.app_version)
 
 
-def _stopped_task_ids(home: Path) -> set[str]:
-    """读取 tasks.sqlite 中已处于 cancelled/paused/failed 人工终态的任务 ID。"""
-    tasks_db = home / "tasks.sqlite"
+def _stopped_task_ids(path: Path) -> set[str]:
+    """读取 tasks.sqlite 中已无需自动恢复（人工终态/已完成/等待审批）的任务 ID。"""
+    tasks_db = path if (path.is_file() or path.suffix == ".sqlite") else (path / "tasks.sqlite")
     if not tasks_db.is_file():
         return set()
     try:
         with closing(sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True)) as conn:
             rows = conn.execute(
-                "SELECT task_id FROM tasks WHERE state IN ('cancelled','paused','failed')"
+                "SELECT task_id FROM tasks"
+                " WHERE state IN ('cancelled','paused','failed','succeeded','awaiting_approval')"
             ).fetchall()
     except sqlite3.Error:
         return set()
@@ -96,13 +97,13 @@ def adopt_stale_pending_workflows(
     return max(0, adopted)
 
 
-def reconcile_stuck_tasks(home: Path) -> list[str]:
+def reconcile_stuck_tasks(home: Path, *, dbos_db: Path | None = None) -> list[str]:
     """running 任务 × 工作流终态/缺失 → 改标 failed（可 resume）。
 
     返回被对账的 task_id 列表。PENDING/RUNNING 工作流对应的任务不动。
     """
     tasks_db = home / "tasks.sqlite"
-    dbos_db = home / "dbos.sqlite"
+    dbos_db = dbos_db or (home / "dbos.sqlite")
     if not tasks_db.is_file():
         return []
     try:
@@ -216,9 +217,9 @@ def recover_interrupted(home: Path, dbos_db: Path | None = None) -> dict:
     from bacmap.tasks.engine._outcomes import recover_pending_approvals
 
     dbos_db = dbos_db or (home / "dbos.sqlite")
-    adopted = adopt_stale_pending_workflows(dbos_db)
+    adopted = adopt_stale_pending_workflows(dbos_db, tasks_db=home / "tasks.sqlite")
     approvals = recover_pending_approvals(home)
-    reconciled = reconcile_stuck_tasks(home)
+    reconciled = reconcile_stuck_tasks(home, dbos_db=dbos_db)
     alias = repair_flat_aliases(home)
     return {
         "adopted": adopted,

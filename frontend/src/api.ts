@@ -496,12 +496,31 @@ export const api = {
     taxonomy_validation?: boolean
     pipeline?: string
   }) => request<TaskRow>('/tasks', json(body)),
-  importSampleSheet: async (file: File, panelDatabases?: string[]) => {
+  importSampleSheet: async (
+    file: File,
+    panelDatabases?: string[],
+    options?: {
+      pipeline?: string
+      species_mode?: string
+      species_escalation?: boolean
+      species_mode_max?: string
+      taxonomy_validation?: boolean
+    },
+  ) => {
     const body = new FormData()
     body.append('file', file)
     if (panelDatabases !== undefined) {
       body.append('panel_databases', panelDatabases.join(','))
       body.append('panel_databases_set', 'true')
+    }
+    if (options?.pipeline) body.append('pipeline', options.pipeline)
+    if (options?.species_mode) body.append('species_mode', options.species_mode)
+    if (options?.species_escalation !== undefined) {
+      body.append('species_escalation', String(options.species_escalation))
+    }
+    if (options?.species_mode_max) body.append('species_mode_max', options.species_mode_max)
+    if (options?.taxonomy_validation !== undefined) {
+      body.append('taxonomy_validation', String(options.taxonomy_validation))
     }
     const response = await fetch(appUrl('/api/v1/sample-sheet/import'), {
       method: 'POST',

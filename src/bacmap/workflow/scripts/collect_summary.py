@@ -37,14 +37,18 @@ def opt_input(name):
         return None
 
 def read_file(path, default="N/A"):
+    if not path:
+        return default
     p = Path(path)
-    if p.exists() and p.stat().st_size > 0:
+    if p.is_file() and p.stat().st_size > 0:
         return p.read_text().strip()
     return default
 
 def read_json(path, default=None):
+    if not path:
+        return default
     p = Path(path)
-    if p.exists() and p.stat().st_size > 0:
+    if p.is_file() and p.stat().st_size > 0:
         try:
             return json.loads(p.read_text())
         except json.JSONDecodeError:
@@ -65,8 +69,10 @@ def _row_diagnostics(payload):
     return out
 
 def parse_tsv(path, default=None):
+    if not path:
+        return default
     p = Path(path)
-    if not p.exists() or p.stat().st_size == 0:
+    if not p.is_file() or p.stat().st_size == 0:
         return default
     lines = p.read_text().strip().split("\n")
     if len(lines) < 2:
@@ -83,8 +89,10 @@ def parse_gspec_screen(path):
     """v1.10.19：gspec screen JSON 报告 → abricate 形状的行（共享解析层）。"""
     from bacmap.core.utils import parse_gspec_report
 
+    if not path:
+        return []
     p = Path(path)
-    if not p.exists() or p.stat().st_size == 0:
+    if not p.is_file() or p.stat().st_size == 0:
         return []
     return parse_gspec_report(p.read_text())
 
@@ -279,12 +287,13 @@ summary["steps"]["panels"] = {
         for database, rows in _panel_hits.items()
     }
 }
+_amrfinder_path = opt_input("amrfinderplus")
 summary["steps"]["amr"] = {
     # 兼容旧键名：card/vfdb 仍是 CARD 与 VFDB 的命中行。
     "abricate_vfdb": _panel_hits.get("vfdb", []),
     "abricate_card": _panel_hits.get("card", []),
     "victors": _panel_hits.get("victors", []),
-    "amrfinderplus": parse_tsv(getattr(snakemake.input, "amrfinderplus", ""), []),
+    "amrfinderplus": parse_tsv(_amrfinder_path, []) if _amrfinder_path else [],
     "databases": {
         database: _panel_hits[database]
         for database in AMR_PANEL_DATABASES
@@ -523,10 +532,15 @@ if _recomb_path:
                 _recomb_step[_key] = _recomb_raw[_key]
         summary["steps"]["recombination"] = _recomb_step
 
-# v1.10.23 流式首屏：prelim 阶段无注释输入——getattr 容缺，标 pending。
+# v1.10.23 流式首屏：仅 prelim 规则/输出（.prelim.json）标记 prelim=True；
+# 声明式流程主动关闭注释（如 fast-surveillance/qc-assembly-only）的最终 summary 不可误标 prelim。
 _annotation_path = getattr(snakemake.input, "annotation", "")
 annotation = read_json(_annotation_path, {}) if _annotation_path else {}
-if not annotation:
+_is_prelim_output = (
+    str(getattr(snakemake.output, "summary", "")).endswith(".prelim.json")
+    or getattr(snakemake, "rule", "") == "report_summary_prelim"
+)
+if _is_prelim_output and not annotation:
     summary["prelim"] = True
 if isinstance(annotation, dict) and annotation.get("summary"):
     ann_summary = annotation.get("summary", {})

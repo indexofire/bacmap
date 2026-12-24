@@ -987,6 +987,23 @@ def normalise_sample_sheet_row(home: Path, raw: dict[str, Any]) -> dict[str, str
     }
 
 
+def _assert_owner_allowed(
+    home: Path, dataset_id: str, isolate_id: str, owner_user_id: str
+) -> None:
+    """写 samples.tsv 前校验样本与菌株归属，禁止覆盖他人名下测序模态。"""
+    if not owner_user_id:
+        return
+    from bacmap.store.catalog import owner_for_isolate, sample_owner
+
+    current_sample_owner = sample_owner(home, dataset_id)
+    if current_sample_owner and current_sample_owner != owner_user_id:
+        raise ValueError(f"samples are assigned to another user: {dataset_id}")
+    if isolate_id:
+        current_iso_owner = owner_for_isolate(home, isolate_id)
+        if current_iso_owner and current_iso_owner != owner_user_id:
+            raise ValueError(f"samples are assigned to another user: {dataset_id}")
+
+
 def _merge_sheet_row(
     home: Path,
     existing: list[str],
@@ -997,12 +1014,7 @@ def _merge_sheet_row(
 ) -> None:
     """既有 samples.tsv 行的登记表合并（冲突/幂等由 ``_merge_registration`` 判定）。"""
     sid = record["sample"]
-    if owner_user_id:
-        from bacmap.store.catalog import sample_owner
-
-        current_owner = sample_owner(home, sid)
-        if current_owner and current_owner != owner_user_id:
-            raise ValueError(f"sample {sid!r} is assigned to another user")
+    _assert_owner_allowed(home, sid, record["isolate"], owner_user_id)
     _merge_registration(
         existing,
         header,
@@ -1051,6 +1063,7 @@ def register_sample_sheet_rows(
         seen.add(sid)
         existing = _existing(table_rows, header, sid)
         if existing is None:
+            _assert_owner_allowed(home, sid, record["isolate"], owner_user_id)
             record["checksum"] = _record_checksum(record)
             table_rows.append([str(record.get(col, "")) for col in header])
             added += 1
@@ -1123,6 +1136,7 @@ def register_fastas(
                 }
             )
             continue
+        _assert_owner_allowed(home, sid, isolate, owner_user_id)
         row = _existing(rows, header, sid)
         if row is not None:
             _merge_registration(
@@ -1212,6 +1226,7 @@ def register_fastqs_dir(
         if r2 is None:
             skipped.append({"file": str(r1), "reason": "单端 reads（管线需双端配对）"})
             continue
+        _assert_owner_allowed(home, sid, isolate, owner_user_id)
         row = _existing(rows, header, sid)
         if row is not None:
             _merge_registration(
@@ -1251,6 +1266,7 @@ def register_fastqs_dir(
             skipped.append({"file": str(lr_path), "reason": f"非法 dataset id {sid!r}"})
             continue
         detected_platforms[sid] = lr_platform
+        _assert_owner_allowed(home, sid, isolate, owner_user_id)
         row = _existing(rows, header, sid)
         if row is not None:
             # 已有短读记录 → 合并 longread（混合组装 unicycler 路径），同步

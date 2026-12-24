@@ -351,10 +351,16 @@ def project_sample(
     ]
     scheme_mismatch = len(candidates) != len(reference)
 
+    query_n_called = profile.n_called or sum(
+        1 for value in profile.alleles.values() if value is not None
+    )
+    query_n_total = profile.n_total or len(profile.alleles)
+
     matches: list[NearestMatch] = []
     comparable_by_id: dict[str, int] = {}
     called_by_id: dict[str, int] = {}
     total_by_id: dict[str, int] = {}
+    usable_by_id: dict[str, bool] = {}
     for ref in candidates:
         dist, comp = _hamming_with_comparable(profile.alleles, ref.alleles)
         matches.append(NearestMatch(sample_id=ref.sample_id, distance=dist))
@@ -362,12 +368,24 @@ def project_sample(
         ref_called = ref.n_called or sum(
             1 for value in ref.alleles.values() if value is not None
         )
+        ref_total = ref.n_total or len(ref.alleles)
         called_by_id[ref.sample_id] = ref_called
-        total_by_id[ref.sample_id] = ref.n_total or len(ref.alleles)
+        total_by_id[ref.sample_id] = ref_total
+        denom = max(query_n_called, ref_called, query_n_total, ref_total, 1)
+        ratio = comp / denom
+        usable_by_id[ref.sample_id] = (
+            query_n_called > 0
+            and comp > 0
+            and comp >= min_loci
+            and ratio >= min_ratio
+        )
 
-    # Deterministic ordering: distance ascending, then sample id alphabetically
-    # so ties (common among outbreak-level near-identical profiles) are stable.
-    matches.sort(key=lambda m: (m.distance, m.sample_id))
+    # Deterministic ordering: comparable references always precede sparse/empty
+    # profiles (whose 0-locus distance=0 would otherwise mask genuine matches),
+    # then distance ascending, then sample_id alphabetically.
+    matches.sort(
+        key=lambda m: (0 if usable_by_id.get(m.sample_id, False) else 1, m.distance, m.sample_id)
+    )
     nearest = matches[:top_n] if top_n > 0 else []
 
     caveats: list[str] = []
@@ -375,11 +393,6 @@ def project_sample(
         caveats.append(_SCHEME_MISMATCH_CAVEAT)
     if serotype_caveat:
         caveats.append(serotype_caveat)
-
-    query_n_called = profile.n_called or sum(
-        1 for value in profile.alleles.values() if value is not None
-    )
-    query_n_total = profile.n_total or len(profile.alleles)
 
     if not matches:
         # Every reference belonged to a different scheme: nothing comparable.

@@ -162,7 +162,11 @@ class LabResultService:
         }
         if isinstance(explicit_extra, dict):
             extra_keys = {**explicit_extra, **extra_keys}
-        core_fields["extra"] = json.dumps(extra_keys, ensure_ascii=False) if extra_keys else None
+        core_fields["extra"] = (
+            json.dumps(extra_keys, ensure_ascii=False, allow_nan=False)
+            if extra_keys
+            else None
+        )
 
         cols = ", ".join(core_fields.keys())
         placeholders = ", ".join("?" for _ in core_fields)
@@ -216,7 +220,9 @@ class LabResultService:
                 payload[key] = value
             elif key == "extra" and isinstance(value, dict):
                 payload["extra"] = (
-                    json.dumps(value, ensure_ascii=False) if value else None
+                    json.dumps(value, ensure_ascii=False, allow_nan=False)
+                    if value
+                    else None
                 )
         if not payload:
             return current

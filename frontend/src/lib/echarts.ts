@@ -23,7 +23,10 @@ export async function echartsCore(): Promise<typeof import('echarts/core')> {
         renderers.CanvasRenderer,
       ])
       return core
-    })()
+    })().catch((err) => {
+      cached = null
+      throw err
+    })
   }
   return cached
 }
@@ -33,7 +36,8 @@ export async function mountChart(
   option: Record<string, unknown>,
 ): Promise<ECharts> {
   const core = await echartsCore()
-  const chart = core.init(el, undefined, { renderer: 'canvas' })
+  const chart =
+    core.getInstanceByDom(el) ?? core.init(el, undefined, { renderer: 'canvas' })
   chart.setOption(option)
   return chart
 }

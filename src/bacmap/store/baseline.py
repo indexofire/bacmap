@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.core.analysis.species_canon import UNKNOWN as SPECIES_UNKNOWN
-from bacmap.core.analysis.species_canon import canonical_from_verdict
+from bacmap.core.analysis.species_canon import canonical_from_verdict, resolve_species_code
 from bacmap.core.summary_schema import SummaryView
 from bacmap.store._sqlite import sqlite_session
 from bacmap.store.catalog import identity_index, list_libraries
@@ -134,15 +135,17 @@ def _read_count(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return int(value)
+        num = float(value)
+        return int(num) if math.isfinite(num) else None
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return None
         try:
-            return int(float(text))
+            num = float(text)
         except ValueError:
             return None
+        return int(num) if math.isfinite(num) else None
     return None
 
 
@@ -211,10 +214,10 @@ def _qc_ok(  # noqa: C901
             positive_counts += 1
     if explicit_assembly:
         return True
-    if status in passed_statuses:
-        return bool(not counts_present or positive_counts > 0)
     if not counts_present:
         return False
+    if status in passed_statuses:
+        return positive_counts > 0
     return positive_counts > 0
 
 
@@ -236,6 +239,8 @@ def _qc_evidence(summary: dict[str, Any], *, assembly_only: bool = False) -> dic
             passed = _read_count(source.get("passed_filter_reads"))
         if total is None and "total_reads" in source:
             total = _read_count(source.get("total_reads"))
+        if total is None and "reads" in source:
+            total = _read_count(source.get("reads"))
     return {
         "ok": ok,
         "status": "passed" if ok else "failed",
@@ -564,19 +569,42 @@ def _norm_species(text: str) -> str:
     return " ".join(str(text).replace("_", " ").split()).casefold()
 
 
-def pathogen_matches(scope_pathogen: str, species: str) -> bool:
+_GENUS_CODE_GROUPS: dict[str, frozenset[str]] = {
+    "SAL": frozenset({"SAL", "SEN", "SBO"}),
+    "SHI": frozenset({"SHI", "SDY", "SFL", "SBY", "SSO"}),
+}
+
+
+def pathogen_matches(scope_pathogen: str, species: str, *, ipah: str = "") -> bool:
     """``scope.pathogen`` 与结果里的物种 verdict 是否匹配（v1.10.101）。
 
-    基本规则是大小写与下划线/空格不敏感的子串匹配（结果里是 gside 标签
-    ``Vibrio_parahaemolyticus``，下拉/手写往往是 ``Vibrio parahaemolyticus``）。
-    另接受一种层级差异：旧版 marker 结果只写到属（``Salmonella``），而下拉按结果索引
-    给的是 ``Salmonella_enterica``——verdict 是单词属名且等于 scope 的首词时也算命中，
-    宁可把候选放宽（候选仍记录实际物种，由审批人核对）。
+    否定 verdict（``not_*``）必须经 ``canonical_from_verdict(species, ipah)``
+    分流到规范病原（E. coli / Shigella）后再比对，绝不得对原始串做子串命中
+    （否则 ``not_Salmonella`` 会误命中 ``Salmonella`` 范围）。
+    已注册病原按病原代码及属级分组（SAL/SHI）精确匹配；未注册自由文本保留
+    大小写/下划线不敏感匹配。
     """
     needle = _norm_species(scope_pathogen)
-    hay = _norm_species(species)
+    raw_species = str(species or "").strip()
+    hay = _norm_species(raw_species)
     if not needle or not hay:
         return True
+    if raw_species.casefold().startswith("not_"):
+        resolved_canon = canonical_from_verdict(raw_species, ipah)
+        if resolved_canon == SPECIES_UNKNOWN:
+            return False
+        scope_canon = canonical_from_verdict(scope_pathogen)
+        return scope_canon != SPECIES_UNKNOWN and scope_canon == resolved_canon
+
+    scope_code = resolve_species_code(scope_pathogen)
+    hay_code = resolve_species_code(raw_species)
+    if scope_code is not None and hay_code is not None:
+        if scope_code == hay_code:
+            return True
+        if hay_code in _GENUS_CODE_GROUPS.get(scope_code, frozenset()):
+            return True
+        return scope_code in _GENUS_CODE_GROUPS.get(hay_code, frozenset())
+
     if needle in hay:
         return True
     hay_words = hay.split(" ")
@@ -637,10 +665,12 @@ def build_candidate(  # noqa: C901
             meta = meta_obj.to_dict() if meta_obj else {}
 
             species = _summary_species(summary)
+            raw_dec = _summary_steps(summary).get("dec")
+            ipah = str(raw_dec.get("ipaH", "")) if isinstance(raw_dec, dict) else ""
             if (
                 scope.get("pathogen")
                 and species
-                and not pathogen_matches(str(scope["pathogen"]), species)
+                and not pathogen_matches(str(scope["pathogen"]), species, ipah=ipah)
             ):
                 continue
 
@@ -648,7 +678,10 @@ def build_candidate(  # noqa: C901
             checks = strain_checks(summary, meta, assembly_only=assembly_only)
             if not all(checks.values()):
                 failed = [k for k, v in checks.items() if not v]
-                excluded.append({"strain_id": strain_id, "reason": ",".join(failed)})
+                excl: dict[str, str] = {"strain_id": strain_id, "reason": ",".join(failed)}
+                if isolate != strain_id:
+                    excl["isolate_id"] = isolate
+                excluded.append(excl)
                 continue
 
             binding, binding_reason = _bind_result(
@@ -672,10 +705,7 @@ def build_candidate(  # noqa: C901
             view = SummaryView.from_payload(summary)
             amr_genes, virulence_genes = _summary_gene_features(summary)
             features: dict[str, Any] = {
-                "species": canonical_from_verdict(
-                    species,
-                    str(((summary.get("steps", {}).get("dec", {})) or {}).get("ipaH", "")),
-                ),
+                "species": canonical_from_verdict(species, ipah),
                 "species_raw": species,
                 "serotype": view.serotype,
                 "mlst_st": view.mlst_st,
@@ -795,7 +825,11 @@ def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
             problems.append(f"malformed_features:{sid}")
             features = {}
         species = str(features.get("species", "")).strip()
-        if not species or canonical_from_verdict(species) == SPECIES_UNKNOWN:
+        if (
+            not species
+            or species.casefold().startswith("not_")
+            or canonical_from_verdict(species) == SPECIES_UNKNOWN
+        ):
             problems.append(f"species:{sid}")
         if not features.get("isolation_date"):
             problems.append(f"isolation_date:{sid}")
@@ -853,10 +887,17 @@ def compute_stats(candidate: dict[str, Any]) -> dict[str, Any]:
     """按 病原 × 年份 × 省份 × 来源 聚合。"""
     stats: dict[str, int] = {}
     for rec in candidate.get("strains", []):
-        f = rec["features"]
-        year = str(f.get("isolation_date", ""))[:4] or "unknown"
+        f = rec.get("features") if isinstance(rec, dict) else {}
+        if not isinstance(f, dict):
+            f = {}
+        year = str(f.get("isolation_date") or "")[:4] or "unknown"
         key = "|".join(
-            (f.get("species", "?"), year, f.get("province", "?"), f.get("sample_source", "?"))
+            (
+                str(f.get("species") or "?"),
+                year,
+                str(f.get("province") or "?"),
+                str(f.get("sample_source") or "?"),
+            )
         )
         stats[key] = stats.get(key, 0) + 1
     return {
@@ -1028,6 +1069,10 @@ def publish(
     （不信任调用方/持久化候选中的旧结论）。``source_task_id`` 非空时按任务
     幂等（重复/崩溃重试返回同一版本；同一来源不同 manifest 视为冲突）。
     """
+    if not isinstance(created_by, str) or not created_by.strip():
+        raise ValueError("baseline publish requires non-empty created_by")
+    if not isinstance(signature, str) or not signature.strip():
+        raise ValueError("baseline publish requires non-empty signature")
     problems = recheck_candidate(manifest)
     if problems:
         raise ValueError("baseline candidate rejected: " + "; ".join(problems[:10]))

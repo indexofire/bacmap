@@ -15,6 +15,8 @@ import json
 import sys
 from pathlib import Path
 
+_DNA_BASES = frozenset({"A", "C", "G", "T"})
+
 
 def read_fasta(path: str) -> dict[str, str]:
     seqs: dict[str, str] = {}
@@ -25,13 +27,13 @@ def read_fasta(path: str) -> dict[str, str]:
             line = line.strip()
             if line.startswith(">"):
                 if name is not None:
-                    seqs[name] = "".join(chunks)
+                    seqs[name] = "".join(chunks).upper()
                 name = line[1:]
                 chunks = []
             else:
                 chunks.append(line)
     if name is not None:
-        seqs[name] = "".join(chunks)
+        seqs[name] = "".join(chunks).upper()
     return seqs
 
 
@@ -40,11 +42,11 @@ def pairwise_distances(seqs: dict[str, str]) -> dict[str, int]:
     distances: dict[str, int] = {}
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
-            s1, s2 = seqs[names[i]], seqs[names[j]]
+            s1, s2 = seqs[names[i]].upper(), seqs[names[j]].upper()
             d = 0
             compared = 0
             for a, b in zip(s1, s2, strict=False):
-                if a != "N" and b != "N":
+                if a in _DNA_BASES and b in _DNA_BASES:
                     compared += 1
                     if a != b:
                         d += 1
@@ -57,7 +59,7 @@ def count_missing(seqs: dict[str, str]) -> float:
     if not seqs:
         return 0.0
     total = sum(len(s) for s in seqs.values())
-    missing = sum(s.count("N") for s in seqs.values())
+    missing = sum(sum(1 for ch in s.upper() if ch not in _DNA_BASES) for s in seqs.values())
     return missing / total if total > 0 else 0.0
 
 

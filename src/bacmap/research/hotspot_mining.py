@@ -244,6 +244,9 @@ def summarize_hotspot(
                 if not page or offset >= page_total:
                     break
     collected = len(all_matches)
+    dismissed_subject_ids = {
+        match.subject_id for match in all_matches if match.dismissed_at
+    }
     if match_ids is not None:
         wanted_ids = {str(item) for item in match_ids}
         all_matches = [
@@ -265,7 +268,7 @@ def summarize_hotspot(
     missing = len(subject_ids) - len(match_subjects)
 
     all_subjects = load_subjects(home)
-    known_ids = {match.subject_id for match in all_matches}
+    known_ids = {match.subject_id for match in all_matches} | dismissed_subject_ids
     match_species = {subject.species for subject in match_subjects if subject.species}
     background_subjects = [
         subject

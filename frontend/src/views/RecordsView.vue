@@ -148,7 +148,7 @@ async function submit() {
       knowledge.value = { title: '', identifier: '', content: '' }
     } else {
       task = await api.createRecord('knowledge-approve', {
-        entry_id: Number(approve.value.entry_id.trim()),
+        entry_id: approve.value.entry_id.trim(),
       })
       approve.value = { entry_id: '' }
     }

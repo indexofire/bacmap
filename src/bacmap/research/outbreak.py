@@ -158,7 +158,13 @@ def mine_categorical(
         p_values.append(stat.p_value)
     for row, q in zip(rows, benjamini_hochberg(p_values), strict=True):
         row["q_value"] = q
-    rows.sort(key=lambda r: (r["q_value"] is None, r["q_value"] or 1.0, r["category"]))
+    rows.sort(
+        key=lambda r: (
+            r["q_value"] is None,
+            1.0 if r["q_value"] is None else float(r["q_value"]),
+            r["category"],
+        )
+    )
     return {
         "exposure": exposure,
         "min_count": min_count,

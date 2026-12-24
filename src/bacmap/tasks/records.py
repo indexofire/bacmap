@@ -41,8 +41,11 @@ class RecordKind(StrEnum):
     SPECIMEN_ASSIGN = "specimen_assign"
 
 
-class MetadataRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class _RecordModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class MetadataRecord(_RecordModel):
 
     kind: Literal["metadata"] = "metadata"
     strain_id: str = Field(min_length=1, max_length=128)
@@ -67,8 +70,7 @@ class MetadataRecord(BaseModel):
             raise ValueError(f"extra cannot override known field(s): {bad_extra}")
 
 
-class LabResultRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class LabResultRecord(_RecordModel):
 
     kind: Literal["lab_result"] = "lab_result"
     strain_id: str = Field(min_length=1, max_length=128)
@@ -89,10 +91,8 @@ class LabResultRecord(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
-class LabResultUpdate(BaseModel):
+class LabResultUpdate(_RecordModel):
     """部分更新一条化验结果；只改给出的字段。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["lab_result_update"] = "lab_result_update"
     result_id: str = Field(min_length=1, max_length=64)
@@ -121,36 +121,31 @@ class LabResultUpdate(BaseModel):
             raise ValueError("lab_result_update requires at least one field")
 
 
-class LabResultDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class LabResultDelete(_RecordModel):
 
     kind: Literal["lab_result_delete"] = "lab_result_delete"
     result_id: str = Field(min_length=1, max_length=64)
 
 
-class MetadataDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class MetadataDelete(_RecordModel):
 
     kind: Literal["metadata_delete"] = "metadata_delete"
     strain_id: str = Field(min_length=1, max_length=128)
 
 
-class SpecimenMetadataDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class SpecimenMetadataDelete(_RecordModel):
 
     kind: Literal["specimen_metadata_delete"] = "specimen_metadata_delete"
     specimen_id: str = Field(min_length=1, max_length=128)
 
 
-class LibraryMetadataDelete(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class LibraryMetadataDelete(_RecordModel):
 
     kind: Literal["library_metadata_delete"] = "library_metadata_delete"
     library_id: str = Field(min_length=1, max_length=128)
 
 
-class SpecimenCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class SpecimenCreate(_RecordModel):
 
     kind: Literal["specimen_create"] = "specimen_create"
     specimen_id: str = Field(min_length=1, max_length=128)
@@ -159,8 +154,7 @@ class SpecimenCreate(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
-class IsolateCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class IsolateCreate(_RecordModel):
 
     kind: Literal["isolate_create"] = "isolate_create"
     isolate_id: str = Field(min_length=1, max_length=128)
@@ -170,29 +164,23 @@ class IsolateCreate(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
-class IsolateDelete(BaseModel):
+class IsolateDelete(_RecordModel):
     """安全删除空菌株（无测序数据/元数据/化验/GOM/运行记录；经任务层审计写入）。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["isolate_delete"] = "isolate_delete"
     isolate_id: str = Field(min_length=1, max_length=128)
 
 
-class SpecimenDelete(BaseModel):
+class SpecimenDelete(_RecordModel):
     """删除样本（默认仅空样本，force=true 先解除菌株关联再删除；经任务层审计写入）。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["specimen_delete"] = "specimen_delete"
     specimen_id: str = Field(min_length=1, max_length=128)
     force: bool = False
 
 
-class SpecimenMetadataRecord(BaseModel):
+class SpecimenMetadataRecord(_RecordModel):
     """样本级湿实验信息（患者/采样/来源）；与 specimen 挂钩。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["specimen_metadata"] = "specimen_metadata"
     specimen_id: str = Field(min_length=1, max_length=128)
@@ -201,10 +189,8 @@ class SpecimenMetadataRecord(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
-class LibraryMetadataRecord(BaseModel):
+class LibraryMetadataRecord(_RecordModel):
     """测序数据级元数据；WGS 可挂 isolate，mNGS 只挂 specimen。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["library_metadata"] = "library_metadata"
     library_id: str = Field(min_length=1, max_length=128)
@@ -215,8 +201,7 @@ class LibraryMetadataRecord(BaseModel):
     owner_user_id: str = Field(default="", max_length=64)
 
 
-class KnowledgeImport(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class KnowledgeImport(_RecordModel):
 
     kind: Literal["knowledge_import"] = "knowledge_import"
     title: str = Field(min_length=1, max_length=512)
@@ -228,10 +213,8 @@ class KnowledgeImport(BaseModel):
     entry_kind: Literal["literature", "method", "report"] = "literature"
 
 
-class SpecimenAssign(BaseModel):
+class SpecimenAssign(_RecordModel):
     """把测序数据/菌株关联到样本（v1.10.27 身份模型，经任务层审计写入）。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["specimen_assign"] = "specimen_assign"
     specimen_id: str = Field(min_length=1, max_length=128)
@@ -244,17 +227,14 @@ class SpecimenAssign(BaseModel):
             raise ValueError("give at least one isolate or dataset to assign")
 
 
-class KnowledgeApprove(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class KnowledgeApprove(_RecordModel):
 
     kind: Literal["knowledge_approve"] = "knowledge_approve"
     entry_id: int = Field(ge=1)
 
 
-class BatchRecord(BaseModel):
+class BatchRecord(_RecordModel):
     """Excel/CSV 批量导入：一个任务写多行元数据/化验结果（仍经 record 工作流）。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     kind: Literal["batch"] = "batch"
     rows: list[
@@ -324,6 +304,7 @@ ENGINE_KEYS = frozenset(
         "expected_target_id",
         "expected_target_exists",
         "expected_owner_user_id",
+        "expected_member_targets",
     }
 )
 

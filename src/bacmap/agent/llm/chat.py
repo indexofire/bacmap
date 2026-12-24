@@ -231,31 +231,67 @@ def _guard_tool_output_for_ceiling(
     )
 
 
-def _attachment_content_class(item: Any) -> DataClass:
-    """Inspect a bounded sample of a CSV/TSV attachment for D2-D4 content/headers."""
+def _attachment_content_class(
+    item: Any, *, stop_above: DataClass | None = None
+) -> DataClass:
+    """Stream-scan an attachment/table file for D2-D4 content and headers.
+
+    Scans the whole file in 64 KiB overlapping chunks so sensitive values past
+    byte 32 KiB / line 50 cannot evade ADR-16 egress gating, while early-exiting
+    as soon as D4 (or ``> stop_above``) is observed.
+    """
     raw_path = str(getattr(item, "path", "") or "")
     if not raw_path:
         return DataClass.D0
     path = Path(raw_path)
     if not path.is_file():
         return DataClass.D0
+    chunk_size = 64 * 1024
+    highest = DataClass.D0
+    first_chunk = True
+    carry = ""
     try:
         with path.open("rb") as fh:
-            chunk = fh.read(_ATTACHMENT_SAMPLE_BYTES)
+            while True:
+                raw = fh.read(chunk_size)
+                if not raw:
+                    break
+                text = carry + raw.decode("utf-8", errors="replace")
+                if first_chunk:
+                    first_chunk = False
+                    first_line = text.splitlines()[0] if text else ""
+                    if _CSV_D4_HEADER_RE.search(first_line):
+                        return DataClass.D4
+                    if _CSV_D3_HEADER_RE.search(first_line):
+                        highest = max(highest, DataClass.D3)
+                        if stop_above is not None and highest > stop_above:
+                            return highest
+                # Keep trailing incomplete line for next chunk so tokens at
+                # chunk boundaries are not split in half.
+                if len(raw) == chunk_size:
+                    split_at = text.rfind("\n")
+                    if split_at != -1:
+                        to_scan = text[: split_at + 1]
+                        carry = text[split_at + 1 :]
+                    else:
+                        to_scan = text
+                        carry = text[-256:]
+                else:
+                    to_scan = text
+                    carry = ""
+                classified = classify_text_data_class(to_scan)
+                if classified > highest:
+                    highest = classified
+                if highest >= DataClass.D4 or (
+                    stop_above is not None and highest > stop_above
+                ):
+                    return highest
+            if carry:
+                highest = max(highest, classify_text_data_class(carry))
     except OSError as exc:
-        logger.debug("chat: failed reading attachment sample %s: %s", raw_path, exc)
+        logger.debug("chat: failed reading attachment %s: %s", raw_path, exc)
         return DataClass.D4
-    text = chunk.decode("utf-8", errors="replace")
-    lines = text.splitlines()[:_ATTACHMENT_SAMPLE_LINES]
-    sample = "\n".join(lines)
-    classified = classify_text_data_class(sample)
-    if lines:
-        header = lines[0]
-        if _CSV_D4_HEADER_RE.search(header):
-            classified = max(classified, DataClass.D4)
-        elif _CSV_D3_HEADER_RE.search(header):
-            classified = max(classified, DataClass.D3)
-    return classified
+    return highest
 
 
 def _sanitize_prompt_field(text: str, limit: int) -> str:
@@ -701,6 +737,37 @@ class _TaskTooling:
         rows = self._engine.list_tasks(limit, task_type=task_type or "")
         return _dump({"items": [self._redact(dict(r)) for r in rows]})
 
+    def _structural_result_class(
+        self, task_id: str, result: dict[str, Any]
+    ) -> DataClass:
+        """Derive minimum ADR-16 DataClass for a task's workflow_result."""
+        get_task = getattr(self._engine, "get_task", None)
+        task: Any = None
+        if callable(get_task):
+            try:
+                task = get_task(task_id)
+            except KeyError:
+                task = None
+        if isinstance(task, dict):
+            task_type = str(task.get("task_type") or "").strip().lower()
+            raw_params = task.get("params")
+            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+            declared_raw = str(params.get("input_data_class") or "").strip().upper()
+            declared = DataClass.D0
+            if declared_raw in {"D0", "D1", "D2", "D3", "D4"}:
+                declared = DataClass[declared_raw]
+            if task_type == "record":
+                return DataClass.D4
+            if task_type in {"mine", "write"}:
+                return max(DataClass.D3, declared)
+            return max(DataClass.D2, declared)
+        # Fallback for synthetic stubs without get_task() after status() succeeded:
+        if "record" in result:
+            return DataClass.D4
+        if any(k in result for k in ("draft", "manifest", "artifacts", "repairs")):
+            return DataClass.D3
+        return DataClass.D2
+
     @_guard_tool_result
     def task_result(self, task_id: str) -> str:
         """已完成任务的结果摘要（run_id 与门结论）。"""
@@ -719,6 +786,40 @@ class _TaskTooling:
                 out["result_withheld"] = True
             elif self._ceiling < DataClass.D4:
                 out["run_id"] = result.get("run_id")
+                structural = self._structural_result_class(task_id, result)
+                if structural > self._ceiling:
+                    audit_llm_event(
+                        "llm.tool_redact",
+                        purpose=self._purpose,
+                        endpoint=(
+                            self._endpoint.name if self._endpoint is not None else "unknown"
+                        ),
+                        location=(
+                            self._endpoint.location
+                            if self._endpoint is not None
+                            else "unknown"
+                        ),
+                        tool="bacmap_task_result",
+                        data_class=structural,
+                        ceiling=self._ceiling,
+                        role=self._role,
+                        reason="workflow_result_task_type_exceeds_ceiling",
+                    )
+                    out["result_withheld"] = True
+                    out["withheld_reason"] = (
+                        f"task result requires {structural.name}, exceeding "
+                        f"effective ceiling {self._ceiling.name}"
+                    )
+                    if isinstance(result.get("gates"), dict):
+                        out["gates"] = {
+                            str(k): {
+                                "verdict": (
+                                    v.get("verdict") if isinstance(v, dict) else str(v)
+                                )
+                            }
+                            for k, v in result["gates"].items()
+                        }
+                    return _dump(out)
                 scrubbed = _scrub_host_paths(result)
                 serialized = _dump(scrubbed)
                 classified = classify_text_data_class(serialized)
@@ -934,6 +1035,21 @@ class _PlanTooling:
         return rec
 
     def _check_user_tasks(self, tasks: list[Any]) -> str | None:
+        from bacmap.core.pipeline.definitions import SAFE_PIPELINE_NAME_RE
+        from bacmap.tasks.params import AnalyzeParams, ReanalyzeParams
+
+        for t in tasks:
+            if (
+                isinstance(t, AnalyzeParams)
+                and t.pipeline
+                and not SAFE_PIPELINE_NAME_RE.match(t.pipeline)
+            ):
+                return _dump(
+                    {
+                        "error": "Web 对话中的 analyze 计划仅允许引用已注册的流程模板名称，"
+                        "不允许传入宿主本地 YAML 文件路径"
+                    }
+                )
         role_def = _actor_role_def(self._actor)
         if role_def is not None:
             for t in tasks:
@@ -942,6 +1058,28 @@ class _PlanTooling:
                     role_def.ensure_task_type_allowed(task_type)
                 except PermissionError as exc:
                     return _dump({"error": str(exc)})
+        if not self._actor.can_read_all:
+            from bacmap.store.catalog import sample_owner
+
+            home = Path(self._engine.home)
+            for t in tasks:
+                if isinstance(t, AnalyzeParams) and (t.fasta_dir or t.fastq_dir):
+                    return _dump(
+                        {"error": "普通用户角色不能通过计划访问宿主目录（fasta_dir/fastq_dir）"}
+                    )
+                if isinstance(t, (AnalyzeParams, ReanalyzeParams)) and t.samples:
+                    denied = [
+                        s
+                        for s in t.samples
+                        if sample_owner(home, str(s)) != self._actor.username
+                    ]
+                    if denied:
+                        return _dump(
+                            {
+                                "error": "以下样本不属于你，不能纳入计划："
+                                + ", ".join(denied[:5])
+                            }
+                        )
         if self._actor.can_confirm_plans:
             return None
         for t in tasks:
@@ -1072,13 +1210,74 @@ class _GaxisChatTooling:
         self._upstream = build_upstream(profile)
         return self._upstream
 
+    _HOME_PROTECTED_DIRS = frozenset({"data", "config", "imports", "uploads"})
+    _HOME_PROTECTED_FILES = frozenset(
+        {
+            "personal.json",
+            "config.toml",
+            "runs.sqlite",
+            "tasks.sqlite",
+            "gom.sqlite",
+            "dbos.sqlite",
+            "baseline.sqlite",
+        }
+    )
+
+    def _validate_arbitrary_path(self, key: str, raw: str) -> str:
+        import stat
+        from types import SimpleNamespace
+
+        from bacmap.agent.sandbox.access import InputPathError, _reject_sensitive
+
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ValueError(f"{key} must be an absolute path")
+        resolved = path.resolve(strict=False)
+        try:
+            _reject_sensitive(resolved)
+        except InputPathError as exc:
+            raise ValueError(str(exc)) from exc
+        home_root = self._home.resolve(strict=False)
+        if resolved == home_root or resolved.is_relative_to(home_root):
+            rel = resolved.relative_to(home_root)
+            if (
+                not rel.parts
+                or rel.parts[0] in self._HOME_PROTECTED_DIRS
+                or rel.name in self._HOME_PROTECTED_FILES
+                or ".sqlite" in rel.name.lower()
+            ):
+                raise ValueError(
+                    f"{key} targets a protected bacmap home file or directory"
+                )
+        if resolved.exists():
+            try:
+                st = resolved.stat()
+            except OSError as exc:
+                raise ValueError(f"{key} cannot be accessed: {exc}") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{key} must be a regular file")
+        if self._ceiling < DataClass.D4:
+            if not resolved.is_file():
+                raise ValueError(f"{key} must point to an existing regular file")
+            content_class = _attachment_content_class(
+                SimpleNamespace(path=str(resolved)), stop_above=self._ceiling
+            )
+            if content_class > self._ceiling:
+                raise ValueError(
+                    f"{key} content {content_class.name} exceeds "
+                    f"effective ceiling {self._ceiling.name}"
+                )
+        return str(resolved)
+
     def _resolve_file_arg(self, key: str, raw: str) -> str:
         if raw.startswith("attachment:"):
             attachment = self._attachments.get(raw.removeprefix("attachment:"))
             if attachment is None:
                 raise ValueError(f"unknown attachment: {raw}")
             if self._ceiling < DataClass.D4:
-                content_class = _attachment_content_class(attachment)
+                content_class = _attachment_content_class(
+                    attachment, stop_above=self._ceiling
+                )
                 if content_class > self._ceiling:
                     raise ValueError(
                         f"attachment content {content_class.name} exceeds "
@@ -1087,10 +1286,7 @@ class _GaxisChatTooling:
             return attachment.path
         if not self._allow_arbitrary_paths:
             raise ValueError(f"{key} must be attachment:<id> in chat")
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            raise ValueError(f"{key} must be an absolute path")
-        return str(path)
+        return self._validate_arbitrary_path(key, raw)
 
     def _resolve_paths(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Only uploaded attachments may be used as gaxis table paths in chat."""
@@ -1105,12 +1301,12 @@ class _GaxisChatTooling:
             if not self._allow_arbitrary_paths:
                 raise ValueError("input paths are not available in chat; use data_path")
             if not isinstance(inputs, dict) or not all(
-                isinstance(value, str) and Path(value).expanduser().is_absolute()
-                for value in inputs.values()
+                isinstance(value, str) for value in inputs.values()
             ):
                 raise ValueError("all input paths must be absolute")
             resolved["inputs"] = {
-                key: str(Path(value).expanduser()) for key, value in inputs.items()
+                key: self._validate_arbitrary_path(f"inputs.{key}", value)
+                for key, value in inputs.items()
             }
         return resolved
 
@@ -1595,6 +1791,7 @@ class _UiActionTooling:
                     "Emit a read-only navigation card pointing to an allowlisted "
                     "bacmap console route (e.g. /samples, /tasks, /baselines)."
                 ),
+                sequential=True,
             ),
             Tool(
                 self.ui_open_entity,
@@ -1603,6 +1800,7 @@ class _UiActionTooling:
                     "Emit a read-only card to open a specific bacmap entity "
                     "(sample, isolate, specimen, run, task, plan, study, hotspot, claim, gom)."
                 ),
+                sequential=True,
             ),
             Tool(
                 self.ui_prefill_task_drawer,
@@ -1611,6 +1809,7 @@ class _UiActionTooling:
                     "Emit a card that prefills the task drawer form for analyze or curate "
                     "without submitting or confirming anything."
                 ),
+                sequential=True,
             ),
         ]
 
@@ -1813,6 +2012,7 @@ class _DataCardTooling:
                     "Present a structured interactive read-only table card inline "
                     "in chat (<= 20 columns, <= 100 rows)."
                 ),
+                sequential=True,
             ),
             Tool(
                 self.present_entities,
@@ -1821,6 +2021,7 @@ class _DataCardTooling:
                     "Present a list of clickable entity chip links inline in chat "
                     "(<= 50 items)."
                 ),
+                sequential=True,
             ),
         ]
         if self._actor.can_read_all and self._ceiling >= DataClass.D2:
@@ -1832,6 +2033,7 @@ class _DataCardTooling:
                         "Read-only preview of a baseline curate candidate and release gate "
                         "evaluation (zero DB writes; requires D2+ full-library read access)."
                     ),
+                    sequential=True,
                 )
             )
         return tools

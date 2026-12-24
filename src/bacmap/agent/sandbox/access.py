@@ -108,7 +108,7 @@ def validate_input_path(
     roots: tuple[Path, ...] = ()
     if allowed_roots is not None:
         roots = tuple(Path(r).expanduser().resolve() for r in allowed_roots)
-        if roots and not _is_within(resolved, roots):
+        if not roots or not _is_within(resolved, roots):
             raise InputPathError(
                 f"sandbox input path is outside allowed roots: {resolved}"
             )
@@ -144,6 +144,10 @@ def _scan_input_entry(
 ) -> tuple[int, int]:
     """Validate one directory entry; return ``(file_count, total_bytes)``."""
     entry_path = Path(entry.path)
+    if entry.name.lower() in _SENSITIVE_COMPONENTS:
+        raise InputPathError(
+            f"refusing sensitive credential path in sandbox input: {entry_path}"
+        )
     try:
         lst = entry.stat(follow_symlinks=False)
     except OSError as exc:
@@ -153,6 +157,7 @@ def _scan_input_entry(
     if stat.S_ISLNK(lst.st_mode):
         try:
             target = entry_path.resolve(strict=True)
+            target_st = target.stat()
         except (OSError, RuntimeError) as exc:
             raise InputPathError(
                 f"broken/unsafe symlink in sandbox input: {entry_path}"
@@ -160,6 +165,11 @@ def _scan_input_entry(
         if not _is_within(target, (root,)):
             raise InputPathError(
                 f"symlink escapes sandbox input root: {entry_path} -> {target}"
+            )
+        _reject_sensitive(target)
+        if not (stat.S_ISREG(target_st.st_mode) or stat.S_ISDIR(target_st.st_mode)):
+            raise InputPathError(
+                f"symlink points to special file in sandbox input: {entry_path} -> {target}"
             )
         return 0, 0
     if stat.S_ISDIR(lst.st_mode):

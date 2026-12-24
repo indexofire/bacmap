@@ -36,21 +36,75 @@ _COLD_FILES = ("annotation/annotation.json",)
 _QUAST_KEEP = {"report.tsv", "transposed_report.tsv"}
 
 
+def _validate_segment(name: str, label: str) -> str:
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ValueError(f"invalid {label}: {name!r}")
+    return name
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _iter_confined_files(
+    subdir: Path,
+    run_root: Path,
+    *,
+    suffix: str | None = None,
+    exclude_names: set[str] | None = None,
+) -> list[Path]:
+    if subdir.is_symlink() or not subdir.is_dir() or not _is_within_root(subdir, run_root):
+        return []
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(subdir, followlinks=False):
+        current = Path(dirpath)
+        if current.is_symlink() or not _is_within_root(current, run_root):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not (current / d).is_symlink()
+            and _is_within_root(current / d, run_root)
+        ]
+        for fname in filenames:
+            if exclude_names and fname in exclude_names:
+                continue
+            if suffix is not None and not fname.endswith(suffix):
+                continue
+            p = current / fname
+            if p.is_symlink() or not p.is_file() or not _is_within_root(p, run_root):
+                continue
+            found.append(p)
+    return found
+
+
 def _gzip_file(path: Path) -> int:
     """单文件 → path.gz（原文件删除）；返回释放字节数。已是 .gz 或缺失则 0。
 
     先写 .tmp 再 ``os.replace``——进程中断不留下半截 .gz（此前实测到
     压缩中崩溃后恢复任务读到损坏产物）。
     """
-    if path.suffix == ".gz" or not path.is_file():
+    if path.is_symlink() or path.suffix == ".gz" or not path.is_file():
         return 0
     gz = path.with_suffix(path.suffix + ".gz")
+    if gz.is_symlink():
+        return 0
     tmp = gz.with_name(f".{gz.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst:
             shutil.copyfileobj(src, dst)
         os.replace(tmp, gz)
-    except Exception:
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     size = path.stat().st_size
@@ -59,15 +113,17 @@ def _gzip_file(path: Path) -> int:
 
 
 def _gunzip_file(path: Path) -> bool:
-    if path.suffix != ".gz" or not path.is_file():
+    if path.is_symlink() or path.suffix != ".gz" or not path.is_file():
         return False
     out = path.with_suffix("")
+    if out.is_symlink():
+        return False
     tmp = out.with_name(f".{out.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with gzip.open(path, "rb") as src, open(tmp, "wb") as dst:
             shutil.copyfileobj(src, dst)
         os.replace(tmp, out)
-    except Exception:
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     path.unlink()
@@ -82,27 +138,37 @@ def compact_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = N
     :func:`expand_run_artifacts` 展开或手工 ``gunzip``。
     """
     run_dir = Path(run_dir)
-    names = list(samples) if samples else [p.name for p in run_dir.iterdir() if p.is_dir()]
+    run_root = run_dir.resolve()
+    if samples is not None:
+        names = [_validate_segment(s, "sample") for s in samples]
+    else:
+        names = [
+            p.name
+            for p in run_dir.iterdir()
+            if p.is_dir() and not p.is_symlink()
+        ]
     files = 0
     saved = 0
     for sample in names:
         base = run_dir / sample
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir() or not _is_within_root(base, run_root):
             continue
         cold: list[Path] = []
         for rel in _COLD_DIRS:
-            sub = base / rel
-            if sub.is_dir():
-                cold.extend(p for p in sub.rglob("*") if p.is_file())
+            cold.extend(_iter_confined_files(base / rel, run_root))
         for rel in _COLD_FILES:
             p = base / rel
-            if p.is_file():
+            if (
+                not p.is_symlink()
+                and p.is_file()
+                and _is_within_root(p, run_root)
+            ):
                 cold.append(p)
-        quast = base / "assembly" / "quast"
-        if quast.is_dir():
-            cold.extend(
-                p for p in quast.rglob("*") if p.is_file() and p.name not in _QUAST_KEEP
+        cold.extend(
+            _iter_confined_files(
+                base / "assembly" / "quast", run_root, exclude_names=_QUAST_KEEP
             )
+        )
         for path in cold:
             freed = _gzip_file(path)
             if freed:
@@ -117,19 +183,18 @@ def repair_flat_aliases(home: Path | str) -> dict:
     场景（实测）：被取消的批次在 prelim 阶段成功时抢占了扁平别名，随后
     中断——别名从此指向无报告的残缺 run，控制台"完整报告"按钮消失、
     报告 iframe 404。规则：别名指向的 run 缺 `<sample>_report.html` 时，
-    按 mtime 找**最新含最终报告** 的 run 重指；没有完整 run 时保持
-    原状（至少 prelim 可见）。
+    按报告文件 mtime 找**最新含最终报告** 的 run 重指；没有完整 run 时保持
+    原状（至少 prelim 可见）。跳过隐藏/隔离目录（如 `.purging-*`）及符号链接。
     """
     home = Path(home)
     runs_root = results_root(home) / RUNS_DIRNAME
     if not runs_root.is_dir():
         return {"repaired": 0}
-    # 每个 run 目录的修改时间（最终 summary 写入时间）作排序键
-    run_dirs = sorted(
-        (p for p in runs_root.iterdir() if p.is_dir()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    run_dirs = [
+        p
+        for p in runs_root.iterdir()
+        if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+    ]
     repaired = 0
     for link in results_root(home).iterdir():
         if link.name in COHORT_DIRS or not link.is_symlink():
@@ -138,12 +203,22 @@ def repair_flat_aliases(home: Path | str) -> dict:
         target = link.resolve()
         if (target / "report" / f"{sample}_report.html").is_file():
             continue  # 指向的 run 已有完整报告——无需修复
+        best: tuple[float, Path] | None = None
         for run in run_dirs:
             candidate = run / sample
-            if (candidate / "report" / f"{sample}_report.html").is_file():
-                _link(link, candidate)
-                repaired += 1
-                break
+            if candidate.is_symlink() or not candidate.is_dir():
+                continue
+            report = candidate / "report" / f"{sample}_report.html"
+            if report.is_file() and not report.is_symlink():
+                try:
+                    mtime = report.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or mtime > best[0]:
+                    best = (mtime, candidate)
+        if best is not None:
+            _link(link, best[1])
+            repaired += 1
     return {"repaired": repaired}
 
 
@@ -155,23 +230,29 @@ def expand_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = No
     （如 Flye/Unicycler 导出的 .fasta.gz），误解压会破坏产物。
     """
     run_dir = Path(run_dir)
-    names = list(samples) if samples else [p.name for p in run_dir.iterdir() if p.is_dir()]
+    run_root = run_dir.resolve()
+    if samples is not None:
+        names = [_validate_segment(s, "sample") for s in samples]
+    else:
+        names = [
+            p.name
+            for p in run_dir.iterdir()
+            if p.is_dir() and not p.is_symlink()
+        ]
     count = 0
     for sample in names:
         base = run_dir / sample
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir() or not _is_within_root(base, run_root):
             continue
         cold: list[Path] = []
         for rel in _COLD_DIRS:
-            sub = base / rel
-            if sub.is_dir():
-                cold.extend(sub.rglob("*.gz"))
+            cold.extend(_iter_confined_files(base / rel, run_root, suffix=".gz"))
         ann = base / "annotation" / "annotation.json.gz"
-        if ann.is_file():
+        if not ann.is_symlink() and ann.is_file() and _is_within_root(ann, run_root):
             cold.append(ann)
-        quast = base / "assembly" / "quast"
-        if quast.is_dir():
-            cold.extend(quast.rglob("*.gz"))
+        cold.extend(
+            _iter_confined_files(base / "assembly" / "quast", run_root, suffix=".gz")
+        )
         for p in cold:
             count += _gunzip_file(p)
     return count
@@ -182,7 +263,7 @@ def results_root(home: Path | str) -> Path:
 
 
 def run_results_dir(home: Path | str, task_id: str) -> Path:
-    return results_root(home) / RUNS_DIRNAME / task_id
+    return results_root(home) / RUNS_DIRNAME / _validate_segment(task_id, "task_id")
 
 
 def _relative_target(link: Path, target: Path) -> str:

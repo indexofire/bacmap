@@ -423,15 +423,34 @@ const trendOption = computed(() => ({
   ],
 }))
 
+let unmounted = false
+let renderSeq = 0
+
 async function renderCharts() {
+  const seq = ++renderSeq
   await nextTick()
+  if (unmounted || seq !== renderSeq) return
   if (statusEl.value) {
     if (statusChart) statusChart.setOption(statusOption.value)
-    else statusChart = await mountChart(statusEl.value, statusOption.value)
+    else {
+      const mounted = await mountChart(statusEl.value, statusOption.value)
+      if (unmounted || seq !== renderSeq) {
+        if (mounted !== statusChart) mounted.dispose()
+        return
+      }
+      statusChart = mounted
+    }
   }
   if (trendEl.value) {
     if (trendChart) trendChart.setOption(trendOption.value)
-    else trendChart = await mountChart(trendEl.value, trendOption.value)
+    else {
+      const mounted = await mountChart(trendEl.value, trendOption.value)
+      if (unmounted || seq !== renderSeq) {
+        if (mounted !== trendChart) mounted.dispose()
+        return
+      }
+      trendChart = mounted
+    }
   } else if (trendChart) {
     trendChart.dispose()
     trendChart = undefined
@@ -499,9 +518,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  renderSeq += 1
   window.removeEventListener('resize', resize)
   statusChart?.dispose()
+  statusChart = undefined
   trendChart?.dispose()
+  trendChart = undefined
 })
 
 watch([statusItems, trend, colors], () => {

@@ -370,7 +370,8 @@ def reflect(
         (ClaimType.PLASMID, facts.plasmids),
     ):
         for gene in genes:
-            occurrences = list(re.finditer(re.escape(gene), text, re.IGNORECASE))
+            pattern = rf"(?<![A-Za-z0-9_]){re.escape(gene)}(?![A-Za-z0-9_])"
+            occurrences = list(re.finditer(pattern, text, re.IGNORECASE))
             if not occurrences:
                 continue
             negated = all(_is_negated(text, m.start()) for m in occurrences)

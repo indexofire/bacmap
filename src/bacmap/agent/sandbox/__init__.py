@@ -318,6 +318,16 @@ def _local_sif_path(image: str) -> Path | None:
     return path if path.is_file() else None
 
 
+def _local_env_build_parts(image: str) -> tuple[str, str] | None:
+    """Split a locally built digest-pinned ``bacmap-env:<tag>@sha256:<hex64>`` ref."""
+    ref = _normalize_image(image)
+    if ref.startswith("bacmap-env:") and "@sha256:" in ref:
+        tag_ref, digest = ref.split("@", 1)
+        if _ENV_BUILD_IMAGE_RE.fullmatch(tag_ref) and _SHA256_DIGEST_RE.fullmatch(digest):
+            return tag_ref, digest
+    return None
+
+
 def _podman_container_name(spec: SandboxSpec) -> str:
     seed = f"{Path(spec.workspace).resolve()}:{spec.runtime_id}".encode()
     digest = hashlib.sha256(seed).hexdigest()[:12]
@@ -360,7 +370,9 @@ class PodmanRunner(ContainerRunner):
         for host, guest in spec.readonly_mounts.items():
             host_p = Path(host).resolve()
             cmd += ["-v", f"{host_p}:{guest}:ro,Z"]
-        cmd += [_normalize_image(image), *spec.command]
+        env_parts = _local_env_build_parts(image)
+        run_ref = env_parts[1] if env_parts is not None else _normalize_image(image)
+        cmd += [run_ref, *spec.command]
         return cmd
 
     def cleanup_command(self, spec: SandboxSpec) -> list[str] | None:
@@ -523,7 +535,8 @@ def _verify_local_image(runner: ContainerRunner, spec: SandboxSpec) -> None:
             f"disabled (got {image!r})"
         )
     if runner.backend_name == "podman":
-        ref = _normalize_image(image)
+        env_parts = _local_env_build_parts(image)
+        ref = env_parts[0] if env_parts is not None else _normalize_image(image)
         try:
             proc = subprocess.run(
                 ["podman", "image", "exists", ref],
@@ -542,6 +555,7 @@ def _verify_local_image(runner: ContainerRunner, spec: SandboxSpec) -> None:
             )
         if "@sha256:" in image:
             digest = image.rsplit("@", 1)[1]
+            bare_hex = digest[len("sha256:") :]
             try:
                 inspect = subprocess.run(
                     [
@@ -561,7 +575,10 @@ def _verify_local_image(runner: ContainerRunner, spec: SandboxSpec) -> None:
                 raise SandboxUnavailableError(
                     f"cannot inspect local podman image {ref!r}: {exc}"
                 ) from exc
-            if inspect.returncode != 0 or digest not in (inspect.stdout or ""):
+            out = (inspect.stdout or "").lower()
+            if inspect.returncode != 0 or (
+                digest.lower() not in out and bare_hex.lower() not in out
+            ):
                 raise ValueError(
                     f"local sandbox image {ref!r} does not match pinned digest {digest}"
                 )
@@ -586,8 +603,17 @@ class SandboxExecutor:
         self._runners = runners
         self.timeout = timeout
 
-    def _pick_runner(self) -> tuple[ContainerRunner, None] | tuple[None, str]:
-        for runner in self._runners:
+    def _pick_runner(
+        self, image: str | None = None
+    ) -> tuple[ContainerRunner, None] | tuple[None, str]:
+        candidates = self._runners
+        if image is not None and not _is_local_image_path(image):
+            # OCI / bacmap-env refs cannot run on Apptainer (which requires local
+            # SIF files); prefer Podman when both backends are installed.
+            podman_runners = [r for r in self._runners if r.backend_name == "podman"]
+            other_runners = [r for r in self._runners if r.backend_name != "podman"]
+            candidates = [*podman_runners, *other_runners]
+        for runner in candidates:
             binary = runner.backend_name
             if _which(binary):
                 return runner, None
@@ -627,7 +653,7 @@ class SandboxExecutor:
     def run(self, spec: SandboxSpec) -> SandboxResult:
         """在工作区内以 container 内路径执行 command（cwd=/workspace）。"""
         spec.validate()
-        runner, reason = self._pick_runner()
+        runner, reason = self._pick_runner(spec.image)
         if runner is None:
             if self._allow_unsandboxed:
                 logger.warning(

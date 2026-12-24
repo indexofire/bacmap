@@ -638,6 +638,18 @@ function updateNodeParam(key: string, value: unknown) {
   void runValidate()
 }
 
+function updateNumberParam(key: string, raw: string, fallback: unknown) {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    if (fallback !== undefined && fallback !== null) {
+      updateNodeParam(key, Number(fallback))
+    }
+    return
+  }
+  const num = Number(trimmed)
+  if (Number.isFinite(num)) updateNodeParam(key, num)
+}
+
 function updateListParam(key: string, raw: string) {
   const arr = raw
     .split(',')
@@ -1013,7 +1025,7 @@ onBeforeUnmount(() => {
                   :min="field.min_value ?? undefined"
                   :max="field.max_value ?? undefined"
                   :value="Number(selectedNode.params[field.name] ?? field.default ?? 0)"
-                  @change="updateNodeParam(field.name, Number(($event.target as HTMLInputElement).value))"
+                  @change="updateNumberParam(field.name, ($event.target as HTMLInputElement).value, field.default)"
                 />
                 <input
                   v-else-if="field.kind === 'string_list'"

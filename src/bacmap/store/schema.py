@@ -437,7 +437,9 @@ def read_schema_snapshot(db_path: Path | str) -> dict[str, list[str]]:
     if not path.is_file():
         return snapshot
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        con = sqlite3.connect(sqlite_ro_uri(path), uri=True, timeout=2)
     except sqlite3.Error:
         return snapshot
     try:

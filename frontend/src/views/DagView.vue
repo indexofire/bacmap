@@ -29,6 +29,7 @@ const preview = ref<{ row: DagArtifactRow; type: string; value: unknown } | null
 
 let timer: number | undefined
 let followUpTimer: number | undefined
+let unmounted = false
 
 const run = computed(() => view.value?.run ?? null)
 const nodes = computed(() => view.value?.nodes ?? [])
@@ -79,24 +80,33 @@ function transportError(exc: unknown): string {
 }
 
 async function load(silent = false) {
+  if (unmounted) return
   if (!silent) loading.value = true
   try {
-    view.value = await api.researchDag(id)
+    const next = await api.researchDag(id)
+    if (unmounted) return
+    view.value = next
     error.value = ''
   } catch (exc) {
+    if (unmounted) return
     error.value = transportError(exc)
   } finally {
-    loading.value = false
-    schedule()
+    if (!unmounted) {
+      loading.value = false
+      schedule()
+    }
   }
 }
 
 function schedule() {
   if (timer) window.clearTimeout(timer)
   timer = undefined
+  if (unmounted) return
   const state = run.value?.state ?? ''
   if (state === 'running' || state === 'pending') {
-    timer = window.setTimeout(() => load(true), 3000)
+    timer = window.setTimeout(() => {
+      if (!unmounted) void load(true)
+    }, 3000)
   }
 }
 
@@ -134,12 +144,13 @@ async function act(action: 'resume' | 'cancel' | 'approve' | 'reject') {
       toast.ok(action === 'approve' ? '已批准代码' : '已拒绝')
     }
     await load()
+    if (unmounted) return
     if (action === 'resume' || action === 'approve') {
       // 工作流重启有一小段延迟：补一次静默刷新，避免页面停在旧状态
       if (followUpTimer) window.clearTimeout(followUpTimer)
       followUpTimer = window.setTimeout(() => {
         followUpTimer = undefined
-        void load(true)
+        if (!unmounted) void load(true)
       }, 1500)
     }
   } catch (exc) {
@@ -215,6 +226,7 @@ publishPageContext(() => {
 })
 
 onMounted(() => {
+  unmounted = false
   breadcrumbs.set([
     { label: '研究', to: '/research' },
     { label: '研究 DAG' },
@@ -223,6 +235,7 @@ onMounted(() => {
   void load()
 })
 onBeforeUnmount(() => {
+  unmounted = true
   if (timer) window.clearTimeout(timer)
   if (followUpTimer) window.clearTimeout(followUpTimer)
   timer = undefined

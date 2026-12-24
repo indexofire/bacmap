@@ -81,7 +81,7 @@ class SpecimenMetadataService:
                 " data_json=excluded.data_json, updated_at=excluded.updated_at",
                 (
                     specimen_id,
-                    json.dumps(merged, ensure_ascii=False),
+                    json.dumps(merged, ensure_ascii=False, allow_nan=False),
                     now,
                     now,
                 ),

@@ -239,6 +239,16 @@ def _exact_allele_text(value: Any) -> str | None:
     return value.strip()
 
 
+def _has_multiple_hits(call: dict[str, Any]) -> bool:
+    if bool(call.get("multiple_hits")):
+        return True
+    allele_ids = call.get("allele_ids")
+    return (
+        isinstance(allele_ids, list)
+        and len({str(a) for a in allele_ids if a not in (None, "")}) > 1
+    )
+
+
 def _mlst_from_native(payload: dict[str, Any]) -> dict[str, Any]:
     """gmlst ``typing mlst --format json`` → 归一结构。
 
@@ -260,6 +270,11 @@ def _mlst_from_native(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(call, dict):
             alleles[key] = None
             call_types[key] = ""
+            missing_loci.append(key)
+            continue
+        if _has_multiple_hits(call):
+            call_types[key] = "ambiguous"
+            alleles[key] = None
             missing_loci.append(key)
             continue
         call_type = str(call.get("call_type") or "").strip().lower()
@@ -675,8 +690,7 @@ def _cgmlst_call_from_json(call: dict[str, Any]) -> tuple[int | None, str]:
     """
     allele_id = call.get("allele_id")
     call_type = str(call.get("call_type") or "").strip().lower()
-    allele_ids = call.get("allele_ids")
-    if isinstance(allele_ids, list) and len(set(str(a) for a in allele_ids)) > 1:
+    if _has_multiple_hits(call):
         return None, "ambiguous"
     if call_type == "exact" and allele_id not in (None, ""):
         try:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ def _open_ro(root: Path) -> sqlite3.Connection | None:
     if not db.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
     except sqlite3.Error:
         return None
     conn.row_factory = sqlite3.Row
@@ -150,10 +151,6 @@ def _library_version(root: Path, target_id: str) -> str:
                 isolate_row = _fetch_dict(
                     conn, "isolates", "isolate_id", links["isolate_id"]
                 )
-            if links["specimen_id"]:
-                specimen_row = _fetch_dict(
-                    conn, "specimens", "specimen_id", links["specimen_id"]
-                )
             db_specimen = (
                 str(isolate_row.get("specimen_id") or "") if isolate_row else ""
             )
@@ -165,6 +162,11 @@ def _library_version(root: Path, target_id: str) -> str:
                 raise IdentityConflictError(
                     f"conflicting specimen link for library {target_id!r}: "
                     f"samples.tsv={links['specimen_id']!r}, isolates={db_specimen!r}"
+                )
+            effective_specimen = links["specimen_id"] or db_specimen
+            if effective_specimen:
+                specimen_row = _fetch_dict(
+                    conn, "specimens", "specimen_id", effective_specimen
                 )
         finally:
             conn.close()
@@ -288,3 +290,40 @@ def target_version(home: Path | str, target_type: str, target_id: str) -> str:
         return ABSENT
     finally:
         conn.close()
+
+
+def assign_member_targets(
+    home: Path | str,
+    isolates: Sequence[str],
+    datasets: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Return deterministic CAS descriptors for SpecimenAssign isolates & libraries."""
+    members: list[dict[str, Any]] = []
+    for target_type, ids in (("isolate", isolates), ("library", datasets)):
+        for tid in sorted({str(item).strip() for item in ids if str(item).strip()}):
+            exists = target_exists(home, target_type, tid)
+            members.append(
+                {
+                    "target_type": target_type,
+                    "target_id": tid,
+                    "exists": exists,
+                    "owner": target_owner(home, target_type, tid) if exists else "",
+                    "version": target_version(home, target_type, tid) if exists else ABSENT,
+                }
+            )
+    return members
+
+
+def assign_target_version(
+    home: Path | str,
+    specimen_id: str,
+    isolates: Sequence[str],
+    datasets: Sequence[str],
+) -> str:
+    """Composite version covering both the target specimen and every assigned member."""
+    return _hash(
+        {
+            "specimen": target_version(home, "specimen", specimen_id),
+            "members": assign_member_targets(home, isolates, datasets),
+        }
+    )

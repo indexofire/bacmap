@@ -108,7 +108,9 @@ def _run_mcp(args: argparse.Namespace) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
-    """PID 是否仍存活（signal 0 探测；僵尸/无权限/不存在都视为已死）。"""
+    """PID 是否仍存活（signal 0 探测；非正 PID/僵尸/不存在都视为已死）。"""
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -129,15 +131,75 @@ _WEB_DAEMON_STATE = "web.daemon.json"
 
 
 def _read_pidfile(pid_path: Path) -> int | None:
-    """读 PID 文件；缺失或内容非法返回 None。"""
+    """读 PID 文件；缺失、非整数或非正 PID 返回 None。"""
     try:
-        return int(pid_path.read_text().strip())
+        pid = int(pid_path.read_text().strip())
     except (OSError, ValueError):
         return None
+    return pid if pid > 0 else None
 
 
 def _web_daemon_home(args: argparse.Namespace) -> Path:
     return Path(args.home or BACMAP_HOME)
+
+
+_DAEMON_CLI_MODULES = frozenset(
+    {"bacmap", "bacmap.interfaces.cli", "bacmap.interfaces.cli.main"}
+)
+_DAEMON_VALUE_FLAGS = frozenset(
+    {"--home", "--host", "--port", "--token-env", "--timeout", "--lang"}
+)
+
+
+def _extract_bacmap_cli_args(parts: list[str]) -> list[str] | None:
+    """从 /proc/<pid>/cmdline 提取真正的 bacmap CLI 参数，忽略外层包装进程。"""
+    if not parts:
+        return None
+    prog0 = Path(parts[0]).name
+    if prog0 == "bacmap":
+        return parts[1:]
+    if len(parts) >= 2 and parts[1].endswith("/bacmap"):
+        return parts[2:]
+    if prog0.startswith(("python", "pypy")):
+        idx = 1
+        while idx < len(parts):
+            arg = parts[idx]
+            if arg == "-m":
+                if idx + 1 < len(parts) and parts[idx + 1] in _DAEMON_CLI_MODULES:
+                    return parts[idx + 2 :]
+                return None
+            if arg in {"-W", "-X"}:
+                idx += 2
+                continue
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            break
+    return None
+
+
+def _is_web_daemon_cli_args(cli_args: list[str]) -> bool:
+    """仅识别位置子命令为 ``start web`` 或 ``restart`` 的守护进程。"""
+    positionals: list[str] = []
+    idx = 0
+    while idx < len(cli_args) and len(positionals) < 2:
+        arg = cli_args[idx]
+        if arg == "--":
+            positionals.extend(cli_args[idx + 1 : idx + 3 - len(positionals)])
+            break
+        if arg in _DAEMON_VALUE_FLAGS:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        positionals.append(arg)
+        idx += 1
+    if not positionals:
+        return False
+    if positionals[0] == "restart":
+        return True
+    return len(positionals) >= 2 and positionals[0] == "start" and positionals[1] == "web"
 
 
 def _web_daemon_pids(home: Path) -> list[int]:
@@ -163,15 +225,10 @@ def _web_daemon_pids(home: Path) -> list[int]:
         except OSError:
             continue
         parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
-        # 只认真正的控制台脚本进程（shebang 展开后 argv[1] 形如 .../bin/bacmap），
-        # 排除 `pixi run bacmap ...` 之类的父进程（其 argv 里也有同样词元）。
-        if len(parts) < 2 or not parts[1].endswith("/bacmap"):
+        cli_args = _extract_bacmap_cli_args(parts)
+        if cli_args is None or not _is_web_daemon_cli_args(cli_args):
             continue
-        # `start web` 直启，或 `restart`（总是针对 web）派生的守护进程。
-        is_web_daemon = ("start" in parts and "web" in parts) or "restart" in parts
-        if not is_web_daemon:
-            continue
-        daemon_home = _daemon_home(entry, parts)
+        daemon_home = _daemon_home(entry, cli_args)
         if daemon_home is not None and daemon_home == Path(home_str).expanduser().resolve():
             found.append(pid)
     return found
@@ -183,19 +240,36 @@ def _daemon_home(entry: Path, parts: list[str]) -> Path | None:
     不能拿调用方进程的 ``BACMAP_HOME`` 兜底：在另一个 home 下执行
     ``bacmap stop/start`` 会因此误认并停掉默认 home 的服务（实测事故）。
     """
-    if "--home" in parts:
-        index = parts.index("--home")
-        if index + 1 < len(parts):
-            return Path(parts[index + 1]).expanduser().resolve()
-        return None
+    cli_home: str | None = None
+    idx = 0
+    while idx < len(parts):
+        arg = parts[idx]
+        if arg == "--home":
+            if idx + 1 >= len(parts) or not parts[idx + 1].strip():
+                return None
+            cli_home = parts[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--home="):
+            value = arg.split("=", 1)[1]
+            if not value.strip():
+                return None
+            cli_home = value
+            idx += 1
+            continue
+        idx += 1
+    if cli_home is not None:
+        return Path(cli_home).expanduser().resolve()
     try:
         raw = (entry / "environ").read_bytes()
     except OSError:
         return None
     for item in raw.split(b"\0"):
         if item.startswith(b"BACMAP_HOME="):
-            value = item.split(b"=", 1)[1].decode("utf-8", "replace")
-            return Path(value).expanduser().resolve()
+            value = item.split(b"=", 1)[1].decode("utf-8", "replace").strip()
+            if value:
+                return Path(value).expanduser().resolve()
+            break
     return (Path.home() / ".local" / "share" / "bacmap").resolve()
 
 
@@ -219,8 +293,14 @@ def _terminate_pid(pid: int, timeout: float) -> bool:
     """SIGTERM → 超时 SIGKILL；返回进程是否确认退出。"""
     import time
 
-    with contextlib.suppress(ProcessLookupError):
+    if pid <= 0:
+        return False
+    try:
         os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
@@ -234,8 +314,12 @@ def _terminate_pid(pid: int, timeout: float) -> bool:
             f"进程 {pid} 在 {timeout:g}s 内未退出，发送 SIGKILL",
         )
     )
-    with contextlib.suppress(ProcessLookupError):
+    try:
         os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
     for _ in range(20):
         if not _pid_alive(pid):
             return True
@@ -267,9 +351,9 @@ def _stop_web_daemon(home: Path, *, timeout: float = 10.0) -> int:
         if not _terminate_pid(target, timeout):
             ok = False
             safe_print(T(f"failed to stop process {target}", f"无法停止进程 {target}"))
-    with contextlib.suppress(OSError):
-        pid_path.unlink(missing_ok=True)
     if ok:
+        with contextlib.suppress(OSError):
+            pid_path.unlink(missing_ok=True)
         for target in targets:
             safe_print(
                 T(
@@ -311,9 +395,22 @@ def _run_restart(args: argparse.Namespace) -> None:
     home = _web_daemon_home(args)
     state = _load_daemon_state(home)
     host = args.host or str(state.get("host") or "127.0.0.1")
-    port = args.port or int(state.get("port") or 8800)
+    port = args.port
+    if not port:
+        raw_port = state.get("port")
+        try:
+            parsed_port = (
+                int(raw_port)
+                if raw_port is not None and not isinstance(raw_port, bool)
+                else 0
+            )
+        except (TypeError, ValueError):
+            parsed_port = 0
+        port = parsed_port if 1 <= parsed_port <= 65535 else 8800
     token_env = args.token_env or str(state.get("token_env") or "BACMAP_WEB_TOKEN")
-    _stop_web_daemon(home, timeout=args.timeout)
+    rc = _stop_web_daemon(home, timeout=args.timeout)
+    if rc != 0:
+        raise SystemExit(rc)
     _run_web(
         argparse.Namespace(
             daemon=True,
@@ -381,11 +478,13 @@ def _daemonize(log_path: Path, pid_path: Path) -> int:
         os.close(devnull)
     if log_fd > 2:
         os.close(log_fd)
-    pid_path.write_text(f"{os.getpid()}\n")
+    my_pid = os.getpid()
+    pid_path.write_text(f"{my_pid}\n")
 
     def _remove_pidfile() -> None:
         with contextlib.suppress(OSError):
-            pid_path.unlink(missing_ok=True)
+            if _read_pidfile(pid_path) == my_pid:
+                pid_path.unlink(missing_ok=True)
 
     atexit.register(_remove_pidfile)
     return write_fd
@@ -422,9 +521,13 @@ def _run_web(args: argparse.Namespace) -> None:
 
     home = Path(args.home or BACMAP_HOME)
     _load_web_env(home)
+    token = os.environ.get(args.token_env, "")
+    _warn_if_exposed(args.host)
+    require_auth_when_exposed(args.host, token or None)
 
+    is_daemon = bool(getattr(args, "daemon", False))
     ready_fd: int | None = None
-    if getattr(args, "daemon", False):
+    if is_daemon:
         pid_path = home / "web.pid"
         log_path = home / "web.log"
         old_pid = _read_pidfile(pid_path) if pid_path.exists() else None
@@ -458,24 +561,25 @@ def _run_web(args: argparse.Namespace) -> None:
             f"  ·  pidfile: {pid_path}  ·  log: {log_path}"
         )
         ready_fd = _daemonize(log_path, pid_path)
-        # 记录启动参数供 `bacmap restart` 复用（守护子进程内执行）。
-        _save_daemon_state(home, args)
 
-    token = os.environ.get(args.token_env, "")
-    _warn_if_exposed(args.host)
-    require_auth_when_exposed(args.host, token or None)
     try:
         engine = _engine(args.home)
+        app = create_app(engine, auth_token=token or None, host=args.host)
+        if is_daemon:
+            # 仅在鉴权、引擎与 app 初始化全部通过后再持久化守护状态，
+            # 避免失败启动覆盖上次可用的 web.daemon.json。
+            _save_daemon_state(home, args)
+        if ready_fd is not None:
+            # 初始化成功 → 握手；父进程据此判定启动成功并返回 0。
+            with contextlib.suppress(OSError):
+                os.write(ready_fd, b"1")
+                os.close(ready_fd)
+            ready_fd = None
     except BaseException:
         with contextlib.suppress(OSError):
             if ready_fd is not None:
                 os.close(ready_fd)
         raise
-    if ready_fd is not None:
-        # 初始化成功 → 握手；父进程据此判定启动成功并返回 0。
-        with contextlib.suppress(OSError):
-            os.write(ready_fd, b"1")
-            os.close(ready_fd)
     mode = (os.environ.get("BACMAP_WEB_AUTH") or "bearer").strip().lower()
     if mode == "accounts":
         hint = T(
@@ -510,7 +614,6 @@ def _run_web(args: argparse.Namespace) -> None:
     if debug_mode():
         safe_print(debug_warning("bacmap start web"), file=sys.stderr)
     safe_print(f"bacmap start web → http://{args.host}:{args.port}/  ·  {hint}")
-    app = create_app(engine, auth_token=token or None, host=args.host)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

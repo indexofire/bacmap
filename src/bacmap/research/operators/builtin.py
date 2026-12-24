@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from bacmap.research.operators.spec import (
 
 MAX_SCRIPT_RESULT_BYTES = 1024 * 1024
 _ENV_BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:@sha256:[0-9a-f]{64})?$")
-_ENV_TAG_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ENV_TAG_SUFFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _APT_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._:-]*(?:=[A-Za-z0-9+._:~-]+)?$")
 _PIP_REQUIREMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-\[\],<>=!~]*$")
 
@@ -587,12 +588,15 @@ def render_env_dockerfile(params: dict[str, Any], *, proxy: str = "", pypi: str 
     if apt:
         lines.append(
             "RUN apt-get update && apt-get install -y --no-install-recommends "
-            + " ".join(apt)
+            + " ".join(shlex.quote(pkg) for pkg in apt)
             + " && rm -rf /var/lib/apt/lists/*"
         )
     pip = parsed.pip
     if pip:
-        lines.append("RUN pip install --no-cache-dir " + " ".join(pip))
+        lines.append(
+            "RUN pip install --no-cache-dir "
+            + " ".join(shlex.quote(req) for req in pip)
+        )
     if parsed.script:
         lines.append("COPY setup.sh /tmp/setup.sh")
         lines.append("RUN bash /tmp/setup.sh")
@@ -691,12 +695,18 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
             "build_failed",
             f"podman build exited {result.returncode}: {detail or 'no image id'}",
         )
-    digest_ref = image_id if image_id.startswith("sha256:") else f"sha256:{image_id}"
+    digest_ref = (
+        image_id if image_id.startswith("sha256:") else f"sha256:{image_id}"
+    ).lower()
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,64}", digest_ref):
+        raise OperatorError(
+            "build_failed", f"invalid image digest from builder: {image_id!r}"
+        )
     return {
         "env": {
             "image": f"{tag}@{digest_ref}",
             "tag": tag,
-            "digest": image_id,
+            "digest": digest_ref,
             "dockerfile": dockerfile,
             "mirrors": mirrors,
             "built_by": f"dag:{ctx.task_id}",

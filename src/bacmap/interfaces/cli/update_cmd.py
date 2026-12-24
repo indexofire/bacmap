@@ -103,18 +103,19 @@ def _git_out(repo: Path, *args: str) -> str:
     return _git(repo, *args, check=False).stdout.strip()
 
 
-def fetch_tags(repo: Path) -> bool:
+def fetch_tags(repo: Path, *, quiet: bool = False) -> bool:
     """从 origin 同步发布 tag（带 ``--force``，避免远端重打/移动 tag 时本地静默卡旧）。"""
     result = _git(repo, "fetch", "--tags", "--force", "--quiet", "origin", check=False)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
         msg = detail[-1] if detail else f"exit {result.returncode}"
-        safe_print(
-            T(
-                f"warning: could not fetch tags from origin ({msg}); using local tags",
-                f"警告：无法从 origin 同步 tag（{msg}），暂用本地 tag",
+        if not quiet:
+            safe_print(
+                T(
+                    f"warning: could not fetch tags from origin ({msg}); using local tags",
+                    f"警告：无法从 origin 同步 tag（{msg}），暂用本地 tag",
+                )
             )
-        )
         return False
     return True
 
@@ -520,9 +521,11 @@ def restart_daemon(home: Path) -> bool:
 
 
 # ── 计划 ───────────────────────────────────────────────────────────────────
-def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any]:
+def plan_update(
+    repo: Path, home: Path, *, requested: str = "", quiet: bool = False
+) -> dict[str, Any]:
     """算出「当前 → 目标」的差异（只读）。不改变工作区。"""
-    fetch_tags(repo)
+    fetch_tags(repo, quiet=quiet)
     tags = list_tags(repo)
     current_tag = head_tag(repo)
     current_commit = head_commit(repo)
@@ -549,7 +552,11 @@ def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any
     if not target:
         plan["action"] = "no_tags"
         return plan
-    if commit_of(repo, target) == commit_of(repo, "HEAD"):
+    target_commit = commit_of(repo, target)
+    if not target_commit:
+        plan["action"] = "unknown_tag"
+        return plan
+    if target_commit == commit_of(repo, "HEAD"):
         return plan  # 已在目标发布上
 
     target_ancestor = is_ancestor(repo, target, "HEAD")
@@ -727,24 +734,27 @@ def _pixi_install_cmd(pixi: str, repo: Path, env: str) -> list[str]:
 
 
 def _update_deps(
-    repo: Path, plan: dict[str, Any], args: argparse.Namespace
+    repo: Path, plan: dict[str, Any], args: argparse.Namespace, *, quiet: bool = False
 ) -> tuple[bool, list[str]]:
     if args.skip_deps:
-        safe_print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
+        if not quiet:
+            safe_print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
         return False, []
     envs = installed_environments(repo)
     post_drift = env_tool_drift(repo, envs)
     force_sync = bool(getattr(args, "sync_deps", False))
     if not (plan["deps_changed"] or post_drift or force_sync):
-        safe_print(T("dependencies unchanged", "依赖未变化"))
+        if not quiet:
+            safe_print(T("dependencies unchanged", "依赖未变化"))
         return False, []
     if args.dry_run:
-        safe_print(
-            T(
-                f"would run pixi install for: {', '.join(envs)}",
-                f"将对以下环境执行 pixi install：{', '.join(envs)}",
+        if not quiet:
+            safe_print(
+                T(
+                    f"would run pixi install for: {', '.join(envs)}",
+                    f"将对以下环境执行 pixi install：{', '.join(envs)}",
+                )
             )
-        )
         return False, []
     pixi = find_pixi()
     if pixi is None:
@@ -758,12 +768,13 @@ def _update_deps(
         )
     synced: list[str] = []
     for env in envs:
-        safe_print(
-            T(
-                f"syncing pixi environment '{env}' (pixi install)…",
-                f"正在同步 pixi 环境「{env}」（pixi install）…",
+        if not quiet:
+            safe_print(
+                T(
+                    f"syncing pixi environment '{env}' (pixi install)…",
+                    f"正在同步 pixi 环境「{env}」（pixi install）…",
+                )
             )
-        )
         result = subprocess.run(_pixi_install_cmd(pixi, repo, env))
         if result.returncode != 0:
             raise SystemExit(
@@ -774,11 +785,11 @@ def _update_deps(
             )
         synced.append(env)
     versions = installed_bio_tool_versions(repo)
-    if versions:
+    if versions and not quiet:
         summary = ", ".join(f"{k} {v}" for k, v in versions.items())
         safe_print(T(f"synced tools: {summary}", f"已同步生信工具：{summary}"))
     remaining = env_tool_drift(repo, envs)
-    if remaining:
+    if remaining and not quiet:
         details = "; ".join(
             f"[{d['env']}] {d['package']}={d['installed']} (expected {d['expected']})"
             for d in remaining
@@ -792,19 +803,63 @@ def _update_deps(
     return True, synced
 
 
+def _run_migrations_subprocess(home: Path, repo: Path | None) -> list[dict[str, Any]]:
+    """在全新子进程中按新检出代码重新加载迁移清单并执行迁移。"""
+    env = dict(os.environ)
+    if repo is not None and (repo / "src").is_dir():
+        prev = env.get("PYTHONPATH", "")
+        src_dir = str((repo / "src").resolve())
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev}" if prev else src_dir
+    cmd = [
+        sys.executable,
+        "-m",
+        "bacmap.interfaces.cli.update_cmd",
+        "--apply-migrations-json",
+        str(home),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SystemExit(
+            T(
+                f"database migration failed after checkout:\n{detail}",
+                f"切换版本后数据库迁移失败：\n{detail}",
+            )
+        )
+    loaded = json.loads((proc.stdout or "[]").strip() or "[]")
+    return loaded if isinstance(loaded, list) else []
+
+
 def _update_databases(
-    home: Path, rows: list[dict[str, Any]], args: argparse.Namespace
+    home: Path,
+    rows: list[dict[str, Any]],
+    args: argparse.Namespace,
+    *,
+    code_updated: bool = False,
+    repo: Path | None = None,
+    quiet: bool = False,
 ) -> list[dict[str, Any]]:
     pending_total = sum(int(row["pending"]) for row in rows)
-    if pending_total == 0:
-        safe_print(T("database schema up to date", "数据库 schema 已是最新"))
+    if not code_updated and pending_total == 0:
+        if not quiet:
+            safe_print(T("database schema up to date", "数据库 schema 已是最新"))
         return []
     if args.dry_run:
-        safe_print(T(f"would apply {pending_total} migration(s)", f"将执行 {pending_total} 条迁移"))
+        if not quiet:
+            safe_print(
+                T(f"would apply {pending_total} migration(s)", f"将执行 {pending_total} 条迁移")
+            )
         return []
-    applied = apply_migrations(home)
-    for row in applied:
-        if row["changed"]:
+    applied = (
+        _run_migrations_subprocess(home, repo)
+        if code_updated
+        else apply_migrations(home)
+    )
+    if not quiet:
+        changed_rows = [r for r in applied if r.get("changed")]
+        if not changed_rows:
+            safe_print(T("database schema up to date", "数据库 schema 已是最新"))
+        for row in changed_rows:
             safe_print(
                 T(
                     f"  {row['db']}: v{row['from']} → v{row['to']}",
@@ -814,40 +869,49 @@ def _update_databases(
     return applied
 
 
-def _maybe_restart(home: Path, args: argparse.Namespace) -> bool:
+def _maybe_restart(home: Path, args: argparse.Namespace, *, quiet: bool = False) -> bool:
     if args.no_restart:
-        safe_print(
-            T(
-                "web daemon not restarted (--no-restart)",
-                "未重启 Web 守护进程（--no-restart）",
+        if not quiet:
+            safe_print(
+                T(
+                    "web daemon not restarted (--no-restart)",
+                    "未重启 Web 守护进程（--no-restart）",
+                )
             )
-        )
         return False
     if not web_daemon_running(home):
-        safe_print(T("web daemon not running; nothing to restart", "Web 守护进程未运行，无需重启"))
+        if not quiet:
+            safe_print(
+                T("web daemon not running; nothing to restart", "Web 守护进程未运行，无需重启")
+            )
         return False
     if args.dry_run:
-        safe_print(T("would restart the web daemon", "将重启 Web 守护进程"))
+        if not quiet:
+            safe_print(T("would restart the web daemon", "将重启 Web 守护进程"))
         return False
     restarted = restart_daemon(home)
-    if restarted:
+    if restarted and not quiet:
         safe_print(T("web daemon restarted", "Web 守护进程已重启"))
     return restarted
 
 
-def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
+def _apply_release(
+    repo: Path, plan: dict[str, Any], args: argparse.Namespace, *, quiet: bool = False
+) -> bool:
     """把工作区切到目标 tag（不碰分支）。返回是否发生切换。"""
     if plan["action"] == "none":
-        safe_print(T("already on the target release", "已在目标发布上"))
+        if not quiet:
+            safe_print(T("already on the target release", "已在目标发布上"))
         return False
     if plan["action"] == "ahead":
-        safe_print(
-            T(
-                "local commits are ahead of the latest tag; nothing to install "
-                "(update only follows release tags)",
-                "本地提交已超过最新 tag；不会安装分支提交（update 只跟随发布 tag）",
+        if not quiet:
+            safe_print(
+                T(
+                    "local commits are ahead of the latest tag; nothing to install "
+                    "(update only follows release tags)",
+                    "本地提交已超过最新 tag；不会安装分支提交（update 只跟随发布 tag）",
+                )
             )
-        )
         return False
     if plan["action"] == "no_tags":
         raise SystemExit(
@@ -856,7 +920,14 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
                 "该 checkout 没有任何 v* 发布 tag，无可升级目标",
             )
         )
-    if plan["action"] == "downgrade":
+    if plan["action"] == "unknown_tag":
+        raise SystemExit(
+            T(
+                f"unknown release tag: {plan['target_tag']}",
+                f"未找到指定发布 tag：{plan['target_tag']}",
+            )
+        )
+    if plan["action"] == "downgrade" and not quiet:
         safe_print(
             T(
                 f"warning: downgrading from {plan['current_tag'] or plan['current_commit']} "
@@ -875,9 +946,12 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
             )
         )
     if args.dry_run:
-        safe_print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
+        if not quiet:
+            safe_print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
         return False
-    checkout = _git(repo, "checkout", "-q", *(["-f"] if dirty else []), plan["target_tag"])
+    checkout = _git(
+        repo, "checkout", "-q", *(["-f"] if dirty else []), plan["target_tag"], check=False
+    )
     if checkout.returncode != 0:
         raise SystemExit(
             T(
@@ -885,12 +959,13 @@ def _apply_release(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -
                 "git checkout 失败：\n" + (checkout.stderr or checkout.stdout).strip(),
             )
         )
-    safe_print(
-        T(
-            f"checked out {plan['target_tag']} ({plan['behind']} commit(s))",
-            f"已切换到 {plan['target_tag']}（{plan['behind']} 个提交）",
+    if not quiet:
+        safe_print(
+            T(
+                f"checked out {plan['target_tag']} ({plan['behind']} commit(s))",
+                f"已切换到 {plan['target_tag']}（{plan['behind']} 个提交）",
+            )
         )
-    )
     return True
 
 
@@ -910,7 +985,7 @@ def run_update(args: argparse.Namespace) -> None:
         )
 
     if args.list:
-        fetch_tags(repo)
+        fetch_tags(repo, quiet=as_json)
         rows = list_tags(repo)
         current = head_tag(repo)
         if as_json:
@@ -928,7 +1003,7 @@ def run_update(args: argparse.Namespace) -> None:
             safe_print(f"  {tag:14s} {date}{mark}")
         return
 
-    plan = plan_update(repo, home, requested=args.tag)
+    plan = plan_update(repo, home, requested=args.tag, quiet=as_json)
     if args.check:
         if not as_json:
             _print_plan(plan)
@@ -937,10 +1012,17 @@ def run_update(args: argparse.Namespace) -> None:
 
     if not as_json:
         _print_plan(plan)
-    code_updated = _apply_release(repo, plan, args)
-    deps_updated, envs_synced = _update_deps(repo, plan, args)
-    applied = _update_databases(home, plan["databases"], args)
-    restarted = _maybe_restart(home, args)
+    code_updated = _apply_release(repo, plan, args, quiet=as_json)
+    deps_updated, envs_synced = _update_deps(repo, plan, args, quiet=as_json)
+    applied = _update_databases(
+        home,
+        plan["databases"],
+        args,
+        code_updated=code_updated,
+        repo=repo,
+        quiet=as_json,
+    )
+    restarted = _maybe_restart(home, args, quiet=as_json)
     _emit(
         {
             **plan,
@@ -954,3 +1036,12 @@ def run_update(args: argparse.Namespace) -> None:
         },
         as_json,
     )
+
+
+if __name__ == "__main__":
+    _cli = argparse.ArgumentParser(add_help=False)
+    _cli.add_argument("--apply-migrations-json", default="")
+    _ns, _ = _cli.parse_known_args()
+    if _ns.apply_migrations_json:
+        _res = apply_migrations(Path(_ns.apply_migrations_json).expanduser())
+        print(json.dumps(_res, ensure_ascii=False))

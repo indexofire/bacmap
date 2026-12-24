@@ -349,22 +349,28 @@ class DatasetRegistry:
         ).fetchall()
         return [self._row(r) for r in rows]
 
+    def check(self, dataset_id: str) -> tuple[bool, str]:
+        """只读重算清单并比对（不改写数据库），返回 ``(ok, status)``。"""
+        ds = self.get(dataset_id)
+        if ds is None:
+            return False, "missing"
+        root = Path(ds.resolved_path)
+        try:
+            _, manifest, total = _hash_dataset(root, ds.kind)
+        except FileNotFoundError:
+            return False, "missing"
+        except (OSError, ValueError):
+            return False, "changed"
+        ok = manifest == ds.manifest_sha256 and total == ds.total_size
+        return ok, ("registered" if ok else "changed")
+
     def verify(self, dataset_id: str) -> bool:
         """重算清单并比对；路径缺失/内容变化时更新 status，返回是否与登记一致。"""
         ds = self.get(dataset_id)
         if ds is None:
             return False
-        root = Path(ds.resolved_path)
-        try:
-            _, manifest, total = _hash_dataset(root, ds.kind)
-        except FileNotFoundError:
-            self._set_status(dataset_id, "missing")
-            return False
-        except (OSError, ValueError):
-            self._set_status(dataset_id, "changed")
-            return False
-        ok = manifest == ds.manifest_sha256 and total == ds.total_size
-        self._set_status(dataset_id, "registered" if ok else "changed")
+        ok, status = self.check(dataset_id)
+        self._set_status(dataset_id, status)
         return ok
 
     def _set_status(self, dataset_id: str, status: str) -> None:

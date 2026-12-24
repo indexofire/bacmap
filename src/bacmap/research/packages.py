@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -93,14 +93,50 @@ class ResearchPackageService:
             raise ValueError(f"package directory missing: {target}")
         return target
 
+    @staticmethod
+    def _verify_manifest_file_entry(
+        target_resolved: Path, manifest_path: Path, entry: Any
+    ) -> None:
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid package manifest file entry: {manifest_path}")
+        raw_path = str(entry.get("path") or "")
+        if not raw_path:
+            raise ValueError(f"package file path missing in manifest: {manifest_path}")
+        raw_file = Path(raw_path).expanduser()
+        if raw_file.is_symlink():
+            raise ValueError(f"package file cannot be a symlink: {raw_path}")
+        file_path = raw_file.resolve()
+        if not file_path.is_relative_to(target_resolved):
+            raise ValueError(
+                f"package file path {raw_path} is outside package directory"
+            )
+        rel = file_path.relative_to(target_resolved)
+        cursor = target_resolved
+        for part in rel.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError(f"package file path traverses symlink: {raw_path}")
+        if not file_path.is_file():
+            raise ValueError(f"package file missing: {raw_path}")
+        expected = str(entry.get("sha256") or "")
+        digest = _sha256(file_path)
+        if digest != expected:
+            raise ValueError(
+                f"package file sha256 mismatch for {raw_path}: "
+                f"manifest {expected} actual {digest}"
+            )
+
     def load_manifest(self, record: SubmissionPackageRecord) -> dict[str, Any]:
         target = self._package_dir(record)
+        target_resolved = target.resolve()
         path = target / "submission_manifest.json"
+        if path.is_symlink():
+            raise ValueError(f"package manifest cannot be a symlink: {path}")
         try:
             resolved_manifest = path.resolve()
         except (OSError, RuntimeError) as exc:
             raise ValueError(f"invalid package manifest path: {path}") from exc
-        if not resolved_manifest.is_relative_to(target.resolve()):
+        if not resolved_manifest.is_relative_to(target_resolved):
             raise ValueError(
                 f"package manifest path {path} is outside package directory"
             )
@@ -124,43 +160,34 @@ class ResearchPackageService:
         files = raw.get("files")
         if not isinstance(files, list):
             raise ValueError(f"invalid package manifest files list: {path}")
-        target_resolved = target.resolve()
         for entry in files:
-            if not isinstance(entry, dict):
-                raise ValueError(f"invalid package manifest file entry: {path}")
-            raw_path = str(entry.get("path") or "")
-            if not raw_path:
-                raise ValueError(f"package file path missing in manifest: {path}")
-            file_path = Path(raw_path).expanduser().resolve()
-            if not file_path.is_relative_to(target_resolved):
-                raise ValueError(
-                    f"package file path {raw_path} is outside package directory"
-                )
-            if not file_path.is_file():
-                raise ValueError(f"package file missing: {raw_path}")
-            expected = str(entry.get("sha256") or "")
-            digest = _sha256(file_path)
-            if digest != expected:
-                raise ValueError(
-                    f"package file sha256 mismatch for {raw_path}: "
-                    f"manifest {expected} actual {digest}"
-                )
+            self._verify_manifest_file_entry(target_resolved, path, entry)
         return raw
 
     def zip_path(self, record: SubmissionPackageRecord) -> Path:
         # 历史投稿包下载时也复核数据级别与全量 Claim 证据；D3/D4 不得导出。
         validate_study_export_allowed(self.home, record.study_id)
-        self.load_manifest(record)
+        manifest = self.load_manifest(record)
         target = self._package_dir(record)
+        target_resolved = target.resolve()
         archive = target.with_suffix(".zip")
-        tmp_base = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+        tmp_zip = target.parent / f".{target.name}.{uuid4().hex}.tmp.zip"
         try:
-            archive_tmp = Path(
-                shutil.make_archive(str(tmp_base), "zip", root_dir=target)
-            )
-            os.replace(archive_tmp, archive)
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                manifest_path = target_resolved / "submission_manifest.json"
+                if manifest_path.is_symlink():
+                    raise ValueError(f"package manifest cannot be a symlink: {manifest_path}")
+                zf.write(manifest_path, arcname="submission_manifest.json")
+                seen_arcs: set[str] = {"submission_manifest.json"}
+                for entry in manifest.get("files") or []:
+                    file_path = Path(str(entry["path"])).expanduser().resolve()
+                    arcname = file_path.relative_to(target_resolved).as_posix()
+                    if arcname in seen_arcs:
+                        continue
+                    seen_arcs.add(arcname)
+                    zf.write(file_path, arcname=arcname)
+            os.replace(tmp_zip, archive)
         except BaseException:
-            tmp_zip = tmp_base.with_suffix(".zip")
             tmp_zip.unlink(missing_ok=True)
             raise
         return archive

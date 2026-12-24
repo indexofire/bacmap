@@ -17,13 +17,15 @@ import gzip
 import sys
 from pathlib import Path
 
+_DNA_BASES = frozenset({"A", "C", "G", "T"})
+
 
 def _is_single_base_snp(ref: str, alt: str) -> bool:
-    """True only when REF is one base and every comma-separated ALT is one base."""
-    if len(ref) != 1 or not alt:
+    """True only when REF and every comma-separated ALT are single DNA bases (A/C/G/T)."""
+    if len(ref) != 1 or ref.upper() not in _DNA_BASES or not alt:
         return False
     alts = alt.split(",")
-    return bool(alts) and all(len(allele) == 1 for allele in alts)
+    return bool(alts) and all(len(allele) == 1 and allele.upper() in _DNA_BASES for allele in alts)
 
 
 def read_vcf(vcf_path: str, min_qual: float = 30.0) -> tuple[list[str], list[list[str]]]:
@@ -108,7 +110,8 @@ def build_snp_matrix(
             gt = sample_data[gt_idx] if gt_idx < len(sample_data) else "./."
             sample_alleles.append(genotype_to_allele(gt, ref, alts))
 
-        if any(a != ref for a in sample_alleles):
+        ref_upper = ref.upper()
+        if any(a.upper() != ref_upper and a.upper() != "N" for a in sample_alleles):
             snp_sites.append(sample_alleles)
 
     # Transpose: snp_sites[site][sample] -> matrix[sample][site]

@@ -240,7 +240,7 @@ def _normalize_optional_doi(value: Any) -> str:
     try:
         return normalize_doi(text)
     except ValueError:
-        return text
+        return ""
 
 
 def _strip_markup(value: Any) -> str:

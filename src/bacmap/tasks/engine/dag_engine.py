@@ -134,7 +134,9 @@ def _cache_lookup_ttl(home: Path, store: DagStore, key: str) -> dict[str, str] |
     db = store.db
     if CACHE_TTL_SECONDS > 0 and db.is_file():
         try:
-            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+            with closing(
+                sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+            ) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     "SELECT created_at, last_hit_at FROM dag_cache WHERE cache_key = ?",
@@ -186,7 +188,7 @@ def _now_state(home: Path, task_id: str) -> str:
     if not task_id or not db.is_file():
         return ""
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
             row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     except sqlite3.Error:  # pragma: no cover - 读取失败按运行中处理
         return ""
@@ -250,7 +252,7 @@ def _has_code_approval(home: Path, task_id: str) -> bool:
     if not task_id or not db.is_file():
         return False
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM approvals WHERE task_id = ? AND decision = 'approve' LIMIT 1",
                 (task_id,),
@@ -350,11 +352,30 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
         if op.spec.determinism == "deterministic" and not payload.get("no_cache"):
             cached = _cache_lookup_ttl(home, store, cache_key)
             if cached:
-                for cached_id in cached.values():
-                    if str(cached_id):
+                cache_valid = set(cached.keys()) == set(spec.outputs.keys()) and all(
+                    bool(str(v)) for v in cached.values()
+                )
+                if cache_valid:
+                    for port, cached_id in cached.items():
+                        aid = str(cached_id)
+                        meta = store.artifact_metadata(aid)
+                        if (
+                            meta is None
+                            or str(meta.get("type") or "") != spec.outputs[port].value
+                        ):
+                            cache_valid = False
+                            break
+                        try:
+                            store.load_artifact(aid)
+                        except (KeyError, OSError, ValueError):
+                            cache_valid = False
+                            break
+                if cache_valid:
+                    for cached_id in cached.values():
                         _upgrade_artifact_data_class(store, str(cached_id), data_class)
-                store.mark_succeeded(task_id, node_id, cached, cache_hit=True)
-                return {"status": "succeeded", "outputs": cached, "cache_hit": True}
+                    store.mark_succeeded(task_id, node_id, cached, cache_hit=True)
+                    return {"status": "succeeded", "outputs": cached, "cache_hit": True}
+                store.cache_delete(cache_key)
         ctx = OperatorContext(
             home=home,
             task_id=task_id,
@@ -491,17 +512,24 @@ def _run_parallel(
                 "message": f"node {failed_node} failed: {error_msg}",
                 "nodes": store.node_rows(task_id),
             }
-        stopped = _stop_envelope(home, task_id, store)
-        if stopped is not None:
-            return stopped
-        if any(node.id in dag.checkpoints for node in pending):
+        if _now_state(home, task_id) in {"cancelled", "failed"}:
+            stopped = _stop_envelope(home, task_id, store)
+            if stopped is not None:
+                return stopped
+        checkpoint_node = next(
+            (node.id for node in wave if node.id in dag.checkpoints), None
+        )
+        if checkpoint_node is not None:
             store.set_run_state(task_id, "paused")
             return {
                 "status": "PAUSED",
-                "message": f"checkpoint:{next(n.id for n in pending if n.id in dag.checkpoints)}",
+                "message": f"checkpoint:{checkpoint_node}",
                 "nodes": store.node_rows(task_id),
                 "artifacts": store.list_artifacts(task_id),
             }
+        stopped = _stop_envelope(home, task_id, store)
+        if stopped is not None:
+            return stopped
     stopped = _stop_envelope(home, task_id, store)
     if stopped is not None:
         return stopped

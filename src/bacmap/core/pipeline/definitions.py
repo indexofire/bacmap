@@ -13,14 +13,17 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from bacmap.core.analysis.database_panels import PANEL_DATABASES
 
 logger = logging.getLogger(__name__)
 
@@ -761,8 +764,17 @@ def scan_custom_modules(custom_rules_dir: Path) -> list[ModuleSpec]:
             else []
         )
         target_tpl = str(raw.get("target_template") or "").strip()
-        if target_tpl and (".." in target_tpl or target_tpl.startswith("/")):
-            continue
+        if target_tpl:
+            if (
+                ".." in target_tpl
+                or target_tpl.startswith("/")
+                or not target_tpl.startswith("{workdir}/")
+            ):
+                continue
+            try:
+                target_tpl.format(workdir="W", sample="S")
+            except (KeyError, ValueError, IndexError):
+                continue
 
         try:
             spec = ModuleSpec(
@@ -967,6 +979,111 @@ def _check_required_inputs(
                 )
 
 
+def _validate_number_param(
+    node_id: str,
+    module_id: str,
+    key: str,
+    value: Any,
+    fspec: ParamFieldSpec,
+    errors: list[str],
+) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        errors.append(f"node {node_id!r} param {key!r} must be a finite number")
+        return
+    num = float(value)
+    if fspec.min_value is not None and num < fspec.min_value:
+        errors.append(
+            f"node {node_id!r} param {key!r} must be >= {fspec.min_value}, got {value!r}"
+        )
+    if fspec.max_value is not None and num > fspec.max_value:
+        errors.append(
+            f"node {node_id!r} param {key!r} must be <= {fspec.max_value}, got {value!r}"
+        )
+    if module_id == "snv_ska" and key == "kmer_size" and (int(num) != num or int(num) % 2 == 0):
+        errors.append(
+            f"node {node_id!r} param 'kmer_size' must be an odd integer, got {value!r}"
+        )
+    elif module_id == "snv_ska" and key == "alert_snp_threshold" and int(num) != num:
+        errors.append(
+            f"node {node_id!r} param 'alert_snp_threshold' must be an integer, got {value!r}"
+        )
+
+
+def _validate_single_param(
+    node_id: str,
+    module_id: str,
+    key: str,
+    value: Any,
+    fspec: ParamFieldSpec,
+    errors: list[str],
+) -> None:
+    if fspec.kind == "boolean":
+        if not isinstance(value, bool):
+            errors.append(f"node {node_id!r} param {key!r} must be a boolean")
+        return
+    if fspec.kind == "number":
+        _validate_number_param(node_id, module_id, key, value, fspec, errors)
+        return
+    if fspec.kind == "enum":
+        if not isinstance(value, str) or (fspec.choices and value not in fspec.choices):
+            errors.append(
+                f"node {node_id!r} param {key!r} must be one of {fspec.choices!r}, got {value!r}"
+            )
+        return
+    if fspec.kind == "string":
+        if not isinstance(value, str):
+            errors.append(f"node {node_id!r} param {key!r} must be a string")
+        return
+    if fspec.kind == "string_list":
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            errors.append(f"node {node_id!r} param {key!r} must be a list of strings")
+            return
+        if module_id == "panel_screens" and key == "panel_databases":
+            bad = [x for x in value if x not in PANEL_DATABASES]
+            if bad:
+                errors.append(
+                    f"node {node_id!r} param 'panel_databases' contains unknown database(s): "
+                    f"{bad!r}"
+                )
+
+
+def _validate_node_params(
+    active_nodes: list[PipelineNode],
+    mods: Mapping[str, ModuleSpec],
+    errors: list[str],
+) -> None:
+    for node in active_nodes:
+        spec = mods[node.module]
+        if not node.params:
+            continue
+        field_map = {f.name: f for f in spec.params_schema}
+        for key, value in node.params.items():
+            if value is None:
+                continue
+            fspec = field_map.get(key)
+            if fspec is None:
+                if spec.builtin:
+                    errors.append(
+                        f"node {node.id!r} ({node.module}) has unknown parameter {key!r}"
+                    )
+                continue
+            _validate_single_param(node.id, node.module, key, value, fspec, errors)
+
+
+_PREFLIGHT_STAGE_MODULES: frozenset[str] = frozenset(
+    {"annotation", "amr", "panel_screens", "gspec_typing", "mlst", "cgmlst", "snp"}
+)
+
+
+def pipeline_preflight_stages(enabled_modules: Collection[str]) -> frozenset[str]:
+    """将流程启用的模块集合映射为 ``preflight_resources(..., stages=...)`` 的阶段集合。"""
+    return frozenset(str(m) for m in enabled_modules if str(m) in _PREFLIGHT_STAGE_MODULES)
+
+
 def validate_pipeline(
     defn: PipelineDefinition,
     catalog: Mapping[str, ModuleSpec] | None = None,
@@ -1007,6 +1124,7 @@ def validate_pipeline(
     if len(topo) != len(active_ids):
         errors.append("pipeline graph contains a cycle; DAG must be acyclic")
     _check_required_inputs(active_nodes, mods, incoming_ports, errors)
+    _validate_node_params(active_nodes, mods, errors)
 
     compiled_config, custom_smk_files, custom_targets = (
         _compile_node_params(active_nodes, mods) if not errors else ({}, [], {})
@@ -1031,7 +1149,10 @@ def pipeline_to_yaml(defn: PipelineDefinition) -> str:
 
 def pipeline_from_yaml(text: str, *, name_override: str | None = None) -> PipelineDefinition:
     """从 YAML 文本反序列化并校验 ``PipelineDefinition``。"""
-    raw = yaml.safe_load(text)
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid pipeline YAML: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise ValueError("pipeline YAML root must be a mapping")
     data = dict(raw)

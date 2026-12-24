@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -351,6 +352,7 @@ class GenomeObjectService:
         from bacmap.store._sqlite import connect_sqlite
 
         self.db_path = db_path
+        self._lock = threading.RLock()
         ensure_gom_schema(db_path)
         self._conn = connect_sqlite(
             db_path,
@@ -428,74 +430,80 @@ class GenomeObjectService:
             database_signature=d.get("database_signature"),
         )
 
-    def create(self, obj: GenomeObject) -> GenomeObject:
+    def _insert_no_txn(self, obj: GenomeObject) -> GenomeObject:
         row = self._go_to_row(obj)
         payload_json = row.pop("payload_json")
-        self._begin()
-        try:
-            # 不可变检查必须在 BEGIN IMMEDIATE 事务内：并发写者后到者会命中
-            # 这里的 SELECT（或下方 IntegrityError 兜底）得到 GOMImmutableError，
-            # 而非裸 sqlite3.IntegrityError——dbos_engine 依赖该异常类型实现幂等重跑。
-            existing = self._conn.execute(
-                "SELECT 1 FROM genome_objects WHERE object_id = ? AND version = ?",
-                (obj.object_id, obj.version),
-            ).fetchone()
-            if existing:
-                raise GOMImmutableError(
-                    f"GenomeObject ({obj.object_id}, v{obj.version}) already exists. "
-                    "Use create_new_version() for new versions (project.md §4.6 Immutable)."
-                )
-            cur = self._conn.execute(
-                """INSERT INTO genome_objects
-                   (object_id, object_type, version, schema_version, created_at, created_by,
-                    payload_json, organism, strain_id, pipeline_version, database_signature)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    row["object_id"],
-                    row["object_type"],
-                    row["version"],
-                    row["schema_version"],
-                    row["created_at"],
-                    row["created_by"],
-                    payload_json,
-                    row["organism"],
-                    row["strain_id"],
-                    row["pipeline_version"],
-                    row["database_signature"],
-                ),
-            )
-            # FTS rowid 显式对齐 genome_objects.rowid（search 依赖该不变量），
-            # 不依赖两张表"各自自增恰好同步"的偶然性。
-            self._conn.execute(
-                """INSERT INTO genome_objects_fts
-                   (rowid, object_type, organism, strain_id, payload_text)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    int(cur.lastrowid or 0),
-                    row["object_type"],
-                    row["organism"] or "",
-                    row["strain_id"] or "",
-                    payload_json,
-                ),
-            )
-            self._commit()
-        except sqlite3.IntegrityError as exc:
-            # 并发兜底：另一写者已插入同 (object_id, version)（如唯一索引/主键冲突）。
-            self._rollback()
+        # 不可变检查必须在 BEGIN IMMEDIATE 事务内：并发写者后到者会命中
+        # 这里的 SELECT（或下方 IntegrityError 兜底）得到 GOMImmutableError，
+        # 而非裸 sqlite3.IntegrityError——dbos_engine 依赖该异常类型实现幂等重跑。
+        existing = self._conn.execute(
+            "SELECT 1 FROM genome_objects WHERE object_id = ? AND version = ?",
+            (obj.object_id, obj.version),
+        ).fetchone()
+        if existing:
             raise GOMImmutableError(
                 f"GenomeObject ({obj.object_id}, v{obj.version}) already exists. "
                 "Use create_new_version() for new versions (project.md §4.6 Immutable)."
-            ) from exc
-        except Exception:
-            self._rollback()
-            raise
+            )
+        cur = self._conn.execute(
+            """INSERT INTO genome_objects
+               (object_id, object_type, version, schema_version, created_at, created_by,
+                payload_json, organism, strain_id, pipeline_version, database_signature)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row["object_id"],
+                row["object_type"],
+                row["version"],
+                row["schema_version"],
+                row["created_at"],
+                row["created_by"],
+                payload_json,
+                row["organism"],
+                row["strain_id"],
+                row["pipeline_version"],
+                row["database_signature"],
+            ),
+        )
+        # FTS rowid 显式对齐 genome_objects.rowid（search 依赖该不变量），
+        # 不依赖两张表"各自自增恰好同步"的偶然性。
+        self._conn.execute(
+            """INSERT INTO genome_objects_fts
+               (rowid, object_type, organism, strain_id, payload_text)
+               VALUES (?, ?, ?, ?, ?)""",
+            (
+                int(cur.lastrowid or 0),
+                row["object_type"],
+                row["organism"] or "",
+                row["strain_id"] or "",
+                payload_json,
+            ),
+        )
         return obj
 
+    def create(self, obj: GenomeObject) -> GenomeObject:
+        with self._lock:
+            self._begin()
+            try:
+                self._insert_no_txn(obj)
+                self._commit()
+            except sqlite3.IntegrityError as exc:
+                # 并发兜底：另一写者已插入同 (object_id, version)（如唯一索引/主键冲突）。
+                self._rollback()
+                raise GOMImmutableError(
+                    f"GenomeObject ({obj.object_id}, v{obj.version}) already exists. "
+                    "Use create_new_version() for new versions (project.md §4.6 Immutable)."
+                ) from exc
+            except Exception:
+                self._rollback()
+                raise
+            return obj
+
     def read(self, object_id: str, version: int = 1) -> GenomeObject:
-        row = self._conn.execute(
-            "SELECT * FROM genome_objects WHERE object_id = ? AND version = ?",
-            (object_id, version),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM genome_objects WHERE object_id = ? AND version = ?",
+                (object_id, version),
+            ).fetchone()
         if row is None:
             raise GOMNotFoundError(f"GenomeObject not found: ({object_id}, v{version})")
         return self._row_to_go(row)
@@ -516,7 +524,8 @@ class GenomeObjectService:
             " latest ON g.object_id = latest.object_id AND g.version = latest.max_v"
             f" {suffix}"
         )
-        rows = self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_go(r) for r in rows]
 
     def list_by_type(
@@ -548,11 +557,12 @@ class GenomeObjectService:
 
     def count_by_type(self, object_type: ObjectType) -> int:
         """最新版本对象数（分页 total；每个 object_id 只计一次）。"""
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM (SELECT object_id FROM genome_objects"
-            " WHERE object_type = ? GROUP BY object_id)",
-            (object_type.value,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM (SELECT object_id FROM genome_objects"
+                " WHERE object_type = ? GROUP BY object_id)",
+                (object_type.value,),
+            ).fetchone()
         return int(row[0]) if row else 0
 
     def list_species_identifications(self, strain_id: str) -> list[GenomeObject]:
@@ -582,7 +592,8 @@ class GenomeObjectService:
             " WHERE g2.object_id = g.object_id)"
             " ORDER BY g.created_at DESC, g.object_id DESC"
         )
-        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [self._row_to_go(r) for r in rows]
 
     def latest_analysis_for_strain(
@@ -628,7 +639,8 @@ class GenomeObjectService:
             " WHERE g2.object_id = g.object_id)"
             " ORDER BY e.timestamp DESC, e.rowid DESC LIMIT 1"
         )
-        row = self._conn.execute(sql, tuple(params)).fetchone()
+        with self._lock:
+            row = self._conn.execute(sql, tuple(params)).fetchone()
         if row is None:
             return None
         return Event(
@@ -657,43 +669,75 @@ class GenomeObjectService:
         database_versions: dict[str, str] | None = None,
         tool_versions: dict[str, str] | None = None,
     ) -> GenomeObject:
-        latest = self.get_latest_version(object_id)
-        old = self.read(object_id, latest)
-        new_obj = GenomeObject(
-            object_id=object_id,
-            object_type=old.object_type,
-            version=latest + 1,
-            schema_version=old.schema_version,
-            created_at=datetime.now(UTC),
-            created_by=old.created_by,
-            payload=payload,
-            pipeline_version=pipeline_version
-            if pipeline_version is not None
-            else old.pipeline_version,
-            database_versions=database_versions
-            if database_versions is not None
-            else old.database_versions,
-            tool_versions=tool_versions if tool_versions is not None else old.tool_versions,
-            organism=old.organism,
-            strain_id=old.strain_id,
-            database_signature=old.database_signature,
-        )
-        return self.create(new_obj)
+        with self._lock:
+            self._begin()
+            try:
+                latest_row = self._conn.execute(
+                    "SELECT MAX(version) AS v FROM genome_objects WHERE object_id = ?",
+                    (object_id,),
+                ).fetchone()
+                if latest_row is None or latest_row["v"] is None:
+                    raise GOMNotFoundError(f"GenomeObject not found: {object_id}")
+                latest = int(latest_row["v"])
+                old_row = self._conn.execute(
+                    "SELECT * FROM genome_objects WHERE object_id = ? AND version = ?",
+                    (object_id, latest),
+                ).fetchone()
+                if old_row is None:
+                    raise GOMNotFoundError(
+                        f"GenomeObject not found: ({object_id}, v{latest})"
+                    )
+                old = self._row_to_go(old_row)
+                new_obj = GenomeObject(
+                    object_id=object_id,
+                    object_type=old.object_type,
+                    version=latest + 1,
+                    schema_version=old.schema_version,
+                    created_at=datetime.now(UTC),
+                    created_by=old.created_by,
+                    payload=payload,
+                    pipeline_version=pipeline_version
+                    if pipeline_version is not None
+                    else old.pipeline_version,
+                    database_versions=database_versions
+                    if database_versions is not None
+                    else old.database_versions,
+                    tool_versions=tool_versions
+                    if tool_versions is not None
+                    else old.tool_versions,
+                    organism=old.organism,
+                    strain_id=old.strain_id,
+                    database_signature=old.database_signature,
+                )
+                self._insert_no_txn(new_obj)
+                self._commit()
+            except sqlite3.IntegrityError as exc:
+                self._rollback()
+                raise GOMImmutableError(
+                    f"GenomeObject ({object_id}, v{latest + 1}) already exists. "
+                    "Use create_new_version() for new versions (project.md §4.6 Immutable)."
+                ) from exc
+            except Exception:
+                self._rollback()
+                raise
+            return new_obj
 
     def get_latest_version(self, object_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT MAX(version) AS v FROM genome_objects WHERE object_id = ?",
-            (object_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(version) AS v FROM genome_objects WHERE object_id = ?",
+                (object_id,),
+            ).fetchone()
         if row is None or row["v"] is None:
             raise GOMNotFoundError(f"GenomeObject not found: {object_id}")
         return int(row["v"])
 
     def list_versions(self, object_id: str) -> list[GenomeObject]:
-        rows = self._conn.execute(
-            "SELECT * FROM genome_objects WHERE object_id = ? ORDER BY version ASC",
-            (object_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM genome_objects WHERE object_id = ? ORDER BY version ASC",
+                (object_id,),
+            ).fetchall()
         if not rows:
             raise GOMNotFoundError(f"GenomeObject not found: {object_id}")
         return [self._row_to_go(r) for r in rows]
@@ -745,30 +789,40 @@ class GenomeObjectService:
             sha256=sha256,
             size_bytes=size_bytes,
         )
-        self._begin()
-        try:
-            self._conn.execute(
-                """INSERT INTO file_artifacts
-                   (artifact_id, object_id, version, file_type, file_path, sha256, size_bytes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (artifact_id, object_id, version, file_type, str(file_path), sha256, size_bytes),
-            )
-            self._commit()
-        except Exception:
-            self._rollback()
-            raise
+        with self._lock:
+            self._begin()
+            try:
+                self._conn.execute(
+                    """INSERT INTO file_artifacts
+                       (artifact_id, object_id, version, file_type, file_path, sha256, size_bytes)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        artifact_id,
+                        object_id,
+                        version,
+                        file_type,
+                        str(file_path),
+                        sha256,
+                        size_bytes,
+                    ),
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
         return artifact
 
     def list_file_artifacts(self, object_id: str, version: int | None = None) -> list[FileArtifact]:
-        if version is None:
-            version = self.get_latest_version(object_id)
-        else:
-            self.read(object_id, version)
+        with self._lock:
+            if version is None:
+                version = self.get_latest_version(object_id)
+            else:
+                self.read(object_id, version)
 
-        rows = self._conn.execute(
-            "SELECT * FROM file_artifacts WHERE object_id = ? AND version = ?",
-            (object_id, version),
-        ).fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM file_artifacts WHERE object_id = ? AND version = ?",
+                (object_id, version),
+            ).fetchall()
         return [
             FileArtifact(
                 artifact_id=r["artifact_id"],
@@ -800,43 +854,47 @@ class GenomeObjectService:
             event_payload=event_payload,
             timestamp=timestamp,
         )
-        self._begin()
-        try:
-            self._conn.execute(
-                """INSERT INTO events (event_id, object_id, event_type, event_payload, timestamp)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    event_id,
-                    object_id,
-                    event_type,
-                    json.dumps(event_payload, ensure_ascii=False),
-                    timestamp.isoformat(),
-                ),
-            )
-            self._commit()
-        except Exception:
-            self._rollback()
-            raise
+        with self._lock:
+            self._begin()
+            try:
+                self._conn.execute(
+                    """INSERT INTO events
+                       (event_id, object_id, event_type, event_payload, timestamp)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        event_id,
+                        object_id,
+                        event_type,
+                        json.dumps(event_payload, ensure_ascii=False),
+                        timestamp.isoformat(),
+                    ),
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
         return event
 
     def list_events(self, object_id: str, since: datetime | None = None) -> list[Event]:
-        self.get_latest_version(object_id)  # 对象不存在 → GOMNotFoundError 透传
+        with self._lock:
+            self.get_latest_version(object_id)  # 对象不存在 → GOMNotFoundError 透传
 
-        if since is not None:
-            since_naive = (
-                since.astimezone(UTC).replace(tzinfo=None)
-                if since.tzinfo is not None
-                else since
-            )
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE object_id = ? AND timestamp > ? ORDER BY timestamp ASC",
-                (object_id, since_naive.isoformat()),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE object_id = ? ORDER BY timestamp ASC",
-                (object_id,),
-            ).fetchall()
+            if since is not None:
+                since_naive = (
+                    since.astimezone(UTC).replace(tzinfo=None)
+                    if since.tzinfo is not None
+                    else since
+                )
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE object_id = ? AND timestamp > ?"
+                    " ORDER BY timestamp ASC",
+                    (object_id, since_naive.isoformat()),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE object_id = ? ORDER BY timestamp ASC",
+                    (object_id,),
+                ).fetchall()
         return [
             Event(
                 event_id=r["event_id"],
@@ -887,16 +945,18 @@ class GenomeObjectService:
         sql += " ORDER BY g.created_at DESC LIMIT ?"
         params.append(limit)
 
-        rows = self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_go(r) for r in rows]
 
     def close(self) -> None:
         # 幂等关闭：保留已关闭的连接对象（sqlite3 连接可重复 close）。此后再调用
         # 任何方法会得到 sqlite3.ProgrammingError("Cannot operate on a closed
         # database")——比删除属性后的裸 AttributeError 更可定位。
-        conn = self.__dict__.get("_conn")
-        if conn is not None:
-            conn.close()
+        with self._lock:
+            conn = self.__dict__.get("_conn")
+            if conn is not None:
+                conn.close()
 
     def __enter__(self) -> GenomeObjectService:
         return self

@@ -3,6 +3,30 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 全仓多轮五子代理深度代码质量与安全专项加固（Wave 1–4，共修复 116+ 项实证缺陷）
+
+- **安全、RBAC 与 ADR-16 红线收口**：
+  - **MCP 研究工具与计划路径限域（`interfaces/mcp/server.py`）**：对 `cloud` D2 MCP 客户端逐对象强校验 `session_effective_data_class` / `study.data_class` / `phylo|logistic` 分析级别 / `request.data_class`，彻底阻断 D3/D4 研究对象、分析结果、证据边与提案草稿外泄；MCP 计划创建/修订前置 `validate_input_path` 与受保护 `$BACMAP_HOME` 路径拦截，并在 D1 Profile 下脱敏宿主文件指纹与错误原文。
+  - **LLM 端点与仲裁器 SSRF/出境边界（`agent/llm/endpoints.py`、`agent/llm/arbitration.py`）**：拦截十进制/十六进制/八进制/短写 IPv4 字面量、`localhost.`/`*.localhost`、RFC 6598 CGNAT（`100.64.0.0/10`）及非全局映射地址；校验 `LlmEndpoint.admin_url` 与 `StrataArbiter` 管理地址并禁用环境代理与 3xx 重定向。
+  - **沙箱与内置对话数据分级门禁（`agent/sandbox/access.py`、`agent/llm/chat.py`、`interfaces/web/app.py`）**：修复 `allowed_roots=[]` 空放行缺陷并递归拦截子目录 `.ssh`/凭据目录与特殊文件符号链接；`_attachment_content_class` 升级为 64 KiB 全文件分块流式扫描消除 50 行/32 KB 截断绕过；`_TaskTooling.task_result` 按任务类型（`write`/`mine`/`record`）阻断 D3/D4 结果向低分级 LLM 外发；`_GaxisChatTooling` 强化任意路径敏感文件与数据分级校验；`_UiActionTooling`/`_DataCardTooling` 启用 `sequential=True` 消除多卡片并发乱序；`app.py` 自动解读工厂透传 `web_auth_enabled`。
+- **SQLite 并发、崩溃安全、守护进程与运维恢复（`store/`、`tasks/`、`core/resources.py`、`interfaces/cli/{main,ops}.py`）**：
+  - `purge_run_artifacts` 增加 `data/snv.sqlite::snv_profiles` 引用检查（fail-closed），`bacmap backup` 纳入 `data/snv.sqlite`、`personal.json`（`0o600`）、自定义流程模板与 `imports/**/*`；`ops.py` 的 `restore` 改为同盘暂存目录原子校验与替换，强制校验 64 位 SHA256 清单、拒绝符号链接/加密/重名 ZIP 成员与游离文件，替换前清理 `-wal`/`-shm`/`-journal` 附属文件并修复 `EventLog.prune` 的负天数与 UTC 时间戳比较。
+  - `StrainGenotypeIndex` 改用 `isolation_level=None` + `_immediate()` 避免失败写毒化事务，且 `rebuild_from_gom` 权威清理已删除的 `specimen_id`；`GenomeObjectService` 增加 `RLock` 并将 `create_new_version` 收口进单事务；`register_watch` 首次自动迁移 `tasks.sqlite` 并以 `BEGIN IMMEDIATE` 去重；`IsolateService.delete` 默认在事务内校验 `strain_metadata` 与化验结果关联；`store/_sqlite.py` 统一提供百分号转义的 `sqlite_ro_uri()` 且 `schema_version()` 只读不建空库；`results_layout.py` 与 `runs.py` 封堵路径穿越与符号链接越界。
+  - 修复 `tasks/notifier.py` 与 `interfaces/web/hotspot_watch.py` 在 Python 3.12 下 `self._stop` 遮蔽 `Thread._stop()` 及停止后未从全局表注销的缺陷；`interfaces/cli/main.py` 守护进程收紧 `pid <= 0`/`PermissionError`/PID 文件归属校验，将鉴权检查前移至 `_daemonize()` 之前并在应用构建就绪后再回写状态与 `ready_fd`；`core/resources.py` 修正 cgroup v2 祖先链读取、0 MB 内存宿主机回退、`bool`/非有限数及负数预留值处理。
+- **生信工具解析、溯源交换包、基线门控与任务引擎加固（`workflow/`、`core/`、`tasks/`、`tools/`、`interfaces/views.py`）**：
+  - 修复 `generate_cgmlst_summary.py` 与 `mst_to_newick.py` 忽略 `gmlst` 聚合 `nodes[*]["members"]` 丢株、环路递归与非连通森林问题；`run_gspec_typing.py` 与 `run_dec_typing.py` 将正常零命中 `TYPING_NO_DATA` 映射为 `no_hits`（退出码 0）；`core/utils.py` 对 `multiple_hits`/多等位冲突标记 `ambiguous`；`generate_snp_summary.py` 规范化大小写与非 ACGT 缺口；`snv_gate.py` 与 `snv_index.py` 修复 `0/0`/`NaN` 共享率回退并在 `compute_snp_addresses` 强制 `min_shared_fraction` 与非负过滤。
+  - 修复 `workflow/trace_exchange.py` 查询 `genome_objects`/`payload_json` 最新版本的 cgMLST 读取逻辑、ST 归一化（`ST-11`/`ST011`→`11`）、`parse_mlst` 与 `resolve_live_skf_path` 复用及物种码大小写归一化；`core/analysis/trace_bundle.py` 与 `interfaces/web/trace.py` 补齐清单/标签白名单、解压比与共享字节上限、加密/非常规成员拒绝及 `Content-Disposition` 文件名消毒。
+  - 修复 `store/baseline.py`、`tasks/gates.py` 与 `interfaces/views.py` 对 `not_*` 物种判定误匹配、样本详情符号链接越界、质控回填与非有限数处理；修复自定义流程模板校验、DBOS CAS/重跑/恢复、DAG GC 保护运行中产物与 `bio_inspect_dataset` D4 标注。
+- **科研工作台统计、DAG 缓存、容器沙箱与发表门（`research/`、`agent/sandbox/`、`tasks/engine/dag_engine.py`）**：
+  - `hotspot_mining.summarize_hotspot` 传入 `match_ids` 时保持排除已驳回命中；`hotspots.py` 仅在真实缺表时置空匹配，遇瞬时 SQLite 锁直接上抛防止误清热点并推进游标；`update_reference_identifiers` 对锁定 Claim 引用拒绝改写 DOI/PMID；`claim_export.render_claim_evidence` 支持渲染 P1 `session["stat"]`；`reference_import.py` 修复 UTF-8 BOM、圆括号 BibTeX、错误隔离与 RIS 续行；`ResearchRequestService.approve_request` 遵循人工覆盖并去重队列成员；发表门 G3 拒绝未复核会话。
+  - `numeric_audit.py` 改用 ASCII 词边界确保紧贴中文文本的虚构数字被纳入审计；`render.py` 过滤非有限数并转义森林图 SVG 文本；`dagstore.py`/`dag_engine.py` 校验缓存命中端口与产物完整性（损坏时淘汰重算）并跨整波并行检查 checkpoint；`operators/builtin.py` 与 `agent/sandbox/__init__.py` 对 Dockerfile 参数 `shlex.quote` 转义，并修复本地 `bacmap-env:<tag>@sha256:<hex64>` 在 `PodmanRunner` 下的校验与启动。
+- **报告离线安全、主题包、可视化、湿实验 CAS 与前端/CLI 契约（`tools/_scripts/generate_report.py`、`application/theme*`、`interfaces/{gvixb,web,cli}/`、`frontend/`、`docs/install.sh`）**：
+  - `generate_report.py` 移除队列 HTML 中的外网 CDN `<script>`/`<link>` 严格满足离线零外联，补齐多处 HTML/SVG 与 `_js_str`（`\u003c`/`\u003e`/`\u0026`）转义；`theme_css.py`/`themes.py` 封堵 CSS `error` token、空白前缀协议绕过与流式有界 ZIP 读取；`gvixb.py` 禁止非有限数、防御异常 FASTA/GFF/TSV 并支持 `annotation.json.gz` 回退。
+  - 湿实验提案与五张存储表全面启用 `allow_inf_nan=False` / `allow_nan=False`，将 `LabResultRecord` 绑定至目标主体、允许同目标多条待审化验提案，并为 `SpecimenAssign` 补齐成员目标 CAS 校验；修复 `RecordsView.vue` / `RecordBody.entry_id` 整型 422、无索引 `/api/v1/samples` 9 列排序、`echarts.ts` 生命周期泄漏、CLI JSON 输出契约与 `docs/install.sh` 测试隔离。
+- 新增 115 项严格 Red→Fix→Green 回归测试（`test_wave1_bugfixes.py`、`test_wave2_*.py`、`test_wave3_*.py`、`test_wave4_*.py`），全量回归 3858 passed（3862 collected，4 env-skipped，0 failed），静态检查 `ruff`/`mypy`/`import-linter`（8/8）/`mkdocs`/`web-build` 全绿。
+
 ## [0.1.13] - 2026-12-18
 
 本版本汇集 Web 控制台 INK 2.0 视觉/图标重设计与任务提交抽屉重设计、任务页 XLSX 测序数据登记表、

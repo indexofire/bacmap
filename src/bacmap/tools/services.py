@@ -679,11 +679,9 @@ def inspect_dataset(args: dict[str, Any], **kwargs: Any) -> str:
                 return json.dumps(
                     {"error": f"unknown dataset: {dataset_id}"}, ensure_ascii=False
                 )
+            status = ds.status
             if verify:
-                reg.verify(dataset_id)
-                ds = reg.get(dataset_id)
-                if ds is None:  # pragma: no cover — verify 通过后必然可读
-                    raise RuntimeError(f"dataset {dataset_id} vanished after verify")
+                _ok, status = reg.check(dataset_id)
             return json.dumps(
                 {
                     "dataset_id": ds.dataset_id,
@@ -692,7 +690,7 @@ def inspect_dataset(args: dict[str, Any], **kwargs: Any) -> str:
                     "resolved_path": ds.resolved_path,
                     "total_size": ds.total_size,
                     "manifest_sha256": ds.manifest_sha256,
-                    "status": ds.status,
+                    "status": status,
                     "mount": ds.mount_guest,
                     "data_class": ds.data_class,
                     "registered_by": ds.registered_by,

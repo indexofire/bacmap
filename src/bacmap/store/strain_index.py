@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timezone
 from pathlib import Path
@@ -76,9 +77,20 @@ class StrainGenotypeIndex:
             timeout=30.0,
             wal=True,
             foreign_keys=True,
-            isolation_level="",
+            isolation_level=None,
             row_factory=True,
         )
+
+    @contextmanager
+    def _immediate(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def upsert(
         self,
@@ -113,7 +125,7 @@ class StrainGenotypeIndex:
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()  # noqa: UP017
         owner_provided = 1 if owner_user_id is not None else 0
-        try:
+        with self._immediate():
             self._conn.execute(
                 """INSERT INTO strain_genotype_index
                    (strain_id, organism, species, serotype, serotype_method,
@@ -184,10 +196,6 @@ class StrainGenotypeIndex:
                 ),
             )
             self._replace_genes_no_commit(strain_id, amr_genes)
-        except Exception:
-            self._conn.rollback()
-            raise
-        self._conn.commit()
 
     def _replace_genes_no_commit(
         self, strain_id: str, amr_genes: list[dict[str, Any]] | None
@@ -435,13 +443,13 @@ class StrainGenotypeIndex:
             datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),  # noqa: UP017
             strain_id,
         )
-        self._conn.execute(
-            "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?,"
-            " genome_size = ?, contigs = ?, gc_pct = ?, n_card = ?, n_vfdb = ?,"
-            " n_plasmid = ?, owner_user_id = ?, updated_at = ? WHERE strain_id = ?",
-            values,
-        )
-        self._conn.commit()
+        with self._immediate():
+            self._conn.execute(
+                "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?,"
+                " genome_size = ?, contigs = ?, gc_pct = ?, n_card = ?, n_vfdb = ?,"
+                " n_plasmid = ?, owner_user_id = ?, updated_at = ? WHERE strain_id = ?",
+                values,
+            )
         return True
 
     def _resolve_owner_for_identity(
@@ -510,16 +518,6 @@ class StrainGenotypeIndex:
             row_factory=True,
             read_only=True,
         ) as conn:
-            for chunk in _chunked(specimen_ids):
-                marks = ",".join("?" for _ in chunk)
-                for row in conn.execute(
-                    "SELECT specimen_id, owner_user_id FROM specimens"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
-                    f" WHERE specimen_id IN ({marks})",
-                    tuple(chunk),
-                ):
-                    specimen_rows[str(row["specimen_id"])] = str(
-                        row["owner_user_id"] or ""
-                    )
             for chunk in _chunked(isolate_ids):
                 marks = ",".join("?" for _ in chunk)
                 for row in conn.execute(
@@ -530,6 +528,20 @@ class StrainGenotypeIndex:
                     isolate_rows[str(row["isolate_id"])] = (
                         str(row["specimen_id"] or ""),
                         str(row["owner_user_id"] or ""),
+                    )
+            all_specimen_ids = sorted(
+                set(specimen_ids)
+                | {spec for spec, _ in isolate_rows.values() if spec}
+            )
+            for chunk in _chunked(all_specimen_ids):
+                marks = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    "SELECT specimen_id, owner_user_id FROM specimens"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
+                    f" WHERE specimen_id IN ({marks})",
+                    tuple(chunk),
+                ):
+                    specimen_rows[str(row["specimen_id"])] = str(
+                        row["owner_user_id"] or ""
                     )
         updates: list[tuple[str | None, str | None, str]] = []
         for row in rows:
@@ -584,8 +596,7 @@ class StrainGenotypeIndex:
             return 0
         if not self._compute_owner_updates(data_db):
             return 0
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._immediate():
             updates = self._compute_owner_updates(data_db)
             for next_specimen, resolved, strain_id in updates:
                 self._conn.execute(
@@ -593,11 +604,7 @@ class StrainGenotypeIndex:
                     " WHERE strain_id = ?",
                     (next_specimen, resolved, strain_id),
                 )
-            self._conn.commit()
             return len(updates)
-        except BaseException:
-            self._conn.rollback()
-            raise
 
     def set_identity(
         self,
@@ -608,54 +615,54 @@ class StrainGenotypeIndex:
         new_isolate_id: str = "",
     ) -> int:
         """同步 samples.tsv 变更后的 specimen/isolate 映射（关联/回填后调用）。"""
-        if sample_id:
-            existing = self._conn.execute(
-                "SELECT isolate_id FROM strain_genotype_index WHERE strain_id = ?",
-                (sample_id,),
-            ).fetchone()
-            existing_isolate = (
-                str(existing["isolate_id"] or "") if existing is not None else ""
-            )
-            resolved_isolate = new_isolate_id or existing_isolate
-            owner = self._resolve_owner_for_identity(specimen_id, resolved_isolate)
-            if owner is None:
-                cur = self._conn.execute(
-                    "UPDATE strain_genotype_index SET specimen_id = ?,"
-                    " isolate_id = COALESCE(NULLIF(?, ''), isolate_id)"
-                    " WHERE strain_id = ?",
-                    (specimen_id or None, new_isolate_id, sample_id),
-                )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE strain_genotype_index SET specimen_id = ?,"
-                    " isolate_id = COALESCE(NULLIF(?, ''), isolate_id),"
-                    " owner_user_id = ? WHERE strain_id = ?",
-                    (specimen_id or None, new_isolate_id, owner or None, sample_id),
-                )
-        elif isolate_id:
-            resolved_isolate = new_isolate_id or isolate_id
-            owner = self._resolve_owner_for_identity(specimen_id, resolved_isolate)
-            if owner is None:
-                cur = self._conn.execute(
-                    "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?"
-                    " WHERE isolate_id = ?",
-                    (specimen_id or None, resolved_isolate, isolate_id),
-                )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?,"
-                    " owner_user_id = ? WHERE isolate_id = ?",
-                    (
-                        specimen_id or None,
-                        resolved_isolate,
-                        owner or None,
-                        isolate_id,
-                    ),
-                )
-        else:
+        if not sample_id and not isolate_id:
             return 0
-        self._conn.commit()
-        return int(cur.rowcount)
+        with self._immediate():
+            if sample_id:
+                existing = self._conn.execute(
+                    "SELECT isolate_id FROM strain_genotype_index WHERE strain_id = ?",
+                    (sample_id,),
+                ).fetchone()
+                existing_isolate = (
+                    str(existing["isolate_id"] or "") if existing is not None else ""
+                )
+                resolved_isolate = new_isolate_id or existing_isolate
+                owner = self._resolve_owner_for_identity(specimen_id, resolved_isolate)
+                if owner is None:
+                    cur = self._conn.execute(
+                        "UPDATE strain_genotype_index SET specimen_id = ?,"
+                        " isolate_id = COALESCE(NULLIF(?, ''), isolate_id)"
+                        " WHERE strain_id = ?",
+                        (specimen_id or None, new_isolate_id, sample_id),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        "UPDATE strain_genotype_index SET specimen_id = ?,"
+                        " isolate_id = COALESCE(NULLIF(?, ''), isolate_id),"
+                        " owner_user_id = ? WHERE strain_id = ?",
+                        (specimen_id or None, new_isolate_id, owner or None, sample_id),
+                    )
+            elif isolate_id is not None:
+                resolved_isolate = new_isolate_id or isolate_id
+                owner = self._resolve_owner_for_identity(specimen_id, resolved_isolate)
+                if owner is None:
+                    cur = self._conn.execute(
+                        "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?"
+                        " WHERE isolate_id = ?",
+                        (specimen_id or None, resolved_isolate, isolate_id),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        "UPDATE strain_genotype_index SET specimen_id = ?, isolate_id = ?,"
+                        " owner_user_id = ? WHERE isolate_id = ?",
+                        (
+                            specimen_id or None,
+                            resolved_isolate,
+                            owner or None,
+                            isolate_id,
+                        ),
+                    )
+            return int(cur.rowcount)
 
     def set_owner(
         self,
@@ -665,22 +672,28 @@ class StrainGenotypeIndex:
         isolate_id: str | None = None,
     ) -> int:
         """把样本/菌株下所有结果行改归属；返回更新行数。"""
-        if specimen_id:
-            cur = self._conn.execute(
-                "UPDATE strain_genotype_index SET owner_user_id = ?"
-                " WHERE specimen_id = ?",
-                (owner_user_id or None, specimen_id),
-            )
-        elif isolate_id:
-            cur = self._conn.execute(
-                "UPDATE strain_genotype_index SET owner_user_id = ?"
-                " WHERE isolate_id = ?",
-                (owner_user_id or None, isolate_id),
-            )
-        else:
+        if not specimen_id and not isolate_id:
             return 0
-        self._conn.commit()
-        return int(cur.rowcount)
+        with self._immediate():
+            if specimen_id and isolate_id:
+                cur = self._conn.execute(
+                    "UPDATE strain_genotype_index SET owner_user_id = ?"
+                    " WHERE specimen_id = ? OR isolate_id = ?",
+                    (owner_user_id or None, specimen_id, isolate_id),
+                )
+            elif specimen_id:
+                cur = self._conn.execute(
+                    "UPDATE strain_genotype_index SET owner_user_id = ?"
+                    " WHERE specimen_id = ?",
+                    (owner_user_id or None, specimen_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE strain_genotype_index SET owner_user_id = ?"
+                    " WHERE isolate_id = ?",
+                    (owner_user_id or None, isolate_id),
+                )
+            return int(cur.rowcount)
 
     def count_indexed(self) -> int:
         return self.count()
@@ -749,20 +762,20 @@ class StrainGenotypeIndex:
             rows = self._conn.execute(
                 "SELECT isolate_id,"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
                 " GROUP_CONCAT(DISTINCT COALESCE(NULLIF(organism,''), species)) AS species,"
-                " GROUP_CONCAT(DISTINCT serotype) AS serotypes,"
-                " GROUP_CONCAT(DISTINCT mlst_st) AS sts,"
+                " json_group_array(DISTINCT serotype) AS serotypes,"
+                " json_group_array(DISTINCT mlst_st) AS sts,"
                 " COUNT(*) AS n_results, MAX(analysis_date) AS last_analysis"
                 " FROM strain_genotype_index"
                 f" WHERE isolate_id IN ({marks}) GROUP BY isolate_id",
                 tuple(chunk),
             ).fetchall()
             for r in rows:
+                raw_serotypes = json.loads(str(r["serotypes"] or "[]"))
+                raw_sts = json.loads(str(r["sts"] or "[]"))
                 out[str(r["isolate_id"])] = {
                     "species": str(r["species"] or ""),
-                    "serotypes": [
-                        s for s in str(r["serotypes"] or "").split(",") if s
-                    ],
-                    "sts": [s for s in str(r["sts"] or "").split(",") if s],
+                    "serotypes": [str(s) for s in raw_serotypes if s],
+                    "sts": [str(s) for s in raw_sts if s],
                     "n_results": int(r["n_results"]),
                     "last_analysis": str(r["last_analysis"] or ""),
                 }
@@ -1080,10 +1093,12 @@ class StrainGenotypeIndex:
                  analysis_date=excluded.analysis_date,
                  pipeline_version=excluded.pipeline_version,
                  updated_at=excluded.updated_at,
-                 specimen_id=COALESCE(
-                     NULLIF(excluded.specimen_id, ''),
-                     strain_genotype_index.specimen_id
-                 ),
+                 specimen_id=CASE WHEN ?
+                     THEN excluded.specimen_id
+                     ELSE COALESCE(
+                         NULLIF(excluded.specimen_id, ''),
+                         strain_genotype_index.specimen_id
+                     ) END,
                  isolate_id=COALESCE(
                      NULLIF(excluded.isolate_id, ''),
                      strain_genotype_index.isolate_id
@@ -1137,6 +1152,7 @@ class StrainGenotypeIndex:
                 int(n_vfdb),
                 int(n_plasmid),
                 owner_user_id or None,
+                1 if owner_authoritative else 0,
                 1 if owner_authoritative else 0,
             ),
         )
@@ -1276,8 +1292,8 @@ class StrainGenotypeIndex:
                     (isolate_id,),
                 ).fetchone()
                 if row is not None:
-                    if not specimen_id and row["specimen_id"]:
-                        specimen_id = str(row["specimen_id"])
+                    # data_db isolates.specimen_id 是权威关联：解绑/删除样本后为 NULL
+                    specimen_id = str(row["specimen_id"] or "")
                     iso_owner = str(row["owner_user_id"] or "")
             if specimen_id:
                 row = conn.execute(
@@ -1286,6 +1302,9 @@ class StrainGenotypeIndex:
                 ).fetchone()
                 if row is not None:
                     spec_owner = str(row["owner_user_id"] or "")
+                else:
+                    # specimens 行已删除：清理陈旧的 specimen_id
+                    specimen_id = ""
         owner = (spec_owner or iso_owner) or None
         return specimen_id or None, isolate_id or None, owner, True
 
@@ -1349,8 +1368,7 @@ class StrainGenotypeIndex:
                 analysis_date = started_at or created_at
                 selected[strain_id] = (sort_key, row, payload, analysis_date)
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._immediate():
             kept: set[str] = set()
             for strain_id in sorted(selected):
                 _key, row, payload, analysis_date = selected[strain_id]
@@ -1392,10 +1410,6 @@ class StrainGenotypeIndex:
                 self._conn.execute(
                     "DELETE FROM strain_genotype_index WHERE strain_id = ?", (stale,)
                 )
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.rollback()
-            raise
         return len(selected)
 
     def close(self) -> None:

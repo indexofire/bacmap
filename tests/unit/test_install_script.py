@@ -32,6 +32,7 @@ def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedP
         text=True,
         timeout=120,
         stdin=subprocess.DEVNULL,  # 模拟 `curl | bash`（stdin 不是终端）
+        start_new_session=True,  # 脱离宿主控制终端，避免 /dev/tty 阻塞非交互测试
         env=base,
     )
 

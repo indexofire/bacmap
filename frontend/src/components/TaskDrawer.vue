@@ -273,6 +273,7 @@ watch(
       curateStep.value = 'scope'
       sheetFile.value = null
       if (sheetInput.value) sheetInput.value.value = ''
+      selectedPipeline.value = ''
       speciesMode.value = ''
       speciesEscalation.value = ''
       speciesModeMax.value = ''
@@ -417,9 +418,26 @@ async function submit() {
   try {
     let task: TaskRow
     if (taskType.value === 'analyze' && inputMode.value === 'sheet' && sheetFile.value) {
+      const sheetOpts: {
+        pipeline?: string
+        species_mode?: string
+        species_escalation?: boolean
+        species_mode_max?: string
+        taxonomy_validation?: boolean
+      } = {}
+      if (selectedPipeline.value) sheetOpts.pipeline = selectedPipeline.value
+      if (speciesMode.value) sheetOpts.species_mode = speciesMode.value
+      if (speciesEscalation.value) {
+        sheetOpts.species_escalation = speciesEscalation.value === 'true'
+      }
+      if (speciesModeMax.value) sheetOpts.species_mode_max = speciesModeMax.value
+      if (taxonomyValidation.value) {
+        sheetOpts.taxonomy_validation = taxonomyValidation.value === 'true'
+      }
       task = await api.importSampleSheet(
         sheetFile.value,
         panelsLoaded.value ? selectedPanels.value : undefined,
+        sheetOpts,
       )
     } else {
       const payload: {
