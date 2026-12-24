@@ -18,9 +18,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,9 @@ from bacmap.interfaces.i18n import T
 _INSTALL_META = "install.json"
 _DEPS_FILES = ("pixi.toml", "pixi.lock", "pyproject.toml")
 _TAG_GLOB = "v*"
+_BIO_TOOLS = ("gmlst", "gside", "gspec", "gseek", "gmeta", "gaxis")
+_EXACT_SPEC_RE = re.compile(r"^==\s*([0-9A-Za-z._+-]+)$")
+_NORM_PKG_RE = re.compile(r"[-_.]+")
 
 
 # ── 定位 checkout ───────────────────────────────────────────────────────────
@@ -98,8 +103,20 @@ def _git_out(repo: Path, *args: str) -> str:
     return _git(repo, *args, check=False).stdout.strip()
 
 
-def fetch_tags(repo: Path) -> None:
-    _git(repo, "fetch", "--tags", "--quiet", "origin", check=False)
+def fetch_tags(repo: Path) -> bool:
+    """从 origin 同步发布 tag（带 ``--force``，避免远端重打/移动 tag 时本地静默卡旧）。"""
+    result = _git(repo, "fetch", "--tags", "--force", "--quiet", "origin", check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {result.returncode}"
+        safe_print(
+            T(
+                f"warning: could not fetch tags from origin ({msg}); using local tags",
+                f"警告：无法从 origin 同步 tag（{msg}），暂用本地 tag",
+            )
+        )
+        return False
+    return True
 
 
 def list_tags(repo: Path) -> list[tuple[str, str]]:
@@ -154,6 +171,263 @@ def deps_changed(repo: Path, older: str, newer: str) -> bool:
     diff = _git(repo, "diff", "--name-only", f"{older}..{newer}", check=False).stdout
     touched = {line.strip() for line in diff.splitlines() if line.strip()}
     return any(name in touched for name in _DEPS_FILES)
+
+
+# ── pixi 环境与依赖漂移检测 ──────────────────────────────────────────────────
+def _norm_pkg(name: str) -> str:
+    return _NORM_PKG_RE.sub("-", name).lower()
+
+
+def find_pixi() -> str | None:
+    """定位 pixi 可执行文件：先看显式环境变量与 PATH，再兜底 ``$PIXI_HOME`` 与 ``~/.pixi/bin``。"""
+    for env_key in ("BACMAP_PIXI_BIN", "PIXI_BIN"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cand = Path(raw).expanduser()
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    which = shutil.which("pixi")
+    if which:
+        return which
+    candidates: list[Path] = []
+    pixi_home = os.environ.get("PIXI_HOME", "").strip()
+    if pixi_home:
+        candidates.append(Path(pixi_home).expanduser() / "bin" / "pixi")
+    candidates.append(Path.home() / ".pixi" / "bin" / "pixi")
+    candidates.append(Path("/usr/local/bin/pixi"))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _load_pixi_manifest(repo: Path) -> dict[str, Any]:
+    manifest = repo / "pixi.toml"
+    if not manifest.is_file():
+        return {}
+    try:
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def declared_environments(repo: Path) -> list[str]:
+    """返回 ``pixi.toml`` 中声明的环境列表（``default`` 始终排第一）。"""
+    data = _load_pixi_manifest(repo)
+    envs = ["default"]
+    raw_envs = data.get("environments")
+    if isinstance(raw_envs, dict):
+        for name in raw_envs:
+            key = str(name).strip()
+            if key and key not in envs:
+                envs.append(key)
+    return envs
+
+
+def installed_environments(repo: Path) -> list[str]:
+    """返回本 checkout 下实际已安装的 pixi 环境（``default`` + 已存在的具名环境）。"""
+    declared = declared_environments(repo)
+    envs_dir = repo / ".pixi" / "envs"
+    if not envs_dir.is_dir():
+        return ["default"]
+    found = ["default"]
+    for name in declared:
+        if name == "default":
+            continue
+        if (envs_dir / name).is_dir():
+            found.append(name)
+    return found
+
+
+def _env_features(data: dict[str, Any], env: str) -> tuple[bool, list[str]]:
+    """返回 ``(是否包含 default feature, 附加 feature 列表)``。"""
+    if env == "default":
+        return True, []
+    raw_envs = data.get("environments")
+    if not isinstance(raw_envs, dict) or env not in raw_envs:
+        return False, []
+    entry = raw_envs[env]
+    if isinstance(entry, list):
+        return True, [str(x) for x in entry]
+    if isinstance(entry, dict):
+        include_default = not bool(entry.get("no-default-feature", False))
+        feats = entry.get("features")
+        feat_list = [str(x) for x in feats] if isinstance(feats, list) else []
+        return include_default, feat_list
+    return False, []
+
+
+def _extract_pinned_spec(raw: Any) -> tuple[str, str] | None:
+    """从 pixi pypi-dependencies 值中提取精确约束：``("version", x)`` 或 ``("rev", sha)``。"""
+    if isinstance(raw, str):
+        match = _EXACT_SPEC_RE.match(raw.strip())
+        if match:
+            return ("version", match.group(1))
+        return None
+    if isinstance(raw, dict):
+        rev = str(raw.get("rev") or "").strip()
+        if rev:
+            return ("rev", rev)
+        ver = raw.get("version")
+        if isinstance(ver, str):
+            match = _EXACT_SPEC_RE.match(ver.strip())
+            if match:
+                return ("version", match.group(1))
+    return None
+
+
+def pinned_pypi_specs(repo: Path, env: str = "default") -> dict[str, tuple[str, str]]:
+    """读取 ``pixi.toml`` 中 ``env`` 精确钉死的 PyPI/git 依赖（如 gmlst/gside/gspec/gaxis）。"""
+    data = _load_pixi_manifest(repo)
+    if not data:
+        return {}
+    include_default, features = _env_features(data, env)
+    merged: dict[str, Any] = {}
+    if include_default:
+        top = data.get("pypi-dependencies")
+        if isinstance(top, dict):
+            merged.update(top)
+    all_features = data.get("feature")
+    if isinstance(all_features, dict):
+        for feat in features:
+            feat_tbl = all_features.get(feat)
+            if isinstance(feat_tbl, dict):
+                feat_pypi = feat_tbl.get("pypi-dependencies")
+                if isinstance(feat_pypi, dict):
+                    merged.update(feat_pypi)
+    pinned: dict[str, tuple[str, str]] = {}
+    for pkg, raw in merged.items():
+        spec = _extract_pinned_spec(raw)
+        if spec is not None:
+            pinned[_norm_pkg(str(pkg))] = spec
+    return pinned
+
+
+def _env_site_packages(env_dir: Path) -> Path | None:
+    """定位 pixi 环境当前活跃 Python 的 ``site-packages``（避开残留旧 Python 版本目录）。"""
+    lib_dir = env_dir / "lib"
+    if not lib_dir.is_dir():
+        return None
+    py_bin = env_dir / "bin" / "python"
+    if py_bin.exists():
+        try:
+            target_name = py_bin.resolve().name
+            match = re.match(r"python(\d+\.\d+)", target_name)
+            if match:
+                preferred = lib_dir / f"python{match.group(1)}" / "site-packages"
+                if preferred.is_dir():
+                    return preferred
+        except OSError:
+            pass
+    candidates = sorted(
+        (p for p in lib_dir.glob("python*/site-packages") if p.is_dir()),
+        key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.name)] or [0],
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def _installed_dist_info(env_dir: Path) -> dict[str, tuple[str, str]]:
+    """扫描环境 ``site-packages/*.dist-info``，返回 ``{norm_name: (version, git_commit_id)}``。"""
+    site_pkgs = _env_site_packages(env_dir)
+    if site_pkgs is None:
+        return {}
+    installed: dict[str, tuple[str, str]] = {}
+    for dist_dir in site_pkgs.glob("*.dist-info"):
+        meta = dist_dir / "METADATA"
+        if not meta.is_file():
+            continue
+        name = ""
+        version = ""
+        try:
+            for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line:
+                    break
+                if line.startswith("Name:"):
+                    name = line.partition(":")[2].strip()
+                elif line.startswith("Version:"):
+                    version = line.partition(":")[2].strip()
+        except OSError:
+            continue
+        if not name:
+            continue
+        commit_id = ""
+        direct_url = dist_dir / "direct_url.json"
+        if direct_url.is_file():
+            try:
+                du = json.loads(direct_url.read_text(encoding="utf-8"))
+                vcs = du.get("vcs_info") if isinstance(du, dict) else None
+                if isinstance(vcs, dict):
+                    commit_id = str(vcs.get("commit_id") or "")
+            except (OSError, json.JSONDecodeError):
+                pass
+        installed[_norm_pkg(name)] = (version, commit_id)
+    return installed
+
+
+def env_tool_drift(repo: Path, envs: list[str] | None = None) -> list[dict[str, str]]:
+    """对比 ``pixi.toml`` 钉死版本与已安装环境中的实际版本，返回所有漂移项。"""
+    envs_dir = repo / ".pixi" / "envs"
+    if not envs_dir.is_dir():
+        return []
+    targets = envs if envs is not None else installed_environments(repo)
+    drifts: list[dict[str, str]] = []
+    for env in targets:
+        env_dir = envs_dir / env
+        if not env_dir.is_dir():
+            continue
+        specs = pinned_pypi_specs(repo, env)
+        if not specs:
+            continue
+        installed = _installed_dist_info(env_dir)
+        for pkg, (kind, expected) in sorted(specs.items()):
+            current = installed.get(pkg)
+            if current is None:
+                drifts.append(
+                    {
+                        "env": env,
+                        "package": pkg,
+                        "installed": "(missing)",
+                        "expected": f"@{expected}" if kind == "rev" else expected,
+                    }
+                )
+                continue
+            inst_ver, inst_rev = current
+            if kind == "version" and inst_ver != expected:
+                drifts.append(
+                    {
+                        "env": env,
+                        "package": pkg,
+                        "installed": inst_ver or "(unknown)",
+                        "expected": expected,
+                    }
+                )
+            elif kind == "rev" and (not inst_rev or not inst_rev.startswith(expected)):
+                drifts.append(
+                    {
+                        "env": env,
+                        "package": pkg,
+                        "installed": f"@{inst_rev[:7]}" if inst_rev else inst_ver,
+                        "expected": f"@{expected}",
+                    }
+                )
+    return drifts
+
+
+def installed_bio_tool_versions(repo: Path, env: str = "default") -> dict[str, str]:
+    """返回 ``env`` 中核心生信包（gmlst/gside/gspec/gseek/gmeta/gaxis）的当前安装版本。"""
+    env_dir = repo / ".pixi" / "envs" / env
+    if not env_dir.is_dir():
+        return {}
+    installed = _installed_dist_info(env_dir)
+    out: dict[str, str] = {}
+    for pkg in _BIO_TOOLS:
+        hit = installed.get(pkg)
+        if hit is not None:
+            ver, rev = hit
+            out[pkg] = f"{ver}@{rev[:7]}" if (pkg == "gaxis" and rev) else ver
+    return out
 
 
 # ── migrations ──────────────────────────────────────────────────────────────
@@ -253,6 +527,8 @@ def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any
     current_tag = head_tag(repo)
     current_commit = head_commit(repo)
     target = requested or (tags[0][0] if tags else "")
+    envs = installed_environments(repo)
+    drift = env_tool_drift(repo, envs)
 
     plan: dict[str, Any] = {
         "repo": str(repo),
@@ -264,7 +540,10 @@ def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any
         "action": "none",
         "behind": 0,
         "ahead": 0,
-        "deps_changed": False,
+        "deps_changed": bool(drift),
+        "installed_envs": envs,
+        "tool_drift": drift,
+        "tool_versions": installed_bio_tool_versions(repo),
         "databases": migration_report(home),
     }
     if not target:
@@ -282,8 +561,28 @@ def plan_update(repo: Path, home: Path, *, requested: str = "") -> dict[str, Any
 
     plan["action"] = "downgrade" if target_ancestor else "update"
     plan["behind"] = commits_between(repo, "HEAD", target) or 0
-    plan["deps_changed"] = deps_changed(repo, "HEAD", target)
+    plan["deps_changed"] = deps_changed(repo, "HEAD", target) or bool(drift)
     return plan
+
+
+def _print_deps_summary(plan: dict[str, Any]) -> None:
+    changed = bool(plan["deps_changed"])
+    envs = plan.get("installed_envs") or ["default"]
+    env_label = ", ".join(str(e) for e in envs)
+    safe_print(
+        T(
+            f"deps     : {'pixi install needed' if changed else 'unchanged'} (envs: {env_label})",
+            f"依赖     : {'需要 pixi install' if changed else '未变化'}（环境：{env_label}）",
+        )
+    )
+    for item in plan.get("tool_drift") or []:
+        safe_print(
+            f"  [{item['env']}] {item['package']}: {item['installed']} → {item['expected']}"
+        )
+    versions = plan.get("tool_versions") or {}
+    if versions:
+        summary = ", ".join(f"{k} {v}" for k, v in versions.items())
+        safe_print(T(f"tools    : {summary}", f"生信工具 : {summary}"))
 
 
 def _print_plan(plan: dict[str, Any]) -> None:
@@ -320,13 +619,7 @@ def _print_plan(plan: dict[str, Any]) -> None:
                 f" {plan['target_tag']}（{plan['behind']} 个提交）",
             )
         )
-    changed = plan["deps_changed"]
-    safe_print(
-        T(
-            f"deps     : {'pixi install needed' if changed else 'unchanged'}",
-            f"依赖     : {'需要 pixi install' if changed else '未变化'}",
-        )
-    )
+    _print_deps_summary(plan)
     for row in plan["databases"]:
         if row.get("error"):
             safe_print(T(f"  {row['db']}: {row['error']}", f"  {row['db']}：{row['error']}"))
@@ -397,6 +690,14 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         help=T("never run `pixi install`", "不执行 pixi install"),
     )
     p.add_argument(
+        "--sync-deps",
+        action="store_true",
+        help=T(
+            "force syncing all installed pixi environments (incl. gmlst/gside/gspec)",
+            "强制按 pixi.toml/pixi.lock 同步所有已安装 pixi 环境（含 gmlst/gside/gspec）",
+        ),
+    )
+    p.add_argument(
         "--no-restart",
         action="store_true",
         help=T("do not restart the running web daemon", "不重启正在运行的 Web 守护进程"),
@@ -416,30 +717,79 @@ def _emit(payload: dict[str, Any], as_json: bool) -> None:
         safe_print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
-def _update_deps(repo: Path, plan: dict[str, Any], args: argparse.Namespace) -> bool:
+def _pixi_install_cmd(pixi: str, repo: Path, env: str) -> list[str]:
+    cmd = [pixi, "install", "--manifest-path", str(repo / "pixi.toml")]
+    if (repo / "pixi.lock").is_file():
+        cmd.append("--locked")
+    if env != "default":
+        cmd.extend(["-e", env])
+    return cmd
+
+
+def _update_deps(
+    repo: Path, plan: dict[str, Any], args: argparse.Namespace
+) -> tuple[bool, list[str]]:
     if args.skip_deps:
         safe_print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
-        return False
-    if not plan["deps_changed"]:
+        return False, []
+    envs = installed_environments(repo)
+    post_drift = env_tool_drift(repo, envs)
+    force_sync = bool(getattr(args, "sync_deps", False))
+    if not (plan["deps_changed"] or post_drift or force_sync):
         safe_print(T("dependencies unchanged", "依赖未变化"))
-        return False
-    pixi = shutil.which("pixi")
-    if pixi is None:
+        return False, []
+    if args.dry_run:
         safe_print(
             T(
-                "pixi not found; run `pixi install` manually",
-                "未找到 pixi；请手动执行 pixi install",
+                f"would run pixi install for: {', '.join(envs)}",
+                f"将对以下环境执行 pixi install：{', '.join(envs)}",
             )
         )
-        return False
-    if args.dry_run:
-        safe_print(T("would run pixi install", "将执行 pixi install"))
-        return False
-    safe_print(T("installing dependencies (pixi install)…", "正在安装依赖（pixi install）…"))
-    result = subprocess.run([pixi, "install", "--manifest-path", str(repo / "pixi.toml")])
-    if result.returncode != 0:
-        raise SystemExit(T("pixi install failed", "pixi install 失败"))
-    return True
+        return False, []
+    pixi = find_pixi()
+    if pixi is None:
+        raise SystemExit(
+            T(
+                "pixi not found in PATH or ~/.pixi/bin; install pixi, set BACMAP_PIXI_BIN, "
+                "or pass --skip-deps",
+                "在 PATH 与 ~/.pixi/bin 中未找到 pixi；请安装 pixi、设置 BACMAP_PIXI_BIN，"
+                "或显式加 --skip-deps 跳过依赖同步",
+            )
+        )
+    synced: list[str] = []
+    for env in envs:
+        safe_print(
+            T(
+                f"syncing pixi environment '{env}' (pixi install)…",
+                f"正在同步 pixi 环境「{env}」（pixi install）…",
+            )
+        )
+        result = subprocess.run(_pixi_install_cmd(pixi, repo, env))
+        if result.returncode != 0:
+            raise SystemExit(
+                T(
+                    f"pixi install failed for environment '{env}'",
+                    f"pixi 环境「{env}」依赖同步失败",
+                )
+            )
+        synced.append(env)
+    versions = installed_bio_tool_versions(repo)
+    if versions:
+        summary = ", ".join(f"{k} {v}" for k, v in versions.items())
+        safe_print(T(f"synced tools: {summary}", f"已同步生信工具：{summary}"))
+    remaining = env_tool_drift(repo, envs)
+    if remaining:
+        details = "; ".join(
+            f"[{d['env']}] {d['package']}={d['installed']} (expected {d['expected']})"
+            for d in remaining
+        )
+        safe_print(
+            T(
+                f"warning: tool versions still differ from pixi.toml: {details}",
+                f"警告：以下工具版本仍与 pixi.toml 不一致：{details}",
+            )
+        )
+    return True, synced
 
 
 def _update_databases(
@@ -588,7 +938,7 @@ def run_update(args: argparse.Namespace) -> None:
     if not as_json:
         _print_plan(plan)
     code_updated = _apply_release(repo, plan, args)
-    deps_updated = _update_deps(repo, plan, args)
+    deps_updated, envs_synced = _update_deps(repo, plan, args)
     applied = _update_databases(home, plan["databases"], args)
     restarted = _maybe_restart(home, args)
     _emit(
@@ -596,6 +946,9 @@ def run_update(args: argparse.Namespace) -> None:
             **plan,
             "code_updated": code_updated,
             "deps_updated": deps_updated,
+            "envs_synced": envs_synced,
+            "tool_versions": installed_bio_tool_versions(repo),
+            "tool_drift_after": env_tool_drift(repo),
             "migrations_applied": applied,
             "restarted": restarted,
         },

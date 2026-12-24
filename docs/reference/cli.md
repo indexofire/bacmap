@@ -16,8 +16,8 @@ The `bacmap` executable has two kinds of top-level entries:
 ## `bacmap update`
 
 ```text
-bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
-              [--no-restart] [--dry-run] [--json] [--home H]
+bacmap update [--check] [--list] [--tag TAG] [--repo PATH] [--force]
+              [--skip-deps] [--sync-deps] [--no-restart] [--dry-run] [--json] [--home H]
 ```
 
 Updates follow **release tags only** (`v*`, newest by semantic version) — unpublished commits on
@@ -29,8 +29,11 @@ scripts). `--list` prints the available tags (the current one marked `*`); `--ta
 installs a specific release (downgrades allowed with a warning, schema downgrades still
 refused). If HEAD already contains commits beyond the latest tag (a development branch) nothing
 is switched. A dirty checkout refuses to switch unless `--force` (local changes are
-discarded); `pixi install`
-only runs when `pixi.toml` / `pixi.lock` / `pyproject.toml` changed; every declared numbered
+discarded); `pixi install --locked` runs whenever `pixi.toml` / `pixi.lock` / `pyproject.toml`
+changed, whenever installed pinned bioinformatics tools (`gmlst`, `gside`, `gspec`, `gseek`,
+`gmeta`, `gaxis`) drift from `pixi.toml`, or when `--sync-deps` is passed, syncing `default` and
+every other already-installed pixi environment (such as `taxonomy`, `recomb`, `dev`, `web`) with
+fallback lookup under `~/.pixi/bin/pixi`; every declared numbered
 migration is applied (ADR-13: automatic backup, IMMEDIATE transaction, downgrade refused);
 a running web daemon is restarted with the new code unless `--no-restart`. The checkout is
 located via `$BACMAP_HOME/install.json` (written by the installer), then the source layout,

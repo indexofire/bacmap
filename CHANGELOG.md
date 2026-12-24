@@ -8,7 +8,11 @@
 本版本汇集 Web 控制台 INK 2.0 视觉/图标重设计与任务提交抽屉重设计、任务页 XLSX 测序数据登记表、
 沙门菌/志贺菌物种码细分（冻结修订 v1.10.96–v1.10.100）、curate 提交前预览与特征库页、
 gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-Tk 验证、分类命名标准化、
-全仓代码质量与 AG-UI 专项审计 P0–P2 修复，以及 P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口（v1.10.101–v1.10.107）。
+全仓代码质量与 AG-UI 专项审计 P0–P2 修复，以及 P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口（v1.10.101–v1.10.108）。
+
+### `bacmap update` 同步 `pixi.toml` 生信工具依赖
+
+- 修复 `bacmap update` 无法把 `gmlst`/`gside`/`gspec`/`gseek`/`gmeta`/`gaxis` 同步到 `pixi.toml` 要求版本的 4 处问题：① `fetch_tags` 增加 `--force` 并对同步失败打印明确警告；② `find_pixi()` 补齐 `BACMAP_PIXI_BIN`/`PIXI_BIN`、`$PIXI_HOME/bin/pixi` 与 `~/.pixi/bin/pixi` 兜底探测，缺失时显式报错退出而非静默跳过；③ 新增 `env_tool_drift()` 扫描已安装 pixi 环境（`default` 及已装的 `taxonomy`/`recomb`/`dev`/`web`）的 `.dist-info` 元数据与 git `direct_url.json`，即使代码已在最新 tag、只要任一生信包版本/rev 偏离 `pixi.toml` 也会自动触发同步；④ `_update_deps()` 对全部已安装环境执行 `pixi install --manifest-path pixi.toml --locked`（避免改脏 `pixi.lock`），同步后打印工具版本汇总，并新增 `--sync-deps` 强制同步开关。同步双语 CLI/安装文档，新增 5 项单测（基线 3711 → 3716）。
 
 ### P3 架构质量治理、AG-UI 能力升级与身份删除写路径收口（冻结修订 v1.10.107）
 
@@ -20,6 +24,20 @@ gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-
 - **P3 架构与质量治理**：补全全仓最后 21 个未标注函数并全局开启 `mypy disallow_untyped_defs = true`（255 文件 0 错）；`import-linter` 契约由 6 条扩至 8 条（纳入 `bacmap.agent.chat` 与 `core`/`store`/`tools` 域内分层）；新增 `store/_sqlite.py`（13 个 store 接入）与 `core/summary_schema.py`（`SummaryView`）；从 `web/api.py` 拆出 `web/api_research.py`；新增公共 `PlanService.resolve_plan_id()` 消除 CLI 访问 `_conn()`；清理 `auth.py`/`web/research.py` 冗余代码、`ChatView.vue` 接线重命名会话、删除孤立 `SpeciesView.vue`、`SamplesView`/`PlansView` 复用 `useTableSort`；同步 `AGENTS.md` 与 `frozen-design*.md` 正文过时表述。
 - **ADR-07 身份删除写路径收口**：`tasks/records.py` 新增 `IsolateDelete`（`isolate_delete`）与 `SpecimenDelete`（`specimen_delete`）两种 `RecordKind`，`POST /api/v1/isolates/{id}/delete` 与 `POST /api/v1/specimens/{id}/delete` 统一经 `TaskType.RECORD` 提交与审计落库（保持原有 HTTP 响应与 404/409 状态码并附加 `task_id`）。
 - 测试 +31 后端 pytest（`test_agui_upgrades_backend.py` 13、`test_p3_structural_contracts.py` 11、`test_p3_interfaces_plans.py` 6、`test_p3_interfaces_plans` 含 `TestIdentityDeleteRecordTasks` 等）+ 5 前端 Node 单测（总计 16 项），基线 3680 → 3711；无数据库迁移、无破坏性接口变化；`ruff`/`mypy`/`lint-imports`(8/8)/`mkdocs build` 与前端构建全绿。
+
+### 全 tier 统一 NCBI 分类命名基准（冻结修订 v1.10.108）
+
+- gside 新增内置 GTDB→NCBI 物种转换：`analysis/taxonomy_names.py` 与随包
+  `src/gside/data/taxonomy/gtdb_ncbi_{r226,r232}_species.tsv`（基于官方 GTDB
+  R226/R232 NCBI 多数交叉表的紧凑差异表）；sourmash 与 GTDB-Tk 默认将 GTDB 物种名
+  转换为 NCBI 名称（`species_raw`/`classification` 保留原始 GTDB 溯源），并叠加
+  `Mycoplasmoides_pneumoniae`、`Parahaemophilus_parainfluenzae`、
+  `Borreliella_burgdorferi` 等当前 NCBI 重命名；mash 历史 ID 同步规范化。
+- cpin `Borrelia_burgdorferi` 更新为当前 NCBI 名 `Borreliella_burgdorferi`；
+  marker/ANI/mash 标签再次核对，无其他命名冲突。
+- bacmap `gside_species.py` 对 gtdbtk/all 优先采用 `ncbi_species`，否则回退 gside
+  已统一的 `verdict.species`；gtdbtk/all 的 `--gtdbtk-ncbi-metadata` 仍必填以获取完整
+  NCBI 谱系。双语文档与配置/规则注释同步；冻结修订 v1.10.108 与证据镜像更新。
 
 ### 分类命名标准化（冻结修订 v1.10.106）
 

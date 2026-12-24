@@ -280,9 +280,10 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 ### Upgrade
 
 ```bash
-bacmap update --list    # available release tags
-bacmap update --check   # read-only: current tag, how far behind, deps + migrations
-bacmap update           # switch to the latest tag + deps (when changed) + migrations + restart
+bacmap update --list      # available release tags
+bacmap update --check     # read-only: current tag, tool drift, deps + migrations
+bacmap update             # switch to latest tag + sync pixi envs (gmlst/gside/gspec) + migrations + restart
+bacmap update --sync-deps # force re-syncing all installed pixi environments from pixi.toml/pixi.lock
 ```
 
 ## 3. Data root and first health check
@@ -369,14 +370,14 @@ pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
 # writes validation/validation.json (CheckM2 completeness/contamination + GTDB-Tk classification)
 ```
 
-GTDB-Tk species calls use GTDB nomenclature. Place the GTDB metadata table at
+GTDB-Tk species calls use GTDB nomenclature; gside converts species results to
+the NCBI taxon-naming baseline by default. Place the GTDB metadata table at
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz` (or override
 `BACMAP_GTDBTK_NCBI_METADATA`); whenever `species_mode` or its escalation
 ladder invokes `gtdbtk`/`all`, the workflow requires this file and passes
-`--gtdbtk-ncbi-metadata` automatically. The NCBI translation is recorded in
-the auxiliary `ncbi_species` field while the primary `species` call follows
-gside's GTDB naming (sourmash and GTDB-Tk are GTDB-nomenclature layers).
-Without the file those modes fail fast.
+`--gtdbtk-ncbi-metadata` automatically. This supplies the full NCBI lineage and
+`ncbi_species`, which bacmap prefers as the species call. Without the file
+those modes fail fast.
 
 Register external tool databases in `$BACMAP_HOME/refs/manifest.json` so every run record can name
 the exact versions used:

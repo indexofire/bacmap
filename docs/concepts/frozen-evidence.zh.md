@@ -1111,3 +1111,42 @@ closure for isolate and specimen deletion.
 - `ruff check src tests`, `mypy src/bacmap` (repo-wide `disallow_untyped_defs`),
   `lint-imports` (8/8), `vue-tsc --noEmit && vite build`, `node --test` (16/16),
   `mkdocs build` and regression pytest suites (3711 collected) green.
+
+## §10.108 全 tier 统一 NCBI 分类命名基准（v1.10.108，2026-12-24）
+
+### 决策
+
+- gside 所有 tier 与 bacmap 物种适配层统一以 NCBI 分类命名为基准；GTDB 源数据层
+  （sourmash、gtdbtk）默认转换为 NCBI 物种名，同时在 `species_raw`/`classification`
+  保留原始 GTDB 溯源。
+- 当前 NCBI 重命名集中应用；marker/cpin/ANI/mash 数据标签核对并更新到当前 NCBI 名称。
+
+### 实施证据
+
+- gside `src/gside/analysis/taxonomy_names.py` + `src/gside/data/taxonomy/gtdb_ncbi_r226_species.tsv`
+  （3,166 条）与 `gtdb_ncbi_r232_species.tsv`（4,075 条）：来自官方 GTDB R226/R232 NCBI
+  多数交叉表的紧凑差异表；`gtdb_to_ncbi_species()` 在规范化前转换 GTDB 物种名，并按
+  `RS226`/`R232` 选择版本。
+- gside `species_name.py`：当前 NCBI 别名（`Mycoplasmoides_pneumoniae`、
+  `Parahaemophilus_parainfluenzae`、`Borreliella_burgdorferi`）；`sourmash_identifier.py`
+  将 `species`/`gather_partition` 转为 NCBI 并在 `species_raw` 保留原始 GTDB；
+  `gtdbtk_identifier.py` 将 `species` 转为 NCBI 并保留 `species_raw`/`classification`；
+  `--gtdbtk-ncbi-metadata` 为可选完整 NCBI 谱系。`cpin` 的 `Borrelia_burgdorferi` →
+  `Borreliella_burgdorferi`；marker/ANI/mash 复核无其他冲突。
+- bacmap `src/bacmap/workflow/scripts/gside_species.py`：`_reported_species()` 对
+  gtdbtk/all 优先取 `methods.gtdbtk.result.ncbi_species`，否则取 gside `verdict.species`
+  （已是 NCBI）；`species.smk`/`config.yaml` 注释与双语文档同步；gtdbtk/all 仍要求 metadata
+  以提供完整 NCBI 谱系。测试更新 `test_gside_species.py` 断言。
+- 审计说明：GTDB 映射表按当前 NCBI 名称重建（例如 `Raoultella_ornithinolytica`/`planticola`
+  → `Klebsiella_ornithinolytica`/`planticola`）；GTDB 将志贺菌并入大肠埃希菌（无
+  `s__Shigella` 物种），因此 sourmash/gtdbtk 对志贺菌基因组报告 `Escherichia_coli`，
+  marker/ANI/mash 保留 NCBI `Shigella`/`Shigella_*`；gside 仲裁将该类分歧标为
+  `scope=complex` / `same_genomic_species_complex`（已写入 gside modes/json-contract 文档）。
+
+### 验证
+
+- gside 全量测试（GSIDE_DB_DIR=仓库 data/db）1027 passed / 35 skipped，100% 覆盖率，
+  ruff/format/pyright/mkdocs strict 全绿。
+- bacmap 定向测试 `test_gside_species.py`、`test_species_codes.py`、
+  `test_phase0_core_correctness.py`、`test_taxonomy_workflow.py`、`test_phase2_governance.py`
+  通过；mypy/契约/mkdocs 通过；无数据库/API 迁移；基线保持 3711。

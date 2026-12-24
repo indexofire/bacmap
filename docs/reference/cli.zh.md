@@ -15,8 +15,8 @@
 ## `bacmap update`（升级）
 
 ```text
-bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
-              [--no-restart] [--dry-run] [--json] [--home H]
+bacmap update [--check] [--list] [--tag TAG] [--repo PATH] [--force]
+              [--skip-deps] [--sync-deps] [--no-restart] [--dry-run] [--json] [--home H]
 ```
 
 只跟随**发布 tag**（`v*`，按语义版本倒序取最新），不跟踪分支 HEAD——`main` 上未发布的提交不会被安装。
@@ -26,7 +26,7 @@ bacmap update [--check] [--repo PATH] [--force] [--skip-deps]
 - `--tag vX.Y.Z`：安装指定发布（允许降级，会打印警告；schema 降级仍被拒绝）；
 - 本地 HEAD 已超过最新 tag（开发分支）时**不做任何切换**，只提示；
 - 工作区有未提交改动时拒绝切换（`--force` 丢弃改动后切换）；
-- 依赖只在 `pixi.toml` / `pixi.lock` / `pyproject.toml` 变化时跑 `pixi install`（`--skip-deps` 不跑）；
+- 依赖在 `pixi.toml` / `pixi.lock` / `pyproject.toml` 变化、已安装的核心生信工具（`gmlst`/`gside`/`gspec`/`gseek`/`gmeta`/`gaxis`）版本偏离 `pixi.toml` 要求、或显式传 `--sync-deps` 时执行 `pixi install --locked`（同步 `default` 以及本机已安装的 `taxonomy`/`recomb`/`dev`/`web` 等全部环境，并兜底探测 `~/.pixi/bin/pixi`；`--skip-deps` 跳过）；
 - 数据库逐库执行已声明的编号迁移（ADR-13：迁移前自动备份、IMMEDIATE 事务、拒绝降级）；
 - 检测到 Web 守护进程在跑时用新代码重启（`--no-restart` 关闭）；
 - checkout 定位顺序：`$BACMAP_HOME/install.json`（安装器写入）→ 源码布局 → pixi 环境布局，可用 `--repo` 显式指定。

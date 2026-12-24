@@ -1146,3 +1146,46 @@ closure for isolate and specimen deletion.
 - `ruff check src tests`, `mypy src/bacmap` (repo-wide `disallow_untyped_defs`),
   `lint-imports` (8/8), `vue-tsc --noEmit && vite build`, `node --test` (16/16),
   `mkdocs build` and regression pytest suites (3711 collected) green.
+
+## §10.108 NCBI taxon-naming baseline across all gside tiers (v1.10.108, 2026-12-24)
+
+### Decision
+
+- NCBI taxon naming is the common baseline for every gside tier and bacmap's species adapter.
+  GTDB-native layers (`sourmash`, `gtdbtk`) convert species names to NCBI defaults; raw GTDB
+  provenance remains in `species_raw` / `classification`.
+- Current NCBI renames are applied centrally; marker/cpin/ANI/mash database labels are aligned
+  to current NCBI names where a conflict was found.
+
+### Implementation evidence
+
+- gside `src/gside/analysis/taxonomy_names.py` + `src/gside/data/taxonomy/gtdb_ncbi_r226_species.tsv`
+  (3,166 entries) and `gtdb_ncbi_r232_species.tsv` (4,075 entries): compact differences from
+  official GTDB R226/R232 NCBI-majority crosswalks; `gtdb_to_ncbi_species()` converts GTDB
+  species before canonicalization and selects release from `RS226`/`R232`.
+- gside `species_name.py`: current NCBI aliases (`Mycoplasmoides_pneumoniae`,
+  `Parahaemophilus_parainfluenzae`, `Borreliella_burgdorferi`); `sourmash_identifier.py`
+  converts `species`/`gather_partition` to NCBI and preserves raw GTDB in `species_raw`;
+  `gtdbtk_identifier.py` converts `species` to NCBI with raw `species_raw`/`classification`
+  preserved; `--gtdbtk-ncbi-metadata` remains optional full NCBI lineage. `cpin`
+  `Borrelia_burgdorferi` → `Borreliella_burgdorferi`; marker/ANI/mash re-audited.
+- bacmap `src/bacmap/workflow/scripts/gside_species.py`: `_reported_species()` prefers
+  `methods.gtdbtk.result.ncbi_species` for gtdbtk/all, else gside `verdict.species` (now NCBI);
+  `species.smk`/`config.yaml` comments and bilingual docs updated; metadata remains required for
+  gtdbtk/all full NCBI lineage. Tests: updated expectations in `test_gside_species.py`, plus
+  existing `test_species_codes.py`/`test_phase0_core_correctness.py` MPN/NBCI alias closures.
+- Audit notes: GTDB maps were regenerated against current NCBI names (for example
+  `Raoultella_ornithinolytica`/`planticola` → `Klebsiella_ornithinolytica`/`planticola`);
+  GTDB merges Shigella into Escherichia coli (no `s__Shigella` species), so sourmash/gtdbtk
+  report `Escherichia_coli` for Shigella genomes while marker/ANI/mash keep NCBI
+  `Shigella`/`Shigella_*`; gside arbitration marks disagreement on that pair as
+  `scope=complex` / `same_genomic_species_complex` (documented in gside modes/json-contract).
+
+### Verification
+
+- gside: full suite (GSIDE_DB_DIR=repo data/db) 1027 passed / 35 skipped (final count updated in
+  gside AGENTS), 100% coverage, ruff/format/pyright/mkdocs strict green.
+- bacmap: targeted `test_gside_species.py`, `test_species_codes.py`,
+  `test_phase0_core_correctness.py`, `test_taxonomy_workflow.py`, `test_phase2_governance.py`
+  green; `mypy`/contracts/mkdocs/docs-build green; no database/API migration; baseline stays
+  3711 (assertions updated, no test count change).

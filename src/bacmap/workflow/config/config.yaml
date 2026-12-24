@@ -49,8 +49,9 @@ species_db: ""
 species_threads: 4
 # GTDB→NCBI translation metadata for gside gtdbtk/all modes. Required whenever
 # species_mode or escalation can invoke gtdbtk/all; relative paths are resolved
-# against project_root (BACMAP_HOME); default refs/gside/. The translation is
-# recorded as auxiliary ncbi_species while the primary species stays GTDB.
+# against project_root (BACMAP_HOME); default refs/gside/. gside converts
+# GTDB-native species to the NCBI baseline; this supplies the full NCBI
+# translation and ncbi_species.
 species_ncbi_metadata: "refs/gside/bac120_metadata.tsv.gz"
 # 可选组装质量/分类验证（gside validate：CheckM2 + GTDB-Tk）。默认关闭；
 # analyze 计划/CLI 可显式设置 taxonomy_validation=true（优先于本配置）。

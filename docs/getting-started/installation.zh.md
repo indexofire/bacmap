@@ -255,9 +255,10 @@ args: ["run", "--no-capture-output", "-n", "bacmap", "bacmap", "start", "mcp"]
 ### 升级
 
 ```bash
-bacmap update --list    # 列可用发布 tag
-bacmap update --check   # 只读报告：当前 tag / 落后多少 / 依赖与迁移
-bacmap update           # 切到最新发布 tag + 依赖（仅变化时）+ 迁移数据库 + 重启
+bacmap update --list      # 列可用发布 tag
+bacmap update --check     # 只读报告：当前 tag / 生信工具版本漂移 / 依赖与迁移
+bacmap update             # 切到最新发布 tag + 同步 pixi 环境（含 gmlst/gside/gspec）+ 迁移数据库 + 重启
+bacmap update --sync-deps # 强制按 pixi.toml/pixi.lock 同步所有已安装 pixi 环境
 ```
 
 ## 3. 数据根目录与首次体检
@@ -342,12 +343,13 @@ pixi run -e taxonomy gside validate contigs.fasta -o validation --threads 8
 # 输出 validation/validation.json（CheckM2 完整度/污染 + GTDB-Tk 分类）
 ```
 
-GTDB-Tk 物种结果采用 GTDB 命名。把 GTDB metadata 表放在
+GTDB-Tk 物种结果采用 GTDB 命名；gside 默认已将其物种名转换为 NCBI 分类命名
+基准。把 GTDB metadata 表放在
 `$BACMAP_HOME/refs/gside/bac120_metadata.tsv.gz`（或用
 `BACMAP_GTDBTK_NCBI_METADATA` 覆盖）；当 `species_mode` 或升级阶梯会调用
 `gtdbtk`/`all` 时，工作流要求该文件存在并自动传入 `--gtdbtk-ncbi-metadata`。
-NCBI 译名记入辅助字段 `ncbi_species`，顶层 `species` 仍遵循 gside 的 GTDB
-命名（sourmash 与 GTDB-Tk 为 GTDB 命名层）；缺少文件时这些模式会快速失败。
+它提供完整 NCBI 谱系与 `ncbi_species`，bacmap 优先采用其物种结果；缺少文件时
+这些模式会快速失败。
 
 在 `$BACMAP_HOME/refs/manifest.json` 中登记外部工具数据库，这样每条运行记录都能写明所用
 的确切版本：

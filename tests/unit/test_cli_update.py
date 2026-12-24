@@ -11,9 +11,14 @@ from bacmap.interfaces.cli.db_inventory import schema_targets
 from bacmap.interfaces.cli.main import build_parser
 from bacmap.interfaces.cli.update_cmd import (
     _apply_release,
+    _update_deps,
     deps_changed,
+    env_tool_drift,
     fetch_tags,
+    find_pixi,
     head_tag,
+    installed_bio_tool_versions,
+    installed_environments,
     latest_tag,
     list_tags,
     plan_update,
@@ -196,3 +201,148 @@ class TestMigrations:
         _publish_tag(checkout, "v0.1.1", deps=True)
         fetch_tags(checkout)
         assert deps_changed(checkout, "HEAD", "v0.1.1") is True
+
+
+def _write_fake_dist(
+    env_dir: Path, name: str, version: str, *, commit_id: str = "", py: str = "3.12"
+) -> None:
+    dist = env_dir / "lib" / f"python{py}" / "site-packages" / f"{name}-{version}.dist-info"
+    dist.mkdir(parents=True, exist_ok=True)
+    (dist / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        encoding="utf-8",
+    )
+    if commit_id:
+        (dist / "direct_url.json").write_text(
+            f'{{"url": "https://example.com/{name}.git", '
+            f'"vcs_info": {{"vcs": "git", "commit_id": "{commit_id}"}}}}',
+            encoding="utf-8",
+        )
+
+
+class TestPixiSyncAndToolDrift:
+    def test_fetch_tags_updates_moved_remote_tag(self, checkout: Path):
+        # Move v0.1.0 on origin to a newer commit (force-retagged release).
+        scratch = checkout.parent / "scratch-retag"
+        subprocess.run(
+            ["git", "clone", "-q", str(checkout.parent / "origin.git"), str(scratch)],
+            check=True,
+        )
+        _git(scratch, "config", "user.email", "t@example.com")
+        _git(scratch, "config", "user.name", "t")
+        (scratch / "pixi.toml").write_text('[pypi-dependencies]\ngspec = "==0.11.1"\n')
+        _git(scratch, "add", "-A")
+        _git(scratch, "commit", "-q", "-m", "retag v0.1.0")
+        _git(scratch, "tag", "-f", "v0.1.0")
+        _git(scratch, "push", "-q", "origin", "main")
+        _git(scratch, "push", "-q", "--force", "origin", "refs/tags/v0.1.0")
+        expected_sha = _git(scratch, "rev-parse", "v0.1.0^{commit}")
+
+        assert fetch_tags(checkout) is True
+        assert _git(checkout, "rev-parse", "v0.1.0^{commit}") == expected_sha
+
+    def test_find_pixi_falls_back_to_home_pixi_bin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        fake_home = tmp_path / "home"
+        pixi_bin = fake_home / ".pixi" / "bin" / "pixi"
+        pixi_bin.parent.mkdir(parents=True)
+        pixi_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        pixi_bin.chmod(0o755)
+        monkeypatch.delenv("BACMAP_PIXI_BIN", raising=False)
+        monkeypatch.delenv("PIXI_BIN", raising=False)
+        monkeypatch.delenv("PIXI_HOME", raising=False)
+        monkeypatch.setattr("bacmap.interfaces.cli.update_cmd.shutil.which", lambda _: None)
+        monkeypatch.setattr("bacmap.interfaces.cli.update_cmd.Path.home", lambda: fake_home)
+        assert find_pixi() == str(pixi_bin)
+
+    def test_tool_drift_detected_across_default_and_taxonomy_envs(
+        self, checkout: Path, tmp_path: Path
+    ):
+        (checkout / "pixi.toml").write_text(
+            '[pypi-dependencies]\n'
+            'gmlst = "==0.6.4"\n'
+            'gside = "==0.2.6"\n'
+            'gspec = "==0.11.1"\n'
+            'gaxis = { git = "https://github.com/indexofire/gaxis.git", rev = "d6d8821" }\n'
+            '\n'
+            '[feature.taxonomy.pypi-dependencies]\n'
+            'gside = "==0.2.6"\n'
+            '\n'
+            '[environments]\n'
+            'taxonomy = { features = ["taxonomy"], no-default-feature = true }\n'
+            'recomb = { features = ["recomb"], no-default-feature = true }\n',
+            encoding="utf-8",
+        )
+        default_env = checkout / ".pixi" / "envs" / "default"
+        tax_env = checkout / ".pixi" / "envs" / "taxonomy"
+        _write_fake_dist(default_env, "gmlst", "0.6.3")
+        _write_fake_dist(default_env, "gside", "0.2.6")
+        _write_fake_dist(default_env, "gspec", "0.10.6")
+        _write_fake_dist(default_env, "gaxis", "0.1.0", commit_id="3db0d47abcdef")
+        _write_fake_dist(tax_env, "gside", "0.2.4")
+
+        assert installed_environments(checkout) == ["default", "taxonomy"]
+        drifts = env_tool_drift(checkout)
+        by_key = {(d["env"], d["package"]): d for d in drifts}
+        assert by_key[("default", "gmlst")]["installed"] == "0.6.3"
+        assert by_key[("default", "gmlst")]["expected"] == "0.6.4"
+        assert by_key[("default", "gspec")]["installed"] == "0.10.6"
+        assert by_key[("default", "gspec")]["expected"] == "0.11.1"
+        assert by_key[("default", "gaxis")]["expected"] == "@d6d8821"
+        assert by_key[("taxonomy", "gside")]["installed"] == "0.2.4"
+        assert ("default", "gside") not in by_key
+
+        # Even when already on the latest tag, drifted tools trigger deps_changed=True.
+        plan = plan_update(checkout, tmp_path / "home")
+        assert plan["action"] == "none"
+        assert plan["deps_changed"] is True
+        assert installed_bio_tool_versions(checkout)["gspec"] == "0.10.6"
+
+    def test_update_deps_syncs_all_installed_envs_with_locked(
+        self, checkout: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (checkout / "pixi.toml").write_text(
+            '[pypi-dependencies]\ngspec = "==0.11.1"\n'
+            '[feature.taxonomy.pypi-dependencies]\ngside = "==0.2.6"\n'
+            '[environments]\n'
+            'taxonomy = { features = ["taxonomy"], no-default-feature = true }\n',
+            encoding="utf-8",
+        )
+        _write_fake_dist(checkout / ".pixi" / "envs" / "default", "gspec", "0.10.6")
+        _write_fake_dist(checkout / ".pixi" / "envs" / "taxonomy", "gside", "0.2.4")
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr("bacmap.interfaces.cli.update_cmd.find_pixi", lambda: "/opt/bin/pixi")
+        monkeypatch.setattr("bacmap.interfaces.cli.update_cmd.subprocess.run", fake_run)
+
+        args = build_parser().parse_args(["update", "--no-restart"])
+        updated, synced = _update_deps(checkout, {"deps_changed": False}, args)
+        assert updated is True
+        assert synced == ["default", "taxonomy"]
+        assert calls == [
+            ["/opt/bin/pixi", "install", "--manifest-path", str(checkout / "pixi.toml"), "--locked"],
+            [
+                "/opt/bin/pixi",
+                "install",
+                "--manifest-path",
+                str(checkout / "pixi.toml"),
+                "--locked",
+                "-e",
+                "taxonomy",
+            ],
+        ]
+
+    def test_update_deps_errors_loudly_when_pixi_missing(
+        self, checkout: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("bacmap.interfaces.cli.update_cmd.find_pixi", lambda: None)
+        args = build_parser().parse_args(["update", "--sync-deps", "--no-restart"])
+        with pytest.raises(SystemExit) as exc:
+            _update_deps(checkout, {"deps_changed": True}, args)
+        assert "pixi" in str(exc.value.code).lower()
