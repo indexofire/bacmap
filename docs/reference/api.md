@@ -129,7 +129,7 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/trace/exports?limit=` | list exported traceability bundles in `exports/trace/` with cgMLST & SKF metadata (`data.read_all`) |
 | GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | SHA256-verify and inspect one exported bundle's cgMLST profile and SKF metadata (`data.read_all`) |
 | GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | download the full `.bacmap-trace.zip` or its `cgmlst_profile.json` / `sketch.skf` part (`data.read_all`) |
-| POST | `/api/v1/trace/compare` | ephemeral read-only `cgMLST + SKA2` comparison via multipart `.bacmap-trace.zip` upload or JSON `{"bundle_id": "..."}` (never modifies local DB; `data.read_all` + CSRF) |
+| POST | `/api/v1/trace/compare` | ephemeral read-only `cgMLST + SKA2` comparison via multipart `.bacmap-trace.zip` upload or JSON `{"bundle_id": "..."}`, with optional ST/cgMLST candidate `prefilter=auto\|cgmlst\|st\|none` & `prefilter_cgmlst_max` (never modifies local DB; `data.read_all` + CSRF) |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | gvixb views available for a run |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | historical draft assembly payload |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | latest-result draft assembly payload |

@@ -676,7 +676,7 @@ created outside the current analyze task/ingest path); existing strains are skip
 bacmap trace export <sample_id> [-o PATH] [--lab CODE] [--no-cgmlst] [--no-skf] [--tag K=V ...] [--json]
 bacmap trace list|ls [--limit N] [--json]
 bacmap trace show <bundle_id_or_path> [--alleles] [--max-alleles N] [--json]
-bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--json]
+bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--prefilter auto|cgmlst|st|none] [--prefilter-cgmlst-max N] [--json]
 ```
 
 Cross-lab desensitized traceability bundles (Mode A, `.bacmap-trace.zip`):
@@ -689,7 +689,10 @@ Cross-lab desensitized traceability bundles (Mode A, `.bacmap-trace.zip`):
   optional `--alleles`, and SKF profile key/size).
 - `compare` runs an **ephemeral read-only** dual-modality comparison (`cgMLST` same-scheme +
   `SKA2` same-species/same-`profile_key`) against this lab's local database without writing to
-  `gom.sqlite` or `snv.sqlite`.
+  `gom.sqlite` or `snv.sqlite`. Under default `--prefilter auto`, SKA2 candidates are first
+  narrowed by cgMLST distance (`<= --prefilter-cgmlst-max`, default `100`, falling back to
+  matching `mlst_st` when cgMLST is absent, while preserving untyped local isolates to avoid false
+  negatives).
 
 ## `bacmap events`
 

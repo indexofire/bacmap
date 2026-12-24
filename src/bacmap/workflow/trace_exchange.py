@@ -50,6 +50,20 @@ EXPORTS_REL_DIR = Path("exports") / "trace"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_BUNDLE_ID_RE = re.compile(r"^trc_[a-f0-9]{12,32}$")
 _DEFAULT_MIN_CGMLST_RATIO = 0.80
+_UNUSABLE_ST_TOKENS = frozenset(
+    {"", "-", "n/a", "na", "none", "unknown", "novel", "new", "unassigned"}
+)
+PrefilterMode = Literal["auto", "cgmlst", "st", "none"]
+VALID_PREFILTER_MODES: frozenset[str] = frozenset({"auto", "cgmlst", "st", "none"})
+
+
+def _normalize_st(raw: Any) -> str:
+    val = str(raw or "").strip()
+    if val.lower() in _UNUSABLE_ST_TOKENS:
+        return ""
+    if val.upper().startswith("ST") and val[2:].isdigit():
+        return val[2:]
+    return val
 
 
 def exports_dir(home: Path) -> Path:
@@ -492,15 +506,17 @@ def _compare_cgmlst_modality(
     max_cgmlst_dist: int,
     top_limit: int,
     notes: list[str],
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, dict[str, int], set[str]]:
     if query_cgmlst is None:
         notes.append("bundle does not include cgMLST profile")
-        return [], 0
+        return [], 0, {}, set()
     local_profiles = _iter_local_cgmlst_profiles(home, query_cgmlst.scheme)
     if not local_profiles:
         notes.append(f"no local cgMLST profiles found for scheme {query_cgmlst.scheme}")
-        return [], 0
+        return [], 0, {}, set()
     matches: list[dict[str, Any]] = []
+    all_distances: dict[str, int] = {}
+    local_ids = {p.sample_id for p in local_profiles}
     cap = max(0, int(max_cgmlst_dist))
     for local_prof in local_profiles:
         dist_info = cgmlst_allele_distance(query_cgmlst, local_prof)
@@ -508,6 +524,7 @@ def _compare_cgmlst_modality(
             continue
         if dist_info["comparable_ratio"] < _DEFAULT_MIN_CGMLST_RATIO:
             continue
+        all_distances[local_prof.sample_id] = int(dist_info["distance"])
         if dist_info["distance"] <= cap:
             matches.append(
                 {
@@ -522,7 +539,79 @@ def _compare_cgmlst_modality(
     matches.sort(
         key=lambda r: (r["allele_distance"], -r["comparable_loci"], r["local_sample_id"])
     )
-    return matches[:top_limit], len(local_profiles)
+    return matches[:top_limit], len(local_profiles), all_distances, local_ids
+
+
+def _select_snv_candidates(
+    peers: list[dict[str, Any]],
+    manifest: TraceBundleManifest,
+    *,
+    prefilter: PrefilterMode,
+    prefilter_cgmlst_max: int,
+    cg_distances: dict[str, int],
+    cg_local_ids: set[str],
+    notes: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """按 ST / cgMLST 对同物种 SKA2 候选池做预筛，避免大库全量 ska merge。"""
+    query_st = _normalize_st(manifest.mlst_st)
+    cohort_total = len(peers)
+    meta: dict[str, Any] = {
+        "requested": prefilter,
+        "applied": "none",
+        "cgmlst_max_dist": max(0, int(prefilter_cgmlst_max)),
+        "query_mlst_st": query_st,
+        "cohort_total": cohort_total,
+        "candidates_selected": cohort_total,
+        "skipped_by_prefilter": 0,
+    }
+    if cohort_total == 0 or prefilter == "none":
+        return peers, meta
+
+    has_cg = bool(manifest.modalities.cgmlst.included and cg_local_ids)
+    has_peer_st = any(_normalize_st(p.get("mlst_st")) for p in peers)
+
+    use_cg = prefilter == "cgmlst" or (prefilter == "auto" and has_cg)
+    if use_cg:
+        if not has_cg:
+            notes.append("prefilter=cgmlst unavailable; fell back to full species cohort")
+            meta["applied"] = "none_fallback"
+            return peers, meta
+        cg_cap = max(0, int(prefilter_cgmlst_max))
+        selected: list[dict[str, Any]] = []
+        for p in peers:
+            sid = str(p["sample_id"])
+            if sid in cg_distances:
+                if cg_distances[sid] <= cg_cap:
+                    selected.append(p)
+            elif sid not in cg_local_ids:
+                # 本地该株无 cgMLST 谱时：若双方同 ST 或本地无 ST 则兜底保留，避免漏检
+                p_st = _normalize_st(p.get("mlst_st"))
+                if not query_st or not p_st or p_st == query_st:
+                    selected.append(p)
+        meta["applied"] = "cgmlst"
+        meta["candidates_selected"] = len(selected)
+        meta["skipped_by_prefilter"] = cohort_total - len(selected)
+        return selected, meta
+
+    use_st = prefilter == "st" or (prefilter == "auto" and bool(query_st) and has_peer_st)
+    if use_st:
+        if not query_st or not has_peer_st:
+            notes.append("prefilter=st unavailable (missing MLST ST); fell back to full cohort")
+            meta["applied"] = "none_fallback"
+            return peers, meta
+        selected_st: list[dict[str, Any]] = []
+        for p in peers:
+            p_st = _normalize_st(p.get("mlst_st"))
+            # 排除明确属于不同 ST 的株；保留同 ST 及本地未分型株（不漏检）
+            if not p_st or p_st == query_st:
+                selected_st.append(p)
+        meta["applied"] = "st"
+        meta["candidates_selected"] = len(selected_st)
+        meta["skipped_by_prefilter"] = cohort_total - len(selected_st)
+        return selected_st, meta
+
+    meta["applied"] = "none_fallback"
+    return peers, meta
 
 
 def _compare_snv_modality(
@@ -535,43 +624,70 @@ def _compare_snv_modality(
     snp_threshold: int,
     snv_cfg: Any,
     ska_bin: str | None,
+    prefilter: PrefilterMode,
+    prefilter_cgmlst_max: int,
+    cg_distances: dict[str, int],
+    cg_local_ids: set[str],
     notes: list[str],
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
+    empty_pf: dict[str, Any] = {
+        "requested": prefilter,
+        "applied": "none",
+        "cgmlst_max_dist": max(0, int(prefilter_cgmlst_max)),
+        "query_mlst_st": _normalize_st(manifest.mlst_st),
+        "cohort_total": 0,
+        "candidates_selected": 0,
+        "skipped_by_prefilter": 0,
+    }
     if query_skf is None:
         notes.append("bundle does not include SKA2 .skf sketch")
-        return [], 0
+        return [], 0, empty_pf
     if not manifest.species_code or not manifest.modalities.skf.profile_key:
         notes.append("bundle SKF missing species_code or profile_key")
-        return [], 0
+        return [], 0, empty_pf
     snv_db = home / "data" / "snv.sqlite"
     if not snv_db.is_file():
         notes.append("local snv.sqlite not initialized")
-        return [], 0
+        return [], 0, empty_pf
 
-    peers = SnvIndexStore(snv_db).list_comparable_profiles(
-        manifest.species_code,
-        manifest.modalities.skf.profile_key,
-    )
-    peer_by_id: dict[str, dict[str, Any]] = {}
-    peer_skfs: list[Path] = []
-    for p in peers:
-        p_path = Path(str(p.get("skf_path") or ""))
-        if p_path.is_file():
-            peer_by_id[str(p["sample_id"])] = p
-            peer_skfs.append(p_path)
-    if not peer_skfs:
+    all_peers = [
+        p
+        for p in SnvIndexStore(snv_db).list_comparable_profiles(
+            manifest.species_code,
+            manifest.modalities.skf.profile_key,
+        )
+        if Path(str(p.get("skf_path") or "")).is_file()
+    ]
+    if not all_peers:
         notes.append(
             f"no local SKA2 profiles matching ({manifest.species_code}, "
             f"{manifest.modalities.skf.profile_key})"
         )
-        return [], 0
+        return [], 0, empty_pf
+
+    selected_peers, pf_meta = _select_snv_candidates(
+        all_peers,
+        manifest,
+        prefilter=prefilter,
+        prefilter_cgmlst_max=prefilter_cgmlst_max,
+        cg_distances=cg_distances,
+        cg_local_ids=cg_local_ids,
+        notes=notes,
+    )
+    peer_by_id = {str(p["sample_id"]): p for p in selected_peers}
+    peer_skfs = [Path(str(p["skf_path"])) for p in selected_peers]
+    if not peer_skfs:
+        notes.append(
+            f"prefilter ({pf_meta['applied']}) excluded all {len(all_peers)} local SKA2 profiles"
+        )
+        return [], 0, pf_meta
 
     pairs = compare_skf_with_cohort(
         query_skf, peer_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
     )
     if not pairs:
         notes.append("ska2 comparison unavailable or returned no pairs")
-        return [], len(peer_skfs)
+        return [], len(peer_skfs), pf_meta
 
     matches: list[dict[str, Any]] = []
     q_id = manifest.sample_id
@@ -601,7 +717,7 @@ def _compare_snv_modality(
                 }
             )
     matches.sort(key=lambda r: (r["snps"], r["local_sample_id"]))
-    return matches[:top_limit], len(peer_skfs)
+    return matches[:top_limit], len(peer_skfs), pf_meta
 
 
 def _merge_modality_matches(
@@ -673,9 +789,15 @@ def compare_trace_bundle(
     max_cgmlst_dist: int = 50,
     max_snps: int = 50,
     top_n: int = 20,
+    prefilter: PrefilterMode = "auto",
+    prefilter_cgmlst_max: int = 100,
     ska_bin: str | None = None,
 ) -> dict[str, Any]:
-    """临时只读比对外部溯源包（cgMLST + SKA2），绝不写入本实验室任何主库。"""
+    """临时只读比对外部溯源包（先按 ST/cgMLST 预筛候选株，再跑 SKA2），绝不写本地主库。"""
+    if prefilter not in VALID_PREFILTER_MODES:
+        raise ValueError(
+            f"invalid prefilter {prefilter!r}; expected one of auto, cgmlst, st, none"
+        )
     home = Path(home)
     snv_cfg = load_snv_config(home)
     top_limit = max(1, min(int(top_n), 200))
@@ -690,14 +812,19 @@ def compare_trace_bundle(
             if manifest.species_code
             else snv_cfg.alert_snp_threshold
         )
-        cg_matches, cg_compared = _compare_cgmlst_modality(
+        cg_matches, cg_compared, cg_distances, cg_local_ids = _compare_cgmlst_modality(
             home,
             query_cgmlst,
             max_cgmlst_dist=max_cgmlst_dist,
             top_limit=top_limit,
             notes=notes,
         )
-        snv_matches, snv_compared = _compare_snv_modality(
+        effective_pf_max = (
+            max(int(prefilter_cgmlst_max), int(max_cgmlst_dist))
+            if prefilter == "auto"
+            else max(0, int(prefilter_cgmlst_max))
+        )
+        snv_matches, snv_compared, prefilter_meta = _compare_snv_modality(
             home,
             manifest,
             query_skf,
@@ -706,6 +833,10 @@ def compare_trace_bundle(
             snp_threshold=snp_threshold,
             snv_cfg=snv_cfg,
             ska_bin=ska_bin,
+            prefilter=prefilter,
+            prefilter_cgmlst_max=effective_pf_max,
+            cg_distances=cg_distances,
+            cg_local_ids=cg_local_ids,
             notes=notes,
         )
 
@@ -718,7 +849,9 @@ def compare_trace_bundle(
         "query": manifest.to_wire_dict(),
         "summary": {
             "cgmlst_compared": cg_compared,
+            "snv_total_cohort": prefilter_meta["cohort_total"],
             "snv_compared": snv_compared,
+            "prefilter": prefilter_meta,
             "cgmlst_match_count": len(cg_matches),
             "snv_match_count": len(snv_matches),
             "combined_match_count": len(combined),

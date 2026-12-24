@@ -1527,7 +1527,8 @@ def _register_trace_bundle_tools(
         description=(
             "Run an ephemeral read-only dual-modality comparison (cgMLST + SKA2 .skf) of an "
             "exported/staged trace bundle inside exports/trace/ against this lab's local DB "
-            "without modifying local records. Compute-only, D2."
+            "without modifying local records. Supports ST/cgMLST candidate prefiltering "
+            "(prefilter='auto'|'cgmlst'|'st'|'none'). Compute-only, D2."
         ),
     )
     def trace_compare_export(
@@ -1535,12 +1536,30 @@ def _register_trace_bundle_tools(
         max_cgmlst_dist: int = 50,
         max_snps: int = 50,
         top_n: int = 20,
+        prefilter: str = "auto",
+        prefilter_cgmlst_max: int = 100,
     ) -> str:
         denied = guard()
         if denied is not None:
             return denied
-        from bacmap.workflow.trace_exchange import compare_trace_bundle, resolve_exported_bundle
+        from bacmap.workflow.trace_exchange import (
+            PrefilterMode,
+            compare_trace_bundle,
+            resolve_exported_bundle,
+        )
 
+        pf_map: dict[str, PrefilterMode] = {
+            "auto": "auto",
+            "cgmlst": "cgmlst",
+            "st": "st",
+            "none": "none",
+        }
+        pf_typed = pf_map.get(str(prefilter or "auto").strip().lower())
+        if pf_typed is None:
+            return json.dumps(
+                {"error": f"invalid prefilter: {prefilter!r}; expected auto|cgmlst|st|none"},
+                ensure_ascii=False,
+            )
         try:
             bpath = resolve_exported_bundle(effective_home(), bundle_id)
             res = compare_trace_bundle(
@@ -1549,6 +1568,8 @@ def _register_trace_bundle_tools(
                 max_cgmlst_dist=max(0, int(max_cgmlst_dist)),
                 max_snps=max(0, int(max_snps)),
                 top_n=max(1, min(int(top_n), 200)),
+                prefilter=pf_typed,
+                prefilter_cgmlst_max=max(0, int(prefilter_cgmlst_max)),
             )
         except (FileNotFoundError, ValueError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)

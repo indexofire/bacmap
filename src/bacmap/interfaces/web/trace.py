@@ -20,6 +20,7 @@ from bacmap.interfaces.web.auth import require_csrf
 from bacmap.interfaces.web.rbac import Permission, require_permission
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.workflow.trace_exchange import (
+    PrefilterMode,
     compare_trace_bundle,
     export_trace_bundle,
     inspect_exported_bundle,
@@ -47,6 +48,8 @@ class TraceCompareBody(BaseModel):
     max_cgmlst_dist: int = Field(default=50, ge=0, le=5000)
     max_snps: int = Field(default=50, ge=0, le=50000)
     top_n: int = Field(default=20, ge=1, le=200)
+    prefilter: PrefilterMode = "auto"
+    prefilter_cgmlst_max: int = Field(default=100, ge=0, le=5000)
 
 
 def _download_urls(bundle_id: str, manifest: dict[str, Any]) -> dict[str, str | None]:
@@ -68,6 +71,8 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
         max_cgmlst_dist: int = 50,
         max_snps: int = 50,
         top_n: int = 20,
+        prefilter: PrefilterMode = "auto",
+        prefilter_cgmlst_max: int = 100,
     ) -> dict[str, Any]:
         """临时只读比对外部溯源包（支持上传 zip 或指定 bundle_id），绝不写主库。"""
         require_permission(request, Permission.DATA_READ_ALL)
@@ -94,6 +99,8 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
                         max_cgmlst_dist=max_cgmlst_dist,
                         max_snps=max_snps,
                         top_n=top_n,
+                        prefilter=prefilter,
+                        prefilter_cgmlst_max=prefilter_cgmlst_max,
                     )
                 except (ValueError, FileNotFoundError) as exc:
                     raise HTTPException(400, str(exc)) from exc
@@ -112,6 +119,8 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
                 max_cgmlst_dist=parsed.max_cgmlst_dist,
                 max_snps=parsed.max_snps,
                 top_n=parsed.top_n,
+                prefilter=parsed.prefilter,
+                prefilter_cgmlst_max=parsed.prefilter_cgmlst_max,
             )
         except FileNotFoundError as exc:
             raise NotFound(str(exc)) from exc

@@ -652,7 +652,7 @@ final summary 回填 `strain_genotype_index`（适用于未经过当前 analyze/
 bacmap trace export <sample_id> [-o PATH] [--lab CODE] [--no-cgmlst] [--no-skf] [--tag K=V ...] [--json]
 bacmap trace list|ls [--limit N] [--json]
 bacmap trace show <bundle_id_or_path> [--alleles] [--max-alleles N] [--json]
-bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--json]
+bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--prefilter auto|cgmlst|st|none] [--prefilter-cgmlst-max N] [--json]
 ```
 
 跨实验室脱敏溯源交换包（模式 A，`.bacmap-trace.zip`）：
@@ -665,6 +665,9 @@ bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-
   SKF `profile_key`/大小）。
 - `compare` 对收到的外部交换包执行**临时只读**双模态比对（同 `scheme` 的 cgMLST + 同物种同
   `profile_key` 的 SKA2），完成后销毁临时目录，绝不写入本地 `gom.sqlite` 或 `snv.sqlite`。
+  默认 `--prefilter auto` 会先按 cgMLST 位点差（`<= --prefilter-cgmlst-max`，默认 `100`）粗筛
+  SKA2 候选菌株；无 cgMLST 时自动退化为按同 `mlst_st` 筛选（同时保留本地未分型株防止漏检），
+  也支持 `--prefilter none` 做同物种全量比对。
 
 ## `bacmap events`
 

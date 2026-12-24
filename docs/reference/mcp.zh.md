@@ -219,7 +219,7 @@ AMR 总结图工具同样仅在对话内可用，不作为 MCP 工具。
 |---|---|---|
 | `bacmap_trace_list_exports` | READ | 列出已导出的 `.bacmap-trace.zip` 交换包及 cgMLST/SKF 元数据 |
 | `bacmap_trace_inspect_export` | READ | 校验 SHA256 并查询单个交换包的 cgMLST 谱（可选位点编号）与 SKF 元数据 |
-| `bacmap_trace_compare_export` | COMPUTE | 对 `exports/trace/` 中的交换包执行临时只读 `cgMLST + SKA2` 双模态比对 |
+| `bacmap_trace_compare_export` | COMPUTE | 对 `exports/trace/` 中的交换包执行临时只读 `cgMLST + SKA2` 双模态比对（支持 `prefilter=auto\|cgmlst\|st\|none` 与 `prefilter_cgmlst_max` 预筛候选株） |
 | `bacmap_trace_snv_alerts` | READ | 查询本地 CheckM2+gside 门控 SKA2 近缘 SNV 预警（`snv.sqlite`） |
 | `bacmap_trace_snv_neighbors` | READ | 查询单株 SNV 档案、7 级 `snp_address` 与同物种最近邻 |
 

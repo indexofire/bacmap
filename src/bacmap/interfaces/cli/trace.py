@@ -167,6 +167,8 @@ def run_compare(args: argparse.Namespace) -> None:
             max_cgmlst_dist=args.max_cgmlst,
             max_snps=args.max_snps,
             top_n=args.top_n,
+            prefilter=args.prefilter,
+            prefilter_cgmlst_max=args.prefilter_cgmlst_max,
         )
     except (ValueError, FileNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -176,9 +178,14 @@ def run_compare(args: argparse.Namespace) -> None:
         return
     q = result["query"]
     s = result["summary"]
+    pf = s["prefilter"]
     safe_print(
-        f"query     : {q['sample_id']} ({q['species_code'] or '-'}, lab={q['source_lab'] or '-'}) "
-        f"[ephemeral=True, local_db_modified=False]"
+        f"query     : {q['sample_id']} ({q['species_code'] or '-'}, ST={q['mlst_st'] or '-'}, "
+        f"lab={q['source_lab'] or '-'}) [ephemeral=True, local_db_modified=False]"
+    )
+    safe_print(
+        f"prefilter : {pf['requested']} -> {pf['applied']} "
+        f"({pf['candidates_selected']}/{pf['cohort_total']} SKA2 candidates)"
     )
     safe_print(
         f"compared  : cgmlst={s['cgmlst_compared']} (matches={s['cgmlst_match_count']}), "
@@ -276,6 +283,24 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
     cmp_p.add_argument("--max-cgmlst", type=int, default=50)
     cmp_p.add_argument("--max-snps", type=int, default=50)
     cmp_p.add_argument("--top-n", type=int, default=20)
+    cmp_p.add_argument(
+        "--prefilter",
+        choices=("auto", "cgmlst", "st", "none"),
+        default="auto",
+        help=T(
+            "SKA2 candidate prefilter strategy (auto: cgMLST -> MLST ST -> full)",
+            "SKA2 候选菌株预筛策略（auto：优先 cgMLST，其次 MLST ST，否则全量）",
+        ),
+    )
+    cmp_p.add_argument(
+        "--prefilter-cgmlst-max",
+        type=int,
+        default=100,
+        help=T(
+            "max cgMLST allele distance for prefiltering SKA2 candidates",
+            "按 cgMLST 预筛 SKA2 候选株的最大位点差阈值（默认 100）",
+        ),
+    )
     add_home(cmp_p)
     add_json(cmp_p)
     cmp_p.set_defaults(func=run_compare)

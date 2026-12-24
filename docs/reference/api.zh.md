@@ -156,7 +156,7 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/trace/exports?limit=` | 列出 `exports/trace/` 中已导出的脱敏溯源包及 cgMLST/SKF 元数据（`data.read_all`） |
 | GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | 校验并查询单个已导出溯源包的 cgMLST 谱（可选位点编号）与 SKF 元数据（`data.read_all`） |
 | GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | 下载完整 `.bacmap-trace.zip` 或单独下载其中的 `cgmlst_profile.json` / `sketch.skf`（`data.read_all`） |
-| POST | `/api/v1/trace/compare` | 临时只读双模态比对（支持 multipart 上传 `.bacmap-trace.zip` 或 JSON `{"bundle_id": "..."}`；绝不写入主库；`data.read_all` + CSRF） |
+| POST | `/api/v1/trace/compare` | 临时只读双模态比对（支持 multipart 上传 `.bacmap-trace.zip` 或 JSON `{"bundle_id": "..."}`，支持 `prefilter=auto\|cgmlst\|st\|none` 与 `prefilter_cgmlst_max` 先按 ST/cgMLST 预筛 SKA2 候选株；绝不写入主库；`data.read_all` + CSRF） |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | 某运行可用的 gvixb 视图 |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | 历史运行 draft assembly 数据 |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | 最新结果 draft assembly 数据 |

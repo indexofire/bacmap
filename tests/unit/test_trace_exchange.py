@@ -79,6 +79,7 @@ def _seed_real_ska_sample(
     seq: str,
     *,
     species: str = "Salmonella enterica",
+    mlst_st: str = "11",
     comp: float = 98.0,
     cont: float = 0.5,
     run_id: str = "run-1",
@@ -121,7 +122,7 @@ def _seed_real_ska_sample(
             home,
             sample_id=sample_id,
             run_id=run_id,
-            summary_payload={"steps": {"mlst": {"st": "11"}, "snv": st}},
+            summary_payload={"steps": {"mlst": {"st": mlst_st}, "snv": st}},
         )
     return st
 
@@ -289,6 +290,111 @@ class TestTwoLabRealSka2AndCgmlstExchange:
         store_b = SnvIndexStore(home_b / "data" / "snv.sqlite")
         assert store_b.get_profile("LABA_01") is None
 
+    def test_prefilter_narrows_ska2_candidates_by_cgmlst_and_mlst_st(
+        self, tmp_path: Path
+    ) -> None:
+        if find_ska_binary() is None:
+            pytest.skip("ska2 binary not installed in this environment")
+
+        rng = random.Random(20261225)
+        base_seq = "".join(rng.choices("ACGT", k=20000))
+        base_alleles = {f"LOC_{i:02d}": i + 1 for i in range(1, 21)}
+
+        # === Lab A ===
+        home_a = tmp_path / "pf_lab_a"
+        home_a.mkdir()
+        _seed_real_ska_sample(home_a, "QA_ST11", base_seq, mlst_st="11")
+        _write_cgmlst_json(home_a, "QA_ST11", "senterica_2", base_alleles)
+
+        bundle_both = Path(export_trace_bundle(home_a, "QA_ST11", source_lab="LAB-A")["path"])
+        bundle_skf_only = Path(
+            export_trace_bundle(
+                home_a, "QA_ST11", source_lab="LAB-A", include_cgmlst=False
+            )["path"]
+        )
+
+        # === Lab B ===
+        home_b = tmp_path / "pf_lab_b"
+        home_b.mkdir()
+        # B1: close cgMLST (2 alleles) + ST11 + 2 SNPs
+        _seed_real_ska_sample(
+            home_b, "B_CLOSE_ST11", _mutate(base_seq, [2000, 9000]), mlst_st="11", run_id="b1"
+        )
+        _write_cgmlst_json(
+            home_b, "B_CLOSE_ST11", "senterica_2", {**base_alleles, "LOC_01": 99, "LOC_02": 99}
+        )
+        # B2: far cgMLST (18 alleles) + different ST34 + 4 SNPs (intentionally close seq to prove
+        # prefilter skips it when cgMLST/ST prefilter is active, while prefilter='none' finds it!)
+        _seed_real_ska_sample(
+            home_b,
+            "B_FARCG_ST34",
+            _mutate(base_seq, [1000, 3000, 5000, 7000]),
+            mlst_st="34",
+            run_id="b2",
+        )
+        _write_cgmlst_json(
+            home_b,
+            "B_FARCG_ST34",
+            "senterica_2",
+            {k: (v + 500 if int(k.split("_")[1]) <= 18 else v) for k, v in base_alleles.items()},
+        )
+        # B3: missing cgMLST in Lab B, same ST11 + 3 SNPs -> retained as fallback under cgmlst/st!
+        _seed_real_ska_sample(
+            home_b,
+            "B_NOCG_ST11",
+            _mutate(base_seq, [4000, 8000, 12000]),
+            mlst_st="11",
+            run_id="b3",
+        )
+        # B4: missing cgMLST AND missing ST -> retained under ST prefilter (never silently drops untyped)
+        _seed_real_ska_sample(
+            home_b,
+            "B_UNTYPED",
+            _mutate(base_seq, [6000, 14000, 15000, 16000, 17000]),
+            mlst_st="",
+            run_id="b4",
+        )
+
+        # 1) auto with cgMLST + SKF and tight prefilter_cgmlst_max=10 -> skips B_FARCG_ST34!
+        res_cg = compare_trace_bundle(
+            home_b,
+            bundle_both,
+            max_cgmlst_dist=10,
+            max_snps=50,
+            prefilter="auto",
+            prefilter_cgmlst_max=10,
+        )
+        pf_cg = res_cg["summary"]["prefilter"]
+        assert pf_cg["applied"] == "cgmlst"
+        assert pf_cg["cohort_total"] == 4
+        assert pf_cg["candidates_selected"] == 3
+        assert pf_cg["skipped_by_prefilter"] == 1
+        assert {m["local_sample_id"] for m in res_cg["snv_matches"]} == {
+            "B_CLOSE_ST11",
+            "B_NOCG_ST11",
+            "B_UNTYPED",
+        }
+
+        # 2) auto with SKF-only bundle (no cgMLST) -> automatically falls back to MLST ST=11!
+        res_st = compare_trace_bundle(
+            home_b, bundle_skf_only, max_snps=50, prefilter="auto"
+        )
+        pf_st = res_st["summary"]["prefilter"]
+        assert pf_st["applied"] == "st"
+        assert pf_st["query_mlst_st"] == "11"
+        assert pf_st["cohort_total"] == 4
+        assert pf_st["candidates_selected"] == 3
+        assert pf_st["skipped_by_prefilter"] == 1
+        assert "B_FARCG_ST34" not in {m["local_sample_id"] for m in res_st["snv_matches"]}
+
+        # 3) prefilter="none" compares all 4 local profiles including B_FARCG_ST34.
+        res_none = compare_trace_bundle(
+            home_b, bundle_skf_only, max_snps=50, prefilter="none"
+        )
+        assert res_none["summary"]["prefilter"]["applied"] == "none"
+        assert res_none["summary"]["prefilter"]["candidates_selected"] == 4
+        assert "B_FARCG_ST34" in {m["local_sample_id"] for m in res_none["snv_matches"]}
+
 
 class TestTraceCliWebAndMcpInterfaces:
     def test_cli_trace_export_list_show_compare(
@@ -350,12 +456,24 @@ class TestTraceCliWebAndMcpInterfaces:
         assert show_out["cgmlst"]["alleles"]["L1"] == 1
         assert show_out["skf"]["kmer_size"] == 31
 
-        # Compare Lab A bundle against Lab B via CLI
+        # Compare Lab A bundle against Lab B via CLI (with explicit prefilter option)
         cli_main.main(
-            ["trace", "compare", exp_out["path"], "--home", str(home_b), "--json"]
+            [
+                "trace",
+                "compare",
+                exp_out["path"],
+                "--home",
+                str(home_b),
+                "--prefilter",
+                "auto",
+                "--prefilter-cgmlst-max",
+                "50",
+                "--json",
+            ]
         )
         cmp_out = json.loads(capsys.readouterr().out)
         assert cmp_out["local_db_modified"] is False
+        assert cmp_out["summary"]["prefilter"]["applied"] == "cgmlst"
         assert cmp_out["combined_matches"][0]["local_sample_id"] == "CLI_B1"
         assert cmp_out["combined_matches"][0]["snps"] == 2
         assert cmp_out["combined_matches"][0]["cgmlst_distance"] == 1
@@ -437,13 +555,14 @@ class TestTraceCliWebAndMcpInterfaces:
         try:
             client_b = TestClient(create_app(engine_b), base_url="http://127.0.0.1:8800")
             r_cmp = client_b.post(
-                "/api/v1/trace/compare",
+                "/api/v1/trace/compare?prefilter=auto&prefilter_cgmlst_max=50",
                 files={"file": ("WEB_A1.bacmap-trace.zip", bundle_bytes, "application/zip")},
             )
             assert r_cmp.status_code == 200, r_cmp.text
             cmp_body = r_cmp.json()
             assert cmp_body["ephemeral"] is True
             assert cmp_body["local_db_modified"] is False
+            assert cmp_body["summary"]["prefilter"]["applied"] == "cgmlst"
             assert cmp_body["combined_matches"][0]["local_sample_id"] == "WEB_B1"
             assert cmp_body["combined_matches"][0]["snps"] == 1
             assert cmp_body["combined_matches"][0]["cgmlst_distance"] == 0
@@ -513,12 +632,19 @@ class TestTraceCliWebAndMcpInterfaces:
         bad = _call("bacmap_trace_inspect_export", {"bundle_id": "../secret"})
         assert "error" in bad
 
-        # Ephemeral compare against local lab DB via MCP
-        compared = _call("bacmap_trace_compare_export", {"bundle_id": bid})
+        # Ephemeral compare against local lab DB via MCP (including prefilter validation)
+        compared = _call(
+            "bacmap_trace_compare_export",
+            {"bundle_id": bid, "prefilter": "auto", "prefilter_cgmlst_max": 50},
+        )
         assert compared["ephemeral"] is True
         assert compared["local_db_modified"] is False
+        assert compared["summary"]["prefilter"]["applied"] == "cgmlst"
         matched_ids = {m["local_sample_id"] for m in compared["combined_matches"]}
         assert "MCP_02" in matched_ids
+
+        bad_pf = _call("bacmap_trace_compare_export", {"bundle_id": bid, "prefilter": "bogus"})
+        assert "error" in bad_pf
 
         # SNV alerts & neighbors via MCP
         alerts = _call("bacmap_trace_snv_alerts", {"species_code": "SEN"})

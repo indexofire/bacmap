@@ -19,7 +19,7 @@ gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-
   - CLI（`interfaces/cli/trace.py`）：新增 `bacmap trace export|list|show|compare`（支持 `--alleles`、`--tag`、`--no-skf`/`--no-cgmlst`、`--json`）。
   - Web（`interfaces/web/trace.py`）：新增 `POST /api/v1/trace/export/{sample_id}`、`GET /api/v1/trace/exports`、`GET /api/v1/trace/exports/{bundle_id}`、`GET /api/v1/trace/exports/{bundle_id}/download?part=bundle|manifest|cgmlst|skf` 及 `POST /api/v1/trace/compare`（支持 multipart 上传外部交换包或指定 `bundle_id`，`DATA_READ_ALL` + CSRF）。
   - MCP（`interfaces/mcp/server.py`）：新增 5 项 D2 只读/计算工具 `bacmap_trace_list_exports`、`bacmap_trace_inspect_export`、`bacmap_trace_compare_export`、`bacmap_trace_snv_alerts`、`bacmap_trace_snv_neighbors`（默认 cloud D1 隐藏，严格封闭在 `exports/trace/`，无写盘入口）。
-- 新增 `tests/unit/test_trace_exchange.py`（7 项测试，含真实 `ska 0.5.1` + cgMLST 双实验室端到端溯源与 CLI/Web/MCP 全接口验证），基线 3732 → 3739；同步双语 CLI/API/MCP 文档、冻结修订 `v1.10.110` 与证据镜像。
+- 新增 `tests/unit/test_trace_exchange.py`（8 项测试，含真实 `ska 0.5.1` + cgMLST 双实验室端到端、ST/cgMLST 候选株预筛 `prefilter=auto|cgmlst|st|none` 与 CLI/Web/MCP 全接口验证），基线 3732 → 3740；同步双语 CLI/API/MCP 文档、冻结修订 `v1.10.110` 与证据镜像。
 
 ### CheckM2 + gside 双门控 SKA2 增量 SNV 溯源预警（冻结修订 v1.10.109）
 
