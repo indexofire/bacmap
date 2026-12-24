@@ -646,6 +646,28 @@ final summary 回填 `strain_genotype_index`（适用于未经过当前 analyze/
 `--backfill-metadata` 只更新新增列（specimen/isolate、组装指标、AMR 计数、owner），
 保留已有 object_id/分型/GOM 关联；v1.10.49 升级后建议执行一次。
 
+## `bacmap pipeline`
+
+```text
+bacmap pipeline list|ls [--json]
+bacmap pipeline modules [--json]
+bacmap pipeline show <name_or_yaml> [--yaml] [--json]
+bacmap pipeline validate <name_or_yaml> [--json]
+bacmap pipeline apply <file.yaml> [--name NAME] [--set-default] [--json]
+bacmap pipeline set-default <name> [--json]
+bacmap pipeline export <name> [-o FILE]
+bacmap pipeline delete <name> [--json]
+```
+
+定义、校验与管理声明式 Snakemake `analyze` 分析流程模板（`bacmap.pipeline/1`，存储于
+`$BACMAP_HOME/config/pipelines/`）：
+
+- 内置只读预设（`full`、`fast-surveillance`、`qc-assembly-only`）开箱即用；管理员可保存
+  自定义 YAML 模板并将任意合法模板设为默认 `analyze` 流程。
+- 管理员放置于本地受控目录 `$BACMAP_HOME/workflows/custom_rules/` 的自定义 `.smk` 模块
+  （配对 `<name>.smk` + `<name>.module.yaml`）会被自动发现并纳入 DAG 端口与路径安全校验。
+- 逐任务覆盖：`bacmap task submit --type analyze --pipeline <模板名或YAML文件> ...`。
+
 ## `bacmap trace`
 
 ```text

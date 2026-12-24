@@ -9,7 +9,13 @@ import { api } from '../api'
 import { appUrl, displaySpecies, fmtBytes } from '../lib/format'
 import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
-import type { CurateCandidateView, PanelOption, SpeciesSummary, TaskRow } from '../types'
+import type {
+  CurateCandidateView,
+  PanelOption,
+  PipelineSummaryRow,
+  SpeciesSummary,
+  TaskRow,
+} from '../types'
 
 const props = defineProps<{
   open: boolean
@@ -43,6 +49,10 @@ const speciesMode = ref('')
 const speciesEscalation = ref('')
 const speciesModeMax = ref('')
 const taxonomyValidation = ref('')
+// v1.10.111：可定制 analyze 分析流程模板；空串=沿用管理员设定的默认流程。
+const pipelines = ref<PipelineSummaryRow[]>([])
+const defaultPipelineName = ref('full')
+const selectedPipeline = ref('')
 const panelsLoading = ref(false)
 const panelsLoaded = ref(false)
 const panelsError = ref(false)
@@ -284,7 +294,14 @@ async function loadPanels() {
   panelsLoading.value = true
   panelsError.value = false
   try {
-    const data = await api.selectionPanels()
+    const [data, pipeRes] = await Promise.all([
+      api.selectionPanels(),
+      api.listPipelines().catch(() => null),
+    ])
+    if (pipeRes) {
+      pipelines.value = pipeRes.items.filter((row) => row.valid)
+      defaultPipelineName.value = pipeRes.default
+    }
     panelGroups.value = data.panel_groups
     panelOptions.value = data.panel_options
     const installed = new Set(
@@ -414,6 +431,7 @@ async function submit() {
         species_escalation?: boolean
         species_mode_max?: string
         taxonomy_validation?: boolean
+        pipeline?: string
       } = {
         task_type: taskType.value,
         samples: samples.value,
@@ -425,6 +443,7 @@ async function submit() {
       }
       if (taskType.value === 'analyze') {
         // 只有用户显式选择的项才发送；空值沿用部署 config.yaml 默认。
+        if (selectedPipeline.value) payload.pipeline = selectedPipeline.value
         if (speciesMode.value) payload.species_mode = speciesMode.value
         if (speciesEscalation.value) {
           payload.species_escalation = speciesEscalation.value === 'true'
@@ -688,6 +707,38 @@ async function submit() {
               >
                 暂无已安装数据库
               </span>
+            </section>
+
+            <section v-if="pipelines.length" class="task-section">
+              <div class="task-section__head">
+                <span
+                  class="task-section__label"
+                  title="选择本次 analyze 运行的分析流程模板；留空则使用管理员在「流程编排」设定的默认流程。"
+                >
+                  分析流程模板
+                </span>
+                <span
+                  class="task-hint"
+                  title="管理员可在「管理后台 → 流程编排」通过拖拽 .smk 模块自定义流程模板并设置默认 analyze 流程。"
+                >
+                  <Icon name="info" :size="13" />
+                </span>
+              </div>
+              <div class="task-options">
+                <label class="task-option" for="task-pipeline-template">
+                  <span class="task-option__label">流程模板</span>
+                  <select
+                    id="task-pipeline-template"
+                    v-model="selectedPipeline"
+                    class="select task-select"
+                  >
+                    <option value="">管理员默认（{{ defaultPipelineName }}）</option>
+                    <option v-for="tpl in pipelines" :key="tpl.name" :value="tpl.name">
+                      {{ tpl.title }} ({{ tpl.name }}){{ tpl.is_default ? ' · 默认' : '' }}
+                    </option>
+                  </select>
+                </label>
+              </div>
             </section>
 
             <section class="task-section">

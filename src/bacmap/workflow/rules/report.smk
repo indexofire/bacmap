@@ -23,26 +23,54 @@ def _report_inputs(wc):
     - cohort recombination JSON for active SNP groups whose registry plan has
       ``recombination: true``.
     """
+    active_mods = globals().get("ACTIVE_MODULES")
+    has_qc = (wc.sample in READS_SAMPLES) and (active_mods is None or "qc" in active_mods)
     files = _routing_report_inputs(
         wc.sample,
         SAMPLES_DF.loc[wc.sample, "species"],
         str(WORKDIR),
-        has_qc=wc.sample in READS_SAMPLES,
+        has_qc=has_qc,
         selection=TOOL_SELECTION,
     )
-    if _CGMLST_SAMPLE_SCHEME.get(wc.sample, ""):
+    if active_mods is not None:
+        if "mlst" not in active_mods:
+            files.pop("mlst", None)
+            files.pop("tgmlst", None)
+        if "amr" not in active_mods:
+            files.pop("amrfinderplus", None)
+        if "gspec_typing" not in active_mods:
+            files.pop("gspec_typing", None)
+        if "panel_screens" not in active_mods:
+            for _k in [k for k in files if k.startswith("panel_")]:
+                files.pop(_k, None)
+        if "dec_shigella" not in active_mods:
+            files.pop("pathotype", None)
+        if "annotation" not in active_mods:
+            files.pop("annotation", None)
+
+    if _CGMLST_SAMPLE_SCHEME.get(wc.sample, "") and (
+        active_mods is None or "cgmlst" in active_mods
+    ):
         files["cgmlst"] = f"{WORKDIR}/{wc.sample}/typing/cgmlst.json"
-    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False):
+    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False) and (
+        active_mods is None or "taxonomy_validate" in active_mods
+    ):
         files["taxonomy_validation"] = (
             f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"
         )
-    if globals().get("SNV_SKA_ACTIVE", False):
+    if globals().get("CHECKM2_QC_ACTIVE", globals().get("SNV_SKA_ACTIVE", False)):
         files["checkm2"] = f"{WORKDIR}/{wc.sample}/qc/checkm2.json"
+    if globals().get("SNV_SKA_ACTIVE", False):
         files["snv"] = f"{WORKDIR}/{wc.sample}/snv/ska_status.json"
-    for _group, _members in _GROUP_SAMPLES.items():
-        if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
-            files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
-            break
+    if active_mods is None or ("recombination" in active_mods and "snp" in active_mods):
+        for _group, _members in _GROUP_SAMPLES.items():
+            if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
+                files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
+                break
+    for _cid, _tpl in (globals().get("PIPELINE_CUSTOM_TARGETS") or {}).items():
+        if _tpl:
+            _safe_key = "custom_" + _cid.replace(":", "_")
+            files[_safe_key] = str(_tpl).format(workdir=str(WORKDIR), sample=wc.sample)
     return files
 
 

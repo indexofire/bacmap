@@ -59,6 +59,12 @@ const router = createRouter({
       meta: { title: '数据库管理', roles: ['admin'] },
     },
     {
+      path: '/admin/pipelines',
+      name: 'admin-pipelines',
+      component: () => import('./views/AdminPipelinesView.vue'),
+      meta: { title: '流程编排', roles: ['admin'] },
+    },
+    {
       path: '/specimens',
       name: 'specimens',
       component: () => import('./views/SpecimensView.vue'),

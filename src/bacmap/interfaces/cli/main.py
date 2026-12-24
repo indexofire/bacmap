@@ -787,13 +787,14 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         or args.species_escalation is not None
         or args.species_mode_max is not None
         or args.taxonomy_validation is not None
+        or bool(getattr(args, "pipeline", ""))
     ):
         raise SystemExit(
             T(
                 "--annotation/--species/--species-mode/--species-escalation/"
-                "--species-mode-max/--taxonomy-validation only apply to --type analyze",
+                "--species-mode-max/--taxonomy-validation/--pipeline only apply to --type analyze",
                 "--annotation/--species/--species-mode/--species-escalation/"
-                "--species-mode-max/--taxonomy-validation 仅适用于 --type analyze",
+                "--species-mode-max/--taxonomy-validation/--pipeline 仅适用于 --type analyze",
             )
         )
     if args.type != "analyze" and args.panel_databases:
@@ -871,6 +872,17 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
             params["species_mode_max"] = args.species_mode_max
         if args.taxonomy_validation is not None:
             params["taxonomy_validation"] = args.taxonomy_validation
+        if getattr(args, "pipeline", ""):
+            from bacmap.store.pipelines import resolve_pipeline
+
+            try:
+                p_defn, p_val = resolve_pipeline(Path(args.home), args.pipeline)
+            except (FileNotFoundError, ValueError) as exc:
+                raise SystemExit(str(exc)) from exc
+            if not p_val.valid:
+                raise SystemExit("invalid pipeline: " + "; ".join(p_val.errors))
+            cand_p = Path(args.pipeline).expanduser()
+            params["pipeline"] = str(cand_p.resolve()) if cand_p.is_file() else p_defn.name
     if args.resource_profile and args.type in ("analyze", "reanalyze"):
         params["resource_profile"] = args.resource_profile
     if args.panel_databases and args.type == "analyze":
@@ -1512,6 +1524,14 @@ def build_parser() -> argparse.ArgumentParser:
             "主机资源档位（auto 按 CPU 负载与可用内存自动限流）",
         ),
     )
+    t_sub.add_argument(
+        "--pipeline",
+        default="",
+        help=T(
+            "analyze pipeline template name or local YAML file (default: admin default)",
+            "analyze 分析流程模板名或本地 YAML 文件（缺省使用管理员默认流程）",
+        ),
+    )
     t_sub.add_argument("--by", default="cli", help=T("submitter", "提交者"))
     _add_home(t_sub)
     _add_json(t_sub)
@@ -1601,6 +1621,7 @@ def build_parser() -> argparse.ArgumentParser:
     from bacmap.interfaces.cli.isolates import add_parser as add_isolate_parser
     from bacmap.interfaces.cli.ops import add_parser as add_ops_parser
     from bacmap.interfaces.cli.personal import add_parser as add_personal_parser
+    from bacmap.interfaces.cli.pipeline_cmd import add_parser as add_pipeline_parser
     from bacmap.interfaces.cli.quickwin import add_parser as add_quickwin_parser
     from bacmap.interfaces.cli.records import add_parser as add_record_parser
     from bacmap.interfaces.cli.research import add_parser as add_research_parser
@@ -1621,6 +1642,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_trace_parser(sub, _add_home, _add_json)
     add_user_parser(sub, _add_home, _add_json)
     add_personal_parser(sub, _add_home, _add_json)
+    add_pipeline_parser(sub, _add_home, _add_json)
     add_ops_parser(sub, _add_home, _add_json)
     add_quickwin_parser(sub, _add_home, _add_json)
 

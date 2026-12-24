@@ -670,6 +670,29 @@ with links. `reindex` backfills `strain_genotype_index` from existing final summ
 created outside the current analyze task/ingest path); existing strains are skipped unless
 `--force`. It does not create GOM objects or change results.
 
+## `bacmap pipeline`
+
+```text
+bacmap pipeline list|ls [--json]
+bacmap pipeline modules [--json]
+bacmap pipeline show <name_or_yaml> [--yaml] [--json]
+bacmap pipeline validate <name_or_yaml> [--json]
+bacmap pipeline apply <file.yaml> [--name NAME] [--set-default] [--json]
+bacmap pipeline set-default <name> [--json]
+bacmap pipeline export <name> [-o FILE]
+bacmap pipeline delete <name> [--json]
+```
+
+Define, validate, and manage declarative Snakemake `analyze` pipeline templates
+(`bacmap.pipeline/1`, stored in `$BACMAP_HOME/config/pipelines/`):
+
+- Built-in presets (`full`, `fast-surveillance`, `qc-assembly-only`) are read-only; admins may save
+  custom YAML templates and set any valid template as the default `analyze` pipeline.
+- Local admin-placed custom `.smk` modules under `$BACMAP_HOME/workflows/custom_rules/`
+  (`<name>.smk` + `<name>.module.yaml`) are automatically discovered and validated for port
+  compatibility and path confinement.
+- Per-task override: `bacmap task submit --type analyze --pipeline <name_or_yaml> ...`.
+
 ## `bacmap trace`
 
 ```text

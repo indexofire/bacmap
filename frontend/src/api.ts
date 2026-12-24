@@ -62,6 +62,12 @@ import type {
   DatabaseStatus,
   GsidePayload,
   GmlstPayload,
+  PipelineDetailResponse,
+  PipelineEdge,
+  PipelineModuleSpec,
+  PipelineNode,
+  PipelineSummaryRow,
+  PipelineValidationResult,
 } from './types'
 
 export class ApiError extends Error {
@@ -488,6 +494,7 @@ export const api = {
     species_escalation?: boolean
     species_mode_max?: string
     taxonomy_validation?: boolean
+    pipeline?: string
   }) => request<TaskRow>('/tasks', json(body)),
   importSampleSheet: async (file: File, panelDatabases?: string[]) => {
     const body = new FormData()
@@ -1084,4 +1091,47 @@ export const api = {
     ),
   dismissResearchMatch: (id: string) =>
     request<{ ok: boolean }>(`/research/matches/${encodeURIComponent(id)}/dismiss`, json({})),
+
+  // v1.10.111：可定制 analyze Snakemake 分析流程编排
+  listPipelineModules: () =>
+    request<{
+      items: PipelineModuleSpec[]
+      total: number
+      custom_rules_dir_hint: string
+      custom_count: number
+      custom_dir_exists: boolean
+    }>('/pipelines/modules'),
+  listPipelines: () =>
+    request<{ default: string; items: PipelineSummaryRow[]; total: number }>('/pipelines'),
+  getPipeline: (name: string) =>
+    request<PipelineDetailResponse>(`/pipelines/${encodeURIComponent(name)}`),
+  validatePipeline: (body: {
+    name?: string
+    title?: string
+    description?: string
+    nodes?: PipelineNode[]
+    edges?: PipelineEdge[]
+    yaml_text?: string
+  }) => request<PipelineValidationResult>('/pipelines/validate', json(body)),
+  savePipeline: (
+    name: string,
+    body: {
+      title?: string
+      description?: string
+      nodes?: PipelineNode[]
+      edges?: PipelineEdge[]
+      yaml_text?: string
+      set_default?: boolean
+    },
+  ) =>
+    request<PipelineDetailResponse>(`/pipelines/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  setDefaultPipeline: (name: string) =>
+    request<{ default: string }>(`/pipelines/${encodeURIComponent(name)}/default`, json({})),
+  deletePipeline: (name: string) =>
+    request<{ deleted: string }>(`/pipelines/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
 }

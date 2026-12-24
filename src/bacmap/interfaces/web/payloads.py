@@ -80,6 +80,7 @@ def submit_task_payload(
     species_escalation: bool | None = None,
     species_mode_max: str | None = None,
     taxonomy_validation: bool | None = None,
+    pipeline: str | None = None,
 ) -> tuple[TaskType, dict[str, Any]]:
     """提交表单/JSON → (任务类型, 引擎参数)；非法值抛 HTTPException。"""
     try:
@@ -97,12 +98,13 @@ def submit_task_payload(
             species_escalation,
             species_mode_max,
             taxonomy_validation,
+            pipeline,
         )
     ):
         raise HTTPException(
             400,
             "species_mode/species_escalation/species_mode_max/"
-            "taxonomy_validation only apply to analyze tasks",
+            "taxonomy_validation/pipeline only apply to analyze tasks",
         )
     params: dict[str, Any] = {}
     sample_list = _samples_from(samples)
@@ -133,6 +135,13 @@ def submit_task_payload(
         species_mode_max=species_mode_max,
         taxonomy_validation=taxonomy_validation,
     )
+    if pipeline is not None and str(pipeline).strip():
+        from bacmap.core.pipeline.definitions import SAFE_PIPELINE_NAME_RE
+
+        slug = str(pipeline).strip().lower()
+        if not SAFE_PIPELINE_NAME_RE.match(slug):
+            raise HTTPException(400, f"非法流程模板名称: {pipeline}")
+        params["pipeline"] = slug
     return tt, params
 
 

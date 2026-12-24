@@ -130,6 +130,13 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | SHA256-verify and inspect one exported bundle's cgMLST profile and SKF metadata (`data.read_all`) |
 | GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | download the full `.bacmap-trace.zip` or its `cgmlst_profile.json` / `sketch.skf` part (`data.read_all`) |
 | POST | `/api/v1/trace/compare` | ephemeral read-only `cgMLST + SKA2` comparison via multipart `.bacmap-trace.zip` upload or JSON `{"bundle_id": "..."}`, with optional ST/cgMLST candidate `prefilter=auto\|cgmlst\|st\|none` & `prefilter_cgmlst_max` (never modifies local DB; `data.read_all` + CSRF) |
+| GET | `/api/v1/pipelines/modules` | list built-in `.smk` modules and scanned local `workflows/custom_rules/` custom modules with port & parameter contracts (`task.submit`) |
+| GET | `/api/v1/pipelines` | list built-in and custom `analyze` pipeline templates plus active `default` name (`task.submit`) |
+| GET | `/api/v1/pipelines/{name}` | fetch one pipeline definition (nodes/edges), DAG validation result, and YAML (`task.submit`) |
+| POST | `/api/v1/pipelines/validate` | live-validate a canvas graph or YAML text for DAG acyclicity and port compatibility (`task.submit` + CSRF) |
+| PUT | `/api/v1/pipelines/{name}` | create or update a custom `analyze` pipeline template (admin `system.manage` + CSRF; refuses built-in names) |
+| POST | `/api/v1/pipelines/{name}/default` | set the system default `analyze` pipeline template (admin `system.manage` + CSRF) |
+| DELETE | `/api/v1/pipelines/{name}` | delete a custom pipeline template (admin `system.manage` + CSRF; refuses built-in or active default) |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | gvixb views available for a run |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | historical draft assembly payload |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | latest-result draft assembly payload |

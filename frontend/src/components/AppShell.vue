@@ -150,6 +150,7 @@ const groups = computed(() => {
   }
   if (isAdmin.value) {
     system.push(
+      { to: '/admin/pipelines', label: '流程编排', icon: 'plans' },
       { to: '/admin/databases', label: '数据库管理', icon: 'database' },
       { to: '/admin/users', label: '用户管理', icon: 'users' },
     )

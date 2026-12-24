@@ -136,7 +136,8 @@ if _snv_path:
     if isinstance(_snv, dict):
         summary["steps"]["snv"] = _snv
 
-mlst_text = read_file(snakemake.input.mlst, "")
+_mlst_path = opt_input("mlst")
+mlst_text = read_file(_mlst_path, "") if _mlst_path else "N/A"
 # v1.10.26：MLST 结果统一为 JSON（gmlst --format json）；旧运行目录的 TSV
 # 文本仍由 parse_mlst 兼容。summary 内嵌归一结构供视图/报告/校验直接消费。
 summary["steps"]["mlst"] = parse_mlst(mlst_text) if mlst_text != "N/A" else {
@@ -144,8 +145,8 @@ summary["steps"]["mlst"] = parse_mlst(mlst_text) if mlst_text != "N/A" else {
     "scheme": "",
     "alleles": {},
 }
-if mlst_text.startswith("{"):
-    for _key, _value in _row_diagnostics(read_json(snakemake.input.mlst, {})).items():
+if _mlst_path and mlst_text.startswith("{"):
+    for _key, _value in _row_diagnostics(read_json(_mlst_path, {})).items():
         summary["steps"]["mlst"].setdefault(_key, _value)
 
 tgmlst_path = opt_input("tgmlst")
@@ -219,7 +220,8 @@ from bacmap.core.analysis.gspec_typing import (  # noqa: E402
     virulence_marks as _virulence_marks,
 )
 
-gspec_raw = read_json(snakemake.input.gspec_typing, {})
+_gspec_path = opt_input("gspec_typing")
+gspec_raw = read_json(_gspec_path, {}) if _gspec_path else {}
 gspec_tp = summarize_gspec_typing(gspec_raw)
 if isinstance(gspec_raw, dict) and isinstance(gspec_raw.get("databases"), dict):
     for _db, _entry in gspec_tp["databases"].items():

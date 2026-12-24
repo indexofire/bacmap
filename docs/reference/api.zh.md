@@ -157,6 +157,13 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | 校验并查询单个已导出溯源包的 cgMLST 谱（可选位点编号）与 SKF 元数据（`data.read_all`） |
 | GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | 下载完整 `.bacmap-trace.zip` 或单独下载其中的 `cgmlst_profile.json` / `sketch.skf`（`data.read_all`） |
 | POST | `/api/v1/trace/compare` | 临时只读双模态比对（支持 multipart 上传 `.bacmap-trace.zip` 或 JSON `{"bundle_id": "..."}`，支持 `prefilter=auto\|cgmlst\|st\|none` 与 `prefilter_cgmlst_max` 先按 ST/cgMLST 预筛 SKA2 候选株；绝不写入主库；`data.read_all` + CSRF） |
+| GET | `/api/v1/pipelines/modules` | 查询内置 `.smk` 模块与本地受控目录 `workflows/custom_rules/` 自定义模块（含输入/输出端口与参数契约；`task.submit`） |
+| GET | `/api/v1/pipelines` | 列出全部内置与自定义 `analyze` 流程模板及当前默认模板（`task.submit`） |
+| GET | `/api/v1/pipelines/{name}` | 获取单个流程模板节点/连线、DAG 校验结果与 YAML（`task.submit`） |
+| POST | `/api/v1/pipelines/validate` | 实时校验画布草稿或 YAML 的 DAG 无环性与端口兼容性（`task.submit` + CSRF） |
+| PUT | `/api/v1/pipelines/{name}` | 管理员保存自定义 `analyze` 流程模板（`system.manage` + CSRF，不可覆盖内置预设） |
+| POST | `/api/v1/pipelines/{name}/default` | 管理员设定系统默认 `analyze` 流程模板（`system.manage` + CSRF） |
+| DELETE | `/api/v1/pipelines/{name}` | 管理员删除自定义流程模板（`system.manage` + CSRF，不可删内置或当前默认） |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | 某运行可用的 gvixb 视图 |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | 历史运行 draft assembly 数据 |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | 最新结果 draft assembly 数据 |

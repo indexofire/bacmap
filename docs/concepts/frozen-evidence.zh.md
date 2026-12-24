@@ -1187,3 +1187,18 @@ closure for isolate and specimen deletion.
 
 - 新增 `tests/unit/test_trace_exchange.py`（7 项测试：PII 标签剥离、Zip-Slip/SHA256 篡改防护、HierCC cgMLST 距离、真实 `ska 0.5.1` + cgMLST 双实验室端到端、CLI/Web 下载与 multipart 比对、MCP D1/D2 隔离与 5 工具实测）；基线 3732 → 3739。
 - `ruff check`、`mypy src/bacmap`（262 文件）、`lint-imports`（8/8 契约）、`mkdocs build` 全绿。
+
+---
+
+## §10.111 可定制声明式 Snakemake `analyze` 流程与 Web 拖拽画布（v1.10.111，2026-12-24）
+
+### 背景与设计决策
+
+1. **契约化 `.smk` 模块 + 本地自定义 `.smk` 扩展**：把现有 Snakemake 规则抽象为 17 个带强类型输入/输出端口契约的模块节点，同时支持扫描管理员放置于 `$BACMAP_HOME/workflows/custom_rules/` 的自定义 `<name>.smk` + `<name>.module.yaml`（严格白名单与路径限域，绝不经 Web 接收代码上传）。
+2. **多套命名模板库 + 全站默认 + 逐任务覆盖**：`$BACMAP_HOME/config/pipelines/` 存储自定义 YAML 模板与默认指针；内置 `full`、`fast-surveillance`、`qc-assembly-only` 只读预设；CLI `bacmap pipeline` 与 `task submit --pipeline`、Web 后台与 `TaskDrawer` 统一消费同一份 `bacmap.pipeline/1` 契约，经 `BACMAP_PIPELINE_MANIFEST` 在 Snakemake 运行期动态裁剪规则并 `include` 自定义 `.smk`。
+3. **零外部依赖 Vue 3 + SVG 拖拽连线画布**：在 `/admin/pipelines`（`AdminPipelinesView.vue`）实现模块拖拽入画布、节点自由拖拽、输出→输入端口鼠标拉线建立路径、实时端口兼容性高亮、自动排版、右侧参数检查器与 YAML 双向同步。
+
+### 验证
+
+- 新增 `tests/unit/test_custom_pipelines.py`（7 项测试：预设/YAML 往返、DAG 环/端口/必选输入校验、本地自定义 `.smk` 扫描与路径穿越拒绝、真实 Snakemake dry-run 裁剪与自定义规则调度、CLI/Web API 与前端构建契约）；基线 3740 → 3747。
+- `ruff check`、`mypy src/bacmap`（266 文件）、`lint-imports`（8/8 契约）、`mkdocs build` 及 Vue `vue-tsc && vite build` 全绿。

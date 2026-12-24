@@ -9,7 +9,18 @@
 沙门菌/志贺菌物种码细分（冻结修订 v1.10.96–v1.10.100）、curate 提交前预览与特征库页、
 gside 旧版 CLI 清理、Snakemake 多模式物种鉴定与可选 CheckM2/GTDB-Tk 验证、分类命名标准化、
 全仓代码质量与 AG-UI 专项审计 P0–P2 修复，以及 P3 架构质量治理、AG-UI 能力升级、身份删除写路径收口
-与 CheckM2 + gside 双门控 SKA2 增量 SNV 溯源预警、模式 A 跨实验室脱敏溯源交换包（v1.10.101–v1.10.110）。
+与 CheckM2 + gside 双门控 SKA2 增量 SNV 溯源预警、模式 A 跨实验室脱敏溯源交换包、
+可定制声明式 Snakemake `analyze` 分析流程编排（v1.10.101–v1.10.111）。
+
+### 可定制声明式 Snakemake `analyze` 分析流程与 Web 拖拽编排画布（冻结修订 v1.10.111）
+
+- **契约化 `.smk` 模块库、本地自定义 `.smk` 扫描与 DAG 校验（`core/pipeline/definitions.py`）**：将全部内置 `.smk` 规则抽象为 17 个带输入/输出端口契约与参数模式的模块，内置 3 套只读预设（`full`、`fast-surveillance`、`qc-assembly-only`）；支持扫描本地受控目录 `$BACMAP_HOME/workflows/custom_rules/` 下的管理员自定义 `<name>.smk` + `<name>.module.yaml`（严格白名单与路径限域）；内置 Kahn 拓扑无环检查、端口类型兼容校验与 YAML 双向序列化（`bacmap.pipeline/1`）。
+- **模板库存储与 Snakemake 动态编排（`store/pipelines.py`、`Snakefile`、`rules/report.smk`、`rules/snv.smk`、`collect_summary.py`、`tasks/params.py`、`dbos_engine.py`）**：`$BACMAP_HOME/config/pipelines/` 管理多套自定义 YAML 模板与默认 analyze 流程指针；任务执行期编译 `.bacmap_pipeline.json` 经 `BACMAP_PIPELINE_MANIFEST` 传入 Snakemake，动态裁剪未启用规则并安全 `include` 本地自定义 `.smk`（未自定义时默认 `full` 零行为变化）。
+- **CLI & Web 管理后台可视化拖拽编排**：
+  - CLI（`interfaces/cli/pipeline_cmd.py`）：新增 `bacmap pipeline list|modules|show|validate|apply|set-default|export|delete`，`bacmap task submit --type analyze` 新增 `--pipeline <模板名或YAML文件>`。
+  - Web API（`interfaces/web/pipelines.py`）：新增 `/api/v1/pipelines/modules`、`/api/v1/pipelines`、`/api/v1/pipelines/{name}`、`/api/v1/pipelines/validate`、`PUT /api/v1/pipelines/{name}`、`POST /api/v1/pipelines/{name}/default` 与 `DELETE /api/v1/pipelines/{name}`（写操作 `SYSTEM_MANAGE` + CSRF）。
+  - Vue 3 前端（`AdminPipelinesView.vue`、`TaskDrawer.vue`）：零新增依赖实现原生 SVG 贝塞尔连线交互画布（左侧 `.smk` 模块拖拽入画布、节点自由拖拽、从输出端口鼠标拉线到兼容输入端口并实时高亮提示、右侧节点参数/校验/YAML 双向同步、自动排版与设为默认 analyze 流程）；任务提交抽屉新增「分析流程模板」选择器。
+- 新增 `tests/unit/test_custom_pipelines.py`（7 项测试，含真实 Snakemake dry-run 规则裁剪与自定义 `.smk` 调度、CLI/Web API 与前端构建契约），基线 3740 → 3747；同步双语 CLI/API 文档、冻结修订 `v1.10.111` 与证据镜像。
 
 ### 模式 A 跨实验室脱敏溯源交换包（cgMLST + SKA2 `.skf`，冻结修订 v1.10.110）
 

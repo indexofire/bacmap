@@ -92,6 +92,14 @@ class AnalyzeParams(BaseModel):
             f"可选：{', '.join(PANEL_DATABASES)}"
         ),
     )
+    pipeline: str | None = Field(
+        default=None,
+        max_length=256,
+        description=(
+            "分析流程模板名称（如 full/fast-surveillance/qc-assembly-only 或自定义模板名）"
+            "或本地 YAML 路径；省略使用管理员设定的默认流程"
+        ),
+    )
 
     @field_validator("samples")
     @classmethod

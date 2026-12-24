@@ -333,6 +333,72 @@ def _verify_deployed_project_root(deployed: Path, home: Path) -> None:
         )
 
 
+def _prepare_pipeline_runtime(
+    home: Path,
+    run_dir: Path,
+    params: dict[str, Any],
+    cfg: dict[str, Any],
+) -> tuple[dict[str, Any], set[str], dict[str, str], dict[str, Any]]:
+    """编译 analyze 声明式流程清单并合并默认选项（任务显式参数优先于流程模板）。"""
+    from bacmap.store.pipelines import build_runtime_manifest
+
+    manifest = build_runtime_manifest(home, params.get("pipeline"))
+    compiled = dict(manifest.get("compiled_config") or {})
+    mods = set(manifest.get("enabled_modules") or [])
+    manifest_path = run_dir / ".bacmap_pipeline.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    annotation = (
+        bool(params.get("annotation"))
+        if "annotation" in params and params.get("annotation") is not None
+        else bool(compiled.get("annotation", True))
+    )
+    species_mode = str(
+        params.get("species_mode")
+        or compiled.get("species_mode")
+        or cfg.get("species_mode")
+        or "marker"
+    )
+    species_escalation = (
+        bool(params.get("species_escalation"))
+        if params.get("species_escalation") is not None
+        else bool(compiled.get("species_escalation", cfg.get("species_escalation", False)))
+    )
+    species_mode_max = str(
+        params.get("species_mode_max")
+        or compiled.get("species_mode_max")
+        or cfg.get("species_mode_max")
+        or "all"
+    )
+    taxonomy_validation = (
+        bool(params.get("taxonomy_validation"))
+        if params.get("taxonomy_validation") is not None
+        else bool(compiled.get("taxonomy_validation", cfg.get("taxonomy_validation", False)))
+    )
+    env_overrides = {
+        "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
+        "BACMAP_HOME": str(home),
+        "BACMAP_PIPELINE_MANIFEST": str(manifest_path),
+    }
+    if params.get("species_escalation") is not None or "species_escalation" in compiled:
+        env_overrides["BACMAP_SPECIES_ESCALATION"] = "1" if species_escalation else "0"
+    if params.get("taxonomy_validation") is not None or "taxonomy_validation" in compiled:
+        env_overrides["BACMAP_TAXONOMY_VALIDATION"] = "1" if taxonomy_validation else "0"
+    request_meta = {
+        "samples": list(params.get("samples") or []),
+        "pipeline": manifest["pipeline_name"],
+        "annotation": annotation,
+        "species_mode": species_mode,
+        "species_escalation": species_escalation,
+        "species_mode_max": species_mode_max,
+        "taxonomy_validation": taxonomy_validation,
+    }
+    return manifest, mods, env_overrides, request_meta
+
+
 def _run_snakemake(params: dict[str, Any]) -> Any:
     from bacmap.workflow.runner import WorkflowRunner
 
@@ -351,44 +417,14 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     run_dir = run_results_dir(home, task_id) if task_id else home / "results"
     run_dir.mkdir(parents=True, exist_ok=True)
     cfg = _deployed_config(deployed)
-    annotation = bool(params.get("annotation", True))
-    species_mode = str(params.get("species_mode") or cfg.get("species_mode") or "marker")
-    species_escalation = params.get("species_escalation")
-    if species_escalation is None:
-        species_escalation = bool(cfg.get("species_escalation", False))
-    species_mode_max = str(
-        params.get("species_mode_max") or cfg.get("species_mode_max") or "all"
+    _pm, pipeline_mods, env_overrides, request_meta = _prepare_pipeline_runtime(
+        home, run_dir, params, cfg
     )
-    taxonomy_validation = params.get("taxonomy_validation")
-    if taxonomy_validation is None:
-        taxonomy_validation = bool(cfg.get("taxonomy_validation", False))
-    env_overrides = {
-        "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
-        "BACMAP_HOME": str(home),
-    }
-    if params.get("species_escalation") is not None:
-        env_overrides["BACMAP_SPECIES_ESCALATION"] = (
-            "1" if params.get("species_escalation") else "0"
-        )
-    if params.get("taxonomy_validation") is not None:
-        env_overrides["BACMAP_TAXONOMY_VALIDATION"] = (
-            "1" if params.get("taxonomy_validation") else "0"
-        )
     # 供 Snakemake 的 database_preflight 规则读取本次真实样本子集（而不是
     # 全量 samples.tsv），直跑场景也有一致的缺库检查。
     try:
         (run_dir / ".bacmap_request.json").write_text(
-            json.dumps(
-                {
-                    "samples": list(params.get("samples") or []),
-                    "annotation": annotation,
-                    "species_mode": species_mode,
-                    "species_escalation": bool(species_escalation),
-                    "species_mode_max": species_mode_max,
-                    "taxonomy_validation": bool(taxonomy_validation),
-                },
-                ensure_ascii=False,
-            ),
+            json.dumps(request_meta, ensure_ascii=False),
             encoding="utf-8",
         )
     except OSError:
@@ -401,7 +437,12 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         str(run_dir / s / "report" / f"{s}_summary.prelim.json") for s in params["samples"]
     ]
     targets = [str(run_dir / s / "report" / f"{s}_summary.json") for s in params["samples"]]
-    targets += _cohort_targets(deployed, params, run_dir)
+    cohort_tgts = _cohort_targets(deployed, params, run_dir)
+    if "snp" not in pipeline_mods:
+        cohort_tgts = [t for t in cohort_tgts if "/snp/" not in t]
+    if "cgmlst" not in pipeline_mods:
+        cohort_tgts = [t for t in cohort_tgts if "/cgmlst/" not in t]
+    targets += cohort_tgts
     # 同一部署目录有 Snakemake 目录锁：并发 analyze（TUI+CLI 同时提交是合法用户行为）
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
 

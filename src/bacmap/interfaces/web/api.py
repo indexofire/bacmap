@@ -156,6 +156,7 @@ class TaskSubmitBody(BaseModel):
     species_escalation: bool | None = None
     species_mode_max: str | None = None
     taxonomy_validation: bool | None = None
+    pipeline: str | None = None
 
 
 class SelectionUpdateBody(BaseModel):
@@ -395,6 +396,9 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     from bacmap.interfaces.web.trace import build_trace_routes
 
     build_trace_routes(router, engine)
+    from bacmap.interfaces.web.pipelines import build_pipeline_routes
+
+    build_pipeline_routes(router, engine)
     _identity_routes(router, engine)
     build_import_routes(router, engine)
     build_sample_sheet_routes(router, engine)
@@ -1463,7 +1467,13 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             species_escalation=body.species_escalation,
             species_mode_max=body.species_mode_max,
             taxonomy_validation=body.taxonomy_validation,
+            pipeline=body.pipeline,
         )
+        if params.get("pipeline"):
+            from bacmap.store.pipelines import get_pipeline
+
+            if get_pipeline(engine.home, str(params["pipeline"])) is None:
+                raise HTTPException(400, f"未知分析流程模板: {params['pipeline']}")
         if principal is not None:
             from bacmap.store.catalog import sample_owner
             from bacmap.store.users import Role

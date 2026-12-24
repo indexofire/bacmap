@@ -1290,3 +1290,99 @@ export interface GmlstPayload {
   downloaded: number
   installs: DatabaseInstallJob[]
 }
+
+export interface PipelinePortSpec {
+  name: string
+  port_type: string
+  label: string
+  required: boolean
+  multiple: boolean
+}
+
+export interface PipelineParamSpec {
+  name: string
+  label: string
+  kind: 'boolean' | 'string' | 'number' | 'enum' | 'string_list'
+  default: unknown
+  choices: string[]
+  min_value: number | null
+  max_value: number | null
+  description: string
+}
+
+export interface PipelineModuleSpec {
+  id: string
+  label: string
+  description: string
+  category: string
+  smk_file: string
+  builtin: boolean
+  required_in_pipeline: boolean
+  singleton: boolean
+  inputs: PipelinePortSpec[]
+  outputs: PipelinePortSpec[]
+  params_schema: PipelineParamSpec[]
+  target_template: string
+  default_x: number
+  default_y: number
+}
+
+export interface PipelineNode {
+  id: string
+  module: string
+  x: number
+  y: number
+  enabled: boolean
+  params: Record<string, unknown>
+}
+
+export interface PipelineEdge {
+  id: string
+  source: string
+  source_port: string
+  target: string
+  target_port: string
+}
+
+export interface PipelineDefinition {
+  schema?: string
+  name: string
+  title: string
+  description: string
+  builtin: boolean
+  nodes: PipelineNode[]
+  edges: PipelineEdge[]
+}
+
+export interface PipelineSummaryRow {
+  name: string
+  title: string
+  description: string
+  builtin: boolean
+  is_default: boolean
+  node_count: number
+  edge_count: number
+  enabled_modules: string[]
+  valid: boolean
+  errors: string[]
+}
+
+export interface PipelineValidationResult {
+  valid: boolean
+  errors: string[]
+  warnings: string[]
+  topological_order: string[]
+  enabled_modules: string[]
+  compiled_config: Record<string, unknown>
+  custom_smk_files: string[]
+  custom_targets: Record<string, string>
+  yaml?: string
+  pipeline?: PipelineDefinition
+}
+
+export interface PipelineDetailResponse {
+  pipeline: PipelineDefinition
+  is_default: boolean
+  validation: PipelineValidationResult
+  yaml: string
+}

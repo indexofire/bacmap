@@ -11,7 +11,13 @@ import sys
 from bacmap.core.analysis.snv_gate import SnvGateConfig  # noqa: E402
 
 _SNV_CFG = SnvGateConfig.from_workflow_config(config)
-SNV_SKA_ACTIVE = bool(_SNV_CFG.enabled)
+_SNV_ACTIVE_MODS = globals().get("ACTIVE_MODULES")
+if _SNV_ACTIVE_MODS is None:
+    CHECKM2_QC_ACTIVE = bool(_SNV_CFG.enabled)
+    SNV_SKA_ACTIVE = bool(_SNV_CFG.enabled)
+else:
+    CHECKM2_QC_ACTIVE = ("checkm2_qc" in _SNV_ACTIVE_MODS) or ("snv_ska" in _SNV_ACTIVE_MODS)
+    SNV_SKA_ACTIVE = "snv_ska" in _SNV_ACTIVE_MODS
 
 
 def _snv_thread_cap() -> int:

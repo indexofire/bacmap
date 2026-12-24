@@ -1,12 +1,14 @@
 # bacmap 端到端分析流程：物种由 gside 鉴定（species_identify），
 # 分型/血清型/SNP/cgMLST 等按病原注册表（core/pathogens.yaml）路由。
 
+import json
 import os
 
 import pandas as pd
 from pathlib import Path
 
 from bacmap.core.pathogen_registry import resolve_species
+from bacmap.core.pipeline.definitions import SAFE_CUSTOM_SMK_RE
 from bacmap.core.tool_selection import load_selection
 from bacmap.workflow.config_validation import validate_workflow_config
 from bacmap.workflow.selection_path import resolve_tool_selection_path
@@ -21,6 +23,44 @@ configfile: str(Path(workflow.basedir) / "config" / "config.local.yaml")
 # 配置类型/范围校验必须在任何规则使用配置值之前失败（config.local / --config
 # 覆盖同样是用户可编辑输入）。
 validate_workflow_config(config)
+
+# 可选声明式分析流程清单（v1.10.111）：未设置时沿用完整流程，零行为变化。
+PIPELINE_MANIFEST = None
+ACTIVE_MODULES = None
+PIPELINE_CUSTOM_TARGETS = {}
+_PIPELINE_CUSTOM_SMK = []
+_PIPELINE_MANIFEST_ENV = str(os.environ.get("BACMAP_PIPELINE_MANIFEST") or "").strip()
+if _PIPELINE_MANIFEST_ENV:
+    _pm_path = Path(_PIPELINE_MANIFEST_ENV)
+    if _pm_path.is_file():
+        PIPELINE_MANIFEST = json.loads(_pm_path.read_text(encoding="utf-8"))
+        _mods = PIPELINE_MANIFEST.get("enabled_modules")
+        if isinstance(_mods, list):
+            ACTIVE_MODULES = set(str(m) for m in _mods)
+        _cc = PIPELINE_MANIFEST.get("compiled_config")
+        if isinstance(_cc, dict):
+            if "kraken2_prefilter" in _cc:
+                config["kraken2_prefilter"] = bool(_cc["kraken2_prefilter"])
+            if isinstance(_cc.get("snv"), dict):
+                _snv_cfg = dict(config.get("snv") or {})
+                _snv_cfg.update(_cc["snv"])
+                config["snv"] = _snv_cfg
+        if isinstance(PIPELINE_MANIFEST.get("custom_targets"), dict):
+            PIPELINE_CUSTOM_TARGETS = dict(PIPELINE_MANIFEST["custom_targets"])
+        _cr_root = Path(
+            str(PIPELINE_MANIFEST.get("custom_rules_root") or "")
+        )
+        for _rel in PIPELINE_MANIFEST.get("custom_smk_files") or []:
+            _fname = Path(str(_rel)).name
+            if not SAFE_CUSTOM_SMK_RE.match(_fname):
+                continue
+            _cand = (_cr_root / _fname).resolve()
+            if _cr_root.is_dir() and _cand.parent == _cr_root.resolve() and _cand.is_file():
+                _PIPELINE_CUSTOM_SMK.append(str(_cand))
+
+
+def _module_active(name: str) -> bool:
+    return ACTIVE_MODULES is None or name in ACTIVE_MODULES
 
 PROJECT_ROOT = Path(config["project_root"]).resolve()
 WORKDIR = PROJECT_ROOT / config["workdir"]
@@ -181,11 +221,15 @@ include: "rules/cgmlst.smk"
 include: "rules/annotation.smk"
 include: "rules/preflight.smk"
 include: "rules/report.smk"
+for _custom_smk in _PIPELINE_CUSTOM_SMK:
+    include: _custom_smk
 
 # reads 级 kraken2 预筛按需启用（与物种鉴定档位无关）。
-_KRAKEN2_ACTIVE = bool(config.get("kraken2_prefilter", False)) and (
-    PROJECT_ROOT / "data" / "db" / "kraken2_custom"
-).is_dir()
+_KRAKEN2_ACTIVE = (
+    _module_active("qc")
+    and bool(config.get("kraken2_prefilter", False))
+    and (PROJECT_ROOT / "data" / "db" / "kraken2_custom").is_dir()
+)
 if bool(config.get("kraken2_prefilter", False)) and not _KRAKEN2_ACTIVE:
     print(
         "WARNING: kraken2_prefilter enabled but data/db/kraken2_custom is not "
@@ -200,24 +244,38 @@ if _KRAKEN2_ACTIVE:
         str(WORKDIR) + "/{sample}/kraken2/kraken2_prefilter.json", sample=READS_SAMPLES
     )
 # registry 声明 plan.recombination=true 的活跃 SNP 组（≥2 reads 样本）产出重组检测。
-_RECOMBINATION_ACTIVE_GROUPS = sorted(set(_RECOMB_GROUPS) & set(_GROUP_SAMPLES))
+_RECOMBINATION_ACTIVE_GROUPS = (
+    sorted(set(_RECOMB_GROUPS) & set(_GROUP_SAMPLES))
+    if _module_active("recombination") and _module_active("snp")
+    else []
+)
 if _RECOMBINATION_ACTIVE_GROUPS:
     _EXTRA_TARGETS += expand(
         str(WORKDIR) + "/snp/{group}/recombination.json",
         group=_RECOMBINATION_ACTIVE_GROUPS,
     )
 
+_ALL_ANNOTATION_TARGETS = (
+    expand(str(WORKDIR) + "/{sample}/annotation/annotation.json", sample=SAMPLES)
+    if _module_active("annotation")
+    else []
+)
+_ALL_SNP_TARGETS = (
+    expand(str(WORKDIR) + "/snp/{group}/snp_summary.json", group=_ACTIVE_GROUPS)
+    if _module_active("snp")
+    else []
+)
+_ALL_CGMLST_TARGETS = (
+    expand(str(WORKDIR) + "/cgmlst/{group}/cgmlst_summary.json", group=_CGMLST_ACTIVE_GROUPS)
+    if _module_active("cgmlst")
+    else []
+)
+
 rule all:
     input:
         expand(str(WORKDIR) + "/{sample}/report/{sample}_summary.json", sample=SAMPLES),
-        expand(str(WORKDIR) + "/{sample}/annotation/annotation.json", sample=SAMPLES),
+        _ALL_ANNOTATION_TARGETS,
         expand(str(WORKDIR) + "/{sample}/assembly/quast/report.tsv", sample=SAMPLES),
-        expand(
-            str(WORKDIR) + "/snp/{group}/snp_summary.json",
-            group=_ACTIVE_GROUPS
-        ),
-        expand(
-            str(WORKDIR) + "/cgmlst/{group}/cgmlst_summary.json",
-            group=_CGMLST_ACTIVE_GROUPS
-        ),
+        _ALL_SNP_TARGETS,
+        _ALL_CGMLST_TARGETS,
         _EXTRA_TARGETS,

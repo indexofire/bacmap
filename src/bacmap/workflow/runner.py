@@ -232,7 +232,11 @@ class WorkflowRunner:
         )
 
     def dry_run(
-        self, targets: list[str] | None = None, *, cores: int = 1
+        self,
+        targets: list[str] | None = None,
+        *,
+        cores: int = 1,
+        env_overrides: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [
             "snakemake",
@@ -245,10 +249,13 @@ class WorkflowRunner:
         ]
         if targets:
             cmd += targets
+        env = _env_with_src()
+        if env_overrides:
+            env.update(env_overrides)
         return _run_group_checked(
             cmd,
             cwd=str(self.dir),
-            env=_env_with_src(),
+            env=env,
             timeout=300,
             timeout_label="WorkflowRunner.dry_run",
         )

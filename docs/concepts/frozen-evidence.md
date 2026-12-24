@@ -1226,3 +1226,18 @@ closure for isolate and specimen deletion.
 
 - Added `tests/unit/test_trace_exchange.py` (7 tests covering PII tag stripping, zip-slip/SHA256 tamper rejection, HierCC cgMLST distance, real `ska 0.5.1` + cgMLST two-lab E2E, CLI, Web part-download + multipart upload compare, and MCP D1/D2 enforcement across all 5 tools); baseline 3732 → 3739.
 - `ruff check`, `mypy src/bacmap` (262 files), `lint-imports` (8/8 contracts), and `mkdocs build` all green.
+
+---
+
+## §10.111 Customizable declarative Snakemake `analyze` pipelines & Web drag-and-drop canvas (v1.10.111, 2026-12-24)
+
+### Background & Design Decisions
+
+1. **Contract-typed `.smk` modules + local custom `.smk` extension**: Abstracts existing Snakemake rules into 17 typed-port module specs and scans admin-placed local custom modules under `$BACMAP_HOME/workflows/custom_rules/` (`<name>.smk` + `<name>.module.yaml`, with strict filename/path confinement and no Web code uploads).
+2. **Named template library + system default + per-task override**: Stores named YAML templates and active default pointer under `$BACMAP_HOME/config/pipelines/` alongside 3 read-only built-in presets (`full`, `fast-surveillance`, `qc-assembly-only`). Compiled into `.bacmap_pipeline.json` (`BACMAP_PIPELINE_MANIFEST`) so Snakemake dynamically prunes excluded rules and includes validated custom `.smk` files.
+3. **Zero-dependency Vue 3 + SVG drag-and-drop canvas**: `/admin/pipelines` (`AdminPipelinesView.vue`) supports dragging `.smk` modules onto the canvas, dragging nodes, mouse output-to-input port wiring with real-time compatibility feedback, auto-layout, parameter/YAML sync, and setting the default `analyze` pipeline, paired with a pipeline selector in `TaskDrawer.vue`.
+
+### Verification
+
+- Added `tests/unit/test_custom_pipelines.py` (7 tests covering presets/YAML roundtrip, cycle/port/missing-input validation, custom `.smk` scanning & traversal rejection, real Snakemake dry-run pruning & custom rule scheduling, CLI/Web API, and built frontend assets); baseline 3740 → 3747.
+- `ruff check`, `mypy src/bacmap` (266 files), `lint-imports` (8/8 contracts), `mkdocs build`, and `vue-tsc && vite build` all green.
