@@ -207,7 +207,23 @@ AMR 总结图工具同样仅在对话内可用，不作为 MCP 工具。
 - gaxis 适配器不改变任何 `bacmap_*` 工具，也不绕过计划/确认/证据链。
 - gaxis 本身不在 bacmap 的默认分析路径；它只是可选的图表上游。
 
-## 4. 提示词与资源
+## 4. 提示词、资源与溯源查询工具
+
+### 跨实验室溯源与 SNV 预警只读工具（D2，只读/计算）
+
+当实例 Profile 允许 `DataClass.D2` 时暴露（默认 `cloud` D1 Profile 下隐藏；`local-trusted` 或
+放宽至 D2 的 Profile 在 `--read-only` 与完整模式下均可用）。所有交换包操作严格限定在
+`$BACMAP_HOME/exports/trace/` 内，绝不写库、不泄露宿主绝对路径：
+
+| 工具名 | 效果 | 用途 |
+|---|---|---|
+| `bacmap_trace_list_exports` | READ | 列出已导出的 `.bacmap-trace.zip` 交换包及 cgMLST/SKF 元数据 |
+| `bacmap_trace_inspect_export` | READ | 校验 SHA256 并查询单个交换包的 cgMLST 谱（可选位点编号）与 SKF 元数据 |
+| `bacmap_trace_compare_export` | COMPUTE | 对 `exports/trace/` 中的交换包执行临时只读 `cgMLST + SKA2` 双模态比对 |
+| `bacmap_trace_snv_alerts` | READ | 查询本地 CheckM2+gside 门控 SKA2 近缘 SNV 预警（`snv.sqlite`） |
+| `bacmap_trace_snv_neighbors` | READ | 查询单株 SNV 档案、7 级 `snp_address` 与同物种最近邻 |
+
+### 角色提示词与技能资源
 
 | 类型 | 名称 | 用途 |
 |---|---|---|

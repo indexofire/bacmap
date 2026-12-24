@@ -646,6 +646,26 @@ final summary 回填 `strain_genotype_index`（适用于未经过当前 analyze/
 `--backfill-metadata` 只更新新增列（specimen/isolate、组装指标、AMR 计数、owner），
 保留已有 object_id/分型/GOM 关联；v1.10.49 升级后建议执行一次。
 
+## `bacmap trace`
+
+```text
+bacmap trace export <sample_id> [-o PATH] [--lab CODE] [--no-cgmlst] [--no-skf] [--tag K=V ...] [--json]
+bacmap trace list|ls [--limit N] [--json]
+bacmap trace show <bundle_id_or_path> [--alleles] [--max-alleles N] [--json]
+bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--json]
+```
+
+跨实验室脱敏溯源交换包（模式 A，`.bacmap-trace.zip`）：
+
+- `export` 打包指定菌株的 cgMLST 等位基因谱（`cgmlst_profile.json`）与通过 CheckM2+gside
+  双门控的 SKA2 `.skf` 草图（`sketch.skf`），附带 SHA256 校验清单与 D1/D2 白名单标签
+  （`year`/`region`/`source_type`/`serotype`/`note`，自动丢弃 D3/D4 隐私键），默认写入
+  `$BACMAP_HOME/exports/trace/`（或 `-o PATH`）。
+- `list` / `show` 查询并校验已导出的交换包文件（展示 cgMLST 方案/位点、可选 `--alleles` 及
+  SKF `profile_key`/大小）。
+- `compare` 对收到的外部交换包执行**临时只读**双模态比对（同 `scheme` 的 cgMLST + 同物种同
+  `profile_key` 的 SKA2），完成后销毁临时目录，绝不写入本地 `gom.sqlite` 或 `snv.sqlite`。
+
 ## `bacmap events`
 
 ```text

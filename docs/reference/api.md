@@ -123,6 +123,13 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | POST | `/api/v1/runs/{id}/purge` | delete a run's physical artifacts (admin only; record/GOM kept; 409 for active or latest runs) |
 | GET | `/api/v1/gom/objects?type=&limit=` | latest GOM objects |
 | GET | `/api/v1/gom/objects/{id}?version=` | GOM object + linked gvixb views |
+| GET | `/api/v1/snv/alerts?species_code=&status=&limit=` | read-only close-SNV surveillance alerts from `snv.sqlite` (`data.read_all`) |
+| GET | `/api/v1/snv/neighbors/{sample_id}?max_snps=&limit=` | read-only SKA2 SNV profile (gate status, `snp_address`) and nearest same-species/same-`profile_key` neighbors (`data.read_all`) |
+| POST | `/api/v1/trace/export/{sample_id}` | export a desensitized `.bacmap-trace.zip` bundle (`cgmlst_profile.json` + gate-passed `sketch.skf`) into `exports/trace/` (`data.read_all` + CSRF) |
+| GET | `/api/v1/trace/exports?limit=` | list exported traceability bundles in `exports/trace/` with cgMLST & SKF metadata (`data.read_all`) |
+| GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | SHA256-verify and inspect one exported bundle's cgMLST profile and SKF metadata (`data.read_all`) |
+| GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | download the full `.bacmap-trace.zip` or its `cgmlst_profile.json` / `sketch.skf` part (`data.read_all`) |
+| POST | `/api/v1/trace/compare` | ephemeral read-only `cgMLST + SKA2` comparison via multipart `.bacmap-trace.zip` upload or JSON `{"bundle_id": "..."}` (never modifies local DB; `data.read_all` + CSRF) |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | gvixb views available for a run |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | historical draft assembly payload |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | latest-result draft assembly payload |

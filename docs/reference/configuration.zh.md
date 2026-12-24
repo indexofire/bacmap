@@ -301,6 +301,26 @@ $BACMAP_HOME/
 （CLI/API/计划/Web 抽屉）优先于这些默认值；详见
 [物种鉴定与组装验证](../guide/tasks.zh.md#species-identification-and-assembly-validation)。
 
+同一 `config.yaml` 还包含 `snv` 配置段，用于控制 CheckM2 + gside 双门控的 SKA2 增量 SNV
+溯源预警阶段：
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `snv.enabled` | `true` | 启用 `checkm2_qc` 与 `snv_ska_build` 规则（不阻塞 prelim 初报） |
+| `snv.kmer_size` | `31` | `ska build` 使用的奇数 split k-mer 长度（范围 `[15, 63]`） |
+| `snv.threads` | `4` | `ska build` 线程数 |
+| `snv.checkm2_min_completeness` | `90.0` | 允许进入 SKA2 的 CheckM2 最低完整度（%） |
+| `snv.checkm2_max_contamination` | `10.0` | 允许进入 SKA2 的 CheckM2 最高污染度（%） |
+| `snv.min_shared_fraction` | `0.8` | 触发近缘 SNV 预警所需的最低共享位点比例 |
+| `snv.alert_snp_threshold` | `10` | 默认近缘 SNV 预警阈值（SNP 数） |
+| `snv.alert_thresholds` | `{SAL: 5, SEN: 5, ECO: 10, KPN: 15, VPA: 15, LMO: 7}` | 按物种覆盖的近缘 SNV 预警阈值 |
+
+仅当 `contigs.fasta` 同时通过 CheckM2 质控与 gside 物种鉴定门（已识别物种，非 `UNK`）时才会执行
+`ska build`；任一门未通过则记为 `status="skipped_gate"` 且不生成 `.skf` 草图。当开启
+`taxonomy_validation=true` 时，`checkm2_qc` 自动复用 `{sample}/taxonomy/validation.json` 中的
+CheckM2 指标避免重复运行；若环境中尚未安装 `checkm2`/`CHECKM2DB` 或 `ska`，阶段会优雅降级为
+`status="skipped_tool"` 而不会中断分析流程。
+
 ## 9. Web 与 API 鉴权
 
 ```bash

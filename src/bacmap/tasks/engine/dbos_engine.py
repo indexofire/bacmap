@@ -989,6 +989,43 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
         )
     finally:
         idx.close()
+
+    # CheckM2 + gside 双门控 SKA2 增量 SNV 溯源索引与预警（失败不阻断主分析入库）。
+    try:
+        from bacmap.workflow.snv_surveillance import ingest_sample_snv
+
+        snv_res = ingest_sample_snv(
+            home,
+            sample_id=sample,
+            run_id=run_id,
+            summary_payload=summary,
+            owner_user_id=identity["owner_user_id"],
+        )
+        alerts = snv_res.get("alerts") or []
+        if alerts:
+            from bacmap.tasks.events import EventLog, EventType
+            from bacmap.tools.spec import DataClass
+
+            events = EventLog(home / "tasks.sqlite")
+            for alert in alerts:
+                events.append(
+                    EventType.SNV_ALERT,
+                    actor="snv_surveillance",
+                    data_class=DataClass.D2,
+                    idempotency_key=f"snv_alert:{alert['alert_id']}",
+                    payload={
+                        "alert_id": str(alert["alert_id"]),
+                        "sample_id": str(alert["sample_id"]),
+                        "neighbor_id": str(alert["neighbor_id"]),
+                        "species_code": str(alert["species_code"]),
+                        "snps": int(alert["snps"]),
+                        "threshold": int(alert["threshold"]),
+                        "snp_address": str(alert.get("snp_address") or ""),
+                        "run_id": str(run_id),
+                    },
+                )
+    except Exception:
+        logger.warning("snv surveillance ingest failed for sample %s", sample, exc_info=True)
     return object_id
 
 

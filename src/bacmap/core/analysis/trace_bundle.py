@@ -1,0 +1,462 @@
+"""跨实验室脱敏溯源交换包（模式 A：cgMLST 等位基因谱 + SKA2 `.skf` 草图）纯领域模型。
+
+职责边界（ADR-02 / ADR-16）：
+- 本模块位于纯领域层 ``core/``，不依赖 ``store/workflow/tasks/interfaces``；
+- 严格执行 D1/D2 脱敏白名单：绝不携带 D3/D4 临床/患者隐私字段、宿主绝对路径或原始 FASTQ；
+- 打包与解包阶段强制执行 Zip-Slip / 符号链接 / Zip-Bomb / 未知成员 / SHA256 完整性校验；
+- 提供 HierCC 规范的成对 cgMLST 等位基因距离计算（任一方缺失位点忽略）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from bacmap.core.analysis.cgmlst_types import CgmlstProfile
+
+TRACE_BUNDLE_SCHEMA = "bacmap.trace_bundle/1"
+TRACE_BUNDLE_SUFFIX = ".bacmap-trace.zip"
+ALLOWED_ZIP_ENTRIES = frozenset({"manifest.json", "cgmlst_profile.json", "sketch.skf"})
+ALLOWED_TAG_KEYS = frozenset({"year", "region", "source_type", "serotype", "note"})
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB 防 zip bomb
+MAX_TAG_VALUE_LEN = 128
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+
+
+class CgmlstModalityMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    included: bool = False
+    file: str = ""
+    sha256: str = ""
+    size_bytes: int = 0
+    scheme: str = ""
+    st_raw: str = ""
+    n_called: int = 0
+    n_total: int = 0
+
+
+class SkfModalityMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    included: bool = False
+    file: str = ""
+    sha256: str = ""
+    size_bytes: int = 0
+    profile_key: str = ""
+    kmer_size: int = 0
+    gate_status: str = ""
+
+
+class TraceBundleModalities(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cgmlst: CgmlstModalityMeta = Field(default_factory=CgmlstModalityMeta)
+    skf: SkfModalityMeta = Field(default_factory=SkfModalityMeta)
+
+
+class TraceBundleManifest(BaseModel):
+    """脱敏溯源交换包清单（仅 D1/D2 字段，无宿主路径或临床 PII）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["bacmap.trace_bundle/1"] = Field(
+        default="bacmap.trace_bundle/1", alias="schema"
+    )
+    bundle_id: str = Field(min_length=1, max_length=128)
+    exported_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    source_lab: str = Field(default="", max_length=128)
+    sample_id: str = Field(min_length=1, max_length=128)
+    species_code: str = Field(default="", max_length=32)
+    species_name: str = Field(default="", max_length=128)
+    mlst_st: str = Field(default="", max_length=64)
+    checkm2: dict[str, Any] | None = None
+    data_class: Literal["D1", "D2"] = "D2"
+    privacy_note: str = (
+        "Desensitized traceability bundle (cgMLST allele profile and/or SKA2 split k-mer sketch). "
+        "No D3/D4 patient or clinical metadata."
+    )
+    modalities: TraceBundleModalities = Field(default_factory=TraceBundleModalities)
+    tags: dict[str, str] = Field(default_factory=dict)
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return self.model_dump(by_alias=True)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sanitize_trace_tags(
+    raw_tags: dict[str, Any] | None,
+) -> tuple[dict[str, str], list[str]]:
+    """按 ADR-16 仅保留 D1/D2 粗粒度流调标签，丢弃任何未知或疑似 PII 键。"""
+    if not raw_tags:
+        return {}, []
+    clean: dict[str, str] = {}
+    dropped: list[str] = []
+    for raw_k, raw_v in raw_tags.items():
+        key = str(raw_k).strip().lower()
+        if key not in ALLOWED_TAG_KEYS:
+            dropped.append(str(raw_k))
+            continue
+        val = str(raw_v or "").strip()
+        if not val:
+            continue
+        clean[key] = val[:MAX_TAG_VALUE_LEN]
+    return clean, dropped
+
+
+def _validate_zip_members(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    """校验压缩包成员白名单、路径安全、无符号链接且解压体积不超限。"""
+    members: dict[str, zipfile.ZipInfo] = {}
+    total_size = 0
+    for info in zf.infolist():
+        name = info.filename
+        if name.startswith("/") or "\\" in name or ".." in Path(name).parts:
+            raise ValueError(f"unsafe zip member path: {name!r}")
+        mode = info.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"symlink entry is forbidden in trace bundle: {name!r}")
+        if name not in ALLOWED_ZIP_ENTRIES:
+            raise ValueError(f"unexpected member in trace bundle: {name!r}")
+        if name in members:
+            raise ValueError(f"duplicate member in trace bundle: {name!r}")
+        total_size += int(info.file_size)
+        if total_size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                "trace bundle exceeds max uncompressed size "
+                f"({MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)"
+            )
+        members[name] = info
+    if "manifest.json" not in members:
+        raise ValueError("trace bundle missing required manifest.json")
+    return members
+
+
+def _read_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    with zf.open(info, "r") as fh:
+        data = fh.read(MAX_BUNDLE_UNCOMPRESSED_BYTES + 1)
+    if len(data) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+        raise ValueError(f"trace bundle entry {info.filename!r} exceeds size limit")
+    return data
+
+
+def write_trace_bundle(
+    out_path: Path,
+    manifest: TraceBundleManifest,
+    *,
+    cgmlst_payload: dict[str, Any] | None = None,
+    skf_path: Path | None = None,
+) -> TraceBundleManifest:
+    """原子写出脱敏溯源交换包 ``.bacmap-trace.zip`` 并补全各模态 SHA256 与大小。"""
+    cg_bytes: bytes | None = None
+    skf_bytes: bytes | None = None
+
+    cg_meta = CgmlstModalityMeta()
+    if cgmlst_payload is not None:
+        alleles_raw = cgmlst_payload.get("alleles")
+        alleles: dict[str, int | None] = {}
+        if isinstance(alleles_raw, dict):
+            for k, v in alleles_raw.items():
+                if v is None:
+                    alleles[str(k)] = None
+                else:
+                    try:
+                        alleles[str(k)] = int(v)
+                    except (TypeError, ValueError):
+                        alleles[str(k)] = None
+        cg_scheme = str(cgmlst_payload.get("scheme") or "")
+        cg_st_raw = str(cgmlst_payload.get("st_raw") or "-")
+        cg_n_called = int(
+            cgmlst_payload.get("n_called", sum(1 for v in alleles.values() if v is not None))
+        )
+        cg_n_total = int(cgmlst_payload.get("n_total", len(alleles)))
+        clean_cg: dict[str, Any] = {
+            "sample_id": manifest.sample_id,
+            "scheme": cg_scheme,
+            "st_raw": cg_st_raw,
+            "alleles": alleles,
+            "n_called": cg_n_called,
+            "n_total": cg_n_total,
+            "missing_loci": list(cgmlst_payload.get("missing_loci") or []),
+            "novel_loci": list(cgmlst_payload.get("novel_loci") or []),
+            "ambiguous_loci": list(cgmlst_payload.get("ambiguous_loci") or []),
+        }
+        cg_bytes = (
+            json.dumps(clean_cg, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        cg_meta = CgmlstModalityMeta(
+            included=True,
+            file="cgmlst_profile.json",
+            sha256=sha256_bytes(cg_bytes),
+            size_bytes=len(cg_bytes),
+            scheme=cg_scheme,
+            st_raw=cg_st_raw,
+            n_called=cg_n_called,
+            n_total=cg_n_total,
+        )
+
+    skf_meta = manifest.modalities.skf.model_copy()
+    if skf_path is not None and skf_path.is_file():
+        skf_bytes = skf_path.read_bytes()
+        if len(skf_bytes) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise ValueError("skf file exceeds trace bundle size limit")
+        skf_meta = SkfModalityMeta(
+            included=True,
+            file="sketch.skf",
+            sha256=sha256_bytes(skf_bytes),
+            size_bytes=len(skf_bytes),
+            profile_key=skf_meta.profile_key,
+            kmer_size=skf_meta.kmer_size,
+            gate_status=skf_meta.gate_status or "ok",
+        )
+    else:
+        skf_meta = SkfModalityMeta(included=False, gate_status=skf_meta.gate_status)
+
+    if not cg_meta.included and not skf_meta.included:
+        raise ValueError("trace bundle must include at least one modality (cgMLST or SKA2 .skf)")
+
+    final_manifest = manifest.model_copy(
+        update={
+            "modalities": TraceBundleModalities(cgmlst=cg_meta, skf=skf_meta),
+            "data_class": "D2" if skf_meta.included else "D1",
+        }
+    )
+    manifest_bytes = (
+        json.dumps(final_manifest.to_wire_dict(), ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", manifest_bytes)
+            if cg_bytes is not None:
+                zf.writestr("cgmlst_profile.json", cg_bytes)
+            if skf_bytes is not None:
+                zf.writestr("sketch.skf", skf_bytes)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return final_manifest
+
+
+def inspect_trace_bundle(
+    bundle_path: Path,
+    *,
+    include_alleles: bool = False,
+    max_alleles: int = 200,
+) -> dict[str, Any]:
+    """校验并读取溯源交换包的完整元数据、cgMLST 谱与 SKF 草图信息（纯只读）。"""
+    path = Path(bundle_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"trace bundle not found: {path.name}")
+    try:
+        zf = zipfile.ZipFile(path, "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"invalid trace bundle zip archive: {exc}") from exc
+
+    with zf:
+        members = _validate_zip_members(zf)
+        manifest_raw = json.loads(_read_bounded(zf, members["manifest.json"]).decode("utf-8"))
+        manifest = TraceBundleManifest.model_validate(manifest_raw)
+
+        cg_summary: dict[str, Any] | None = None
+        if manifest.modalities.cgmlst.included:
+            if "cgmlst_profile.json" not in members:
+                raise ValueError("manifest declares cgmlst but cgmlst_profile.json is missing")
+            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"])
+            actual_cg_sha = sha256_bytes(cg_bytes)
+            expected_cg_sha = manifest.modalities.cgmlst.sha256
+            if expected_cg_sha and actual_cg_sha != expected_cg_sha:
+                raise ValueError("cgmlst_profile.json sha256 mismatch")
+            cg_data = json.loads(cg_bytes.decode("utf-8"))
+            alleles_map = cg_data.get("alleles") if isinstance(cg_data.get("alleles"), dict) else {}
+            cg_summary = {
+                "scheme": str(cg_data.get("scheme") or manifest.modalities.cgmlst.scheme),
+                "st_raw": str(cg_data.get("st_raw") or manifest.modalities.cgmlst.st_raw),
+                "n_called": int(cg_data.get("n_called", manifest.modalities.cgmlst.n_called)),
+                "n_total": int(cg_data.get("n_total", manifest.modalities.cgmlst.n_total)),
+                "missing_count": len(cg_data.get("missing_loci") or []),
+                "novel_count": len(cg_data.get("novel_loci") or []),
+                "ambiguous_count": len(cg_data.get("ambiguous_loci") or []),
+                "sha256": actual_cg_sha,
+            }
+            if include_alleles:
+                limit = max(1, int(max_alleles))
+                sorted_keys = sorted(alleles_map.keys())
+                cg_summary["alleles"] = {k: alleles_map[k] for k in sorted_keys[:limit]}
+                cg_summary["alleles_truncated"] = len(sorted_keys) > limit
+
+        skf_summary: dict[str, Any] | None = None
+        if manifest.modalities.skf.included:
+            if "sketch.skf" not in members:
+                raise ValueError("manifest declares skf but sketch.skf is missing")
+            skf_bytes = _read_bounded(zf, members["sketch.skf"])
+            actual_skf_sha = sha256_bytes(skf_bytes)
+            if manifest.modalities.skf.sha256 and actual_skf_sha != manifest.modalities.skf.sha256:
+                raise ValueError("sketch.skf sha256 mismatch")
+            skf_summary = {
+                "profile_key": manifest.modalities.skf.profile_key,
+                "kmer_size": manifest.modalities.skf.kmer_size,
+                "gate_status": manifest.modalities.skf.gate_status,
+                "size_bytes": len(skf_bytes),
+                "sha256": actual_skf_sha,
+            }
+
+    return {
+        "verified": True,
+        "bundle_sha256": sha256_file(path),
+        "size_bytes": path.stat().st_size,
+        "manifest": manifest.to_wire_dict(),
+        "cgmlst": cg_summary,
+        "skf": skf_summary,
+    }
+
+
+def extract_trace_bundle_part(
+    bundle_path: Path,
+    part: Literal["manifest", "cgmlst", "skf"],
+) -> tuple[bytes, str, str]:
+    """校验并提取交换包中的指定部分，返回 ``(bytes, media_type, filename)``。"""
+    path = Path(bundle_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"trace bundle not found: {path.name}")
+    with zipfile.ZipFile(path, "r") as zf:
+        members = _validate_zip_members(zf)
+        manifest_bytes = _read_bounded(zf, members["manifest.json"])
+        manifest = TraceBundleManifest.model_validate(json.loads(manifest_bytes.decode("utf-8")))
+        if part == "manifest":
+            return manifest_bytes, "application/json", f"{manifest.sample_id}_manifest.json"
+        if part == "cgmlst":
+            if not manifest.modalities.cgmlst.included or "cgmlst_profile.json" not in members:
+                raise FileNotFoundError("trace bundle does not include cgmlst_profile.json")
+            data = _read_bounded(zf, members["cgmlst_profile.json"])
+            if (
+                manifest.modalities.cgmlst.sha256
+                and sha256_bytes(data) != manifest.modalities.cgmlst.sha256
+            ):
+                raise ValueError("cgmlst_profile.json sha256 mismatch")
+            return data, "application/json", f"{manifest.sample_id}_cgmlst_profile.json"
+        if part == "skf":
+            if not manifest.modalities.skf.included or "sketch.skf" not in members:
+                raise FileNotFoundError("trace bundle does not include sketch.skf")
+            data = _read_bounded(zf, members["sketch.skf"])
+            if (
+                manifest.modalities.skf.sha256
+                and sha256_bytes(data) != manifest.modalities.skf.sha256
+            ):
+                raise ValueError("sketch.skf sha256 mismatch")
+            return data, "application/octet-stream", f"{manifest.sample_id}.skf"
+        raise ValueError(f"unsupported trace bundle part: {part!r}")
+
+
+def load_trace_bundle_for_compare(
+    bundle_path: Path,
+    extract_dir: Path,
+) -> tuple[TraceBundleManifest, CgmlstProfile | None, Path | None]:
+    """校验并把交换包解包到临时目录供一次性只读比对（调用方负责销毁临时目录）。"""
+    path = Path(bundle_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"trace bundle not found: {path.name}")
+    with zipfile.ZipFile(path, "r") as zf:
+        members = _validate_zip_members(zf)
+        manifest = TraceBundleManifest.model_validate(
+            json.loads(_read_bounded(zf, members["manifest.json"]).decode("utf-8"))
+        )
+
+        cg_profile: CgmlstProfile | None = None
+        if manifest.modalities.cgmlst.included and "cgmlst_profile.json" in members:
+            cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"])
+            if (
+                manifest.modalities.cgmlst.sha256
+                and sha256_bytes(cg_bytes) != manifest.modalities.cgmlst.sha256
+            ):
+                raise ValueError("cgmlst_profile.json sha256 mismatch")
+            raw = json.loads(cg_bytes.decode("utf-8"))
+            raw_alleles = raw.get("alleles") if isinstance(raw.get("alleles"), dict) else {}
+            alleles: dict[str, int | None] = {}
+            for k, v in raw_alleles.items():
+                if v is None:
+                    alleles[str(k)] = None
+                else:
+                    try:
+                        alleles[str(k)] = int(v)
+                    except (TypeError, ValueError):
+                        alleles[str(k)] = None
+            called_default = sum(1 for v in alleles.values() if v is not None)
+            cg_profile = CgmlstProfile(
+                sample_id=str(raw.get("sample_id") or manifest.sample_id),
+                scheme=str(raw.get("scheme") or manifest.modalities.cgmlst.scheme),
+                st_raw=str(raw.get("st_raw") or "-"),
+                alleles=alleles,
+                n_called=int(raw.get("n_called", called_default)),
+                n_total=int(raw.get("n_total", len(alleles))),
+                missing_loci=list(raw.get("missing_loci") or []),
+                novel_loci=list(raw.get("novel_loci") or []),
+                ambiguous_loci=list(raw.get("ambiguous_loci") or []),
+            )
+
+        skf_out: Path | None = None
+        if manifest.modalities.skf.included and "sketch.skf" in members:
+            skf_bytes = _read_bounded(zf, members["sketch.skf"])
+            if (
+                manifest.modalities.skf.sha256
+                and sha256_bytes(skf_bytes) != manifest.modalities.skf.sha256
+            ):
+                raise ValueError("sketch.skf sha256 mismatch")
+            safe_name = (
+                manifest.sample_id if _SAFE_TOKEN_RE.match(manifest.sample_id) else "query"
+            )
+            skf_out = Path(extract_dir) / f"{safe_name}.skf"
+            skf_out.write_bytes(skf_bytes)
+
+    return manifest, cg_profile, skf_out
+
+
+def cgmlst_allele_distance(
+    query: CgmlstProfile,
+    target: CgmlstProfile,
+) -> dict[str, Any]:
+    """按 HierCC 规范计算两株 cgMLST 谱的成对等位基因差异（任一方缺失位点忽略）。"""
+    all_loci = set(query.alleles.keys()) | set(target.alleles.keys())
+    total_loci = max(len(all_loci), query.n_total, target.n_total)
+    comparable = 0
+    mismatches = 0
+    for locus, q_val in query.alleles.items():
+        if q_val is None:
+            continue
+        t_val = target.alleles.get(locus)
+        if t_val is None:
+            continue
+        comparable += 1
+        if q_val != t_val:
+            mismatches += 1
+    ratio = (comparable / total_loci) if total_loci > 0 else 0.0
+    return {
+        "distance": mismatches,
+        "comparable_loci": comparable,
+        "total_loci": total_loci,
+        "comparable_ratio": round(ratio, 6),
+    }

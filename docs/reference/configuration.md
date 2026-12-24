@@ -299,6 +299,27 @@ Workflow-level defaults live in the deployed `workflows/bacmap/config/config.yam
 Per-task analyze options (CLI/API/plan/Web drawer) override them; see
 [Species identification and assembly validation](../guide/tasks.md#species-identification-and-assembly-validation).
 
+The same `config.yaml` also defines the `snv` block for the CheckM2 + gside dual-gated SKA2
+incremental SNV surveillance stage:
+
+| Key | Default | Notes |
+|---|---|---|
+| `snv.enabled` | `true` | Enable `checkm2_qc` and `snv_ska_build` rules (excluded from prelim reports) |
+| `snv.kmer_size` | `31` | Odd split k-mer size in `[15, 63]` for `ska build` |
+| `snv.threads` | `4` | Threads passed to `ska build` |
+| `snv.checkm2_min_completeness` | `90.0` | Minimum CheckM2 completeness (%) required to run SKA2 |
+| `snv.checkm2_max_contamination` | `10.0` | Maximum CheckM2 contamination (%) allowed to run SKA2 |
+| `snv.min_shared_fraction` | `0.8` | Minimum shared split-kmer fraction required before emitting close-SNV alerts |
+| `snv.alert_snp_threshold` | `10` | Default close-SNV alert threshold (SNPs) |
+| `snv.alert_thresholds` | `{SAL: 5, SEN: 5, ECO: 10, KPN: 15, VPA: 15, LMO: 7}` | Per-species SNP alert overrides |
+
+Only `contigs.fasta` assemblies that pass both CheckM2 QC and gside species identification
+(known species, non-`UNK`) run `ska build`; assemblies that fail either gate record
+`status="skipped_gate"` without generating `.skf` sketches. When `taxonomy_validation=true`,
+`checkm2_qc` reuses CheckM2 metrics from `{sample}/taxonomy/validation.json` automatically; if
+`checkm2`/`CHECKM2DB` or `ska` is not yet installed, the stage degrades gracefully to
+`status="skipped_tool"` without failing the pipeline.
+
 ## 9. Web and API auth
 
 ```bash

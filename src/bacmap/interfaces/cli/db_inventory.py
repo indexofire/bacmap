@@ -21,6 +21,7 @@ def schema_targets(home: Path | str) -> list[tuple[Path, tuple[Migration, ...]]]
     from bacmap.store.baseline import BASELINE_MIGRATIONS
     from bacmap.store.genome_object_service import GOM_MIGRATIONS
     from bacmap.store.runs import RUNS_MIGRATIONS
+    from bacmap.store.snv_index import SNV_MIGRATIONS
     from bacmap.tasks.spec import TASKS_MIGRATIONS
 
     root = Path(home)
@@ -32,4 +33,5 @@ def schema_targets(home: Path | str) -> list[tuple[Path, tuple[Migration, ...]]]
         (root / "research.sqlite", RESEARCH_MIGRATIONS),
         (root / "data" / "bacmap.sqlite", data_migrations()),
         (root / "data" / "knowledge.sqlite", knowledge_migrations()),
+        (root / "data" / "snv.sqlite", SNV_MIGRATIONS),
     ]

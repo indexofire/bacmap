@@ -214,7 +214,24 @@ bacmap behaviour is unchanged.
 - The adapter does not alter any `bacmap_*` tool, plan confirmation, or evidence chain.
 - gaxis is not part of bacmap's default analysis path; it is an optional chart upstream.
 
-## 4. Prompts and resources
+## 4. Prompts, resources, and trace query tools
+
+### Cross-lab traceability & SNV surveillance tools (D2, read/compute only)
+
+Exposed whenever the instance Profile allows `DataClass.D2` (hidden under default `cloud` D1
+profile; available in `--read-only` and full modes under `local-trusted` or D2-relaxed profiles).
+All bundle operations are strictly confined to `$BACMAP_HOME/exports/trace/` and never write to the
+local database or leak host paths:
+
+| Tool | Effect | Purpose |
+|---|---|---|
+| `bacmap_trace_list_exports` | READ | List exported `.bacmap-trace.zip` bundles with cgMLST & SKF metadata |
+| `bacmap_trace_inspect_export` | READ | Verify SHA256 and inspect one bundle's cgMLST profile (optional alleles) & SKF metadata |
+| `bacmap_trace_compare_export` | COMPUTE | Run ephemeral read-only `cgMLST + SKA2` comparison of a staged/exported bundle against local DB |
+| `bacmap_trace_snv_alerts` | READ | Query local CheckM2+gside-gated SKA2 close-SNV alerts (`snv.sqlite`) |
+| `bacmap_trace_snv_neighbors` | READ | Query a local sample's SNV profile, 7-tier `snp_address`, and nearest neighbors |
+
+### Role prompts and skill resources
 
 | Kind | Name | Purpose |
 |---|---|---|

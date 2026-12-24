@@ -391,6 +391,10 @@ def build_api_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     _plan_routes(router, PlanService(engine, engine.db))
     _event_routes(router, engine, EventLog(engine.db))
     _evidence_routes(router, engine)
+    _snv_routes(router, engine)
+    from bacmap.interfaces.web.trace import build_trace_routes
+
+    build_trace_routes(router, engine)
     _identity_routes(router, engine)
     build_import_routes(router, engine)
     build_sample_sheet_routes(router, engine)
@@ -2220,4 +2224,54 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         # 仅当对象载荷指向本次运行且产物存在时非空（sample_analysis / cohort 类）。
         data["gvixb_views"] = gom_visualizations(engine, data)
         return data
+
+
+def _snv_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
+    """CheckM2 + gside 门控 SKA2 增量 SNV 溯源与预警的只读接口。"""
+
+    @router.get("/snv/alerts")
+    def snv_alerts(
+        request: Request,
+        species: str | None = None,
+        sample_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """查询 CheckM2+gside 门控 SKA2 增量 SNV 近缘聚集预警（只读）。"""
+        require_permission(request, Permission.DATA_READ_ALL)
+        from bacmap.store.snv_index import SnvIndexStore
+
+        db = engine.home / "data" / "snv.sqlite"
+        if not db.is_file():
+            return {"items": [], "total": 0}
+        items = SnvIndexStore(db).list_alerts(
+            species_code=species,
+            sample_id=sample_id,
+            status=status,
+            limit=_limit(limit, 500),
+        )
+        return {"items": items, "total": len(items)}
+
+    @router.get("/snv/neighbors/{sample_id}")
+    def snv_neighbors(
+        request: Request,
+        sample_id: str,
+        max_snps: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """查询单株的 CheckM2/gside 门控状态、SNP Address 与同物种近缘 SNV 邻居（只读）。"""
+        require_permission(request, Permission.DATA_READ_ALL)
+        from bacmap.store.snv_index import SnvIndexStore
+
+        db = engine.home / "data" / "snv.sqlite"
+        if not db.is_file():
+            raise NotFound(f"no SNV profile for sample: {sample_id}")
+        store = SnvIndexStore(db)
+        profile = store.get_profile(sample_id)
+        if profile is None:
+            raise NotFound(f"no SNV profile for sample: {sample_id}")
+        neighbors = store.neighbors_of(
+            sample_id, max_snps=max_snps, limit=_limit(limit, 500)
+        )
+        return {"profile": profile, "neighbors": neighbors}
 

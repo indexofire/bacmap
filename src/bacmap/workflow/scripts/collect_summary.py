@@ -124,6 +124,18 @@ if _validation_path:
     if isinstance(_validation, dict):
         summary["steps"]["taxonomy_validation"] = _validation
 
+_checkm2_path = opt_input("checkm2")
+if _checkm2_path:
+    _checkm2 = read_json(_checkm2_path, {})
+    if isinstance(_checkm2, dict):
+        summary["steps"]["checkm2"] = _checkm2
+
+_snv_path = opt_input("snv")
+if _snv_path:
+    _snv = read_json(_snv_path, {})
+    if isinstance(_snv, dict):
+        summary["steps"]["snv"] = _snv
+
 mlst_text = read_file(snakemake.input.mlst, "")
 # v1.10.26：MLST 结果统一为 JSON（gmlst --format json）；旧运行目录的 TSV
 # 文本仍由 parse_mlst 兼容。summary 内嵌归一结构供视图/报告/校验直接消费。

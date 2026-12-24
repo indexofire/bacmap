@@ -95,6 +95,7 @@ def build_server(
     effective_home = (
         Path(home) if home is not None else (Path(engine.home) if engine is not None else None)
     )
+    _register_trace_tools(server, effective_home, profile)
     _register_skill_resources(server, effective_home)
 
     return server
@@ -1437,3 +1438,187 @@ def _register_phylo_tools(server: MCPServer, engine: Any, profile: ProfileSpec) 
             },
             ensure_ascii=False,
         )
+
+
+def _register_trace_tools(
+    server: MCPServer,
+    home: Path | None,
+    profile: ProfileSpec,
+) -> None:
+    """只读/计算溯源工具：查询已导出的 cgMLST/SKF 交换包、临时比对与本地 SNV 预警/邻近株。
+
+    严格遵守 ADR-16（D2 级别，默认 cloud D1 Profile 不暴露；绝不提供任意宿主路径写盘）。
+    """
+    if not profile.allows(DataClass.D2):
+        return
+
+    def _effective_home() -> Path:
+        if home is not None:
+            return Path(home)
+        from bacmap.config import BACMAP_HOME
+
+        return Path(BACMAP_HOME)
+
+    def _guard() -> str | None:
+        if not profile.allows(DataClass.D2):
+            return json.dumps(
+                {"error": f"trace tool exceeds profile data class {profile.max_data_class.name}"},
+                ensure_ascii=False,
+            )
+        return None
+
+    _register_trace_bundle_tools(server, _effective_home, _guard)
+    _register_trace_snv_tools(server, _effective_home, _guard)
+
+
+def _register_trace_bundle_tools(
+    server: MCPServer,
+    effective_home: Any,
+    guard: Any,
+) -> None:
+    @server.tool(
+        name="bacmap_trace_list_exports",
+        description=(
+            "List desensitized cross-lab traceability bundles (.bacmap-trace.zip containing "
+            "cgMLST allele profiles and/or SKA2 .skf sketches) exported under exports/trace/. "
+            "Read-only, D2."
+        ),
+    )
+    def trace_list_exports(limit: int = 50) -> str:
+        denied = guard()
+        if denied is not None:
+            return denied
+        from bacmap.workflow.trace_exchange import list_exported_bundles
+
+        items = list_exported_bundles(effective_home(), limit=max(1, min(int(limit), 500)))
+        return json.dumps({"items": items, "total": len(items)}, ensure_ascii=False)
+
+    @server.tool(
+        name="bacmap_trace_inspect_export",
+        description=(
+            "Verify SHA256 integrity and inspect one exported traceability bundle by bundle_id "
+            "or filename inside exports/trace/, returning cgMLST profile summary (and optional "
+            "allele calls) plus SKA2 .skf metadata. Read-only, D2."
+        ),
+    )
+    def trace_inspect_export(
+        bundle_id: str,
+        include_alleles: bool = False,
+        max_alleles: int = 200,
+    ) -> str:
+        denied = guard()
+        if denied is not None:
+            return denied
+        from bacmap.workflow.trace_exchange import inspect_exported_bundle
+
+        try:
+            info = inspect_exported_bundle(
+                effective_home(),
+                bundle_id,
+                include_alleles=bool(include_alleles),
+                max_alleles=max(1, min(int(max_alleles), 5000)),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return json.dumps(info, ensure_ascii=False)
+
+    @server.tool(
+        name="bacmap_trace_compare_export",
+        description=(
+            "Run an ephemeral read-only dual-modality comparison (cgMLST + SKA2 .skf) of an "
+            "exported/staged trace bundle inside exports/trace/ against this lab's local DB "
+            "without modifying local records. Compute-only, D2."
+        ),
+    )
+    def trace_compare_export(
+        bundle_id: str,
+        max_cgmlst_dist: int = 50,
+        max_snps: int = 50,
+        top_n: int = 20,
+    ) -> str:
+        denied = guard()
+        if denied is not None:
+            return denied
+        from bacmap.workflow.trace_exchange import compare_trace_bundle, resolve_exported_bundle
+
+        try:
+            bpath = resolve_exported_bundle(effective_home(), bundle_id)
+            res = compare_trace_bundle(
+                effective_home(),
+                bpath,
+                max_cgmlst_dist=max(0, int(max_cgmlst_dist)),
+                max_snps=max(0, int(max_snps)),
+                top_n=max(1, min(int(top_n), 200)),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return json.dumps(res, ensure_ascii=False)
+
+
+def _register_trace_snv_tools(
+    server: MCPServer,
+    effective_home: Any,
+    guard: Any,
+) -> None:
+    @server.tool(
+        name="bacmap_trace_snv_alerts",
+        description=(
+            "Query local CheckM2+gside-gated SKA2 close-SNV surveillance alerts from snv.sqlite. "
+            "Read-only, D2."
+        ),
+    )
+    def trace_snv_alerts(
+        species_code: str = "",
+        sample_id: str = "",
+        status: str = "",
+        limit: int = 50,
+    ) -> str:
+        denied = guard()
+        if denied is not None:
+            return denied
+        from bacmap.store.snv_index import SnvIndexStore
+
+        db = effective_home() / "data" / "snv.sqlite"
+        if not db.is_file():
+            return json.dumps({"items": [], "total": 0}, ensure_ascii=False)
+        items = SnvIndexStore(db).list_alerts(
+            species_code=species_code.strip() or None,
+            sample_id=sample_id.strip() or None,
+            status=status.strip() or None,
+            limit=max(1, min(int(limit), 500)),
+        )
+        return json.dumps({"items": items, "total": len(items)}, ensure_ascii=False)
+
+    @server.tool(
+        name="bacmap_trace_snv_neighbors",
+        description=(
+            "Query one local sample's SKA2 SNV profile (CheckM2/gside gate status, 7-tier SNP "
+            "Address) and nearest same-species/same-profile neighbors. Read-only, D2."
+        ),
+    )
+    def trace_snv_neighbors(
+        sample_id: str,
+        max_snps: int | None = None,
+        limit: int = 50,
+    ) -> str:
+        denied = guard()
+        if denied is not None:
+            return denied
+        from bacmap.store.snv_index import SnvIndexStore
+
+        db = effective_home() / "data" / "snv.sqlite"
+        not_found = json.dumps(
+            {"error": f"no SNV profile for sample: {sample_id}"}, ensure_ascii=False
+        )
+        if not db.is_file():
+            return not_found
+        store = SnvIndexStore(db)
+        prof = store.get_profile(sample_id)
+        if prof is None:
+            return not_found
+        nbs = store.neighbors_of(
+            sample_id,
+            max_snps=max_snps,
+            limit=max(1, min(int(limit), 500)),
+        )
+        return json.dumps({"profile": prof, "neighbors": nbs}, ensure_ascii=False)

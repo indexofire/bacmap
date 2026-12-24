@@ -1,0 +1,732 @@
+"""模式 A：跨实验室脱敏溯源交换包（导出 / 查询 / 临时只读比对）。
+
+工作流层编排模块（仅依赖 ``core/``、``store/`` 与 ``workflow.snv_surveillance``，严守 ADR-02）：
+1. **导出（export）**：从本地 GOM/结果目录/``snv.sqlite`` 收集指定菌株的 cgMLST 等位基因谱与
+   通过 CheckM2+gside 双门控的 SKA2 ``.skf`` 草图，剔除全部 D3/D4 临床隐私与本地绝对路径，
+   原子写出带 SHA256 清单的 ``.bacmap-trace.zip``；
+2. **查询导出包（list / inspect / extract）**：在 ``$BACMAP_HOME/exports/trace/`` 封闭目录内
+   列出、校验并读取已导出的溯源包（供 CLI / Web / MCP 共用）；
+3. **临时只读比对（compare）**：把收到的外部实验室溯源包解包至临时目录，与本实验室本地库执行
+   **cgMLST（同 scheme）+ SKA2（同物种、同 profile_key）双模态比对**，返回合并溯源报告后立刻
+   销毁临时目录，**绝不写入本地 GOM 或 ``snv.sqlite``**。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import tempfile
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+from bacmap.core.analysis.cgmlst_types import CgmlstProfile
+from bacmap.core.analysis.snv_gate import species_alert_threshold
+from bacmap.core.analysis.trace_bundle import (
+    TRACE_BUNDLE_SUFFIX,
+    SkfModalityMeta,
+    TraceBundleManifest,
+    TraceBundleModalities,
+    cgmlst_allele_distance,
+    extract_trace_bundle_part,
+    inspect_trace_bundle,
+    load_trace_bundle_for_compare,
+    sanitize_trace_tags,
+    sha256_file,
+    write_trace_bundle,
+)
+from bacmap.core.pathogen_registry import resolve_species
+from bacmap.core.species_codes import species_code
+from bacmap.core.utils import parse_cgmlst_profile
+from bacmap.store._sqlite import connect_sqlite
+from bacmap.store.snv_index import SnvIndexStore
+from bacmap.workflow.snv_surveillance import compare_skf_with_cohort, load_snv_config
+
+logger = logging.getLogger(__name__)
+
+EXPORTS_REL_DIR = Path("exports") / "trace"
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_BUNDLE_ID_RE = re.compile(r"^trc_[a-f0-9]{12,32}$")
+_DEFAULT_MIN_CGMLST_RATIO = 0.80
+
+
+def exports_dir(home: Path) -> Path:
+    return Path(home) / EXPORTS_REL_DIR
+
+
+def _payload_to_cgmlst_profile(
+    payload: Mapping[str, Any],
+    fallback_sample_id: str,
+) -> CgmlstProfile | None:
+    scheme = str(payload.get("scheme") or "").strip()
+    raw_alleles = payload.get("alleles")
+    if not scheme or not isinstance(raw_alleles, Mapping):
+        return None
+    alleles: dict[str, int | None] = {}
+    for locus, allele in raw_alleles.items():
+        if allele is None:
+            alleles[str(locus)] = None
+        else:
+            try:
+                alleles[str(locus)] = int(allele)
+            except (TypeError, ValueError):
+                alleles[str(locus)] = None
+    n_total = int(payload.get("n_total", len(alleles)))
+    if n_total <= 0:
+        return None
+    n_called = int(payload.get("n_called", sum(1 for v in alleles.values() if v is not None)))
+    return CgmlstProfile(
+        sample_id=str(payload.get("sample_id") or fallback_sample_id),
+        scheme=scheme,
+        st_raw=str(payload.get("st_raw") or "-"),
+        alleles=alleles,
+        n_called=n_called,
+        n_total=n_total,
+        missing_loci=list(payload.get("missing_loci") or []),
+        novel_loci=list(payload.get("novel_loci") or []),
+        ambiguous_loci=list(payload.get("ambiguous_loci") or []),
+    )
+
+
+def _load_gom_cgmlst_profiles(
+    home: Path, *, sample_id: str | None = None
+) -> dict[str, dict[str, Any]]:
+    """从 ``gom.sqlite`` 读取每个样本最新版本的 ``cgmlst_profile`` 载荷。"""
+    db = Path(home) / "gom.sqlite"
+    if not db.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with connect_sqlite(db) as conn:
+            if sample_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT strain_id, payload
+                    FROM objects
+                    WHERE object_type = 'analysis' AND strain_id = ?
+                    ORDER BY created_at DESC, version DESC
+                    """,
+                    (sample_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT strain_id, payload
+                    FROM objects
+                    WHERE object_type = 'analysis'
+                    ORDER BY created_at DESC, version DESC
+                    """
+                ).fetchall()
+    except Exception:
+        logger.warning("failed reading cgmlst profiles from gom.sqlite", exc_info=True)
+        return {}
+
+    for row in rows:
+        sid = str(row["strain_id"] or "").strip()
+        if not sid or sid in out:
+            continue
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and payload.get("analysis_type") == "cgmlst_profile":
+            payload.setdefault("sample_id", sid)
+            out[sid] = payload
+    return out
+
+
+def _load_disk_cgmlst_profile(sample_dir: Path, sample_id: str) -> dict[str, Any] | None:
+    typing_dir = sample_dir / "typing"
+    cand = typing_dir / "cgmlst.json"
+    if not cand.is_file():
+        cand = typing_dir / "cgmlst.tsv"
+    if not cand.is_file():
+        return None
+    try:
+        profile = parse_cgmlst_profile(cand.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not profile.scheme or profile.n_total <= 0:
+        return None
+    data = profile.to_dict()
+    data["sample_id"] = sample_id
+    return data
+
+
+def _load_sample_cgmlst(home: Path, sample_id: str) -> dict[str, Any] | None:
+    from_gom = _load_gom_cgmlst_profiles(home, sample_id=sample_id).get(sample_id)
+    if from_gom is not None:
+        return from_gom
+    return _load_disk_cgmlst_profile(Path(home) / "results" / sample_id, sample_id)
+
+
+def _iter_local_cgmlst_profiles(home: Path, scheme: str) -> list[CgmlstProfile]:
+    """收集本实验室指定 ``scheme`` 的全部本地 cgMLST 谱（GOM 优先，磁盘结果兜底）。"""
+    wanted = scheme.strip().lower()
+    if not wanted:
+        return []
+    by_sample: dict[str, CgmlstProfile] = {}
+
+    for sid, payload in _load_gom_cgmlst_profiles(home).items():
+        prof = _payload_to_cgmlst_profile(payload, sid)
+        if prof is not None and prof.scheme.strip().lower() == wanted:
+            by_sample[sid] = prof
+
+    results_dir = Path(home) / "results"
+    if results_dir.is_dir():
+        for child in sorted(results_dir.iterdir()):
+            if (
+                not child.is_dir()
+                or child.name in by_sample
+                or child.name in {"snp", "cgmlst", "runs"}
+            ):
+                continue
+            disk_payload = _load_disk_cgmlst_profile(child, child.name)
+            if disk_payload is None:
+                continue
+            prof = _payload_to_cgmlst_profile(disk_payload, child.name)
+            if prof is not None and prof.scheme.strip().lower() == wanted:
+                by_sample[child.name] = prof
+
+    return list(by_sample.values())
+
+
+def _fill_ctx_from_ska_status(ctx: dict[str, Any], sample_dir: Path, sample_id: str) -> None:
+    ska_status_path = sample_dir / "snv" / "ska_status.json"
+    if not ska_status_path.is_file():
+        return
+    try:
+        st = json.loads(ska_status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(st, dict):
+        return
+    ctx["species_code"] = ctx["species_code"] or str(st.get("species_code") or "")
+    ctx["species_name"] = ctx["species_name"] or str(st.get("species_name") or "")
+    ctx["profile_key"] = ctx["profile_key"] or str(st.get("profile_key") or "")
+    ctx["kmer_size"] = int(st.get("kmer_size") or ctx["kmer_size"] or 0)
+    ctx["gate_status"] = ctx["gate_status"] or str(st.get("status") or "")
+    if ctx["checkm2"] is None and isinstance(st.get("checkm2"), dict):
+        ctx["checkm2"] = {
+            "completeness": st["checkm2"].get("completeness"),
+            "contamination": st["checkm2"].get("contamination"),
+            "source": str(st["checkm2"].get("source") or "checkm2_qc"),
+        }
+    if ctx["skf_path"] is None and st.get("status") == "ok":
+        skf_s = str(st.get("skf_path") or "").strip()
+        cand = Path(skf_s) if skf_s else (sample_dir / "snv" / f"{sample_id}.skf")
+        if cand.is_file():
+            ctx["skf_path"] = cand
+
+
+def _fill_ctx_from_summary(ctx: dict[str, Any], sample_dir: Path, sample_id: str) -> None:
+    summary_path = sample_dir / "report" / f"{sample_id}_summary.json"
+    if not summary_path.is_file():
+        return
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    steps = summary.get("steps") if isinstance(summary, dict) else None
+    if not isinstance(steps, dict):
+        return
+    sp = steps.get("species")
+    if isinstance(sp, dict):
+        sp_name = str(sp.get("species") or "").strip()
+        if sp_name and not ctx["species_name"]:
+            ctx["species_name"] = sp_name
+        if sp_name and not ctx["species_code"]:
+            ctx["species_code"] = resolve_species(sp_name) or species_code(sp_name) or ""
+    mlst = steps.get("mlst")
+    if isinstance(mlst, dict) and not ctx["mlst_st"]:
+        ctx["mlst_st"] = str(mlst.get("st") or "")
+    cm2 = steps.get("checkm2")
+    if ctx["checkm2"] is None and isinstance(cm2, dict) and cm2.get("completeness") is not None:
+        ctx["checkm2"] = {
+            "completeness": cm2.get("completeness"),
+            "contamination": cm2.get("contamination"),
+            "source": str(cm2.get("source") or "checkm2_qc"),
+        }
+
+
+def _load_sample_snv_and_context(home: Path, sample_id: str) -> dict[str, Any]:
+    """收集单样本的物种、MLST、CheckM2 指标与 SNV `.skf` 状态（仅 D1/D2）。"""
+    ctx: dict[str, Any] = {
+        "species_code": "",
+        "species_name": "",
+        "mlst_st": "",
+        "checkm2": None,
+        "skf_path": None,
+        "profile_key": "",
+        "kmer_size": 0,
+        "gate_status": "",
+    }
+    snv_db = Path(home) / "data" / "snv.sqlite"
+    if snv_db.is_file():
+        prof = SnvIndexStore(snv_db).get_profile(sample_id)
+        if prof is not None:
+            ctx["species_code"] = str(prof.get("species_code") or "")
+            ctx["species_name"] = str(prof.get("species_name") or "")
+            ctx["mlst_st"] = str(prof.get("mlst_st") or "")
+            ctx["profile_key"] = str(prof.get("profile_key") or "")
+            ctx["gate_status"] = str(prof.get("gate_status") or "")
+            if prof.get("checkm2_completeness") is not None:
+                ctx["checkm2"] = {
+                    "completeness": prof.get("checkm2_completeness"),
+                    "contamination": prof.get("checkm2_contamination"),
+                    "source": str(prof.get("checkm2_source") or "checkm2_qc"),
+                }
+            skf_s = str(prof.get("skf_path") or "").strip()
+            if skf_s and ctx["gate_status"] == "ok":
+                cand = Path(skf_s)
+                if cand.is_file():
+                    ctx["skf_path"] = cand
+
+    sample_dir = Path(home) / "results" / sample_id
+    _fill_ctx_from_ska_status(ctx, sample_dir, sample_id)
+    _fill_ctx_from_summary(ctx, sample_dir, sample_id)
+
+    if not ctx["kmer_size"] and ctx["profile_key"]:
+        m = re.search(r":k(\d+):", str(ctx["profile_key"]))
+        if m:
+            ctx["kmer_size"] = int(m.group(1))
+    return ctx
+
+
+def export_trace_bundle(
+    home: Path,
+    sample_id: str,
+    *,
+    out_path: Path | None = None,
+    source_lab: str = "",
+    include_cgmlst: bool = True,
+    include_skf: bool = True,
+    tags: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """导出指定样本的脱敏溯源交换包（cgMLST 谱 + 通过双门控的 SKA2 `.skf`）。"""
+    sid = str(sample_id or "").strip()
+    if not sid or not _SAFE_NAME_RE.match(sid):
+        raise ValueError(f"invalid sample_id: {sample_id!r}")
+
+    cgmlst_payload = _load_sample_cgmlst(home, sid) if include_cgmlst else None
+    ctx = _load_sample_snv_and_context(home, sid)
+
+    skf_path: Path | None = None
+    if include_skf and ctx["gate_status"] == "ok" and isinstance(ctx["skf_path"], Path):
+        skf_path = ctx["skf_path"]
+
+    if cgmlst_payload is None and skf_path is None:
+        reasons: list[str] = []
+        if include_cgmlst:
+            reasons.append("cgMLST profile not found")
+        if include_skf:
+            if ctx["gate_status"] and ctx["gate_status"] != "ok":
+                reasons.append(f"SKA2 .skf unavailable (gate_status={ctx['gate_status']})")
+            else:
+                reasons.append("SKA2 .skf not found")
+        raise ValueError(f"cannot export trace bundle for {sid}: {'; '.join(reasons)}")
+
+    clean_tags, dropped_keys = sanitize_trace_tags(tags)
+    bundle_id = f"trc_{uuid.uuid4().hex[:16]}"
+    target = (
+        Path(out_path)
+        if out_path is not None
+        else exports_dir(home) / f"{sid}_{bundle_id}{TRACE_BUNDLE_SUFFIX}"
+    )
+
+    manifest_in = TraceBundleManifest(
+        bundle_id=bundle_id,
+        source_lab=str(source_lab or "").strip()[:128],
+        sample_id=sid,
+        species_code=str(ctx["species_code"] or ""),
+        species_name=str(ctx["species_name"] or ""),
+        mlst_st=str(ctx["mlst_st"] or ""),
+        checkm2=ctx["checkm2"],
+        modalities=TraceBundleModalities(
+            skf=SkfModalityMeta(
+                included=skf_path is not None,
+                profile_key=str(ctx["profile_key"] or ""),
+                kmer_size=int(ctx["kmer_size"] or 0),
+                gate_status=str(ctx["gate_status"] or ""),
+            )
+        ),
+        tags=clean_tags,
+    )
+    final_manifest = write_trace_bundle(
+        target,
+        manifest_in,
+        cgmlst_payload=cgmlst_payload,
+        skf_path=skf_path,
+    )
+    return {
+        "bundle_id": final_manifest.bundle_id,
+        "file_name": target.name,
+        "path": str(target.resolve()),
+        "size_bytes": target.stat().st_size,
+        "bundle_sha256": sha256_file(target),
+        "manifest": final_manifest.to_wire_dict(),
+        "dropped_tag_keys": dropped_keys,
+    }
+
+
+def resolve_exported_bundle(home: Path, bundle_ref: str) -> Path:
+    """按 ``bundle_id`` 或文件名在 ``$BACMAP_HOME/exports/trace/`` 内安全定位导出包。"""
+    ref = str(bundle_ref or "").strip()
+    if not ref or "/" in ref or "\\" in ref or ".." in ref:
+        raise ValueError(f"invalid trace bundle reference: {bundle_ref!r}")
+    root = exports_dir(home).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"trace bundle not found: {ref}")
+
+    # 1) 精确文件名匹配
+    direct = (root / ref).resolve()
+    if direct.parent == root and direct.is_file() and direct.name.endswith(TRACE_BUNDLE_SUFFIX):
+        return direct
+
+    # 2) 按 bundle_id（例如 trc_xxxxxxxxxxxxxxxx）匹配
+    if _SAFE_BUNDLE_ID_RE.match(ref):
+        matches = sorted(root.glob(f"*_{ref}{TRACE_BUNDLE_SUFFIX}"))
+        if matches:
+            cand = matches[0].resolve()
+            if cand.parent == root and cand.is_file():
+                return cand
+        # 兼容外部放入的文件名不带 bundle_id 前缀，扫描 manifest.bundle_id
+        for cand in sorted(root.glob(f"*{TRACE_BUNDLE_SUFFIX}")):
+            resolved = cand.resolve()
+            if resolved.parent != root or not resolved.is_file():
+                continue
+            try:
+                info = inspect_trace_bundle(resolved, include_alleles=False)
+            except (OSError, ValueError):
+                continue
+            if info["manifest"].get("bundle_id") == ref:
+                return resolved
+
+    raise FileNotFoundError(f"trace bundle not found: {ref}")
+
+
+def list_exported_bundles(home: Path, *, limit: int = 100) -> list[dict[str, Any]]:
+    """列出 ``$BACMAP_HOME/exports/trace/`` 中已导出的脱敏溯源包（按时间倒序，不含宿主路径）。"""
+    root = exports_dir(home)
+    if not root.is_dir():
+        return []
+    files = sorted(
+        (p for p in root.glob(f"*{TRACE_BUNDLE_SUFFIX}") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    items: list[dict[str, Any]] = []
+    cap = max(1, min(int(limit), 500))
+    for path in files:
+        if len(items) >= cap:
+            break
+        try:
+            inspected = inspect_trace_bundle(path, include_alleles=False)
+        except (OSError, ValueError) as exc:
+            logger.warning("skipping unreadable trace bundle %s: %s", path.name, exc)
+            continue
+        manifest = inspected["manifest"]
+        items.append(
+            {
+                "bundle_id": manifest["bundle_id"],
+                "file_name": path.name,
+                "sample_id": manifest["sample_id"],
+                "source_lab": manifest["source_lab"],
+                "species_code": manifest["species_code"],
+                "species_name": manifest["species_name"],
+                "mlst_st": manifest["mlst_st"],
+                "exported_at": manifest["exported_at"],
+                "data_class": manifest["data_class"],
+                "size_bytes": inspected["size_bytes"],
+                "bundle_sha256": inspected["bundle_sha256"],
+                "verified": inspected["verified"],
+                "has_cgmlst": bool(manifest["modalities"]["cgmlst"]["included"]),
+                "cgmlst_scheme": manifest["modalities"]["cgmlst"]["scheme"],
+                "cgmlst_n_called": manifest["modalities"]["cgmlst"]["n_called"],
+                "cgmlst_n_total": manifest["modalities"]["cgmlst"]["n_total"],
+                "has_skf": bool(manifest["modalities"]["skf"]["included"]),
+                "skf_profile_key": manifest["modalities"]["skf"]["profile_key"],
+                "skf_size_bytes": manifest["modalities"]["skf"]["size_bytes"],
+                "tags": manifest["tags"],
+            }
+        )
+    return items
+
+
+def inspect_exported_bundle(
+    home: Path,
+    bundle_ref: str,
+    *,
+    include_alleles: bool = False,
+    max_alleles: int = 200,
+) -> dict[str, Any]:
+    """查询并校验 ``exports/trace/`` 中单个溯源包（返回 cgMLST / SKF 详情，不含宿主路径）。"""
+    path = resolve_exported_bundle(home, bundle_ref)
+    inspected = inspect_trace_bundle(
+        path, include_alleles=include_alleles, max_alleles=max_alleles
+    )
+    inspected["file_name"] = path.name
+    return inspected
+
+
+def read_exported_bundle_part(
+    home: Path,
+    bundle_ref: str,
+    part: Literal["bundle", "manifest", "cgmlst", "skf"],
+) -> tuple[bytes, str, str]:
+    """提取导出包整体或其中 cgMLST / SKF 子文件供下载。"""
+    path = resolve_exported_bundle(home, bundle_ref)
+    if part == "bundle":
+        # 下载前先校验完整性，防止下发损坏包
+        inspect_trace_bundle(path, include_alleles=False)
+        return path.read_bytes(), "application/zip", path.name
+    return extract_trace_bundle_part(path, part)
+
+
+def _compare_cgmlst_modality(
+    home: Path,
+    query_cgmlst: CgmlstProfile | None,
+    *,
+    max_cgmlst_dist: int,
+    top_limit: int,
+    notes: list[str],
+) -> tuple[list[dict[str, Any]], int]:
+    if query_cgmlst is None:
+        notes.append("bundle does not include cgMLST profile")
+        return [], 0
+    local_profiles = _iter_local_cgmlst_profiles(home, query_cgmlst.scheme)
+    if not local_profiles:
+        notes.append(f"no local cgMLST profiles found for scheme {query_cgmlst.scheme}")
+        return [], 0
+    matches: list[dict[str, Any]] = []
+    cap = max(0, int(max_cgmlst_dist))
+    for local_prof in local_profiles:
+        dist_info = cgmlst_allele_distance(query_cgmlst, local_prof)
+        if dist_info["comparable_loci"] == 0:
+            continue
+        if dist_info["comparable_ratio"] < _DEFAULT_MIN_CGMLST_RATIO:
+            continue
+        if dist_info["distance"] <= cap:
+            matches.append(
+                {
+                    "local_sample_id": local_prof.sample_id,
+                    "scheme": local_prof.scheme,
+                    "allele_distance": dist_info["distance"],
+                    "comparable_loci": dist_info["comparable_loci"],
+                    "total_loci": dist_info["total_loci"],
+                    "comparable_ratio": dist_info["comparable_ratio"],
+                }
+            )
+    matches.sort(
+        key=lambda r: (r["allele_distance"], -r["comparable_loci"], r["local_sample_id"])
+    )
+    return matches[:top_limit], len(local_profiles)
+
+
+def _compare_snv_modality(
+    home: Path,
+    manifest: TraceBundleManifest,
+    query_skf: Path | None,
+    *,
+    max_snps: int,
+    top_limit: int,
+    snp_threshold: int,
+    snv_cfg: Any,
+    ska_bin: str | None,
+    notes: list[str],
+) -> tuple[list[dict[str, Any]], int]:
+    if query_skf is None:
+        notes.append("bundle does not include SKA2 .skf sketch")
+        return [], 0
+    if not manifest.species_code or not manifest.modalities.skf.profile_key:
+        notes.append("bundle SKF missing species_code or profile_key")
+        return [], 0
+    snv_db = home / "data" / "snv.sqlite"
+    if not snv_db.is_file():
+        notes.append("local snv.sqlite not initialized")
+        return [], 0
+
+    peers = SnvIndexStore(snv_db).list_comparable_profiles(
+        manifest.species_code,
+        manifest.modalities.skf.profile_key,
+    )
+    peer_by_id: dict[str, dict[str, Any]] = {}
+    peer_skfs: list[Path] = []
+    for p in peers:
+        p_path = Path(str(p.get("skf_path") or ""))
+        if p_path.is_file():
+            peer_by_id[str(p["sample_id"])] = p
+            peer_skfs.append(p_path)
+    if not peer_skfs:
+        notes.append(
+            f"no local SKA2 profiles matching ({manifest.species_code}, "
+            f"{manifest.modalities.skf.profile_key})"
+        )
+        return [], 0
+
+    pairs = compare_skf_with_cohort(
+        query_skf, peer_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
+    )
+    if not pairs:
+        notes.append("ska2 comparison unavailable or returned no pairs")
+        return [], len(peer_skfs)
+
+    matches: list[dict[str, Any]] = []
+    q_id = manifest.sample_id
+    cap = max(0, int(max_snps))
+    for pair in pairs:
+        a, b = str(pair["sample_a"]), str(pair["sample_b"])
+        if a != q_id and b != q_id:
+            continue
+        local_id = b if a == q_id else a
+        peer_meta = peer_by_id.get(local_id)
+        if peer_meta is None:
+            continue
+        snps = int(pair["snps"])
+        shared = pair.get("shared_fraction")
+        if shared is not None and float(shared) < snv_cfg.min_shared_fraction:
+            continue
+        if snps <= cap:
+            matches.append(
+                {
+                    "local_sample_id": local_id,
+                    "snps": snps,
+                    "shared_fraction": shared,
+                    "snp_address": str(peer_meta.get("snp_address") or ""),
+                    "mlst_st": str(peer_meta.get("mlst_st") or ""),
+                    "alert_threshold": snp_threshold,
+                    "within_alert_threshold": snps <= snp_threshold,
+                }
+            )
+    matches.sort(key=lambda r: (r["snps"], r["local_sample_id"]))
+    return matches[:top_limit], len(peer_skfs)
+
+
+def _merge_modality_matches(
+    cg_matches: list[dict[str, Any]],
+    snv_matches: list[dict[str, Any]],
+    *,
+    top_limit: int,
+) -> tuple[list[dict[str, Any]], int]:
+    combined_map: dict[str, dict[str, Any]] = {}
+    for row in cg_matches:
+        sid = row["local_sample_id"]
+        combined_map[sid] = {
+            "local_sample_id": sid,
+            "cgmlst_distance": row["allele_distance"],
+            "cgmlst_comparable_loci": row["comparable_loci"],
+            "cgmlst_comparable_ratio": row["comparable_ratio"],
+            "snps": None,
+            "shared_fraction": None,
+            "snp_address": "",
+            "within_snv_threshold": False,
+        }
+    for row in snv_matches:
+        sid = row["local_sample_id"]
+        entry = combined_map.setdefault(
+            sid,
+            {
+                "local_sample_id": sid,
+                "cgmlst_distance": None,
+                "cgmlst_comparable_loci": None,
+                "cgmlst_comparable_ratio": None,
+                "snps": None,
+                "shared_fraction": None,
+                "snp_address": "",
+                "within_snv_threshold": False,
+            },
+        )
+        entry["snps"] = row["snps"]
+        entry["shared_fraction"] = row["shared_fraction"]
+        entry["snp_address"] = row["snp_address"]
+        entry["within_snv_threshold"] = bool(row["within_alert_threshold"])
+
+    combined: list[dict[str, Any]] = []
+    close_count = 0
+    for entry in combined_map.values():
+        cg_val = entry["cgmlst_distance"]
+        is_close = bool(entry["within_snv_threshold"]) or (
+            cg_val is not None and int(cg_val) <= 10
+        )
+        entry["verdict"] = "close_match" if is_close else "related"
+        if is_close:
+            close_count += 1
+        combined.append(entry)
+
+    combined.sort(
+        key=lambda r: (
+            0 if r["verdict"] == "close_match" else 1,
+            r["snps"] if r["snps"] is not None else 10**9,
+            r["cgmlst_distance"] if r["cgmlst_distance"] is not None else 10**9,
+            r["local_sample_id"],
+        )
+    )
+    return combined[:top_limit], close_count
+
+
+def compare_trace_bundle(
+    home: Path,
+    bundle_path: Path,
+    *,
+    max_cgmlst_dist: int = 50,
+    max_snps: int = 50,
+    top_n: int = 20,
+    ska_bin: str | None = None,
+) -> dict[str, Any]:
+    """临时只读比对外部溯源包（cgMLST + SKA2），绝不写入本实验室任何主库。"""
+    home = Path(home)
+    snv_cfg = load_snv_config(home)
+    top_limit = max(1, min(int(top_n), 200))
+    notes: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="bacmap-trace-cmp-") as tmpdir:
+        manifest, query_cgmlst, query_skf = load_trace_bundle_for_compare(
+            Path(bundle_path), Path(tmpdir)
+        )
+        snp_threshold = (
+            species_alert_threshold(manifest.species_code, snv_cfg)
+            if manifest.species_code
+            else snv_cfg.alert_snp_threshold
+        )
+        cg_matches, cg_compared = _compare_cgmlst_modality(
+            home,
+            query_cgmlst,
+            max_cgmlst_dist=max_cgmlst_dist,
+            top_limit=top_limit,
+            notes=notes,
+        )
+        snv_matches, snv_compared = _compare_snv_modality(
+            home,
+            manifest,
+            query_skf,
+            max_snps=max_snps,
+            top_limit=top_limit,
+            snp_threshold=snp_threshold,
+            snv_cfg=snv_cfg,
+            ska_bin=ska_bin,
+            notes=notes,
+        )
+
+    combined, close_count = _merge_modality_matches(
+        cg_matches, snv_matches, top_limit=top_limit
+    )
+    return {
+        "ephemeral": True,
+        "local_db_modified": False,
+        "query": manifest.to_wire_dict(),
+        "summary": {
+            "cgmlst_compared": cg_compared,
+            "snv_compared": snv_compared,
+            "cgmlst_match_count": len(cg_matches),
+            "snv_match_count": len(snv_matches),
+            "combined_match_count": len(combined),
+            "close_match_count": close_count,
+            "snp_alert_threshold": snp_threshold,
+            "notes": notes,
+        },
+        "cgmlst_matches": cg_matches,
+        "snv_matches": snv_matches,
+        "combined_matches": combined,
+    }

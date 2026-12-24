@@ -333,3 +333,47 @@ def validate_workflow_config(config: Mapping[str, Any]) -> None:  # noqa: C901
             projection = _mapping("cgmlst.projection", cgmlst["projection"])
             if "top_n" in projection:
                 _int("cgmlst.projection.top_n", projection["top_n"], minimum=1)
+
+    if "snv" in cfg:
+        _validate_snv(cfg["snv"])
+
+
+def _validate_snv(raw: Any) -> None:
+    snv = _mapping("snv", raw)
+    if "enabled" in snv:
+        _bool("snv.enabled", snv["enabled"])
+    if "kmer_size" in snv:
+        k = _int("snv.kmer_size", snv["kmer_size"], minimum=15)
+        if k > 63 or k % 2 == 0:
+            _fail("snv.kmer_size", f"expected odd integer in [15, 63], got {k}")
+    if "threads" in snv:
+        _int("snv.threads", snv["threads"], minimum=1)
+    if "checkm2_min_completeness" in snv:
+        _number(
+            "snv.checkm2_min_completeness",
+            snv["checkm2_min_completeness"],
+            minimum=0.0,
+            maximum=100.0,
+        )
+    if "checkm2_max_contamination" in snv:
+        _number(
+            "snv.checkm2_max_contamination",
+            snv["checkm2_max_contamination"],
+            minimum=0.0,
+            maximum=100.0,
+        )
+    if "min_shared_fraction" in snv:
+        _number(
+            "snv.min_shared_fraction",
+            snv["min_shared_fraction"],
+            minimum=0.0,
+            maximum=1.0,
+        )
+    if "alert_snp_threshold" in snv:
+        _int("snv.alert_snp_threshold", snv["alert_snp_threshold"], minimum=0)
+    if "alert_thresholds" in snv:
+        thresholds = _mapping("snv.alert_thresholds", snv["alert_thresholds"])
+        for species_key, value in thresholds.items():
+            if not isinstance(species_key, str) or not species_key.strip():
+                _fail("snv.alert_thresholds", f"invalid species key {species_key!r}")
+            _int(f"snv.alert_thresholds.{species_key}", value, minimum=0)

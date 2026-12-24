@@ -150,6 +150,13 @@ Origin: http://127.0.0.1:8800
 | POST | `/api/v1/runs/{id}/purge` | 清理运行的物理产物（仅 admin；保留记录/GOM；运行中或最新 run 返回 409） |
 | GET | `/api/v1/gom/objects?type=&limit=` | 最新的 GOM 对象 |
 | GET | `/api/v1/gom/objects/{id}?version=` | GOM 对象 + 关联 gvixb 视图 |
+| GET | `/api/v1/snv/alerts?species_code=&status=&limit=` | 只读查询 `snv.sqlite` 中的近缘 SNV 溯源预警列表（`data.read_all`） |
+| GET | `/api/v1/snv/neighbors/{sample_id}?max_snps=&limit=` | 只读查询样本的 SKA2 SNV 档案（双门控状态、7 级 `snp_address`）及同物种/同 `profile_key` 最近邻（`data.read_all`） |
+| POST | `/api/v1/trace/export/{sample_id}` | 导出指定菌株的脱敏 `.bacmap-trace.zip` 交换包（`cgmlst_profile.json` + 过门 `sketch.skf`）到 `exports/trace/`（`data.read_all` + CSRF） |
+| GET | `/api/v1/trace/exports?limit=` | 列出 `exports/trace/` 中已导出的脱敏溯源包及 cgMLST/SKF 元数据（`data.read_all`） |
+| GET | `/api/v1/trace/exports/{bundle_id}?include_alleles=&max_alleles=` | 校验并查询单个已导出溯源包的 cgMLST 谱（可选位点编号）与 SKF 元数据（`data.read_all`） |
+| GET | `/api/v1/trace/exports/{bundle_id}/download?part=bundle\|manifest\|cgmlst\|skf` | 下载完整 `.bacmap-trace.zip` 或单独下载其中的 `cgmlst_profile.json` / `sketch.skf`（`data.read_all`） |
+| POST | `/api/v1/trace/compare` | 临时只读双模态比对（支持 multipart 上传 `.bacmap-trace.zip` 或 JSON `{"bundle_id": "..."}`；绝不写入主库；`data.read_all` + CSRF） |
 | GET | `/api/v1/gvixb/runs/{run_id}/manifest` | 某运行可用的 gvixb 视图 |
 | GET | `/api/v1/gvixb/runs/{run_id}/genome/{dataset}` | 历史运行 draft assembly 数据 |
 | GET | `/api/v1/gvixb/samples/{dataset}/genome` | 最新结果 draft assembly 数据 |

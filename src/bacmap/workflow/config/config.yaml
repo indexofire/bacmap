@@ -61,6 +61,32 @@ taxonomy_validation: false
 taxonomy_threads: 4
 kraken2_prefilter: false
 
+# 增量 SNV 溯源预警（CheckM2 + gside 双门控 → SKA2；ADR-20 外部工具）。
+# 只有同时通过 gside 物种鉴定门与 CheckM2 组装质控门（默认完整度 ≥ 90%、
+# 污染度 ≤ 10%）的 contigs.fasta 才执行 SKA2 建索引与增量比对预警；
+# 未过门控或本机尚未安装 ska2/checkm2 时按样本安全跳过，不阻断主分析。
+snv:
+  enabled: true
+  kmer_size: 31
+  threads: 4
+  checkm2_min_completeness: 90.0
+  checkm2_max_contamination: 10.0
+  min_shared_fraction: 0.8
+  alert_snp_threshold: 10
+  alert_thresholds:
+    SAL: 5
+    SEN: 5
+    SBO: 5
+    LMO: 5
+    ECO: 10
+    SHI: 10
+    SDY: 10
+    SFL: 10
+    SBY: 10
+    SSO: 10
+    KPN: 15
+    VPA: 15
+
 samples_file: "config/samples.tsv"
 
 # 用户/项目级物种→工具参考数据覆盖（gspec 库 / gmlst 模式与 scheme）。

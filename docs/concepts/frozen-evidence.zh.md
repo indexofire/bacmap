@@ -1150,3 +1150,40 @@ closure for isolate and specimen deletion.
 - bacmap 定向测试 `test_gside_species.py`、`test_species_codes.py`、
   `test_phase0_core_correctness.py`、`test_taxonomy_workflow.py`、`test_phase2_governance.py`
   通过；mypy/契约/mkdocs 通过；无数据库/API 迁移；基线保持 3711。
+
+---
+
+## §10.109 CheckM2 + gside 双门控 SKA2 增量 SNV 溯源预警（v1.10.109，2026-12-24）
+
+### 背景与设计决策
+
+1. **为什么选择 SKA2 + 组装子双门控**：`contigs.fasta` 虽在杂合/混株污染场景下会丢失次要等位基因并易受污染污染源干扰，但在通过 CheckM2 完整度/污染度质控门与 gside 物种鉴定门后，使用外部 `ska2`（split k-mer `k=31`）可为每株菌以 O(1) 成本生成极小 `.skf` 草图，并在入库时按同物种同不可变 `profile_key` 增量执行 `ska merge`/`ska distance` 与 7 级单链聚类 SNP Address 计算，在不每次重跑系统发育树的前提下提供近缘聚集预警（ADR-20）。
+2. **独立轻量 `checkm2_qc` 与 `validation.json` 复用**：既有 `taxonomy_validate` 规则串行调用 CheckM2（8 GB）与 GTDB-Tk（64 GB + ~100 GB 库），不适合作为默认每株必跑门控；因此拆出独立 `checkm2_qc` 规则在 `taxonomy` 隔离环境中仅执行 `checkm2 predict`，并在 `taxonomy_validation=true` 时自动复用 `validation.json` 中的 CheckM2 结果避免重复计算。
+3. **默认阈值与优雅降级**：`config.yaml` 新增 `snv.*`（默认 `checkm2_min_completeness=90.0`、`checkm2_max_contamination=10.0`、`kmer_size=31`、`min_shared_fraction=0.8`、按物种默认预警阈值）；任一门未通过记 `skipped_gate` 且绝不调用 `ska`；工具或数据库缺失时优雅降级记 `skipped_tool`（不阻断主流程，且暂不向 `pixi.toml` 添加 `ska2`）。
+
+### 实现清单
+
+- `src/bacmap/core/analysis/snv_gate.py`、`src/bacmap/core/summary_schema.py`：纯领域门控配置、双门判定、`ska distance` 解析、7 级 SNP Address 单链聚类与 `SummaryView` 可选 `checkm2`/`snv` 字段。
+- `src/bacmap/store/snv_index.py`、`src/bacmap/interfaces/cli/db_inventory.py`：`data/snv.sqlite`（v1：`snv_profiles`/`snv_distances`/`snv_alerts`），按 `(species_code, profile_key)` 严格隔离比较。
+- `src/bacmap/workflow/rules/snv.smk`、`scripts/run_checkm2_qc.py`、`scripts/run_ska2_build.py`、`Snakefile`、`rules/report.smk`、`scripts/collect_summary.py`、`config/config.yaml`、`config_validation.py`、`snv_surveillance.py`。
+- `src/bacmap/tasks/events.py`、`src/bacmap/tasks/engine/dbos_engine.py`、`src/bacmap/interfaces/web/api.py`：`EventType.SNV_ALERT`、`DataClass.D2` 幂等预警事件与只读 `GET /api/v1/snv/alerts`、`GET /api/v1/snv/neighbors/{sample_id}`。
+
+### 验证
+
+- 新增 `tests/unit/test_snv_checkm2_ska2.py`（16 项单测，含真实 `ska 0.5.1` 7 株增量全链路端到端、低共享率误报抑制、DBOS 事件幂等及真实 Snakemake dry-run DAG 校验）；基线 3716 → 3732。
+- `ruff check`、`mypy src/bacmap`、`lint-imports`（8/8 契约）、`mkdocs build` 及定向/回归测试全绿。
+
+---
+
+## §10.110 模式 A 跨实验室脱敏溯源交换包（v1.10.110，2026-12-24）
+
+### 背景与设计决策
+
+1. **双指纹脱敏交换包（`cgMLST + SKA2 .skf`）**：网络化实验室协作时，严禁外发 D3/D4 临床隐私或原始 FASTQ。单株导出为 `.bacmap-trace.zip`（`bacmap.trace_bundle/1`），仅包含 `manifest.json`、`cgmlst_profile.json`（低敏广域初筛）与通过 CheckM2+gside 双门控的 `sketch.skf`（单碱基 SNP 精查），附全成员 SHA256 与 D1/D2 白名单标签。
+2. **临时只读比对（绝不污染接收方主库）**：接收实验室 B 收到交换包后在临时目录解包，并行比对本地同 `scheme` cgMLST 与同 `(species_code, profile_key)` SKA2 `.skf`，合并输出 `close_match`/`related` 结果后立刻销毁临时目录，不写入本地 `gom.sqlite` 或 `snv.sqlite`。
+3. **CLI / Web / MCP 三端一致查询接口**：CLI 提供 `bacmap trace export|list|show|compare`；Web 提供 `/api/v1/trace/export/{sample_id}`、`/api/v1/trace/exports[/{id}[/download]]` 与 `/api/v1/trace/compare`；MCP 提供 5 项 D2 只读/计算工具（默认 cloud D1 隐藏、严禁写盘、封闭于 `exports/trace/`）。
+
+### 验证
+
+- 新增 `tests/unit/test_trace_exchange.py`（7 项测试：PII 标签剥离、Zip-Slip/SHA256 篡改防护、HierCC cgMLST 距离、真实 `ska 0.5.1` + cgMLST 双实验室端到端、CLI/Web 下载与 multipart 比对、MCP D1/D2 隔离与 5 工具实测）；基线 3732 → 3739。
+- `ruff check`、`mypy src/bacmap`（262 文件）、`lint-imports`（8/8 契约）、`mkdocs build` 全绿。

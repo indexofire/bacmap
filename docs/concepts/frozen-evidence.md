@@ -1189,3 +1189,40 @@ closure for isolate and specimen deletion.
   `test_phase0_core_correctness.py`, `test_taxonomy_workflow.py`, `test_phase2_governance.py`
   green; `mypy`/contracts/mkdocs/docs-build green; no database/API migration; baseline stays
   3711 (assertions updated, no test count change).
+
+---
+
+## §10.109 CheckM2 + gside dual-gated SKA2 incremental SNV surveillance (v1.10.109, 2026-12-24)
+
+### Background & Design Decisions
+
+1. **Why SKA2 with a CheckM2 + gside dual gate**: Assembly FASTAs (`contigs.fasta`) can drop minor alleles and distort pairwise distances under mixed/contaminated assemblies, so gating SKA2 (`ska build`, split k-mer `k=31`) behind both CheckM2 completeness/contamination QC and gside species identification ensures only clean, taxonomically verified assemblies enter the incremental SNV index. Using external `ska2` (ADR-20) produces compact `.skf` sketches at O(1) per sample and incrementally computes same-species/same-`profile_key` distances and 7-tier single-linkage SNP Addresses upon ingestion without rebuilding a phylogeny on every isolate.
+2. **Standalone lightweight `checkm2_qc` reusing `validation.json`**: `taxonomy_validate` runs both CheckM2 (8 GB) and GTDB-Tk (64 GB + ~100 GB DB), which is too heavy for routine per-sample SNV gating. A standalone `checkm2_qc` rule runs `checkm2 predict` alone in the isolated `taxonomy` env and automatically reuses `{sample}/taxonomy/validation.json` when `taxonomy_validation=true` so CheckM2 never runs twice.
+3. **Configurable defaults & graceful degradation**: `config.yaml` adds `snv.*` (`checkm2_min_completeness=90.0`, `checkm2_max_contamination=10.0`, `kmer_size=31`, `min_shared_fraction=0.8`, per-species thresholds). Failing either gate records `status="skipped_gate"` without invoking `ska`; missing `checkm2`/`CHECKM2DB` or `ska` degrades gracefully to `status="skipped_tool"` (`ska2` is intentionally not added to `pixi.toml` yet).
+
+### Implementation Summary
+
+- `src/bacmap/core/analysis/snv_gate.py`, `src/bacmap/core/summary_schema.py`: pure-domain gate config, dual-gate evaluation, `ska distance` TSV parser, 7-tier single-linkage SNP Address clustering, and optional `checkm2`/`snv` fields on `SummaryView`.
+- `src/bacmap/store/snv_index.py`, `src/bacmap/interfaces/cli/db_inventory.py`: `data/snv.sqlite` (v1: `snv_profiles`, `snv_distances`, `snv_alerts`) with strict `(species_code, profile_key)` isolation.
+- `src/bacmap/workflow/rules/snv.smk`, `scripts/run_checkm2_qc.py`, `scripts/run_ska2_build.py`, `Snakefile`, `rules/report.smk`, `scripts/collect_summary.py`, `config/config.yaml`, `config_validation.py`, `snv_surveillance.py`.
+- `src/bacmap/tasks/events.py`, `src/bacmap/tasks/engine/dbos_engine.py`, `src/bacmap/interfaces/web/api.py`: idempotent `EventType.SNV_ALERT` (`DataClass.D2`) and read-only `GET /api/v1/snv/alerts`, `GET /api/v1/snv/neighbors/{sample_id}`.
+
+### Verification
+
+- Added `tests/unit/test_snv_checkm2_ska2.py` (16 tests including real `ska 0.5.1` 7-isolate incremental E2E, low-`shared_fraction` false-alert suppression, DBOS event idempotency, and real Snakemake dry-run DAG checks); baseline 3716 → 3732.
+- `ruff check`, `mypy src/bacmap`, `lint-imports` (8/8 contracts), `mkdocs build`, and targeted/regression tests all green.
+
+---
+
+## §10.110 Mode A cross-lab desensitized traceability bundles (v1.10.110, 2026-12-24)
+
+### Background & Design Decisions
+
+1. **Dual-fingerprint desensitized bundle (`cgMLST + SKA2 .skf`)**: For networked laboratory traceback without exporting D3/D4 clinical PII or raw FASTQs, each isolate exports to `.bacmap-trace.zip` (`bacmap.trace_bundle/1`) containing `manifest.json`, `cgmlst_profile.json` (low-sensitivity broad screening), and CheckM2+gside gate-passed `sketch.skf` (SNP-level resolution), with SHA256 digests and D1/D2 whitelisted tags.
+2. **Ephemeral read-only comparison**: Lab B unpacks the received bundle in a temporary directory, compares both same-scheme cgMLST profiles and same-`(species_code, profile_key)` SKA2 sketches, returns combined `close_match`/`related` hits, and deletes the temporary directory immediately without mutating `gom.sqlite` or `snv.sqlite`.
+3. **Unified CLI, Web, and MCP interfaces**: CLI `bacmap trace export|list|show|compare`; Web `/api/v1/trace/export/{sample_id}`, `/api/v1/trace/exports[/{id}[/download]]`, `/api/v1/trace/compare`; MCP 5 D2 read/compute tools (`bacmap_trace_*`, hidden under default cloud D1 and strictly confined to `exports/trace/`).
+
+### Verification
+
+- Added `tests/unit/test_trace_exchange.py` (7 tests covering PII tag stripping, zip-slip/SHA256 tamper rejection, HierCC cgMLST distance, real `ska 0.5.1` + cgMLST two-lab E2E, CLI, Web part-download + multipart upload compare, and MCP D1/D2 enforcement across all 5 tools); baseline 3732 → 3739.
+- `ruff check`, `mypy src/bacmap` (262 files), `lint-imports` (8/8 contracts), and `mkdocs build` all green.

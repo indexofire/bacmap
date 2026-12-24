@@ -36,6 +36,9 @@ def _report_inputs(wc):
         files["taxonomy_validation"] = (
             f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"
         )
+    if globals().get("SNV_SKA_ACTIVE", False):
+        files["checkm2"] = f"{WORKDIR}/{wc.sample}/qc/checkm2.json"
+        files["snv"] = f"{WORKDIR}/{wc.sample}/snv/ska_status.json"
     for _group, _members in _GROUP_SAMPLES.items():
         if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
             files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
@@ -58,6 +61,8 @@ def _prelim_inputs(wc):
             "cgmlst",
             "recombination",
             "taxonomy_validation",
+            "checkm2",
+            "snv",
         }
     }
 

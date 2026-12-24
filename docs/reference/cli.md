@@ -670,6 +670,27 @@ with links. `reindex` backfills `strain_genotype_index` from existing final summ
 created outside the current analyze task/ingest path); existing strains are skipped unless
 `--force`. It does not create GOM objects or change results.
 
+## `bacmap trace`
+
+```text
+bacmap trace export <sample_id> [-o PATH] [--lab CODE] [--no-cgmlst] [--no-skf] [--tag K=V ...] [--json]
+bacmap trace list|ls [--limit N] [--json]
+bacmap trace show <bundle_id_or_path> [--alleles] [--max-alleles N] [--json]
+bacmap trace compare <bundle_path_or_id> [--max-cgmlst N] [--max-snps N] [--top-n N] [--json]
+```
+
+Cross-lab desensitized traceability bundles (Mode A, `.bacmap-trace.zip`):
+
+- `export` packages a sample's cgMLST allele profile (`cgmlst_profile.json`) and/or CheckM2+gside
+  gate-passed SKA2 `.skf` sketch (`sketch.skf`) with SHA256 hashes and D1/D2 whitelisted tags
+  (`year`/`region`/`source_type`/`serotype`/`note`; D3/D4 PII keys are stripped) into
+  `$BACMAP_HOME/exports/trace/` (or `-o PATH`).
+- `list` / `show` query and SHA256-verify exported bundle files (including cgMLST scheme/loci,
+  optional `--alleles`, and SKF profile key/size).
+- `compare` runs an **ephemeral read-only** dual-modality comparison (`cgMLST` same-scheme +
+  `SKA2` same-species/same-`profile_key`) against this lab's local database without writing to
+  `gom.sqlite` or `snv.sqlite`.
+
 ## `bacmap events`
 
 ```text

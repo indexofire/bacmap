@@ -250,6 +250,8 @@ class SummaryView(BaseModel):
     gc_percent: float | None = None
     n50: int | None = None
     taxonomy_validation: dict[str, Any] | None = None
+    checkm2: dict[str, Any] | None = None
+    snv: dict[str, Any] | None = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> SummaryView:
@@ -270,6 +272,10 @@ class SummaryView(BaseModel):
         amr_genes, virulence_genes, plasmid_types = _extract_gene_sets(payload, steps)
         contig_count, genome_size, gc_percent, n50 = _extract_assembly_metrics(steps)
         taxonomy_validation = _extract_taxonomy_validation(payload, steps)
+        raw_checkm2 = steps.get("checkm2")
+        checkm2 = dict(raw_checkm2) if isinstance(raw_checkm2, Mapping) and raw_checkm2 else None
+        raw_snv = steps.get("snv")
+        snv = dict(raw_snv) if isinstance(raw_snv, Mapping) and raw_snv else None
 
         return cls(
             sample_id=sample_id,
@@ -285,4 +291,6 @@ class SummaryView(BaseModel):
             gc_percent=gc_percent,
             n50=n50,
             taxonomy_validation=taxonomy_validation,
+            checkm2=checkm2,
+            snv=snv,
         )
