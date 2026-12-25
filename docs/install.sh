@@ -835,9 +835,13 @@ fi
 [ -n "$TARBALL_URL" ] || TARBALL_URL="$DEFAULT_TARBALL_URL"
 
 mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+SECRET_FD=1
 if [ "$DRY_RUN" = "0" ]; then
     mkdir -p "$CONFIG_DIR"
     LOG_FILE="$CONFIG_DIR/install.log"
+    install -m 600 /dev/null "$LOG_FILE" 2>/dev/null || { touch "$LOG_FILE" && chmod 600 "$LOG_FILE"; }
+    exec 4>&1
+    SECRET_FD=4
     exec > >(tee -a "$LOG_FILE") 2>&1 || true
 fi
 
@@ -852,11 +856,11 @@ fi
 # port availability (best effort, no lsof dependency)
 port_busy() {
     local p="$1"
-    (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { exec 3>&-; return 0; }
+    (exec 3<>"/dev/tcp/127.0.0.1/$p" && exec 3>&-) 2>/dev/null && return 0
     return 1
 }
 if [ "$MODE" != "mcp" ] && port_busy "$PORT"; then
-    if [ "$DRY_RUN" = "1" ]; then
+    if [ "$DRY_RUN" = "1" ] || [ -x "$CLI_SHIM" ]; then
         warn "$(tf port_busy "$PORT")"
     else
         die "$(tf port_busy "$PORT")"
@@ -1078,23 +1082,26 @@ if [ "$MODE" != "mcp" ]; then
         secret=$(rand_hex 32)
         if [ "$DRY_RUN" = "0" ]; then
             mkdir -p "$CONFIG_DIR"
-            {
-                echo "# bacmap runtime environment — sourced by the ~/.local/bin shims"
-                echo "export BACMAP_HOME=\"\${BACMAP_HOME:-$HOME/.local/share/bacmap}\""
-                echo "export BACMAP_CONFIG=\"\${BACMAP_CONFIG:-$CONFIG_FILE}\""
-                if [ "$MODE" = "lab" ]; then
-                    echo "export BACMAP_WEB_AUTH=accounts"
-                else
-                    echo "export BACMAP_WEB_AUTH=personal"
-                fi
-                if [ -n "$secret" ]; then
-                    echo "export BACMAP_WEB_SECRET=$secret"
-                fi
-                if [ "$BIND_IS_LOOPBACK" = "0" ]; then
-                    echo "export BACMAP_WEB_ALLOWED_HOSTS=\"*\""
-                fi
-            } >"$ENV_FILE"
-            chmod 600 "$ENV_FILE"
+            (
+                umask 077
+                {
+                    echo "# bacmap runtime environment — sourced by the ~/.local/bin shims"
+                    echo "export BACMAP_HOME=\"\${BACMAP_HOME:-$HOME/.local/share/bacmap}\""
+                    echo "export BACMAP_CONFIG=\"\${BACMAP_CONFIG:-$CONFIG_FILE}\""
+                    if [ "$MODE" = "lab" ]; then
+                        echo "export BACMAP_WEB_AUTH=accounts"
+                    else
+                        echo "export BACMAP_WEB_AUTH=personal"
+                    fi
+                    if [ -n "$secret" ]; then
+                        echo "export BACMAP_WEB_SECRET=$secret"
+                    fi
+                    if [ "$BIND_IS_LOOPBACK" = "0" ]; then
+                        echo "export BACMAP_WEB_ALLOWED_HOSTS=\"*\""
+                    fi
+                } >"$ENV_FILE"
+                chmod 600 "$ENV_FILE"
+            )
         fi
         if [ -n "$secret" ]; then
             if [ "$DRY_RUN" = "1" ]; then
@@ -1120,7 +1127,7 @@ if [ "$MODE" != "mcp" ]; then
             key=$(printf '%s' "$out" | sed -n 's/.*"access_key": *"\([^"]*\)".*/\1/p')
             if [ -n "$key" ]; then
                 info "$(t personal_new)"
-                printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$key" "$C_RESET"
+                printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$key" "$C_RESET" >&"$SECRET_FD"
             else
                 warn "$(t personal_keep)"
             fi
@@ -1149,11 +1156,11 @@ if [ "$MODE" != "mcp" ]; then
                         generated=1
                     fi
                     [ "${#pass1}" -ge 8 ] || die "$(t pass_short)"
-                    bacmap_cli user create "$ADMIN_USER" --role admin --password "$pass1" >/dev/null
+                    printf '%s\n' "$pass1" | bacmap_cli user create "$ADMIN_USER" --role admin --password-stdin >/dev/null
                     ok "$(tf accounts_new "$ADMIN_USER")"
                     if [ "$generated" = "1" ]; then
                         info "generated admin password (change it after first login):"
-                        printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$pass1" "$C_RESET"
+                        printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$pass1" "$C_RESET" >&"$SECRET_FD"
                     fi
                 fi;;
         esac
@@ -1226,9 +1233,7 @@ After=network.target
 
 [Service]
 Type=simple
-EnvironmentFile=$ENV_FILE
-ExecStart=$WEB_SHIM -D
-ExecStop=$CLI_SHIM stop
+ExecStart=$WEB_SHIM
 Restart=on-failure
 
 [Install]
@@ -1291,15 +1296,25 @@ fi
 
 
 # ── install metadata（bacmap update 靠它定位 checkout） ─────────────────────
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
 if [ "$DRY_RUN" = "0" ]; then
-    mkdir -p "$HOME/.local/share/bacmap"
-    cat >"$HOME/.local/share/bacmap/install.json" <<EOF
+    INSTALL_META_HOME="${BACMAP_HOME:-$HOME/.local/share/bacmap}"
+    mkdir -p "$INSTALL_META_HOME"
+    cat >"$INSTALL_META_HOME/install.json" <<EOF
 {
-  "repo_dir": "$INSTALL_DIR",
-  "repo_url": "$REPO_URL",
-  "mode": "$MODE",
+  "repo_dir": "$(json_escape "$INSTALL_DIR")",
+  "repo_url": "$(json_escape "$REPO_URL")",
+  "mode": "$(json_escape "$MODE")",
   "installed_at": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
-  "installer": "$INSTALLER_VERSION"
+  "installer": "$(json_escape "$INSTALLER_VERSION")"
 }
 EOF
 fi

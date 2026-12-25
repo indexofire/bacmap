@@ -340,7 +340,7 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
         cache_key = hashlib.sha256(
             json.dumps(
                 {
-                    "op": op_ref,
+                    "op": spec.ref,
                     "params": validated.model_dump(mode="json"),
                     "inputs": input_artifacts,
                     "input_data_classes": input_artifact_classes,
@@ -365,6 +365,20 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
                         ):
                             cache_valid = False
                             break
+                        art_dc = int(meta.get("data_class", 4))
+                        if art_dc > data_class:
+                            prod_task = str(meta.get("producer_task") or "")
+                            prod_node = str(meta.get("producer_node") or "")
+                            prod_run = store.get_run(prod_task) if prod_task else None
+                            if prod_run is not None:
+                                if int(prod_run["data_class"]) > data_class:
+                                    cache_valid = False
+                                    break
+                            elif not prod_task or aid not in store.node_outputs(
+                                prod_task, prod_node
+                            ).values():
+                                cache_valid = False
+                                break
                         try:
                             store.load_artifact(aid)
                         except (KeyError, OSError, ValueError):
@@ -385,6 +399,7 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
             input_artifacts=input_artifacts,
             workdir=workdir,
             runner=run_sandbox,
+            data_class=data_class,
         )
         try:
             produced = op.fn(ctx)
@@ -418,7 +433,7 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
             _upgrade_artifact_data_class(store, str(artifact_id), data_class)
         store.mark_succeeded(task_id, node_id, outputs)
         if op.spec.determinism == "deterministic":
-            store.cache_put(cache_key, op_ref, outputs)
+            store.cache_put(cache_key, spec.ref, outputs)
             _prune_cache_rows(home)
         return {"status": "succeeded", "outputs": outputs, "cache_hit": False}
     finally:
@@ -541,7 +556,59 @@ def _run_parallel(
     }
 
 
-def run_dag(params: dict[str, Any]) -> dict[str, Any]:
+def _task_recorded_dag_hash(home: Path, task_id: str) -> str | None:
+    db = Path(home) / "tasks.sqlite"
+    if not task_id or not db.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            has_tasks = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+            ).fetchone()
+            if has_tasks is None:
+                return None
+            row = conn.execute(
+                "SELECT params_json FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    try:
+        payload = json.loads(str(row[0]))
+    except ValueError:
+        return None
+    raw_dag = payload.get("dag") if isinstance(payload, dict) else None
+    if not isinstance(raw_dag, dict):
+        return None
+    try:
+        return ResearchDag.model_validate(raw_dag).plan_hash()
+    except (DagValidationError, ValueError):
+        return None
+
+
+def _check_code_approval_binding(
+    home: Path,
+    task_id: str,
+    current_hash: str,
+    previous_run: dict[str, Any] | None,
+    has_approval: bool,
+) -> str | None:
+    if not has_approval:
+        return None
+    if (
+        previous_run is not None
+        and str(previous_run.get("dag_hash") or "") != current_hash
+    ):
+        return "code approval does not match modified DAG hash"
+    recorded_hash = _task_recorded_dag_hash(home, task_id)
+    if recorded_hash is not None and recorded_hash != current_hash:
+        return "code approval does not match persisted task DAG hash"
+    return None
+
+
+def run_dag(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — 线性 DAG 编排状态机
     """在工作流内线性执行 DAG；返回 ``SUCCEEDED`` / ``PAUSED`` / ``FAILED`` 信封。"""
     home = Path(str(params["home"]))
     task_id = str(params["task_id"])
@@ -553,7 +620,16 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
 
     store = DagStore(home)
     try:
-        store.ensure_run(task_id, dag.plan_hash(), dag.data_class)
+        current_hash = dag.plan_hash()
+        previous_run = store.get_run(task_id)
+        has_approval = _has_code_approval(home, task_id)
+        mismatch = _check_code_approval_binding(
+            home, task_id, current_hash, previous_run, has_approval
+        )
+        if mismatch is not None:
+            store.set_run_state(task_id, "failed")
+            return {"status": "FAILED", "message": mismatch}
+        store.ensure_run(task_id, current_hash, dag.data_class)
         # 过期缓存先驱逐并回收仅被缓存引用的无主产物。
         if _prune_cache_rows(home):
             store.gc(keep_days=0, dry_run=False)
@@ -561,7 +637,7 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
         from bacmap.research.config import load_research_config
 
         if load_research_config(home).approval.code_review == "always" and not (
-            _has_code_approval(home, task_id)
+            has_approval
         ):
             code_node = _first_code_node(dag)
             if code_node:
@@ -607,6 +683,9 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:
                     "nodes": store.node_rows(task_id),
                 }
             if node.id in dag.checkpoints:
+                stopped = _stop_envelope(home, task_id, store)
+                if stopped is not None:
+                    return stopped
                 store.set_run_state(task_id, "paused")
                 return {
                     "status": "PAUSED",

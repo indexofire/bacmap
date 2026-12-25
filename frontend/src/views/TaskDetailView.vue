@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import CopyButton from '../components/CopyButton.vue'
@@ -18,6 +18,7 @@ import { findRun } from '../lib/runs'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const toast = useToast()
@@ -321,40 +322,58 @@ const submitterActor = computed(() => {
   return submitterShort(actor || raw)
 })
 
-async function loadRun(taskId: string) {
+const loadGuard = useLatestRequest()
+let baselineCandidateTaskId = ''
+let unmounted = false
+
+async function loadRun(taskId: string, token: number) {
   try {
     // 运行记录接口没有 task_id 过滤：逐页扫描至匹配（最新优先）而不是只看最近 100 条。
-    run.value = await findRun((row) => row.task_id === taskId)
+    const found = await findRun((row) => row.task_id === taskId)
+    if (unmounted || !loadGuard.isCurrent(token)) return
+    run.value = found
   } catch {
+    if (unmounted || !loadGuard.isCurrent(token)) return
     run.value = null
   }
 }
 
-async function loadBaselineCandidate(taskData: TaskRow) {
-  baselineCandidate.value = null
+async function loadBaselineCandidate(taskData: TaskRow, token: number) {
   // 候选在 curate 工作流结束（awaiting_approval / succeeded / failed）后才落库；运行中不请求。
   if (
     taskData.task_type !== 'curate' ||
     taskData.state === 'running' ||
     taskData.state === 'pending'
   ) {
+    baselineCandidate.value = null
+    baselineCandidateTaskId = ''
+    return
+  }
+  if (baselineCandidate.value && baselineCandidateTaskId === taskData.task_id) {
     return
   }
   try {
-    baselineCandidate.value = await api.taskBaselineCandidate(taskData.task_id)
+    const cand = await api.taskBaselineCandidate(taskData.task_id)
+    if (unmounted || !loadGuard.isCurrent(token)) return
+    baselineCandidate.value = cand
+    baselineCandidateTaskId = taskData.task_id
   } catch {
     // 候选尚未写入（任务刚结束但候选落库失败）或无权访问：不干扰详情页其余部分。
+    if (unmounted || !loadGuard.isCurrent(token)) return
     baselineCandidate.value = null
+    baselineCandidateTaskId = ''
   }
 }
 
 async function load(silent = false) {
+  const token = loadGuard.next()
   if (!silent) loading.value = true
   try {
     const [taskResult, eventResult] = await Promise.allSettled([
       api.getTask(id),
       refreshEvents(),
     ])
+    if (unmounted || !loadGuard.isCurrent(token)) return
     if (taskResult.status === 'rejected') throw taskResult.reason
     const taskData = taskResult.value
     task.value = taskData
@@ -367,18 +386,26 @@ async function load(silent = false) {
         eventResult.reason instanceof Error ? eventResult.reason.message : '加载事件失败'
     }
     if (terminal.includes(taskData.state)) {
-      await loadRun(taskData.task_id)
+      await loadRun(taskData.task_id, token)
     } else {
       run.value = null
     }
-    await loadBaselineCandidate(taskData)
+    if (unmounted || !loadGuard.isCurrent(token)) return
+    await loadBaselineCandidate(taskData, token)
+    if (unmounted || !loadGuard.isCurrent(token)) return
     error.value = ''
   } catch (err) {
+    if (unmounted || !loadGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载任务失败'
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && !unmounted && loadGuard.isCurrent(token)) loading.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  unmounted = true
+  loadGuard.invalidate()
+})
 
 usePolling(() => load(true), 2000, () => active.value)
 

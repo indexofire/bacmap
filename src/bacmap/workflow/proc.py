@@ -13,9 +13,11 @@ import contextlib
 import os
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 
 def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
@@ -74,6 +76,19 @@ def run_process_group(
         start_new_session=True,
     )
     timed_out = False
+    killed = False
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm: Any = None
+    if is_main:
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal killed
+            if not killed:
+                killed = True
+                _kill_group(proc, min(grace, 1.0))
+            raise SystemExit(128 + signal.SIGTERM)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -84,13 +99,28 @@ def run_process_group(
             first_out = first_out.decode("utf-8", errors="replace")
         if isinstance(first_err, bytes):
             first_err = first_err.decode("utf-8", errors="replace")
-        _kill_group(proc, grace)
+        if not killed:
+            killed = True
+            _kill_group(proc, grace)
         try:
             rest_out, rest_err = proc.communicate(timeout=1.0)
         except (subprocess.TimeoutExpired, ValueError, OSError):
             rest_out, rest_err = "", ""
         stdout = str(rest_out or first_out or "")
         stderr = str(rest_err or first_err or "")
+    except BaseException:
+        if not killed:
+            killed = True
+            _kill_group(proc, grace)
+        raise
+    finally:
+        if is_main and prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
     return (
         subprocess.CompletedProcess(
             cmd, proc.returncode if proc.returncode is not None else -signal.SIGKILL,

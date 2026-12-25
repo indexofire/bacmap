@@ -9,6 +9,7 @@ import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type { ImportJob, MappingAdvice } from '../types'
 import { fmtBytes, shortId } from '../lib/format'
 
@@ -26,6 +27,7 @@ const { sort, order, changeSort } = useTableSort<SortKey>(
 )
 
 const jobs = ref<ImportJob[]>([])
+const listGuard = useLatestRequest()
 const loading = ref(true)
 const uploading = ref(false)
 const error = ref('')
@@ -175,6 +177,7 @@ const statusClass: Record<string, string> = {
 }
 
 async function load() {
+  const token = listGuard.next()
   loading.value = true
   error.value = ''
   try {
@@ -186,12 +189,14 @@ async function load() {
       sort.value,
       order.value,
     )
+    if (!listGuard.isCurrent(token)) return
     jobs.value = page.items
     total.value = page.total
   } catch (err) {
+    if (!listGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载导入提案失败'
   } finally {
-    loading.value = false
+    if (listGuard.isCurrent(token)) loading.value = false
   }
 }
 

@@ -21,7 +21,7 @@ rule gspec_screen_panel:
     threads: _thread_cap(2)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "gspec screen {input.contigs:q} --db {wildcards.db:q} "
         "--minid {params.minid:q} --mincov {params.mincov:q} "
         "-f json -o {output.result:q}"

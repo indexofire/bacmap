@@ -130,13 +130,19 @@ class LoginThrottle:
         window_s: float = LOGIN_WINDOW_S,
         max_failures: int = LOGIN_MAX_FAILURES,
         max_keys: int = LOGIN_MAX_KEYS,
+        max_keys_per_ip: int = 64,
     ) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, list[float]] = {}
         self._window_s = window_s
         self._max_failures = max_failures
         self._max_keys = max_keys
+        self._max_keys_per_ip = max(1, min(max_keys_per_ip, max_keys))
         self._last_prune = 0.0
+
+    @staticmethod
+    def _ip_of(key: str) -> str:
+        return key.rsplit("|", 1)[1] if "|" in key else ""
 
     @property
     def entries(self) -> dict[str, list[float]]:
@@ -165,13 +171,37 @@ class LoginThrottle:
             self._entries.pop(key, None)
         return recent
 
-    def _prune_for_insert_locked(self, key: str, now: float) -> None:
+    def _evict_unblocked_locked(self, now: float, *, ip: str | None = None) -> bool:
+        victim = next(
+            (
+                k
+                for k, stamps in self._entries.items()
+                if (ip is None or self._ip_of(k) == ip)
+                and sum(1 for s in stamps if now - s < self._window_s)
+                < self._max_failures
+            ),
+            None,
+        )
+        if victim is None:
+            return False
+        self._entries.pop(victim, None)
+        return True
+
+    def _prepare_insert_locked(self, key: str, now: float) -> bool:
         if now - self._last_prune >= 1.0 or len(self._entries) >= self._max_keys:
             self._prune_locked(now)
-        if key not in self._entries and len(self._entries) >= self._max_keys:
-            oldest = next(iter(self._entries), None)
-            if oldest is not None:
-                self._entries.pop(oldest, None)
+        if key in self._entries:
+            return True
+        ip = self._ip_of(key)
+        if ip:
+            ip_count = sum(1 for k in self._entries if self._ip_of(k) == ip)
+            if ip_count >= self._max_keys_per_ip and not self._evict_unblocked_locked(
+                now, ip=ip
+            ):
+                return False
+        if len(self._entries) >= self._max_keys:
+            return self._evict_unblocked_locked(now)
+        return True
 
     def blocked(self, key: str) -> bool:
         now = time.monotonic()
@@ -187,10 +217,13 @@ class LoginThrottle:
         The booked timestamp is retained on failure and cleared on success; this
         closes the race where N concurrent wrong-password requests all pass a
         separate ``blocked()`` check before any failure is recorded.
+        Never evicts an actively blocked key; fails closed if the table is full
+        of blocked keys.
         """
         now = time.monotonic()
         with self._lock:
-            self._prune_for_insert_locked(key, now)
+            if not self._prepare_insert_locked(key, now):
+                return False
             recent = self._recent_locked(key, now)
             if len(recent) >= self._max_failures:
                 return False
@@ -200,7 +233,8 @@ class LoginThrottle:
     def record_failure(self, key: str) -> None:
         now = time.monotonic()
         with self._lock:
-            self._prune_for_insert_locked(key, now)
+            if not self._prepare_insert_locked(key, now):
+                return
             self._entries.setdefault(key, []).append(now)
 
     def clear(self, key: str) -> None:
@@ -300,7 +334,7 @@ def verify_session(secret: str, value: str) -> bool:
         return False
     if exp < int(time.time()):
         return False
-    return hmac.compare_digest(sig, _sign(secret, sid, exp))
+    return consteq(sig, _sign(secret, sid, exp))
 
 
 @dataclass(frozen=True)
@@ -473,14 +507,19 @@ def _headers(scope: dict[str, Any]) -> dict[str, str]:
 
 
 def _cookies(scope: dict[str, Any]) -> dict[str, str]:
-    from http.cookies import SimpleCookie
+    from starlette.requests import cookie_parser
 
-    jar = SimpleCookie()
+    cookie_parts = [
+        value.decode("latin-1")
+        for key, value in scope.get("headers", [])
+        if key.lower() == b"cookie"
+    ]
+    if not cookie_parts:
+        return {}
     try:
-        jar.load(_headers(scope).get("cookie", ""))
+        return cookie_parser("; ".join(cookie_parts))
     except Exception:
         return {}
-    return {k: v.value for k, v in jar.items()}
 
 
 _UNAUTHORIZED_HTML = """<!doctype html><html lang="zh"><meta charset="utf-8">
@@ -709,15 +748,99 @@ class WebAuthMiddleware:
         await send({"type": "http.response.body", "body": b"unauthorized"})
 
 
+def _valid_port(raw_port: str) -> bool:
+    if not raw_port or not raw_port.isascii() or not raw_port.isdigit():
+        return False
+    port = int(raw_port)
+    return 1 <= port <= 65535
+
+
 def normalize_host(value: str) -> str:
-    """Host 头/绑定地址 → 小写主机名（去端口、IPv6 方括号与末尾点）。"""
+    """Host 头/绑定地址 → 小写主机名（严格校验方括号 IPv6 与端口；非法返回空串）。"""
+    import ipaddress
+
     v = value.strip().lower()
+    if not v:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "@/\\?#" for ch in v):
+        return ""
     if v.startswith("["):
         end = v.find("]")
-        v = v[1:end] if end != -1 else v[1:]
-    elif v.count(":") == 1:
-        v = v.split(":", 1)[0]
+        if end == -1:
+            return ""
+        inner = v[1:end]
+        rest = v[end + 1 :]
+        if rest and (not rest.startswith(":") or not _valid_port(rest[1:])):
+            return ""
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return ""
+        return inner
+    if v.count(":") > 1:
+        # Bare IPv6 address (e.g., bind_host="::1" or "::")
+        try:
+            ipaddress.IPv6Address(v)
+        except ValueError:
+            return ""
+        return v
+    if v.count(":") == 1:
+        host_part, port_part = v.split(":", 1)
+        if not host_part or not _valid_port(port_part):
+            return ""
+        v = host_part
     return v.rstrip(".")
+
+
+def _canonical_netloc(raw_netloc: str, scheme: str) -> str:
+    """Normalize host[:port] by lowercasing and stripping default :80/:443."""
+    import ipaddress
+
+    s = raw_netloc.strip().lower()
+    if not s or any(ch.isspace() or ch in "@/\\?#" for ch in s):
+        return ""
+    default_port = "443" if scheme == "https" else ("80" if scheme == "http" else "")
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            return ""
+        inner = s[1:end]
+        rest = s[end + 1 :]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return ""
+        if not rest:
+            return f"[{inner}]"
+        if not rest.startswith(":") or not _valid_port(rest[1:]):
+            return ""
+        port = rest[1:]
+        return f"[{inner}]" if port == default_port else f"[{inner}]:{port}"
+    if s.count(":") == 1:
+        host_part, port_part = s.split(":", 1)
+        if not host_part or not _valid_port(port_part):
+            return ""
+        host_part = host_part.rstrip(".")
+        return host_part if port_part == default_port else f"{host_part}:{port_part}"
+    if ":" in s:
+        return ""
+    return s.rstrip(".")
+
+
+def is_same_origin(request: Request) -> bool:
+    """Verify request Origin/Referer & Sec-Fetch-Site match Host (default-port aware)."""
+    site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        return False
+    source = request.headers.get("origin", "") or request.headers.get("referer", "")
+    if not source:
+        return True
+    parsed = urlparse(source)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    src_norm = _canonical_netloc(parsed.netloc, parsed.scheme)
+    host_norm = _canonical_netloc(request.headers.get("host", ""), parsed.scheme)
+    return bool(src_norm) and bool(host_norm) and src_norm == host_norm
 
 
 def web_allowed_hosts(
@@ -762,7 +885,12 @@ class HostAllowlistMiddleware:
         if scope.get("type") not in ("http", "websocket"):
             await self._app(scope, receive, send)
             return
-        host = normalize_host(_headers(scope).get("host", ""))
+        hosts = [
+            value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+            if key.lower() == b"host"
+        ]
+        host = normalize_host(hosts[0]) if len(hosts) == 1 else ""
         if host and host in self._allowed:
             await self._app(scope, receive, send)
             return
@@ -785,7 +913,7 @@ def _cross_site_browser_request(request: Request) -> bool:
     自定义 ``X-CSRF-Token`` 头跨源必须过 CORS 预检（本应用不开 CORS），带它即
     同源或非浏览器客户端；``Origin: null``（no-referrer/沙箱 iframe）视为跨站。
     """
-    site = request.headers.get("sec-fetch-site", "")
+    site = request.headers.get("sec-fetch-site", "").strip().lower()
     if site:
         return site not in ("same-origin", "none")
     if "x-csrf-token" in request.headers:
@@ -793,7 +921,7 @@ def _cross_site_browser_request(request: Request) -> bool:
     source = request.headers.get("origin", "") or request.headers.get("referer", "")
     if not source:
         return False
-    return urlparse(source).netloc != request.headers.get("host", "")
+    return not is_same_origin(request)
 
 
 def verify_csrf(request: Request, form_csrf: str) -> bool:
@@ -809,11 +937,7 @@ def verify_csrf(request: Request, form_csrf: str) -> bool:
     principal = principal_of(request)
     if principal is not None and principal.auth_method in ("api_token", "legacy_admin"):
         return True
-    host = request.headers.get("host", "")
-    origin = request.headers.get("origin", "")
-    referer = request.headers.get("referer", "")
-    source = origin or referer
-    if source and urlparse(source).netloc != host:
+    if not is_same_origin(request):
         return False
     cookie = request.cookies.get(CSRF_COOKIE, "")
     return bool(cookie) and consteq(cookie, form_csrf or "")

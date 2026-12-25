@@ -64,11 +64,11 @@ def _gene_present(
 
 def _lab_result_status(interpretation: object, result: object) -> tuple[bool | None, str]:
     interp = str(interpretation or "").strip().lower()
-    if interp.startswith("r") or interp in {"resistant", "耐药"}:
+    if interp in {"r", "resistant", "耐药"}:
         return True, ""
-    if interp.startswith("s") or interp in {"susceptible", "敏感"}:
+    if interp in {"s", "susceptible", "敏感"}:
         return False, ""
-    if interp.startswith("i") or interp in {"intermediate", "中介"}:
+    if interp in {"i", "intermediate", "中介"}:
         return None, "intermediate phenotype skipped"
     return None, f"no usable interpretation (result={result!r})"
 
@@ -500,7 +500,7 @@ def e_value_odds_ratio(odds_ratio: float | None) -> float | None:
     minimum strength of association an unmeasured confounder would need with both
     exposure and outcome to explain away the observed association.
     """
-    if odds_ratio is None or odds_ratio <= 0:
+    if odds_ratio is None or not math.isfinite(odds_ratio) or odds_ratio <= 0:
         return None
     rr = math.sqrt(odds_ratio) if odds_ratio >= 1 else math.sqrt(1 / odds_ratio)
     if rr < 1:

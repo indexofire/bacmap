@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re as _re
 import sys
 from pathlib import Path
@@ -26,6 +27,8 @@ def parse_kraken2_report(text: str) -> dict[str, float]:
             pct = float(cols[0])
         except ValueError:
             continue
+        if not math.isfinite(pct):
+            continue
         name = " ".join(cols[5:])
         species_pct[name] = pct
     return species_pct
@@ -36,7 +39,8 @@ def _host_pct(text: str) -> float:
         cols = ln.rstrip().split()
         if len(cols) >= 6 and cols[4] == _HOST_TAXID:
             try:
-                return float(cols[0])
+                pct = float(cols[0])
+                return pct if math.isfinite(pct) else 0.0
             except ValueError:
                 return 0.0
     return 0.0
@@ -62,27 +66,41 @@ def build_result(report_text: str, bracken_text: str, declared_species: str) -> 
 
     declared_pct = 0.0
     top: list[dict[str, Any]] = []
+    matched_top: list[dict[str, Any]] = []
     for row in bracken:
         name = row.get("name", "")
         try:
             frac = float(row.get("fraction_total_reads", "0")) * 100
         except ValueError:
             frac = 0.0
-        top.append(
-            {
-                "species": name,
-                "abundance_pct": round(frac, 2),
-                "reads": int(row.get("new_est_reads", "0") or 0),
-            }
-        )
+        if not math.isfinite(frac):
+            frac = 0.0
+        try:
+            raw_reads = float(row.get("new_est_reads", "0") or 0)
+            reads = int(raw_reads) if math.isfinite(raw_reads) and raw_reads >= 0 else 0
+        except ValueError:
+            reads = 0
+        entry = {
+            "species": name,
+            "abundance_pct": round(frac, 2),
+            "reads": reads,
+        }
+        top.append(entry)
         if _matches_declared(name, declared_species):
             declared_pct += frac
+            matched_top.append(entry)
     top.sort(key=lambda t: -t["abundance_pct"])
+    matched_top.sort(key=lambda t: -t["abundance_pct"])
 
+    best_matched = (
+        matched_top[0]["species"]
+        if matched_top
+        else (top[0]["species"] if top else "Unknown")
+    )
     if declared_pct >= _OFF_TARGET_THRESHOLD_PCT:
-        species, confidence = top[0]["species"], "high"
+        species, confidence = best_matched, "high"
     elif declared_pct >= _MODERATE_THRESHOLD_PCT:
-        species, confidence = (top[0]["species"] if top else "Unknown"), "medium"
+        species, confidence = best_matched, "medium"
     else:
         species, confidence = "Off-target", "low"
 

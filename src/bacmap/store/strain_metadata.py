@@ -138,13 +138,16 @@ class StrainMetadataService:
 
     def _split_core_extra(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         core: dict[str, Any] = {}
+        explicit_extra = (
+            dict(data["extra"]) if isinstance(data.get("extra"), dict) else {}
+        )
         extra: dict[str, Any] = {}
         for k, v in data.items():
             if k in _CORE_COLUMNS:
                 core[k] = v
             elif k not in ("created_at", "updated_at", "extra"):
                 extra[k] = v
-        return core, extra
+        return core, {**explicit_extra, **extra}
 
     def _row_to_meta(self, row: sqlite3.Row) -> StrainMeta:
         d = dict(row)
@@ -193,7 +196,9 @@ class StrainMetadataService:
     def upsert(
         self, strain_id: str, data: dict[str, Any], *, replace: bool = False
     ) -> StrainMeta:
-        self._conn.execute("BEGIN IMMEDIATE")
+        started_tx = not self._conn.in_transaction
+        if started_tx:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
             existing = self.get(strain_id)
             existing_extra = existing.extra if existing else {}
@@ -212,6 +217,9 @@ class StrainMetadataService:
                     core["sample_id"] = (
                         (existing.sample_id if existing else "") or strain_id
                     )
+                explicit_extra = (
+                    dict(data["extra"]) if isinstance(data.get("extra"), dict) else {}
+                )
                 extra = {
                     k: v
                     for k, v in data.items()
@@ -219,7 +227,7 @@ class StrainMetadataService:
                     and k
                     not in ("created_at", "updated_at", "strain_id", "sample_id", "extra")
                 }
-                merged_extra = extra
+                merged_extra = {**explicit_extra, **extra}
             else:
                 core, extra = self._split_core_extra(data)
                 merged_extra = {**existing_extra, **extra}
@@ -248,9 +256,10 @@ class StrainMetadataService:
                     f"INSERT INTO strain_metadata ({cols}) VALUES ({placeholders})",  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
                     list(core.values()),
                 )
-            self._conn.execute("COMMIT")
+            if started_tx:
+                self._conn.execute("COMMIT")
         except BaseException:
-            if self._conn.in_transaction:
+            if started_tx and self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             raise
 
@@ -328,19 +337,31 @@ class StrainMetadataService:
     def import_tsv(self, tsv_path: Path | str) -> int:
         import csv
 
+        started_tx = not self._conn.in_transaction
+        if started_tx:
+            self._conn.execute("BEGIN IMMEDIATE")
         count = 0
-        with open(tsv_path, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f, delimiter="\t")
-            for row in reader:
-                strain_id = row.get("strain_id") or row.get("sample") or ""
-                if not strain_id:
-                    continue
-                clean = {k: v for k, v in row.items() if v}
-                if "sample" in clean:
-                    clean["sample_id"] = clean.pop("sample")
-                self.upsert(strain_id, clean)
-                count += 1
-        return count
+        try:
+            with open(tsv_path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                for row in reader:
+                    strain_id = row.get("strain_id") or row.get("sample") or ""
+                    if not strain_id:
+                        continue
+                    clean = {
+                        k: v for k, v in row.items() if isinstance(k, str) and k and v
+                    }
+                    if "sample" in clean:
+                        clean["sample_id"] = clean.pop("sample")
+                    self.upsert(strain_id, clean)
+                    count += 1
+            if started_tx:
+                self._conn.execute("COMMIT")
+            return count
+        except BaseException:
+            if started_tx and self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         if hasattr(self, "_conn"):

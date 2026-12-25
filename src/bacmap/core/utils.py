@@ -116,12 +116,17 @@ def _record_panel_mapping(
     failed: dict[str, str],
     unknown: set[str],
     mapping: Any,
+    *,
+    excluded: frozenset[str] = frozenset(),
 ) -> None:
     if not isinstance(mapping, dict):
         return
     for panel, value in mapping.items():
+        panel_name = str(panel)
+        if excluded and panel_name.strip().lower() in excluded:
+            continue
         outcome, status = _panel_result_state(value)
-        _record_panel_state(completed, failed, unknown, str(panel), outcome, status)
+        _record_panel_state(completed, failed, unknown, panel_name, outcome, status)
 
 
 def _record_legacy_panels(
@@ -147,16 +152,28 @@ def summary_amr_panel_state(amr: Any) -> dict[str, Any]:
     of a completed panel; an empty gene list only verifies when at least one
     panel explicitly completed and no panel failed.
     """
+    from bacmap.core.analysis.database_panels import (
+        PLASMID_PANEL_DATABASES,
+        VIRULENCE_PANEL_DATABASES,
+    )
+
+    non_amr = frozenset(
+        name.lower() for name in (*VIRULENCE_PANEL_DATABASES, *PLASMID_PANEL_DATABASES)
+    )
     state: dict[str, Any] = {"completed": [], "failed": {}, "unknown": []}
     if not isinstance(amr, dict):
         return state
     completed: set[str] = set()
     failed: dict[str, str] = {}
     unknown: set[str] = set()
-    _record_panel_mapping(completed, failed, unknown, amr.get("databases"))
+    _record_panel_mapping(
+        completed, failed, unknown, amr.get("databases"), excluded=non_amr
+    )
     _record_legacy_panels(completed, failed, unknown, amr)
     for mapping_key in ("panel_status", "panel_states", "database_status"):
-        _record_panel_mapping(completed, failed, unknown, amr.get(mapping_key))
+        _record_panel_mapping(
+            completed, failed, unknown, amr.get(mapping_key), excluded=non_amr
+        )
     top_status = amr.get("status")
     if isinstance(top_status, (str, dict)):
         outcome, status = _panel_result_state(top_status)
@@ -651,15 +668,17 @@ def _classify_cgmlst_allele(value: str) -> tuple[int | None, str]:
     if v.endswith("*"):
         body = v[:-1]
         try:
-            return (int(body), "called")
+            parsed = int(body)
         except ValueError:
             return (None, "missing")
+        return (parsed, "called") if parsed >= 0 else (None, "missing")
     if v.endswith("?"):
         return (None, "missing")
     try:
-        return (int(v), "called")
+        parsed = int(v)
     except ValueError:
         return (None, "missing")
+    return (parsed, "called") if parsed >= 0 else (None, "missing")
 
 
 def _cgmlst_header_indices(header: list[str]) -> tuple[int, int, int]:
@@ -694,7 +713,8 @@ def _cgmlst_call_from_json(call: dict[str, Any]) -> tuple[int | None, str]:
         return None, "ambiguous"
     if call_type == "exact" and allele_id not in (None, ""):
         try:
-            return int(str(allele_id).rstrip("*")), "called"
+            parsed_id = int(str(allele_id).rstrip("*"))
+            return (parsed_id, "called") if parsed_id >= 0 else (None, "missing")
         except ValueError:
             marker = str(allele_id)
             return _classify_cgmlst_allele(marker)
@@ -732,6 +752,8 @@ def _cgmlst_profiles_from_json(payload: dict[str, Any]) -> list[Any]:
         n_called = 0
         for locus, call in calls.items():
             if not isinstance(call, dict):
+                alleles[str(locus)] = None
+                missing_loci.append(str(locus))
                 continue
             allele, category = _cgmlst_call_from_json(call)
             alleles[str(locus)] = allele
@@ -798,7 +820,7 @@ def parse_cgmlst_profiles(value: Any) -> list[Any]:
             return []
         return _cgmlst_profiles_from_json(payload) if isinstance(payload, dict) else []
 
-    lines = text.strip().split("\n")
+    lines = text.strip().splitlines()
     if len(lines) < 2:
         return []
 

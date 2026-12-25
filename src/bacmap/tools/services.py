@@ -52,6 +52,23 @@ _CGMLST_SCHEME_CODE: dict[str, str] = {
 }
 
 
+def _cgmlst_scheme_code(scheme: str) -> str:
+    """Resolve cgMLST scheme name to canonical pathogen code (incl. registry schemes)."""
+    if scheme in _CGMLST_SCHEME_CODE:
+        return _CGMLST_SCHEME_CODE[scheme]
+    if not scheme:
+        return ""
+    try:
+        from bacmap.core.pathogen_registry import load_registry
+
+        for code, spec in load_registry().pathogens.items():
+            if spec.cgmlst_scheme == scheme:
+                return code
+    except Exception:
+        logger.debug("registry cgmlst scheme lookup failed for %s", scheme, exc_info=True)
+    return ""
+
+
 def _latest_analysis_payloads(
     db_path: Path,
     *,
@@ -171,10 +188,12 @@ def query_lab_results(args: dict[str, Any], **kwargs: Any) -> str:
     result = args.get("result", "")
 
     with LabResultService(db_path) as svc:
-        if sample_id:
+        if sample_id and not any([interpretation, test_name, result]):
             results = svc.get_by_strain(sample_id, category=category or None)
-        elif any([category, interpretation, test_name, result]):
+        elif any([sample_id, category, interpretation, test_name, result]):
             search_kwargs: dict[str, Any] = {}
+            if sample_id:
+                search_kwargs["strain_ids"] = [sample_id]
             if category:
                 search_kwargs["category"] = category
             if interpretation:
@@ -261,7 +280,17 @@ def snp_tree(args: dict[str, Any], **kwargs: Any) -> str:
         except Exception:
             logger.exception("GOM SNP lookup failed, falling back to disk")
 
-    snp_json = _RESULTS_DIR / "snp" / "snp_summary.json"
+    snp_dir = _RESULTS_DIR / "snp"
+    group_jsons = (
+        sorted(
+            (p for p in snp_dir.glob("*/snp_summary.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if snp_dir.is_dir()
+        else []
+    )
+    snp_json = group_jsons[0] if group_jsons else (snp_dir / "snp_summary.json")
     if not snp_json.exists():
         return json.dumps(
             {
@@ -297,7 +326,7 @@ def cgmlst_traceback(args: dict[str, Any], **kwargs: Any) -> str:
         )
 
     scheme = profile_payload.get("scheme", "")
-    code = _CGMLST_SCHEME_CODE.get(scheme, "")
+    code = _cgmlst_scheme_code(scheme)
     if not code:
         return json.dumps({"error": f"unknown cgmlst scheme {scheme!r} for {sample_id}"})
 
@@ -506,13 +535,14 @@ def _search_fulltext(query: str, limit: int) -> str:
             if parsed_st != "N/A":
                 st_val = parsed_st
 
-        amr = p.get("amr", {})
-        amr_genes = []
-        if isinstance(amr, dict):
-            for db_name in ("abricate_card", "abricate_vfdb"):
-                for hit in amr.get(db_name, []):
-                    if isinstance(hit, dict) and hit.get("GENE"):
-                        amr_genes.append(hit["GENE"])
+        from bacmap.core.utils import summary_amr_genes, summary_virulence_genes
+
+        amr_genes = sorted(
+            set(
+                summary_amr_genes(p.get("amr"))
+                + summary_virulence_genes(p.get("virulence"), p.get("amr"))
+            )
+        )
 
         reasons = []
         if serovar and query_lower in serovar.lower():
@@ -531,13 +561,14 @@ def _search_fulltext(query: str, limit: int) -> str:
                 "organism": obj.organism,
                 "serotype": serovar or "N/A",
                 "mlst_st": f"ST{st_val}" if st_val else "N/A",
-                "amr_genes": sorted(set(amr_genes))[:20],
+                "amr_genes": amr_genes[:20],
                 "matched_fields": reasons[:3],
             }
         )
 
+    page = matches[:limit]
     return json.dumps(
-        {"query": query, "count": len(matches), "results": matches[:limit]},
+        {"query": query, "count": len(page), "total": len(matches), "results": page},
         ensure_ascii=False,
     )
 
@@ -666,6 +697,10 @@ def inspect_dataset(args: dict[str, Any], **kwargs: Any) -> str:
     verify = bool(args.get("verify", False))
     db_path = _GOM_DB
     if not db_path.is_file():
+        if dataset_id:
+            return json.dumps(
+                {"error": f"unknown dataset: {dataset_id}"}, ensure_ascii=False
+            )
         return json.dumps(
             {"count": 0, "datasets": [], "note": "尚无登记数据集"}, ensure_ascii=False
         )
@@ -722,25 +757,28 @@ def inspect_dataset(args: dict[str, Any], **kwargs: Any) -> str:
 _REFERENCE_MANIFEST = "reference_accessions.yaml"
 
 
-def _reference_manifest_path() -> Path:
+def _reference_manifest_path(
+    workflows_dir: Path | None = None,
+) -> Path:
     """部署副本优先（站点可改），缺省回退包内模板。"""
-    deployed = _DEPLOYED_WORKFLOWS_DIR / "config" / _REFERENCE_MANIFEST
+    deployed_root = workflows_dir if workflows_dir is not None else _DEPLOYED_WORKFLOWS_DIR
+    deployed = deployed_root / "config" / _REFERENCE_MANIFEST
     if deployed.is_file():
         return deployed
     return Path(__file__).resolve().parents[1] / "workflow" / "config" / _REFERENCE_MANIFEST
 
 
-def _portable_path(path: Path) -> str:
+def _portable_path(path: Path, *, home: Path | None = None) -> str:
     """Return a host-path-free display path for D0 tool responses."""
     try:
         resolved = path.expanduser().resolve()
-        home = Path(_BACMAP_HOME).expanduser().resolve()
+        home_root = Path(home if home is not None else _BACMAP_HOME).expanduser().resolve()
     except OSError:
         return path.name
-    if resolved == home:
+    if resolved == home_root:
         return "$BACMAP_HOME"
-    if resolved.is_relative_to(home):
-        return "$BACMAP_HOME/" + resolved.relative_to(home).as_posix()
+    if resolved.is_relative_to(home_root):
+        return "$BACMAP_HOME/" + resolved.relative_to(home_root).as_posix()
     package_root = Path(__file__).resolve().parents[1]
     if resolved.is_relative_to(package_root):
         return resolved.relative_to(package_root).as_posix()
@@ -748,14 +786,26 @@ def _portable_path(path: Path) -> str:
 
 
 @tool_handler
-def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
+def list_reference_genomes(
+    args: dict[str, Any], *, home: Path | str | None = None, **kwargs: Any
+) -> str:
     """列出参考基因组清单与供给状态（供智能体判断 SNP cohort 就绪度）。"""
     import yaml
 
     wanted = str(args.get("group", "")).strip()
-    manifest_path = _reference_manifest_path()
-    genomes_dir = _DATA_DIR / "reference" / "genomes"
-    manifest_display = _portable_path(manifest_path)
+    if home is not None:
+        effective_home = Path(home).expanduser().resolve()
+        workflows_dir = effective_home / "workflows" / "bacmap"
+        data_dir = effective_home / "data"
+        refs_dir = effective_home / "refs"
+    else:
+        effective_home = Path(_BACMAP_HOME)
+        workflows_dir = _DEPLOYED_WORKFLOWS_DIR
+        data_dir = _DATA_DIR
+        refs_dir = _REFS_DIR
+    manifest_path = _reference_manifest_path(workflows_dir)
+    genomes_dir = data_dir / "reference" / "genomes"
+    manifest_display = _portable_path(manifest_path, home=effective_home)
     if not manifest_path.is_file():
         return json.dumps(
             {"error": f"reference manifest not found: {manifest_display}"}, ensure_ascii=False
@@ -768,7 +818,7 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
         )
 
     registered: dict[str, dict[str, Any]] = {}
-    refs_manifest = _REFS_DIR / "manifest.json"
+    refs_manifest = refs_dir / "manifest.json"
     if refs_manifest.is_file():
         try:
             payload = json.loads(refs_manifest.read_text(encoding="utf-8"))
@@ -787,7 +837,7 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
         genomes.append(
             {
                 "group": group,
-                "out": _portable_path(out_path),
+                "out": _portable_path(out_path, home=effective_home),
                 "organism": spec.get("organism", ""),
                 "accessions": [str(a) for a in (spec.get("accessions") or [])],
                 "version": spec.get("version", ""),
@@ -796,8 +846,8 @@ def list_reference_genomes(args: dict[str, Any], **kwargs: Any) -> str:
                 "registered_checksum": rec.get("checksum", ""),
             }
         )
-    genomes_display = _portable_path(genomes_dir)
-    refs_display = _portable_path(_REFS_DIR)
+    genomes_display = _portable_path(genomes_dir, home=effective_home)
+    refs_display = _portable_path(refs_dir, home=effective_home)
     fetch_command = (
         "python workflows/bacmap/scripts/fetch_reference_genomes.py "
         f"--manifest {manifest_display} --out-dir {genomes_display} "

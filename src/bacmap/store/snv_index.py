@@ -125,6 +125,28 @@ class SnvIndexStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _write_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = connect_sqlite(
+            self._db,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
+        )
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
     def upsert_profile(
         self,
         *,
@@ -144,7 +166,7 @@ class SnvIndexStore:
         snp_address: str = "",
         owner_user_id: str = "",
     ) -> None:
-        with self._conn() as conn:
+        with self._write_conn() as conn:
             conn.execute(
                 """
                 INSERT INTO snv_profiles (
@@ -228,7 +250,7 @@ class SnvIndexStore:
 
     def clear_sample_distances(self, sample_id: str) -> int:
         """清除指定菌株在 ``snv_distances`` 中的全部历史两两距离（用于重分析/门控失败清理）。"""
-        with self._conn() as conn:
+        with self._write_conn() as conn:
             cur = conn.execute(
                 "DELETE FROM snv_distances WHERE sample_a = ? OR sample_b = ?",
                 (sample_id, sample_id),
@@ -242,31 +264,32 @@ class SnvIndexStore:
         keep_alert_ids: Collection[str] = (),
     ) -> int:
         """把指定菌株已不再成立的 ``open`` 预警标记为 ``superseded``。"""
-        keep = sorted({str(a) for a in keep_alert_ids if str(a)})
-        with self._conn() as conn:
-            if keep:
-                placeholders = ", ".join("?" for _ in keep)
+        keep = {str(a) for a in keep_alert_ids if str(a)}
+        with self._write_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT alert_id FROM snv_alerts
+                WHERE status = 'open'
+                  AND (sample_id = ? OR neighbor_id = ?)
+                """,
+                (sample_id, sample_id),
+            ).fetchall()
+            stale = [str(r["alert_id"]) for r in rows if str(r["alert_id"]) not in keep]
+            updated = 0
+            for start in range(0, len(stale), 500):
+                chunk = stale[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
                 cur = conn.execute(
                     f"""
                     UPDATE snv_alerts
                     SET status = 'superseded'
                     WHERE status = 'open'
-                      AND (sample_id = ? OR neighbor_id = ?)
-                      AND alert_id NOT IN ({placeholders})
+                      AND alert_id IN ({placeholders})
                     """,  # noqa: S608 — parameterized placeholders only
-                    (sample_id, sample_id, *keep),
+                    tuple(chunk),
                 )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE snv_alerts
-                    SET status = 'superseded'
-                    WHERE status = 'open'
-                      AND (sample_id = ? OR neighbor_id = ?)
-                    """,
-                    (sample_id, sample_id),
-                )
-            return int(cur.rowcount or 0)
+                updated += int(cur.rowcount or 0)
+            return updated
 
     def record_distances(
         self,
@@ -278,7 +301,7 @@ class SnvIndexStore:
             return 0
         now = _now()
         written = 0
-        with self._conn() as conn:
+        with self._write_conn() as conn:
             for pair in pairs:
                 a_raw = str(pair.get("sample_a") or "").strip()
                 b_raw = str(pair.get("sample_b") or "").strip()
@@ -311,9 +334,10 @@ class SnvIndexStore:
         profile_key: str,
         *,
         thresholds: Sequence[int] = DEFAULT_SNP_ADDRESS_THRESHOLDS,
+        min_shared_fraction: float = 0.8,
     ) -> dict[str, str]:
         """重算该 ``(species_code, profile_key)`` 桶内全部通过门控菌株的 7 级 SNP Address。"""
-        with self._conn() as conn:
+        with self._write_conn() as conn:
             sample_rows = conn.execute(
                 """
                 SELECT sample_id FROM snv_profiles
@@ -333,7 +357,12 @@ class SnvIndexStore:
                 (species_code, profile_key),
             ).fetchall()
             pairs = [dict(r) for r in dist_rows]
-            addresses = compute_snp_addresses(pairs, sample_ids, thresholds)
+            addresses = compute_snp_addresses(
+                pairs,
+                sample_ids,
+                thresholds,
+                min_shared_fraction=min_shared_fraction,
+            )
             for sid, addr in addresses.items():
                 conn.execute(
                     "UPDATE snv_profiles SET snp_address = ? WHERE sample_id = ?",
@@ -348,26 +377,29 @@ class SnvIndexStore:
         max_snps: int | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        profile = self.get_profile(sample_id)
-        if (
-            profile is None
-            or profile.get("gate_status") != "ok"
-            or not profile.get("profile_key")
-        ):
-            return []
         bounded = max(1, min(int(limit), 500))
-        params: list[Any] = [
-            profile["species_code"],
-            profile["profile_key"],
-            sample_id,
-            sample_id,
-        ]
-        snp_clause = ""
-        if max_snps is not None:
-            snp_clause = "AND d.snps <= ?"
-            params.append(int(max_snps))
-        params.append(bounded)
         with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM snv_profiles WHERE sample_id = ?", (sample_id,)
+            ).fetchone()
+            profile = _profile_dict(row) if row is not None else None
+            if (
+                profile is None
+                or profile.get("gate_status") != "ok"
+                or not profile.get("profile_key")
+            ):
+                return []
+            params: list[Any] = [
+                profile["species_code"],
+                profile["profile_key"],
+                sample_id,
+                sample_id,
+            ]
+            snp_clause = ""
+            if max_snps is not None:
+                snp_clause = "AND d.snps <= ?"
+                params.append(int(max_snps))
+            params.append(bounded)
             rows = conn.execute(
                 f"""
                 SELECT
@@ -386,6 +418,8 @@ class SnvIndexStore:
                 INNER JOIN snv_profiles p
                   ON p.sample_id = CASE WHEN d.sample_a = ? THEN d.sample_b ELSE d.sample_a END
                  AND p.gate_status = 'ok'
+                 AND p.species_code = d.species_code
+                 AND p.profile_key = d.profile_key
                 WHERE d.species_code = ?
                   AND d.profile_key = ?
                   AND (d.sample_a = ? OR d.sample_b = ?)
@@ -402,10 +436,12 @@ class SnvIndexStore:
             return []
         now = _now()
         stored: list[dict[str, Any]] = []
-        with self._conn() as conn:
+        with self._write_conn() as conn:
             for item in alerts:
-                sample_id = str(item["sample_id"])
-                neighbor_id = str(item["neighbor_id"])
+                sample_id = str(item["sample_id"]).strip()
+                neighbor_id = str(item["neighbor_id"]).strip()
+                if not sample_id or not neighbor_id or sample_id == neighbor_id:
+                    continue
                 species_code = str(item["species_code"])
                 profile_key = str(item["profile_key"])
                 a, b = _canonical_pair(sample_id, neighbor_id)
@@ -433,13 +469,18 @@ class SnvIndexStore:
                         run_id, task_id, status, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(alert_id) DO UPDATE SET
+                        sample_id = excluded.sample_id,
+                        neighbor_id = excluded.neighbor_id,
                         snps = excluded.snps,
                         threshold = excluded.threshold,
                         shared_fraction = excluded.shared_fraction,
                         snp_address = excluded.snp_address,
                         run_id = excluded.run_id,
                         task_id = excluded.task_id,
-                        status = 'open'
+                        status = CASE
+                            WHEN snv_alerts.status = 'superseded' THEN 'open'
+                            ELSE snv_alerts.status
+                        END
                     """,
                     (
                         record["alert_id"],

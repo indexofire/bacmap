@@ -267,7 +267,12 @@ def generate_interpretation_result(
         candidate = result
     else:
         candidate = InterpretationOutput.model_validate(result)
-    gate = evaluate_analysis_claims(candidate.interpretation_text, summary, sample_id)
+    claims_text = "\n".join(
+        part
+        for part in (candidate.interpretation_text, *candidate.key_findings)
+        if part
+    )
+    gate = evaluate_analysis_claims(claims_text, summary, sample_id)
     provenance = _build_provenance(gateway, data_class=effective_class)
     enriched = candidate.model_copy(update={"gate": gate, "provenance": provenance})
     if gate.verdict is not GateVerdict.PASS:

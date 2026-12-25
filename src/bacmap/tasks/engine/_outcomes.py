@@ -55,7 +55,7 @@ def _mine_artifacts(workspace: Path, script_sha256: str = "") -> list[dict[str, 
         if path.is_symlink():
             continue
         rel = path.relative_to(workspace).as_posix()
-        if rel in _MINE_INTERNAL_FILES:
+        if rel in _MINE_INTERNAL_FILES or rel.startswith("repairs/"):
             continue
         try:
             st = path.stat()
@@ -154,7 +154,9 @@ def load_task_manifest(home: Path, task_id: str) -> dict[str, Any] | None:
     if not db.is_file():
         return None
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             if not _table_exists(conn, "task_manifests"):
                 return None
             row = conn.execute(
@@ -176,7 +178,9 @@ def load_approval_intent(home: Path, task_id: str) -> dict[str, Any] | None:
     if not db.is_file():
         return None
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             conn.row_factory = sqlite3.Row
             if not _table_exists(conn, "approval_finalizations"):
                 return None
@@ -300,7 +304,9 @@ def _find_existing_baseline_release(
         return None
     expected = _canonical_manifest_sha256(manifest)
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             if not _table_exists(conn, "baseline_releases"):
                 return None
             rows = conn.execute(
@@ -385,8 +391,10 @@ def _finalize_research_approval(
     analysis = ""
     db = Path(home) / "tasks.sqlite"
     if db.is_file():
+        from bacmap.store._sqlite import sqlite_ro_uri
+
         try:
-            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+            with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10.0)) as conn:
                 row = conn.execute(
                     "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
                 ).fetchone()
@@ -435,18 +443,26 @@ def complete_finalization(
     from bacmap.tools.spec import DataClass
 
     now = datetime.now(UTC).isoformat()
+    is_terminal = new_state.value in {"succeeded", "failed", "cancelled"}
     event_log = EventLog(db)
     with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
-            sql = (
-                "UPDATE tasks SET state = ?, message = ?, updated_at = ?,"
-                " finished_at = CASE WHEN finished_at IS NULL OR finished_at = ''"
-                " THEN ? ELSE finished_at END"
-                " WHERE task_id = ? AND state = 'running'"
-            )
-            args: list[Any] = [new_state.value, message, now, now, task_id]
+            if is_terminal:
+                sql = (
+                    "UPDATE tasks SET state = ?, message = ?, updated_at = ?,"
+                    " finished_at = CASE WHEN finished_at IS NULL OR finished_at = ''"
+                    " THEN ? ELSE finished_at END"
+                    " WHERE task_id = ? AND state = 'running'"
+                )
+                args: list[Any] = [new_state.value, message, now, now, task_id]
+            else:
+                sql = (
+                    "UPDATE tasks SET state = ?, message = ?, updated_at = ?"
+                    " WHERE task_id = ? AND state = 'running'"
+                )
+                args = [new_state.value, message, now, task_id]
             changed = conn.execute(sql, args).rowcount > 0
             if not changed:
                 conn.execute("COMMIT")
@@ -473,7 +489,7 @@ def complete_finalization(
                 payload=payload,
                 data_class=DataClass.D2,
             )
-            if new_state.value in {"succeeded", "failed", "cancelled"}:
+            if is_terminal:
                 notifications.append_on(
                     conn,
                     task_id,
@@ -484,12 +500,17 @@ def complete_finalization(
             if _table_exists(conn, "approval_finalizations"):
                 match = _RELEASE_VERSION_RE.search(message or "")
                 version = int(match.group(1)) if match else None
+                final_status = (
+                    "published"
+                    if new_state is TaskState.SUCCEEDED
+                    else ("approved" if new_state is TaskState.RUNNING else "failed")
+                )
                 conn.execute(
                     "UPDATE approval_finalizations SET status = ?, release_version ="
                     " COALESCE(?, release_version), error = ?, updated_at = ?"
                     " WHERE task_id = ?",
                     (
-                        "published" if new_state is TaskState.SUCCEEDED else "failed",
+                        final_status,
                         version,
                         error[:500],
                         now,
@@ -510,7 +531,9 @@ def recover_pending_approvals(home: Path) -> list[str]:
     if not db.is_file():
         return []
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as conn:
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             conn.row_factory = sqlite3.Row
             if not _table_exists(conn, "approval_finalizations"):
                 return []

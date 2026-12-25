@@ -105,7 +105,7 @@ rule species_identify:
     threads: _species_thread_cap()
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} "
         "--contigs {input.contigs:q} --out {output.result:q} --mode {params.mode:q} "
         "--mode-max {params.mode_max:q} {params.escalation} {params.db} {params.ncbi} "

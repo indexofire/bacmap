@@ -23,6 +23,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,15 +34,24 @@ ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUTPUT_DIR = ROOT / "data" / "reference" / "cgmlst"
 DEFAULT_GMLST_BIN = "gmlst"
 PROVIDER = "EnteroBase"
+_SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 ALL_SCHEMES = ("senterica_2", "ecoli_2", "vparahaemolyticus_3")
+
+
+def _validate_scheme_name(scheme: str) -> str:
+    cleaned = str(scheme or "").strip()
+    if not _SCHEME_RE.fullmatch(cleaned) or cleaned in {".", ".."}:
+        raise ValueError(f"invalid cgMLST scheme name: {scheme!r}")
+    return cleaned
 
 
 def _resolve_gmlst_bin(explicit: str | None) -> str:
     if explicit:
         return explicit
-    if Path(DEFAULT_GMLST_BIN).exists():
-        return DEFAULT_GMLST_BIN
+    default_cand = Path(DEFAULT_GMLST_BIN)
+    if default_cand.is_file() and os.access(default_cand, os.X_OK):
+        return str(default_cand)
     found = shutil.which("gmlst")
     if not found:
         raise FileNotFoundError(
@@ -106,11 +116,21 @@ def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
     untouched until the new download exits 0, contains locus files and its
     metadata has been written; any failure cleans the staging dir only.
     """
+    scheme = _validate_scheme_name(scheme)
     parent = scheme_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
     stage_parent = Path(tempfile.mkdtemp(prefix=f".{scheme}.stage-", dir=parent))
     try:
-        cmd = [gmlst_bin, "scheme", "download", "-s", scheme]
+        cmd = [
+            gmlst_bin,
+            "scheme",
+            "download",
+            "-s",
+            scheme,
+            "--cache-dir",
+            str(stage_parent),
+            "--force",
+        ]
         print(f"  $ {' '.join(cmd)} -> {scheme_dir}")
         # 网络下载必须设上限：挂死的连接不会自行恢复。1 小时远超正常方案体积所需。
         try:
@@ -139,14 +159,30 @@ def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
             )
             raise RuntimeError(msg)
 
-        staged = stage_parent / scheme
-        if not staged.is_dir():
+        staged = next(
+            (
+                cand
+                for cand in (
+                    stage_parent / PROVIDER.lower() / scheme,
+                    stage_parent / PROVIDER / scheme,
+                    stage_parent / scheme,
+                )
+                if cand.is_dir()
+            ),
+            None,
+        )
+        if staged is None:
+            for sub in sorted(stage_parent.iterdir()):
+                if sub.is_dir() and (sub / scheme).is_dir():
+                    staged = sub / scheme
+                    break
+        if staged is None or not staged.is_dir():
             siblings = [
                 p.name for p in stage_parent.iterdir() if p.is_dir()
             ]
             raise RuntimeError(
                 f"gmlst scheme download reported success for {scheme} but "
-                f"expected dir {staged} is missing. Staged siblings: {siblings}"
+                f"expected dir under {stage_parent} is missing. Staged siblings: {siblings}"
             )
         locus_count = _count_loci(staged)
         if locus_count <= 0:
@@ -195,6 +231,7 @@ def vendor_scheme(
     gmlst_bin: str,
 ) -> dict:
     """Download one scheme atomically + write its `.meta.json`. Returns meta."""
+    scheme = _validate_scheme_name(scheme)
     print(f"\n=== Vendoring scheme: {scheme} ===")
     scheme_dir = output_dir / scheme
     meta = _download_scheme(gmlst_bin, scheme, scheme_dir)

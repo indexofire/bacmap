@@ -314,7 +314,7 @@ class ResearchParams(BaseModel):
     group: str = ""
     time: str = ""
     event: str = ""
-    alpha: float = 0.05
+    alpha: float = Field(default=0.05, gt=0.0, lt=0.5, allow_inf_nan=False)
     image: str = "docker://bacmap-stats:r45"
 
     @field_validator("run_id", "gene", "test_name")
@@ -351,12 +351,14 @@ class ResearchParams(BaseModel):
             except (DagValidationError, ValueError) as exc:
                 raise ValueError(f"invalid dag: {exc}") from exc
         else:
+            if not self.data_path.strip():
+                raise ValueError("research/advstats requires data_path")
             # advstats 的方法级校验复用 AnalysisSpec（单一实现）
             from bacmap.research.advstats import AnalysisSpec
 
             AnalysisSpec(
                 method=self.method,
-                data_path=self.data_path or "/input/data.csv",
+                data_path=self.data_path,
                 outcome=self.outcome,
                 treatment=self.treatment,
                 predictors=self.predictors,
@@ -447,12 +449,15 @@ def parse_engine_params(task_type: TaskType, raw: dict[str, Any]) -> dict[str, A
     if isinstance(raw.get("owner_user_id"), str) and raw["owner_user_id"].strip():
         data["owner_user_id"] = raw["owner_user_id"].strip()[:64]
     if raw.get("cores") is not None:
+        raw_cores = raw["cores"]
+        if isinstance(raw_cores, bool):
+            raise ValueError(f"invalid cores: {raw_cores!r}")
         try:
-            cores = int(raw["cores"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid cores: {raw['cores']!r}") from exc
+            cores = int(raw_cores)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"invalid cores: {raw_cores!r}") from exc
         if cores < 1:
-            raise ValueError(f"invalid cores: {raw['cores']!r}")
+            raise ValueError(f"invalid cores: {raw_cores!r}")
         data["cores"] = cores
     return data
 

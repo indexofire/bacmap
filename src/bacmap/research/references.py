@@ -49,6 +49,21 @@ def normalize_doi(value: str) -> str:
     return text
 
 
+def validate_reference_url(url: str) -> str:
+    """Validate optional reference URL (http/https with hostname, no control chars)."""
+    from bacmap.research.reference_format import sanitize_inline
+
+    cleaned = sanitize_inline(url)
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("reference url must not contain whitespace or control characters")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"reference url must be an http(s) URL: {url!r}")
+    return cleaned
+
+
 class ReferenceService:
     def __init__(self, home: Path | str) -> None:
         self.home = Path(home)
@@ -70,8 +85,9 @@ class ReferenceService:
         title = title.strip()
         if not title:
             raise ValueError("reference title is required")
-        if year is not None and not 0 <= year <= 3000:
+        if year is not None and (isinstance(year, bool) or not 0 <= year <= 3000):
             raise ValueError("reference year is out of range")
+        url = validate_reference_url(url) if url else ""
         from bacmap.research.reference_format import normalize_pmid
 
         raw_doi = doi.strip()
@@ -90,6 +106,12 @@ class ReferenceService:
                 )
             existing = doi_match or pmid_match
             if existing is not None:
+                if (
+                    doi and existing.doi and doi.casefold() != existing.doi.casefold()
+                ) or (pmid and existing.pmid and pmid != existing.pmid):
+                    raise ValueError(
+                        "conflicting DOI/PMID against existing reference"
+                    )
                 if (doi and not existing.doi) or (pmid and not existing.pmid):
                     existing = store.update_reference_identifiers(
                         existing.reference_id,

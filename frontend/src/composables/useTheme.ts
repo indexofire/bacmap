@@ -49,19 +49,33 @@ function schemeFor(id: string): 'dark' | 'light' | null {
   return null
 }
 
+let cssCacheBust = 0
+
+function evictThemeCss(id: string): void {
+  const existing = loadedCss.get(id)
+  if (existing) {
+    existing.remove()
+    loadedCss.delete(id)
+  }
+}
+
 /** Installed themes are loaded as same-origin CSS by id. */
 function ensureThemeCss(id: string): void {
   if (BUILTIN_THEME_IDS.has(id) || id === 'system') return
   if (loadedCss.has(id)) return
   const link = document.createElement('link')
   link.rel = 'stylesheet'
-  link.href = appUrl(`/api/v1/themes/${encodeURIComponent(id)}/theme.css`)
+  const versionParam = cssCacheBust > 0 ? `?v=${cssCacheBust}` : ''
+  link.href = appUrl(`/api/v1/themes/${encodeURIComponent(id)}/theme.css${versionParam}`)
   link.dataset.themeCss = id
   link.addEventListener('load', () => {
+    if (loadedCss.get(id) !== link) return
     cssRevision.value += 1
     applyTheme()
   })
   link.addEventListener('error', () => {
+    if (loadedCss.get(id) !== link) return
+    link.remove()
     loadedCss.delete(id)
     if (resolveTheme() === id) {
       preference.value = 'dark'
@@ -99,12 +113,17 @@ function applyTheme() {
   }
 }
 
-async function loadInstalledThemes(): Promise<void> {
+async function loadInstalledThemes(reloadId?: string): Promise<void> {
   try {
     const result = await api.listThemes()
     installed.value = result.items
       .filter((theme) => VALID_ID.test(theme.id) && !BUILTIN_THEME_IDS.has(theme.id))
       .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    const activeIds = new Set(installed.value.map((t) => t.id))
+    for (const id of [...loadedCss.keys()]) {
+      if (!activeIds.has(id) || (reloadId && id === reloadId)) evictThemeCss(id)
+    }
+    cssCacheBust += 1
     if (
       preference.value !== 'system' &&
       !themes.value.some((theme) => theme.id === preference.value)

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -264,7 +265,25 @@ def _load_top_n_from_config(config_path: Path) -> int:
     return int(value) if isinstance(value, int) and value > 0 else 10
 
 
-def _compute_projection(profile: CgmlstProfile, species: str) -> ProjectionResult | None:
+def _extract_serotype(summary: dict) -> str:
+    """从 summary 提取血清型字符串（供 cgMLST 投影 caveats 使用）。"""
+    steps = summary.get("steps", {})
+    if not isinstance(steps, dict):
+        return ""
+    sero = steps.get("serotype")
+    if isinstance(sero, str):
+        return sero.strip()
+    if isinstance(sero, dict):
+        for key in ("serotype", "predicted_serotype", "verdict", "antigen"):
+            val = sero.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _compute_projection(
+    profile: CgmlstProfile, species: str, *, serotype: str = ""
+) -> ProjectionResult | None:
     # Best-effort: returns None on any failure (no reference library, unknown
     # species, missing thresholds, parse error) so the caller falls back to
     # profile-only rendering instead of crashing the report.
@@ -274,14 +293,21 @@ def _compute_projection(profile: CgmlstProfile, species: str) -> ProjectionResul
     if not reference:
         return None
     # thresholds key = 三字母码（load_thresholds_from_config 经 species_code 归一）；
-    # project_sample 仍收原始 species 串（S. sonnei caveat 的子串匹配）。
+    # project_sample 仍收原始 species/serotype 串（S. sonnei / Enteritidis caveats）。
     try:
         thresholds = load_thresholds_from_config(CONFIG_PATH, species)
         top_n = _load_top_n_from_config(CONFIG_PATH)
     except (ValueError, RuntimeError, OSError):
         return None
     try:
-        return project_sample(profile, reference, thresholds, species=species, top_n=top_n)
+        return project_sample(
+            profile,
+            reference,
+            thresholds,
+            species=species,
+            serotype=serotype,
+            top_n=top_n,
+        )
     except ValueError:
         return None
 
@@ -332,7 +358,8 @@ def _render_cgmlst_section(sample_id: str, summary: dict) -> str:
         return ""
 
     species = _extract_species(summary)
-    projection = _compute_projection(profile, species)
+    serotype = _extract_serotype(summary)
+    projection = _compute_projection(profile, species, serotype=serotype)
 
     missing = profile.n_total - profile.n_called
     missing_rate = (missing / profile.n_total * 100) if profile.n_total else 0.0
@@ -421,13 +448,19 @@ def _render_nli_section(sample_id: str) -> str:
     )
     verdict = "需要人工审核" if needs_review else "已通过 NLI 自检"
     verdict_cls = "badge--fail" if needs_review else "badge--ok"
+    raw_rate = flag.get("contradiction_rate")
+    try:
+        rate_val = float(raw_rate) if raw_rate is not None and not isinstance(raw_rate, bool) else None
+    except (TypeError, ValueError):
+        rate_val = None
+    rate_str = f"{rate_val:.2f}" if (rate_val is not None and math.isfinite(rate_val)) else "—"
     return f"""
 <h2>AI 解读与 NLI 自检</h2>
 <p><span class="badge {verdict_cls}">{verdict}</span></p>
 <div class="ai-text">{paragraphs}</div>
 <table>
 <tr><th>指标</th><th>值</th></tr>
-{_row("矛盾率", f"{flag.get('contradiction_rate', 0):.2f}（阈值 {flag.get('threshold', '—')}）")}
+{_row("矛盾率", f"{rate_str}（阈值 {flag.get('threshold', '—')}）")}
 {_row("可验证 claims", flag.get("verifiable_count", "—"))}
 {_row("佐证 claims", flag.get("corroborated_count", "—"))}
 {_row("审计时间", flag.get("timestamp", "—"))}
@@ -1095,10 +1128,12 @@ def generate_html(
                 # 更旧的 summary 连 steps.serotype.value 都还是 N/A。
                 serovar = str(vpa_sero["predicted_serotype"])
         elif "Salmonella" in verdict:
-            parts = [str(p) for p in (o_antigen, h1, h2) if _meaningful(str(p))]
-            if len(parts) == 3:
+            o_part = str(o_antigen or "").strip() if _meaningful(str(o_antigen or "")) else ""
+            h1_part = _phase(str(h1 or ""))
+            h2_part = _phase(str(h2 or ""))
+            if o_part and h1_part and h2_part:
                 antigen_label = "抗原式（O:H1:H2）"
-                antigen_value = ":".join(parts)
+                antigen_value = f"{o_part}:{h1_part}:{h2_part}"
         else:
             dec = steps.get("dec") if isinstance(steps.get("dec"), dict) else {}
             ecoh_raw = dec.get("ecoh_serotype") if isinstance(dec, dict) else None
@@ -1648,11 +1683,8 @@ def generate_html(
 </div>
 </body></html>"""
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     # 原子替换：Web 首次访问会原地重渲染旧报告，避免读到半写的 HTML。
-    tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
-    tmp_path.write_text(html, encoding="utf-8")
-    tmp_path.replace(output_path)
+    _atomic_write_text(output_path, html)
 
 
 def _distance_color(d: int, max_d: int) -> str:
@@ -1662,6 +1694,54 @@ def _distance_color(d: int, max_d: int) -> str:
     r = int(255 * ratio)
     g = int(255 * (1 - ratio))
     return f"rgb({r},{g},80)"
+
+
+def _atomic_write_text(output_path: Path, text: str) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_name(
+        f".{output_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        tmp_path.replace(output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, str)):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+    return default
+
+
+def _safe_float_metric(value: object, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, str)):
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+        return num if math.isfinite(num) else default
+    return default
+
+
+def _lookup_pair_distance(distances: dict[str, int], s1: str, s2: str) -> int | None:
+    raw = distances.get(f"{s1}|{s2}")
+    if raw is None:
+        raw = distances.get(f"{s2}|{s1}")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str:
@@ -1675,7 +1755,15 @@ def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str
     rendered at half opacity so the diagonal symmetry is visible without
     drowning the upper triangle in duplicate saturation.
     """
-    max_d = max(distances.values()) if distances else 1
+    numeric_vals: list[int] = []
+    for raw_v in (distances or {}).values():
+        if raw_v is None or isinstance(raw_v, bool):
+            continue
+        try:
+            numeric_vals.append(int(raw_v))
+        except (TypeError, ValueError):
+            continue
+    max_d = max(numeric_vals) if numeric_vals else 1
     header = "".join(f"<th>{_esc(s)}</th>" for s in samples)
     rows = ""
     for i, s1 in enumerate(samples):
@@ -1683,14 +1771,14 @@ def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str
         for j, s2 in enumerate(samples):
             if i == j:
                 cells += "<td style='text-align:center;color:#aaa;'>—</td>"
-            elif i < j:
-                d = distances.get(f"{s1}|{s2}", 0)
-                color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;'>{_esc(d)}</td>"
             else:
-                d = distances.get(f"{s2}|{s1}", 0)
-                color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{_esc(d)}</td>"
+                d = _lookup_pair_distance(distances, s1, s2)
+                if d is None:
+                    cells += "<td style='text-align:center;color:#aaa;'>—</td>"
+                else:
+                    color = _distance_color(d, max_d)
+                    opacity = "opacity:0.5;" if i > j else ""
+                    cells += f"<td style='background:{color};text-align:right;{opacity}'>{_esc(d)}</td>"
         rows += f"<tr>{cells}</tr>\n"
     return f"<tr><th>样本</th>{header}</tr>\n{rows}"
 
@@ -1730,33 +1818,20 @@ if (typeof d3 !== 'undefined' && typeof phylotree !== 'undefined') {{
 
 def generate_cohort_html(snp_summary: dict, output_path: Path) -> None:
 
-    newick = snp_summary.get("tree_newick", "")
-    n_sites = snp_summary.get("n_snp_sites", 0)
-    n_samples = snp_summary.get("n_samples", 0)
-    missing = snp_summary.get("missing_rate", 0)
-    samples = snp_summary.get("samples", [])
-    distances = snp_summary.get("pairwise_distances", {})
+    newick = snp_summary.get("tree_newick") or ""
+    n_sites = _safe_int(snp_summary.get("n_snp_sites"), 0)
+    raw_n_samples = snp_summary.get("n_samples")
+    n_samples: object = (
+        0
+        if raw_n_samples is None
+        or (isinstance(raw_n_samples, float) and not math.isfinite(raw_n_samples))
+        else raw_n_samples
+    )
+    missing = _safe_float_metric(snp_summary.get("missing_rate"), 0.0)
+    samples = snp_summary.get("samples") or []
+    distances = snp_summary.get("pairwise_distances") or {}
 
-    max_d = max(distances.values()) if distances else 1
-
-    dist_header = "".join(f"<th>{_esc(s)}</th>" for s in samples)
-    dist_rows = ""
-    for i, s1 in enumerate(samples):
-        cells = f"<td class='label'>{_esc(s1)}</td>"
-        for j, s2 in enumerate(samples):
-            if i == j:
-                cells += "<td style='text-align:center;color:#aaa;'>—</td>"
-            elif i < j:
-                key = f"{s1}|{s2}"
-                d = distances.get(key, 0)
-                color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;'>{_esc(d)}</td>"
-            else:
-                key = f"{s2}|{s1}"
-                d = distances.get(key, 0)
-                color = _distance_color(d, max_d)
-                cells += f"<td style='background:{color};text-align:right;opacity:0.5;'>{_esc(d)}</td>"
-        dist_rows += f"<tr>{cells}</tr>\n"
+    heatmap_rows = _distance_heatmap_html(samples, distances)
 
     tree_block = _phylotree_block_html("tree-container", "fallback", newick)
 
@@ -1794,14 +1869,12 @@ td.label {{ font-weight: bold; background: #f8f9fa; }}
 
 <h2>📊 SNP 距离矩阵</h2>
 <table>
-<tr><th>样本</th>{dist_header}</tr>
-{dist_rows}
+{heatmap_rows}
 </table>
 
 </body></html>"""
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(html, encoding="utf-8")
+    _atomic_write_text(output_path, html)
 
 
 # ---------------------------------------------------------------------------
@@ -1828,18 +1901,31 @@ def generate_cgmlst_cohort_html(cgmlst_summary: dict, output_path: Path) -> None
     ``_phylotree_block_html`` (same phylotree.js + D3 v7 stack as the SNP
     cohort report -- Newick-agnostic, no new JS dependency).
     """
-    newick = cgmlst_summary.get("tree_newick", "")
-    scheme = cgmlst_summary.get("scheme", "N/A")
-    n_loci = cgmlst_summary.get("n_loci", 0)
-    n_samples = cgmlst_summary.get("n_samples", 0)
-    missing = cgmlst_summary.get("missing_rate", 0)
-    samples = cgmlst_summary.get("samples", [])
-    distances = cgmlst_summary.get("allele_distances", {})
-    group = cgmlst_summary.get("group", "cohort")
-    organism = cgmlst_summary.get("organism", "")
-    thresholds = cgmlst_summary.get("thresholds_applied", {})
+    newick = cgmlst_summary.get("tree_newick") or ""
+    scheme = cgmlst_summary.get("scheme") or "N/A"
+    n_loci = _safe_int(cgmlst_summary.get("n_loci"), 0)
+    raw_n_samples = cgmlst_summary.get("n_samples")
+    n_samples: object = (
+        0
+        if raw_n_samples is None
+        or (isinstance(raw_n_samples, float) and not math.isfinite(raw_n_samples))
+        else raw_n_samples
+    )
+    missing = _safe_float_metric(cgmlst_summary.get("missing_rate"), 0.0)
+    samples = cgmlst_summary.get("samples") or []
+    distances = cgmlst_summary.get("allele_distances") or {}
+    group = cgmlst_summary.get("group") or "cohort"
+    organism = cgmlst_summary.get("organism") or ""
+    thresholds = cgmlst_summary.get("thresholds_applied") or {}
 
-    int_distances = {str(k): int(v) for k, v in distances.items()}
+    int_distances: dict[str, int] = {}
+    for k, v in distances.items():
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            int_distances[str(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
 
     heatmap_rows = _distance_heatmap_html(samples, int_distances)
     tree_block = _phylotree_block_html(
@@ -1896,13 +1982,26 @@ td.label {{ font-weight: bold; background: #f8f9fa; }}
 
 </body></html>"""
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(html, encoding="utf-8")
+    _atomic_write_text(output_path, html)
+
+
+def _validate_path_segment(name: str, label: str) -> str:
+    if (
+        not name
+        or name in {".", ".."}
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", name)
+    ):
+        raise ValueError(f"invalid {label}: {name!r}")
+    return name
 
 
 def _render_one_cgmlst_cohort(group: str, emit_pdf: bool = False) -> int:
     """Render a single cgMLST cohort report. Returns 0 ok / 1 if summary missing."""
-    summary_path = RESULTS_DIR / "cgmlst" / group / "cgmlst_summary.json"
+    safe_group = _validate_path_segment(group, "group")
+    cgmlst_root = (RESULTS_DIR / "cgmlst").resolve()
+    summary_path = (RESULTS_DIR / "cgmlst" / safe_group / "cgmlst_summary.json").resolve()
+    if not summary_path.is_relative_to(cgmlst_root):
+        raise ValueError(f"group escapes cgmlst directory: {group!r}")
     if not summary_path.exists():
         print(
             f"  ✗ {summary_path} not found. Run cgmlst_summary rule first "
@@ -1910,9 +2009,9 @@ def _render_one_cgmlst_cohort(group: str, emit_pdf: bool = False) -> int:
         )
         return 1
     cgmlst_summary = json.loads(summary_path.read_text())
-    output = RESULTS_DIR / "cgmlst" / group / "cohort_report.html"
+    output = RESULTS_DIR / "cgmlst" / safe_group / "cohort_report.html"
     generate_cgmlst_cohort_html(cgmlst_summary, output)
-    print(f"  ✅ cgMLST cohort report [{group}]: {output}")
+    print(f"  ✅ cgMLST cohort report [{safe_group}]: {output}")
     if emit_pdf:
         _emit_pdf(output)
     return 0
@@ -2021,56 +2120,77 @@ def main_args(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     global RESULTS_DIR
+    previous_results_dir = RESULTS_DIR
     if args.results_dir:
         RESULTS_DIR = Path(args.results_dir).resolve()
+    try:
+        if args.group is not None and not args.cohort:
+            parser.error("--group requires --cohort")
 
-    if args.group is not None and not args.cohort:
-        parser.error("--group requires --cohort")
+        if args.cohort:
+            if args.group is not None:
+                return _render_cgmlst_cohort_groups(args.group, emit_pdf=args.pdf)
 
-    if args.cohort:
-        if args.group is not None:
-            return _render_cgmlst_cohort_groups(args.group, emit_pdf=args.pdf)
+            snp_dir = RESULTS_DIR / "snp"
+            snp_candidates: list[Path] = []
+            if snp_dir.is_dir():
+                snp_candidates.extend(
+                    sorted(
+                        d / "snp_summary.json"
+                        for d in snp_dir.iterdir()
+                        if d.is_dir() and (d / "snp_summary.json").exists()
+                    )
+                )
+            legacy_snp = snp_dir / "snp_summary.json"
+            if legacy_snp.exists():
+                snp_candidates.append(legacy_snp)
+            if not snp_candidates:
+                print(f"  ✗ {legacy_snp} not found. Run snp_summary rule first.")
+                return 1
+            for snp_path in snp_candidates:
+                snp_summary = json.loads(snp_path.read_text())
+                output = snp_path.parent / "cohort_report.html"
+                generate_cohort_html(snp_summary, output)
+                print(f"  ✅ Cohort report: {output}")
+                if args.pdf:
+                    _emit_pdf(output)
+            return 0
 
-        snp_path = RESULTS_DIR / "snp" / "snp_summary.json"
-        if not snp_path.exists():
-            print(f"  ✗ {snp_path} not found. Run snp_summary rule first.")
-            return 1
-        snp_summary = json.loads(snp_path.read_text())
-        output = RESULTS_DIR / "snp" / "cohort_report.html"
-        generate_cohort_html(snp_summary, output)
-        print(f"  ✅ Cohort report: {output}")
-        if args.pdf:
-            _emit_pdf(output)
+        v = DeterministicVerifier()
+
+        if args.all:
+            import csv
+
+            with (WORKFLOWS_DIR / "bacmap/config/samples.tsv").open() as f:
+                samples = [r["sample"] for r in csv.DictReader(f, delimiter="\t")]
+        else:
+            samples = [args.sample]
+
+        results_root = RESULTS_DIR.resolve()
+        for sid in samples:
+            safe_sid = _validate_path_segment(str(sid or ""), "sample")
+            sp = (RESULTS_DIR / safe_sid / "report" / f"{safe_sid}_summary.json").resolve()
+            if not sp.is_relative_to(results_root):
+                raise ValueError(f"sample escapes results directory: {sid!r}")
+            if not sp.exists():
+                print(f"  ✗ {safe_sid}: summary.json not found")
+                continue
+            with sp.open() as f:
+                summary = json.load(f)
+            verification = v.verify_all(summary)
+            output = RESULTS_DIR / safe_sid / "report" / f"{safe_sid}_report.html"
+            generate_html(safe_sid, summary, verification, output)
+            icon = "✅" if verification.passed else "⚠️"
+            print(
+                f"  {icon} {safe_sid}: {output.name}"
+                f" ({'passed' if verification.passed else 'NEEDS REVIEW'})"
+            )
+            if args.pdf:
+                _emit_pdf(output)
+
         return 0
-
-    v = DeterministicVerifier()
-
-    if args.all:
-        import csv
-
-        with (WORKFLOWS_DIR / "bacmap/config/samples.tsv").open() as f:
-            samples = [r["sample"] for r in csv.DictReader(f, delimiter="\t")]
-    else:
-        samples = [args.sample]
-
-    for sid in samples:
-        sp = RESULTS_DIR / sid / "report" / f"{sid}_summary.json"
-        if not sp.exists():
-            print(f"  ✗ {sid}: summary.json not found")
-            continue
-        with sp.open() as f:
-            summary = json.load(f)
-        verification = v.verify_all(summary)
-        output = RESULTS_DIR / sid / "report" / f"{sid}_report.html"
-        generate_html(sid, summary, verification, output)
-        icon = "✅" if verification.passed else "⚠️"
-        print(
-            f"  {icon} {sid}: {output.name} ({'passed' if verification.passed else 'NEEDS REVIEW'})"
-        )
-        if args.pdf:
-            _emit_pdf(output)
-
-    return 0
+    finally:
+        RESULTS_DIR = previous_results_dir
 
 
 def _emit_pdf(html_output: Path) -> None:

@@ -48,7 +48,9 @@ def _human(size: int) -> str:
 def _open_ro(path: Path) -> sqlite3.Connection:
     if not path.is_file():
         raise FileNotFoundError(path)
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    conn = sqlite3.connect(sqlite_ro_uri(path), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -240,10 +242,14 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
                     conn, "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            entry_table = "entries" if "entries" in tables else None
+            entry_table = (
+                "knowledge_entries"
+                if "knowledge_entries" in tables
+                else ("entries" if "entries" in tables else None)
+            )
             n_entries = 0
             if entry_table:
-                # entry_table 只可能是字面量 "entries"，无注入面
+                # entry_table 只可能是受控白名单字面量，无注入面
                 n_entries = _count(conn, f"SELECT COUNT(*) FROM {entry_table}")  # noqa: S608
             out["knowledge"] = {**info, "entries": n_entries}
         finally:

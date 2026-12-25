@@ -12,9 +12,11 @@ import { fmtTime, shortId } from '../lib/format'
 import { validateMetadataValue } from '../lib/metadata'
 import { useToast } from '../composables/useToast'
 import { useTableSort } from '../composables/useTableSort'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToast()
 const router = useRouter()
+const requestGuard = useLatestRequest()
 const tabs = [
   { key: 'metadata', label: '元数据' },
   { key: 'lab', label: '化验结果' },
@@ -63,15 +65,18 @@ async function loadSchema() {
 }
 
 async function load() {
+  const token = requestGuard.next()
   loading.value = true
   try {
     const page = await api.recordPage(offset.value, limit.value, sort.value, order.value)
+    if (!requestGuard.isCurrent(token)) return
     tasks.value = page.items
     total.value = page.total
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载记录任务失败'
   } finally {
-    loading.value = false
+    if (requestGuard.isCurrent(token)) loading.value = false
   }
 }
 

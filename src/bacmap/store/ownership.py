@@ -90,8 +90,10 @@ def _claim_in_tx(
 
 
 def _specimen_action(
-    conn: sqlite3.Connection, specimen_id: str, owner: str
+    root: Path, conn: sqlite3.Connection, specimen_id: str, owner: str
 ) -> _ClaimResult:
+    from bacmap.store.catalog import specimen_tsv_isolates
+
     row = conn.execute(
         "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
         (specimen_id,),
@@ -109,6 +111,17 @@ def _specimen_action(
     ).fetchone()
     if conflict is not None:
         return False, "", ""
+    tsv_isolates = specimen_tsv_isolates(root, specimen_id)
+    for start in range(0, len(tsv_isolates), 500):
+        chunk = tsv_isolates[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        tsv_conflict = conn.execute(
+            f"SELECT 1 FROM isolates WHERE isolate_id IN ({marks})"  # noqa: S608 — IN 占位符数量由列表长度决定，值参数化
+            " AND owner_user_id IS NOT NULL AND owner_user_id != ? LIMIT 1",
+            (*chunk, owner),
+        ).fetchone()
+        if tsv_conflict is not None:
+            return False, "", ""
     cur = conn.execute(
         "UPDATE specimens SET owner_user_id = ?, updated_at = ?"
         " WHERE specimen_id = ? AND owner_user_id IS NULL",
@@ -120,8 +133,10 @@ def _specimen_action(
 
 
 def _isolate_action(
-    conn: sqlite3.Connection, isolate_id: str, owner: str
+    root: Path, conn: sqlite3.Connection, isolate_id: str, owner: str
 ) -> _ClaimResult:
+    from bacmap.store.catalog import IdentityConflictError, isolate_tsv_specimen
+
     row = conn.execute(
         "SELECT specimen_id, owner_user_id FROM isolates WHERE isolate_id = ?",
         (isolate_id,),
@@ -129,19 +144,27 @@ def _isolate_action(
     if row is None:
         return False, "", ""
     current = str(row["owner_user_id"] or "")
-    if current:
-        return False, "", isolate_id if current == owner else ""
-    specimen_id = str(row["specimen_id"] or "")
-    if specimen_id:
+    db_specimen = str(row["specimen_id"] or "")
+    tsv_specimen = isolate_tsv_specimen(root, isolate_id)
+    if tsv_specimen and db_specimen and tsv_specimen != db_specimen:
+        raise IdentityConflictError(
+            f"conflicting specimen link for isolate {isolate_id!r}: "
+            f"samples.tsv={tsv_specimen!r}, isolates={db_specimen!r}"
+        )
+    effective_specimen = tsv_specimen or db_specimen
+    parent_owner = ""
+    if effective_specimen:
         parent = conn.execute(
             "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
-            (specimen_id,),
+            (effective_specimen,),
         ).fetchone()
         if parent is not None:
             parent_owner = str(parent[0] or "")
             if parent_owner and parent_owner != owner:
-                # 父样本已归他人：拒绝把子菌株认领给当前 owner。
+                # 父样本已归他人：拒绝把子菌株认领或同步为当前 owner。
                 return False, "", ""
+    if current:
+        return False, "", isolate_id if current == owner else ""
     cur = conn.execute(
         "UPDATE isolates SET owner_user_id = ?, updated_at = ?"
         " WHERE isolate_id = ? AND owner_user_id IS NULL",
@@ -153,14 +176,29 @@ def _isolate_action(
 
 
 def _specimen_children_conflict(
-    conn: sqlite3.Connection, specimen_id: str, owner: str
+    root: Path, conn: sqlite3.Connection, specimen_id: str, owner: str
 ) -> bool:
+    from bacmap.store.catalog import specimen_tsv_isolates
+
     row = conn.execute(
         "SELECT 1 FROM isolates WHERE specimen_id = ?"
         " AND owner_user_id IS NOT NULL AND owner_user_id != ? LIMIT 1",
         (specimen_id, owner),
     ).fetchone()
-    return row is not None
+    if row is not None:
+        return True
+    tsv_isolates = specimen_tsv_isolates(root, specimen_id)
+    for start in range(0, len(tsv_isolates), 500):
+        chunk = tsv_isolates[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        tsv_row = conn.execute(
+            f"SELECT 1 FROM isolates WHERE isolate_id IN ({marks})"  # noqa: S608 — IN 占位符数量由列表长度决定，值参数化
+            " AND owner_user_id IS NOT NULL AND owner_user_id != ? LIMIT 1",
+            (*chunk, owner),
+        ).fetchone()
+        if tsv_row is not None:
+            return True
+    return False
 
 
 def _claim_library_tx(
@@ -200,7 +238,7 @@ def _claim_library_tx(
     if iso_owner and iso_owner != owner:
         return False, "", ""
     if spec_row is not None and not spec_owner and _specimen_children_conflict(
-        conn, effective_specimen, owner
+        root, conn, effective_specimen, owner
     ):
         return False, "", ""
 
@@ -238,7 +276,7 @@ def _claim_library_tx(
 
 def _claim_specimen(root: Path, specimen_id: str, owner: str) -> bool:
     claimed, sync_specimen, _ = _claim_in_tx(
-        root, lambda conn: _specimen_action(conn, specimen_id, owner)
+        root, lambda conn: _specimen_action(root, conn, specimen_id, owner)
     )
     if sync_specimen:
         _propagate_index_owner(root, owner, specimen_id=sync_specimen)
@@ -247,7 +285,7 @@ def _claim_specimen(root: Path, specimen_id: str, owner: str) -> bool:
 
 def _claim_isolate(root: Path, isolate_id: str, owner: str) -> bool:
     claimed, _, sync_isolate = _claim_in_tx(
-        root, lambda conn: _isolate_action(conn, isolate_id, owner)
+        root, lambda conn: _isolate_action(root, conn, isolate_id, owner)
     )
     if sync_isolate:
         _propagate_index_owner(root, owner, isolate_id=sync_isolate)
@@ -279,11 +317,11 @@ def _claim_lab(root: Path, result_id: str, owner: str) -> bool:
         subject_type = str(row["subject_type"] or "isolate")
         subject_id = str(row["subject_id"] or row["strain_id"] or "")
         if subject_type == "specimen":
-            claimed, sync_specimen, _ = _specimen_action(conn, subject_id, owner)
+            claimed, sync_specimen, _ = _specimen_action(root, conn, subject_id, owner)
             return claimed, sync_specimen, ""
         if subject_type == "isolate":
             claimed, sync_specimen, sync_isolate = _isolate_action(
-                conn, subject_id, owner
+                root, conn, subject_id, owner
             )
             return claimed, sync_specimen, sync_isolate
         return False, "", ""

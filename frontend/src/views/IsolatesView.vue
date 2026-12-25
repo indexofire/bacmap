@@ -13,7 +13,7 @@ import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { displaySpecies } from '../lib/format'
 import { waitForTask } from '../lib/tasks'
 import type { IsolateRow } from '../types'
-import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { firstQuery, intQuery, queryRecordFromRoute, sameStringRecord } from '../lib/query'
 import { useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
@@ -120,13 +120,11 @@ function stateFromRoute(): IsolatesQueryState {
   }
 }
 
+const ROUTE_KEYS = ['q', 'offset', 'limit', 'sort', 'order'] as const
+
 function writeRoute() {
   const next = buildQueryFromState()
-  const current: Record<string, string> = {}
-  for (const key of Object.keys(next)) {
-    const value = firstQuery(route.query[key], '')
-    if (value !== '') current[key] = value
-  }
+  const current = queryRecordFromRoute(route.query, ROUTE_KEYS)
   if (sameStringRecord(next, current)) return
   void router.replace({ query: next })
 }
@@ -142,7 +140,15 @@ function stateMatchesRoute(): boolean {
   )
 }
 
+function clearSearchTimer() {
+  if (timer) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+}
+
 function applyRoute() {
+  clearSearchTimer()
   const current = stateFromRoute()
   applyingRoute = true
   query.value = current.query
@@ -225,12 +231,14 @@ function setCrumbs() {
 }
 
 function changePage(value: number) {
+  clearSearchTimer()
   offset.value = value
   writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
+  clearSearchTimer()
   limit.value = normalizeLimit(value)
   offset.value = 0
   writeRoute()
@@ -238,6 +246,7 @@ function changeLimit(value: number) {
 }
 
 function changeSort(key: SortKey) {
+  clearSearchTimer()
   applySort(key)
   offset.value = 0
   writeRoute()

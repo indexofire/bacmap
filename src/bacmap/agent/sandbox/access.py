@@ -50,9 +50,56 @@ _SENSITIVE_COMPONENTS = frozenset(
     {".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store"}
 )
 
+PROTECTED_HOME_DIRS = frozenset(
+    {
+        "data",
+        "config",
+        "imports",
+        "uploads",
+        "research",
+        "backups",
+        "workflows",
+        "auth",
+        "chat",
+        "logs",
+        "workspaces",
+    }
+)
+PROTECTED_HOME_FILES = frozenset(
+    {
+        "personal.json",
+        "config.toml",
+        "config.local.yaml",
+        "runs.sqlite",
+        "tasks.sqlite",
+        "gom.sqlite",
+        "dbos.sqlite",
+        "baseline.sqlite",
+    }
+)
+_PROTECTED_DB_SUFFIXES = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db")
+
 
 class InputPathError(ValueError):
     """外部输入路径未通过沙箱准入检查。"""
+
+
+def reject_protected_home_path(resolved: Path, home: Path) -> None:
+    """Reject paths pointing at or inside protected areas of a bacmap home directory."""
+    home_root = Path(home).resolve()
+    if resolved == home_root or resolved.is_relative_to(home_root):
+        rel = resolved.relative_to(home_root)
+        name_low = rel.name.lower()
+        if (
+            not rel.parts
+            or rel.parts[0] in PROTECTED_HOME_DIRS
+            or rel.name in PROTECTED_HOME_FILES
+            or ".sqlite" in name_low
+            or name_low.endswith(_PROTECTED_DB_SUFFIXES)
+        ):
+            raise InputPathError(
+                f"refusing path inside protected bacmap home area: {resolved}"
+            )
 
 
 def _is_within(path: Path, roots: Iterable[Path]) -> bool:

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -114,21 +115,32 @@ def resolve_live_skf_path(home: Path, sample_id: str, recorded_path: str) -> Pat
     return None
 
 
-def compare_skf_with_cohort(
+@dataclass(frozen=True)
+class CohortCompareResult:
+    """Result of incremental SKA2 cohort comparison."""
+
+    ok: bool
+    pairs: list[dict[str, Any]]
+    error: str = ""
+
+
+def _compare_skf_with_cohort_detailed(
     new_skf: Path,
     cohort_skfs: list[Path],
     *,
     ska_bin: str | None = None,
     threads: int = 4,
     timeout: int = 300,
-) -> list[dict[str, Any]]:
-    """把新菌株 ``.skf`` 与同物种同 ``profile_key`` 历史 ``.skf`` 增量合并并算距离。"""
+) -> CohortCompareResult:
+    """Run ``ska merge`` + ``ska distance`` and distinguish errors from empty cohorts."""
+    if not new_skf.is_file():
+        return CohortCompareResult(ok=False, pairs=[], error=f"missing skf: {new_skf}")
+    existing = [p for p in cohort_skfs if p.is_file() and p.resolve() != new_skf.resolve()]
+    if not existing:
+        return CohortCompareResult(ok=True, pairs=[])
     binary = ska_bin or find_ska_binary()
     if binary is None:
-        return []
-    existing = [p for p in cohort_skfs if p.is_file() and p.resolve() != new_skf.resolve()]
-    if not existing or not new_skf.is_file():
-        return []
+        return CohortCompareResult(ok=False, pairs=[], error="ska binary not found")
 
     with tempfile.TemporaryDirectory(prefix="bacmap-ska-cmp-") as tmpdir:
         tmp = Path(tmpdir)
@@ -150,14 +162,15 @@ def compare_skf_with_cohort(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("ska merge failed: %s", exc)
-            return []
+            return CohortCompareResult(ok=False, pairs=[], error=f"ska merge failed: {exc}")
         if m_proc.returncode != 0 or not merged.is_file():
-            logger.warning(
-                "ska merge exited %s: %s",
-                m_proc.returncode,
-                (m_proc.stderr or m_proc.stdout or "")[-400:],
+            detail = (m_proc.stderr or m_proc.stdout or "")[-400:]
+            logger.warning("ska merge exited %s: %s", m_proc.returncode, detail)
+            return CohortCompareResult(
+                ok=False,
+                pairs=[],
+                error=f"ska merge exited {m_proc.returncode}: {detail}",
             )
-            return []
 
         dist_cmd = [
             binary,
@@ -175,18 +188,55 @@ def compare_skf_with_cohort(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("ska distance failed: %s", exc)
-            return []
+            return CohortCompareResult(ok=False, pairs=[], error=f"ska distance failed: {exc}")
         if d_proc.returncode != 0:
-            logger.warning(
-                "ska distance exited %s: %s",
-                d_proc.returncode,
-                (d_proc.stderr or d_proc.stdout or "")[-400:],
+            detail = (d_proc.stderr or d_proc.stdout or "")[-400:]
+            logger.warning("ska distance exited %s: %s", d_proc.returncode, detail)
+            return CohortCompareResult(
+                ok=False,
+                pairs=[],
+                error=f"ska distance exited {d_proc.returncode}: {detail}",
             )
-            return []
-        return parse_ska_distance_tsv(d_proc.stdout)
+        return CohortCompareResult(ok=True, pairs=parse_ska_distance_tsv(d_proc.stdout))
 
 
-def ingest_sample_snv(
+def compare_skf_with_cohort_detailed(
+    new_skf: Path,
+    cohort_skfs: list[Path],
+    *,
+    ska_bin: str | None = None,
+    threads: int = 4,
+    timeout: int = 300,
+) -> CohortCompareResult:
+    """Run ``ska merge`` + ``ska distance`` and distinguish errors from empty cohorts."""
+    return _compare_skf_with_cohort_detailed(
+        new_skf,
+        cohort_skfs,
+        ska_bin=ska_bin,
+        threads=threads,
+        timeout=timeout,
+    )
+
+
+def compare_skf_with_cohort(
+    new_skf: Path,
+    cohort_skfs: list[Path],
+    *,
+    ska_bin: str | None = None,
+    threads: int = 4,
+    timeout: int = 300,
+) -> list[dict[str, Any]]:
+    """把新菌株 ``.skf`` 与同物种同 ``profile_key`` 历史 ``.skf`` 增量合并并算距离。"""
+    return _compare_skf_with_cohort_detailed(
+        new_skf,
+        cohort_skfs,
+        ska_bin=ska_bin,
+        threads=threads,
+        timeout=timeout,
+    ).pairs
+
+
+def ingest_sample_snv(  # noqa: C901
     home: Path,
     *,
     sample_id: str,
@@ -199,6 +249,8 @@ def ingest_sample_snv(
 ) -> dict[str, Any]:
     """把单样本 SNV 门控结果写入 ``snv.sqlite``，若通过门控则增量比对并产出近缘预警。"""
     conf = cfg or load_snv_config(home)
+    if not conf.enabled:
+        return {"indexed": False, "status": "disabled", "alerts": []}
     steps = summary_payload.get("steps")
     if not isinstance(steps, Mapping):
         return {"indexed": False, "status": "absent", "alerts": []}
@@ -242,6 +294,81 @@ def ingest_sample_snv(
     )
     effective_skf_str = str(live_skf) if live_skf is not None else skf_path_s
 
+    if gate_status != "ok" or not species_code or not profile_key or not effective_skf_str:
+        store.upsert_profile(
+            sample_id=sample_id,
+            run_id=run_id,
+            species_code=species_code,
+            species_name=species_name,
+            mlst_st=mlst_st,
+            skf_path=effective_skf_str,
+            skf_sha256=skf_sha256,
+            profile_key=profile_key,
+            checkm2_completeness=float(comp) if isinstance(comp, (int, float)) else None,
+            checkm2_contamination=float(cont) if isinstance(cont, (int, float)) else None,
+            checkm2_source=c_src,
+            gate_status=gate_status,
+            gate_reasons=reasons,
+            owner_user_id=owner_user_id,
+        )
+        store.clear_sample_distances(sample_id)
+        store.supersede_stale_alerts(sample_id)
+        if prev_bucket is not None:
+            store.recompute_snp_addresses(
+                prev_bucket[0],
+                prev_bucket[1],
+                thresholds=conf.snp_address_thresholds,
+                min_shared_fraction=conf.min_shared_fraction,
+            )
+        return {
+            "indexed": True,
+            "status": gate_status,
+            "snp_address": "",
+            "compared": 0,
+            "alerts": [],
+        }
+
+    if live_skf is None:
+        existing_addr = str(prev.get("snp_address") or "") if prev is not None else ""
+        return {
+            "indexed": False,
+            "status": "compare_failed",
+            "error": f"missing skf: {skf_path_s}",
+            "snp_address": existing_addr,
+            "compared": 0,
+            "alerts": [],
+        }
+
+    peers = store.list_comparable_profiles(
+        species_code, profile_key, exclude_sample=sample_id, limit=50_000
+    )
+    peer_skfs: list[Path] = []
+    for p in peers:
+        resolved_peer = resolve_live_skf_path(
+            Path(home), str(p["sample_id"]), str(p.get("skf_path") or "")
+        )
+        if resolved_peer is not None:
+            peer_skfs.append(resolved_peer)
+
+    cmp_res = _compare_skf_with_cohort_detailed(
+        live_skf,
+        peer_skfs,
+        ska_bin=ska_bin,
+        threads=conf.threads,
+    )
+    if not cmp_res.ok:
+        # Preserve previously recorded profile, distances, SNP addresses, and active alerts
+        # when transient ska/IO failures occur so surveillance graphs are never split-brained.
+        existing_addr = str(prev.get("snp_address") or "") if prev is not None else ""
+        return {
+            "indexed": False,
+            "status": "compare_failed",
+            "error": cmp_res.error,
+            "snp_address": existing_addr,
+            "compared": 0,
+            "alerts": [],
+        }
+
     store.upsert_profile(
         sample_id=sample_id,
         run_id=run_id,
@@ -258,51 +385,19 @@ def ingest_sample_snv(
         gate_reasons=reasons,
         owner_user_id=owner_user_id,
     )
-    # 重分析或门控退化时先清除旧距离，避免残留历史近邻污染图谱。
+
     store.clear_sample_distances(sample_id)
-
-    if gate_status != "ok" or not species_code or not profile_key or not effective_skf_str:
-        store.supersede_stale_alerts(sample_id)
-        if prev_bucket is not None:
-            store.recompute_snp_addresses(
-                prev_bucket[0],
-                prev_bucket[1],
-                thresholds=conf.snp_address_thresholds,
-            )
-        return {
-            "indexed": True,
-            "status": gate_status,
-            "snp_address": "",
-            "compared": 0,
-            "alerts": [],
-        }
-
     if prev_bucket is not None and prev_bucket != (species_code, profile_key):
         store.recompute_snp_addresses(
             prev_bucket[0],
             prev_bucket[1],
             thresholds=conf.snp_address_thresholds,
+            min_shared_fraction=conf.min_shared_fraction,
         )
 
-    peers = store.list_comparable_profiles(
-        species_code, profile_key, exclude_sample=sample_id, limit=50_000
-    )
-    peer_skfs: list[Path] = []
-    for p in peers:
-        resolved_peer = resolve_live_skf_path(
-            Path(home), str(p["sample_id"]), str(p.get("skf_path") or "")
-        )
-        if resolved_peer is not None:
-            peer_skfs.append(resolved_peer)
-    all_pairs = compare_skf_with_cohort(
-        Path(effective_skf_str),
-        peer_skfs,
-        ska_bin=ska_bin,
-        threads=conf.threads,
-    )
     relevant = [
         pair
-        for pair in all_pairs
+        for pair in cmp_res.pairs
         if pair["sample_a"] == sample_id or pair["sample_b"] == sample_id
     ]
     if relevant:
@@ -312,6 +407,7 @@ def ingest_sample_snv(
         species_code,
         profile_key,
         thresholds=conf.snp_address_thresholds,
+        min_shared_fraction=conf.min_shared_fraction,
     )
     my_address = addresses.get(sample_id, "")
 

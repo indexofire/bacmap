@@ -10,6 +10,7 @@ out-of-range numbers, invalid enum values and control characters early.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -73,8 +74,8 @@ def _number(
         out = int(raw) if _INT_RE.match(raw) else float(raw)
     else:
         _fail(path, f"expected number, got {type(value).__name__} {value!r}")
-    if out != out:  # NaN
-        _fail(path, "must not be NaN")
+    if not math.isfinite(out):
+        _fail(path, "must be a finite number")
     if minimum is not None and out < minimum:
         _fail(path, f"must be >= {minimum}, got {out}")
     if maximum is not None and out > maximum:

@@ -27,8 +27,11 @@ _PIP_REQ_RE = re.compile(
 )
 
 
+_SHELL_META_CHARS = frozenset("\"'`$;|&\\<>")
+
+
 def _has_unsafe_chars(value: str) -> bool:
-    return any(ord(ch) < 32 or ch.isspace() for ch in value)
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value)
 
 
 def validate_env_build_tag(tag: str, *, allowlisted_images: frozenset[str] | None = None) -> str:
@@ -74,11 +77,22 @@ def validate_env_build_inputs(params: dict[str, object]) -> None:
 
 
 def _mirror_url(value: str) -> str:
-    if not isinstance(value, str) or _has_unsafe_chars(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or _has_unsafe_chars(value)
+        or any(ch in _SHELL_META_CHARS for ch in value)
+    ):
         raise ValueError(f"invalid env.build mirror URL: {value!r}")
     parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid env.build mirror port: {value!r}") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"env.build mirror must be http(s) URL: {value!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"env.build mirror must not embed credentials: {value!r}")
     return value
 
 
@@ -114,18 +128,20 @@ def validate_env_build_mirrors(
             "env.build apt requires a configured apt/debian mirror in "
             "[research.env].mirrors"
         )
-    if needs_base:
-        if proxy:
-            if _has_unsafe_chars(proxy):
-                raise ValueError(f"invalid env.build proxy: {proxy!r}")
-        elif not any(
+    if proxy:
+        _mirror_url(proxy)
+    if (
+        needs_base
+        and not proxy
+        and not any(
             ("registry" in m) or ("docker" in m) or ("mirror" in m) or ("oci" in m)
             for m in lower
-        ):
-            raise ValueError(
-                "env.build base image pull requires a configured registry mirror "
-                "or proxy in [research.env]"
-            )
+        )
+    ):
+        raise ValueError(
+            "env.build base image pull requires a configured registry mirror "
+            "or proxy in [research.env]"
+        )
 
 
 def normalize_built_image_reference(tag: str, image_id: str) -> str:

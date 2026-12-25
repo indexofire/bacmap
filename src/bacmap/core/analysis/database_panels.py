@@ -59,7 +59,11 @@ def is_panel_database(database: str) -> bool:
 
 def panel_databases(groups: dict[str, list[str]] | None = None) -> list[str]:
     """按固定顺序展开（默认面板或给定分组）为去重数据库列表。"""
-    source = groups or {name: list(values) for name, values in DEFAULT_PANELS.items()}
+    source = (
+        groups
+        if groups is not None
+        else {name: list(values) for name, values in DEFAULT_PANELS.items()}
+    )
     out: list[str] = []
     for group in PANEL_GROUPS:
         for database in source.get(group, []):

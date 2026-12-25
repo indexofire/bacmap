@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import inspect
 import logging
 import sqlite3
 import threading
@@ -124,10 +125,11 @@ def scan_pending(
     *,
     after: int,
     task_types: Callable[[str], str] | None = None,
+    default_backend: str = "builtin",
 ) -> tuple[list[tuple[str, str, str, str]], int]:
     """扫描 succeeded 事件，返回 ``(session_id, task_id, task_type, owner)`` 待办与游标。
 
-    过滤规则：会话后端为 builtin（空值按默认 builtin 计）、未去过重。
+    过滤规则：会话后端为 builtin（空值按默认后端计）、未去过重。
     游标对所有事件照常推进（跳过的不回头重扫，与事件 API 语义一致）。
     """
     log_events = EventLog(events_db)
@@ -147,7 +149,7 @@ def scan_pending(
                 or _lookup_task_type(events_db, event.task_id)
             )
             for session in store.sessions_for_task(event.task_id):
-                backend = session.backend_id or "builtin"
+                backend = session.backend_id or default_backend
                 if backend != "builtin":
                     continue
                 if store.has_auto_interpretation(
@@ -265,6 +267,23 @@ class AutoInterpreter:
             )
             return
         with ChatStore(self._db) as store:
+            session = store.get_session(session_id, owner)
+            if session is None:
+                log.info("auto-interpret: skip session %s (not found)", session_id)
+                return
+            resolve_backend = getattr(orchestrator, "effective_backend_id", None)
+            effective_backend = (
+                str(resolve_backend(None, session.backend_id))
+                if callable(resolve_backend)
+                else (session.backend_id or "builtin")
+            )
+            if effective_backend != "builtin":
+                log.info(
+                    "auto-interpret: skip session %s (backend=%s is not builtin)",
+                    session_id,
+                    effective_backend,
+                )
+                return
             # 先记账：无论成败只尝试一次，避免无人值守的 token 重试循环。
             store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
         prompt = PROMPT_TEMPLATE.format(task_id=task_id, task_type=task_type or "analyze")
@@ -307,7 +326,16 @@ class AutoInterpreter:
         actor: ChatActor,
     ) -> bool:
         errored = False
-        async for event in orchestrator.stream_run(session_id, prompt, actor):
+        params = inspect.signature(orchestrator.stream_run).parameters
+        if "backend_id" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            stream = orchestrator.stream_run(
+                session_id, prompt, actor, backend_id="builtin"
+            )
+        else:
+            stream = orchestrator.stream_run(session_id, prompt, actor)
+        async for event in stream:
             if getattr(event, "type", "") == "RUN_ERROR":
                 errored = True
         return not errored

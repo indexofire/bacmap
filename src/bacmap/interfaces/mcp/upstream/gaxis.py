@@ -29,6 +29,7 @@ import types as _types
 from functools import reduce
 from ipaddress import ip_address
 from operator import or_
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -273,7 +274,9 @@ def _input_model(spec: ToolSpec) -> type[BaseModel]:
     return create_model(f"{re.sub(r'\\W', '_', spec.name)}Input")
 
 
-def build_upstream(profile: ProfileSpec) -> GaxisUpstream | None:
+def build_upstream(
+    profile: ProfileSpec, *, home: Path | None = None
+) -> GaxisUpstream | None:
     """Read BACMAP_GAXIS_* and build the adapter for this profile (None ⇒ disabled)."""
     import os
 
@@ -300,6 +303,7 @@ def build_upstream(profile: ProfileSpec) -> GaxisUpstream | None:
         url=url,
         token=token,
         max_data_class=profile.max_data_class.name,
+        home=home,
     )
 
 
@@ -335,12 +339,14 @@ class GaxisUpstream:
         max_data_class: str = "D1",
         prefix: str = "bacmap_chart_",
         timeout_s: float = 600.0,
+        home: Path | None = None,
     ) -> None:
         self.url = url
         self.token = token
         self.max_data_class = max_data_class
         self.prefix = prefix
         self.timeout_s = timeout_s
+        self._home = Path(home) if home is not None else None
         if max_data_class not in RANK:
             raise ValueError(f"unknown data class {max_data_class!r}")
 
@@ -376,6 +382,9 @@ class GaxisUpstream:
                     )
                 }
             )
+        path_err = self._validate_path_arguments(arguments)
+        if path_err is not None:
+            return json.dumps({"error": path_err}, ensure_ascii=False)
         try:
             self.preflight()
         except OSError as exc:
@@ -388,6 +397,43 @@ class GaxisUpstream:
         except Exception as exc:
             return json.dumps({"error": f"gaxis unreachable at {self.url}: {exc}"})
         return json.dumps(payload, ensure_ascii=False)
+
+    def _validate_path_arguments(self, arguments: dict[str, Any]) -> str | None:
+        from pathlib import Path
+
+        from bacmap.agent.sandbox.access import (
+            InputPathError,
+            reject_protected_home_path,
+            validate_input_path,
+        )
+        from bacmap.config import BACMAP_HOME
+
+        path_keys = ("data_path", "schema_path", "query_image_path")
+        candidates: list[tuple[str, str]] = []
+        for key in path_keys:
+            raw = arguments.get(key)
+            if raw is not None and str(raw).strip():
+                candidates.append((key, str(raw).strip()))
+        raw_inputs = arguments.get("inputs")
+        if isinstance(raw_inputs, dict):
+            for k, v in raw_inputs.items():
+                if isinstance(v, str) and v.strip():
+                    candidates.append((f"inputs.{k}", v.strip()))
+        home_root = (
+            self._home.resolve() if self._home is not None else Path(BACMAP_HOME).resolve()
+        )
+        for key, text in candidates:
+            if RANK[self.max_data_class] < RANK["D2"]:
+                return (
+                    f"{key} host file path is not allowed under "
+                    f"{self.max_data_class} MCP profile"
+                )
+            try:
+                resolved = validate_input_path(text)
+                reject_protected_home_path(resolved, home_root)
+            except InputPathError as exc:
+                return f"rejected {key}: {exc}"
+        return None
 
     def preflight(self, timeout_s: float = 2.0) -> None:
         """Cheap TCP probe: an unreachable gaxis must fail cleanly, not inside anyio teardown."""

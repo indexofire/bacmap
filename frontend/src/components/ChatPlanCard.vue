@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import PlanBadge from './PlanBadge.vue'
 import { shortId } from '../lib/format'
+import { useAuth } from '../composables/useAuth'
 import { useChat } from '../composables/useChat'
 import type { ChatPageContext, ChatPlanCard } from '../types'
 
@@ -11,13 +12,17 @@ const props = withDefaults(
   defineProps<{ card: ChatPlanCard; pageContext?: ChatPageContext | null }>(),
   { pageContext: null },
 )
+const { hasPermission } = useAuth()
 const chat = useChat()
 const rejecting = ref(false)
 const rejectReason = ref('')
 const busy = ref(false)
 
 const canConfirm = computed(
-  () => props.card.can_confirm !== false && props.card.state === 'awaiting_confirmation',
+  () =>
+    hasPermission('plan.confirm') &&
+    props.card.can_confirm !== false &&
+    props.card.state === 'awaiting_confirmation',
 )
 const isInterrupted = computed(() => props.card.interrupted === true)
 

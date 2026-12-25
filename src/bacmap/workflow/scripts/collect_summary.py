@@ -1,6 +1,9 @@
 """Snakemake script: collect all analysis results into a summary JSON."""
+import contextlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from bacmap.core.utils import parse_mlst
@@ -74,33 +77,61 @@ def parse_tsv(path, default=None):
     p = Path(path)
     if not p.is_file() or p.stat().st_size == 0:
         return default
-    lines = p.read_text().strip().split("\n")
+    lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln]
     if len(lines) < 2:
         return default
     headers = lines[0].split("\t")
     rows = []
     for line in lines[1:]:
         fields = line.split("\t")
-        if len(fields) >= len(headers):
-            rows.append(dict(zip(headers, fields, strict=False)))
+        if len(fields) < len(headers):
+            fields.extend([""] * (len(headers) - len(fields)))
+        rows.append(dict(zip(headers, fields, strict=False)))
     return rows
 
-def parse_gspec_screen(path):
-    """v1.10.19：gspec screen JSON 报告 → abricate 形状的行（共享解析层）。"""
+def parse_gspec_screen_status(path):
+    """v1.10.19：gspec screen JSON 报告 → (hits, status_dict)。
+
+    0 字节、JSON 损坏或 gspec.error/1 错误包不再静默当成 0 命中，而是把失败状态
+    写入 panel_status 以便下游审计与报告识别。
+    """
     from bacmap.core.utils import parse_gspec_report
 
     if not path:
-        return []
+        return [], {"status": "missing"}
     p = Path(path)
-    if not p.is_file() or p.stat().st_size == 0:
-        return []
-    return parse_gspec_report(p.read_text())
+    if not p.is_file():
+        return [], {"status": "failed", "error": "panel output file missing"}
+    if p.stat().st_size == 0:
+        return [], {"status": "failed", "error": "panel output file is empty (0 bytes)"}
+    try:
+        raw_text = p.read_text(encoding="utf-8", errors="replace")
+        loaded = json.loads(raw_text)
+    except (OSError, ValueError) as exc:
+        return [], {"status": "failed", "error": f"malformed panel JSON: {exc}"}
+    if isinstance(loaded, dict) and str(loaded.get("schema") or "").startswith("gspec.error"):
+        err_msg = str(loaded.get("message") or loaded.get("error") or loaded.get("code") or "gspec error")
+        return [], {"status": "failed", "error": err_msg[:300]}
+    try:
+        hits = parse_gspec_report(raw_text)
+    except Exception as exc:
+        return [], {"status": "failed", "error": f"panel parse error: {exc}"}
+    return hits, {"status": "ok", "count": len(hits)}
+
+
+def parse_gspec_screen(path):
+    hits, _status = parse_gspec_screen_status(path)
+    return hits
 
 qc_path = getattr(snakemake.input, "qc_json", None)
 qc = read_json(qc_path, {}) if qc_path else {}  # assembly 直入样本无 fastp 产物
+if not isinstance(qc, dict):
+    qc = {}
+_qc_summary = qc.get("summary")
+_qc_before = _qc_summary.get("before_filtering", {}) if isinstance(_qc_summary, dict) else {}
 summary["steps"]["qc"] = {
-    "after_filtering": qc.get("filtering_result", {}),
-    "before_filtering": qc.get("summary", {}).get("before_filtering", {}),
+    "after_filtering": qc.get("filtering_result", {}) if isinstance(qc.get("filtering_result"), dict) else {},
+    "before_filtering": _qc_before if isinstance(_qc_before, dict) else {},
 }
 
 asm_text = read_file(snakemake.input.assembly_stats, "")
@@ -276,16 +307,29 @@ def _panel_input(database):
 
 
 _panel_hits = {}
+_panel_status = {}
 for _database in PANEL_DATABASES:
     _path = _panel_input(_database)
     if _path:
-        _panel_hits[_database] = parse_gspec_screen(_path)
+        _hits, _st = parse_gspec_screen_status(_path)
+        _panel_hits[_database] = _hits
+        _panel_status[_database] = _st
 
 summary["steps"]["panels"] = {
     "databases": {
-        database: {"count": len(rows), "hits": rows}
+        database: {
+            "count": len(rows),
+            "hits": rows,
+            "status": _panel_status.get(database, {}).get("status", "ok"),
+            **(
+                {"error": _panel_status[database]["error"]}
+                if _panel_status.get(database, {}).get("error")
+                else {}
+            ),
+        }
         for database, rows in _panel_hits.items()
-    }
+    },
+    "panel_status": _panel_status,
 }
 _amrfinder_path = opt_input("amrfinderplus")
 summary["steps"]["amr"] = {
@@ -294,6 +338,7 @@ summary["steps"]["amr"] = {
     "abricate_card": _panel_hits.get("card", []),
     "victors": _panel_hits.get("victors", []),
     "amrfinderplus": parse_tsv(_amrfinder_path, []) if _amrfinder_path else [],
+    "panel_status": _panel_status,
     "databases": {
         database: _panel_hits[database]
         for database in AMR_PANEL_DATABASES
@@ -575,7 +620,16 @@ if isinstance(annotation, dict) and annotation.get("summary"):
     }
 
 
-Path(snakemake.output.summary).parent.mkdir(parents=True, exist_ok=True)
-Path(snakemake.output.summary).write_text(
-    json.dumps(summary, ensure_ascii=False, indent=2)
+_out_summary = Path(snakemake.output.summary)
+_out_summary.parent.mkdir(parents=True, exist_ok=True)
+_fd, _tmp_summary = tempfile.mkstemp(
+    prefix=f".{_out_summary.name}.", dir=str(_out_summary.parent)
 )
+try:
+    with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+        _fh.write(json.dumps(summary, ensure_ascii=False, indent=2))
+    os.replace(_tmp_summary, _out_summary)
+except BaseException:
+    with contextlib.suppress(OSError):
+        os.unlink(_tmp_summary)
+    raise

@@ -49,8 +49,13 @@ function pickDensity(value: Density) {
   applyDensity(value)
 }
 
+function requestClose() {
+  if (uploading.value || deletingTheme.value) return
+  emit('close')
+}
+
 function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && props.open) emit('close')
+  if (event.key === 'Escape' && props.open) requestClose()
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
@@ -68,7 +73,7 @@ async function onFile(event: Event) {
   installError.value = ''
   try {
     const installed = await api.installTheme(file)
-    await refreshThemes()
+    await refreshThemes(installed.id)
     setTheme(installed.id)
     toast.ok(`主题已安装：${installed.name}`)
   } catch (error) {
@@ -104,11 +109,17 @@ async function confirmRemoveTheme() {
 <template>
   <Teleport to="body">
     <template v-if="open">
-      <div class="overlay" @click="emit('close')" />
+      <div class="overlay" @click="requestClose" />
       <div ref="panel" class="modal modal--settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <div class="modal__head">
           <h2 id="settings-title" class="modal__title">设置</h2>
-          <button class="icon-btn" type="button" aria-label="关闭" @click="emit('close')">
+          <button
+            class="icon-btn"
+            type="button"
+            aria-label="关闭"
+            :disabled="uploading || deletingTheme"
+            @click="requestClose"
+          >
             <Icon name="x" :size="15" />
           </button>
         </div>

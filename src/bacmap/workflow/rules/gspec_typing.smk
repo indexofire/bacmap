@@ -6,6 +6,7 @@
 # v1.4.41：vpara_virulence 也由本规则执行（毒力标记归一见 core gspec_typing）；
 # eco_dec 仍由 dec_pathotype 规则专门处理。
 
+import shlex
 import sys
 
 from bacmap.core.analysis.database_panels import PANEL_DATABASES  # noqa: E402
@@ -39,9 +40,15 @@ rule gspec_typing:
         python = sys.executable,
         workdir = str(WORKDIR) + "/{sample}/gspec",
         databases = lambda wc: _sample_databases(wc.sample),
+        databases_arg = lambda wc: (
+            f"--databases {shlex.quote(d)}" if (d := _sample_databases(wc.sample)) else ""
+        ),
         selection = str(TOOL_SELECTION_PATH),
         sample = lambda wc: str(wc.sample),
         declared_species = lambda wc: _sample_code(wc.sample),
+        declared_species_arg = lambda wc: (
+            f"--declared-species {shlex.quote(c)}" if (c := _sample_code(wc.sample)) else ""
+        ),
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
@@ -49,6 +56,6 @@ rule gspec_typing:
         "{params.python:q} {params.py_script:q} --contigs {input.contigs:q} "
         "--species {input.species:q} --sample {params.sample:q} "
         "--selection {params.selection:q} "
-        "--declared-species {params.declared_species:q} "
+        "{params.declared_species_arg} "
         "--out {output.result:q} --workdir {params.workdir:q} "
-        "--databases {params.databases:q} --threads {threads}"
+        "{params.databases_arg} --threads {threads}"

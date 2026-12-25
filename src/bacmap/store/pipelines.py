@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -55,9 +56,19 @@ def _template_path(home: Path, name: str) -> Path:
 
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def module_catalog_for(home: Path) -> dict[str, ModuleSpec]:
@@ -71,9 +82,10 @@ def get_default_pipeline_name(home: Path) -> str:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             data = {}
-        name = str(data.get("default") or "").strip().lower()
-        if name and _pipeline_exists(home, name):
-            return name
+        if isinstance(data, dict):
+            name = str(data.get("default") or "").strip().lower()
+            if name and _pipeline_exists(home, name):
+                return name
     return DEFAULT_BUILTIN_PIPELINE
 
 
@@ -104,7 +116,10 @@ def get_pipeline(home: Path, name: str) -> PipelineDefinition | None:
 
 def get_default_pipeline(home: Path) -> PipelineDefinition:
     name = get_default_pipeline_name(home)
-    found = get_pipeline(home, name)
+    try:
+        found = get_pipeline(home, name)
+    except (OSError, ValueError):
+        found = None
     if found is not None:
         return found
     return BUILTIN_PIPELINES[DEFAULT_BUILTIN_PIPELINE].model_copy(deep=True)
@@ -133,14 +148,26 @@ def list_pipelines(home: Path) -> list[dict[str, Any]]:
     for preset in BUILTIN_PIPELINES.values():
         rows.append(_entry(preset))
 
-    root = pipelines_dir(home)
-    if root.is_dir():
+    root_raw = pipelines_dir(home)
+    if root_raw.is_dir():
+        root = root_raw.resolve()
         for path in sorted(root.glob("*.yaml")):
-            slug = path.stem.lower()
+            if path.is_symlink():
+                continue
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved.parent != root or not resolved.is_file():
+                continue
+            stem = path.stem
+            slug = stem.lower()
+            if stem != slug:
+                continue
             if slug in BUILTIN_PIPELINES or not SAFE_PIPELINE_NAME_RE.match(slug):
                 continue
             try:
-                defn = pipeline_from_yaml(path.read_text(encoding="utf-8"), name_override=slug)
+                defn = pipeline_from_yaml(resolved.read_text(encoding="utf-8"), name_override=slug)
             except (OSError, ValueError):
                 continue
             rows.append(_entry(defn))
@@ -199,18 +226,30 @@ def delete_pipeline(home: Path, name: str) -> bool:
 def resolve_pipeline(
     home: Path,
     ref: str | None = None,
+    *,
+    allow_file_path: bool = True,
 ) -> tuple[PipelineDefinition, PipelineValidationResult]:
-    """解析流程引用（None→系统默认；名称→模板库；本地 `.yaml`/`.yml` 文件路径→直读）并校验。"""
+    """解析流程引用并校验（None→默认；名称→模板库；allow_file_path 允许本地 YAML）。"""
     catalog = module_catalog_for(home)
     if not ref or not str(ref).strip():
         defn = get_default_pipeline(home)
         return defn, validate_pipeline(defn, catalog)
 
     token = str(ref).strip()
-    cand = Path(token).expanduser()
-    if cand.is_file() and cand.suffix.lower() in {".yaml", ".yml"}:
-        defn = pipeline_from_yaml(cand.read_text(encoding="utf-8"))
-        return defn, validate_pipeline(defn, catalog)
+    if allow_file_path:
+        cand = Path(token).expanduser()
+        if cand.is_file() and cand.suffix.lower() in {".yaml", ".yml"}:
+            defn = pipeline_from_yaml(cand.read_text(encoding="utf-8"))
+            return defn, validate_pipeline(defn, catalog)
+    else:
+        if (
+            "/" in token
+            or "\\" in token
+            or ".." in token
+            or token.startswith("~")
+            or token.lower().endswith((".yaml", ".yml"))
+        ):
+            raise ValueError("pipeline must be a registered template name")
 
     found = get_pipeline(home, token)
     if found is None:
@@ -221,9 +260,11 @@ def resolve_pipeline(
 def build_runtime_manifest(
     home: Path,
     ref: str | None = None,
+    *,
+    allow_file_path: bool = True,
 ) -> dict[str, Any]:
     """编译运行期清单（供 DBOS 写入 ``.bacmap_pipeline.json`` 并由 Snakemake 读取）。"""
-    defn, val = resolve_pipeline(home, ref)
+    defn, val = resolve_pipeline(home, ref, allow_file_path=allow_file_path)
     if not val.valid:
         raise ValueError(f"pipeline {defn.name!r} failed validation: " + "; ".join(val.errors))
     return {

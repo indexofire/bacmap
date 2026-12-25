@@ -63,13 +63,16 @@ rule typing_mlst:
         py_script = _GMLST_SCRIPT,
         python = sys.executable,
         scheme = lambda wc: _mlst_scheme(wc.sample),
+        scheme_arg = lambda wc: (
+            f"--scheme {shlex.quote(s)}" if (s := _mlst_scheme(wc.sample)) else ""
+        ),
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} --mode mlst "
         "--output {output.result:q} --sample {wildcards.sample:q} "
-        "--scheme {params.scheme:q} --contigs {input.contigs:q}"
+        "{params.scheme_arg} --contigs {input.contigs:q}"
 
 rule typing_tgmlst:
     input:
@@ -84,7 +87,7 @@ rule typing_tgmlst:
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} --mode tgmlst "
         "--output {output.result:q} --sample {wildcards.sample:q} "
         "--enabled {params.enabled:q} --threads {threads} "
@@ -117,7 +120,7 @@ rule amr_amrfinderplus:
         "printf 'AMRFinderPlus database not found: %s\\n' {params.db:q} >&2; "
         "printf 'Run amrfinder_update --database %s or set BACMAP_AMRFINDER_DB\\n' {params.db:q} >&2; "
         "exit 2; fi; "
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "amrfinder -n {input.contigs:q} -d {params.db:q} {params.org_flag} "
         "--coverage_min {params.mincov:q} --threads {threads} "
         "-o {output.result:q}"

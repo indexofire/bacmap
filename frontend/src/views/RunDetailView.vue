@@ -7,7 +7,7 @@ import LongId from '../components/LongId.vue'
 import RunPicker from '../components/RunPicker.vue'
 import { api } from '../api'
 import type { GvixbLink, RunRow } from '../types'
-import { fmtTime, jsonText, runDuration, shortId } from '../lib/format'
+import { appUrl, fmtTime, jsonText, runDuration, shortId } from '../lib/format'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
 
@@ -403,7 +403,7 @@ onMounted(async () => {
                     <tr v-for="view in clippedRows('gvixb', gvixbViews)" :key="view.id">
                       <td>{{ view.label }}</td>
                       <td class="muted">{{ view.context }}</td>
-                      <td><a class="btn btn--ghost btn--sm" :href="view.url">查看</a></td>
+                      <td><a class="btn btn--ghost btn--sm" :href="appUrl(view.url)">查看</a></td>
                     </tr>
                   </tbody>
                 </table>

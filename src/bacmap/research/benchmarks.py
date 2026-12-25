@@ -292,16 +292,17 @@ def run_bvbrc_amr_benchmark(data_dir: Path | str) -> dict:
     results = []
     p_values: list[float | None] = []
     intermediate = sum(
-        1 for row in labels if row.get("phenotype", "").strip().lower() == "intermediate"
+        1 for row in labels if (row.get("phenotype") or "").strip().lower() == "intermediate"
     )
     for target, spec in BVBRC_TARGETS.items():
         a = b = c = d = 0
         strata: dict[str, list[int]] = {}
         for row in labels:
-            ph = row.get("phenotype", "").strip().lower()
+            ph = (row.get("phenotype") or "").strip().lower()
             if ph not in {"resistant", "susceptible"}:
                 continue
-            present = row["genome_id"] in by_gene[target]
+            gid = row.get("genome_id") or ""
+            present = gid in by_gene[target]
             resistant = ph == "resistant"
             if present and resistant:
                 a += 1

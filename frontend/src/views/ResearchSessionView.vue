@@ -391,11 +391,7 @@ onMounted(() => {
                 </div>
                 <div v-if="session.plan_id" class="statuslist__row">
                   <dt>Plan</dt>
-                  <dd>
-                    <RouterLink class="link-cell" :to="`/plans/${encodeURIComponent(session.plan_id)}`">
-                      {{ session.plan_id }}
-                    </RouterLink>
-                  </dd>
+                  <dd><code>{{ session.plan_id }}</code></dd>
                 </div>
                 <div v-if="session.note" class="statuslist__row"><dt>说明</dt><dd>{{ session.note }}</dd></div>
               </dl>

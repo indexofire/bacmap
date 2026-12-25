@@ -1,18 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import CopyButton from '../components/CopyButton.vue'
 import { api } from '../api'
 import type { GomObject, GvixbLink } from '../types'
-import { fmtTime, jsonText, shortId } from '../lib/format'
+import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
 import { objectTypeMeta, payloadKeyMeta } from '../lib/gomPayload'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
-const version = route.query.version ? Number(route.query.version) : undefined
+const requestGuard = useLatestRequest()
+const version = computed(() => {
+  const raw = Array.isArray(route.query.version) ? route.query.version[0] : route.query.version
+  if (!raw) return undefined
+  const num = Number(raw)
+  return Number.isInteger(num) && num > 0 ? num : undefined
+})
 const object = ref<GomObject | null>(null)
 const loading = ref(true)
 const error = ref('')
@@ -259,16 +266,24 @@ function uniqueGenes(items: unknown[]): string[] {
 }
 
 async function load() {
+  const token = requestGuard.next()
   loading.value = true
   error.value = ''
   try {
-    object.value = await api.getGom(id, version)
+    const result = await api.getGom(id, version.value)
+    if (!requestGuard.isCurrent(token)) return
+    object.value = result
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载 GOM 对象失败'
   } finally {
-    loading.value = false
+    if (requestGuard.isCurrent(token)) loading.value = false
   }
 }
+
+watch(version, () => {
+  void load()
+})
 
 onMounted(() => {
   breadcrumbs.set([
@@ -460,7 +475,7 @@ onMounted(() => {
             </div>
             <div class="card__body">
               <div class="inline-actions">
-                <a v-for="view in gvixbViews" :key="view.id" class="btn btn--ghost btn--sm" :href="view.url">
+                <a v-for="view in gvixbViews" :key="view.id" class="btn btn--ghost btn--sm" :href="appUrl(view.url)">
                   {{ view.label }}
                 </a>
               </div>

@@ -399,8 +399,12 @@ function startNewSession() {
 }
 
 function onSessionPick(event: Event) {
-  const id = (event.target as HTMLSelectElement).value
+  const target = event.target as HTMLSelectElement
+  const id = target.value
   pickSession(id)
+  if (chat.activeSessionId.value !== id) {
+    target.value = chat.activeSessionId.value
+  }
 }
 
 function backendLabel(id: string): string {
@@ -421,6 +425,7 @@ function backendLabel(id: string): string {
         v-if="mode === 'drawer' && chat.sessions.value.length && !narrow"
         class="input ws__sessions"
         :value="chat.activeSessionId.value"
+        :disabled="chat.streaming.value"
         title="切换会话"
         aria-label="切换会话"
         @change="onSessionPick"

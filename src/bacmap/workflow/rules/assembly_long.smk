@@ -137,22 +137,27 @@ rule assembly_trycycler:
         outdir = str(WORKDIR) + "/{sample}/assembly/trycycler",
         min_identity = TRYCYCLER_MIN_IDENTITY,
     shell:
-        "set -euo pipefail && "
-        "mkdir -p {params.outdir:q}/clusters && "
+        "set -euo pipefail; "
+        "shopt -s nullglob; "
+        "rm -rf {params.outdir:q}/clusters; "
+        "mkdir -p {params.outdir:q}/clusters; "
         "trycycler cluster --assemblies {input.contigs_list:q} --reads {input.reads:q} "
-        "--out_dir {params.outdir:q}/clusters --threads {threads} && "
-        "for c in {params.outdir:q}/clusters/cluster_*; do "
+        "--out_dir {params.outdir:q}/clusters --threads {threads}; "
+        "clusters=({params.outdir:q}/clusters/cluster_*); "
+        "(( ${{#clusters[@]}} > 0 )); "
+        "for c in \"${{clusters[@]}}\"; do "
         "trycycler reconcile --reads {input.reads:q} --cluster_dir \"$c\" "
-        "--min_identity {params.min_identity:q} --threads {threads} && "
+        "--min_identity {params.min_identity:q} --threads {threads}; "
         "trycycler msa --cluster_dir \"$c\" --threads {threads}; "
-        "done && "
+        "done; "
         "trycycler partition --reads {input.reads:q} "
-        "--cluster_dirs {params.outdir:q}/clusters/cluster_* --threads {threads} && "
-        "for c in {params.outdir:q}/clusters/cluster_*; do "
+        "--cluster_dirs \"${{clusters[@]}}\" --threads {threads}; "
+        "for c in \"${{clusters[@]}}\"; do "
         "trycycler consensus --cluster_dir \"$c\" --threads {threads}; "
-        "done && "
-        "cat {params.outdir:q}/clusters/cluster_*/7_final_consensus.fasta "
-        "> {output.contigs:q}"
+        "done; "
+        "consensuses=({params.outdir:q}/clusters/cluster_*/7_final_consensus.fasta); "
+        "(( ${{#consensuses[@]}} > 0 )); "
+        "cat \"${{consensuses[@]}}\" > {output.contigs:q}"
 
 
 def _trycycler_inputs(wc):

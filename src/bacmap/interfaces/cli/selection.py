@@ -308,10 +308,18 @@ def run_selection_show(args: Any) -> None:
                 },
             }
         )
+    explicit_sel = (
+        Path(str(args.selection)).expanduser().resolve()
+        if getattr(args, "selection", "")
+        else None
+    )
+    resolved_sel = resolve_selection_path(
+        explicit_sel, home=Path(args.home).expanduser()
+    )
     payload: dict[str, Any] = {
         "schema": "bacmap.tool_selection_show/1",
-        "selection_path": str(resolve_selection_path(home=Path(args.home)) or ""),
-        "legacy_selection": is_legacy_path(resolve_selection_path(home=Path(args.home))),
+        "selection_path": str(resolved_sel or ""),
+        "legacy_selection": is_legacy_path(resolved_sel),
         "species": rows,
         "diff": diff_against_defaults(selection, registry=registry).model_dump(
             by_alias=True, mode="json"
@@ -641,6 +649,8 @@ def _preview_or_write(
         return
 
     if not args.yes:
+        if args.json:
+            raise SystemExit("--json 模式写入需要 --yes 或 --dry-run")
         from rich.prompt import Confirm
 
         from bacmap.interfaces.cli.terminal import safe_console_print
@@ -694,6 +704,16 @@ def run_selection_select(args: Any) -> None:
         sample_species=_sample_species(Path(args.home).expanduser()),
     )
     if not report.ok:
-        _print_report(report)
+        if args.json:
+            _emit_json(
+                {
+                    "schema": "bacmap.tool_selection_validation/1",
+                    "ok": False,
+                    "errors": [issue.model_dump() for issue in report.errors],
+                    "warnings": [issue.model_dump() for issue in report.warnings],
+                }
+            )
+        else:
+            _print_report(report)
         raise SystemExit(1)
     _preview_or_write(args, selection, report)

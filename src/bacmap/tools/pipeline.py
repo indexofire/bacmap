@@ -138,10 +138,12 @@ def get_result(args: dict[str, Any], **kwargs: Any) -> str:
         species_type = "unknown"
 
     pt_line = "N/A"
-    if pathotype and pathotype != "N/A":
+    if isinstance(pathotype, str) and pathotype.strip() and pathotype.strip() != "N/A":
         # 新契约（gspec typing 归一）：pathotype 已是干净字符串（如 EHEC）；
         # 兼容旧 summary 的多行 TSV：取最后一行第一列。
-        pt_line = pathotype.strip().splitlines()[-1].split("\t")[0]
+        pt_lines = [ln for ln in pathotype.strip().splitlines() if ln.strip()]
+        if pt_lines:
+            pt_line = pt_lines[-1].split("\t")[0]
 
     compact = {
         "sample_id": sample_id,
@@ -264,7 +266,9 @@ def list_samples(args: dict[str, Any], **kwargs: Any) -> str:
     status_list = []
     with samples_tsv.open() as f:
         for r in csv.DictReader(f, delimiter="\t"):
-            sid = r["sample"]
+            sid = str(r.get("sample") or "").strip()
+            if not _validate_sample_id(sid):
+                continue
             summary = _RESULTS_DIR / sid / "report" / f"{sid}_summary.json"
             contigs = _RESULTS_DIR / sid / "assembly" / f"{sid}.fasta"
             if not contigs.exists():

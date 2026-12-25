@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -150,6 +151,22 @@ def head_tag(repo: Path) -> str | None:
 
 def head_commit(repo: Path) -> str:
     return _git_out(repo, "rev-parse", "--short", "HEAD")
+
+
+def _is_known_tag(repo: Path, ref: str) -> bool:
+    if not ref or ref.startswith("-") or any(ch.isspace() for ch in ref):
+        return False
+    return (
+        _git(
+            repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            f"refs/tags/{ref}",
+            check=False,
+        ).returncode
+        == 0
+    )
 
 
 def commit_of(repo: Path, ref: str) -> str:
@@ -491,30 +508,27 @@ def apply_migrations(home: Path) -> list[dict[str, Any]]:
 
 # ── 重启 ───────────────────────────────────────────────────────────────────
 def web_daemon_running(home: Path) -> bool:
-    pid_path = home / "web.pid"
-    if not pid_path.is_file():
-        return False
-    try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip() or 0)
-    except (OSError, ValueError):
-        return False
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    from bacmap.interfaces.cli.main import _web_daemon_running
+
+    return _web_daemon_running(home)
 
 
-def restart_daemon(home: Path) -> bool:
+def restart_daemon(
+    home: Path, *, repo: Path | None = None, quiet: bool = False
+) -> bool:
     """用新代码重新拉起守护进程（沿用 daemon 状态里的 host/port）。"""
+    env = dict(os.environ)
+    if repo is not None and (repo / "src").is_dir():
+        prev = env.get("PYTHONPATH", "")
+        src_dir = str((repo / "src").resolve())
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev}" if prev else src_dir
     result = subprocess.run(
         [sys.executable, "-m", "bacmap.interfaces.cli", "restart", "--home", str(home)],
         capture_output=True,
         text=True,
+        env=env,
     )
-    if result.returncode != 0:
+    if result.returncode != 0 and not quiet:
         detail = (result.stderr or result.stdout).strip().splitlines()
         safe_print(T("  restart failed: ", "  重启失败：") + (detail[-1] if detail else "?"))
     return result.returncode == 0
@@ -552,23 +566,31 @@ def plan_update(
     if not target:
         plan["action"] = "no_tags"
         return plan
-    target_commit = commit_of(repo, target)
+    if not _is_known_tag(repo, target):
+        plan["action"] = "unknown_tag"
+        return plan
+    target_ref = f"refs/tags/{target}"
+    target_commit = commit_of(repo, target_ref)
     if not target_commit:
         plan["action"] = "unknown_tag"
         return plan
     if target_commit == commit_of(repo, "HEAD"):
         return plan  # 已在目标发布上
 
-    target_ancestor = is_ancestor(repo, target, "HEAD")
+    target_ancestor = is_ancestor(repo, target_ref, "HEAD")
     if target_ancestor and not requested:
         # 本地已超过最新发布（开发分支）：不降级
         plan["action"] = "ahead"
-        plan["ahead"] = commits_between(repo, target, "HEAD") or 0
+        plan["ahead"] = commits_between(repo, target_ref, "HEAD") or 0
         return plan
 
     plan["action"] = "downgrade" if target_ancestor else "update"
-    plan["behind"] = commits_between(repo, "HEAD", target) or 0
-    plan["deps_changed"] = deps_changed(repo, "HEAD", target) or bool(drift)
+    plan["behind"] = (
+        (commits_between(repo, target_ref, "HEAD") or 0)
+        if target_ancestor
+        else (commits_between(repo, "HEAD", target_ref) or 0)
+    )
+    plan["deps_changed"] = deps_changed(repo, "HEAD", target_ref) or bool(drift)
     return plan
 
 
@@ -604,6 +626,13 @@ def _print_plan(plan: dict[str, Any]) -> None:
             T(
                 "publish : no v* tag found in this checkout",
                 "发布     : 本 checkout 没有任何 v* tag",
+            )
+        )
+    elif action == "unknown_tag":
+        safe_print(
+            T(
+                f"publish : unknown release tag {plan['target_tag']}",
+                f"发布     : 未找到发布 tag {plan['target_tag']}",
             )
         )
     elif action == "ahead":
@@ -775,7 +804,11 @@ def _update_deps(
                     f"正在同步 pixi 环境「{env}」（pixi install）…",
                 )
             )
-        result = subprocess.run(_pixi_install_cmd(pixi, repo, env))
+        result = subprocess.run(
+            _pixi_install_cmd(pixi, repo, env),
+            capture_output=quiet,
+            text=quiet,
+        )
         if result.returncode != 0:
             raise SystemExit(
                 T(
@@ -839,6 +872,15 @@ def _update_databases(
     repo: Path | None = None,
     quiet: bool = False,
 ) -> list[dict[str, Any]]:
+    error_rows = [row for row in rows if row.get("error")]
+    if error_rows:
+        detail = "; ".join(f"{r.get('db', '?')}: {r['error']}" for r in error_rows)
+        raise SystemExit(
+            T(
+                f"database schema inspection failed: {detail}",
+                f"数据库 schema 检查失败：{detail}",
+            )
+        )
     pending_total = sum(int(row["pending"]) for row in rows)
     if not code_updated and pending_total == 0:
         if not quiet:
@@ -850,11 +892,16 @@ def _update_databases(
                 T(f"would apply {pending_total} migration(s)", f"将执行 {pending_total} 条迁移")
             )
         return []
-    applied = (
-        _run_migrations_subprocess(home, repo)
-        if code_updated
-        else apply_migrations(home)
-    )
+    try:
+        applied = (
+            _run_migrations_subprocess(home, repo)
+            if code_updated
+            else apply_migrations(home)
+        )
+    except (RuntimeError, sqlite3.Error, OSError) as exc:
+        raise SystemExit(
+            T(f"database migration failed: {exc}", f"数据库迁移失败：{exc}")
+        ) from exc
     if not quiet:
         changed_rows = [r for r in applied if r.get("changed")]
         if not changed_rows:
@@ -869,7 +916,14 @@ def _update_databases(
     return applied
 
 
-def _maybe_restart(home: Path, args: argparse.Namespace, *, quiet: bool = False) -> bool:
+def _maybe_restart(
+    home: Path,
+    args: argparse.Namespace,
+    *,
+    repo: Path | None = None,
+    quiet: bool = False,
+) -> tuple[bool, bool]:
+    """按需重启 Web 守护进程；返回 ``(restarted, attempted)``。"""
     if args.no_restart:
         if not quiet:
             safe_print(
@@ -878,21 +932,21 @@ def _maybe_restart(home: Path, args: argparse.Namespace, *, quiet: bool = False)
                     "未重启 Web 守护进程（--no-restart）",
                 )
             )
-        return False
+        return False, False
     if not web_daemon_running(home):
         if not quiet:
             safe_print(
                 T("web daemon not running; nothing to restart", "Web 守护进程未运行，无需重启")
             )
-        return False
+        return False, False
     if args.dry_run:
         if not quiet:
             safe_print(T("would restart the web daemon", "将重启 Web 守护进程"))
-        return False
-    restarted = restart_daemon(home)
+        return False, False
+    restarted = restart_daemon(home, repo=repo, quiet=quiet)
     if restarted and not quiet:
         safe_print(T("web daemon restarted", "Web 守护进程已重启"))
-    return restarted
+    return restarted, True
 
 
 def _apply_release(
@@ -950,7 +1004,12 @@ def _apply_release(
             safe_print(T(f"would check out {plan['target_tag']}", f"将切换到 {plan['target_tag']}"))
         return False
     checkout = _git(
-        repo, "checkout", "-q", *(["-f"] if dirty else []), plan["target_tag"], check=False
+        repo,
+        "checkout",
+        "-q",
+        *(["-f"] if dirty else []),
+        f"refs/tags/{plan['target_tag']}",
+        check=False,
     )
     if checkout.returncode != 0:
         raise SystemExit(
@@ -983,6 +1042,13 @@ def run_update(args: argparse.Namespace) -> None:
                 "（或先用安装脚本安装，它会把路径写进 $BACMAP_HOME/install.json）",
             )
         )
+    if not (repo / ".git").exists():
+        raise SystemExit(
+            T(
+                f"not a bacmap git checkout: {repo}",
+                f"不是有效的 bacmap git 代码目录：{repo}",
+            )
+        )
 
     if args.list:
         fetch_tags(repo, quiet=as_json)
@@ -1008,6 +1074,8 @@ def run_update(args: argparse.Namespace) -> None:
         if not as_json:
             _print_plan(plan)
         _emit(plan, as_json)
+        if plan["action"] == "unknown_tag":
+            raise SystemExit(1)
         return
 
     if not as_json:
@@ -1022,7 +1090,9 @@ def run_update(args: argparse.Namespace) -> None:
         repo=repo,
         quiet=as_json,
     )
-    restarted = _maybe_restart(home, args, quiet=as_json)
+    restarted, restart_attempted = _maybe_restart(
+        home, args, repo=repo, quiet=as_json
+    )
     _emit(
         {
             **plan,
@@ -1036,6 +1106,8 @@ def run_update(args: argparse.Namespace) -> None:
         },
         as_json,
     )
+    if restart_attempted and not restarted:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

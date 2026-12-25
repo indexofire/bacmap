@@ -26,6 +26,7 @@ import type {
 } from '../types'
 
 const config = ref<ChatCapabilities | null>(null)
+const configError = ref('')
 const drawerOpen = ref(safeGetStorage('bacmap-chat-drawer') === '1')
 const sessions = ref<ChatSession[]>([])
 const sessionsLoading = ref(false)
@@ -174,11 +175,13 @@ export function effectivePageContext(
 
 async function init(cap?: ChatCapabilities) {
   const startedAt = performance.now()
+  configError.value = ''
   if (cap) config.value = cap
   if (!config.value) {
     try {
       config.value = await api.chatConfig()
-    } catch {
+    } catch (err) {
+      configError.value = err instanceof Error ? err.message : '加载 AI 助手配置失败'
       return
     }
   }
@@ -689,7 +692,10 @@ async function sendMessage(
   const localController = new AbortController()
   controller = localController
   let accepted = false
+  let aborted = false
   let runSessionId = ''
+  let userMsgId = ''
+  let draftId = ''
   let draft: ChatMessage | null = null
   try {
     const sessionId = await ensureSession()
@@ -698,16 +704,22 @@ async function sendMessage(
     runSessionId = sessionId
     const names = attachments.map((item) => item.filename).join('、')
     const display = content || `请分析附件：${names}`
-    messages.value.push(
-      localMessage('user', names ? `${display}\n\n附件：${names}` : display, runSessionId),
+    const userMsg = localMessage(
+      'user',
+      names ? `${display}\n\n附件：${names}` : display,
+      runSessionId,
     )
-    draft = localMessage('assistant', '', runSessionId)
-    draft.streaming = true
-    draft.thinkingActive = false
-    draft.backend_id = selectedBackendId.value
-    messages.value.push(draft)
-    accepted = true
-    const currentDraft = draft
+    userMsgId = userMsg.message_id
+    messages.value.push(userMsg)
+    const rawDraft = localMessage('assistant', '', runSessionId)
+    rawDraft.streaming = true
+    rawDraft.thinkingActive = false
+    rawDraft.backend_id = selectedBackendId.value
+    draftId = rawDraft.message_id
+    messages.value.push(rawDraft)
+    // Rebind through messages.value so all streaming mutations go through the
+    // reactive Vue 3 Proxy (mutating rawDraft directly bypasses reactivity).
+    draft = messages.value[messages.value.length - 1]
     await streamChatRun({
       sessionId: runSessionId,
       message: display,
@@ -715,21 +727,40 @@ async function sendMessage(
       pageContext: includePageContext.value ? pageContext : null,
       attachmentIds: attachments.map((item) => item.attachment_id),
       signal: localController.signal,
+      onOpen: () => {
+        accepted = true
+      },
       onEvent: (ev) => {
-        if (runSeq === mySeq) applyEvent(ev, currentDraft)
+        if (runSeq !== mySeq) return
+        const liveDraft =
+          messages.value.find((m) => m.message_id === draftId) ?? draft
+        if (liveDraft) {
+          draft = liveDraft
+          applyEvent(ev, liveDraft)
+        }
       },
     })
   } catch (exc) {
     if (exc instanceof DOMException && exc.name === 'AbortError') {
       // 用户主动停止：保留已收到的内容。
+      aborted = true
     } else if (runSeq === mySeq) {
       error.value = exc instanceof Error ? exc.message : String(exc)
     }
+    if (!accepted && runSeq === mySeq && (userMsgId || draftId)) {
+      messages.value = messages.value.filter(
+        (m) => m.message_id !== userMsgId && m.message_id !== draftId,
+      )
+      draft = null
+    }
   } finally {
-    if (draft) {
-      draft.streaming = false
-      draft.thinkingActive = false
-      finalizeOpenTools(draft)
+    const liveDraft = draftId
+      ? messages.value.find((m) => m.message_id === draftId) ?? draft
+      : draft
+    if (liveDraft) {
+      liveDraft.streaming = false
+      liveDraft.thinkingActive = false
+      finalizeOpenTools(liveDraft)
     }
     if (controller === localController) controller = null
     if (runSeq === mySeq) {
@@ -738,11 +769,11 @@ async function sendMessage(
       activeStep.value = null
     }
     void refreshSessions()
-    if (accepted && runSessionId && runSeq === mySeq) {
+    if (accepted && !aborted && runSessionId && runSeq === mySeq) {
       // 与服务端持久化对齐（真实 message_id / tool_calls / cards）。
       // 用 runSeq 防御竞态：若用户已发起下一轮对话或切换会话，绝不覆盖 messages.value。
       const expectedGen = sessionGeneration
-      const draftInterrupt = draft?.interrupt
+      const draftInterrupt = liveDraft?.interrupt
       try {
         const body = await api.getChatSession(runSessionId)
         if (runSeq === mySeq && activeSessionId.value === runSessionId && !streaming.value) {
@@ -905,6 +936,7 @@ async function rejectPlanCard(card: ChatPlanCard, reason: string) {
 export function useChat() {
   return {
     config,
+    configError,
     drawerOpen,
     sessions,
     sessionsLoading,

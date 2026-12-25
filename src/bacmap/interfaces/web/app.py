@@ -15,7 +15,7 @@ import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -131,11 +131,37 @@ def _ensure_current_report(engine: DbosTaskEngine, sample_id: str, path: Path) -
 
 
 
+def _safe_results_path(engine: DbosTaskEngine, candidate: Path) -> bool:
+    """Ensure candidate stays inside results/ with no symlink components."""
+    results_dir = (Path(engine.home) / "results").resolve()
+    probe = Path(engine.home) / "results"
+    if probe.is_symlink():
+        return False
+    try:
+        rel = candidate.relative_to(probe)
+    except ValueError:
+        return False
+    cur = probe
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved.is_relative_to(results_dir)
+
+
 def _ensure_prelim_report(engine: DbosTaskEngine, sample_id: str) -> Path | None:
     """从 prelim summary 按需生成初步报告 HTML（幂等缓存；无 prelim 返回 None）。"""
     base = Path(engine.home) / "results" / sample_id / "report"
     prelim_html = base / f"{sample_id}_report.prelim.html"
     prelim_summary = base / f"{sample_id}_summary.prelim.json"
+    if not _safe_results_path(engine, prelim_summary) or not _safe_results_path(
+        engine, prelim_html
+    ):
+        return None
     if not prelim_summary.is_file():
         return None
     if prelim_html.is_file():
@@ -196,9 +222,9 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
             )
         if not (cfg.enabled and cfg.mode == "cookie"):
             return RedirectResponse("/", status_code=303)
-        host = request.headers.get("host", "")
-        origin = request.headers.get("origin", "")
-        if origin and urlparse(origin).netloc != host:
+        from bacmap.interfaces.web.auth import is_same_origin
+
+        if not is_same_origin(request):
             raise HTTPException(403, "cross-origin login rejected")
         key = login_failure_key(request, "cookie-token")
         if not login_try_begin(key):
@@ -307,6 +333,8 @@ def _build_sample_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         if not can_access_owner(request, sample_owner(engine.home, sample_id) or None):
             raise HTTPException(404, "sample not found")
         final_path = report_path(engine, sample_id)
+        if not _safe_results_path(engine, final_path):
+            raise HTTPException(404, "该样本尚未生成 HTML 报告")
         # v1.10.24 流式首屏：最终报告缺失时——有最终 summary 先按需重渲染，
         # 否则 prelim summary 存在则生成/提供初步报告（注释完成前 web 即可
         # 查看分型与 AMR 结果）。选定产物后统一走下面的 sandbox CSP /
@@ -315,16 +343,19 @@ def _build_sample_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
         # 控制台“完整报告”页签在流式阶段空白（浏览器 framing 策略单测不可见）。
         path = final_path
         if not path.is_file() and not download:
-            if (path.parent / f"{sample_id}_summary.json").is_file():
+            summary_candidate = path.parent / f"{sample_id}_summary.json"
+            if _safe_results_path(engine, summary_candidate) and summary_candidate.is_file():
                 _ensure_current_report(engine, sample_id, path)
             if not path.is_file():
                 prelim_html = _ensure_prelim_report(engine, sample_id)
                 if prelim_html is not None:
                     path = prelim_html
-        if not path.is_file():
+        if not _safe_results_path(engine, path) or not path.is_file():
             raise HTTPException(404, "该样本尚未生成 HTML 报告")
         if path == final_path:
             _ensure_current_report(engine, sample_id, path)
+            if not _safe_results_path(engine, path):
+                raise HTTPException(404, "该样本尚未生成 HTML 报告")
         # v1.10.29：完整报告是独立页面（自带目录/返回控制台），不再 iframe 嵌入。
         # 直接访问即内联展示；?download=1 仍为附件。
         # 报告是自包含 HTML，用 sandbox CSP 隔离：禁脚本、禁外联、禁同源读取；
@@ -627,7 +658,7 @@ def create_app(
 
     from bacmap.interfaces.web.research import build_research_routes
 
-    build_research_routes(app, engine)
+    build_research_routes(app, engine, _TEMPLATES)
 
     from bacmap.interfaces.web.api import build_api_routes
 

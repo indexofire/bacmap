@@ -100,8 +100,8 @@ async function searchReferences() {
   referenceError.value = ''
   try {
     referenceOptions.value = await api.listResearchReferences(referenceQuery.value, 20)
-    if (!referenceId.value && referenceOptions.value.length) {
-      referenceId.value = referenceOptions.value[0].reference_id
+    if (!referenceOptions.value.some((r) => r.reference_id === referenceId.value)) {
+      referenceId.value = referenceOptions.value[0]?.reference_id ?? ''
     }
   } catch (err) {
     referenceError.value = err instanceof Error ? err.message : '检索文献失败'
@@ -159,7 +159,11 @@ async function addReference() {
       pmid: newReference.value.pmid.trim(),
       authors: newReference.value.authors.trim(),
       journal: newReference.value.journal.trim(),
-      year: newReference.value.year,
+      year:
+        typeof newReference.value.year === 'number' &&
+        Number.isFinite(newReference.value.year)
+          ? Math.trunc(newReference.value.year)
+          : null,
       url: newReference.value.url.trim(),
     })
     await api.linkResearchClaimReference(claimId, {

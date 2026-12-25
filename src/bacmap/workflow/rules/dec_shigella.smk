@@ -22,7 +22,7 @@ rule dec_pathotype:
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} --contigs {input.contigs:q} "
         "--out {output.result:q} --workdir {params.workdir:q} "
         "--db {params.db:q}"

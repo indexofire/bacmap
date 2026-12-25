@@ -13,8 +13,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gzip
+import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 _DNA_BASES = frozenset({"A", "C", "G", "T"})
@@ -42,10 +46,12 @@ def read_vcf(vcf_path: str, min_qual: float = 30.0) -> tuple[list[str], list[lis
             if line.startswith("#CHROM"):
                 samples = line.split("\t")[9:]
                 continue
-            if not line or not samples:
+            if not line or line.startswith("#") or not samples:
                 continue
 
             fields = line.split("\t")
+            if len(fields) < 9 + len(samples):
+                continue
             ref = fields[3]
             alt = fields[4]
             qual_str = fields[5]
@@ -54,10 +60,10 @@ def read_vcf(vcf_path: str, min_qual: float = 30.0) -> tuple[list[str], list[lis
                 continue
 
             try:
-                qual = float(qual_str) if qual_str != "." else 0
+                qual = float(qual_str) if qual_str != "." else 0.0
             except ValueError:
-                qual = 0
-            if qual < min_qual:
+                qual = 0.0
+            if not math.isfinite(qual) or qual < min_qual:
                 continue
 
             variants.append(fields)
@@ -69,25 +75,31 @@ def genotype_to_allele(gt: str, ref: str, alts: list[str]) -> str:
     """Convert a GT field to an allele code.
 
     Bacterial genomes are effectively haploid, so heterozygous calls
-    (0/1) are treated as ALT. Missing calls become N.
+    (0/1) are treated as ALT. Missing or partial-missing calls (./., 0/., ./1)
+    and out-of-range/malformed allele indices become N.
     """
-    if gt.startswith("."):
+    if not gt or "." in gt.replace("|", "/").split("/"):
         return "N"
 
     gt_clean = gt.replace("|", "/")
-    parts = [p for p in gt_clean.split("/") if p != "."]
+    parts = gt_clean.split("/")
     if not parts:
         return "N"
 
     if all(p == "0" for p in parts):
-        return ref
+        return ref.upper()
 
     nonzero = [p for p in parts if p != "0"]
     if nonzero:
-        idx = int(nonzero[0]) - 1
-        return alts[idx] if idx < len(alts) else alts[0]
+        try:
+            idx = int(nonzero[0]) - 1
+        except ValueError:
+            return "N"
+        if 0 <= idx < len(alts):
+            return alts[idx].upper()
+        return "N"
 
-    return ref
+    return ref.upper()
 
 
 def build_snp_matrix(
@@ -96,13 +108,17 @@ def build_snp_matrix(
     snp_sites: list[list[str]] = []
 
     for fields in variants:
-        ref = fields[3]
-        alt = fields[4]
+        if len(fields) < 9 + len(samples):
+            continue
+        ref = fields[3].upper()
+        alt = fields[4].upper()
         if not _is_single_base_snp(ref, alt):
             continue
         alts = alt.split(",")
         fmt_keys = fields[8].split(":")
-        gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else 0
+        if "GT" not in fmt_keys:
+            continue
+        gt_idx = fmt_keys.index("GT")
 
         sample_alleles: list[str] = []
         for i in range(len(samples)):
@@ -110,8 +126,7 @@ def build_snp_matrix(
             gt = sample_data[gt_idx] if gt_idx < len(sample_data) else "./."
             sample_alleles.append(genotype_to_allele(gt, ref, alts))
 
-        ref_upper = ref.upper()
-        if any(a.upper() != ref_upper and a.upper() != "N" for a in sample_alleles):
+        if any(a != ref and a != "N" for a in sample_alleles):
             snp_sites.append(sample_alleles)
 
     # Transpose: snp_sites[site][sample] -> matrix[sample][site]
@@ -123,10 +138,19 @@ def build_snp_matrix(
 def write_fasta(
     output_path: str, samples: list[str], matrix: list[list[str]]
 ) -> None:
-    with open(output_path, "w") as f:
-        for i, sample in enumerate(samples):
-            seq = "".join(matrix[i])
-            f.write(f">{sample}\n{seq}\n")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for i, sample in enumerate(samples):
+                seq = "".join(matrix[i])
+                f.write(f">{sample}\n{seq}\n")
+        os.replace(tmp_name, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def main() -> int:

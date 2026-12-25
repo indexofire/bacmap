@@ -60,16 +60,16 @@ if _PIPELINE_MANIFEST_ENV:
             config["taxonomy_validation"] = True
         if isinstance(PIPELINE_MANIFEST.get("custom_targets"), dict):
             PIPELINE_CUSTOM_TARGETS = dict(PIPELINE_MANIFEST["custom_targets"])
-        _cr_root = Path(
-            str(PIPELINE_MANIFEST.get("custom_rules_root") or "")
-        )
-        for _rel in PIPELINE_MANIFEST.get("custom_smk_files") or []:
-            _fname = Path(str(_rel)).name
-            if not SAFE_CUSTOM_SMK_RE.match(_fname):
-                continue
-            _cand = (_cr_root / _fname).resolve()
-            if _cr_root.is_dir() and _cand.parent == _cr_root.resolve() and _cand.is_file():
-                _PIPELINE_CUSTOM_SMK.append(str(_cand))
+        _cr_root_raw = str(PIPELINE_MANIFEST.get("custom_rules_root") or "").strip()
+        if _cr_root_raw:
+            _cr_root = Path(_cr_root_raw)
+            for _rel in PIPELINE_MANIFEST.get("custom_smk_files") or []:
+                _fname = Path(str(_rel)).name
+                if not SAFE_CUSTOM_SMK_RE.match(_fname):
+                    continue
+                _cand = (_cr_root / _fname).resolve()
+                if _cr_root.is_dir() and _cand.parent == _cr_root.resolve() and _cand.is_file():
+                    _PIPELINE_CUSTOM_SMK.append(str(_cand))
 
 # 配置类型/范围校验必须在任何规则使用配置值之前失败（config.local / --config /
 # 声明式流程清单覆盖同样是用户可编辑输入）。
@@ -91,6 +91,13 @@ SAMPLES_DF = pd.read_csv(
     _SAMPLES_FILE, sep="\t", dtype=str, keep_default_na=False
 ).set_index("sample")
 SAMPLES = SAMPLES_DF.index.tolist()
+if SAMPLES_DF.index.duplicated().any():
+    _dups = sorted(set(SAMPLES_DF.index[SAMPLES_DF.index.duplicated()].tolist()))
+    raise ValueError(f"samples.tsv contains duplicate sample IDs: {', '.join(_dups)}")
+from bacmap.tools._common import _validate_sample_id
+_UNSAFE_SAMPLES = [_s for _s in SAMPLES if not _validate_sample_id(str(_s))]
+if _UNSAFE_SAMPLES:
+    raise ValueError(f"samples.tsv contains unsafe sample IDs: {', '.join(_UNSAFE_SAMPLES)}")
 
 # 运行期物种路由以 samples.tsv 的声明物种为统一事实来源；UNK/未识别物种直接
 # fail-fast，而不是静默写出 NO_SCHEME 占位（要求登记时显式 --species）。

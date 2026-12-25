@@ -9,10 +9,12 @@ import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type { RunRow } from '../types'
 import { fmtTime, runDuration, shortId } from '../lib/format'
 
 const router = useRouter()
+const requestGuard = useLatestRequest()
 const runs = ref<RunRow[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
@@ -50,18 +52,23 @@ function goRow(event: Event, path: string) {
 }
 
 async function load(initial = false) {
+  const token = requestGuard.next()
   if (initial) loading.value = true
   else refreshing.value = true
   error.value = ''
   try {
     const page = await api.runsPage(offset.value, limit.value, sort.value, order.value)
+    if (!requestGuard.isCurrent(token)) return
     runs.value = page.items
     total.value = page.total
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载运行记录失败'
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (requestGuard.isCurrent(token)) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -214,7 +221,7 @@ onMounted(() => void load(true))
         :offset="offset"
         :limit="limit"
         :total="total"
-        :disabled="loading"
+        :disabled="loading || refreshing"
         @update:offset="changePage"
         @update:limit="changeLimit"
       />

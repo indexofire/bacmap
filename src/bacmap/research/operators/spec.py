@@ -66,6 +66,8 @@ class SandboxRequest:
     tag: str = ""
     network: bool = False
     timeout_s: int = 3600
+    cpu: float | None = None
+    mem_gb: float | None = None
     env: dict[str, str] = field(default_factory=dict)
 
 

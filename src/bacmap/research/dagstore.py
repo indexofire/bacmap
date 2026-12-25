@@ -95,7 +95,8 @@ class DagStore:
                 " (task_id, dag_hash, state, data_class, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?)"
                 " ON CONFLICT(task_id) DO UPDATE SET dag_hash=excluded.dag_hash,"
-                " data_class=excluded.data_class, updated_at=excluded.updated_at",
+                " state=excluded.state, data_class=excluded.data_class,"
+                " updated_at=excluded.updated_at",
                 (task_id, dag_hash, "running", data_class, now, now),
             )
 
@@ -259,7 +260,34 @@ class DagStore:
                 " ON CONFLICT(artifact_id) DO UPDATE SET"
                 " data_class = CASE"
                 "   WHEN excluded.data_class > dag_artifacts.data_class"
-                "   THEN excluded.data_class ELSE dag_artifacts.data_class END",
+                "   THEN excluded.data_class ELSE dag_artifacts.data_class END,"
+                " producer_task = CASE"
+                "   WHEN dag_artifacts.producer_task = ''"
+                "     OR EXISTS ("
+                "       SELECT 1 FROM dag_nodes n"
+                "       WHERE n.task_id = dag_artifacts.producer_task"
+                "         AND n.node_id = dag_artifacts.producer_node"
+                "         AND n.state IN ('failed', 'cancelled')"
+                "     )"
+                "   THEN excluded.producer_task ELSE dag_artifacts.producer_task END,"
+                " producer_node = CASE"
+                "   WHEN dag_artifacts.producer_task = ''"
+                "     OR EXISTS ("
+                "       SELECT 1 FROM dag_nodes n"
+                "       WHERE n.task_id = dag_artifacts.producer_task"
+                "         AND n.node_id = dag_artifacts.producer_node"
+                "         AND n.state IN ('failed', 'cancelled')"
+                "     )"
+                "   THEN excluded.producer_node ELSE dag_artifacts.producer_node END,"
+                " created_at = CASE"
+                "   WHEN dag_artifacts.producer_task = ''"
+                "     OR EXISTS ("
+                "       SELECT 1 FROM dag_nodes n"
+                "       WHERE n.task_id = dag_artifacts.producer_task"
+                "         AND n.node_id = dag_artifacts.producer_node"
+                "         AND n.state IN ('failed', 'cancelled')"
+                "     )"
+                "   THEN excluded.created_at ELSE dag_artifacts.created_at END",
                 (
                     artifact_id,
                     type_,
@@ -361,55 +389,74 @@ class DagStore:
 
     def gc(self, *, keep_days: int = 0, dry_run: bool = True) -> dict[str, Any]:
         """删除无引用的产物（节点输出 + Text.claims 证据之外）。"""
-        referenced: set[str] = set()
-        for row in self._conn.execute("SELECT outputs_json FROM dag_nodes"):
-            referenced |= {str(v) for v in json.loads(row["outputs_json"]).values()}
-        for row in self._conn.execute("SELECT outputs_json FROM dag_cache"):
-            referenced |= {
-                str(v) for v in json.loads(row["outputs_json"] or "{}").values()
-            }
-        for row in self._conn.execute(
-            "SELECT a.artifact_id FROM dag_artifacts a "
-            "JOIN dag_nodes n "
-            "  ON n.task_id = a.producer_task AND n.node_id = a.producer_node "
-            "WHERE n.state = 'running'"
-        ):
-            referenced.add(str(row["artifact_id"]))
-        for row in self._conn.execute(
-            "SELECT artifact_id FROM dag_artifacts WHERE type = 'Text'"
-        ):
-            try:
-                payload = self.load_artifact(str(row["artifact_id"]))
-            except (KeyError, OSError, ValueError):
-                continue
-            for claim in (payload.get("value") or {}).get("claims", []):
-                referenced |= {str(item) for item in claim.get("evidence", [])}
+        def _collect_targets() -> list[dict[str, Any]]:
+            referenced: set[str] = set()
+            for row in self._conn.execute("SELECT outputs_json FROM dag_nodes"):
+                referenced |= {str(v) for v in json.loads(row["outputs_json"]).values()}
+            for row in self._conn.execute("SELECT outputs_json FROM dag_cache"):
+                referenced |= {
+                    str(v) for v in json.loads(row["outputs_json"] or "{}").values()
+                }
+            for row in self._conn.execute(
+                "SELECT a.artifact_id FROM dag_artifacts a "
+                "JOIN dag_nodes n "
+                "  ON n.task_id = a.producer_task AND n.node_id = a.producer_node "
+                "WHERE n.state = 'running'"
+            ):
+                referenced.add(str(row["artifact_id"]))
+            for row in self._conn.execute(
+                "SELECT artifact_id FROM dag_artifacts WHERE type = 'Text'"
+            ):
+                try:
+                    payload = self.load_artifact(str(row["artifact_id"]))
+                except (KeyError, OSError, ValueError):
+                    continue
+                for claim in (payload.get("value") or {}).get("claims", []):
+                    referenced |= {str(item) for item in claim.get("evidence", [])}
 
-        cutoff = datetime.now(UTC) - timedelta(days=max(0, keep_days))
-        rows = self._conn.execute("SELECT * FROM dag_artifacts").fetchall()
-        targets = [
-            dict(row)
-            for row in rows
-            if str(row["artifact_id"]) not in referenced
-            and str(row["created_at"]) < cutoff.isoformat()
-        ]
-        total_bytes = sum(int(row["size_bytes"]) for row in targets)
-        if not dry_run:
+            cutoff = datetime.now(UTC) - timedelta(days=max(0, keep_days))
+            rows = self._conn.execute("SELECT * FROM dag_artifacts").fetchall()
+            return [
+                dict(row)
+                for row in rows
+                if str(row["artifact_id"]) not in referenced
+                and str(row["created_at"]) < cutoff.isoformat()
+            ]
+
+        if dry_run:
+            targets = _collect_targets()
+            return {
+                "dry_run": True,
+                "artifacts": len(targets),
+                "bytes": sum(int(row["size_bytes"]) for row in targets),
+                "ids": [row["artifact_id"] for row in targets],
+            }
+
+        unlink_paths: list[Path] = []
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            targets = _collect_targets()
             for row in targets:
                 self._conn.execute(
-                    "DELETE FROM dag_artifacts WHERE artifact_id = ?", (row["artifact_id"],)
+                    "DELETE FROM dag_artifacts WHERE artifact_id = ?",
+                    (row["artifact_id"],),
                 )
                 try:
-                    path = self._verified_artifact_path(str(row["path"]))
+                    unlink_paths.append(self._verified_artifact_path(str(row["path"])))
                 except ArtifactCorruptionError:
                     continue
-                with contextlib.suppress(OSError):
-                    path.unlink(missing_ok=True)
-            self._conn.commit()
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        for path in unlink_paths:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
         return {
-            "dry_run": dry_run,
+            "dry_run": False,
             "artifacts": len(targets),
-            "bytes": total_bytes,
+            "bytes": sum(int(row["size_bytes"]) for row in targets),
             "ids": [row["artifact_id"] for row in targets],
         }
 

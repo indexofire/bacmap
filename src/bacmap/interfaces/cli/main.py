@@ -130,15 +130,6 @@ def _pid_alive(pid: int) -> bool:
 _WEB_DAEMON_STATE = "web.daemon.json"
 
 
-def _read_pidfile(pid_path: Path) -> int | None:
-    """读 PID 文件；缺失、非整数或非正 PID 返回 None。"""
-    try:
-        pid = int(pid_path.read_text().strip())
-    except (OSError, ValueError):
-        return None
-    return pid if pid > 0 else None
-
-
 def _web_daemon_home(args: argparse.Namespace) -> Path:
     return Path(args.home or BACMAP_HOME)
 
@@ -327,15 +318,103 @@ def _terminate_pid(pid: int, timeout: float) -> bool:
     return not _pid_alive(pid)
 
 
+def _proc_starttime(pid: int) -> str | None:
+    """读取 Linux /proc/<pid>/stat 第 22 字段（进程启动时钟节拍），防 PID 复用误杀。"""
+    if pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    tail = stat.rsplit(")", 1)[-1].split()
+    # tail[0] is field 3 (state); field 22 (starttime) is index 19.
+    if len(tail) > 19 and tail[19].isdigit():
+        return tail[19]
+    return None
+
+
+def _read_pidfile_entry(pid_path: Path) -> tuple[int, str | None] | None:
+    """解析 web.pid：首行为正整数 PID，可选第二行为 /proc/<pid>/stat starttime。"""
+    try:
+        lines = [
+            ln.strip()
+            for ln in pid_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        if not lines:
+            return None
+        pid = int(lines[0])
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    starttime = lines[1] if len(lines) >= 2 and lines[1].isdigit() else None
+    return pid, starttime
+
+
+def _read_pidfile(pid_path: Path) -> int | None:
+    entry = _read_pidfile_entry(pid_path)
+    return entry[0] if entry is not None else None
+
+
+def _pidfile_matches_daemon(pid_path: Path, home: Path) -> int | None:
+    """校验 web.pid 对应的存活进程确实属于当前 home 的 Web 守护进程。
+
+    防 PID 复用误杀其它进程或跨 home 误停其它实例：
+    - 若 pidfile 记录了进程 starttime，与 /proc/<pid>/stat 比对不一致则视为陈旧；
+    - 若 /proc/<pid>/cmdline 可读：bacmap 进程必须匹配 web daemon 子命令且 home 相同；
+      非 python/bacmap 的无关系统进程一律视为陈旧 PID。
+    """
+    if not pid_path.exists():
+        return None
+    entry = _read_pidfile_entry(pid_path)
+    if entry is None:
+        return None
+    pid, expected_starttime = entry
+    if not _pid_alive(pid):
+        return None
+    if expected_starttime is not None:
+        actual_starttime = _proc_starttime(pid)
+        if actual_starttime is not None and actual_starttime != expected_starttime:
+            return None
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        raw = (proc_dir / "cmdline").read_bytes()
+    except OSError:
+        return pid
+    parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+    if not parts:
+        return pid
+    cli_args = _extract_bacmap_cli_args(parts)
+    if cli_args is not None:
+        if not _is_web_daemon_cli_args(cli_args):
+            return None
+        daemon_home = _daemon_home(proc_dir, cli_args)
+        if daemon_home is None or daemon_home != Path(home).expanduser().resolve():
+            return None
+        return pid
+    prog0 = Path(parts[0]).name.lower()
+    if not prog0.startswith(("python", "pypy")) and prog0 != "bacmap":
+        return None
+    return pid
+
+
+def _web_daemon_running(home: Path) -> bool:
+    """该 home 的 Web 守护进程是否存活（校验 pidfile + /proc 兜底）。"""
+    if _pidfile_matches_daemon(home / "web.pid", home) is not None:
+        return True
+    return bool(_web_daemon_pids(home))
+
+
 def _stop_web_daemon(home: Path, *, timeout: float = 10.0) -> int:
     """停止后台 Web 守护进程（pidfile 优先，丢失时按 /proc 兜底发现）。
 
     幂等：未运行/陈旧 PID 文件都返回 0（先清理残留再报告）。返回进程退出码。
     """
     pid_path = home / "web.pid"
-    pid = _read_pidfile(pid_path) if pid_path.exists() else None
+    pid = _pidfile_matches_daemon(pid_path, home) if pid_path.exists() else None
     targets: list[int] = []
-    if pid is not None and _pid_alive(pid):
+    if pid is not None:
         targets = [pid]
     elif pid_path.exists():
         with contextlib.suppress(OSError):
@@ -479,7 +558,9 @@ def _daemonize(log_path: Path, pid_path: Path) -> int:
     if log_fd > 2:
         os.close(log_fd)
     my_pid = os.getpid()
-    pid_path.write_text(f"{my_pid}\n")
+    starttime = _proc_starttime(my_pid)
+    pid_content = f"{my_pid}\n{starttime}\n" if starttime else f"{my_pid}\n"
+    pid_path.write_text(pid_content, encoding="utf-8")
 
     def _remove_pidfile() -> None:
         with contextlib.suppress(OSError):
@@ -530,8 +611,8 @@ def _run_web(args: argparse.Namespace) -> None:
     if is_daemon:
         pid_path = home / "web.pid"
         log_path = home / "web.log"
-        old_pid = _read_pidfile(pid_path) if pid_path.exists() else None
-        if old_pid and _pid_alive(old_pid):
+        old_pid = _pidfile_matches_daemon(pid_path, home) if pid_path.exists() else None
+        if old_pid is not None:
             raise SystemExit(
                 f"bacmap web already running (pid {old_pid}); pidfile: {pid_path}"
             )

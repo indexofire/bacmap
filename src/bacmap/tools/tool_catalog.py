@@ -234,14 +234,14 @@ def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
     params = ToolSelectionOptionsInput.model_validate(args)
     try:
         selection_path = _restrict_selection_path(params.selection_path)
+        payload = options_payload(
+            tool=params.tool,
+            species=params.species,
+            selection_path=selection_path,
+            include_remote_schemes=params.include_remote_schemes,
+        )
     except SelectionError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    payload = options_payload(
-        tool=params.tool,
-        species=params.species,
-        selection_path=selection_path,
-        include_remote_schemes=params.include_remote_schemes,
-    )
     if isinstance(payload, dict):
         payload["selection_path"] = _portable_selection_path(
             str(payload.get("selection_path", ""))

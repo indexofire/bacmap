@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -72,8 +74,10 @@ class DatabaseInstallService:
         gspec: str | None = None,
         gside: str | None = None,
         gmlst: str | None = None,
+        timeout_seconds: float = 3600.0,
     ) -> None:
         self.home = Path(home)
+        self._timeout_seconds = max(0.05, float(timeout_seconds))
         self._binaries: dict[str, str] = {
             "gspec": gspec or shutil.which("gspec") or "",
             "gside": gside or shutil.which("gside") or "",
@@ -136,6 +140,34 @@ class DatabaseInstallService:
             raise
         return snapshot
 
+    def _stream_output(self, job: InstallJob, proc: subprocess.Popen[str]) -> str:
+        last_message = ""
+        if proc.stdout is None:
+            return last_message
+        for line in proc.stdout:
+            text = line.rstrip()
+            if not text:
+                continue
+            clipped = text[-1000:]
+            last_message = clipped[-500:]
+            with self._lock:
+                job.output.append(clipped)
+                if len(job.output) > _MAX_OUTPUT_LINES * 3:
+                    del job.output[:-_MAX_OUTPUT_LINES * 2]
+                job.message = last_message
+        return last_message
+
+    @staticmethod
+    def _cleanup_proc(proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+
     def _run(self, job: InstallJob) -> None:
         try:
             binary = self._binaries.get(job.tool, "")
@@ -166,29 +198,42 @@ class DatabaseInstallService:
             try:
                 proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
                     errors="replace",
                     bufsize=1,
+                    start_new_session=True,
                     env=dict(os.environ),
                 )
             except OSError as exc:
                 self._finish(job, "failed", f"cannot start {job.tool}: {exc}")
                 return
             last_message = ""
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    text = line.rstrip()
-                    if not text:
-                        continue
-                    last_message = text[-500:]
-                    with self._lock:
-                        job.output.append(text)
-                        if len(job.output) > _MAX_OUTPUT_LINES * 3:
-                            del job.output[:-_MAX_OUTPUT_LINES * 2]
-                        job.message = last_message
-            code = proc.wait()
+            timed_out = threading.Event()
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+            timer = threading.Timer(self._timeout_seconds, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            try:
+                last_message = self._stream_output(job, proc)
+                code = proc.wait(timeout=max(1.0, self._timeout_seconds))
+            except subprocess.TimeoutExpired:
+                timed_out.set()
+                self._finish(job, "failed", f"{job.tool} {job.action} timed out", 124)
+                return
+            finally:
+                timer.cancel()
+                self._cleanup_proc(proc)
+            if timed_out.is_set():
+                self._finish(job, "failed", f"{job.tool} {job.action} timed out", 124)
+                return
             verb = "updated" if job.action == "update" else "installed"
             if code == 0:
                 self._finish(job, "succeeded", f"{verb} {job.tool}:{job.name}")

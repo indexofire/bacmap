@@ -8,6 +8,7 @@ import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
 import { sortRows } from '../lib/sortRows'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type { UserRow } from '../types'
 
 type SortKey = 'username' | 'role' | 'disabled' | 'created_at' | 'updated_at'
@@ -41,6 +42,8 @@ const selected = ref<UserRow | null>(null)
 const tokens = ref<Array<Record<string, unknown>>>([])
 const tokenName = ref('')
 const newToken = ref('')
+const tokenBusy = ref(false)
+const tokensGuard = useLatestRequest()
 const resetTarget = ref<UserRow | null>(null)
 const newPassword = ref('')
 const resetBusy = ref(false)
@@ -83,12 +86,13 @@ async function createUser() {
   }
 }
 
-async function changeRole(user: UserRow, value: string) {
+async function changeRole(user: UserRow, value: string, selectEl?: HTMLSelectElement | null) {
   try {
     await api.setUserRole(user.user_id, value as UserRow['role'])
     message.value = `${user.username} 的角色已更新`
     await load()
   } catch (err) {
+    if (selectEl) selectEl.value = user.role
     error.value = err instanceof Error ? err.message : '修改失败'
   }
 }
@@ -131,34 +135,57 @@ async function confirmResetPassword() {
 }
 
 async function openTokens(user: UserRow) {
+  const token = tokensGuard.next()
   selected.value = user
+  tokens.value = []
   newToken.value = ''
   tokenName.value = ''
   try {
-    tokens.value = await api.listUserTokens(user.user_id)
+    const items = await api.listUserTokens(user.user_id)
+    if (!tokensGuard.isCurrent(token) || selected.value?.user_id !== user.user_id) return
+    tokens.value = items
   } catch (err) {
+    if (!tokensGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载令牌失败'
   }
 }
 
 async function createToken() {
-  if (!selected.value) return
+  const target = selected.value
+  if (!target || tokenBusy.value) return
+  const token = tokensGuard.next()
+  tokenBusy.value = true
   try {
-    const result = await api.createUserToken(selected.value.user_id, tokenName.value)
+    const result = await api.createUserToken(target.user_id, tokenName.value)
+    const items = await api.listUserTokens(target.user_id)
+    if (!tokensGuard.isCurrent(token) || selected.value?.user_id !== target.user_id) return
     newToken.value = result.token
-    tokens.value = await api.listUserTokens(selected.value.user_id)
+    tokens.value = items
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '创建令牌失败'
+    if (tokensGuard.isCurrent(token)) {
+      error.value = err instanceof Error ? err.message : '创建令牌失败'
+    }
+  } finally {
+    tokenBusy.value = false
   }
 }
 
 async function revokeToken(tokenId: string) {
-  if (!selected.value) return
+  const target = selected.value
+  if (!target || tokenBusy.value) return
+  const token = tokensGuard.next()
+  tokenBusy.value = true
   try {
-    await api.revokeUserToken(selected.value.user_id, tokenId)
-    tokens.value = await api.listUserTokens(selected.value.user_id)
+    await api.revokeUserToken(target.user_id, tokenId)
+    const items = await api.listUserTokens(target.user_id)
+    if (!tokensGuard.isCurrent(token) || selected.value?.user_id !== target.user_id) return
+    tokens.value = items
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '吊销失败'
+    if (tokensGuard.isCurrent(token)) {
+      error.value = err instanceof Error ? err.message : '吊销失败'
+    }
+  } finally {
+    tokenBusy.value = false
   }
 }
 
@@ -267,7 +294,7 @@ onMounted(() => void load())
                   class="input"
                   :value="row.role"
                   :disabled="row.username === 'system'"
-                  @change="changeRole(row, ($event.target as HTMLSelectElement).value)"
+                  @change="changeRole(row, ($event.target as HTMLSelectElement).value, $event.target as HTMLSelectElement)"
                 >
                   <option value="user">user</option>
                   <option value="analyst">analyst</option>
@@ -312,7 +339,7 @@ onMounted(() => void load())
       </div>
       <form class="inline-actions" @submit.prevent="createToken">
         <input v-model="tokenName" class="input" placeholder="令牌用途，如 cli-laptop" />
-        <button class="btn btn--primary" type="submit"><Icon name="plus" />创建令牌</button>
+        <button class="btn btn--primary" type="submit" :disabled="tokenBusy"><Icon name="plus" />创建令牌</button>
       </form>
       <ul v-if="tokens.length" style="margin-top: 12px">
         <li v-for="token in tokens" :key="String(token.id)">

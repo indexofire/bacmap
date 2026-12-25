@@ -25,7 +25,7 @@ rule taxonomy_validate:
     threads: _taxonomy_thread_cap()
     resources: mem_mb=max(_mem_mb("checkm2_mb"), _mem_mb("gtdbtk_mb"))
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} "
         "--contigs {input.contigs:q} --out {output.result:q} "
         "--threads {threads} --timeout {params.timeout}"

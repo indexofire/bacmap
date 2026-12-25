@@ -65,12 +65,29 @@ for _grp, _samps in _GROUP_SAMPLES.items():
 
 
 # ──────────────────────────────────────────────────────────────
+# Per-species reference BWA index (serializes indexing across samples)
+# ──────────────────────────────────────────────────────────────
+rule bwa_index:
+    output:
+        bwt = "{ref_prefix}.bwt"
+    params:
+        ref = "{ref_prefix}",
+        pixi = _PIXI
+    resources: mem_mb=_mem_mb("default_mb")
+    shell:
+        'export PATH={params.pixi:q}:"$PATH" && '
+        "test -f {params.ref:q} && "
+        "bwa index {params.ref:q}"
+
+
+# ──────────────────────────────────────────────────────────────
 # Per-sample BAM: map QC'd reads to species-specific reference
 # ──────────────────────────────────────────────────────────────
 rule snp_calling:
     input:
         r1 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R1.fastq.gz",
-        r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz"
+        r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz",
+        bwt = lambda wc: _SPECIES_GROUPS[_SAMPLE_GROUP[wc.sample]]["ref"] + ".bwt"
     output:
         bam = str(WORKDIR) + "/{sample}/snp/snps.bam"
     params:
@@ -82,7 +99,7 @@ rule snp_calling:
     shell:
         "mkdir -p {params.outdir:q} && "
         "set -o pipefail && "
-        "export PATH={params.pixi:q}:$PATH && "
+        'export PATH={params.pixi:q}:"$PATH" && '
         "bwa mem -t {threads} -Y -M {params.ref:q} {input.r1:q} {input.r2:q} | "
         "samtools sort -@ 2 -o {output.bam:q} && "
         "samtools index {output.bam:q}"
@@ -128,12 +145,12 @@ rule snp_matrix:
         python = sys.executable
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.fasta:q}) && "
+        'mkdir -p "$(dirname {output.fasta:q})" && '
         "{params.python:q} {params.script:q} {input.vcfgz:q} {output.fasta:q}"
 
 
 # ──────────────────────────────────────────────────────────────
-# Per-group phylogenetic tree (IQ-TREE GTR+UFBoot)
+# Per-group phylogenetic tree (IQ-TREE GTR+UFBoot; 2-taxa fallback)
 # ──────────────────────────────────────────────────────────────
 rule phylo_tree:
     input:
@@ -146,16 +163,47 @@ rule phylo_tree:
         pixi = _PIXI,
         prefix = "core_{group}",
         seed = int(config.get("iqtree_seed", 42)),
+        python = sys.executable,
         boot_flags = lambda wc: "-bb 1000 -alrt 1000" if len(_GROUP_SAMPLES.get(wc.group, [])) >= 4 else ""
     threads: _thread_cap(config["threads"])
     resources: mem_mb=_mem_mb("iqtree_mb")
     shell:
-        "export PATH={params.pixi:q}:$PATH && "
+        'export PATH={params.pixi:q}:"$PATH" && '
         "cd {params.group_outdir:q} && "
+        'ALN_META=$({params.python:q} -c "'
+        "import pathlib, sys; "
+        "seqs = []; "
+        "[seqs.append([l[1:].strip().split()[0], []]) if l.startswith('>') else (seqs[-1][1].append(l.strip()) if seqs else None) for l in pathlib.Path(sys.argv[1]).read_text().splitlines()]; "
+        "n_taxa = len(seqs); "
+        "aln_len = max((len(''.join(s[1])) for s in seqs), default=0); "
+        "print(n_taxa, aln_len)\" {input.fasta:q}) && "
+        'N_TAXA=$(printf "%s" "$ALN_META" | awk \'{{print $1}}\') && '
+        'ALN_LEN=$(printf "%s" "$ALN_META" | awk \'{{print $2}}\') && '
+        'if [ "$ALN_LEN" -eq 0 ] && [ "$N_TAXA" -ge 2 ]; then '
+        "{params.python:q} -c \""
+        "import pathlib, sys; "
+        "taxa = [l[1:].strip().split()[0] for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if l.startswith('>')]; "
+        "pathlib.Path(sys.argv[2]).write_text('(' + ','.join('%s:0.000000' % t for t in taxa) + ');\\n', encoding='utf-8'); "
+        "pathlib.Path(sys.argv[3]).write_text('0-SNP identical alignment star tree (%d taxa, 0 variant sites)\\n' % len(taxa), encoding='utf-8')\" "
+        "{input.fasta:q} {output.tree:q} {output.report:q}; "
+        'elif [ "$N_TAXA" -eq 2 ]; then '
+        "{params.python:q} -c \""
+        "import pathlib, sys; "
+        "seqs = []; "
+        "[seqs.append([l[1:].strip().split()[0], []]) if l.startswith('>') else (seqs[-1][1].append(l.strip()) if seqs else None) for l in pathlib.Path(sys.argv[1]).read_text().splitlines()]; "
+        "s1, s2 = (seqs[0][0], ''.join(seqs[0][1]).upper()), (seqs[1][0], ''.join(seqs[1][1]).upper()); "
+        "skip = ('N', '-', '.'); "
+        "pairs = [(a, b) for a, b in zip(s1[1], s2[1]) if a not in skip and b not in skip]; "
+        "d = (sum(a != b for a, b in pairs) / len(pairs)) if pairs else 0.0; "
+        "pathlib.Path(sys.argv[2]).write_text('(%s:%.6f,%s:%.6f);\\n' % (s1[0], d / 2.0, s2[0], d / 2.0), encoding='utf-8'); "
+        "pathlib.Path(sys.argv[3]).write_text('Two-taxa pairwise tree (IQ-TREE requires >=3 taxa); p-distance=%.6f (compared=%d)\\n' % (d, len(pairs)), encoding='utf-8')\" "
+        "{input.fasta:q} {output.tree:q} {output.report:q}; "
+        "else "
         "iqtree -s core_snps.fasta -m GTR -seed {params.seed:q} {params.boot_flags} "
-        "-nt {threads} -pre {params.prefix:q} && "
+        "-nt {threads} -pre {params.prefix:q} -redo && "
         "cp {params.prefix:q}.treefile {output.tree:q} && "
-        "cp {params.prefix:q}.iqtree {output.report:q}"
+        "cp {params.prefix:q}.iqtree {output.report:q}; "
+        "fi"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -167,7 +215,7 @@ rule snp_summary:
         fasta = str(WORKDIR) + "/snp/{group}/core_snps.fasta",
         recombination = lambda wc: (
             str(WORKDIR) + f"/snp/{wc.group}/recombination.json"
-            if wc.group in _SNP_RECOMB_GROUPS
+            if wc.group in _SNP_RECOMB_GROUPS and _module_active("recombination")
             else []
         ),
     output:

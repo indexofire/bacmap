@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.workflow.trace_exchange import (
     compare_trace_bundle,
@@ -58,7 +57,7 @@ def run_export(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
 
     if args.json:
-        safe_print(json.dumps(res, ensure_ascii=False, indent=2))
+        safe_print_json(res, indent=2)
         return
     manifest = res["manifest"]
     cg = manifest["modalities"]["cgmlst"]
@@ -90,7 +89,7 @@ def run_export(args: argparse.Namespace) -> None:
 def run_list(args: argparse.Namespace) -> None:
     items = list_exported_bundles(Path(args.home), limit=args.limit)
     if args.json:
-        safe_print(json.dumps({"items": items, "total": len(items)}, ensure_ascii=False, indent=2))
+        safe_print_json({"items": items, "total": len(items)}, indent=2)
         return
     if not items:
         safe_print(
@@ -132,7 +131,7 @@ def run_show(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
 
     if args.json:
-        safe_print(json.dumps(info, ensure_ascii=False, indent=2))
+        safe_print_json(info, indent=2)
         return
     manifest = info["manifest"]
     safe_print(f"bundle_id : {manifest['bundle_id']}  (verified={info['verified']})")
@@ -174,7 +173,7 @@ def run_compare(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
 
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     q = result["query"]
     s = result["summary"]

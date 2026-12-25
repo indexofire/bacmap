@@ -7,11 +7,13 @@ import Pager from '../components/Pager.vue'
 import SortableTh from '../components/SortableTh.vue'
 import { api } from '../api'
 import { useTableSort } from '../composables/useTableSort'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type { GomObject } from '../types'
 import { fmtTime } from '../lib/format'
 import { objectTypeMeta, payloadKeyMeta } from '../lib/gomPayload'
 
 const router = useRouter()
+const requestGuard = useLatestRequest()
 type SortKey =
   | 'object_id'
   | 'object_type'
@@ -58,6 +60,7 @@ function goRow(event: Event, path: string) {
 }
 
 async function load() {
+  const token = requestGuard.next()
   loading.value = true
   error.value = ''
   try {
@@ -68,6 +71,7 @@ async function load() {
       sort.value,
       order.value,
     )
+    if (!requestGuard.isCurrent(token)) return
     objects.value = page.items
     total.value = page.total
     if (!type.value.trim()) {
@@ -76,9 +80,10 @@ async function load() {
       ).sort()
     }
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载 GOM 对象失败'
   } finally {
-    loading.value = false
+    if (requestGuard.isCurrent(token)) loading.value = false
   }
 }
 

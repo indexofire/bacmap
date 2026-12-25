@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from bacmap.core.analysis.database_panels import (
     PANEL_GROUPS,
 )
-from bacmap.core.pathogen_registry import PathogenRegistry, load_registry, resolve_species
+from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
 from bacmap.core.species_codes import UNK
 from bacmap.core.tool_selection import (
     GmlstMode,
@@ -352,7 +352,7 @@ def validate_selection(
         if sample_spec.gmlst is not None:
             sample_code = None
             if sample_species and sample_species.get(sample):
-                sample_code = resolve_species(sample_species[sample])
+                sample_code = reg.resolve(sample_species[sample])
             _check_gmlst_plan(
                 selection.effective_gmlst(
                     sample_code, sample=sample, registry=reg
@@ -691,12 +691,15 @@ def scheme_matches_species(entry: GmlstScheme, labels: list[str]) -> bool:
     if _NEGATED_SPECIES.search(f"{entry.organism} {entry.display_name}"):
         return False
     organism = re.sub(r"[^a-z0-9]+", " ", entry.organism.lower())
-    tokens: set[str] = set()
     for label in labels:
-        for token in re.split(r"[^a-z0-9]+", label.lower()):
-            if len(token) >= 4:
-                tokens.add(token)
-    return bool(tokens) and all(token in organism for token in tokens)
+        label_tokens = {
+            token
+            for token in re.split(r"[^a-z0-9]+", label.lower())
+            if len(token) >= 4
+        }
+        if label_tokens and all(token in organism for token in label_tokens):
+            return True
+    return False
 
 
 # Backward-compatible private alias (call sites predate the public rename).

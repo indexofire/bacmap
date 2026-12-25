@@ -13,11 +13,19 @@ import re
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 _ORDERED = re.compile(r"^\s*\d+\.\s+(.*)$")
 _UNORDERED = re.compile(r"^\s*[-*+]\s+(.*)$")
-_TABLE_SEP = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _CODE = re.compile(r"`([^`]+)`")
 _BOLD = re.compile(r"\*\*([^*]+)\*\*")
 _ITALIC = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
+
+
+def _is_table_sep(line: str) -> bool:
+    """Linear-time pipe-table separator check (avoids regex backtracking)."""
+    stripped = line.strip()
+    if not stripped or "-" not in stripped:
+        return False
+    allowed = frozenset(" |:-")
+    return all(ch in allowed for ch in stripped)
 
 
 def _safe_url(raw: str) -> str | None:
@@ -36,24 +44,38 @@ def _safe_url(raw: str) -> str | None:
 
 def _inline(text: str) -> str:
     escaped = html.escape(text, quote=False)
-    escaped = _CODE.sub(lambda m: f"<code>{m.group(1)}</code>", escaped)
-    escaped = _BOLD.sub(lambda m: f"<strong>{m.group(1)}</strong>", escaped)
-    escaped = _ITALIC.sub(lambda m: f"<em>{m.group(1)}</em>", escaped)
+    placeholders: list[str] = []
 
+    def _stash(html_fragment: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(html_fragment)
+        return f"\x00MDPH{idx}\x00"
+
+    # Isolate inline code spans first so *, **, and []() inside code are untouched.
+    escaped = _CODE.sub(lambda m: _stash(f"<code>{m.group(1)}</code>"), escaped)
+
+    # Render links before emphasis so asterisks inside URLs are never mangled.
     def link(match: re.Match[str]) -> str:
-        label = match.group(1)
+        label = _BOLD.sub(lambda m: f"<strong>{m.group(1)}</strong>", match.group(1))
+        label = _ITALIC.sub(lambda m: f"<em>{m.group(1)}</em>", label)
         url = _safe_url(match.group(2))
         if url is None:
             return label
-        return f'<a href="{url}" rel="noreferrer noopener">{label}</a>'
+        return _stash(f'<a href="{url}" rel="noreferrer noopener">{label}</a>')
 
-    return _LINK.sub(link, escaped)
+    escaped = _LINK.sub(link, escaped)
+    escaped = _BOLD.sub(lambda m: f"<strong>{m.group(1)}</strong>", escaped)
+    escaped = _ITALIC.sub(lambda m: f"<em>{m.group(1)}</em>", escaped)
+
+    for idx, fragment in reversed(list(enumerate(placeholders))):
+        escaped = escaped.replace(f"\x00MDPH{idx}\x00", fragment)
+    return escaped
 
 
 def _table(lines: list[str], start: int) -> tuple[str, int] | None:
     if start + 1 >= len(lines) or "|" not in lines[start]:
         return None
-    if not _TABLE_SEP.match(lines[start + 1]):
+    if not _is_table_sep(lines[start + 1]):
         return None
     header = [cell.strip() for cell in lines[start].strip().strip("|").split("|")]
     rows: list[list[str]] = []
@@ -142,13 +164,9 @@ def render_markdown(text: str) -> str:
         elif line.strip() in {"---", "***", "___"}:
             out.append("<hr>")
             index += 1
-        elif _table(lines, index) is not None:
-            table = _table(lines, index)
-            if table is not None:
-                rendered, index = table
-                out.append(rendered)
-            else:
-                index += 1
+        elif (table := _table(lines, index)) is not None:
+            rendered, index = table
+            out.append(rendered)
         elif _ORDERED.match(line) or _UNORDERED.match(line):
             rendered, index = _list(lines, index)
             out.append(rendered)

@@ -7,6 +7,7 @@ strongly typed fields without crashing on missing or malformed sections.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,7 +32,22 @@ from bacmap.core.utils import (
 )
 
 _PLACEHOLDER_STRINGS = frozenset(
-    {"", "n/a", "na", "-", "none", "null", "undetermined", "-:-"}
+    {
+        "",
+        "n/a",
+        "na",
+        "-",
+        "none",
+        "null",
+        "undetermined",
+        "-:-",
+        "unknown",
+        "unk",
+        "unidentified",
+        "unclassified",
+        "pending_gside",
+        "pending_gspec",
+    }
 )
 
 
@@ -43,21 +59,20 @@ def _clean_text(value: Any) -> str:
 
 
 def _to_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
+    num = _to_float(value)
+    if num is None:
         return None
-    try:
-        return int(float(str(value).replace(",", "").strip()))
-    except (TypeError, ValueError):
-        return None
+    return int(num)
 
 
 def _to_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     try:
-        return float(str(value).replace(",", "").strip())
+        parsed = float(str(value).replace(",", "").strip())
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _extract_sample_id(payload: Mapping[str, Any], inner: Mapping[str, Any]) -> str:
@@ -92,9 +107,11 @@ def _extract_species(
 
     code = ""
     if explicit_code:
-        code = resolve_species_code(explicit_code) or explicit_code.upper()
-    elif raw_name:
+        code = resolve_species_code(explicit_code) or ""
+    if not code and raw_name:
         code = resolve_species_code(raw_name) or ""
+    if not code and explicit_code:
+        code = explicit_code.upper()
     return raw_name, code
 
 
@@ -208,13 +225,29 @@ def _extract_assembly_metrics(
     asm = steps.get("assembly")
     if isinstance(asm, Mapping):
         if contig_count is None:
-            contig_count = _to_int(asm.get("contigs") or asm.get("contig_count"))
+            raw_c = (
+                asm.get("contigs")
+                if asm.get("contigs") is not None
+                else asm.get("contig_count")
+            )
+            contig_count = _to_int(raw_c)
         if genome_size is None:
-            genome_size = _to_int(asm.get("genome_size") or asm.get("total_length"))
+            raw_g = (
+                asm.get("genome_size")
+                if asm.get("genome_size") is not None
+                else asm.get("total_length")
+            )
+            genome_size = _to_int(raw_g)
         if gc_percent is None:
-            gc_percent = _to_float(asm.get("gc_percent") or asm.get("gc_pct"))
+            raw_gc = (
+                asm.get("gc_percent")
+                if asm.get("gc_percent") is not None
+                else asm.get("gc_pct")
+            )
+            gc_percent = _to_float(raw_gc)
         if n50 is None:
-            n50 = _to_int(asm.get("n50") or asm.get("N50"))
+            raw_n50 = asm.get("n50") if asm.get("n50") is not None else asm.get("N50")
+            n50 = _to_int(raw_n50)
 
     return contig_count, genome_size, gc_percent, n50
 
@@ -262,16 +295,21 @@ class SummaryView(BaseModel):
         inner: Mapping[str, Any] = (
             summary_obj if isinstance(summary_obj, Mapping) else payload
         )
+        merged: Mapping[str, Any] = (
+            {**payload, **inner} if inner is not payload else payload
+        )
         raw_steps = inner.get("steps")
+        if not isinstance(raw_steps, Mapping):
+            raw_steps = payload.get("steps")
         steps: Mapping[str, Any] = raw_steps if isinstance(raw_steps, Mapping) else {}
 
         sample_id = _extract_sample_id(payload, inner)
-        species_name, species_code = _extract_species(payload, steps)
-        serotype = _extract_serotype(payload, steps)
-        mlst_st = _extract_mlst_st(payload, steps)
-        amr_genes, virulence_genes, plasmid_types = _extract_gene_sets(payload, steps)
+        species_name, species_code = _extract_species(merged, steps)
+        serotype = _extract_serotype(merged, steps)
+        mlst_st = _extract_mlst_st(merged, steps)
+        amr_genes, virulence_genes, plasmid_types = _extract_gene_sets(merged, steps)
         contig_count, genome_size, gc_percent, n50 = _extract_assembly_metrics(steps)
-        taxonomy_validation = _extract_taxonomy_validation(payload, steps)
+        taxonomy_validation = _extract_taxonomy_validation(merged, steps)
         raw_checkm2 = steps.get("checkm2")
         checkm2 = dict(raw_checkm2) if isinstance(raw_checkm2, Mapping) and raw_checkm2 else None
         raw_snv = steps.get("snv")

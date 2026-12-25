@@ -16,11 +16,13 @@ outbox，并支持两种消费方式：
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import logging
 import os
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -266,12 +268,14 @@ def register_watch(home: Path, scope: str, target_id: str, callback_url: str) ->
                 (scope, target_id, url),
             ).fetchone()
             if row is not None:
+                watch_id = int(row[0])
                 conn.execute(
                     "UPDATE task_watches SET last_error='', updated_at=? WHERE watch_id=?",
-                    (_now(), int(row[0])),
+                    (_now(), watch_id),
                 )
                 conn.execute("COMMIT")
-                return int(row[0])
+                _reset_watch_backoff(home, watch_id)
+                return watch_id
             cur = conn.execute(
                 "INSERT INTO task_watches"
                 " (scope, target_id, callback_url, created_at, updated_at)"
@@ -280,6 +284,7 @@ def register_watch(home: Path, scope: str, target_id: str, callback_url: str) ->
             )
             watch_id = int(cur.lastrowid or 0)
             conn.execute("COMMIT")
+            _reset_watch_backoff(home, watch_id)
             return watch_id
         except BaseException:
             if conn.in_transaction:
@@ -342,6 +347,44 @@ def _post(url: str, payload: dict[str, Any], timeout: float) -> None:
 
 _WATCH_LOCKS_GUARD = threading.Lock()
 _WATCH_LOCKS: dict[tuple[str, int], threading.Lock] = {}
+# Per-watch failure backoff: (home_resolved, watch_id) -> (consecutive_failures, next_retry_mono)
+_WATCH_BACKOFF_GUARD = threading.Lock()
+_WATCH_BACKOFF: dict[tuple[str, int], tuple[int, float]] = {}
+_WATCH_BACKOFF_BASE_S = 5.0
+_WATCH_BACKOFF_MAX_S = 300.0
+_WATCH_MAX_CONSECUTIVE_FAILURES = 8
+
+
+def _watch_key(home: Path, watch_id: int) -> tuple[str, int]:
+    return (str(Path(home).resolve()), int(watch_id))
+
+
+def _reset_watch_backoff(home: Path, watch_id: int) -> None:
+    with _WATCH_BACKOFF_GUARD:
+        _WATCH_BACKOFF.pop(_watch_key(home, watch_id), None)
+
+
+def _record_watch_failure(home: Path, watch_id: int) -> int:
+    key = _watch_key(home, watch_id)
+    now = time.monotonic()
+    with _WATCH_BACKOFF_GUARD:
+        prev_failures = _WATCH_BACKOFF.get(key, (0, 0.0))[0]
+        failures = prev_failures + 1
+        delay = min(_WATCH_BACKOFF_BASE_S * (2 ** (failures - 1)), _WATCH_BACKOFF_MAX_S)
+        _WATCH_BACKOFF[key] = (failures, now + delay)
+    return failures
+
+
+def _watch_in_backoff(home: Path, watch_id: int) -> bool:
+    key = _watch_key(home, watch_id)
+    with _WATCH_BACKOFF_GUARD:
+        state = _WATCH_BACKOFF.get(key)
+    if state is None:
+        return False
+    failures, next_retry = state
+    if failures >= _WATCH_MAX_CONSECUTIVE_FAILURES:
+        return True
+    return time.monotonic() < next_retry
 
 
 @contextmanager
@@ -402,12 +445,17 @@ def _deliver_watch(
     *,
     timeout: float,
     only_task_id: str | None = None,
+    respect_backoff: bool = True,
 ) -> int:
     db = _db(home)
     if not db.is_file():
         return 0
+    if respect_backoff and _watch_in_backoff(home, watch_id):
+        return 0
     delivered = 0
     with _watch_lock(home, watch_id), closing(sqlite3.connect(db, timeout=30)) as conn:
+        if respect_backoff and _watch_in_backoff(home, watch_id):
+            return 0
         conn.row_factory = sqlite3.Row
         watch = conn.execute(
             "SELECT * FROM task_watches WHERE watch_id = ?", (int(watch_id),)
@@ -442,13 +490,20 @@ def _deliver_watch(
                     _watch_payload(watch, notification),
                     timeout,
                 )
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (
+                OSError,
+                urllib.error.URLError,
+                http.client.HTTPException,
+                ValueError,
+            ) as exc:
+                _record_watch_failure(home, int(watch["watch_id"]))
                 with conn:
                     conn.execute(
                         "UPDATE task_watches SET last_error=?, updated_at=? WHERE watch_id=?",
                         (str(exc)[:300], _now(), int(watch["watch_id"])),
                     )
                 break
+            _reset_watch_backoff(home, int(watch["watch_id"]))
             delivered += 1
             with conn:
                 conn.execute(
@@ -470,7 +525,10 @@ def deliver_pending(home: Path, *, timeout: float = 3.0) -> int:
         ]
     delivered = 0
     for watch_id in watch_ids:
-        delivered += _deliver_watch(home, watch_id, timeout=timeout)
+        try:
+            delivered += _deliver_watch(home, watch_id, timeout=timeout)
+        except Exception:
+            logger.warning("deliver_watch(%s) failed", watch_id, exc_info=True)
     return delivered
 
 

@@ -92,18 +92,21 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             os.unlink(temp_name)
 
 
-def ensure_personal_owner(home: Path | str) -> None:
-    """确保内置 owner 账号存在且为启用的 admin（个人模式 = 全功能）。
+def ensure_personal_owner(
+    home: Path | str, *, username: str = PERSONAL_USERNAME
+) -> None:
+    """确保内置个人模式管理员账号存在且为启用的 admin（个人模式 = 全功能）。
 
     已存在同名账号但不是 admin/已被停用时**拒绝**而不是静默提权——否则在
-    组织部署上误跑 ``personal init`` 会把一个普通 ``owner`` 账号变成管理员。
+    组织部署上误跑 ``personal init`` 会把一个普通账号变成管理员。
     """
+    target_user = (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
     db = Path(home) / "data" / "bacmap.sqlite"
     with UserService(db) as users:
-        user = users.get_by_username(PERSONAL_USERNAME)
+        user = users.get_by_username(target_user)
         if user is None:
             users.create(
-                PERSONAL_USERNAME,
+                target_user,
                 secrets.token_urlsafe(32),
                 Role.ADMIN,
                 "Personal owner",
@@ -111,7 +114,7 @@ def ensure_personal_owner(home: Path | str) -> None:
             return
         if user.role is not Role.ADMIN or user.disabled:
             raise ValueError(
-                f"account {PERSONAL_USERNAME!r} already exists "
+                f"account {target_user!r} already exists "
                 f"(role={user.role.value}, disabled={user.disabled}); "
                 "refusing to elevate it for personal mode"
             )
@@ -126,19 +129,33 @@ def create_personal(
         raise FileExistsError(
             "personal access key already exists; use --rotate to replace it"
         )
-    ensure_personal_owner(home)
+    target_username = (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
+    previous = _read(home) or {}
+    ensure_personal_owner(home, username=target_username)
     key = ACCESS_KEY_PREFIX + secrets.token_urlsafe(32)
     encoded = hash_password(key)
     now = datetime.now(UTC).isoformat()
-    previous = _read(home) or {}
     payload = {
         "version": 1,
-        "username": username or PERSONAL_USERNAME,
+        "username": target_username,
         "key_hash": encoded,
         "created_at": str(previous.get("created_at") or now),
         "rotated_at": now if previous else "",
     }
     _atomic_write(path, payload)
+    if rotate:
+        db = Path(home) / "data" / "bacmap.sqlite"
+        if db.is_file():
+            usernames = {target_username}
+            prev_user = str(previous.get("username") or "").strip()
+            if prev_user:
+                usernames.add(prev_user)
+            with UserService(db) as users:
+                for uname in usernames:
+                    account = users.get_by_username(uname)
+                    if account is not None:
+                        users.revoke_user_sessions(account.user_id)
+                        users.revoke_user_tokens(account.user_id)
     access = PersonalAccess(
         version=1,
         username=str(payload["username"]),

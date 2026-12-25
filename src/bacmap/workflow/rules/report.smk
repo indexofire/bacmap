@@ -70,10 +70,17 @@ def _report_inputs(wc):
             if wc.sample in _members and _group in _REPORT_RECOMB_GROUPS:
                 files["recombination"] = f"{WORKDIR}/snp/{_group}/recombination.json"
                 break
+    _workdir_resolved = Path(str(WORKDIR)).resolve()
     for _cid, _tpl in (globals().get("PIPELINE_CUSTOM_TARGETS") or {}).items():
         if _tpl:
+            _formatted = str(_tpl).format(workdir=str(WORKDIR), sample=wc.sample)
+            _cand = Path(_formatted).resolve()
+            if not _cand.is_relative_to(_workdir_resolved):
+                raise ValueError(
+                    f"custom target {_cid!r} escapes workdir: {_formatted!r}"
+                )
             _safe_key = "custom_" + _cid.replace(":", "_")
-            files[_safe_key] = str(_tpl).format(workdir=str(WORKDIR), sample=wc.sample)
+            files[_safe_key] = str(_cand)
     return files
 
 

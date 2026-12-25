@@ -470,8 +470,6 @@ def render_iqtree_command(
         str(Path(alignment).expanduser().resolve()),
         "-m",
         model,
-        "-B",
-        str(plan.bootstrap),
         "-T",
         "AUTO",
         "--seed",
@@ -479,6 +477,8 @@ def render_iqtree_command(
         "--prefix",
         prefix,
     ]
+    if plan.bootstrap > 0:
+        cmd[5:5] = ["-B", str(plan.bootstrap)]
     if plan.outgroup:
         cmd += ["-o", plan.outgroup]
     return cmd
@@ -508,7 +508,7 @@ def _subst_model(plan: PhyloPlan) -> tuple[str, str, str, str, str]:
             '          <substModel id="hky.s:alignment" spec="HKY">\n'
             '            <parameter idref="kappa.s:alignment"/>\n'
             '            <frequencies id="estimatedFreqs.s:alignment" spec="Frequencies">\n'
-            '              <frequencyModel id="freqs.s:alignment" spec="FrequencyModel">\n'
+            '              <frequencyModel id="freqModel.s:alignment" spec="FrequencyModel">\n'
             '                <data idref="alignment"/>\n'
             '                <parameter id="freqs.s:alignment" estimate="false" name="freqs">'
             "0.25 0.25 0.25 0.25</parameter>\n"
@@ -538,7 +538,7 @@ def _subst_model(plan: PhyloPlan) -> tuple[str, str, str, str, str]:
             '          <substModel id="gtr.s:alignment" spec="GTR">\n'
             '            <parameter idref="rates.s:alignment"/>\n'
             '            <frequencies id="estimatedFreqs.s:alignment" spec="Frequencies">\n'
-            '              <frequencyModel id="freqs.s:alignment" spec="FrequencyModel">\n'
+            '              <frequencyModel id="freqModel.s:alignment" spec="FrequencyModel">\n'
             '                <data idref="alignment"/>\n'
             '                <parameter id="freqs.s:alignment" estimate="false" name="freqs">'
             "0.25 0.25 0.25 0.25</parameter>\n"
@@ -622,8 +622,13 @@ def render_beast2_xml(
     subst_parameter, subst_model, subst_prior, subst_operator, subst_log = _subst_model(plan)
     gamma = "+G" in plan.rate_heterogeneity
     gamma_category = "4" if gamma else "1"
+    gamma_state_node = (
+        '      <parameter id="gammaShape.s:alignment" lower="0.0" name="stateNode">1.0</parameter>'
+        if gamma
+        else ""
+    )
     gamma_shape = (
-        '            <parameter id="gammaShape.s:alignment" name="stateNode">1.0</parameter>'
+        '            <parameter idref="gammaShape.s:alignment" name="shape"/>'
         if gamma
         else '            <parameter id="gammaShape.s:alignment" estimate="false" '
         'name="shape">1.0</parameter>'
@@ -711,6 +716,7 @@ def render_beast2_xml(
       </tree>
       <parameter id="clockRate.c:alignment" name="stateNode">1.0</parameter>
 {subst_parameter}
+{gamma_state_node}
       <parameter id="popSize.t:alignment" name="stateNode">1.0</parameter>
     </state>
     <distribution id="posterior" spec="CompoundDistribution">

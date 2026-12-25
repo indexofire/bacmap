@@ -38,7 +38,13 @@ _STEP_FLOOR: dict[str, int] = {
     "serotype": 30,
     "amr": 32,
     "vfdb": 33,
+    "victors": 33,
     "card": 34,
+    "argannot": 34,
+    "bacmet2": 34,
+    "ncbi": 34,
+    "megares": 34,
+    "resfinder": 34,
     "plasmid": 35,
     "prelim_summary": 40,
     "final_summary": 85,
@@ -66,8 +72,8 @@ def _median_duration(conn: sqlite3.Connection, task_type: str) -> float | None:
     ).fetchall()
     durations: list[float] = []
     for row in rows:
-        start = _parse(str(row["created_at"]))
-        end = _parse(str(row["updated_at"]))
+        start = _parse(str(row[0]))
+        end = _parse(str(row[1]))
         if start is None or end is None:
             continue
         seconds = (end - start).total_seconds()

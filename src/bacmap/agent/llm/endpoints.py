@@ -366,6 +366,7 @@ def build_openai_model(endpoint: LlmEndpoint, *, api_key: str | None = None) -> 
     ``extra_headers`` 非空时经 ``AsyncOpenAI(default_headers=...)`` 注入——
     代理类端点（如 opencode-go 要求 ``x-opencode-session``）缺头会直接 400。
     """
+    import httpx
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -377,6 +378,13 @@ def build_openai_model(endpoint: LlmEndpoint, *, api_key: str | None = None) -> 
         # ADR-08：重试预算只在 LlmGateway.structured 外层循环里计算；
         # OpenAI SDK 默认 max_retries=2 会与网关 3 次尝试相乘。
         "max_retries": 0,
+        # 禁用 30x 跳转与环境变量代理继承，防止 API key / 数据随重定向或 HTTP_PROXY 泄露；
+        # max_keepalive_connections=0 避免跨事件循环/短命网关泄漏 keep-alive 连接。
+        "http_client": httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ),
     }
     if endpoint.extra_headers:
         client_kwargs["default_headers"] = dict(endpoint.extra_headers)

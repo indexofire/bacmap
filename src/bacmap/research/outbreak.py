@@ -53,11 +53,11 @@ def event_period(raw: str) -> str:
 
 def _phenotype(value: str) -> str:
     raw = (value or "").strip().lower()
-    if raw.startswith("r") or raw in {"resistant", "耐药"}:
+    if raw in {"r", "resistant", "耐药"}:
         return "resistant"
-    if raw.startswith("s") or raw in {"susceptible", "敏感"}:
+    if raw in {"s", "susceptible", "敏感"}:
         return "susceptible"
-    if raw.startswith("i") or raw in {"intermediate", "中介"}:
+    if raw in {"i", "intermediate", "中介"}:
         return "intermediate"
     return ""
 

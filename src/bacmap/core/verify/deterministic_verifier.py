@@ -122,8 +122,11 @@ _MLST_META_COLUMNS = frozenset({"file", "scheme"})
 
 _CRITICAL_AMR_PATTERNS = [
     re.compile(r"^mcr-\d", re.IGNORECASE),
-    re.compile(r"^bla(NDM|KPC|OXA-48|VIM|IMP)", re.IGNORECASE),
-    re.compile(r"^blaCTX-M", re.IGNORECASE),
+    re.compile(
+        r"^(?:bla(?:NDM|KPC|OXA-48|VIM|IMP)|(?:NDM|KPC|VIM|IMP)-\d|OXA-48(?:\b|[-_\d]))",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(?:bla)?CTX-M(?:[-_\d]|$)", re.IGNORECASE),
 ]
 
 
@@ -165,10 +168,11 @@ class DeterministicVerifier:
         *,
         call_types: dict[str, str] | None = None,
     ) -> CheckResult:
-        if not st or st in ("-", "N/A", ""):
+        st_clean = st.strip()
+        if not st_clean or st_clean in ("-", "N/A"):
             return CheckResult("mlst", False, f"MLST ST missing: {st!r}")
 
-        if not st.lstrip("-").isdigit():
+        if not (st_clean.isascii() and st_clean.isdigit() and int(st_clean) > 0):
             return CheckResult("mlst", False, f"MLST ST not numeric: {st!r}")
 
         # 无显式方案位点时沿用 salmonella_2 位点表（历史默认，保持既有调用兼容）；
@@ -262,7 +266,7 @@ class DeterministicVerifier:
         species: str = "",
     ) -> CheckResult:
         value = str(serovar or "").strip()
-        if value.lower() in {"", "-", "n/a", "na", "none"}:
+        if value.lower() in {"", "-", "-:-", "n/a", "na", "none", "unknown", "unidentified"}:
             return CheckResult("serotype", False, "Serovar missing", {"state": "missing"})
 
         details: dict[str, Any] = {"serovar": value}
@@ -292,7 +296,30 @@ class DeterministicVerifier:
                 status = str(raw.get(key)).strip().lower()
                 break
 
-        meaningful_value = value.lower() not in {"", "-", "n/a", "na", "none"}
+        if status in _SEROTYPE_FAILED_STATUSES:
+            schemes = _serotype_schemes_for_code(species_code)
+            return CheckResult(
+                "serotype",
+                False,
+                f"Serotype failed for species {species_code or 'unknown'} (status={status})",
+                {
+                    "applicable": True,
+                    "state": "failed",
+                    "status": status,
+                    "schemes": list(schemes),
+                },
+            )
+
+        meaningful_value = value.lower() not in {
+            "",
+            "-",
+            "-:-",
+            "n/a",
+            "na",
+            "none",
+            "unknown",
+            "unidentified",
+        }
         if meaningful_value:
             result = self.verify_serotype(
                 value,
@@ -446,6 +473,14 @@ class DeterministicVerifier:
             details["completed_panels"] = completed
         if failed:
             details["failed_panels"] = failed
+            details["state"] = "failed"
+            msg = (
+                f"AMR panel failed ({', '.join(sorted(failed))}); "
+                f"{len(genes)} gene(s) from other panel(s)"
+            )
+            if critical:
+                msg += f" (CRITICAL: {', '.join(critical)})"
+            return CheckResult("amr", False, msg, details)
 
         msg = f"{len(genes)} AMR genes verified"
         if critical:

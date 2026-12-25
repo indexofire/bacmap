@@ -14,11 +14,11 @@ import argparse
 import contextlib
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 from bacmap.core.analysis.taxonomy_env import taxonomy_env, taxonomy_env_bin
+from bacmap.workflow.proc import run_process_group
 
 
 def _gside_binary(env: dict[str, str]) -> str | None:
@@ -88,17 +88,22 @@ def run(
         str(max(1, int(threads))),
     ]
     try:
-        proc = subprocess.run(
+        proc, timed_out = run_process_group(
             cmd,
-            capture_output=True,
-            text=True,
             timeout=max(1, int(timeout)),
             env=env,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         _drop_output(out)
         print(f"taxonomy validation failed to run gside: {exc}", file=sys.stderr)
         return 1
+    if timed_out:
+        _drop_output(out)
+        print(
+            f"taxonomy validation timed out after {max(1, int(timeout))}s; process group terminated",
+            file=sys.stderr,
+        )
+        return 124
     if proc.returncode != 0:
         # gside writes validation.json even for partial/error results before
         # exiting non-zero; remove it so a failed Snakemake job never leaves an

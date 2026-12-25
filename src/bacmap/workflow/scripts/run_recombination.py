@@ -24,11 +24,24 @@ from pathlib import Path
 from typing import Any
 
 _GUBBINS = "run_gubbins.py"
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 def _write_payload(out: Path, payload: dict[str, Any]) -> None:
+    import contextlib
+    import os
+    import tempfile
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _gubbins_version(runner: str) -> str:
@@ -36,7 +49,8 @@ def _gubbins_version(runner: str) -> str:
         proc = subprocess.run(
             [runner, "--version"], capture_output=True, text=True, timeout=60
         )
-        return (proc.stdout or proc.stderr).strip().splitlines()[0] if proc.stdout or proc.stderr else ""
+        text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        return text.splitlines()[0] if text else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -93,6 +107,8 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
         )
         return 0
 
+    alignment = alignment.resolve()
+    workdir = workdir.resolve()
     _reset_workdir(workdir)
     prefix = workdir / "gubbins"
     cmd = [
@@ -106,8 +122,26 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
         str(seed),
     ]
     version = _gubbins_version(runner)
+    from bacmap.workflow.proc import run_process_group
+
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            import inspect
+
+            sig = inspect.signature(subprocess.run)
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": timeout,
+            }
+            if "cwd" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                run_kwargs["cwd"] = str(workdir)
+            proc = subprocess.run(cmd, **run_kwargs)
+            timed_out = False
+        else:
+            proc, timed_out = run_process_group(cmd, cwd=workdir, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         captured = exc.stderr or exc.stdout or ""
         if isinstance(captured, bytes):
@@ -123,6 +157,13 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
             stage="run",
             error=f"{type(exc).__name__}: {exc}"[-500:],
             version=version,
+        )
+    if timed_out:
+        captured = proc.stderr or proc.stdout or ""
+        tail = str(captured).strip()[-500:]
+        message = f"timeout after {timeout}s" + (f": {tail}" if tail else "")
+        return _write_failure(
+            out, stage="run", error=message, version=version
         )
 
     if proc.returncode != 0:

@@ -33,7 +33,7 @@ def _destination(args: argparse.Namespace) -> Path:
         return _xdg_path()
     if args.project:
         return Path.cwd() / "config.toml"
-    return Path(args.home) / "config.toml"
+    return Path(args.home).expanduser() / "config.toml"
 
 
 def _emit(data: Any, as_json: bool) -> None:

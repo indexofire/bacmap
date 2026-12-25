@@ -210,7 +210,7 @@ class RunBody(BaseModel):
     context: list[dict[str, str]] | None = None
     state: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
-    attachment_ids: list[str] = Field(default_factory=list)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=20)
 
     def effective_message(self) -> str:
         if self.message.strip():
@@ -254,8 +254,10 @@ def _session_read_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def chat_sessions(request: Request, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         actor = _chat_actor(request)
+        eff_limit = max(1, min(int(limit), 200))
+        eff_offset = max(0, min(int(offset), (1 << 63) - 1))
         with _store(engine) as store:
-            items = store.list_sessions(actor.user_id, limit=limit, offset=offset)
+            items = store.list_sessions(actor.user_id, limit=eff_limit, offset=eff_offset)
         return {"items": [s.model_dump(mode="json") for s in items]}
 
     @router.get("/chat/sessions/{session_id}")
@@ -293,7 +295,7 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
         require_permission(request, Permission.DATA_READ)
         actor = _chat_actor(request)
         orch = _orchestrator(request, engine)
-        backend_id = orch.effective_backend_id(body.backend_id, "")
+        backend_id = orch.effective_backend_id(body.backend_id, "", actor=actor)
         if orch.capabilities_payload(actor)["enabled"]:
             _validate_backend_or_http(orch, backend_id, actor)
         with _store(engine) as store:
@@ -324,31 +326,38 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
         changed_backend = (
             target_backend is not None and target_backend != before.backend_id
         )
-        if changed_backend and orch.is_session_active(session_id):
-            raise HTTPException(
-                409, "会话仍有运行中的对话请求，无法切换后端，请先取消或等待完成"
-            )
-
-        def _do_update() -> Any:
-            with _store(engine) as store:
-                return store.update_session(
-                    session_id,
-                    actor.user_id,
-                    title=body.title,
-                    backend_id=target_backend,
-                )
-
-        session = await asyncio.to_thread(_do_update)
-        if session is None:
-            raise HTTPException(404, "chat session not found")
+        claimed_key = None
         if changed_backend:
-            from bacmap.agent.chat.external import aclose_external_session
-
             try:
-                await aclose_external_session(session_id)
-            except Exception:
-                logger.debug("chat: backend switch cleanup failed", exc_info=True)
-        return session.model_dump(mode="json")
+                claimed_key = orch.claim_active_run(session_id)
+            except ChatRunConflictError as exc:
+                raise HTTPException(
+                    409, "会话仍有运行中的对话请求，无法切换后端，请先取消或等待完成"
+                ) from exc
+        try:
+            def _do_update() -> Any:
+                with _store(engine) as store:
+                    return store.update_session(
+                        session_id,
+                        actor.user_id,
+                        title=body.title,
+                        backend_id=target_backend,
+                    )
+
+            session = await asyncio.to_thread(_do_update)
+            if session is None:
+                raise HTTPException(404, "chat session not found")
+            if changed_backend:
+                from bacmap.agent.chat.external import aclose_external_session
+
+                try:
+                    await aclose_external_session(session_id)
+                except Exception:
+                    logger.debug("chat: backend switch cleanup failed", exc_info=True)
+            return session.model_dump(mode="json")
+        finally:
+            if claimed_key is not None:
+                orch.release_active_run(claimed_key)
 
     @router.delete("/chat/sessions/{session_id}")
     async def chat_delete_session(session_id: str, request: Request) -> dict[str, Any]:
@@ -366,33 +375,40 @@ def _session_write_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  #
 
         if not await asyncio.to_thread(_is_owned):
             raise HTTPException(404, "chat session not found")
-        if orch.is_session_active(session_id):
-            raise HTTPException(409, "会话仍有运行中的对话请求，请先取消或等待完成")
         try:
-            from bacmap.agent.chat.external import aclose_external_session
+            claimed_key = orch.claim_active_run(session_id)
+        except ChatRunConflictError as exc:
+            raise HTTPException(
+                409, "会话仍有运行中的对话请求，请先取消或等待完成"
+            ) from exc
+        try:
+            try:
+                from bacmap.agent.chat.external import aclose_external_session
 
-            await aclose_external_session(session_id)
-        except Exception:  # 子进程清理失败不影响删除
-            logger.debug("chat: external session cleanup failed", exc_info=True)
+                await aclose_external_session(session_id)
+            except Exception:  # 子进程清理失败不影响删除
+                logger.debug("chat: external session cleanup failed", exc_info=True)
 
-        def _delete_rows() -> bool:
-            with _store(engine) as store:
-                deleted_row = store.delete_session(session_id, actor.user_id)
-            if deleted_row:
-                try:
-                    ChatAttachmentStore(engine.home).delete_session(session_id)
-                except Exception:
-                    logger.debug("chat: attachment cleanup failed", exc_info=True)
-                try:
-                    cleanup_external_workspace(Path(engine.home), session_id)
-                except Exception:
-                    logger.debug("chat: workspace cleanup failed", exc_info=True)
-            return deleted_row
+            def _delete_rows() -> bool:
+                with _store(engine) as store:
+                    deleted_row = store.delete_session(session_id, actor.user_id)
+                if deleted_row:
+                    try:
+                        ChatAttachmentStore(engine.home).delete_session(session_id)
+                    except Exception:
+                        logger.debug("chat: attachment cleanup failed", exc_info=True)
+                    try:
+                        cleanup_external_workspace(Path(engine.home), session_id)
+                    except Exception:
+                        logger.debug("chat: workspace cleanup failed", exc_info=True)
+                return deleted_row
 
-        deleted = await asyncio.to_thread(_delete_rows)
-        if not deleted:
-            raise HTTPException(404, "chat session not found")
-        return {"deleted": True, "session_id": session_id}
+            deleted = await asyncio.to_thread(_delete_rows)
+            if not deleted:
+                raise HTTPException(404, "chat session not found")
+            return {"deleted": True, "session_id": session_id}
+        finally:
+            orch.release_active_run(claimed_key)
 
 
 async def _sse_with_keepalive(
@@ -509,7 +525,7 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
                 return None, []
             attachment_store = ChatAttachmentStore(engine.home)
             loaded = []
-            for attachment_id in body.attachment_ids:
+            for attachment_id in dict.fromkeys(body.attachment_ids):
                 attachment = attachment_store.get(session_id, attachment_id)
                 if attachment is None:
                     raise HTTPException(404, "chat attachment not found")
@@ -527,7 +543,7 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
                 400, f"message too long (>{MAX_MESSAGE_CHARS} chars)"
             )
         effective_backend = orch.effective_backend_id(
-            body.backend_id, session.backend_id
+            body.backend_id, session.backend_id, actor=actor
         )
         _validate_backend_or_http(orch, effective_backend, actor)
         if attachments and not orch.supports_attachments(effective_backend):
@@ -539,14 +555,18 @@ def _run_route(router: APIRouter, engine: DbosTaskEngine) -> None:
             if claimed_key is not None and hasattr(orch, "release_active_run"):
                 orch.release_active_run(claimed_key)
 
-        stream_kwargs = _build_stream_kwargs(orch, body, attachments, claimed_key)
-        stream = orch.stream_run(session_id, message, actor, **stream_kwargs)
-        return StreamingResponse(
-            _sse_with_keepalive(stream, release_cb=_release_claimed),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            background=BackgroundTask(_release_claimed),
-        )
+        try:
+            stream_kwargs = _build_stream_kwargs(orch, body, attachments, claimed_key)
+            stream = orch.stream_run(session_id, message, actor, **stream_kwargs)
+            return StreamingResponse(
+                _sse_with_keepalive(stream, release_cb=_release_claimed),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                background=BackgroundTask(_release_claimed),
+            )
+        except BaseException:
+            _release_claimed()
+            raise
 
 
 def _run_readable(engine: DbosTaskEngine, actor: ChatActor, run_id: str) -> bool:

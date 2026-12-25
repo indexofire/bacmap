@@ -8,6 +8,7 @@ import type { TaskDrawerInitial } from '../composables/useTaskDrawer'
 import { api } from '../api'
 import { appUrl, displaySpecies, fmtBytes } from '../lib/format'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { useToast } from '../composables/useToast'
 import type {
   CurateCandidateView,
@@ -58,6 +59,7 @@ const panelsLoaded = ref(false)
 const panelsError = ref(false)
 const firstField = ref<HTMLTextAreaElement>()
 const toast = useToast()
+const panelsGuard = useLatestRequest()
 const { role, hasPermission, fullAccess } = useAuth()
 const canSubmit = computed(() => hasPermission('task.submit'))
 // Server rejects curate (and other write task types) from Role.USER; only offer
@@ -257,10 +259,12 @@ const installedPanelGroups = computed(() => {
 let previousFocus: HTMLElement | null = null
 
 watch(
-  () => props.open,
-  async (open) => {
-    if (open) {
-      previousFocus = document.activeElement as HTMLElement | null
+  [() => props.open, () => props.initialSeq],
+  async ([open, seq], [prevOpen, prevSeq]) => {
+    if (open && (!prevOpen || seq !== prevSeq)) {
+      if (!prevOpen) {
+        previousFocus = document.activeElement as HTMLElement | null
+      }
       taskType.value = 'analyze'
       inputMode.value = 'ids'
       samples.value = ''
@@ -281,17 +285,20 @@ watch(
       error.value = ''
       panelsLoaded.value = false
       applyInitial()
-      await loadPanels()
+      const loadToken = panelsGuard.next()
+      await loadPanels(loadToken)
       await nextTick()
+      if (!props.open || !panelsGuard.isCurrent(loadToken)) return
       if (taskType.value === 'curate') pathogenCombobox.value?.focus()
       else firstField.value?.focus()
     } else {
+      panelsGuard.invalidate()
       previousFocus?.focus()
     }
   },
 )
 
-async function loadPanels() {
+async function loadPanels(token = panelsGuard.next()) {
   panelsLoading.value = true
   panelsError.value = false
   try {
@@ -299,6 +306,7 @@ async function loadPanels() {
       api.selectionPanels(),
       api.listPipelines().catch(() => null),
     ])
+    if (!props.open || !panelsGuard.isCurrent(token)) return
     if (pipeRes) {
       pipelines.value = pipeRes.items.filter((row) => row.valid)
       defaultPipelineName.value = pipeRes.default
@@ -315,6 +323,7 @@ async function loadPanels() {
     selectedPanels.value = [...defaultPanels.value]
     panelsLoaded.value = true
   } catch {
+    if (!props.open || !panelsGuard.isCurrent(token)) return
     // 旧服务端没有选择接口：沿用管理员默认值（空选择）。
     panelGroups.value = {}
     panelOptions.value = []
@@ -322,7 +331,7 @@ async function loadPanels() {
     selectedPanels.value = []
     panelsError.value = true
   } finally {
-    panelsLoading.value = false
+    if (panelsGuard.isCurrent(token)) panelsLoading.value = false
   }
 }
 
@@ -452,8 +461,8 @@ async function submit() {
         pipeline?: string
       } = {
         task_type: taskType.value,
-        samples: samples.value,
-        scope: scope.value,
+        samples: taskType.value === 'analyze' ? samples.value : '',
+        scope: taskType.value === 'curate' ? scope.value : '',
       }
       if (panelsLoaded.value && taskType.value === 'analyze') {
         // panel_databases 只属于 analyze；curate 的 CurateParams 是 extra=forbid，带上会被拒。

@@ -182,14 +182,24 @@ class LabResultService:
     def add_batch(
         self, strain_id: str, category: str, results: list[dict[str, Any]]
     ) -> list[LabResult]:
-        added = []
-        for r in results:
-            entry = dict(r)  # 不原地 pop 调用方的 dict
-            test_name = entry.pop("test_name", "")
-            result_val = entry.pop("result", "")
-            lr = self.add(strain_id, category, test_name, result_val, **entry)
-            added.append(lr)
-        return added
+        started_tx = not self._conn.in_transaction
+        if started_tx:
+            self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            added = []
+            for r in results:
+                entry = dict(r)  # 不原地 pop 调用方的 dict
+                test_name = entry.pop("test_name", "")
+                result_val = entry.pop("result", "")
+                lr = self.add(strain_id, category, test_name, result_val, **entry)
+                added.append(lr)
+            if started_tx:
+                self._conn.execute("COMMIT")
+            return added
+        except BaseException:
+            if started_tx and self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     _UPDATE_COLUMNS = frozenset(
         {
@@ -376,26 +386,39 @@ class LabResultService:
     def import_tsv(self, tsv_path: Path | str) -> int:
         import csv
 
+        started_tx = not self._conn.in_transaction
+        if started_tx:
+            self._conn.execute("BEGIN IMMEDIATE")
         count = 0
-        with open(tsv_path, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f, delimiter="\t")
-            for row in reader:
-                strain_id = row.get("strain_id", "")
-                if not strain_id:
-                    continue
-                category = row.get("category", "")
-                test_name = row.get("test_name", "")
-                result = row.get("result", "")
-                if not category or not test_name or not result:
-                    continue
-                kwargs = {
-                    k: v
-                    for k, v in row.items()
-                    if k not in ("strain_id", "category", "test_name", "result") and v
-                }
-                self.add(strain_id, category, test_name, result, **kwargs)
-                count += 1
-        return count
+        try:
+            with open(tsv_path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                for row in reader:
+                    strain_id = row.get("strain_id", "")
+                    if not strain_id:
+                        continue
+                    category = row.get("category", "")
+                    test_name = row.get("test_name", "")
+                    result = row.get("result", "")
+                    if not category or not test_name or not result:
+                        continue
+                    kwargs = {
+                        k: v
+                        for k, v in row.items()
+                        if isinstance(k, str)
+                        and k
+                        and k not in ("strain_id", "category", "test_name", "result")
+                        and v
+                    }
+                    self.add(strain_id, category, test_name, result, **kwargs)
+                    count += 1
+            if started_tx:
+                self._conn.execute("COMMIT")
+            return count
+        except BaseException:
+            if started_tx and self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         if hasattr(self, "_conn"):

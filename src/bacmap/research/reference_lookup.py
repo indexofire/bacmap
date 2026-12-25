@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -87,9 +88,20 @@ def _coerce_data_class(value: Any, *, label: str) -> DataClass:
 
 
 def _policy_ceiling(home: Path | str | None) -> DataClass:
-    from bacmap.config import config_path, load_config
+    from bacmap.config import config_path
 
-    data = load_config(config_path(home))
+    cfg = config_path(home)
+    data: dict[str, Any] = {}
+    if cfg.is_file():
+        try:
+            with cfg.open("rb") as fh:
+                loaded = tomllib.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise LiteratureDisabledError(
+                f"online literature lookup denied: unreadable config.toml ({exc})"
+            ) from exc
     llm = data.get("llm")
     policy = llm.get("data_policy") if isinstance(llm, dict) else None
     if not isinstance(policy, dict):
@@ -278,10 +290,21 @@ def _crossref_metadata(payload: dict[str, Any], doi: str) -> dict[str, Any]:
     if isinstance(issued, dict):
         parts = issued.get("date-parts")
         if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0]:
-            try:
-                year = int(parts[0][0])
-            except (TypeError, ValueError):
-                year = None
+            raw_year = parts[0][0]
+            if not isinstance(raw_year, bool):
+                try:
+                    parsed_year = int(raw_year)
+                    if 0 <= parsed_year <= 3000:
+                        year = parsed_year
+                except (TypeError, ValueError):
+                    year = None
+    from bacmap.research.references import validate_reference_url
+
+    raw_url = str(message.get("URL") or "").strip()
+    try:
+        safe_url = validate_reference_url(raw_url) if raw_url else ""
+    except ValueError:
+        safe_url = ""
     return {
         "title": title,
         "authors": "; ".join(authors),
@@ -290,7 +313,7 @@ def _crossref_metadata(payload: dict[str, Any], doi: str) -> dict[str, Any]:
         "doi": _normalize_optional_doi(message.get("DOI")) or doi,
         "pmid": "",
         "abstract": _strip_markup(message.get("abstract")),
-        "url": str(message.get("URL") or f"https://doi.org/{doi}"),
+        "url": safe_url or f"https://doi.org/{doi}",
         "source": "crossref",
     }
 
@@ -327,7 +350,9 @@ def _pubmed_metadata(payload: dict[str, Any], pmid: str) -> dict[str, Any] | Non
     year: int | None = None
     match = re.search(r"\d{4}", str(entry.get("pubdate") or entry.get("epubdate") or ""))
     if match:
-        year = int(match.group(0))
+        parsed_year = int(match.group(0))
+        if 0 <= parsed_year <= 3000:
+            year = parsed_year
     doi = ""
     for identifier in entry.get("articleids") or []:
         if isinstance(identifier, dict) and identifier.get("idtype") == "doi":
@@ -364,7 +389,9 @@ def _europepmc_metadata(payload: dict[str, Any], pmid: str) -> dict[str, Any] | 
     year: int | None = None
     match = re.search(r"\d{4}", str(record.get("pubYear") or ""))
     if match:
-        year = int(match.group(0))
+        parsed_year = int(match.group(0))
+        if 0 <= parsed_year <= 3000:
+            year = parsed_year
     return {
         "title": title,
         "authors": sanitize_inline(record.get("authorString") or ""),

@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import secrets
 import shutil
+import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from bacmap.agent.chat.types import ChatAttachment
@@ -38,8 +41,42 @@ def _safe_name(name: str) -> str:
 
 
 class ChatAttachmentStore:
-    def __init__(self, home: Path | str) -> None:
-        self._root = Path(home) / "uploads" / "chat"
+    def __init__(
+        self,
+        home: Path | str,
+        *,
+        allowed_figure_roots: Iterable[Path | str] | None = None,
+    ) -> None:
+        self._home = Path(home)
+        self._root = self._home / "uploads" / "chat"
+        self._allowed_figure_roots: tuple[Path, ...] | None = (
+            tuple(Path(p).resolve() for p in allowed_figure_roots)
+            if allowed_figure_roots is not None
+            else None
+        )
+
+    def _effective_figure_roots(self) -> tuple[Path, ...]:
+        if self._allowed_figure_roots is not None:
+            return self._allowed_figure_roots
+        roots: list[Path] = [Path(tempfile.gettempdir()).resolve()]
+        extra = os.environ.get("BACMAP_GAXIS_OUTPUT_DIR", "").strip()
+        if extra:
+            roots.append(Path(extra).expanduser().resolve())
+        return tuple(dict.fromkeys(roots))
+
+    @staticmethod
+    def _has_symlink_within_root(source: Path, root: Path) -> bool:
+        try:
+            abs_source = Path(os.path.abspath(source))
+            rel = abs_source.relative_to(root)
+        except ValueError:
+            return True
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
 
     def session_dir(self, session_id: str) -> Path:
         if not _SAFE_ID.fullmatch(session_id):
@@ -120,18 +157,46 @@ class ChatAttachmentStore:
         if not _SAFE_ID.fullmatch(figure_id):
             return {}
         directory = self.session_dir(session_id) / "figures"
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with contextlib.suppress(OSError):
+            directory.chmod(0o700)
+        home_root = self._home.resolve()
+        blocked_roots = tuple(
+            (home_root / name).resolve()
+            for name in ("uploads", "results", "research", "data")
+        )
+        allowed_roots = self._effective_figure_roots()
+        max_figure_bytes = 50 * 1024 * 1024
         saved: dict[str, str] = {}
         for item in outputs:
             fmt = str(item.get("format", "")).lower()
             raw = str(item.get("path", ""))
-            if fmt not in {"png", "pdf"} or not raw:
+            if fmt not in {"png", "pdf"} or not raw or "\x00" in raw:
                 continue
             source = Path(raw)
-            if not source.is_file() or source.suffix.lower() != f".{fmt}":
+            if (
+                source.is_symlink()
+                or not source.is_file()
+                or source.suffix.lower() != f".{fmt}"
+            ):
+                continue
+            try:
+                resolved = source.resolve(strict=True)
+                size = resolved.stat().st_size
+            except OSError:
+                continue
+            if size <= 0 or size > max_figure_bytes:
+                continue
+            if any(resolved.is_relative_to(root) for root in blocked_roots):
+                continue
+            matched_root = next(
+                (root for root in allowed_roots if resolved.is_relative_to(root)),
+                None,
+            )
+            if matched_root is None or self._has_symlink_within_root(source, matched_root):
                 continue
             target = directory / f"{figure_id}.{fmt}"
-            shutil.copy2(source, target)
+            shutil.copy2(resolved, target)
             with contextlib.suppress(OSError):
                 target.chmod(0o600)
             saved[fmt] = str(target.resolve())

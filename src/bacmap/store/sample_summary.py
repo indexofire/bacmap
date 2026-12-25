@@ -27,8 +27,13 @@ def sample_steps(results_dir: Path, sample_id: str) -> dict[str, bool]:
         "species": (base / "species" / "species_id.json").exists(),
         "mlst": (base / "typing" / "mlst.json").exists()
         or (base / "typing" / "mlst.tsv").exists(),
-        # v1.10.19：gspec screen 以 JSON 为主产物；旧运行目录的 TSV 兼容
-        "amr": (base / "gspec" / "card.json").exists()
+        # v1.10.19/v1.10.72：gspec panels/*.json、amrfinderplus.tsv 为主产物；旧路径兼容
+        "amr": (base / "amr" / "amrfinderplus.tsv").exists()
+        or (base / "gspec" / "card.json").exists()
+        or (
+            (base / "gspec" / "panels").is_dir()
+            and any((base / "gspec" / "panels").glob("*.json"))
+        )
         or (base / "amr" / "abricate_card.tsv").exists(),
         "report": summary_path(results_dir, sample_id).exists(),
     }
@@ -40,10 +45,10 @@ def read_summary(results_dir: Path, sample_id: str) -> dict[str, Any] | None:
     if not p.exists():
         return None
     try:
-        result: dict[str, Any] = json.loads(p.read_text())
-    except json.JSONDecodeError:
+        result = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return None
-    return result
+    return result if isinstance(result, dict) else None
 
 
 def sample_status(results_dir: Path, sample_id: str) -> str:
@@ -86,15 +91,22 @@ def classify_samples(results_dir: Path, sample_ids: list[str]) -> dict[str, Any]
 
 def summary_fields(summary: dict[str, Any]) -> dict[str, str]:
     """Extract species / MLST ST / serotype display fields from a summary dict."""
-    steps = summary.get("steps", {})
+    raw_steps = summary.get("steps")
+    steps = raw_steps if isinstance(raw_steps, dict) else {}
 
-    species = steps.get("species", {})
-    species_name = species.get("species", "N/A") if isinstance(species, dict) else str(species)
+    species = steps.get("species")
+    if isinstance(species, dict):
+        sp_val = species.get("species") or species.get("verdict")
+        species_name = str(sp_val) if sp_val else "N/A"
+    elif species:
+        species_name = str(species)
+    else:
+        species_name = "N/A"
 
     mlst_raw = steps.get("mlst", "")
-    st = parse_mlst(mlst_raw)["st"] if mlst_raw else "N/A"
+    st = str(parse_mlst(mlst_raw)["st"] or "N/A") if mlst_raw else "N/A"
 
-    sero = steps.get("serotype", {})
+    sero = steps.get("serotype")
     if isinstance(sero, dict):
         serotype = str(sero.get("value") or sero.get("sistr") or "N/A")
     else:

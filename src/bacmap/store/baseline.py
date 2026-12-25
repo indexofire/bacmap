@@ -110,6 +110,36 @@ _D4_KEYS_FOLD = frozenset(
 )
 
 
+_ALLOWED_FEATURE_KEYS = frozenset(
+    {
+        *FEATURE_METADATA_FIELDS,
+        "species",
+        "species_raw",
+        "serotype",
+        "mlst_st",
+        "amr_genes",
+        "virulence_genes",
+        "plasmids",
+    }
+)
+
+
+def _find_nested_d4_keys(obj: Any, *, depth: int = 0) -> set[str]:
+    found: set[str] = set()
+    if depth > 6:
+        return found
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_s = str(k).strip()
+            if key_s.lower() in _D4_KEYS_FOLD:
+                found.add(key_s)
+            found.update(_find_nested_d4_keys(v, depth=depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_find_nested_d4_keys(item, depth=depth + 1))
+    return found
+
+
 def _summary_steps(summary: dict[str, Any]) -> dict[str, Any]:
     steps = summary.get("steps") if isinstance(summary, dict) else {}
     return steps if isinstance(steps, dict) else {}
@@ -643,6 +673,7 @@ def build_candidate(  # noqa: C901
     excluded: list[dict[str, str]] = []
     # 样本 ID 任意（samples.tsv 与 MCP 白名单 [A-Za-z0-9._-]+ 均不限于 SAM-*）；
     # 与 bio_list_samples / Web 的 results 扫描口径一致（*/report/*_summary.json）。
+    results_root = (home / "results").resolve()
     with StrainMetadataService(meta_path) as meta_svc:
         for sdir in sorted((home / "results").glob("*/report/*_summary.json")):
             strain_id = sdir.parent.parent.name
@@ -652,6 +683,14 @@ def build_candidate(  # noqa: C901
             if scope.get("strains") and not (
                 strain_id in scope["strains"] or isolate in scope["strains"]
             ):
+                continue
+            try:
+                resolved_summary = sdir.resolve()
+                in_results = resolved_summary.is_relative_to(results_root)
+            except OSError:
+                in_results = False
+            if sdir.is_symlink() or not in_results:
+                excluded.append({"strain_id": strain_id, "reason": "unsafe_summary_path"})
                 continue
             try:
                 summary = json.loads(sdir.read_text(encoding="utf-8"))
@@ -837,9 +876,22 @@ def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
             problems.append(f"sample_source:{sid}")
         if not (features.get("province") or features.get("city")):
             problems.append(f"region:{sid}")
-        leaked = sorted(str(key) for key in features if str(key).strip().lower() in _D4_KEYS_FOLD)
+        leaked = sorted(
+            {
+                *(str(key) for key in features if str(key).strip().lower() in _D4_KEYS_FOLD),
+                *_find_nested_d4_keys(features),
+            }
+        )
         if leaked:
             problems.append(f"d4_leak:{sid}:{leaked}")
+        unexpected = sorted(
+            str(key)
+            for key in features
+            if str(key) not in _ALLOWED_FEATURE_KEYS
+            and str(key).strip().lower() not in _D4_KEYS_FOLD
+        )
+        if unexpected:
+            problems.append(f"unexpected_feature_key:{sid}:{unexpected}")
         checks = rec.get("checks")
         if isinstance(checks, dict):
             for key in ("analysis_ok", "qc_ok", "metadata_ok"):
@@ -857,10 +909,19 @@ def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
             elif source == "reads":
                 passed = qc.get("passed_filter_reads")
                 total = qc.get("total_reads")
-                if not any(
-                    isinstance(value, int) and not isinstance(value, bool) and value > 0
-                    for value in (passed, total)
-                ):
+                if passed is not None:
+                    reads_ok = (
+                        isinstance(passed, int)
+                        and not isinstance(passed, bool)
+                        and passed > 0
+                    )
+                else:
+                    reads_ok = (
+                        isinstance(total, int)
+                        and not isinstance(total, bool)
+                        and total > 0
+                    )
+                if not reads_ok:
                     problems.append(f"qc_ok:{sid}:reads")
         if v2:
             result_ref = rec.get("result_ref")
@@ -1085,6 +1146,11 @@ def publish(
         verdict = str(gate_obj.get("verdict") or "").strip().lower()
         if verdict != "pass":
             raise ValueError(f"baseline candidate gate did not pass: {verdict or 'missing'}")
+        recorded = str(gate_obj.get("manifest_sha256") or "")
+        if recorded and recorded != _canonical_manifest_digest(manifest):
+            raise ValueError(
+                "candidate manifest hash does not match the hash bound at gate evaluation"
+            )
     elif isinstance(manifest, dict):
         # 兼容调用方只把 gate 单独存进 baseline_candidates 的路径：若该库中
         # 存在与当前 manifest 完全一致的已保存候选，仍复核其 gate verdict。

@@ -60,22 +60,29 @@ def _local_trusted_enabled(config: dict[str, Any]) -> bool:
 
 
 def _ai_max_ceiling(config_path: Path) -> DataClass:
-    """读取全站 ``[llm.data_policy].ai_max_data_class`` 硬上限（默认 D4）。"""
+    """读取全站 ``[llm.data_policy].ai_max_data_class`` 硬上限（默认 D4，损坏回退 D1）。"""
     from bacmap.agent.llm.endpoints import load_llm_config
 
     try:
         return load_llm_config(config_path).policy.ai_max_data_class
+    except (OSError, tomllib.TOMLDecodeError):
+        return DataClass.D1
     except ValueError:
-        raw = _read_toml(config_path)
+        try:
+            raw = _read_toml(config_path)
+        except (OSError, tomllib.TOMLDecodeError):
+            return DataClass.D1
         llm = raw.get("llm")
         policy = llm.get("data_policy") if isinstance(llm, dict) else None
         val = policy.get("ai_max_data_class") if isinstance(policy, dict) else None
+        if val is None:
+            return DataClass.D4
         if isinstance(val, str):
             try:
                 return DataClass[val.strip().upper()]
             except KeyError:
                 return DataClass.D1
-        return DataClass.D4
+        return DataClass.D1
 
 
 def _cloud_ceiling(config_path: Path) -> DataClass:

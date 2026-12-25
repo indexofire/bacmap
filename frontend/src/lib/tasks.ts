@@ -11,6 +11,8 @@ export interface WaitForTaskOptions {
   intervalMs?: number
   /** Injectable sleeper so tests can use a fake clock. */
   sleep?: (ms: number) => Promise<void>
+  /** Return true when the caller has unmounted / aborted waiting. */
+  shouldCancel?: () => boolean
 }
 
 export type TaskWaitOutcome = 'succeeded' | 'failed' | 'cancelled' | 'pending'
@@ -45,9 +47,12 @@ export async function waitForTask(
   const attempts = Math.max(1, Math.floor(options.attempts ?? 40))
   const intervalMs = Math.max(0, options.intervalMs ?? 250)
   const sleep = options.sleep ?? defaultSleep
+  const shouldCancel = options.shouldCancel
   let last: TaskRow | null = null
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (shouldCancel?.()) break
     const task = await api.getTask(taskId)
+    if (shouldCancel?.()) break
     last = task
     const state = String(task.state)
     if (state === 'succeeded') {
@@ -86,7 +91,10 @@ export async function waitForTask(
         awaitingApproval: true,
       }
     }
-    if (attempt < attempts - 1) await sleep(intervalMs)
+    if (attempt < attempts - 1) {
+      await sleep(intervalMs)
+      if (shouldCancel?.()) break
+    }
   }
   return {
     outcome: 'pending',

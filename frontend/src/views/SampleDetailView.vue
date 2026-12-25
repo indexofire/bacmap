@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import AssemblyQcPanel from '../components/AssemblyQcPanel.vue'
@@ -9,6 +9,8 @@ import { api } from '../api'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import { useTheme } from '../composables/useTheme'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type { AssemblyContigStats, GvixbLink, RunRow, SampleDetail } from '../types'
 import SpeciesName from '../components/SpeciesName.vue'
 import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
@@ -19,7 +21,11 @@ const MAX_GENE_CHIPS = 24
 const route = useRoute()
 const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
+const { hasPermission } = useAuth()
 const taskEvents = useTaskEvents()
+const canReadRuns = computed(() => hasPermission('data.read_all'))
+const sampleGuard = useLatestRequest()
+const runsGuard = useLatestRequest()
 const data = ref<SampleDetail | null>(null)
 const latestRun = ref<RunRow | null>(null)
 const runsLoaded = ref(false)
@@ -225,33 +231,50 @@ function toggleGeneGroup(key: string) {
 }
 
 async function loadLatestRun() {
+  if (!canReadRuns.value) {
+    latestRun.value = null
+    runsLoaded.value = false
+    runsError.value = ''
+    return
+  }
+  const token = runsGuard.next()
   runsLoaded.value = false
   runsError.value = ''
   try {
     // 运行记录没有 strain 过滤参数：逐页扫描（按开始时间最新优先）直到命中。
-    latestRun.value = await findRun((run) => runStrainIds(run).includes(id))
+    const found = await findRun(
+      (run) => runStrainIds(run).includes(id),
+      () => !runsGuard.isCurrent(token),
+    )
+    if (!runsGuard.isCurrent(token)) return
+    latestRun.value = found
   } catch (err) {
+    if (!runsGuard.isCurrent(token)) return
     latestRun.value = null
     runsError.value = err instanceof Error ? err.message : '加载关联运行记录失败'
   } finally {
-    runsLoaded.value = true
+    if (runsGuard.isCurrent(token)) runsLoaded.value = true
   }
 }
 
 async function load() {
+  const token = sampleGuard.next()
   loading.value = true
   error.value = ''
+  if (canReadRuns.value) void loadLatestRun()
   try {
-    const [sample] = await Promise.all([api.getSample(id), loadLatestRun()])
+    const sample = await api.getSample(id)
+    if (!sampleGuard.isCurrent(token)) return
     data.value = sample
     if (route.query.tab === 'report' && hasAnyReport.value) {
       // 旧深链（?tab=report）继续可用：直接切到内嵌报告页签。
       activeTab.value = 'report'
     }
   } catch (err) {
+    if (!sampleGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载样本详情失败'
   } finally {
-    loading.value = false
+    if (sampleGuard.isCurrent(token)) loading.value = false
   }
 }
 
@@ -268,6 +291,11 @@ onMounted(() => {
   void load()
   void taskEvents.ensureStream()
   void taskEvents.backfillSample(id)
+})
+
+onBeforeUnmount(() => {
+  sampleGuard.invalidate()
+  runsGuard.invalidate()
 })
 </script>
 
@@ -429,7 +457,7 @@ onMounted(() => {
                     v-for="view in gvixbLinks"
                     :key="view.id"
                     class="link-cell"
-                    :href="view.url"
+                    :href="appUrl(view.url)"
                     style="margin-right: 12px"
                   >
                     {{ view.label.replace('使用 gvixb ', '') }}

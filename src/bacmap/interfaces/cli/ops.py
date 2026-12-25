@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store._sqlite import sqlite_ro_uri
 
@@ -241,7 +241,7 @@ def doctor(args: argparse.Namespace) -> None:
     checks = collect_checks(home)
     ok = not any(c["status"] == "fail" for c in checks)
     if args.json:
-        safe_print(json.dumps({"home": str(home), "ok": ok, "checks": checks}, ensure_ascii=False))
+        safe_print_json({"home": str(home), "ok": ok, "checks": checks})
     else:
         for c in checks:
             mark = {"ok": "✓", "warn": "!", "fail": "✗"}[c["status"]]
@@ -825,25 +825,75 @@ def _verify_research_references(
     return checked
 
 
-def _promote_staged_restore(stage: Path, target: Path) -> None:
-    """将已通过全部校验的暂存目录落入目标 home，先清理陈旧 SQLite sidecar。"""
-    target.mkdir(parents=True, exist_ok=True)
-    # 1. 先清理即将被覆盖的 SQLite 库的陈旧 -wal/-shm/-journal 旁路文件，
-    #    避免旧 WAL 帧在下次打开时覆盖刚恢复的干净快照。
+def _assert_safe_restore_dir(target: Path, target_root: Path, rel_dir: Path) -> Path:
+    """校验 target 到 dest_dir 的每一级已存在路径都不是符号链接且落在 target_root 内。"""
+    if target.is_symlink():
+        raise SystemExit(
+            T(
+                f"restore target must not be a symlink: {target}",
+                f"恢复目标不能是符号链接：{target}",
+            )
+        )
+    cur = target
+    for part in rel_dir.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(
+                T(
+                    f"restore refused: symlink in target path: {cur}",
+                    f"拒绝恢复：目标路径包含符号链接：{cur}",
+                )
+            )
+        if cur.exists() and not cur.resolve().is_relative_to(target_root):
+            raise SystemExit(
+                T(
+                    f"restore refused: target path escapes home: {cur}",
+                    f"拒绝恢复：目标路径越出数据目录：{cur}",
+                )
+            )
+    return cur
+
+
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise SystemExit(
+            T(
+                f"restore refused: symlink in target path: {path}",
+                f"拒绝恢复：目标路径包含符号链接：{path}",
+            )
+        )
+
+
+def _clean_sqlite_sidecars(stage: Path, target: Path, target_root: Path) -> None:
     for dirpath, _dirnames, filenames in os.walk(stage, followlinks=False):
         rel_dir = Path(dirpath).relative_to(stage)
+        dest_dir = _assert_safe_restore_dir(target, target_root, rel_dir)
         for fname in filenames:
             if not fname.endswith(".sqlite"):
                 continue
-            dest_db = target / rel_dir / fname
+            dest_db = dest_dir / fname
+            _reject_symlink(dest_db)
             for suffix in ("-wal", "-shm", "-journal"):
                 sidecar = Path(f"{dest_db}{suffix}")
+                _reject_symlink(sidecar)
                 sidecar.unlink(missing_ok=True)
+
+
+def _promote_staged_restore(stage: Path, target: Path) -> None:
+    """将已通过全部校验的暂存目录落入目标 home，先清理陈旧 SQLite sidecar。"""
+    _reject_symlink(target)
+    target.mkdir(parents=True, exist_ok=True)
+    target_root = target.resolve()
+    # 1. 先清理即将被覆盖的 SQLite 库的陈旧 -wal/-shm/-journal 旁路文件，
+    #    避免旧 WAL 帧在下次打开时覆盖刚恢复的干净快照。
+    _clean_sqlite_sidecars(stage, target, target_root)
     # 2. 逐项原子移入（--force 时保留目标目录中与备份无关的其它文件）。
     for dirpath, dirnames, filenames in os.walk(stage, followlinks=False):
         current = Path(dirpath)
         rel_dir = current.relative_to(stage)
-        dest_dir = target / rel_dir
+        dest_dir = _assert_safe_restore_dir(target, target_root, rel_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         # 处理符号链接目录（如 results/<sample>）并阻止 os.walk 深入其中
         kept_dirs: list[str] = []
@@ -855,11 +905,14 @@ def _promote_staged_restore(stage: Path, target: Path) -> None:
                     shutil.rmtree(dest_sub)
                 os.replace(src_sub, dest_sub)
             else:
+                _reject_symlink(dest_sub)
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
         for fname in filenames:
             src_item = current / fname
             dest_item = dest_dir / fname
+            if not src_item.is_symlink():
+                _reject_symlink(dest_item)
             if dest_item.is_dir() and not dest_item.is_symlink():
                 shutil.rmtree(dest_item)
             os.replace(src_item, dest_item)
@@ -930,7 +983,7 @@ def events_prune(args: argparse.Namespace) -> None:
         raise SystemExit(T(f"tasks.sqlite not found: {db}", f"tasks.sqlite 不存在：{db}"))
     pruned = EventLog(db).prune(older_than_days=args.days)
     if args.json:
-        safe_print(json.dumps({"pruned": pruned, "days": args.days}))
+        safe_print_json({"pruned": pruned, "days": args.days})
     else:
         safe_print(
             T(
@@ -1114,7 +1167,7 @@ def results_reindex(args: argparse.Namespace) -> None:
         "dry_run": bool(args.dry_run),
     }
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     safe_print(
         T(

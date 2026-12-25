@@ -19,10 +19,12 @@ step 必须同模块——DBOS 恢复语义与测试 monkeypatch 契约）。其
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -97,8 +99,11 @@ def _run_targets_with_retry(
     未被取消/暂停之后由外层显式执行，不能在 helper 内部抢先发生。
     """
     import time as _time
+    from types import SimpleNamespace
 
     for attempt in range(4):
+        if task_id and _task_state_cancelled(task_id, str(home)):
+            return SimpleNamespace(returncode=1, stdout="", stderr="task stopped before run")
         result = runner.run(
             targets=targets,
             cores=cores,
@@ -111,13 +116,21 @@ def _run_targets_with_retry(
             if link_alias and task_id and not _task_state_cancelled(task_id, str(home)):
                 link_run_results(home, task_id, params["samples"])
             return result
+        if task_id and _task_state_cancelled(task_id, str(home)):
+            return result
         if "LockException" not in (result.stderr or ""):
             return result
         if _clear_stale_snakemake_locks(home):
             continue
         wait_s = 45 * (attempt + 1)
         logger.warning("snakemake 目录锁被占用（attempt %d/4），%ds 后重试", attempt + 1, wait_s)
-        _time.sleep(wait_s)
+        remaining = float(wait_s)
+        while remaining > 0:
+            if task_id and _task_state_cancelled(task_id, str(home)):
+                return result
+            step = min(1.0, remaining)
+            _time.sleep(step)
+            remaining -= step
     return result
 
 
@@ -190,7 +203,9 @@ def _snakemake_cores(deployed: Path, params: dict[str, Any]) -> int:
         return 8
 
 
-def _cohort_targets(deployed: Path, params: dict[str, Any], run_dir: Path) -> list[str]:
+def _cohort_targets(  # noqa: C901 — 按物种/reads/ToolSelection 过滤 SNP 与 cgMLST 队列目标
+    deployed: Path, params: dict[str, Any], run_dir: Path
+) -> list[str]:
     """本次运行的样本所涉及的 cohort 产物（v1.10.28）。
 
     cohort 规则（cgMLST 距离矩阵/MST/SNP 树）只挂在 Snakefile 的 ``rule all`` 下，
@@ -218,35 +233,82 @@ def _cohort_targets(deployed: Path, params: dict[str, Any], run_dir: Path) -> li
                         (row.get("R1") or "").strip() and (row.get("R2") or "").strip()
                     )
 
-    from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species
+    from bacmap.core.pathogen_registry import (
+        get_workflow_tables,
+        load_registry,
+        resolve_species,
+    )
+    from bacmap.core.tool_selection import load_selection
+    from bacmap.workflow.selection_path import resolve_tool_selection_path
 
     tables = get_workflow_tables()
+    registry = load_registry()
     codes_by_sample = {
         str(s): resolve_species(species.get(str(s), "")) for s in samples
     }
-    # 按样本（不是按去重后的物种码）计数：同组 2 株必须算 2。
-    run_codes = [code for code in codes_by_sample.values() if code]
     targets: list[str] = []
     # SNP cohort 摘要只挂 rule all，此前从未作为显式目标传给 Snakemake → 永不产出，
-    # 而 ingestion 却在找 snp/*/snp_summary.json。按本次样本（reads 且同 SNP 组 ≥2）
-    # 追加目标；snp.smk 的分组样本由 run-scoped samples_file 限定为本次样本。
+    # 而 ingestion 却在找 snp/*/snp_summary.json。按本次样本（reads 且同 SNP 组 ≥2，
+    # 且病原注册表 plan.snp=true）追加目标，与 snp.smk:30-43 严格一致。
     for group, spec in tables.snp_groups.items():
         group_species = set(spec.get("species") or [])
-        members = [
-            str(s)
-            for s in samples
-            if reads.get(str(s)) and codes_by_sample.get(str(s)) in group_species
-        ]
+        members: list[str] = []
+        for s in samples:
+            sid = str(s)
+            if not reads.get(sid):
+                continue
+            code = codes_by_sample.get(sid)
+            if not code or code not in group_species:
+                continue
+            pathogen_spec = registry.pathogens.get(code)
+            if pathogen_spec is None or not pathogen_spec.wants("snp"):
+                continue
+            members.append(sid)
         if len(members) >= 2:
             targets.append(str(Path(run_dir) / "snp" / group / "snp_summary.json"))
     if cfg.get("cgmlst", {}).get("run_cgmlst_cohort"):
+        home_raw = str(params.get("home") or "").strip()
+        if home_raw:
+            project_root = Path(home_raw)
+        else:
+            raw_pr = str(cfg.get("project_root") or "").strip()
+            project_root = (
+                Path(raw_pr).expanduser()
+                if raw_pr and Path(raw_pr).expanduser().is_absolute()
+                else Path(deployed)
+            )
+        run_sel_path = Path(run_dir) / "tool_selection.yaml"
+        sel_path = (
+            run_sel_path
+            if run_sel_path.is_file()
+            else resolve_tool_selection_path(cfg, project_root)
+        )
+        selection = load_selection(sel_path)
+
+        def _effective_cgmlst_scheme(sample_id: str) -> str:
+            code = codes_by_sample.get(sample_id)
+            if not code:
+                return ""
+            plan = selection.effective_gmlst(code, sample=sample_id)
+            if "cgmlst" in plan.modes:
+                return str(plan.schemes.get("cgmlst", "") or "")
+            if "wgmlst" in plan.modes:
+                return str(plan.schemes.get("wgmlst", "") or "")
+            return ""
+
         for group, spec in tables.cgmlst_species_groups.items():
             group_species = set(spec.get("species") or [])
-            members = [code for code in run_codes if code in group_species]
-            # 与 cgmlst.smk:222-235 / snp.smk 的“≥2 样本”门保持一致：单株组不构成
-            # cohort，Snakemake 侧会跳过该组（_CGMLST_GROUP_SCHEMES 无此键），
-            # 若这里仍请求目标就会在 DAG 构建期抛 KeyError(group)。
-            if len(members) >= 2:
+            schemes: list[str] = []
+            for s in samples:
+                sid = str(s)
+                if codes_by_sample.get(sid) not in group_species:
+                    continue
+                scheme = _effective_cgmlst_scheme(sid)
+                if scheme:
+                    schemes.append(scheme)
+            # 与 cgmlst.smk:236-277 保持一致：至少 2 株启用了 cgmlst/wgmlst 且共享
+            # 同一个非空 scheme 才构成 cohort 目标。
+            if len(schemes) >= 2 and len(set(schemes)) == 1:
                 targets.append(str(Path(run_dir) / "cgmlst" / group / "cgmlst_summary.json"))
     return targets
 
@@ -278,16 +340,20 @@ def _write_run_samples(deployed: Path, params: dict[str, Any], run_dir: Path) ->
     if not rows:
         return None
     target = run_dir / ".bacmap_samples.tsv"
+    tmp = run_dir / f".bacmap_samples.{os.getpid()}.tmp"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="utf-8", newline="") as fh:
+        with tmp.open("w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(
                 fh, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore"
             )
             writer.writeheader()
             for row in rows:
                 writer.writerow(row)
+        os.replace(tmp, target)
     except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         logger.warning("cannot write run-scoped samples.tsv", exc_info=True)
         return None
     return target
@@ -550,6 +616,8 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
             params,
             env_overrides,
         )
+        if task_id and _task_state_cancelled(task_id, str(home)):
+            return prelim
         if prelim.returncode == 0:
             _progress(params, "prelim_ready")
         # 阶段2：最终 summary（注释在此自然垫底）+ 失败语义与历史一致。
@@ -624,34 +692,57 @@ def _fastqs(home: Path, samples: list[str]) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 
-def _memory_arbiter() -> Any:
+def _memory_arbiter(home: Path | None = None) -> Any:
     """构建本地模型资源仲裁器（ADR-17 / §4.5 ``[llm.resources]``）。
 
     模型与管线同机（co_located=true）时启用：内存密集步骤前检查可用内存，
-    不足则 POST /unload 释放 Strata，步骤后 /load 恢复；模型独立主机时直通。
-    测试可 monkeypatch 本函数以隔离内存探测与网络。
+    不足则 POST /unload 释放 Strata，步骤后 /load 恢复；模型独立主机或仅配置
+    云端端点时直通。测试可 monkeypatch 本函数以隔离内存探测与网络。
     """
     from bacmap.agent.llm.arbitration import StrataArbiter
     from bacmap.agent.llm.endpoints import load_llm_config
     from bacmap.config import config_path
 
-    cfg = load_llm_config(config_path())
+    cfg = load_llm_config(config_path(home))
     if not cfg.resources.co_located:
         return StrataArbiter(enabled=False)
-    admin_url = "http://127.0.0.1:8080"
-    endpoint = cfg.endpoints.get("strata") or next(iter(cfg.endpoints.values()), None)
-    if endpoint is not None:
-        if endpoint.admin_url:
-            admin_url = endpoint.admin_url
-        else:
-            admin_url = endpoint.base_url.rstrip("/")
-            if admin_url.endswith("/v1"):
-                admin_url = admin_url[: -len("/v1")]
+    local_endpoints = [
+        ep
+        for ep in cfg.endpoints.values()
+        if ep.enabled and ep.location in {"local", "lan"}
+    ]
+    strata = cfg.endpoints.get("strata")
+    endpoint = (
+        strata
+        if strata is not None and strata.enabled and strata.location in {"local", "lan"}
+        else (local_endpoints[0] if local_endpoints else None)
+    )
+    if endpoint is None:
+        if cfg.endpoints:
+            # Only cloud/disabled endpoints are configured; never probe a cloud URL
+            # as a local Strata admin endpoint.
+            return StrataArbiter(enabled=False)
+        admin_url = "http://127.0.0.1:8080"
+    elif endpoint.admin_url:
+        admin_url = endpoint.admin_url
+    else:
+        admin_url = endpoint.base_url.rstrip("/")
+        if admin_url.endswith("/v1"):
+            admin_url = admin_url[: -len("/v1")]
     return StrataArbiter(
         admin_url=admin_url,
         enabled=True,
         min_free_gb=cfg.resources.min_free_ram_gb_for_heavy_steps,
     )
+
+
+_DEFAULT_MEMORY_ARBITER = _memory_arbiter
+
+
+def _memory_arbiter_for(home: Path | None) -> Any:
+    if _memory_arbiter is _DEFAULT_MEMORY_ARBITER:
+        return _memory_arbiter(home)
+    return _memory_arbiter()
 
 
 def _progress(params: dict[str, Any], step: str) -> None:
@@ -673,7 +764,8 @@ def _step_run(params: dict[str, Any]) -> dict[str, Any]:
     started_at = datetime.now(UTC)
     try:
         _progress(params, "pipeline")
-        with _memory_arbiter().heavy_step():
+        home_p = Path(params["home"]) if params.get("home") else None
+        with _memory_arbiter_for(home_p).heavy_step():
             proc = _run_snakemake(params)
     except Exception as exc:  # 记录而非静默：失败以 FAILED + message 呈现，不留裸 DBOS 堆栈
         logger.exception("analyze step failed")
@@ -712,8 +804,10 @@ def _latest_baseline_version(home: Path) -> str | None:
     db = home / "baseline.sqlite"
     if not db.is_file():
         return None
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10)) as conn:
             row = conn.execute(
                 "SELECT MAX(version) FROM baseline_releases"
             ).fetchone()
@@ -780,65 +874,92 @@ def mark_task_terminal(home: Path, task_id: str, result: dict[str, Any]) -> bool
     event_log = EventLog(db)
     # 状态迁移 + TASK_STATE 事件 + finished 通知同事务提交（崩溃可重试且不丢
     # 事件/通知）；网络投递由后台 notifier 负责，绝不在 DBOS 步骤里同步 HTTP。
-    with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
+    with closing(sqlite3.connect(db, timeout=30, isolation_level=None)) as conn:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
+        has_fin = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='approval_finalizations'"
+            ).fetchone()
+        )
+        fin_guard = (
+            " AND NOT EXISTS (SELECT 1 FROM approval_finalizations"
+            " WHERE task_id = tasks.task_id AND status = 'pending')"
+            if has_fin
+            else ""
+        )
         now = datetime.now(UTC).isoformat()
         terminal = state.value in {"succeeded", "failed", "cancelled"}
-        if "finished_at" in cols and terminal:
-            changed = (
-                conn.execute(
-                    "UPDATE tasks SET state = ?, message = COALESCE(?, message),"
-                    " updated_at = ?, finished_at = CASE WHEN finished_at IS NULL"
-                    " OR finished_at = '' THEN ? ELSE finished_at END"
-                    " WHERE task_id = ? AND state = ?",
-                    (state.value, message, now, now, task_id, "running"),
-                ).rowcount
-                > 0
-            )
-        else:
-            changed = (
-                conn.execute(
-                    "UPDATE tasks SET state = ?, message = COALESCE(?, message), updated_at = ?"
-                    " WHERE task_id = ? AND state = ?",
-                    (state.value, message, now, task_id, "running"),
-                ).rowcount
-                > 0
-            )
-        if changed:
-            task_type_row = conn.execute(
-                "SELECT task_type FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            task_type = (
-                str(task_type_row[0])
-                if task_type_row is not None and task_type_row[0]
-                else ""
-            )
-            event_payload: dict[str, Any] = {
-                "state": state.value,
-                "message": message or "",
-            }
-            if task_type:
-                event_payload["task_type"] = task_type
-            affected = result.get("affected_strain_ids")
-            if isinstance(affected, list):
-                event_payload["affected_strain_ids"] = [
-                    str(item) for item in affected if str(item).strip()
-                ]
-            event_log.append_on(
-                conn,
-                EventType.TASK_STATE,
-                task_id=task_id,
-                actor="engine",
-                payload=event_payload,
-                data_class=DataClass.D2,
-            )
-            notifications.append_on(
-                conn,
-                task_id,
-                "paused" if state is TaskState.PAUSED else "finished",
-                state=state.value,
-                progress_pct=None if state is TaskState.PAUSED else 100,
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if "finished_at" in cols and terminal:
+                changed = (
+                    conn.execute(
+                        "UPDATE tasks SET state = ?, message = COALESCE(?, message),"  # noqa: S608
+                        " updated_at = ?, finished_at = CASE WHEN finished_at IS NULL"
+                        " OR finished_at = '' THEN ? ELSE finished_at END"
+                        " WHERE task_id = ? AND state = ?" + fin_guard,
+                        (state.value, message, now, now, task_id, "running"),
+                    ).rowcount
+                    > 0
+                )
+            else:
+                changed = (
+                    conn.execute(
+                        "UPDATE tasks SET state = ?, message = COALESCE(?, message),"  # noqa: S608
+                        " updated_at = ? WHERE task_id = ? AND state = ?" + fin_guard,
+                        (state.value, message, now, task_id, "running"),
+                    ).rowcount
+                    > 0
+                )
+            if changed:
+                task_type_row = conn.execute(
+                    "SELECT task_type FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                task_type = (
+                    str(task_type_row[0])
+                    if task_type_row is not None and task_type_row[0]
+                    else ""
+                )
+                event_payload: dict[str, Any] = {
+                    "state": state.value,
+                    "message": message or "",
+                }
+                if task_type:
+                    event_payload["task_type"] = task_type
+                affected = result.get("affected_strain_ids")
+                if isinstance(affected, list):
+                    event_payload["affected_strain_ids"] = [
+                        str(item) for item in affected if str(item).strip()
+                    ]
+                event_log.append_on(
+                    conn,
+                    EventType.TASK_STATE,
+                    task_id=task_id,
+                    actor="engine",
+                    payload=event_payload,
+                    data_class=DataClass.D2,
+                )
+                if state is TaskState.AWAITING_APPROVAL:
+                    notif_kind = "awaiting_approval"
+                    notif_pct: int | None = 90
+                elif state is TaskState.PAUSED:
+                    notif_kind = "paused"
+                    notif_pct = None
+                else:
+                    notif_kind = "finished"
+                    notif_pct = 100
+                notifications.append_on(
+                    conn,
+                    task_id,
+                    notif_kind,
+                    state=state.value,
+                    progress_pct=notif_pct,
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
     return changed
 
 
@@ -1372,11 +1493,13 @@ def _task_row_state(task_id: str, home_s: str) -> str:
     """读取任务行当前 state；库/行缺失或读取失败返回空串（未知按运行中处理？→不得）。"""
     import sqlite3
 
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     db = Path(home_s) / "tasks.sqlite"
     if not db.is_file() or not task_id:
         return ""
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=5.0)) as conn:
             row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     except sqlite3.Error:
         return ""
@@ -1419,6 +1542,8 @@ def _stopped_envelope(task_id: str, state: str) -> dict[str, Any]:
         "cancelled": "CANCELLED",
         "paused": "PAUSED",
         "failed": "FAILED",
+        "succeeded": "SUCCEEDED",
+        "awaiting_approval": "AWAITING_APPROVAL",
     }.get(state, "CANCELLED")
     return {
         "status": status,
@@ -1428,8 +1553,13 @@ def _stopped_envelope(task_id: str, state: str) -> dict[str, Any]:
     }
 
 
+_WORKFLOW_STOP_STATES = frozenset(
+    {"cancelled", "failed", "paused", "succeeded", "awaiting_approval"}
+)
+
+
 def _workflow_guard(params: dict[str, Any]) -> dict[str, Any] | None:
-    """统一工作流/副作用守卫：任务行进入 cancelled/paused/failed 即返回停止信封。
+    """统一工作流/副作用守卫：任务行进入终态/暂停/待审即返回停止信封。
 
     返回 None 表示可继续；非 None 时调用方必须立即返回且不执行任何后续副作用
     （建 run、切别名、入库、LLM/远程调用、写库等）。
@@ -1439,17 +1569,18 @@ def _workflow_guard(params: dict[str, Any]) -> dict[str, Any] | None:
     if not task_id:
         return None
     state = _task_row_state(task_id, home_s)
-    if state not in {"cancelled", "failed", "paused"}:
+    if state not in _WORKFLOW_STOP_STATES:
         return None
     envelope = (
         _cancelled_envelope(task_id)
         if state == "cancelled"
         else _stopped_envelope(task_id, state)
     )
-    try:
-        _step_mark_terminal(params, envelope)
-    except Exception:  # 观察/落库失败不改变“停止”决定
-        logger.warning("workflow guard mark terminal failed for %s", task_id, exc_info=True)
+    if state in {"cancelled", "failed", "paused"}:
+        try:
+            _step_mark_terminal(params, envelope)
+        except Exception:  # 观察/落库失败不改变“停止”决定
+            logger.warning("workflow guard mark terminal failed for %s", task_id, exc_info=True)
     return envelope
 
 
@@ -1471,7 +1602,7 @@ def _stopped_output(params: dict[str, Any]) -> dict[str, Any] | None:
     if not task_id:
         return None
     state = _task_row_state(task_id, home_s)
-    if state not in {"cancelled", "failed", "paused"}:
+    if state not in _WORKFLOW_STOP_STATES:
         return None
     return (
         _cancelled_envelope(task_id)
@@ -1736,7 +1867,9 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     from bacmap.agent.sandbox.access import (
         allowed_roots,
         build_access,
+        reject_protected_home_path,
         role_allowed_roots,
+        validate_input_path,
     )
     from bacmap.store.datasets import DatasetRegistry
 
@@ -1760,12 +1893,17 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     datasets: list[Any] = []
     input_paths = params.get("input_paths") or []
     if input_paths:
+        validated_paths: list[Path] = []
+        for path in input_paths:
+            resolved_in = validate_input_path(path)
+            reject_protected_home_path(resolved_in, home)
+            validated_paths.append(resolved_in)
         registry = DatasetRegistry(home / "gom.sqlite")
         try:
-            for path in input_paths:
+            for resolved_in in validated_paths:
                 datasets.append(
                     registry.register(
-                        path,
+                        resolved_in,
                         registered_by=params.get("submitted_by", "task"),
                         data_class=params.get("input_data_class", "D3"),
                     )
@@ -2166,7 +2304,19 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     workspace.mkdir(parents=True, exist_ok=True)
 
     # 数据零拷贝登记（同 mine：SHA256 证据链）→ 只读挂载
-    source = Path(str(params.get("data_path", "")))
+    raw_source = str(params.get("data_path", ""))
+    try:
+        from bacmap.agent.sandbox.access import (
+            reject_protected_home_path,
+            validate_input_path,
+        )
+
+        source = validate_input_path(raw_source)
+        reject_protected_home_path(source, home)
+    except Exception as exc:
+        return _advstats_failure_result(
+            home, task_id, params, f"数据表路径未通过安全校验：{exc}"
+        )
     if not source.is_file():
         return _advstats_failure_result(
             home, task_id, params, f"数据表不存在：{source}"
@@ -2839,8 +2989,12 @@ def _resolve_affected_strains(
             logger.warning("affected-strain library link lookup failed", exc_info=True)
     index_db = home / "gom.sqlite"
     if index_db.is_file() and (isolate_ids or specimen_ids):
+        from bacmap.store._sqlite import sqlite_ro_uri
+
         try:
-            with closing(sqlite3.connect(f"file:{index_db}?mode=ro", uri=True, timeout=10)) as conn:
+            with closing(
+                sqlite3.connect(sqlite_ro_uri(index_db), uri=True, timeout=10)
+            ) as conn:
                 for column, ids in (("isolate_id", isolate_ids), ("specimen_id", specimen_ids)):
                     if not ids:
                         continue
@@ -3685,19 +3839,23 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
     # Snakemake 视既有 annotation.json 为最新产物，不会写 disabled 占位。
     annotation = "annotation" in steps
     request = run_dir / ".bacmap_request.json"
+    req_tmp = run_dir / f".bacmap_request.{os.getpid()}.tmp"
     try:
-        request.write_text(
+        req_tmp.write_text(
             json.dumps(
                 {"samples": list(params["samples"]), "annotation": annotation},
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
+        os.replace(req_tmp, request)
     except OSError:
+        with contextlib.suppress(OSError):
+            req_tmp.unlink(missing_ok=True)
         logger.warning("cannot write reanalyze request manifest", exc_info=True)
 
     try:
-        with _memory_arbiter().heavy_step():
+        with _memory_arbiter_for(home).heavy_step():
             deployed = _deploy_for_home(home)
             _verify_deployed_project_root(deployed, home)
             runner = WorkflowRunner(deployed_dir=deployed, timeout=params.get("timeout", 12 * 3600))
@@ -3708,7 +3866,41 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
                 "workdir": f"results/runs/{params['task_id']}",
                 "project_root": str(home),
             }
-            cores = _snakemake_cores(deployed, params)
+            run_samples = _write_run_samples(deployed, params, run_dir)
+            if run_samples is not None:
+                overrides["samples_file"] = str(run_samples)
+            selection_path = run_dir / "tool_selection.yaml"
+            if selection_path.is_file():
+                overrides["tool_selection"] = str(selection_path)
+            from bacmap.core.pipeline.resources import workflow_config
+            from bacmap.core.resources import detect_resources, plan_resources
+
+            cfg = workflow_config(home)
+            configured_cores = _snakemake_cores(deployed, {})
+            try:
+                configured_threads = int(cfg.get("threads") or configured_cores)
+            except (TypeError, ValueError):
+                configured_threads = configured_cores
+            resource_plan = plan_resources(
+                detect_resources(home),
+                profile=str(
+                    params.get("resource_profile") or cfg.get("resource_profile") or "auto"
+                ),
+                configured_cores=configured_cores,
+                configured_threads=configured_threads,
+                requested_cores=params.get("cores"),
+                requested_threads=params.get("threads"),
+            )
+            cores = resource_plan.cores
+            overrides["threads"] = str(resource_plan.threads)
+            env_overrides: dict[str, str] = {
+                "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
+                "BACMAP_HOME": str(home),
+                "BACMAP_SNAKEMAKE_MEM_MB": str(resource_plan.mem_budget_mb),
+            }
+            pipeline_manifest_path = run_dir / ".bacmap_pipeline.json"
+            if pipeline_manifest_path.is_file():
+                env_overrides["BACMAP_PIPELINE_MANIFEST"] = str(pipeline_manifest_path)
             # 部分重跑同样步级推送，但只推本次真正再生的产物：reanalyze 复用
             # 同一 run 目录，原始运行的旧产物（mtime 早于监听启动）不重推。
             import time as _time
@@ -3732,10 +3924,7 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
                     home,
                     str(params["task_id"]),
                     params,
-                    {
-                        "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
-                        "BACMAP_HOME": str(home),
-                    },
+                    env_overrides,
                     link_alias=False,
                 )
             finally:
@@ -3781,6 +3970,20 @@ def _step_preflight_reanalyze(params: dict[str, Any]) -> dict[str, Any] | None:
         "failure_message": preflight.failure_message() if not preflight.ok else "",
         "decisions": [str(item.name) for item in preflight.decisions],
     }
+
+
+@DBOS.step()
+def _step_link_run_results(home_s: str, task_id: str, samples: list[str]) -> None:
+    from bacmap.store.results_layout import link_run_results
+
+    link_run_results(Path(home_s), task_id, samples)
+
+
+@DBOS.step()
+def _step_mark_run_ingested(run_id: str, home_s: str) -> None:
+    from bacmap.store import runs as runs_store
+
+    runs_store.mark_ingested(run_id, Path(home_s) / "runs.sqlite")
 
 
 @DBOS.workflow()
@@ -3866,12 +4069,10 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
         _step_mark_terminal(params, failed)
         return failed
 
-    from bacmap.store.results_layout import link_run_results
-
     stopped = _workflow_guard(params)
     if stopped is not None:
         return stopped
-    link_run_results(home, str(params["task_id"]), samples)
+    _step_link_run_results(str(home), str(params["task_id"]), samples)
     stopped = _workflow_guard(params)
     if stopped is not None:
         return stopped
@@ -3889,7 +4090,7 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
         stopped = _workflow_guard(params)
         if stopped is not None:
             return stopped
-        summary = _load_summary(home, sample, Path(run_dir))
+        summary = _step_load_summary(str(home), sample, str(run_dir))
         object_id: str | None = None
         if summary:
             object_id = _step_ingest_gom(str(home), sample, run["run_id"], summary)
@@ -3898,13 +4099,10 @@ def reanalyze_workflow(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
             _step_record_gate(str(home), object_id, gate_out)
         out["gates"][sample] = gate_out
         out.setdefault("reports", {})[sample] = _step_report(sample, run_dir)
-    from bacmap.store import runs as runs_store
-
-    runs_store.mark_ingested(run["run_id"], home / "runs.sqlite")
+    _step_mark_run_ingested(run["run_id"], str(home))
     # reanalyze 与 analyze 保持同一冷热布局：成功收尾压缩冷产物（含本次重跑
-    # annotation 留下的新明文文件）。
-    if Path(run_dir).is_dir():
-        out["compacted"] = _step_compact(str(run_dir), samples)
+    # annotation 留下的新明文文件）。无条件走 DBOS step，避免工作流体读盘分支。
+    out["compacted"] = _step_compact(str(run_dir), samples)
     if any(gate["verdict"] != "pass" for gate in out["gates"].values()):
         out["status"] = "AWAITING_APPROVAL"
     stopped = _workflow_guard(params)

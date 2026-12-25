@@ -11,7 +11,6 @@ import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -278,6 +277,11 @@ class ScriptParams(BaseModel):
     objective: str = Field(default="", max_length=500)
     image: str = Field(default="docker://python:3.12-slim", max_length=200)
 
+    @field_validator("image")
+    @classmethod
+    def _check_image(cls, value: str) -> str:
+        return _validate_env_base(value)
+
 
 def _reject_script_json_constant(value: str) -> Any:
     raise ValueError(f"non-finite JSON constant is not allowed: {value}")
@@ -435,6 +439,8 @@ def script_python(ctx: OperatorContext) -> dict[str, Any]:
             command=("python", "/workspace/analysis.py"),
             workspace=sandbox,
             timeout_s=3600,
+            cpu=2,
+            mem_gb=4,
         )
     )
     log = {
@@ -458,16 +464,17 @@ def script_python(ctx: OperatorContext) -> dict[str, Any]:
 
 
 def _validate_env_base(base: str) -> str:
+    from bacmap.research.config import validate_image_base
+
     value = str(base)
     if (
         not value
         or value != value.strip()
         or len(value) > 200
         or ".." in value
-        or not _ENV_BASE_RE.fullmatch(value)
     ):
         raise ValueError(f"invalid env.build base image reference: {base!r}")
-    return value
+    return validate_image_base(value)
 
 
 def _validate_apt_packages(values: list[str]) -> list[str]:
@@ -495,18 +502,12 @@ def _validate_pip_specs(values: list[str]) -> list[str]:
 
 
 def _validate_http_url(value: str, label: str) -> str:
+    from bacmap.research.config import validate_http_url
+
     text = str(value)
-    if (
-        not text
-        or text != text.strip()
-        or len(text) > 500
-        or any(ch.isspace() or ord(ch) < 32 for ch in text)
-    ):
+    if len(text) > 500:
         raise ValueError(f"invalid env.build {label}: {value!r}")
-    parts = urlsplit(text)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
-        raise ValueError(f"env.build {label} must be an http(s) URL: {value!r}")
-    return text
+    return validate_http_url(text, f"env.build {label}")
 
 
 def _validate_env_tag(tag: str, digest: str) -> str:
@@ -598,6 +599,10 @@ def render_env_dockerfile(params: dict[str, Any], *, proxy: str = "", pypi: str 
             + " ".join(shlex.quote(req) for req in pip)
         )
     if parsed.script:
+        import hashlib
+
+        script_sha = hashlib.sha256(parsed.script.encode("utf-8")).hexdigest()
+        lines.append(f"# setup.sh sha256={script_sha}")
         lines.append("COPY setup.sh /tmp/setup.sh")
         lines.append("RUN bash /tmp/setup.sh")
     return "\n".join(lines) + "\n"
@@ -672,7 +677,11 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
         tag = _validate_env_tag(parsed.tag, digest)
     except ValueError as exc:
         raise OperatorError("invalid_tag", str(exc)) from exc
+    import shutil
+
     workdir = ctx.workdir / "build"
+    if workdir.exists():
+        shutil.rmtree(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
     if parsed.script:
@@ -686,6 +695,8 @@ def env_build(ctx: OperatorContext) -> dict[str, Any]:
             tag=tag,
             network=True,
             timeout_s=3600,
+            cpu=2,
+            mem_gb=8,
         )
     )
     image_id = str(result.image_id or "").strip()

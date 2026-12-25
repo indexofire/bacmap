@@ -11,10 +11,14 @@ import { fmtBytes, fmtTime, jsonText, shortId } from '../lib/format'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useToast } from '../composables/useToast'
 import { publishPageContext } from '../composables/usePageContext'
+import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const toast = useToast()
 const breadcrumbs = useBreadcrumbs()
+const { hasPermission } = useAuth()
+const requestGuard = useLatestRequest()
 const id = String(route.params.id)
 
 const view = ref<DagView | null>(null)
@@ -36,7 +40,9 @@ const nodes = computed(() => view.value?.nodes ?? [])
 const artifacts = computed(() => view.value?.artifacts ?? [])
 const cacheHits = computed(() => nodes.value.filter((row) => row.cache_hit === 1).length)
 const canResume = computed(() => run.value?.state === 'paused')
-const canApprove = computed(() => run.value?.state === 'awaiting_approval')
+const canApprove = computed(
+  () => run.value?.state === 'awaiting_approval' && hasPermission('task.approve'),
+)
 const canCancel = computed(
   () => !!run.value && ['pending', 'running', 'paused', 'awaiting_approval'].includes(run.value.state),
 )
@@ -81,17 +87,18 @@ function transportError(exc: unknown): string {
 
 async function load(silent = false) {
   if (unmounted) return
+  const token = requestGuard.next()
   if (!silent) loading.value = true
   try {
     const next = await api.researchDag(id)
-    if (unmounted) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     view.value = next
     error.value = ''
   } catch (exc) {
-    if (unmounted) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = transportError(exc)
   } finally {
-    if (!unmounted) {
+    if (!unmounted && requestGuard.isCurrent(token)) {
       loading.value = false
       schedule()
     }
@@ -236,6 +243,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   unmounted = true
+  requestGuard.invalidate()
   if (timer) window.clearTimeout(timer)
   if (followUpTimer) window.clearTimeout(followUpTimer)
   timer = undefined
@@ -313,6 +321,8 @@ onBeforeUnmount(() => {
           <input
             v-model="signature"
             class="input"
+            type="password"
+            autocomplete="off"
             placeholder="签名（必填）"
             aria-label="审核签名（必填）"
             required

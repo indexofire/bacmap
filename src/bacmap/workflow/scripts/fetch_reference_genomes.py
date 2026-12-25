@@ -12,9 +12,13 @@ NCBI E-utilities `efetch` 取 FASTA，拼成单库参考（多复制子按顺序
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import os
 import sys
+import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -22,12 +26,31 @@ from typing import Any
 _EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def _fetch_fasta(accession: str, *, email: str | None = None, timeout: int = 120) -> str:
     """取单个 accession 的 FASTA（NCBI efetch）。失败抛 OSError。"""
-    params = f"db=nuccore&id={accession}&rettype=fasta&retmode=text&tool=bacmap"
+    query: dict[str, str] = {
+        "db": "nuccore",
+        "id": accession,
+        "rettype": "fasta",
+        "retmode": "text",
+        "tool": "bacmap",
+    }
     if email:
-        params += f"&email={email}"
-    url = f"{_EFETCH}?{params}"
+        query["email"] = email
+    url = f"{_EFETCH}?{urllib.parse.urlencode(query)}"
     req = urllib.request.Request(url, headers={"User-Agent": "bacmap/ref-fetch"})  # noqa: S310
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         text = resp.read().decode("utf-8", errors="replace")
@@ -63,7 +86,7 @@ def _register_manifest(refs_dir: Path, entries: list[dict[str, str]]) -> None:
     payload["databases"] = [d for d in payload["databases"] if d.get("name") not in names]
     payload["databases"].extend(entries)
     refs_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def main() -> int:
@@ -82,7 +105,7 @@ def main() -> int:
     manifest = yaml.safe_load(Path(args.manifest).read_text(encoding="utf-8")) or {}
     genomes = manifest.get("genomes") or {}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
@@ -90,7 +113,18 @@ def main() -> int:
     for group, spec in genomes.items():
         if only and group not in only:
             continue
-        out = out_dir / str(spec["out"])
+        raw_out = str(spec.get("out") or "").strip()
+        out = (out_dir / raw_out).resolve()
+        if not raw_out or not out.is_relative_to(out_dir) or out == out_dir:
+            results.append(
+                {
+                    "group": group,
+                    "out": raw_out,
+                    "status": "failed",
+                    "error": f"unsafe output path outside out-dir: {raw_out!r}",
+                }
+            )
+            continue
         version = str(spec.get("version", ""))
         if out.is_file() and not args.force:
             results.append({"group": group, "out": str(out), "status": "present"})
@@ -104,7 +138,7 @@ def main() -> int:
         except (OSError, ValueError) as exc:
             results.append({"group": group, "out": str(out), "status": "failed", "error": str(exc)})
             continue
-        out.write_text(fasta, encoding="utf-8")
+        _atomic_write_text(out, fasta)
         results.append({"group": group, "out": str(out), "status": "fetched"})
         registered.append(
             {"name": f"ref:{group}", "version": version, "checksum": _sha256_file(out)}

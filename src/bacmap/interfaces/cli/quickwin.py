@@ -59,12 +59,11 @@ def run_species_ls(args: argparse.Namespace) -> None:
     for code, entry in sorted(registry.pathogens.items()):
         if not entry.enabled:
             continue
-        if args.query and args.query.lower() not in (
-            code.lower(),
-            entry.display_name.lower(),
-            " ".join(entry.gside_labels).lower(),
-        ):
-            continue
+        if args.query:
+            q = args.query.lower()
+            haystack = " ".join((code, entry.display_name, *entry.gside_labels)).lower()
+            if q not in haystack:
+                continue
         rows.append(
             {
                 "code": code,
@@ -173,7 +172,7 @@ def run_reference_ls(args: argparse.Namespace) -> None:
 
     from bacmap.tools.services import list_reference_genomes
 
-    raw = list_reference_genomes({})
+    raw = list_reference_genomes({}, home=getattr(args, "home", None))
     try:
         payload = _json.loads(raw)
     except ValueError:
@@ -182,10 +181,13 @@ def run_reference_ls(args: argparse.Namespace) -> None:
     if args.json:
         safe_print(_json.dumps(payload, ensure_ascii=False, indent=2))
         return
-    for g in payload.get("groups", []):
+    rows = payload.get("genomes") or payload.get("groups") or []
+    for g in rows:
         status = "present" if g.get("present") else "missing"
         safe_print(f"  {g.get('group', '')!s:<16} {g.get('version', '-') or '-'!s:<10} {status}")
-    safe_print(str(payload.get("hint", "")))
+    hint = payload.get("hint") or payload.get("fetch_command") or ""
+    if hint:
+        safe_print(str(hint))
 
 
 _BASH_COMPLETION = """\

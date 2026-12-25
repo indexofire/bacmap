@@ -7,18 +7,19 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 
 from __future__ import annotations
 
+import gzip
 import json
-import os
 import re
 from collections import Counter
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from typing import IO, Any
 
 from ._common import (
     _detect_format,
     _ensure_biopython,
-    _resolve_path,
     _validate_input_file,
+    _validate_output_file,
     logger,
     tool_handler,
 )
@@ -26,6 +27,17 @@ from ._common import (
 _BIOPYTHON_ERROR = (
     "Biopython is required but not installed in this environment (run `pixi install`)."
 )
+
+
+@contextmanager
+def _open_seq_text(path: str) -> Iterator[IO[str]]:
+    """Open plain or .gz sequence files in text mode."""
+    if path.lower().endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            yield fh
+    else:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            yield fh
 
 
 @tool_handler
@@ -44,7 +56,8 @@ def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         from Bio import SeqIO
 
-        records = list(SeqIO.parse(path, fmt))
+        with _open_seq_text(path) as fh:
+            records = list(SeqIO.parse(fh, fmt))
     except Exception as e:
         logger.exception("seq_stats failed to parse %s file", fmt)
         return json.dumps({"error": f"Failed to parse {fmt} file: {e}"})
@@ -182,17 +195,19 @@ def _get_sequence(args: dict[str, Any]) -> tuple[str, str]:
     filepath = args.get("file")
     if not filepath:
         return "", "Provide 'sequence' or 'file'."
-    path = _resolve_path(filepath)
-    if not os.path.isfile(path):
-        return "", f"File not found: {path}"
+    resolved, err = _validate_input_file(str(filepath))
+    if resolved is None:
+        return "", err
+    path = str(resolved)
     if not _ensure_biopython():
         return "", _BIOPYTHON_ERROR
     from Bio import SeqIO
 
     rid = args.get("record_id")
-    for rec in SeqIO.parse(path, _detect_format(path)):
-        if rid is None or rec.id == rid:
-            return str(rec.seq).upper(), ""
+    with _open_seq_text(path) as fh:
+        for rec in SeqIO.parse(fh, _detect_format(path)):
+            if rid is None or rec.id == rid:
+                return str(rec.seq).upper(), ""
     return "", f"Record '{rid}' not found in {path}."
 
 
@@ -346,7 +361,11 @@ def _seq_kmer_count(args: dict[str, Any]) -> str:
     ]
     out_file = args.get("output_file")
     if out_file:
-        with open(_resolve_path(str(out_file)), "w") as f:
+        out_path, out_err = _validate_output_file(str(out_file), label="output_file")
+        if out_path is None:
+            return json.dumps({"error": out_err})
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as f:
             for km, cnt in kmers.most_common():
                 f.write(f"{km}\t{cnt}\n")
     return json.dumps({"k": k, "unique_kmers": len(kmers), "top": top_kmers})
@@ -457,6 +476,42 @@ def _find_orfs(seq: str, min_codons: int = 30) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _analyze_single_fastq(
+    path: str, sample_reads: int
+) -> tuple[dict[str, Any], list[int], list[float]]:
+    from Bio import SeqIO
+
+    lengths: list[int] = []
+    quals_per_pos: dict[int, list[float]] = {}
+    seqs: list[str] = []
+    n = 0
+    with _open_seq_text(path) as fh:
+        for rec in SeqIO.parse(fh, "fastq"):
+            if sample_reads and n >= sample_reads:
+                break
+            lengths.append(len(rec))
+            seqs.append(str(rec.seq).upper())
+            for i, q in enumerate(rec.letter_annotations.get("phred_quality", [])):
+                quals_per_pos.setdefault(i, []).append(q)
+            n += 1
+
+    file_report: dict[str, Any] = {
+        "file": path,
+        "reads_sampled": n,
+        "length_min": min(lengths) if lengths else 0,
+        "length_max": max(lengths) if lengths else 0,
+        "length_mean": round(sum(lengths) / len(lengths), 2) if lengths else 0,
+        "per_position_mean_q": [
+            round(sum(v) / len(v), 2) for _, v in sorted(quals_per_pos.items())[:200]
+        ],
+    }
+    if seqs:
+        unique = len(set(seqs))
+        file_report["duplication_rate"] = round(1 - unique / len(seqs), 4)
+    quals = [q for v in quals_per_pos.values() for q in v]
+    return file_report, lengths, quals
+
+
 @tool_handler
 def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
     files = args.get("files", [])
@@ -471,56 +526,44 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
     all_q: list[float] = []
     analyzed_paths: list[str] = []
 
+    md_arg = args.get("report_file")
+    md_path = None
+    if md_arg:
+        md_path, md_err = _validate_output_file(str(md_arg), label="report_file")
+        if md_path is None:
+            return json.dumps({"error": md_err})
+
+    adapter_arg = args.get("adapter_file")
+    adapter_path_obj = None
+    if adapter_arg:
+        adapter_path_obj, adapter_err = _validate_input_file(
+            str(adapter_arg), not_found_label="Adapter file"
+        )
+        if adapter_path_obj is None and "Access denied" in adapter_err:
+            return json.dumps({"error": adapter_err})
+
     for fp in files:
-        path = _resolve_path(str(fp))
-        if not os.path.isfile(path):
-            report["files"].append({"file": path, "error": "not found"})
+        resolved, fp_err = _validate_input_file(str(fp), not_found_label="FASTQ file")
+        if resolved is None:
+            err_msg = "not found" if fp_err.startswith("FASTQ file not found") else fp_err
+            report["files"].append({"file": str(fp), "error": err_msg})
             continue
+        path = str(resolved)
         try:
-            from Bio import SeqIO
-
-            lengths = []
-            quals_per_pos: dict[int, list[float]] = {}
-            ids = []
-            n = 0
-            for rec in SeqIO.parse(path, "fastq"):
-                if sample_reads and n >= sample_reads:
-                    break
-                lengths.append(len(rec))
-                ids.append(rec.id)
-                for i, q in enumerate(rec.letter_annotations.get("phred_quality", [])):
-                    quals_per_pos.setdefault(i, []).append(q)
-                n += 1
-
-            file_report = {
-                "file": path,
-                "reads_sampled": n,
-                "length_min": min(lengths) if lengths else 0,
-                "length_max": max(lengths) if lengths else 0,
-                "length_mean": round(sum(lengths) / len(lengths), 2) if lengths else 0,
-                "per_position_mean_q": [
-                    round(sum(v) / len(v), 2) for _, v in sorted(quals_per_pos.items())[:200]
-                ],
-            }
+            file_report, lengths, quals = _analyze_single_fastq(path, sample_reads)
             all_lens.extend(lengths)
-            all_q.extend(q for v in quals_per_pos.values() for q in v)
-
-            # Duplication estimate
-            if ids:
-                unique = len(set(ids))
-                file_report["duplication_rate"] = round(1 - unique / len(ids), 4)
-
+            all_q.extend(quals)
             report["files"].append(file_report)
             analyzed_paths.append(path)
         except Exception as e:
             report["files"].append({"file": path, "error": str(e)})
 
     # Adapter check (all resolved FASTQ paths, not just the first raw argument)
-    adapter_arg = args.get("adapter_file")
-    adapter_path = _resolve_path(str(adapter_arg)) if adapter_arg else ""
-    if adapter_path and os.path.isfile(adapter_path) and analyzed_paths and all_lens:
+    if adapter_path_obj is not None and analyzed_paths and all_lens:
         try:
-            report["adapter_contamination"] = _check_adapters(analyzed_paths, adapter_path)
+            report["adapter_contamination"] = _check_adapters(
+                analyzed_paths, str(adapter_path_obj)
+            )
         except Exception as e:
             report["adapter_error"] = str(e)
 
@@ -532,9 +575,9 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
         report["summary"]["total_reads_sampled"] = len(all_lens)
         report["summary"]["length_distribution"] = _histogram(all_lens, 20)
 
-    md_arg = args.get("report_file")
-    if md_arg:
-        _write_fastq_md(_resolve_path(str(md_arg)), report)
+    if md_path is not None:
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_fastq_md(str(md_path), report)
 
     return json.dumps(report, indent=2)
 
@@ -545,18 +588,24 @@ def _check_adapters(
     from Bio import SeqIO
 
     paths = [fastq_paths] if isinstance(fastq_paths, str) else list(fastq_paths)
-    adapters = [str(r.seq) for r in SeqIO.parse(adapter_fasta, "fasta")]
+    with _open_seq_text(adapter_fasta) as afh:
+        adapters = [
+            seq_str
+            for r in SeqIO.parse(afh, "fasta")
+            if (seq_str := str(r.seq).strip().upper())
+        ]
     counts = {a[:20]: 0 for a in adapters}
     total = 0
     for fastq_path in paths:
-        for rec in SeqIO.parse(fastq_path, "fastq"):
-            if total >= 50000:
-                break
-            seq = str(rec.seq)
-            for a in adapters:
-                if a[:20] in seq:
-                    counts[a[:20]] += 1
-            total += 1
+        with _open_seq_text(fastq_path) as fh:
+            for rec in SeqIO.parse(fh, "fastq"):
+                if total >= 50000:
+                    break
+                seq = str(rec.seq).upper()
+                for a in adapters:
+                    if a[:20] in seq:
+                        counts[a[:20]] += 1
+                total += 1
         if total >= 50000:
             break
     return {
@@ -608,15 +657,21 @@ _BIO_FORMAT_MAP = {
 
 @tool_handler
 def seq_convert(args: dict[str, Any], **kwargs: Any) -> str:
-    inp = _resolve_path(args.get("input_file", ""))
+    inp_path, inp_err = _validate_input_file(
+        str(args.get("input_file", "")), not_found_label="Input"
+    )
     out_arg = args.get("output_file", "")
     out_fmt = args.get("output_format", "fasta")
 
-    if not os.path.isfile(inp):
-        return json.dumps({"error": f"Input not found: {inp}"})
+    if inp_path is None:
+        return json.dumps({"error": inp_err})
     if not out_arg:
         return json.dumps({"error": "Provide 'output_file'."})
-    outp = _resolve_path(out_arg)
+    out_path, out_err = _validate_output_file(str(out_arg), label="output_file")
+    if out_path is None:
+        return json.dumps({"error": out_err})
+    inp = str(inp_path)
+    outp = str(out_path)
     if not _ensure_biopython():
         return json.dumps({"error": _BIOPYTHON_ERROR})
 
@@ -626,7 +681,8 @@ def seq_convert(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         from Bio import SeqIO
 
-        records = list(SeqIO.parse(inp, in_fmt))
+        with _open_seq_text(inp) as fh:
+            records = list(SeqIO.parse(fh, in_fmt))
         if not records:
             return json.dumps({"error": f"No records in {inp} ({in_fmt})"})
         # GenBank/EMBL require molecule_type annotation — add a default if missing

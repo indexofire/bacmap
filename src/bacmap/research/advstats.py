@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -70,7 +71,7 @@ _R_RESERVED = frozenset(
 def _valid_identifier(name: str) -> bool:
     if not name or name in _R_RESERVED or not set(name) <= _IDENTIFIER_CHARS:
         return False
-    if name[0] == "_":
+    if name[0] == "_" or name[0].isdigit():
         return False
     if name[0] == "." and (len(name) == 1 or name[1].isdigit()):
         return False
@@ -246,7 +247,7 @@ fail <- function(msg) {{ writeLines(msg, stderr()); quit(save="no", status=1) }}
 emit <- function(payload) {{
   payload$method <- "{method}"
   payload$schema <- "{schema}"
-  write(toJSON(payload, auto_unbox=TRUE, digits=8), "/workspace/result.json")
+  write(toJSON(payload, auto_unbox=TRUE, digits=8, na="null"), "/workspace/result.json")
 }}
 """
 
@@ -290,7 +291,7 @@ vc <- as.data.frame(VarCorr(fit))
 emit(list(ok=TRUE, n=nrow(df), n_used=nobs(fit), estimates=estimates,
           diagnostics=list(random_group="{spec.group}",
                            random_variance=unname(vc$vcov[1]),
-                           groups=nlevels(as.factor(df${spec.group})))))
+                           groups=unname(ngrps(fit)[1]))))
 """
 
 
@@ -304,8 +305,10 @@ w1 <- weightit({spec.treatment} ~ {conf}, data=df, method="ps", estimand="ATE")
 des <- svydesign(ids=~1, weights=w1$weights, data=df)
 fit <- svyglm({spec.outcome} ~ {spec.treatment}, design=des, family=quasibinomial())
 co <- summary(fit)$coefficients
+if (is.null(dim(co)) || nrow(co) < 2) fail("treatment coefficient not estimable")
 tr <- rownames(co)[2]
 df_iptw <- degf(des)
+if (is.na(df_iptw) || df_iptw <= 0) fail("insufficient degrees of freedom")
 tcrit <- qt(1 - alpha / 2, df_iptw)
 est_iptw <- unname(co[2,1])
 se_iptw <- unname(co[2,2])
@@ -315,10 +318,13 @@ ests <- list(list(
   ci_high=exp(est_iptw + tcrit*se_iptw),
   p_value=unname(2*pt(-abs(est_iptw/se_iptw), df_iptw))))
 balance_summary <- paste(capture.output(summary(w1)), collapse="\\n")
+w_valid <- w1$weights[!is.na(w1$weights)]
+eff_n <- if (length(w_valid) > 0 && sum(w_valid^2) > 0) sum(w_valid)^2/sum(w_valid^2) else NA_real_
+max_w <- if (length(w_valid) > 0) max(w_valid) else NA_real_
 emit(list(ok=TRUE, n=nrow(df), n_used=sum(!is.na(w1$weights)), estimates=ests,
           diagnostics=list(estimand="ATE", method="ps",
-                           effective_n=sum(w1$weights)^2/sum(w1$weights^2),
-                           max_weight=max(w1$weights),
+                           effective_n=eff_n,
+                           max_weight=max_w,
                            df=df_iptw,
                            reference_distribution="t",
                            balance_summary=balance_summary)))
@@ -337,9 +343,13 @@ suppressPackageStartupMessages({{ library(survey) }})
 des <- svydesign(ids=~subclass, weights=md$weights, data=md)
 fit <- svyglm({spec.outcome} ~ {spec.treatment}, design=des, family=quasibinomial())
 co <- summary(fit)$coefficients
+if (is.null(dim(co)) || nrow(co) < 2) fail("treatment coefficient not estimable")
 s <- summary(m)
-confs <- c({",".join(f'"{c}"' for c in spec.confounders)})
-pick <- function(tab) tab[rownames(tab) %in% confs, "Std. Mean Diff."]
+pick <- function(tab) {{
+  vals <- tab[rownames(tab) != "distance", "Std. Mean Diff."]
+  vals <- vals[!is.na(vals)]
+  if (length(vals) == 0) NA_real_ else max(abs(vals))
+}}
 smd_before <- pick(s$sum.all)
 smd_after <- pick(s$sum.matched)
 ests <- list(list(
@@ -353,8 +363,8 @@ emit(list(ok=TRUE, n=nrow(df), n_used=nrow(md), estimates=ests,
                            subclasses=length(unique(md$subclass)),
                            matched_treated=sum(md${spec.treatment}==1),
                            matched_control=sum(md${spec.treatment}==0),
-                           max_abs_smd_before=max(abs(smd_before)),
-                           max_abs_smd_after=max(abs(smd_after)),
+                           max_abs_smd_before=smd_before,
+                           max_abs_smd_after=smd_after,
                            cluster="subclass")))
 """
 
@@ -378,13 +388,14 @@ def _survival_km(spec: AnalysisSpec) -> str:
     if not group:
         return header + f"""
 sf <- survfit(Surv({spec.time}, {spec.event}) ~ 1, data=df)
-emit(list(ok=TRUE, n=nrow(df), n_used=nrow(df), estimates=list(),
+emit(list(ok=TRUE, n=nrow(df), n_used=sum(sf$n), estimates=list(),
           diagnostics=list(median=sf_survmedian(sf))))
 """
     return header + f"""
 sf <- survfit(Surv({spec.time}, {spec.event}) ~ {group}, data=df)
 sd <- survdiff(Surv({spec.time}, {spec.event}) ~ {group}, data=df)
-emit(list(ok=TRUE, n=nrow(df), n_used=nrow(df),
+if (length(sd$n) < 2) fail("survival_km requires at least 2 non-empty strata")
+emit(list(ok=TRUE, n=nrow(df), n_used=sum(sf$n),
           estimates=list(list(name="log_rank_{group}",
                               chi_square=unname(sd$chisq), df=length(sd$n)-1,
                               p_value=unname(pchisq(sd$chisq, length(sd$n)-1,
@@ -399,7 +410,7 @@ def _cox(spec: AnalysisSpec) -> str:
     return f"""
 suppressPackageStartupMessages({{ library(survival) }})
 fit <- coxph(Surv({spec.time}, {spec.event}) ~ {rhs}, data=df)
-if (is.null(fit$coefficients)) fail("no events or singular model")
+if (is.null(fit$coefficients) || any(is.na(fit$coefficients))) fail("no events or singular model")
 ph <- cox.zph(fit)
 co <- summary(fit)$coefficients
 nms <- rownames(co)
@@ -430,6 +441,20 @@ def method_title(method: str) -> str:
     return _METHOD_TITLES.get(method, method)
 
 
+def _has_nonfinite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_nonfinite(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_nonfinite(v) for v in value)
+    return False
+
+
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def summarize(payload: dict[str, Any]) -> dict[str, Any]:
     """容器 result.json → 规范化研究结论（不判定、不补造字段）。"""
     if not isinstance(payload, dict):
@@ -438,6 +463,11 @@ def summarize(payload: dict[str, Any]) -> dict[str, Any]:
     n_used = payload.get("n_used")
     ok_value = payload.get("ok")
     ok = ok_value if isinstance(ok_value, bool) else False
+    estimates = payload.get("estimates", []) or []
+    nonfinite_err = ""
+    if ok and _has_nonfinite(estimates):
+        ok = False
+        nonfinite_err = "non-finite numeric value in statistical estimates"
     out: dict[str, Any] = {
         "schema": ADVSTATS_RESULT_SCHEMA,
         "method": method,
@@ -445,11 +475,11 @@ def summarize(payload: dict[str, Any]) -> dict[str, Any]:
         "ok": ok,
         "n": payload.get("n"),
         "n_used": n_used if n_used is not None else payload.get("n"),
-        "estimates": payload.get("estimates", []) or [],
+        "estimates": estimates,
         "diagnostics": payload.get("diagnostics", {}) or {},
     }
     if not ok:
-        error_value = payload.get("error")
+        error_value = nonfinite_err or payload.get("error")
         out["error"] = (
             str(error_value).strip()
             if error_value is not None and str(error_value).strip()
@@ -470,7 +500,7 @@ def parse_result_text(text: str) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(text, str) or not text.strip():
         return None, "result.json is empty"
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_nonfinite_constant)
     except (json.JSONDecodeError, ValueError) as exc:
         return None, f"result.json is not valid JSON: {exc}"
     if not isinstance(data, dict):

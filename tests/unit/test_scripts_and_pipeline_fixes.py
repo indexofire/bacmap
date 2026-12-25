@@ -115,7 +115,9 @@ class TestRunAnalysisCli:
         mod = self._load()
         seen: dict = {}
         monkeypatch.setattr(mod, "validate_all_sample_names", lambda: None)
-        monkeypatch.setattr(mod, "_cohort_targets", lambda *a, **k: [])
+        monkeypatch.setattr(
+            mod, "_cohort_targets", lambda *a, **k: ["results/snp/sal/snp_summary.json"]
+        )
 
         def fake_run(targets, cores=8, timeout=7200, config_overrides=None, env_overrides=None):
             seen.update(

@@ -37,7 +37,8 @@ def resolve_tool_selection_path(
     for env_name in ("BACMAP_TOOL_SELECTION", "BACMAP_DB_SELECTION"):
         env_value = str(environ.get(env_name, "") or "").strip()
         if env_value:
-            return Path(env_value).expanduser()
+            path = Path(env_value).expanduser()
+            return path if path.is_absolute() else Path(project_root) / path
     root = Path(project_root)
     for name in ("tool_selection.yaml", "db_selection.yaml"):
         candidate = root / "config" / name

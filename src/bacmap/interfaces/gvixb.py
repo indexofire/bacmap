@@ -42,6 +42,10 @@ _TREE_STRAIN_META_KEYS = frozenset({
     "isolation_date", "collection_date", "province", "city", "district",
     "sample_source", "sample_type", "food_category", "food_name", "outbreak_id",
 })
+_MST_META_KEYS = _TREE_STRAIN_META_KEYS | frozenset({
+    "scheme", "ST", "st", "species", "serotype", "mlst", "clade", "cluster",
+    "country", "region", "year", "source",
+})
 _TREE_META_MISSING = {"", "N/A", "-", "NA"}
 _TREE_DATE_RE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
 _TREE_SUPPORT_RE = re.compile(r"\)(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)")
@@ -363,6 +367,10 @@ def _read_text(path: Path, limit: int, what: str) -> str:
     return "".join(chunks)
 
 
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _read_json(scope: _Scope, relative: Path, *, required: bool = True) -> dict[str, Any] | None:
     path = _artifact(scope, relative, required=required)
     if path is None:
@@ -370,7 +378,10 @@ def _read_json(scope: _Scope, relative: Path, *, required: bool = True) -> dict[
     if path.stat().st_size > _MAX_JSON_BYTES:
         raise ValueError("结果 JSON 超过 gvixb 的 24 MiB 安全上限")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_nonfinite_constant,
+        )
     except (OSError, UnicodeError, ValueError) as exc:
         raise ValueError("结果 JSON 无法解析") from exc
     if not isinstance(value, dict):
@@ -406,7 +417,7 @@ def _track(sequence: str) -> Track:
     return Track(window=_TRACK_WINDOW, step=_TRACK_WINDOW, pos=pos, gc=gc, skew=skew)
 
 
-def _read_fasta(path: Path) -> list[Contig]:
+def _read_fasta(path: Path) -> list[Contig]:  # noqa: C901 — 流式校验大小/bp/contig 上限
     if not path.name.endswith(".gz") and path.stat().st_size > _MAX_FASTA_BYTES:
         raise ValueError("组装 FASTA 超过 gvixb 的 64 MiB 安全上限")
     contigs: list[Contig] = []
@@ -414,6 +425,8 @@ def _read_fasta(path: Path) -> list[Contig]:
     current_name = ""
     chunks: list[str] = []
     total_bp = 0
+    running_bp = 0
+    total_bytes = 0
 
     def finish() -> None:
         nonlocal total_bp
@@ -444,6 +457,9 @@ def _read_fasta(path: Path) -> list[Contig]:
         opener = gzip.open if path.name.endswith(".gz") else open
         with opener(path, "rt", encoding="ascii") as handle:
             for raw in handle:
+                total_bytes += len(raw)
+                if total_bytes > _MAX_FASTA_BYTES:
+                    raise ValueError("组装 FASTA 超过 gvixb 的 64 MiB 安全上限")
                 line = raw.strip()
                 if not line:
                     continue
@@ -463,6 +479,9 @@ def _read_fasta(path: Path) -> list[Contig]:
                 else:
                     if not current_id or not re.fullmatch(r"[A-Za-z*.-]+", line):
                         raise ValueError("组装 FASTA 格式无效")
+                    running_bp += len(line)
+                    if running_bp > _MAX_ASSEMBLY_BP:
+                        raise ValueError("组装总长度超过 gvixb 的 50 Mbp 安全上限")
                     chunks.append(line)
             finish()
     except (OSError, UnicodeError) as exc:
@@ -544,20 +563,19 @@ def _screen_rows_or_none(scope: _Scope, sample_id: str, kind: str) -> list[dict[
     未检出（无任何候选文件）返回 None——与"检测了但没有命中"的空列表区分。
     """
     candidates = (
+        Path("gspec") / "panels" / f"{kind}.json",
         Path("gspec") / f"{kind}.json",
         Path("amr") / f"abricate_{kind}.tsv",
+        Path("plasmid") / f"abricate_{kind}.tsv",
     )
     for relative in candidates:
         path = _artifact(scope, _sample_relative(scope, sample_id, relative))
         if path is None:
             continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise ValueError(f"基因筛查结果文件无法读取：{relative}") from exc
+        text = _read_text(path, _MAX_TABLE_BYTES, f"基因筛查结果（{relative}）")
         if path.suffix == ".json":
             rows = parse_gspec_report(text)
-            if rows or path.stat().st_size > 0:
+            if rows or len(text) > 0:
                 return rows
             continue
         return parse_abricate_tsv(text)
@@ -859,7 +877,7 @@ def _snp_tree_payload(scope: _Scope, home: Path, run_id: str, group: str) -> Tre
         for i, a in enumerate(samples):
             for b in samples[i + 1:]:
                 value = pairwise.get(f"{a}|{b}", pairwise.get(f"{b}|{a}"))
-                values.append(float(value) if isinstance(value, (int, float)) else None)
+                values.append(_optional_float_value(value))
         distances = TreeDistances(
             unit="snp",
             label="核心 SNP 差异（两两比较，跳过 N 位点）",
@@ -1112,9 +1130,7 @@ def _gff_annotation(
     replicon_table = _replicon_table(scope, sample_id)
     gc_by_id = _annotation_gc_by_id(scope, sample_id)
 
-    include_sequence = sum(seq_lengths.values()) <= _MAX_SEQUENCE_PAYLOAD_BP
-    replicons: list[AnnotationReplicon] = []
-    assembly_to_replicon: dict[str, int] = {}
+    resolved_entries: list[tuple[str, dict[str, str], str, Contig | None, int]] = []
     for seq_id in seq_ids:
         table = replicon_table.get(seq_id, {})
         source_id = seq_id if seq_id in assembly_by_id else table.get("original", "")
@@ -1127,6 +1143,14 @@ def _gff_annotation(
                 source_id = source.id
         if length <= 0:
             continue
+        resolved_entries.append((seq_id, table, source_id, source, length))
+
+    include_sequence = (
+        sum(entry[4] for entry in resolved_entries) <= _MAX_SEQUENCE_PAYLOAD_BP
+    )
+    replicons: list[AnnotationReplicon] = []
+    assembly_to_replicon: dict[str, int] = {}
+    for seq_id, table, source_id, source, length in resolved_entries:
         raw_type = table.get("type", "contig")
         replicon_type: Literal["chromosome", "plasmid", "contig"] = (
             "chromosome" if raw_type == "chromosome"
@@ -1358,11 +1382,15 @@ def _profiles_meta(scope: Any, group: str) -> tuple[list[str], dict[str, dict[st
     return loci, meta
 
 
+def _filter_mst_meta(raw: dict[str, Any]) -> dict[str, Any]:
+    return {str(k): v for k, v in raw.items() if str(k) in _MST_META_KEYS}
+
+
 def _mst_member(entry: Any, sample_meta: dict[str, dict[str, str]]) -> MstMember:
     mid = str(entry.get("id") if isinstance(entry, dict) else entry)
     m = entry.get("meta") if isinstance(entry, dict) else None
-    meta = dict(m) if isinstance(m, dict) else dict(sample_meta.get(mid, {}))
-    return MstMember(id=mid, meta=meta)
+    raw = dict(m) if isinstance(m, dict) else dict(sample_meta.get(mid, {}))
+    return MstMember(id=mid, meta=_filter_mst_meta(raw))
 
 
 def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> MstNode:
@@ -1370,7 +1398,7 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
     raw_meta = node.get("meta")
     if raw_meta is not None and not isinstance(raw_meta, dict):
         raise ValueError("gmlst MST 节点 meta 必须是对象")
-    meta = dict(raw_meta or {})
+    meta = _filter_mst_meta(dict(raw_meta or {}))
     members_raw = node.get("members")
     members = (
         [_mst_member(m, sample_meta) for m in members_raw]
@@ -1381,13 +1409,19 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
     # like "S1 (+3)" so the TSV lookup needs the representative sample name;
     # member metas then give a real per-field breakdown for the aggregated node.
     representative = label.split(" (")[0]
-    for key, value in sample_meta.get(representative, {}).items():
+    for key, value in _filter_mst_meta(sample_meta.get(representative, {})).items():
         meta.setdefault(key, value)
     breakdown = node.get("meta_breakdown")
-    if members and breakdown is None:
+    if isinstance(breakdown, dict):
+        breakdown = {
+            str(k): v for k, v in breakdown.items() if str(k) in _MST_META_KEYS
+        }
+    elif members and breakdown is None:
         counts: dict[str, dict[str, int]] = {}
         for member in members:
             for key, value in member.meta.items():
+                if key not in _MST_META_KEYS:
+                    continue
                 bucket = counts.setdefault(key, {})
                 bucket[str(value)] = bucket.get(str(value), 0) + 1
         if counts:

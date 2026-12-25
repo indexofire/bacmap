@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -74,6 +75,7 @@ _MAX_FILE_PATH_CHARS = 4096
 _MAX_PAYLOAD_ROWS = 5000
 _MAX_META_JSON_BYTES = 1024 * 1024
 _MAX_PAYLOAD_JSON_BYTES = 8 * 1024 * 1024
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def _check_text(name: str, value: Any, max_chars: int, *, allow_empty: bool = False) -> str:
@@ -175,7 +177,17 @@ class ImportJobService:
         if target_type not in {"", "specimen", "isolate", "library", "lab"}:
             raise ValueError(f"invalid target_type: {target_type!r}")
         _check_text("job_id", job_id, _MAX_ID_CHARS)
+        if job_id in {".", ".."} or not _SAFE_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError(f"invalid job_id: {job_id!r}")
         _check_text("filename", filename, _MAX_NAME_CHARS)
+        if (
+            "/" in filename
+            or "\\" in filename
+            or "\x00" in filename
+            or filename in {".", ".."}
+            or ".." in filename
+        ):
+            raise ValueError(f"invalid filename: {filename!r}")
         _check_text("file_sha256", file_sha256, _MAX_SHA_CHARS, allow_empty=True)
         _check_text("created_by", created_by, _MAX_ID_CHARS)
         _check_text("target_type", target_type, 32, allow_empty=True)
@@ -183,6 +195,8 @@ class ImportJobService:
         _check_text("base_version", base_version, _MAX_VERSION_CHARS, allow_empty=True)
         path_text = str(file_path) if file_path else ""
         _check_text("file_path", path_text, _MAX_FILE_PATH_CHARS, allow_empty=True)
+        if "\x00" in path_text:
+            raise ValueError("invalid file_path: NUL byte not allowed")
         if kind == "import":
             if target_type or target_id or base_version or payload_rows:
                 raise ValueError("import job cannot carry a target or edit payload")
@@ -286,9 +300,13 @@ class ImportJobService:
                 ).fetchall()
                 for row in pending:
                     if self._summary_operation(row) == operation:
+                        if str(row["created_by"] or "") == created_by:
+                            raise ValueError(
+                                "a pending proposal already exists for this target: "
+                                + str(row["job_id"])
+                            )
                         raise ValueError(
-                            "a pending proposal already exists for this target: "
-                            + str(row["job_id"])
+                            "a pending proposal already exists for this target"
                         )
             self._conn.execute(
                 "INSERT INTO import_jobs"
@@ -338,7 +356,12 @@ class ImportJobService:
         if row is None:
             return None
         raw = str(row["file_path"] or "").strip()
-        return Path(raw) if raw else None
+        if not raw or "\x00" in raw:
+            return None
+        candidate = Path(raw)
+        if ".." in candidate.parts or candidate.is_symlink():
+            return None
+        return candidate
 
     def list(
         self,

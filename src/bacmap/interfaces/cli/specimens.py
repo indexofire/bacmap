@@ -96,17 +96,20 @@ def _read_assignments(path: Path, by: str) -> dict[str, str]:
 def run_import(args: argparse.Namespace) -> None:
     from bacmap.workflow.samples_registry import assign_specimens
 
-    mapping = _read_assignments(Path(args.tsv).expanduser(), args.by)
-    if getattr(args, "dry_run", False):
-        result: dict[str, Any] = {
-            "updated": len(mapping),
-            "specimens": sorted(set(mapping.values())),
-            "missing": [],
-            "by": args.by,
-            "dry_run": True,
-        }
-    else:
-        result = assign_specimens(Path(args.home), mapping, by=args.by)
+    try:
+        mapping = _read_assignments(Path(args.tsv).expanduser(), args.by)
+        if getattr(args, "dry_run", False):
+            result: dict[str, Any] = {
+                "updated": len(mapping),
+                "specimens": sorted(set(mapping.values())),
+                "missing": [],
+                "by": args.by,
+                "dry_run": True,
+            }
+        else:
+            result = assign_specimens(Path(args.home), mapping, by=args.by)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         return
@@ -136,18 +139,21 @@ def run_assign(args: argparse.Namespace) -> None:
             T("give at least one --dataset or --isolate", "至少给一个 --dataset 或 --isolate")
         )
     results = []
-    if datasets:
-        results.append(
-            assign_specimens(
-                Path(args.home), {d: args.specimen for d in datasets}, by="dataset"
+    try:
+        if datasets:
+            results.append(
+                assign_specimens(
+                    Path(args.home), {d: args.specimen for d in datasets}, by="dataset"
+                )
             )
-        )
-    if isolates:
-        results.append(
-            assign_specimens(
-                Path(args.home), {i: args.specimen for i in isolates}, by="isolate"
+        if isolates:
+            results.append(
+                assign_specimens(
+                    Path(args.home), {i: args.specimen for i in isolates}, by="isolate"
+                )
             )
-        )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         safe_print(json.dumps(results, ensure_ascii=False, indent=2))
         return

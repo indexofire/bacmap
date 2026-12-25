@@ -69,7 +69,7 @@ def _apply_species_options(
         params["taxonomy_validation"] = taxonomy_validation
 
 
-def submit_task_payload(
+def submit_task_payload(  # noqa: C901 — 任务类型与跨类型参数校验集中在一处
     task_type: str,
     samples: str | list[str] = "",
     scope: str | dict[str, Any] | None = None,
@@ -117,9 +117,13 @@ def submit_task_payload(
             raise HTTPException(400, "samples 与 sample_sheet_id 只能二选一")
         params["sample_sheet_id"] = sample_sheet_id
     if sample_list:
+        if tt is TaskType.CURATE:
+            raise HTTPException(400, "samples 仅适用于 analyze 任务")
         params["samples"] = sample_list
     parsed_scope = _scope_from(scope)
     if parsed_scope is not None:
+        if tt is TaskType.ANALYZE:
+            raise HTTPException(400, "scope 仅适用于 curate 任务")
         params["scope"] = parsed_scope
     if panel_databases is not None:
         from bacmap.core.analysis.database_panels import PANEL_DATABASES

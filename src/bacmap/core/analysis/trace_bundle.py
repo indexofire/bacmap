@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import zipfile
 import zlib
@@ -373,6 +374,8 @@ def write_trace_bundle(
 
     skf_meta = manifest.modalities.skf.model_copy()
     if skf_path is not None and skf_path.is_file():
+        if skf_path.stat().st_size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise ValueError("skf file exceeds trace bundle size limit")
         skf_bytes = skf_path.read_bytes()
         if len(skf_bytes) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
             raise ValueError("skf file exceeds trace bundle size limit")
@@ -403,7 +406,9 @@ def write_trace_bundle(
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
+    tmp_path = out_path.with_suffix(
+        out_path.suffix + f".{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("manifest.json", manifest_bytes)
@@ -417,6 +422,22 @@ def write_trace_bundle(
             tmp_path.unlink(missing_ok=True)
         raise
     return final_manifest
+
+
+def _safe_nonneg_int(value: Any, fallback: int) -> int:
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed >= 0 else fallback
+
+
+def _safe_str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if item is not None]
 
 
 def inspect_trace_bundle(
@@ -449,15 +470,22 @@ def inspect_trace_bundle(
                 cg_data = json.loads(cg_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
                 raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
-            alleles_map = cg_data.get("alleles") if isinstance(cg_data.get("alleles"), dict) else {}
+            if not isinstance(cg_data, dict):
+                raise ValueError("invalid cgmlst_profile.json: root must be a JSON object")
+            alleles_raw = cg_data.get("alleles")
+            alleles_map: dict[str, Any] = alleles_raw if isinstance(alleles_raw, dict) else {}
             cg_summary = {
                 "scheme": str(cg_data.get("scheme") or manifest.modalities.cgmlst.scheme),
                 "st_raw": str(cg_data.get("st_raw") or manifest.modalities.cgmlst.st_raw),
-                "n_called": int(cg_data.get("n_called", manifest.modalities.cgmlst.n_called)),
-                "n_total": int(cg_data.get("n_total", manifest.modalities.cgmlst.n_total)),
-                "missing_count": len(cg_data.get("missing_loci") or []),
-                "novel_count": len(cg_data.get("novel_loci") or []),
-                "ambiguous_count": len(cg_data.get("ambiguous_loci") or []),
+                "n_called": _safe_nonneg_int(
+                    cg_data.get("n_called"), manifest.modalities.cgmlst.n_called
+                ),
+                "n_total": _safe_nonneg_int(
+                    cg_data.get("n_total"), manifest.modalities.cgmlst.n_total
+                ),
+                "missing_count": len(_safe_str_list(cg_data.get("missing_loci"))),
+                "novel_count": len(_safe_str_list(cg_data.get("novel_loci"))),
+                "ambiguous_count": len(_safe_str_list(cg_data.get("ambiguous_loci"))),
                 "sha256": actual_cg_sha,
             }
             if include_alleles:
@@ -551,10 +579,15 @@ def load_trace_bundle_for_compare(
                 raw = json.loads(cg_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
                 raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
-            raw_alleles = raw.get("alleles") if isinstance(raw.get("alleles"), dict) else {}
+            if not isinstance(raw, dict):
+                raise ValueError("invalid cgmlst_profile.json: root must be a JSON object")
+            raw_alleles_obj = raw.get("alleles")
+            raw_alleles: dict[str, Any] = (
+                raw_alleles_obj if isinstance(raw_alleles_obj, dict) else {}
+            )
             alleles: dict[str, int | None] = {}
             for k, v in raw_alleles.items():
-                if v is None:
+                if v is None or isinstance(v, bool):
                     alleles[str(k)] = None
                 else:
                     try:
@@ -567,11 +600,11 @@ def load_trace_bundle_for_compare(
                 scheme=str(raw.get("scheme") or manifest.modalities.cgmlst.scheme),
                 st_raw=str(raw.get("st_raw") or "-"),
                 alleles=alleles,
-                n_called=int(raw.get("n_called", called_default)),
-                n_total=int(raw.get("n_total", len(alleles))),
-                missing_loci=list(raw.get("missing_loci") or []),
-                novel_loci=list(raw.get("novel_loci") or []),
-                ambiguous_loci=list(raw.get("ambiguous_loci") or []),
+                n_called=_safe_nonneg_int(raw.get("n_called"), called_default),
+                n_total=_safe_nonneg_int(raw.get("n_total"), len(alleles)),
+                missing_loci=_safe_str_list(raw.get("missing_loci")),
+                novel_loci=_safe_str_list(raw.get("novel_loci")),
+                ambiguous_loci=_safe_str_list(raw.get("ambiguous_loci")),
             )
 
         skf_out: Path | None = None

@@ -379,6 +379,8 @@ class GenomeObjectService:
         self._conn.execute("COMMIT")
 
     def _rollback(self) -> None:
+        if not self._conn.in_transaction:
+            return
         try:
             self._conn.execute("ROLLBACK")
         except Exception:
@@ -493,7 +495,7 @@ class GenomeObjectService:
                     f"GenomeObject ({obj.object_id}, v{obj.version}) already exists. "
                     "Use create_new_version() for new versions (project.md §4.6 Immutable)."
                 ) from exc
-            except Exception:
+            except BaseException:
                 self._rollback()
                 raise
             return obj
@@ -717,7 +719,7 @@ class GenomeObjectService:
                     f"GenomeObject ({object_id}, v{latest + 1}) already exists. "
                     "Use create_new_version() for new versions (project.md §4.6 Immutable)."
                 ) from exc
-            except Exception:
+            except BaseException:
                 self._rollback()
                 raise
             return new_obj
@@ -762,18 +764,25 @@ class GenomeObjectService:
         # 格式校验前置：避免先白读一遍大文件再报格式错误。
         if not sha256 or len(sha256) != 64:
             raise GOMValidationError("sha256 must be a 64-character hex string")
-        if not file_path.exists():
-            raise GOMValidationError(f"File not found: {file_path}")
+        import stat as _stat
+
+        try:
+            st = file_path.stat()
+        except OSError as exc:
+            raise GOMValidationError(f"File not found: {file_path}") from exc
+        if not _stat.S_ISREG(st.st_mode):
+            raise GOMValidationError(f"Artifact path must be a regular file: {file_path}")
         actual_sha = hashlib.sha256()
+        actual_size = 0
         with file_path.open("rb") as f:
             for chunk in iter(lambda: f.read(8192 * 1024), b""):
                 actual_sha.update(chunk)
+                actual_size += len(chunk)
         actual_hex = actual_sha.hexdigest()
         if actual_hex != sha256:
             raise GOMValidationError(
                 f"SHA256 mismatch for {file_path}: expected {sha256}, got {actual_hex}"
             )
-        actual_size = file_path.stat().st_size
         if actual_size != size_bytes:
             raise GOMValidationError(
                 f"Size mismatch for {file_path}: expected {size_bytes}, got {actual_size}"
@@ -807,7 +816,7 @@ class GenomeObjectService:
                     ),
                 )
                 self._commit()
-            except Exception:
+            except BaseException:
                 self._rollback()
                 raise
         return artifact
@@ -870,7 +879,7 @@ class GenomeObjectService:
                     ),
                 )
                 self._commit()
-            except Exception:
+            except BaseException:
                 self._rollback()
                 raise
         return event

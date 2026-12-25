@@ -33,11 +33,14 @@ def _pct(count: int, total: int) -> float:
     return round((count / total) * 100, 4) if total else 0.0
 
 
-def _distribution(values: list[str], total: int, limit: int = 20) -> list[dict[str, Any]]:
+def _distribution(
+    values: list[str], total: int, limit: int | None = 20
+) -> list[dict[str, Any]]:
     counts = Counter(value for value in values if value)
+    pairs = counts.most_common(limit) if limit is not None else list(counts.items())
     return [
         {"name": name, "count": count, "pct": _pct(count, total)}
-        for name, count in counts.most_common(limit)
+        for name, count in pairs
     ]
 
 
@@ -143,6 +146,8 @@ def _enrichment(
 
 
 def _lab_tests(subjects: list[QuerySubject]) -> list[dict[str, Any]]:
+    from bacmap.research.stats import _lab_result_status
+
     counts: dict[str, dict[str, int]] = {}
     for subject in subjects:
         seen: set[str] = set()
@@ -156,12 +161,13 @@ def _lab_tests(subjects: list[QuerySubject]) -> list[dict[str, Any]]:
                 {"resistant": 0, "susceptible": 0, "intermediate": 0, "total": 0},
             )
             entry["total"] += 1
-            interpretation = str(lab.get("interpretation") or "").strip().upper()[:1]
-            if interpretation == "R":
+            raw_interp = lab.get("interpretation")
+            status, diag = _lab_result_status(raw_interp, lab.get("result"))
+            if status is True:
                 entry["resistant"] += 1
-            elif interpretation == "S":
+            elif status is False:
                 entry["susceptible"] += 1
-            elif interpretation == "I":
+            elif "intermediate" in diag:
                 entry["intermediate"] += 1
     ordered = sorted(
         counts.items(), key=lambda item: (-item[1]["total"], item[0])
@@ -244,6 +250,7 @@ def summarize_hotspot(
                 if not page or offset >= page_total:
                     break
     collected = len(all_matches)
+    all_hotspot_subject_ids = {match.subject_id for match in all_matches}
     dismissed_subject_ids = {
         match.subject_id for match in all_matches if match.dismissed_at
     }
@@ -268,7 +275,7 @@ def summarize_hotspot(
     missing = len(subject_ids) - len(match_subjects)
 
     all_subjects = load_subjects(home)
-    known_ids = {match.subject_id for match in all_matches} | dismissed_subject_ids
+    known_ids = all_hotspot_subject_ids | dismissed_subject_ids
     match_species = {subject.species for subject in match_subjects if subject.species}
     background_subjects = [
         subject
@@ -329,7 +336,7 @@ def summarize_hotspot(
             match_total,
         ),
         "temporal": sorted(
-            _distribution(periods, match_total),
+            _distribution(periods, match_total, limit=None),
             key=lambda item: (item["name"] == UNKNOWN_PERIOD, item["name"]),
         ),
         "temporal_unknown": sum(period == UNKNOWN_PERIOD for period in periods),

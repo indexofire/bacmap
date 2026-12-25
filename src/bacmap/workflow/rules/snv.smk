@@ -29,7 +29,7 @@ def _checkm2_inputs(wc):
     inputs = {
         "contigs": f"{WORKDIR}/{wc.sample}/assembly/{wc.sample}.fasta",
     }
-    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False):
+    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False) and _module_active("taxonomy_validate"):
         inputs["validation"] = f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"
     return inputs
 
@@ -51,7 +51,7 @@ rule checkm2_qc:
     threads: _snv_thread_cap()
     resources: mem_mb=_mem_mb("checkm2_mb")
     shell:
-        "mkdir -p $(dirname {output.result:q}) && "
+        'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} "
         "--contigs {input.contigs:q} --out {output.result:q} "
         "{params.validation_arg} --threads {threads} --timeout {params.timeout}"
@@ -76,7 +76,7 @@ rule snv_ska_build:
     threads: _snv_thread_cap()
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.status:q}) && "
+        'mkdir -p "$(dirname {output.status:q})" && '
         "{params.python:q} {params.py_script:q} "
         "--sample {wildcards.sample:q} "
         "--contigs {input.contigs:q} "

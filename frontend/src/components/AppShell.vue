@@ -109,9 +109,9 @@ const canUseManagerApis = computed(
 const chatEnabled = computed(() => chat.config.value?.enabled === true)
 const canUseSse = computed(
   () =>
-    (canUseManagerApis.value || chatEnabled.value) &&
     auth.value !== null &&
-    (!auth.value.enabled || auth.value.authenticated),
+    (!auth.value.enabled || auth.value.authenticated) &&
+    (hasPermission('data.read') || hasPermission('data.read_all')),
 )
 const showChatToggle = computed(() => chatEnabled.value && route.path !== '/chat')
 

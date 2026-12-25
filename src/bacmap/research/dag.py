@@ -243,6 +243,8 @@ def linear_order(dag: ResearchDag) -> list[DagNode]:
     """稳定拓扑序：同层按计划中的书写顺序（确定性执行与哈希）。"""
     order_index = {node.id: idx for idx, node in enumerate(dag.nodes)}
     deps: dict[str, set[str]] = {node.id: set() for node in dag.nodes}
+    if len(deps) != len(dag.nodes):
+        raise DagValidationError(["graph contains duplicate node ids"])
     for node in dag.nodes:
         for ref in node.inputs.values():
             src, _, _port = ref.partition(".")
@@ -269,6 +271,8 @@ def parallel_waves(dag: ResearchDag) -> list[list[DagNode]]:
     """按依赖分层：同层节点互不依赖，可并行执行（稳定顺序）。"""
     order_index = {node.id: idx for idx, node in enumerate(dag.nodes)}
     deps: dict[str, set[str]] = {node.id: set() for node in dag.nodes}
+    if len(deps) != len(dag.nodes):
+        raise DagValidationError(["graph contains duplicate node ids"])
     for node in dag.nodes:
         for ref in node.inputs.values():
             src, _, _port = ref.partition(".")

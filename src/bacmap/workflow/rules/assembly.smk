@@ -65,7 +65,7 @@ rule contigs_finalize:
         contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.contigs:q}) && cp {input.src:q} {output.contigs:q}"
+        'mkdir -p "$(dirname {output.contigs:q})" && cp {input.src:q} {output.contigs:q}'
 
 
 rule assembly_stats:

@@ -10,11 +10,12 @@ from __future__ import annotations
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from bacmap.application.errors import NotFound
 from bacmap.core.analysis.trace_bundle import MAX_BUNDLE_UNCOMPRESSED_BYTES
@@ -73,11 +74,11 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
     @router.post("/trace/compare")
     async def trace_compare(
         request: Request,
-        max_cgmlst_dist: int = 50,
-        max_snps: int = 50,
-        top_n: int = 20,
-        prefilter: PrefilterMode = "auto",
-        prefilter_cgmlst_max: int = 100,
+        max_cgmlst_dist: Annotated[int, Query(ge=0, le=5000)] = 50,
+        max_snps: Annotated[int, Query(ge=0, le=50000)] = 50,
+        top_n: Annotated[int, Query(ge=1, le=200)] = 20,
+        prefilter: Annotated[PrefilterMode, Query()] = "auto",
+        prefilter_cgmlst_max: Annotated[int, Query(ge=0, le=5000)] = 100,
     ) -> dict[str, Any]:
         """临时只读比对外部溯源包（支持上传 zip 或指定 bundle_id），绝不写主库。"""
         require_permission(request, Permission.DATA_READ_ALL)
@@ -89,15 +90,20 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
             upload = form.get("file")
             if upload is None or not hasattr(upload, "read"):
                 raise HTTPException(400, "multipart upload must provide a 'file' field")
-            raw_bytes = await upload.read(_MAX_UPLOAD_BYTES + 1)
+            try:
+                raw_bytes = await upload.read(_MAX_UPLOAD_BYTES + 1)
+            finally:
+                if hasattr(upload, "close"):
+                    await upload.close()
             if not raw_bytes:
                 raise HTTPException(400, "uploaded trace bundle is empty")
             if len(raw_bytes) > _MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "uploaded trace bundle exceeds size limit")
-            with tempfile.TemporaryDirectory(prefix="bacmap-trace-up-") as tmpdir:
-                tmp_zip = Path(tmpdir) / "uploaded.bacmap-trace.zip"
-                tmp_zip.write_bytes(raw_bytes)
-                try:
+
+            def _run_upload_compare() -> dict[str, Any]:
+                with tempfile.TemporaryDirectory(prefix="bacmap-trace-up-") as tmpdir:
+                    tmp_zip = Path(tmpdir) / "uploaded.bacmap-trace.zip"
+                    tmp_zip.write_bytes(raw_bytes)
                     return compare_trace_bundle(
                         engine.home,
                         tmp_zip,
@@ -107,8 +113,11 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
                         prefilter=prefilter,
                         prefilter_cgmlst_max=prefilter_cgmlst_max,
                     )
-                except (ValueError, FileNotFoundError) as exc:
-                    raise HTTPException(400, str(exc)) from exc
+
+            try:
+                return await run_in_threadpool(_run_upload_compare)
+            except (ValueError, FileNotFoundError) as exc:
+                raise HTTPException(400, str(exc)) from exc
 
         try:
             payload = await request.json()
@@ -116,7 +125,7 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
         except Exception as exc:
             raise HTTPException(422, f"invalid compare request body: {exc}") from exc
 
-        try:
+        def _run_bundle_compare() -> dict[str, Any]:
             bundle_path = resolve_exported_bundle(engine.home, parsed.bundle_id)
             return compare_trace_bundle(
                 engine.home,
@@ -127,6 +136,9 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
                 prefilter=parsed.prefilter,
                 prefilter_cgmlst_max=parsed.prefilter_cgmlst_max,
             )
+
+        try:
+            return await run_in_threadpool(_run_bundle_compare)
         except FileNotFoundError as exc:
             raise NotFound(str(exc)) from exc
         except ValueError as exc:
@@ -174,17 +186,19 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         require_permission(request, Permission.DATA_READ_ALL)
         items = list_exported_bundles(engine.home, limit=max(1, min(int(limit), 500)))
         for row in items:
-            bid = row["bundle_id"]
+            encoded_bid = quote(str(row["bundle_id"]), safe="")
             row["download_urls"] = {
-                "bundle": f"/api/v1/trace/exports/{bid}/download?part=bundle",
-                "manifest": f"/api/v1/trace/exports/{bid}/download?part=manifest",
+                "bundle": f"/api/v1/trace/exports/{encoded_bid}/download?part=bundle",
+                "manifest": f"/api/v1/trace/exports/{encoded_bid}/download?part=manifest",
                 "cgmlst": (
-                    f"/api/v1/trace/exports/{bid}/download?part=cgmlst"
+                    f"/api/v1/trace/exports/{encoded_bid}/download?part=cgmlst"
                     if row["has_cgmlst"]
                     else None
                 ),
                 "skf": (
-                    f"/api/v1/trace/exports/{bid}/download?part=skf" if row["has_skf"] else None
+                    f"/api/v1/trace/exports/{encoded_bid}/download?part=skf"
+                    if row["has_skf"]
+                    else None
                 ),
             }
         return {"items": items, "total": len(items)}

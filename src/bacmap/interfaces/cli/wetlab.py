@@ -263,18 +263,63 @@ def _age(value: Any) -> int | None:
         return None
 
 
-def _csv_rows(path: Path, delimiter: str) -> list[tuple[int, dict[str, str]]]:
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh, delimiter=delimiter)
-        rows = list(reader)
-    return _rows_from_matrix(rows)
+_MAX_XLSX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+_MAX_XLSX_ENTRIES = 500
+_MAX_XLSX_COMPRESSION_RATIO = 100
+_MAX_IMPORT_SHEETS = 32
+_MAX_IMPORT_COLUMNS = 256
+_MAX_IMPORT_SCANNED_ROWS = 50_000
+_MAX_IMPORT_DATA_ROWS = 20_000
 
 
-def _rows_from_matrix(rows: list[list[Any]]) -> list[tuple[int, dict[str, str]]]:
+def _validate_xlsx_zip(path: Path) -> None:
+    """Reject ZIP bombs (huge uncompressed size, entry count, or ratio) before openpyxl opens it."""
+    import zipfile
+
+    if not zipfile.is_zipfile(path):
+        raise ValueError("invalid .xlsx file: not a ZIP archive")
+    total_uncompressed = 0
+    with zipfile.ZipFile(path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_XLSX_ENTRIES:
+            raise ValueError(
+                f"workbook has too many archive entries ({len(infos)} > {_MAX_XLSX_ENTRIES})"
+            )
+        for info in infos:
+            total_uncompressed += info.file_size
+            if total_uncompressed > _MAX_XLSX_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    "workbook uncompressed size exceeds limit "
+                    f"({_MAX_XLSX_UNCOMPRESSED_BYTES} bytes)"
+                )
+            if (
+                info.file_size > 1024 * 1024
+                and info.compress_size > 0
+                and (info.file_size / info.compress_size) > _MAX_XLSX_COMPRESSION_RATIO
+            ):
+                raise ValueError(
+                    f"workbook entry {info.filename!r} compression ratio exceeds limit"
+                )
+
+
+def _rows_from_iter(
+    rows: Iterable[Iterable[Any]],
+    *,
+    remaining_budget: list[int] | None = None,
+) -> list[tuple[int, dict[str, str]]]:
     header: list[str] | None = None
     out: list[tuple[int, dict[str, str]]] = []
     for number, raw in enumerate(rows, start=1):
-        cells = [_text(cell) for cell in raw]
+        if number > _MAX_IMPORT_SCANNED_ROWS:
+            raise ValueError(
+                f"input exceeds maximum scanned row limit ({_MAX_IMPORT_SCANNED_ROWS})"
+            )
+        raw_list = list(raw)
+        if len(raw_list) > _MAX_IMPORT_COLUMNS:
+            raise ValueError(
+                f"row {number} exceeds maximum column limit ({_MAX_IMPORT_COLUMNS})"
+            )
+        cells = [_text(cell) for cell in raw_list]
         if not any(cells):
             continue
         if header is None:
@@ -290,6 +335,16 @@ def _rows_from_matrix(rows: list[list[Any]]) -> list[tuple[int, dict[str, str]]]
                     raise ValueError(f"duplicate column header: {h!r}")
                 seen.add(key)
             continue
+        if len(out) >= _MAX_IMPORT_DATA_ROWS:
+            raise ValueError(
+                f"input exceeds maximum data row limit ({_MAX_IMPORT_DATA_ROWS})"
+            )
+        if remaining_budget is not None:
+            if remaining_budget[0] <= 0:
+                raise ValueError(
+                    f"workbook exceeds maximum total data row limit ({_MAX_IMPORT_DATA_ROWS})"
+                )
+            remaining_budget[0] -= 1
         if len(cells) < len(header):
             cells.extend([""] * (len(header) - len(cells)))
         out.append((number, dict(zip(header, cells, strict=False))))
@@ -298,22 +353,45 @@ def _rows_from_matrix(rows: list[list[Any]]) -> list[tuple[int, dict[str, str]]]
     return out
 
 
+def _csv_rows(path: Path, delimiter: str) -> list[tuple[int, dict[str, str]]]:
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh, delimiter=delimiter)
+        return _rows_from_iter(reader)
+
+
+def _rows_from_matrix(rows: list[list[Any]]) -> list[tuple[int, dict[str, str]]]:
+    return _rows_from_iter(rows)
+
+
 def _workbook_rows(
     path: Path,
 ) -> dict[str, list[tuple[int, dict[str, str]]]]:
+    _validate_xlsx_zip(path)
     try:
         from openpyxl import load_workbook
     except ImportError as exc:  # pragma: no cover — pixi 环境默认安装
         raise ValueError(
             "reading .xlsx requires openpyxl; run `pixi install` or use CSV/TSV"
         ) from exc
-    wb = load_workbook(path, read_only=True, data_only=True)
+    wb = load_workbook(path, read_only=True, data_only=True, keep_links=False)
     out: dict[str, list[tuple[int, dict[str, str]]]] = {}
+    remaining_budget = [_MAX_IMPORT_DATA_ROWS]
     try:
-        for sheet in wb.worksheets:
-            out[sheet.title] = _rows_from_matrix(
-                [list(row) for row in sheet.iter_rows(values_only=True)]
+        if len(wb.worksheets) > _MAX_IMPORT_SHEETS:
+            raise ValueError(
+                f"workbook has too many sheets ({len(wb.worksheets)} > {_MAX_IMPORT_SHEETS})"
             )
+        for sheet in wb.worksheets:
+            try:
+                parsed = _rows_from_iter(
+                    sheet.iter_rows(values_only=True),
+                    remaining_budget=remaining_budget,
+                )
+            except ValueError as exc:
+                if str(exc) == "input has no header row":
+                    continue
+                raise
+            out[sheet.title] = parsed
     finally:
         wb.close()
     return out
@@ -328,6 +406,8 @@ def _classify(headers: Iterable[str]) -> str:
 
 def _lookup_tables(
     home: Path,
+    *,
+    owner_user_id: str | None = None,
 ) -> tuple[
     dict[str, str],
     dict[str, str],
@@ -338,10 +418,14 @@ def _lookup_tables(
     dict[str, str],
 ]:
     """返回 (isolates, library→isolate, specimen→isolates, specimens,
-    isolate→specimen, libraries)，全部只读。"""
+    isolate→specimen, libraries)，全部只读。
+
+    ``owner_user_id`` 非空时仅加载该用户可见的菌株/样本/测序数据，避免普通用户
+    借助解析错误信息探测他人数据的存在性或标本下属菌株数量。
+    """
     import sqlite3
 
-    from bacmap.store.catalog import cached_libraries
+    from bacmap.store.catalog import cached_libraries, sample_owner
 
     db = home / "data" / "bacmap.sqlite"
     isolates: dict[str, str] = {}
@@ -350,10 +434,22 @@ def _lookup_tables(
     isolate_specimen: dict[str, str] = {}
     if db.is_file():
         try:
-            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-                for isolate_id, specimen in conn.execute(
-                    "SELECT isolate_id, specimen_id FROM isolates"
-                ):
+            from bacmap.store._sqlite import sqlite_ro_uri
+
+            with contextlib.closing(sqlite3.connect(sqlite_ro_uri(db), uri=True)) as conn:
+                if owner_user_id is not None:
+                    iso_rows = conn.execute(
+                        "SELECT isolate_id, specimen_id FROM isolates WHERE owner_user_id = ?",
+                        (owner_user_id,),
+                    )
+                    spec_rows = conn.execute(
+                        "SELECT specimen_id FROM specimens WHERE owner_user_id = ?",
+                        (owner_user_id,),
+                    )
+                else:
+                    iso_rows = conn.execute("SELECT isolate_id, specimen_id FROM isolates")
+                    spec_rows = conn.execute("SELECT specimen_id FROM specimens")
+                for isolate_id, specimen in iso_rows:
                     value = str(isolate_id or "")
                     if not value:
                         continue
@@ -361,12 +457,19 @@ def _lookup_tables(
                     if specimen:
                         isolate_specimen[value] = str(specimen)
                         specimens.setdefault(str(specimen), []).append(value)
-                for (specimen_id,) in conn.execute("SELECT specimen_id FROM specimens"):
+                for (specimen_id,) in spec_rows:
                     specimen_ids.add(str(specimen_id))
         except sqlite3.Error:
             # 旧库/尚未迁移：身份表不存在时按空表处理；导入会在提交前报未知菌株。
             pass
     library_rows = cached_libraries(home)
+    if owner_user_id is not None:
+        library_rows = [
+            row
+            for row in library_rows
+            if row.get("sample")
+            and sample_owner(home, str(row.get("sample"))) == owner_user_id
+        ]
     libraries = {
         str(row.get("sample") or ""): str(row.get("isolate") or "")
         for row in library_rows
@@ -586,15 +689,15 @@ def _select_tables(
     isolate_sheet: str,
     library_sheet: str,
     lab_sheet: str,
-) -> list[tuple[str, list[tuple[int, dict[str, str]]]]]:
+) -> list[tuple[str, str | None, list[tuple[int, dict[str, str]]]]]:
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv", ".txt"}:
         delimiter = "\t" if suffix in {".tsv", ".txt"} else ","
-        return [("input", _csv_rows(path, delimiter))]
+        return [("input", None, _csv_rows(path, delimiter))]
     if suffix not in {".xlsx", ".xlsm"}:
         raise ValueError(f"unsupported input type: {path.suffix} (use .xlsx/.csv/.tsv)")
     sheets = _workbook_rows(path)
-    chosen: list[tuple[str, list[tuple[int, dict[str, str]]]]] = []
+    chosen: list[tuple[str, str | None, list[tuple[int, dict[str, str]]]]] = []
     for label, sheet in (
         ("specimen", specimen_sheet),
         ("isolate", isolate_sheet or metadata_sheet),
@@ -605,7 +708,7 @@ def _select_tables(
             continue
         if sheet not in sheets:
             raise ValueError(f"{label} sheet not found: {sheet!r}")
-        chosen.append((sheet, sheets[sheet]))
+        chosen.append((sheet, label, sheets[sheet]))
     if chosen:
         return chosen
     for name, rows in sheets.items():
@@ -615,12 +718,12 @@ def _select_tables(
             | _LIBRARY_SHEET_HINTS
             | _LAB_SHEET_HINTS
         ):
-            chosen.append((name, rows))
+            chosen.append((name, None, rows))
     if chosen:
         return chosen
     if len(sheets) == 1:
         name, rows = next(iter(sheets.items()))
-        return [(name, rows)]
+        return [(name, None, rows)]
     raise ValueError(
         "cannot identify sheets; use --specimen-sheet/--isolate-sheet/"
         "--library-sheet/--lab-sheet "
@@ -638,6 +741,7 @@ def _build_rows(
     lab_sheet: str,
     lab_subject: str,
     home: Path,
+    owner_user_id: str | None = None,
 ) -> tuple[
     list[MetadataRecord],
     list[SpecimenMetadataRecord],
@@ -653,13 +757,13 @@ def _build_rows(
         isolate_specimen,
         library_ids,
         library_specimens,
-    ) = _lookup_tables(home)
+    ) = _lookup_tables(home, owner_user_id=owner_user_id)
     metadata: list[MetadataRecord] = []
     specimen_metadata: list[SpecimenMetadataRecord] = []
     library_metadata: list[LibraryMetadataRecord] = []
     labs: list[LabResultRecord] = []
     errors: list[str] = []
-    for sheet_name, rows in _select_tables(
+    for sheet_name, explicit_target, rows in _select_tables(
         path,
         metadata_sheet=metadata_sheet,
         specimen_sheet=specimen_sheet,
@@ -669,7 +773,7 @@ def _build_rows(
     ):
         if not rows:
             continue
-        target = _target(sheet_name, rows[0][1].keys())
+        target = explicit_target or _target(sheet_name, rows[0][1].keys())
         for line_no, row in rows:
             key = _row_key(row)
             if not key:
@@ -776,6 +880,7 @@ def parse_import_file(
     lab_sheet: str = "",
     metadata_sheet: str = "",
     lab_subject: str = "auto",
+    owner_user_id: str | None = None,
 ) -> tuple[BatchRecord | None, dict[str, Any], list[str]]:
     """解析湿实验文件为 batch 记录（Web/CLI 共用），不写入任何数据。
 
@@ -790,6 +895,7 @@ def parse_import_file(
         lab_sheet=lab_sheet,
         lab_subject=lab_subject,
         home=home,
+        owner_user_id=owner_user_id,
     )
     summary = _summary(metadata, specimen_metadata, library_metadata, labs)
     if errors:

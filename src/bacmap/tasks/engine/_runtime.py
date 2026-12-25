@@ -44,8 +44,10 @@ def _system_db_inconsistent(db_path: Path) -> bool:
     """
     if not db_path.is_file() or db_path.stat().st_size == 0:
         return False
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=5.0)
         try:
             tables = {
                 row[0]
@@ -60,8 +62,16 @@ def _system_db_inconsistent(db_path: Path) -> bool:
             recorded = conn.execute("SELECT COUNT(*) FROM dbos_migrations").fetchone()[0]
         finally:
             conn.close()
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("locked", "busy")):
+            return False
+        return any(
+            tok in msg
+            for tok in ("not a database", "malformed", "corrupt", "file is encrypted")
+        )
     except sqlite3.Error:
-        return True
+        return False
     return recorded == 0
 
 
@@ -70,7 +80,7 @@ def _quarantine_system_db(db_path: Path) -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     target = db_path.with_name(f"{db_path.name}.corrupt-{stamp}")
     db_path.replace(target)
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         side = db_path.with_name(db_path.name + suffix)
         with contextlib.suppress(OSError):
             side.replace(db_path.with_name(target.name + suffix))

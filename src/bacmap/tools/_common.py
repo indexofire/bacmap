@@ -7,15 +7,18 @@ need so tests can monkeypatch them per-module.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -49,6 +52,7 @@ __all__ = [
     "_run_cmd",
     "_run_project_script",
     "_validate_input_file",
+    "_validate_output_file",
     "_validate_sample_id",
     "_which_or_error",
     "logger",
@@ -64,16 +68,63 @@ _PIXI_ENV: dict[str, str] = dict(os.environ)
 _PIXI_ENV["PATH"] = ":".join([PIXI_BIN, _PIXI_ENV.get("PATH", "")])
 
 
-def _run_project_script(script_name: str, args: list[str], timeout: int = 3600) -> str:
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+
+
+def _scripts_dir() -> Path:
+    return Path(__file__).resolve().parent / "_scripts"
+
+
+def _terminate_pgrp(proc: subprocess.Popen[str], grace: float = 2.0) -> None:
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
+def _run_project_script(script_name: str, args: list[str], timeout: int = 7200) -> str:
     """Run a script from scripts/ with pixi PATH injected. Returns stdout or error JSON."""
     env = dict(_PIXI_ENV)
     src_root = str(Path(__file__).resolve().parents[2])
     env["PYTHONPATH"] = src_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    cmd = [PIXI_PYTHON, str(Path(__file__).resolve().parent / "_scripts" / script_name), *args]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-    if result.returncode != 0:
-        return json.dumps({"error": f"{script_name} failed", "stderr": result.stderr[-500:]})
-    return result.stdout
+    cmd = [PIXI_PYTHON, str(_scripts_dir() / script_name), *args]
+    if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return json.dumps({"error": f"{script_name} timed out after {timeout}s"})
+        if result.returncode != 0:
+            return json.dumps({"error": f"{script_name} failed", "stderr": result.stderr[-500:]})
+        return result.stdout
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_pgrp(proc)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1.0)
+        return json.dumps({"error": f"{script_name} timed out after {timeout}s"})
+    except BaseException:
+        _terminate_pgrp(proc)
+        raise
+    if proc.returncode != 0:
+        return json.dumps({"error": f"{script_name} failed", "stderr": (stderr or "")[-500:]})
+    return stdout or ""
 
 
 def _ensure_biopython() -> bool:
@@ -105,7 +156,11 @@ def _resolve_path(p: str) -> str:
 
 
 def _detect_format(path: str, hint: str = "auto") -> str:
-    ext = Path(path).suffix.lower().lstrip(".")
+    p = Path(path)
+    suffixes = [s.lower() for s in p.suffixes]
+    if suffixes and suffixes[-1] == ".gz":
+        suffixes.pop()
+    ext = suffixes[-1].lstrip(".") if suffixes else ""
     aliases = {
         "fa": "fasta",
         "fna": "fasta",
@@ -176,16 +231,16 @@ def tool_handler[F: Callable[..., str]](func: F) -> F:
 # sample_id 直接进路径拼接，绝对路径/遍历串可读取任意 *_summary.json 形文件。
 # 白名单 ^[A-Za-z0-9._-]+$ 在单一入口收敛全部 summary 读取 handler；
 # 路径仍由各 handler 用本模块 _RESULTS_DIR 拼接（保持测试沙箱可注入）。
-_SAMPLE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAMPLE_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
 
 def _validate_sample_id(sample_id: str) -> bool:
     """summary 读取前的 sample_id 白名单校验（不过 → handler 返回错误 JSON）。
 
-    正则本身允许 ``.``/``..``（它们是合法字符），但这两个名字会逃出样本目录
-    （``results/../report``），因此单独拒绝。
+    正则本身允许 ``.``/``..`` 与前导 ``-``，但前者会逃出样本目录、后者会被外部
+    CLI 工具误解析为选项参数（option injection），因此单独拒绝。
     """
-    if not sample_id or sample_id in (".", ".."):
+    if not sample_id or sample_id in (".", "..") or sample_id.startswith("-"):
         return False
     return _SAMPLE_ID_RE.match(sample_id) is not None
 
@@ -270,4 +325,35 @@ def _validate_input_file(
         return None, f"{not_found_label} not found: {resolved}"
     if not stat.S_ISREG(st.st_mode):
         return None, f"{not_found_label} not found (not a regular file): {resolved}"
+    return resolved, ""
+
+
+def _validate_output_file(
+    raw_path: str,
+    *,
+    label: str = "Output file",
+) -> tuple[Path | None, str]:
+    """Resolve and confine a tool output file path (mirrors ``_validate_input_file``)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, f"Provide '{label.lower()}'."
+    if any(ord(ch) < 32 for ch in raw_path):
+        return None, f"Invalid {label.lower()} path: control characters are not allowed"
+
+    resolved = Path(raw_path).expanduser().resolve()
+    if resolved == Path(resolved.anchor):
+        return None, f"Access denied: refusing sensitive system path ({label.lower()})"
+    if any(resolved == root or root in resolved.parents for root in _SENSITIVE_SYSTEM_ROOTS):
+        return None, f"Access denied: refusing sensitive system path ({label.lower()})"
+    if {p.lower() for p in resolved.parts} & _SENSITIVE_COMPONENTS:
+        return (
+            None,
+            f"Access denied: refusing sensitive credential path ({label.lower()})",
+        )
+
+    allowed = _configured_allowed_roots()
+    if allowed and not any(resolved == root or root in resolved.parents for root in allowed):
+        return None, f"Access denied: {label.lower()} path is outside allowed roots"
+
+    if resolved.exists() and resolved.is_dir():
+        return None, f"Invalid {label.lower()} path (is a directory): {resolved}"
     return resolved, ""

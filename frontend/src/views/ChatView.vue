@@ -186,7 +186,21 @@ async function remove(id: string) {
         </button>
       </aside>
       <main class="chat-page__main">
-        <div v-if="!chat.config.value" class="chat-page__off">
+        <div v-if="!chat.config.value && chat.configError.value" class="chat-page__off">
+          <EmptyState
+            icon="alert-triangle"
+            title="AI 助手初始化失败"
+            :hint="chat.configError.value"
+          >
+            <div class="inline-actions" style="justify-content: center; margin-top: 12px">
+              <button class="btn btn--primary" type="button" @click="chat.init()">
+                <Icon name="refresh-cw" />
+                重试
+              </button>
+            </div>
+          </EmptyState>
+        </div>
+        <div v-else-if="!chat.config.value" class="chat-page__off">
           <div class="skeleton" style="height: 220px; margin: 0 var(--sp-5)" />
           <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
         </div>

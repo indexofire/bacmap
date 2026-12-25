@@ -16,7 +16,6 @@ import contextlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -95,19 +94,48 @@ def _run(
     cmd: list[str],
     *,
     env: dict[str, str] | None = None,
+    timeout: int | None = None,
 ) -> tuple[int, str, str, str]:
     """Return (returncode, stdout, stderr, exec_error)."""
+    from bacmap.workflow.proc import run_process_group
+
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-        )
+        proc, timed_out = run_process_group(cmd, env=env, timeout=timeout)
     except OSError as exc:
         return 127, "", "", f"{type(exc).__name__}: {exc}"
+    if timed_out:
+        return (
+            124,
+            proc.stdout or "",
+            proc.stderr or "",
+            f"gmlst timed out after {timeout}s",
+        )
     return proc.returncode, proc.stdout or "", proc.stderr or "", ""
+
+
+def _invoke_run(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+) -> tuple[int, str, str, str]:
+    """Call `_run` while remaining compatible with 1/2-arg test monkeypatches."""
+    import inspect
+
+    sig = inspect.signature(_run)
+    kwargs: dict[str, Any] = {}
+    if env is not None and ("env" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
+        kwargs["env"] = env
+    if timeout is not None and ("timeout" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
+        kwargs["timeout"] = timeout
+    return _run(cmd, **kwargs)
+
+
+def _staged_output_path(output: Path) -> Path:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
+    os.close(fd)
+    return Path(tmp_name)
 
 
 def _error_message(stderr: str, stdout: str, fallback: str) -> str:
@@ -225,10 +253,12 @@ def run_mlst(
     *,
     sample_id: str,
     scheme: str,
+    timeout: int = 1800,
 ) -> int:
     if not scheme:
         _write_json(output, _single_envelope(sample_id, "", "NO_SCHEME"))
         return 0
+    staged = _staged_output_path(output)
     cmd = [
         _gmlst_executable(),
         "typing",
@@ -238,38 +268,42 @@ def run_mlst(
         "--format",
         "json",
         "-o",
-        str(output),
+        str(staged),
         *contigs,
     ]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    rc, stdout, stderr, exec_error = _run(cmd)
-    if exec_error or rc != 0:
-        message = _error_message(
-            stderr, stdout, exec_error or f"gmlst typing mlst exited with {rc}"
-        )
-        _write_json(
-            output,
-            _single_envelope(
-                sample_id,
-                scheme,
-                "FAILED",
-                stage="typing",
-                error=message,
-                returncode=rc,
-            ),
-        )
-        print(f"gmlst typing mlst failed for {sample_id}: {message}", file=sys.stderr)
-        return 1
-    _payload, validation_error = _validate_output(output)
-    if validation_error:
-        return _write_validation_failure(
-            output,
-            samples=[sample_id],
-            scheme=scheme,
-            sample_id=sample_id,
-            error=validation_error,
-        )
-    return 0
+    try:
+        rc, stdout, stderr, exec_error = _invoke_run(cmd, timeout=timeout)
+        if exec_error or rc != 0:
+            message = _error_message(
+                stderr, stdout, exec_error or f"gmlst typing mlst exited with {rc}"
+            )
+            _write_json(
+                output,
+                _single_envelope(
+                    sample_id,
+                    scheme,
+                    "FAILED",
+                    stage="typing",
+                    error=message,
+                    returncode=rc,
+                ),
+            )
+            print(f"gmlst typing mlst failed for {sample_id}: {message}", file=sys.stderr)
+            return 1
+        _payload, validation_error = _validate_output(staged)
+        if validation_error:
+            return _write_validation_failure(
+                output,
+                samples=[sample_id],
+                scheme=scheme,
+                sample_id=sample_id,
+                error=validation_error,
+            )
+        os.replace(staged, output)
+        return 0
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
 
 
 def run_tgmlst(
@@ -279,10 +313,12 @@ def run_tgmlst(
     sample_id: str,
     enabled: bool,
     threads: int,
+    timeout: int = 1800,
 ) -> int:
     if not enabled:
         _write_json(output, _single_envelope(sample_id, "tgmlst", "NO_SCHEME"))
         return 0
+    staged = _staged_output_path(output)
     cmd = [
         _gmlst_executable(),
         "typing",
@@ -292,38 +328,42 @@ def run_tgmlst(
         "-t",
         str(threads),
         "-o",
-        str(output),
+        str(staged),
         *contigs,
     ]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    rc, stdout, stderr, exec_error = _run(cmd)
-    if exec_error or rc != 0:
-        message = _error_message(
-            stderr, stdout, exec_error or f"gmlst typing tgmlst exited with {rc}"
-        )
-        _write_json(
-            output,
-            _single_envelope(
-                sample_id,
-                "tgmlst",
-                "FAILED",
-                stage="typing",
-                error=message,
-                returncode=rc,
-            ),
-        )
-        print(f"gmlst typing tgmlst failed for {sample_id}: {message}", file=sys.stderr)
-        return 1
-    _payload, validation_error = _validate_output(output)
-    if validation_error:
-        return _write_validation_failure(
-            output,
-            samples=[sample_id],
-            scheme="tgmlst",
-            sample_id=sample_id,
-            error=validation_error,
-        )
-    return 0
+    try:
+        rc, stdout, stderr, exec_error = _invoke_run(cmd, timeout=timeout)
+        if exec_error or rc != 0:
+            message = _error_message(
+                stderr, stdout, exec_error or f"gmlst typing tgmlst exited with {rc}"
+            )
+            _write_json(
+                output,
+                _single_envelope(
+                    sample_id,
+                    "tgmlst",
+                    "FAILED",
+                    stage="typing",
+                    error=message,
+                    returncode=rc,
+                ),
+            )
+            print(f"gmlst typing tgmlst failed for {sample_id}: {message}", file=sys.stderr)
+            return 1
+        _payload, validation_error = _validate_output(staged)
+        if validation_error:
+            return _write_validation_failure(
+                output,
+                samples=[sample_id],
+                scheme="tgmlst",
+                sample_id=sample_id,
+                error=validation_error,
+            )
+        os.replace(staged, output)
+        return 0
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
 
 
 def run_cgmlst_batch(
@@ -335,6 +375,7 @@ def run_cgmlst_batch(
     threads: int,
     max_workers: int,
     candidate_cap: int,
+    timeout: int = 3600,
 ) -> int:
     if len(samples) != len(contigs):
         message = f"sample list ({len(samples)}) and contig list ({len(contigs)}) differ"
@@ -353,6 +394,7 @@ def run_cgmlst_batch(
     tmp_parent = output.parent / ".tmp"
     tmp_parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"{scheme}-", dir=tmp_parent))
+    staged = _staged_output_path(output)
     env = dict(os.environ)
     env["GMLST_TMPDIR"] = str(tmp_dir)
     if candidate_cap > 0:
@@ -370,12 +412,12 @@ def run_cgmlst_batch(
         "--max-workers",
         str(max_workers or threads),
         "-o",
-        str(output),
+        str(staged),
         *contigs,
     ]
     try:
-        rc, stdout, stderr, exec_error = _run(cmd, env=env)
-        ok = not exec_error and rc == 0 and output.is_file()
+        rc, stdout, stderr, exec_error = _invoke_run(cmd, env=env, timeout=timeout)
+        ok = not exec_error and rc == 0 and staged.is_file()
         if not ok:
             fallback = (
                 exec_error
@@ -403,7 +445,7 @@ def run_cgmlst_batch(
             )
             return 1
         _payload, validation_error = _validate_output(
-            output,
+            staged,
             expected_samples=list(samples),
             require_exact_samples=True,
         )
@@ -427,8 +469,11 @@ def run_cgmlst_batch(
                 file=sys.stderr,
             )
             return 1
+        os.replace(staged, output)
         return 0
     finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         with contextlib.suppress(OSError):
             tmp_parent.rmdir()
@@ -444,6 +489,7 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--max-workers", type=int, default=1)
     parser.add_argument("--candidate-cap", type=int, default=0)
+    parser.add_argument("--timeout", type=int, default=None)
     parser.add_argument("--samples", default="", help="space-separated sample ids")
     parser.add_argument("--contigs", nargs="*", default=[])
     args = parser.parse_args()
@@ -454,6 +500,7 @@ def main() -> int:
             args.output,
             sample_id=args.sample,
             scheme=args.scheme,
+            timeout=1800 if args.timeout is None else args.timeout,
         )
     if args.mode == "tgmlst":
         return run_tgmlst(
@@ -462,6 +509,7 @@ def main() -> int:
             sample_id=args.sample,
             enabled=bool(args.enabled),
             threads=args.threads,
+            timeout=1800 if args.timeout is None else args.timeout,
         )
     return run_cgmlst_batch(
         list(args.contigs),
@@ -471,6 +519,7 @@ def main() -> int:
         threads=args.threads,
         max_workers=args.max_workers,
         candidate_cap=args.candidate_cap,
+        timeout=3600 if args.timeout is None else args.timeout,
     )
 
 

@@ -71,9 +71,17 @@ def _strip_braces(value: str) -> str:
     return "".join(result)
 
 
-def _read_braced(text: str, start: int, open_char: str, close_char: str) -> tuple[str, int]:
+def _scan_braced(  # noqa: C901 — BibTeX 嵌套括号与引号状态机
+    text: str,
+    start: int,
+    open_char: str,
+    close_char: str,
+    *,
+    track_quotes: bool,
+) -> tuple[str, int] | None:
     depth = 0
     brace_depth = 0
+    quote_brace_depth = 0
     in_quotes = False
     index = start
     while index < len(text):
@@ -82,27 +90,68 @@ def _read_braced(text: str, start: int, open_char: str, close_char: str) -> tupl
             index += 2
             continue
         if open_char == "(":
-            if char == '"' and brace_depth == 0:
-                in_quotes = not in_quotes
+            if in_quotes:
+                if char == "{":
+                    quote_brace_depth += 1
+                elif char == "}":
+                    if quote_brace_depth > 0:
+                        quote_brace_depth -= 1
+                elif char == '"' and quote_brace_depth == 0:
+                    in_quotes = False
+            elif track_quotes and char == '"' and brace_depth == 0:
+                in_quotes = True
+                quote_brace_depth = 0
             elif char == "{":
                 brace_depth += 1
             elif char == "}":
                 if brace_depth > 0:
                     brace_depth -= 1
-            elif not in_quotes and brace_depth == 0:
+            elif brace_depth == 0:
                 if char == open_char:
                     depth += 1
                 elif char == close_char:
                     depth -= 1
                     if depth == 0:
                         return text[start + 1 : index], index + 1
-        elif char == open_char:
-            depth += 1
-        elif char == close_char:
-            depth -= 1
-            if depth == 0:
-                return text[start + 1 : index], index + 1
+        elif in_quotes:
+            if char == "{":
+                quote_brace_depth += 1
+            elif char == "}":
+                if quote_brace_depth > 0:
+                    quote_brace_depth -= 1
+            elif char == '"' and quote_brace_depth == 0:
+                in_quotes = False
+        elif track_quotes and char == '"' and depth == 1:
+            in_quotes = True
+            quote_brace_depth = 0
+        else:
+            if char == open_char:
+                depth += 1
+            elif char == close_char:
+                depth -= 1
+                if depth == 0:
+                    return text[start + 1 : index], index + 1
         index += 1
+    return None
+
+
+def _read_braced(
+    text: str,
+    start: int,
+    open_char: str,
+    close_char: str,
+    *,
+    respect_quotes: bool = True,
+) -> tuple[str, int]:
+    if respect_quotes:
+        found = _scan_braced(text, start, open_char, close_char, track_quotes=True)
+        if found is not None:
+            return found
+    # Either field-level braced values (where `"` is literal) or an unclosed quote
+    # inside a malformed entry that swallowed the closing delimiter.
+    fallback = _scan_braced(text, start, open_char, close_char, track_quotes=False)
+    if fallback is not None:
+        return fallback
     raise ValueError("unbalanced braces in BibTeX entry")
 
 
@@ -135,13 +184,13 @@ def _read_bare_bibtex_value(text: str, start: int) -> tuple[str, int]:
         if char == "\\":
             end += 2
             continue
-        if char in ",\r\n}":
+        if char in ",#\r\n}":
             break
         end += 1
     return text[start:end].strip(), min(end, length)
 
 
-def _read_bibtex_value(text: str, index: int) -> tuple[str, int]:
+def _read_single_bibtex_atom(text: str, index: int) -> tuple[str, int]:
     length = len(text)
     while index < length and text[index] in " \t\r\n":
         index += 1
@@ -149,18 +198,29 @@ def _read_bibtex_value(text: str, index: int) -> tuple[str, int]:
         return "", index
     if text[index] == "{":
         try:
-            value, index = _read_braced(text, index, "{", "}")
+            return _read_braced(text, index, "{", "}", respect_quotes=False)
         except ValueError as exc:
             raise _BibtexEntryError(str(exc)) from exc
-    elif text[index] == '"':
-        value, index = _read_quoted_bibtex_value(text, index)
-    else:
-        value, index = _read_bare_bibtex_value(text, index)
-    while index < length and text[index] in " \t\r\n":
-        index += 1
+    if text[index] == '"':
+        return _read_quoted_bibtex_value(text, index)
+    return _read_bare_bibtex_value(text, index)
+
+
+def _read_bibtex_value(text: str, index: int) -> tuple[str, int]:
+    length = len(text)
+    parts: list[str] = []
+    while True:
+        part, index = _read_single_bibtex_atom(text, index)
+        parts.append(part)
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index < length and text[index] == "#":
+            index += 1
+            continue
+        break
     if index < length and text[index] == ",":
         index += 1
-    return value, index
+    return "".join(parts), index
 
 
 def _bibtex_fields(body: str) -> dict[str, str]:
@@ -330,6 +390,10 @@ def parse_ris(text: str) -> list[dict[str, Any]]:
                 current[last_tag][-1] = f"{current[last_tag][-1]} {cont}".strip()
             continue
         tag, parsed_value = match.group(1), sanitize_inline(match.group(2))
+        if tag == "TY" and current:
+            records.append(current)
+            current = {}
+            last_tag = None
         if tag == "ER":
             if current:
                 records.append(current)
@@ -357,7 +421,7 @@ def parse_ris(text: str) -> list[dict[str, Any]]:
         year = _first_ris_year(record)
         doi = _import_doi(_first_ris_value(record, "DO"))
         pmid = ""
-        for tag in ("AN", "PM"):
+        for tag in ("PM", "AN"):
             for raw in record.get(tag, []):
                 if not raw:
                     continue

@@ -7,21 +7,83 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
+import shlex
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import Any
 
 from ._common import (
     _PIXI_ENV,
     _resolve_path,
     _run_cmd,
+    _validate_input_file,
+    _validate_output_file,
     _which_or_error,
     logger,
     tool_handler,
 )
+
+_DISALLOWED_CLI_FLAGS = frozenset(
+    {
+        "-o",
+        "--output",
+        "--output-file",
+        "-T",
+        "-S",
+        "--samples-file",
+        "-f",
+        "-R",
+        "-H",
+        "-h",
+        "--header-lines",
+        "--regions-file",
+        "--targets-file",
+        "--annotations",
+        "-a",
+        "-U",
+        "--uncompressed-out",
+        "-M",
+        "-c",
+        "--chain",
+        "-m",
+        "--mask",
+        "-L",
+        "--target-file",
+        "-t",
+        "--fai-reference",
+        "--write-index",
+        "-b",
+        "--bam-list",
+        "-G",
+        "--read-groups",
+        "--rename-chrs",
+    }
+)
+_DISALLOWED_SHORT_LETTERS = frozenset("oTSfRHhaUMcmLtbG")
+
+
+def _parse_safe_args(raw: str, label: str = "extra_args") -> tuple[list[str] | None, str]:
+    """Split CLI extra_args/flags via shlex and reject path/output override flags."""
+    if not raw or not str(raw).strip():
+        return [], ""
+    try:
+        tokens = shlex.split(str(raw))
+    except ValueError as exc:
+        return None, f"Invalid {label}: {exc}"
+    for tok in tokens:
+        head = tok.split("=", 1)[0]
+        if head in _DISALLOWED_CLI_FLAGS:
+            return None, f"Disallowed flag in {label}: {tok!r}"
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            short_body = tok[1:]
+            if any(ch in _DISALLOWED_SHORT_LETTERS for ch in short_body):
+                return None, f"Disallowed flag in {label}: {tok!r}"
+    return tokens, ""
 
 
 def _run_cmd_full(cmd: list[str], timeout: int = 3600) -> dict[str, Any]:
@@ -77,6 +139,41 @@ def blast(args: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps({"error": f"Unknown mode: {mode}"})
 
 
+def _parse_blast_outfmt6(stdout: str) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for line in stdout.strip().split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 12:
+            hits.append(
+                {
+                    "query": parts[0],
+                    "subject": parts[1],
+                    "identity_pct": float(parts[2]),
+                    "align_length": int(parts[3]),
+                    "e_value": float(parts[10]),
+                    "bit_score": float(parts[11]),
+                }
+            )
+    return hits
+
+
+def _ensure_blast_db(
+    makedb: str, subj_path: str, program: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    dbtype = "nucl" if program in ("blastn", "tblastn", "tblastx") else "prot"
+    expected_db_files = (
+        (".nhr", ".nin", ".nsq") if dbtype == "nucl" else (".phr", ".pin", ".psq")
+    )
+    db_prefix = subj_path + ".blastdb"
+    if not any(os.path.exists(db_prefix + ext) for ext in expected_db_files):
+        r = _run_cmd([makedb, "-in", subj_path, "-dbtype", dbtype, "-out", db_prefix])
+        if r["returncode"] != 0:
+            return None, {"error": "makeblastdb failed", "stderr": r["stderr"]}
+    return db_prefix, None
+
+
 def _blast_local(
     query: str,
     is_file: bool,
@@ -97,30 +194,25 @@ def _blast_local(
     if not makedb:
         return json.dumps({"error": "makeblastdb not found. Install blast+."})
 
-    dbtype = "nucl" if program in ("blastn", "tblastn", "tblastx") else "prot"
-    expected_db_files = (
-        (".nhr", ".nin", ".nsq") if dbtype == "nucl" else (".phr", ".pin", ".psq")
-    )
-    subj_path = _resolve_path(subject)
-    db_prefix = subj_path + ".blastdb"
+    subj_resolved, subj_err = _validate_input_file(subject, not_found_label="Database")
+    if subj_resolved is None:
+        return json.dumps({"error": subj_err})
+    out_resolved: Path | None = None
+    if out_file:
+        out_resolved, out_err = _validate_output_file(str(out_file), label="output_file")
+        if out_resolved is None:
+            return json.dumps({"error": out_err})
 
-    # Build DB only when no index/sidecar of the expected molecule type exists.
-    if not any(os.path.exists(db_prefix + ext) for ext in expected_db_files):
-        r = _run_cmd(
-            [
-                makedb,
-                "-in",
-                subj_path,
-                "-dbtype",
-                dbtype,
-                "-out",
-                db_prefix,
-            ]
-        )
-        if r["returncode"] != 0:
-            return json.dumps({"error": "makeblastdb failed", "stderr": r["stderr"]})
+    db_prefix, db_err = _ensure_blast_db(makedb, str(subj_resolved), program)
+    if db_prefix is None:
+        return json.dumps(db_err)
 
-    query_path = _resolve_path(query) if is_file else None
+    query_path: str | None = None
+    if is_file:
+        q_resolved, q_err = _validate_input_file(query, not_found_label="Query file")
+        if q_resolved is None:
+            return json.dumps({"error": q_err})
+        query_path = str(q_resolved)
     tmp_path: str | None = None
     if not query_path:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".fa", delete=False) as tf:
@@ -153,27 +245,10 @@ def _blast_local(
     if r["returncode"] != 0:
         return json.dumps({"error": f"{program} failed", "stderr": r["stderr"]})
 
-    # Parse tabular output
-    hits = []
-    for line in r["stdout"].strip().split("\n"):
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 12:
-            hits.append(
-                {
-                    "query": parts[0],
-                    "subject": parts[1],
-                    "identity_pct": float(parts[2]),
-                    "align_length": int(parts[3]),
-                    "e_value": float(parts[10]),
-                    "bit_score": float(parts[11]),
-                }
-            )
-
-    if out_file:
-        with open(_resolve_path(str(out_file)), "w") as f:
-            f.write(r["stdout"])
+    hits = _parse_blast_outfmt6(r["stdout"])
+    if out_resolved is not None:
+        out_resolved.parent.mkdir(parents=True, exist_ok=True)
+        out_resolved.write_text(r["stdout"], encoding="utf-8")
 
     return json.dumps(
         {
@@ -202,11 +277,16 @@ def align(args: dict[str, Any], **kwargs: Any) -> str:
 
     if not ref or not reads:
         return json.dumps({"error": "Need 'reference' and 'reads'."})
-    ref_path = _resolve_path(ref)
-    if not os.path.isfile(ref_path):
-        return json.dumps({"error": f"Reference not found: {ref_path}"})
+    ref_resolved, ref_err = _validate_input_file(ref, not_found_label="Reference")
+    if ref_resolved is None:
+        return json.dumps({"error": ref_err})
+    ref_path = str(ref_resolved)
     if not out_bam:
         return json.dumps({"error": "Need 'output_bam'."})
+    out_bam_resolved, out_bam_err = _validate_output_file(out_bam, label="output_bam")
+    if out_bam_resolved is None:
+        return json.dumps({"error": out_bam_err})
+    out_bam = str(out_bam_resolved)
 
     if aligner == "star":
         return json.dumps(
@@ -218,10 +298,15 @@ def align(args: dict[str, Any], **kwargs: Any) -> str:
             }
         )
 
-    read_args = [_resolve_path(r) for r in reads]
-    for r in read_args:
-        if not os.path.isfile(r):
-            return json.dumps({"error": f"Read file not found: {r}"})
+    read_args: list[str] = []
+    for r_item in reads:
+        r_resolved, r_err = _validate_input_file(str(r_item), not_found_label="Read file")
+        if r_resolved is None:
+            return json.dumps({"error": r_err})
+        read_args.append(str(r_resolved))
+    extra_tokens, extra_err = _parse_safe_args(str(extra), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
 
     mode = aligner if aligner in ("bwa-mem", "bwa", "minimap2") else "auto"
     mapper_kwargs = {}
@@ -254,31 +339,32 @@ def align(args: dict[str, Any], **kwargs: Any) -> str:
 
 
 def _samtools_build_cmd(
-    op: str, args: dict[str, Any], inp_path: str, output_path: str | None
+    op: str,
+    args: dict[str, Any],
+    inp_path: str,
+    output_path: str | None,
+    *,
+    flags_tokens: list[str] | None = None,
+    extra_tokens: list[str] | None = None,
+    ref_path: str = "",
 ) -> list[str] | None:
-    """按 operation 构造 samtools 命令行；需要但缺少必要参数时返回 None。
-
-    返回 ``None`` 时调用方以 "sort/mpileup needs 'output'." 一类错误信封回复
-    （具体缺失项由 ``_SAMTOOLS_REQUIRED`` 前置校验给出，不在此重复）。
-    """
+    """按 operation 构造 samtools 命令行；需要但缺少必要参数时返回 None。"""
     region = args.get("region", "")
-    flags = args.get("flags", "")
-    extra = args.get("extra_args", "")
     cmd: list[str] = ["samtools"]
 
     if op == "sort":
         cmd += ["sort", "-@", str(os.cpu_count() or 4)]
-        if extra:
-            cmd += extra.split()
+        if extra_tokens:
+            cmd += extra_tokens
         cmd += ["-o", output_path or "", inp_path]
     elif op == "index":
         cmd += ["index", inp_path]
     elif op == "view":
         cmd += ["view"]
-        if flags:
-            cmd += flags.split()
-        if extra:
-            cmd += extra.split()
+        if flags_tokens:
+            cmd += flags_tokens
+        if extra_tokens:
+            cmd += extra_tokens
         if output_path:
             cmd += ["-o", output_path]
         cmd += [inp_path]
@@ -293,10 +379,39 @@ def _samtools_build_cmd(
         cmd += ["faidx", inp_path]
     else:  # flagstat / idxstats / mpileup（参数已前置校验）
         if op == "mpileup":
-            cmd += ["mpileup", "-f", args.get("reference", ""), "-o", output_path or "", inp_path]
+            eff_ref = ref_path or _resolve_path(args.get("reference", ""))
+            cmd += ["mpileup", "-f", eff_ref, "-o", output_path or "", inp_path]
         else:
             cmd += [op, inp_path]  # flagstat / idxstats
     return cmd
+
+
+def _validate_samtools_paths(
+    op: str, args: dict[str, Any], inp: str
+) -> tuple[tuple[str, str | None, str] | None, str]:
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="Input")
+    if inp_resolved is None:
+        return None, inp_err
+    output = args.get("output")
+    output_path: str | None = None
+    if output:
+        out_resolved, out_err = _validate_output_file(str(output), label="output")
+        if out_resolved is None:
+            return None, out_err
+        output_path = str(out_resolved)
+    if op in ("sort", "mpileup") and not output_path:
+        return None, f"{op} needs 'output'."
+    ref_path = ""
+    if op == "mpileup":
+        if not args.get("reference"):
+            return None, "mpileup needs 'reference' FASTA."
+        ref_resolved, ref_err = _validate_input_file(
+            str(args.get("reference", "")), not_found_label="Reference"
+        )
+        if ref_resolved is None:
+            return None, ref_err
+        ref_path = str(ref_resolved)
+    return (str(inp_resolved), output_path, ref_path), ""
 
 
 @tool_handler
@@ -305,31 +420,40 @@ def samtools_op(args: dict[str, Any], **kwargs: Any) -> str:
     inp = args.get("input", "")
     if not op or not inp:
         return json.dumps({"error": "Need 'operation' and 'input'."})
-
-    samtools = _which_or_error("samtools")
-    if not samtools:
+    if not _which_or_error("samtools"):
         return json.dumps(
             {"error": "samtools not found. Install: conda install -c bioconda samtools"}
         )
-
-    inp_path = _resolve_path(inp)
-    if not os.path.isfile(inp_path):
-        return json.dumps({"error": f"Input not found: {inp_path}"})
-
-    output = args.get("output")
-    output_path = _resolve_path(output) if output else None
-    # 各 operation 的必要参数前置校验（构造器只管拼命令，不混校验）。
-    if op in ("sort", "mpileup") and not output_path:
-        return json.dumps({"error": f"{op} needs 'output'."})
-    if op == "mpileup" and not args.get("reference"):
-        return json.dumps({"error": "mpileup needs 'reference' FASTA."})
+    paths, path_err = _validate_samtools_paths(op, args, inp)
+    if paths is None:
+        return json.dumps({"error": path_err})
+    inp_path, output_path, ref_path = paths
     if op not in (
         "sort", "index", "view", "depth", "flagstat", "idxstats", "mpileup",
         "faidx", "fasta_index",
     ):
         return json.dumps({"error": f"Unknown operation: {op}"})
 
-    cmd = _samtools_build_cmd(op, args, inp_path, output_path) or []
+    flags_tokens, flags_err = _parse_safe_args(str(args.get("flags", "") or ""), "flags")
+    if flags_tokens is None:
+        return json.dumps({"error": flags_err})
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
+
+    cmd = (
+        _samtools_build_cmd(
+            op,
+            args,
+            inp_path,
+            output_path,
+            flags_tokens=flags_tokens,
+            extra_tokens=extra_tokens,
+            ref_path=ref_path,
+        )
+        or []
+    )
+    output = args.get("output")
     r = _run_cmd(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": f"samtools {op} failed", "stderr": r["stderr"]})
@@ -375,28 +499,7 @@ def variant(args: dict[str, Any], **kwargs: Any) -> str:
     return json.dumps({"error": f"Unknown operation: {op}"})
 
 
-def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
-    bcftools = _which_or_error("bcftools")
-    if not bcftools:
-        return json.dumps(
-            {"error": "bcftools not found. Install: conda install -c bioconda bcftools"}
-        )
-    samtools = _which_or_error("samtools")
-    if not samtools:
-        return json.dumps({"error": "samtools not found."})
-
-    inp_path = _resolve_path(inp)
-    ref = args.get("reference", "")
-    if not ref:
-        return json.dumps({"error": "mpileup_call needs 'reference' FASTA."})
-    ref_path = _resolve_path(ref)
-    output = args.get("output")
-    if not output:
-        return json.dumps({"error": "Need 'output' VCF path."})
-    out_path = _resolve_path(output)
-    extra = args.get("extra_args", "")
-
-    # Index reference if needed
+def _ensure_mpileup_indexes(ref_path: str, inp_path: str) -> str | None:
     if not os.path.exists(ref_path + ".fai"):
         idx = subprocess.run(
             ["samtools", "faidx", ref_path],
@@ -411,8 +514,6 @@ def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
                     "stderr": _decode_stderr(idx.stderr)[-2000:],
                 }
             )
-
-    # Index BAM if needed
     if not os.path.exists(inp_path + ".bai"):
         idx = subprocess.run(
             ["samtools", "index", inp_path],
@@ -427,56 +528,107 @@ def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
                     "stderr": _decode_stderr(idx.stderr)[-2000:],
                 }
             )
+    return None
 
-    mpileup_cmd = [
-        "bcftools",
-        "mpileup",
-        "-f",
-        ref_path,
-        inp_path,
-    ]
-    if extra:
-        mpileup_cmd += extra.split()
-    call_cmd = ["bcftools", "call", "-mv", "-Ov"]
 
-    # 管道：mpileup | call > output
-    # 注意：p1 的 stderr 必须落到临时文件（不是 PIPE）——否则 stderr 写满会阻塞 mpileup、
-    # 进而 p2 读不到 stdout 而死锁；且 p2 超时或任何异常都必须 kill+wait p1，避免遗留进程。
-    with tempfile.TemporaryFile() as mpileup_err:
-        p1 = subprocess.Popen(
-            mpileup_cmd,
-            stdout=subprocess.PIPE,
-            stderr=mpileup_err,
-            env=_PIXI_ENV,
+def _run_mpileup_pipe(
+    mpileup_cmd: list[str], call_cmd: list[str], out_resolved: Path
+) -> str | None:
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(
+        prefix=f".{out_resolved.name}.", dir=str(out_resolved.parent)
+    )
+    try:
+        with tempfile.TemporaryFile() as mpileup_err:
+            p1 = subprocess.Popen(
+                mpileup_cmd,
+                stdout=subprocess.PIPE,
+                stderr=mpileup_err,
+                env=_PIXI_ENV,
+            )
+            if p1.stdout is None:  # pragma: no cover — stdout=PIPE 保证非空
+                os.close(fd)
+                raise RuntimeError("mpileup stdout pipe not established")
+            try:
+                if out_resolved.is_dir():
+                    os.close(fd)
+                    raise IsADirectoryError(f"Output path is a directory: {out_resolved}")
+                with os.fdopen(fd, "wb") as f:
+                    p2 = subprocess.run(
+                        call_cmd,
+                        stdin=p1.stdout,
+                        stdout=f,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
+                        env=_PIXI_ENV,
+                    )
+            except subprocess.TimeoutExpired:
+                p1.kill()
+                p1.wait()
+                return json.dumps({"error": "bcftools call timed out (600s)"})
+            except BaseException:
+                p1.kill()
+                p1.wait()
+                raise
+            finally:
+                p1.stdout.close()
+            rc1 = p1.wait()
+            mpileup_err.seek(0)
+            err = mpileup_err.read().decode(errors="replace") + _decode_stderr(p2.stderr)
+
+        if rc1 != 0 or p2.returncode != 0:
+            return json.dumps({"error": "bcftools mpileup/call failed", "stderr": err[-2000:]})
+        os.replace(tmp_out, str(out_resolved))
+        tmp_out = ""
+    finally:
+        if tmp_out:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_out)
+    return None
+
+
+def _var_mpileup_call(inp: str, args: dict[str, Any]) -> str:
+    if not _which_or_error("bcftools"):
+        return json.dumps(
+            {"error": "bcftools not found. Install: conda install -c bioconda bcftools"}
         )
-        if p1.stdout is None:  # pragma: no cover — stdout=PIPE 保证非空
-            raise RuntimeError("mpileup stdout pipe not established")
-        try:
-            with open(out_path, "wb") as f:
-                p2 = subprocess.run(
-                    call_cmd,
-                    stdin=p1.stdout,
-                    stdout=f,
-                    stderr=subprocess.PIPE,
-                    timeout=600,
-                    env=_PIXI_ENV,
-                )
-        except subprocess.TimeoutExpired:
-            p1.kill()
-            p1.wait()
-            return json.dumps({"error": "bcftools call timed out (600s)"})
-        except BaseException:
-            p1.kill()
-            p1.wait()
-            raise
-        finally:
-            p1.stdout.close()
-        rc1 = p1.wait()
-        mpileup_err.seek(0)
-        err = mpileup_err.read().decode(errors="replace") + _decode_stderr(p2.stderr)
+    if not _which_or_error("samtools"):
+        return json.dumps({"error": "samtools not found."})
 
-    if rc1 != 0 or p2.returncode != 0:
-        return json.dumps({"error": "bcftools mpileup/call failed", "stderr": err[-2000:]})
+    ref = args.get("reference", "")
+    if not ref:
+        return json.dumps({"error": "mpileup_call needs 'reference' FASTA."})
+    output = args.get("output")
+    if not output:
+        return json.dumps({"error": "Need 'output' VCF path."})
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="BAM")
+    if inp_resolved is None:
+        return json.dumps({"error": inp_err})
+    ref_resolved, ref_err = _validate_input_file(ref, not_found_label="Reference")
+    if ref_resolved is None:
+        return json.dumps({"error": ref_err})
+    out_resolved, out_err = _validate_output_file(str(output), label="output")
+    if out_resolved is None:
+        if "is a directory" in out_err:
+            out_resolved = Path(str(output)).expanduser().resolve()
+        else:
+            return json.dumps({"error": out_err})
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
+
+    idx_err = _ensure_mpileup_indexes(str(ref_resolved), str(inp_resolved))
+    if idx_err is not None:
+        return idx_err
+
+    mpileup_cmd = ["bcftools", "mpileup", "-f", str(ref_resolved), str(inp_resolved)]
+    if extra_tokens:
+        mpileup_cmd += extra_tokens
+    pipe_err = _run_mpileup_pipe(mpileup_cmd, ["bcftools", "call", "-mv", "-Ov"], out_resolved)
+    if pipe_err is not None:
+        return pipe_err
+
+    out_path = str(out_resolved)
 
     return json.dumps(
         {
@@ -493,19 +645,25 @@ def _var_filter(inp: str, args: dict[str, Any]) -> str:
     bcftools = _which_or_error("bcftools")
     if not bcftools:
         return json.dumps({"error": "bcftools not found."})
-    inp_path = _resolve_path(inp)
-    if not os.path.isfile(inp_path):
-        return json.dumps({"error": f"VCF not found: {inp_path}"})
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="VCF")
+    if inp_resolved is None:
+        return json.dumps({"error": inp_err})
+    inp_path = str(inp_resolved)
     output = args.get("output", inp_path + ".filtered.vcf")
-    out_path = _resolve_path(output)
+    out_resolved, out_err = _validate_output_file(str(output), label="output")
+    if out_resolved is None:
+        return json.dumps({"error": out_err})
+    out_path = str(out_resolved)
     expr = args.get("filter_expr", "")
     if not expr:
         return json.dumps({"error": "Need 'filter_expr' (e.g. 'QUAL>30 && DP>10')"})
-    extra = args.get("extra_args", "")
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
 
     cmd = ["bcftools", "filter", "-i", expr, "-o", out_path, inp_path]
-    if extra:
-        cmd += extra.split()
+    if extra_tokens:
+        cmd += extra_tokens
     r = _run_cmd(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": "bcftools filter failed", "stderr": r["stderr"]})
@@ -526,15 +684,18 @@ def _var_query(inp: str, args: dict[str, Any]) -> str:
     bcftools = _which_or_error("bcftools")
     if not bcftools:
         return json.dumps({"error": "bcftools not found."})
-    inp_path = _resolve_path(inp)
-    if not os.path.isfile(inp_path):
-        return json.dumps({"error": f"VCF not found: {inp_path}"})
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="VCF")
+    if inp_resolved is None:
+        return json.dumps({"error": inp_err})
+    inp_path = str(inp_resolved)
     qfmt = args.get("query", "%CHROM\\t%POS\\t%REF\\t%ALT\\t%QUAL\\n")
-    extra = args.get("extra_args", "")
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
 
     cmd = ["bcftools", "query", "-f", qfmt, inp_path]
-    if extra:
-        cmd += extra.split()
+    if extra_tokens:
+        cmd += extra_tokens
     r = _run_cmd_full(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": "bcftools query failed", "stderr": r["stderr"]})
@@ -555,16 +716,22 @@ def _var_annotate(inp: str, args: dict[str, Any]) -> str:
     bcftools = _which_or_error("bcftools")
     if not bcftools:
         return json.dumps({"error": "bcftools not found."})
-    inp_path = _resolve_path(inp)
-    if not os.path.isfile(inp_path):
-        return json.dumps({"error": f"VCF not found: {inp_path}"})
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="VCF")
+    if inp_resolved is None:
+        return json.dumps({"error": inp_err})
+    inp_path = str(inp_resolved)
     output = args.get("output", inp_path + ".annotated.vcf")
-    out_path = _resolve_path(output)
-    extra = args.get("extra_args", "")
+    out_resolved, out_err = _validate_output_file(str(output), label="output")
+    if out_resolved is None:
+        return json.dumps({"error": out_err})
+    out_path = str(out_resolved)
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
 
     cmd = ["bcftools", "annotate", "-o", out_path, inp_path]
-    if extra:
-        cmd += extra.split()
+    if extra_tokens:
+        cmd += extra_tokens
     r = _run_cmd(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": "bcftools annotate failed", "stderr": r["stderr"]})
@@ -582,16 +749,27 @@ def _var_consensus(inp: str, args: dict[str, Any]) -> str:
     bcftools = _which_or_error("bcftools")
     if not bcftools:
         return json.dumps({"error": "bcftools not found."})
-    inp_path = _resolve_path(inp)
     ref = args.get("reference", "")
     if not ref:
         return json.dumps({"error": "consensus needs 'reference' FASTA."})
-    ref_path = _resolve_path(ref)
     output = args.get("output")
     if not output:
         return json.dumps({"error": "Need 'output' FASTA path."})
-    out_path = _resolve_path(output)
-    extra = args.get("extra_args", "")
+    inp_resolved, inp_err = _validate_input_file(inp, not_found_label="VCF")
+    if inp_resolved is None:
+        return json.dumps({"error": inp_err})
+    inp_path = str(inp_resolved)
+    ref_resolved, ref_err = _validate_input_file(ref, not_found_label="Reference")
+    if ref_resolved is None:
+        return json.dumps({"error": ref_err})
+    ref_path = str(ref_resolved)
+    out_resolved, out_err = _validate_output_file(str(output), label="output")
+    if out_resolved is None:
+        return json.dumps({"error": out_err})
+    out_path = str(out_resolved)
+    extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
+    if extra_tokens is None:
+        return json.dumps({"error": extra_err})
 
     # Index reference if needed
     if not os.path.exists(ref_path + ".fai"):
@@ -611,21 +789,30 @@ def _var_consensus(inp: str, args: dict[str, Any]) -> str:
             )
 
     cmd = ["bcftools", "consensus", "-f", ref_path, inp_path]
-    if extra:
-        cmd += extra.split()
-    with open(out_path, "w") as f:
-        proc = subprocess.run(
-            cmd,
-            stdout=f,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=3600,
-            env=_PIXI_ENV,
-        )
-    if proc.returncode != 0:
-        return json.dumps(
-            {"error": "bcftools consensus failed", "stderr": _decode_stderr(proc.stderr)}
-        )
+    if extra_tokens:
+        cmd += extra_tokens
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(prefix=f".{out_resolved.name}.", dir=str(out_resolved.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            proc = subprocess.run(
+                cmd,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=3600,
+                env=_PIXI_ENV,
+            )
+        if proc.returncode != 0:
+            return json.dumps(
+                {"error": "bcftools consensus failed", "stderr": _decode_stderr(proc.stderr)}
+            )
+        os.replace(tmp_out, out_path)
+        tmp_out = ""
+    finally:
+        if tmp_out:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_out)
 
     return json.dumps(
         {

@@ -24,7 +24,7 @@ import yaml
 
 from bacmap.config import DATA_DIR
 from bacmap.core._pkg import pkg_dir
-from bacmap.core.species_codes import species_code
+from bacmap.core.species_codes import _OVERRIDES, species_code
 
 _CODE_RE = re.compile(r"^[A-Z]{3}$")
 
@@ -87,24 +87,49 @@ class WorkflowTables:
     signature: str
 
 
+_RESOLVE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+# Canonical scientific aliases for registry entries whose gside_labels use
+# phenotype/abbreviated tokens (e.g. ECO=[DEC], VPA=[V_parahaemolyticus]).
+_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
+    "ECO": ("escherichia coli", "e coli", "ecoli"),
+    "VPA": ("vibrio parahaemolyticus", "v parahaemolyticus", "vparahaemolyticus"),
+}
+
+
+def _norm_tokens(text: str) -> tuple[str, ...]:
+    return tuple(_RESOLVE_TOKEN_RE.findall(text.lower()))
+
+
 @dataclass(frozen=True)
 class PathogenRegistry:
     pathogens: dict[str, PathogenSpec] = field(default_factory=dict)
     snp_group_specs: dict[str, SnpGroup] = field(default_factory=dict)
-    # 归一索引：码 / gside 标签 / 显示名（小写） → 码
+    # 归一索引：码 / gside 标签 / 显示名 / 规范二名法（小写） → 码
     _index: dict[str, str] = field(default_factory=dict)
 
     # -- 归一（双接受） ------------------------------------------------------
     def resolve(self, value: str) -> str | None:
-        """码 / gside 标签 / 显示名 → 码；未识别 → None。"""
+        """码 / gside 标签 / 显示名 / 已知二名法（含菌株/血清型后缀）→ 码；未识别 → None。"""
         text = (value or "").strip()
         if not text:
             return None
-        hit = self._index.get(text.lower())
+        low = text.lower()
+        if low.startswith("not_"):
+            return None
+        hit = self._index.get(low)
         if hit:
             return hit
-        code = species_code(text)
-        return code if code in self.pathogens else None
+        tokens = _norm_tokens(text)
+        if not tokens:
+            return None
+        lengths = (len(tokens), 2) if len(tokens) >= 2 else (1,)
+        for length in lengths:
+            key = " ".join(tokens[:length])
+            hit = self._index.get(key)
+            if hit:
+                return hit
+        return None
 
     # -- 查询表（键 = 码） --------------------------------------------------
     def mlst_schemes(self) -> dict[str, str]:
@@ -276,6 +301,33 @@ def _load_cached(path: str) -> PathogenRegistry:
     return _load(Path(path))
 
 
+def _build_index(pathogens: dict[str, PathogenSpec]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    abbrev_candidates: dict[str, set[str]] = {}
+    for code, p in pathogens.items():
+        index[code.lower()] = code
+        index[p.display_name.lower()] = code
+        for label in p.gside_labels:
+            index[label.lower()] = code
+            toks = _norm_tokens(label)
+            if toks:
+                index[" ".join(toks)] = code
+                if len(toks) == 2 and len(toks[0]) > 1:
+                    abbrev = f"{toks[0][0]} {toks[1]}"
+                    abbrev_candidates.setdefault(abbrev, set()).add(code)
+    for abbrev, codes in abbrev_candidates.items():
+        if len(codes) == 1 and abbrev not in index:
+            index[abbrev] = next(iter(codes))
+    for toks, code in _OVERRIDES.items():
+        if code in pathogens:
+            index.setdefault(" ".join(toks), code)
+    for code, aliases in _CANONICAL_ALIASES.items():
+        if code in pathogens:
+            for alias in aliases:
+                index.setdefault(alias, code)
+    return index
+
+
 def _load(path: Path) -> PathogenRegistry:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -303,26 +355,27 @@ def _load(path: Path) -> PathogenRegistry:
         if p.snp_group is not None and p.snp_group not in snp_groups:
             raise RegistryError(f"pathogen {code!r} references unknown snp_group {p.snp_group!r}")
 
-    index: dict[str, str] = {}
-    for code, p in pathogens.items():
-        index[code.lower()] = code
-        index[p.display_name.lower()] = code
-        for label in p.gside_labels:
-            index[label.lower()] = code
+    return PathogenRegistry(
+        pathogens=pathogens,
+        snp_group_specs=snp_groups,
+        _index=_build_index(pathogens),
+    )
 
-    return PathogenRegistry(pathogens=pathogens, snp_group_specs=snp_groups, _index=index)
+
+def _resolved_registry_key() -> str:
+    env = os.environ.get("BACMAP_PATHOGEN_REGISTRY")
+    return str(Path(env).resolve() if env else default_registry_path())
 
 
 def load_registry(path: str | Path | None = None) -> PathogenRegistry:
     if path is not None:
         return _load(Path(path))
-    env = os.environ.get("BACMAP_PATHOGEN_REGISTRY")
-    return _load_cached(str(Path(env).resolve() if env else default_registry_path()))
+    return _load_cached(_resolved_registry_key())
 
 
-@lru_cache(maxsize=1)
-def get_workflow_tables() -> WorkflowTables:
-    reg = load_registry()
+@lru_cache(maxsize=8)
+def _workflow_tables_cached(path: str) -> WorkflowTables:
+    reg = _load_cached(path)
     return WorkflowTables(
         mlst_schemes=reg.mlst_schemes(),
         cgmlst_schemes=reg.cgmlst_schemes(),
@@ -335,15 +388,20 @@ def get_workflow_tables() -> WorkflowTables:
     )
 
 
+def get_workflow_tables() -> WorkflowTables:
+    return _workflow_tables_cached(_resolved_registry_key())
+
+
 def resolve_species(value: str) -> str | None:
     """samples.tsv/展示值 → 三字母码（双接受：码/标签/显示名）。"""
     return load_registry().resolve(value)
 
 
 def gspec_screens_for(value: str) -> list[str]:
-    """样本的物种值 → 该物种声明的 gspec 分型库列表（未识别 → []）。"""
-    code = load_registry().resolve(value)
+    """样本的物种值 → 该物种声明的 gspec 分型库列表（未识别或已禁用 → []）。"""
+    reg = load_registry()
+    code = reg.resolve(value)
     if code is None:
         return []
-    spec = load_registry().pathogens.get(code)
-    return list(spec.gspec_screens) if spec else []
+    spec = reg.pathogens.get(code)
+    return list(spec.gspec_screens) if spec and spec.enabled else []

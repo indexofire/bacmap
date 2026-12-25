@@ -410,14 +410,14 @@ def _registry_gspec_defaults(registry: PathogenRegistry, code: str) -> list[str]
     if code == UNK:
         return []
     spec = registry.pathogens.get(code)
-    return list(spec.gspec_screens) if spec is not None else []
+    return list(spec.gspec_screens) if spec is not None and spec.enabled else []
 
 
 def _registry_gmlst_defaults(registry: PathogenRegistry, code: str) -> GmlstPlan:
     if code == UNK:
         return GmlstPlan()
     spec = registry.pathogens.get(code)
-    if spec is None:
+    if spec is None or not spec.enabled:
         return GmlstPlan()
     modes: list[GmlstMode] = []
     schemes: dict[str, str] = {}
@@ -546,20 +546,27 @@ def write_selection(
     selection: ToolSelection, path: str | Path, *, backup: bool = True
 ) -> Path:
     """Atomically write the overlay (``.bak`` keeps the previous document)."""
+    import tempfile
+
     selection.assert_safe()
     target = Path(path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    if backup and target.is_file():
-        shutil.copy2(target, target.with_name(target.name + ".bak"))
-    tmp = target.with_name(target.name + ".tmp")
+    tmp_path: Path | None = None
     try:
-        tmp.write_text(selection_to_yaml(selection), encoding="utf-8")
-        os.replace(tmp, target)
+        if backup and target.is_file():
+            shutil.copy2(target, target.with_name(target.name + ".bak"))
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(selection_to_yaml(selection))
+        os.replace(tmp_path, target)
     except OSError as exc:
         raise SelectionError(f"cannot write tool selection {target}: {exc}") from exc
     finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     return target
 
 

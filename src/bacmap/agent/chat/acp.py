@@ -49,6 +49,8 @@ from bacmap.agent.chat.agui import (
 from bacmap.agent.chat.config import ExternalAgentConfig
 from bacmap.agent.chat.external import (
     TOOL_RESULT_WIRE_LIMIT,
+    DataClassViolationError,
+    enforce_external_policy,
     extract_bacmap_cards,
     format_prompt_with_context,
     resolve_external_command,
@@ -258,14 +260,152 @@ class AcpEventTranslator:
         ]
 
 
-def _decide_permission(params: dict[str, Any], auto_approve: bool) -> dict[str, Any]:
-    """权限裁决：只有显式只读操作或 auto_approve 才放行，其余默认拒绝（不悬挂）。
+_PERM_PATH_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file_path",
+        "filePath",
+        "filename",
+        "target",
+        "file",
+        "files",
+        "dir",
+        "directory",
+        "uri",
+        "url",
+        "cwd",
+        "root",
+        "glob",
+        "pattern",
+        "src",
+        "source",
+        "input_path",
+        "data_path",
+    }
+)
+
+
+def _collect_perm_values(obj: Any, out: list[str], *, depth: int = 0) -> None:
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in _PERM_PATH_KEYS:
+                if isinstance(v, str) and v.strip():
+                    out.append(v.strip())
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str) and item.strip():
+                            out.append(item.strip())
+                        elif isinstance(item, (dict, list)):
+                            _collect_perm_values(item, out, depth=depth + 1)
+                elif isinstance(v, dict):
+                    _collect_perm_values(v, out, depth=depth + 1)
+            elif isinstance(v, (dict, list)):
+                _collect_perm_values(v, out, depth=depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _collect_perm_values(item, out, depth=depth + 1)
+
+
+def _extract_permission_paths(params: dict[str, Any], tool: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for source in (tool, params):
+        locs = source.get("locations")
+        if isinstance(locs, list):
+            for loc in locs:
+                if isinstance(loc, dict):
+                    raw = loc.get("path") or loc.get("uri")
+                    if isinstance(raw, str) and raw.strip():
+                        paths.append(raw.strip())
+                elif isinstance(loc, str) and loc.strip():
+                    paths.append(loc.strip())
+        for input_key in ("rawInput", "input"):
+            raw_input = source.get(input_key)
+            if isinstance(raw_input, str) and raw_input.strip():
+                try:
+                    raw_input = json.loads(raw_input)
+                except ValueError:
+                    # Non-empty unparseable payload under kind=read must fail closed.
+                    paths.append("invalid://unparseable-raw-input")
+                    continue
+            if isinstance(raw_input, (dict, list)):
+                _collect_perm_values(raw_input, paths)
+    return paths
+
+
+def _normalize_permission_path(raw: str) -> Path | None:
+    from urllib.parse import unquote, urlsplit
+
+    if "\x00" in raw:
+        return None
+    if "://" in raw or raw.lower().startswith("file:"):
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() != "file":
+            return None
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return None
+        decoded = unquote(parsed.path)
+        if not decoded or "\x00" in decoded:
+            return None
+        return Path(decoded)
+    return Path(raw).expanduser()
+
+
+def _read_paths_allowed(paths: list[str], workdir: Path | None) -> bool:
+    if not paths:
+        return True
+    root = workdir.resolve() if workdir is not None else None
+    sensitive_prefixes = ("/etc/", "/root/", "/proc/", "/sys/")
+    sensitive_suffixes = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db")
+    sensitive_names = frozenset({"personal.json", "config.toml", "config.local.yaml"})
+    for raw in paths:
+        candidate = _normalize_permission_path(raw)
+        if candidate is None:
+            return False
+        if not candidate.is_absolute() and root is not None:
+            candidate = root / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError:
+            return False
+        s_path = str(resolved)
+        lower_path = s_path.lower()
+        if (
+            s_path.startswith(sensitive_prefixes)
+            or "/.ssh/" in s_path
+            or lower_path.endswith(sensitive_suffixes)
+            or resolved.name.lower() in sensitive_names
+        ):
+            return False
+        if root is not None and not resolved.is_relative_to(root):
+            return False
+    return True
+
+
+def _decide_permission(
+    params: Any,
+    auto_approve: bool,
+    *,
+    workdir: Path | None = None,
+) -> dict[str, Any]:
+    """权限裁决：只有显式只读操作（且不越界宿主路径）或 auto_approve 才放行，其余默认拒绝。
 
     工具标题含 "bacmap" 不再视为只读（标题可被外部 Agent 伪造/含写工具）。
     ``auto_approve=True`` 时选第一个 allow_* 选项；没有可用选项时取消。
     """
-    options = params.get("options") or []
-    tool = params.get("toolCall") or {}
+    if not isinstance(params, dict):
+        return {"outcome": {"outcome": "cancelled"}}
+    raw_options = params.get("options")
+    options = (
+        [o for o in raw_options if isinstance(o, dict)]
+        if isinstance(raw_options, list)
+        else []
+    )
+    raw_tool = params.get("toolCall")
+    tool = raw_tool if isinstance(raw_tool, dict) else {}
     kind = str(tool.get("kind") or params.get("kind") or "")
 
     allow = next(
@@ -280,7 +420,8 @@ def _decide_permission(params: dict[str, Any], auto_approve: bool) -> dict[str, 
         ),
         None,
     )
-    readonly = kind == "read"
+    paths = _extract_permission_paths(params, tool)
+    readonly = kind == "read" and _read_paths_allowed(paths, workdir)
     granted = auto_approve or readonly
     # 默认拒绝：绝不回退到 allow；缺少 reject/cancel 时显式取消。
     chosen = (allow if allow is not None else reject) if granted else reject
@@ -313,6 +454,7 @@ class _AcpProcess:
         self.proc: asyncio.subprocess.Process | None = None
         self.acp_session_id = ""
         self.broken = False
+        self.retryable_transport_failure = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._next_id = 0
 
@@ -384,7 +526,9 @@ class _AcpProcess:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
         if method == "session/request_permission":
-            result = _decide_permission(msg.get("params") or {}, auto_approve)
+            result = _decide_permission(
+                msg.get("params") or {}, auto_approve, workdir=self.cwd
+            )
             await self._write({"jsonrpc": "2.0", "id": req_id, "result": result})
         else:
             await self._write(
@@ -475,7 +619,15 @@ async def _evict_acp_pool(exclude_key: tuple[str, str, Any] | None = None) -> No
     loop = asyncio.get_running_loop()
     doomed: list[tuple[tuple[str, str, Any], _PoolEntry]] = []
     for key, entry in list(_ACP_POOL.items()):
-        if key == exclude_key or key[2] is not loop or entry.lock.locked():
+        if key == exclude_key:
+            continue
+        is_closed = getattr(key[2], "is_closed", None)
+        if callable(is_closed) and is_closed():
+            popped = _ACP_POOL.pop(key, None)
+            if popped is not None:
+                doomed.append((key, popped))
+            continue
+        if key[2] is not loop or entry.lock.locked():
             continue
         if (
             entry.process.broken
@@ -576,26 +728,30 @@ class AcpStdioBackend:
     ) -> tuple[tuple[str, str, Any], _PoolEntry, bool]:
         key = (self._cfg.id, ctx.session_id, asyncio.get_running_loop())
         await _evict_acp_pool(exclude_key=key)
-        async with _acp_pool_lock(key):
-            entry = _ACP_POOL.get(key)
-            if entry is not None and self._dead(entry):
-                _ACP_POOL.pop(key, None)
-                await entry.process.kill()
-                entry = None
-            fresh = False
-            if entry is None:
-                cmd = resolve_external_command(self._cfg)
-                cwd = resolve_external_workdir(
-                    self._home, self._cfg, session_id=ctx.session_id
-                )
-                env = build_external_env(self._cfg, cwd)
-                process = _AcpProcess(cmd, cwd, env=env)
-                await process.start(self._cfg.auto_approve_permissions)
-                entry = _PoolEntry(process)
-                _ACP_POOL[key] = entry
-                fresh = True
-            entry.last_used = time.monotonic()
-            return key, entry, fresh
+        lock = _acp_pool_lock(key)
+        try:
+            async with lock:
+                entry = _ACP_POOL.get(key)
+                if entry is not None and self._dead(entry):
+                    _ACP_POOL.pop(key, None)
+                    await entry.process.kill()
+                    entry = None
+                fresh = False
+                if entry is None:
+                    cmd = resolve_external_command(self._cfg)
+                    cwd = resolve_external_workdir(
+                        self._home, self._cfg, session_id=ctx.session_id
+                    )
+                    env = build_external_env(self._cfg, cwd)
+                    process = _AcpProcess(cmd, cwd, env=env)
+                    await process.start(self._cfg.auto_approve_permissions)
+                    entry = _PoolEntry(process)
+                    _ACP_POOL[key] = entry
+                    fresh = True
+                entry.last_used = time.monotonic()
+                return key, entry, fresh
+        finally:
+            _cleanup_acp_pool_lock(key)
 
     async def _drop_entry(self, key: tuple[str, str, Any], entry: _PoolEntry) -> None:
         if _ACP_POOL.get(key) is entry:
@@ -626,6 +782,10 @@ class AcpStdioBackend:
             async with entry.lock:
                 if self._dead(entry):
                     await self._drop_entry(key, entry)
+                    if fresh or retried:
+                        yield RunErrorEvent(message="外部智能体进程意外退出")
+                        return
+                    retried = True
                     continue
                 prompt_stream = self._prompt(ctx, entry.process, fresh=fresh)
                 emitted = False
@@ -636,6 +796,7 @@ class AcpStdioBackend:
                             and not emitted
                             and not fresh
                             and entry.process.broken
+                            and entry.process.retryable_transport_failure
                             and not retried
                         ):
                             retry_error = event
@@ -663,8 +824,16 @@ class AcpStdioBackend:
         *,
         fresh: bool = True,
     ) -> AsyncGenerator[AgUiEvent, None]:
+        try:
+            ceiling = enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         translator = AcpEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         req_id = process._alloc_id()
+        process.retryable_transport_failure = False
         try:
             await process._write(
                 {
@@ -680,6 +849,7 @@ class AcpStdioBackend:
                                     ctx,
                                     include_history=fresh,
                                     backend_id=self._cfg.id,
+                                    max_data_class=ceiling,
                                 ),
                             }
                         ],
@@ -688,6 +858,7 @@ class AcpStdioBackend:
             )
         except (BrokenPipeError, ConnectionResetError, TimeoutError, RuntimeError, OSError) as exc:
             logger.warning("ACP stdin write failed: %s", exc)
+            process.retryable_transport_failure = not isinstance(exc, TimeoutError)
             await process.kill()
             detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
             yield RunErrorEvent(message=f"ACP 进程不可用: {detail}")
@@ -718,7 +889,7 @@ class AcpStdioBackend:
                 finally:
                     await process.kill()
 
-    async def _read_prompt_events(
+    async def _read_prompt_events(  # noqa: C901 — ACP JSON-RPC dispatch loop
         self,
         process: _AcpProcess,
         req_id: int,
@@ -731,7 +902,10 @@ class AcpStdioBackend:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 process.broken = True
-                yield RunErrorEvent(message="外部智能体响应超时")
+                process.retryable_transport_failure = False
+                for ev in translator.close():
+                    yield ev
+                yield RunErrorEvent(message="外部智能体响应超时", code="timeout")
                 return
             try:
                 msg = await asyncio.wait_for(
@@ -739,10 +913,16 @@ class AcpStdioBackend:
                 )
             except TimeoutError:
                 process.broken = True
-                yield RunErrorEvent(message="外部智能体响应超时")
+                process.retryable_transport_failure = False
+                for ev in translator.close():
+                    yield ev
+                yield RunErrorEvent(message="外部智能体响应超时", code="timeout")
                 return
             except RuntimeError as exc:
                 process.broken = True
+                process.retryable_transport_failure = False
+                for ev in translator.close():
+                    yield ev
                 yield RunErrorEvent(
                     message=sanitize_error_message(str(exc), fallback="外部智能体输出异常")
                 )
@@ -750,6 +930,9 @@ class AcpStdioBackend:
             if msg is None:
                 # 子进程死亡/关闭 stdout：标记并从池中剔除（run_stream finally）
                 process.broken = True
+                process.retryable_transport_failure = True
+                for ev in translator.close():
+                    yield ev
                 yield RunErrorEvent(message="外部智能体进程意外退出")
                 return
             if "id" in msg and "method" in msg:
@@ -766,12 +949,16 @@ class AcpStdioBackend:
                 ) as exc:
                     process.broken = True
                     detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                    for ev in translator.close():
+                        yield ev
                     yield RunErrorEvent(message=f"ACP 进程不可用: {detail}")
                     return
                 continue
             method = str(msg.get("method") or "")
             if method == "session/update":
-                params = msg.get("params") or {}
+                params = msg.get("params")
+                if not isinstance(params, dict):
+                    continue
                 update = params.get("update") or params
                 if isinstance(update, dict):
                     for event in translator.translate(update):
@@ -786,6 +973,8 @@ class AcpStdioBackend:
                         if isinstance(error, dict)
                         else str(error)
                     )
+                    for ev in translator.close():
+                        yield ev
                     yield RunErrorEvent(
                         message=f"ACP prompt 失败: {sanitize_error_message(note)}"
                     )
@@ -846,7 +1035,10 @@ class AcpHttpBackend:
             return
         timeout = httpx.Timeout(300.0, connect=10.0)
         async with httpx.AsyncClient(
-            timeout=timeout, transport=self._transport
+            timeout=timeout,
+            transport=self._transport,
+            trust_env=False,
+            follow_redirects=False,
         ) as client:
             stream = self._run_http(ctx, client, workdir)
             try:
@@ -971,7 +1163,7 @@ class AcpHttpBackend:
         if isinstance(msg, dict):
             await queue.put(msg)
 
-    async def _pump_stream(
+    async def _pump_stream(  # noqa: C901 — byte-bounded SSE line/frame state machine
         self,
         client: httpx.AsyncClient,
         headers: dict[str, str],
@@ -980,25 +1172,67 @@ class AcpHttpBackend:
         errors: list[str],
     ) -> None:
         data_lines: list[str] = []
+        frame_bytes = 0
+        line_buf = bytearray()
+        limit = _SUBPROCESS_STREAM_LIMIT
+
+        async def _consume_line(raw_line: bytes) -> bool:
+            nonlocal frame_bytes
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            line = raw_line.decode("utf-8", errors="replace")
+            if line == "":
+                await self._flush_sse_frame(data_lines, queue)
+                frame_bytes = 0
+                return True
+            if line.startswith(":"):
+                return True
+            if line.startswith("data:"):
+                chunk = line[5:]
+                if chunk.startswith(" "):
+                    chunk = chunk[1:]
+                frame_bytes += len(chunk.encode("utf-8"))
+                if frame_bytes > limit:
+                    errors.append("外部智能体 SSE 帧超过大小上限")
+                    return False
+                data_lines.append(chunk)
+            return True
+
         try:
             async with client.stream(
                 "GET", self._stream_url, headers=headers
             ) as resp:
                 resp.raise_for_status()
                 ready.set()
-                async for line in resp.aiter_lines():
-                    if line == "":
-                        await self._flush_sse_frame(data_lines, queue)
+                async for piece in resp.aiter_bytes():
+                    if not piece:
                         continue
-                    if line.startswith(":"):
-                        continue
-                    if line.startswith("data:"):
-                        chunk = line[5:]
-                        if chunk.startswith(" "):
-                            chunk = chunk[1:]
-                        data_lines.append(chunk)
+                    start = 0
+                    while True:
+                        nl = piece.find(b"\n", start)
+                        if nl == -1:
+                            tail = piece[start:]
+                            if len(line_buf) + len(tail) > limit:
+                                errors.append("外部智能体 SSE 单行超过大小上限")
+                                return
+                            line_buf.extend(tail)
+                            break
+                        seg = piece[start:nl]
+                        if len(line_buf) + len(seg) > limit:
+                            errors.append("外部智能体 SSE 单行超过大小上限")
+                            return
+                        line_buf.extend(seg)
+                        raw_line = bytes(line_buf)
+                        line_buf.clear()
+                        if not await _consume_line(raw_line):
+                            return
+                        start = nl + 1
+                if line_buf:
+                    if not await _consume_line(bytes(line_buf)):
+                        return
+                    line_buf.clear()
                 await self._flush_sse_frame(data_lines, queue)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             logger.debug("ACP HTTP SSE stream failed: %s", exc)
             errors.append(
                 sanitize_error_message(str(exc), fallback=type(exc).__name__)
@@ -1050,12 +1284,16 @@ class AcpHttpBackend:
         client: httpx.AsyncClient,
         headers: dict[str, str],
         msg: dict[str, Any],
+        *,
+        workdir: Path | None = None,
     ) -> None:
         req_id = msg.get("id")
         method = str(msg.get("method") or "")
         if method == "session/request_permission":
             result = _decide_permission(
-                msg.get("params") or {}, self._cfg.auto_approve_permissions
+                msg.get("params") or {},
+                self._cfg.auto_approve_permissions,
+                workdir=workdir,
             )
             await self._post_response(client, headers, req_id, result=result)
             return
@@ -1100,6 +1338,7 @@ class AcpHttpBackend:
         client: httpx.AsyncClient | None = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
+        workdir: Path | None = None,
     ) -> dict[str, Any] | None:
         """握手阶段：总时限内消费 SSE 队列直到 req_id 响应到达。"""
         loop = asyncio.get_running_loop()
@@ -1119,7 +1358,7 @@ class AcpHttpBackend:
                 if client is not None and headers is not None:
                     try:
                         await self._answer_http_server_request(
-                            client, headers, msg
+                            client, headers, msg, workdir=workdir
                         )
                     except httpx.HTTPError:
                         return None
@@ -1161,7 +1400,7 @@ class AcpHttpBackend:
             yield RunErrorEvent(message=f"ACP session/new 失败: {detail}")
             return
         result = await self._wait_result(
-            queue, 2, client=client, headers=headers
+            queue, 2, client=client, headers=headers, workdir=workdir
         )
         acp_session_id = str((result or {}).get("sessionId") or "")
         if not acp_session_id:
@@ -1171,6 +1410,13 @@ class AcpHttpBackend:
                 yield RunErrorEvent(message="ACP session/new 未返回 sessionId")
             return
 
+        try:
+            ceiling = enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         try:
             await self._post_rpc(
                 client, headers, 3, "session/prompt",
@@ -1183,6 +1429,7 @@ class AcpHttpBackend:
                                 ctx,
                                 include_history=True,
                                 backend_id=self._cfg.id,
+                                max_data_class=ceiling,
                             ),
                         }
                     ],
@@ -1195,7 +1442,14 @@ class AcpHttpBackend:
 
         translator = AcpEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         events = self._stream_prompt_events(
-            client, headers, acp_session_id, queue, 3, translator, ctx
+            client,
+            headers,
+            acp_session_id,
+            queue,
+            3,
+            translator,
+            ctx,
+            workdir=workdir,
         )
         done = False
         try:
@@ -1211,7 +1465,7 @@ class AcpHttpBackend:
             if not done:
                 await self._send_cancel(client, headers, acp_session_id)
 
-    async def _stream_prompt_events(
+    async def _stream_prompt_events(  # noqa: C901 — SSE/JSON-RPC 事件循环集中处理
         self,
         client: httpx.AsyncClient,
         headers: dict[str, str],
@@ -1220,6 +1474,8 @@ class AcpHttpBackend:
         req_id: int,
         translator: AcpEventTranslator,
         ctx: ChatRunContext,
+        *,
+        workdir: Path | None = None,
     ) -> AsyncGenerator[AgUiEvent, None]:
         """消费 SSE 队列：翻译 update、应答服务器请求，直到 prompt 响应。"""
         del acp_session_id
@@ -1228,27 +1484,39 @@ class AcpHttpBackend:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
+                for ev in translator.close():
+                    yield ev
                 yield RunErrorEvent(message="外部后端响应超时")
                 return
             try:
                 msg = await asyncio.wait_for(queue.get(), timeout=remaining)
             except TimeoutError:
+                for ev in translator.close():
+                    yield ev
                 yield RunErrorEvent(message="外部后端响应超时")
                 return
             if msg is None:
+                for ev in translator.close():
+                    yield ev
                 yield RunErrorEvent(message="外部后端 SSE 流中断")
                 return
             if "id" in msg and "method" in msg:
                 try:
-                    await self._answer_http_server_request(client, headers, msg)
+                    await self._answer_http_server_request(
+                        client, headers, msg, workdir=workdir
+                    )
                 except httpx.HTTPError as exc:
                     detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
+                    for ev in translator.close():
+                        yield ev
                     yield RunErrorEvent(message=f"外部后端 HTTP 错误: {detail}")
                     return
                 continue
             method = str(msg.get("method") or "")
             if method == "session/update":
-                params = msg.get("params") or {}
+                params = msg.get("params")
+                if not isinstance(params, dict):
+                    continue
                 update = params.get("update") or params
                 if isinstance(update, dict):
                     for event in translator.translate(update):
@@ -1262,6 +1530,8 @@ class AcpHttpBackend:
                         if isinstance(err, dict)
                         else str(err)
                     )
+                    for event in translator.close():
+                        yield event
                     yield RunErrorEvent(
                         message=f"ACP prompt 失败: {sanitize_error_message(note)}"
                     )

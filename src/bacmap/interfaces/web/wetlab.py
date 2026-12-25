@@ -642,11 +642,14 @@ def build_wetlab_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                         == operation
                     ]
                 if pending:
-                    raise HTTPException(
-                        409,
-                        "a pending proposal already exists for this target: "
-                        + pending[0]["job_id"],
-                    )
+                    if str(pending[0].get("created_by") or "") == created_by:
+                        detail = (
+                            "a pending proposal already exists for this target: "
+                            + str(pending[0]["job_id"])
+                        )
+                    else:
+                        detail = "a pending proposal already exists for this target"
+                    raise HTTPException(409, detail)
             with _job_service(engine) as service:
                 try:
                     job = service.create(

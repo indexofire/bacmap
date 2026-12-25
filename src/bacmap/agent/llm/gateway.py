@@ -124,12 +124,17 @@ def _classify_outbound_prompt(
     ):
         marker = "批次（JSON）：\n"
         if marker in prompt:
-            raw_json = prompt.split(marker, 1)[1].strip()
+            prefix, raw_tail = prompt.split(marker, 1)
+            raw_json = raw_tail.strip()
             try:
                 parsed = json.loads(raw_json)
             except ValueError:
                 parsed = None
-            if isinstance(parsed, dict) and parsed.get("scope") == "schema-and-aggregates":
+            from bacmap.agent.llm.import_mapping import (
+                is_trusted_schema_mapping_envelope,
+            )
+
+            if is_trusted_schema_mapping_envelope(prefix, parsed):
                 layers_json = json.dumps(parsed.get("layers", {}), ensure_ascii=False)
                 return classify_text_data_class(layers_json)
     return classify_text_data_class(prompt)
@@ -410,6 +415,9 @@ class LlmGateway:
             role or "",
             # 说明书纳入键：同一 (端点, 输出类型, 角色) 但 instructions 不同时不串用。
             hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()[:12],
+            # 线程隔离：httpx.AsyncClient 连接池绑定到各线程的事件循环，跨线程复用会抛
+            # "is bound to a different event loop"。
+            str(threading.get_ident()),
         )
         with self._lock:
             if key not in self._agents:

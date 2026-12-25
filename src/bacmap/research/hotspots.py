@@ -1287,19 +1287,26 @@ def _row_to_match(row: sqlite3.Row) -> HotspotMatch:
 
 
 class HotspotStore:
-    def __init__(self, home: Path | str) -> None:
+    def __init__(
+        self, home: Path | str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.home = Path(home)
         self.db = research_db_path(home)
-        migrate(self.db, RESEARCH_MIGRATIONS)
-        self._conn = sqlite3.connect(
-            str(self.db), isolation_level=None, timeout=30
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA busy_timeout = 30000")
+        self._owns_conn = conn is None
+        if conn is not None:
+            self._conn = conn
+        else:
+            migrate(self.db, RESEARCH_MIGRATIONS)
+            self._conn = sqlite3.connect(
+                str(self.db), isolation_level=None, timeout=30
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA busy_timeout = 30000")
 
     def close(self) -> None:
-        self._conn.close()
+        if self._owns_conn:
+            self._conn.close()
 
     def __enter__(self) -> HotspotStore:
         return self
@@ -1414,6 +1421,8 @@ class HotspotStore:
         actor: str = "cli",
     ) -> Hotspot:
         current = self.get_hotspot(hotspot_id)
+        if title is not None and not title.strip():
+            raise QueryValidationError("hotspot title must not be empty")
         self._conn.execute(
             "UPDATE research_hotspots SET title = ?, question = ?, tags_json = ?,"
             " status = ?, updated_at = ? WHERE hotspot_id = ?",
@@ -1850,31 +1859,43 @@ class HotspotStore:
         *,
         user_id: str = "cli",
     ) -> int:
-        clauses = [
+        if match_ids is not None and len(match_ids) == 0:
+            return 0
+        base_clauses = [
             "m.hotspot_id = ?",
             "m.dismissed_at = ''",
             "m.seen_at = ''",
             "NOT EXISTS (SELECT 1 FROM research_match_reads r"
             " WHERE r.match_id = m.match_id AND r.user_id = ?)",
         ]
-        args: list[Any] = [hotspot_id, user_id]
-        if match_ids:
-            placeholders = ",".join("?" for _ in match_ids)
-            clauses.append(f"m.match_id IN ({placeholders})")
-            args.extend(match_ids)
-        rows = self._conn.execute(
-            "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
-            + " AND ".join(clauses),
-            args,
-        ).fetchall()
-        if not rows:
+        found_ids: list[str] = []
+        if match_ids is None:
+            rows = self._conn.execute(
+                "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
+                + " AND ".join(base_clauses),
+                [hotspot_id, user_id],
+            ).fetchall()
+            found_ids = [str(row["match_id"]) for row in rows]
+        else:
+            unique_ids = list(dict.fromkeys(str(mid) for mid in match_ids))
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                clauses = [*base_clauses, f"m.match_id IN ({placeholders})"]
+                rows = self._conn.execute(
+                    "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
+                    + " AND ".join(clauses),
+                    [hotspot_id, user_id, *chunk],
+                ).fetchall()
+                found_ids.extend(str(row["match_id"]) for row in rows)
+        if not found_ids:
             return 0
         now = _now()
         before = self._conn.total_changes
         self._conn.executemany(
             "INSERT OR IGNORE INTO research_match_reads (match_id, user_id, seen_at)"
             " VALUES (?,?,?)",
-            [(str(row["match_id"]), user_id, now) for row in rows],
+            [(mid, user_id, now) for mid in found_ids],
         )
         return self._conn.total_changes - before
 
@@ -2058,7 +2079,8 @@ class HotspotStore:
     def unread_counts(self, *, user_id: str = "cli") -> dict[str, int]:
         rows = self._conn.execute(
             "SELECT m.hotspot_id, COUNT(*) AS n FROM research_query_matches m"
-            " WHERE m.seen_at = '' AND m.dismissed_at = ''"
+            " INNER JOIN research_hotspots h ON h.hotspot_id = m.hotspot_id"
+            " WHERE h.status = 'active' AND m.seen_at = '' AND m.dismissed_at = ''"
             " AND NOT EXISTS (SELECT 1 FROM research_match_reads r"
             " WHERE r.match_id = m.match_id AND r.user_id = ?)"
             " GROUP BY m.hotspot_id",
@@ -2739,25 +2761,10 @@ class HotspotService:
                     "run_id": match.run_id,
                 }
             )
-        service = ResearchObjectService(self.home)
-        study = service.create_study(
-            question or hotspot.question or hotspot.title,
-            pathogen_scope="",
-            data_class=2,
-            actor=actor,
-        )
-        cohort = service.create_cohort(
-            study.study_id,
-            members,
-            rules={
-                "hotspot_id": hotspot_id,
-                "match_ids": selected_match_ids,
-            },
-            name=f"{hotspot.title} 命中集",
-            actor=actor,
-        )
-        plan = None
-        plan_warnings: list[str] = []
+        from bacmap.research.store import research_transaction
+
+        genes: list[str] = []
+        outcomes: list[str] = []
         if create_plan:
             from bacmap.research.hotspot_mining import summarize_hotspot
 
@@ -2785,47 +2792,69 @@ class HotspotService:
                 if int(row.get("resistant", 0)) > 0
                 and int(row.get("susceptible", 0)) > 0
             ][:3]
-            if genes:
-                # 计划只能基于冻结队列；提升是命中集快照，冻结成员后再建草案。
-                service.freeze_cohort(cohort.cohort_id, actor)
-                plan = service.create_plan(
-                    study.study_id,
-                    cohort.cohort_id,
-                    {
-                        "analysis_type": "association",
-                        "cohort_id": cohort.cohort_id,
-                        "exposures": [{"kind": "gene", "name": gene} for gene in genes],
-                        "outcomes": [{"test_name": test} for test in outcomes],
-                        "multiple_testing": "bh",
-                        "source": {
-                            "hotspot_id": hotspot_id,
-                            "match_ids": selected_match_ids,
-                        },
-                        "note": (
-                            "draft generated from hotspot matches; review exposures/"
-                            "outcomes before freezing"
-                        ),
-                    },
-                    actor=actor,
-                )
-                if not outcomes:
-                    plan_warnings.append(
-                        "no binary lab outcome with both R and S; add outcomes before running"
-                    )
-            else:
-                plan_warnings.append("no AMR gene exposures available; plan not created")
-        with self._store() as store:
-            store.append_event(
-                hotspot_id,
-                "hotspot.promoted",
-                actor,
-                {
-                    "study_id": study.study_id,
-                    "cohort_id": cohort.cohort_id,
-                    "plan_id": plan.plan_id if plan is not None else "",
-                    "members": len(members),
-                },
+
+        plan = None
+        plan_warnings: list[str] = []
+        with research_transaction(self.home) as conn:
+            service = ResearchObjectService(self.home, conn=conn)
+            study = service.create_study(
+                question or hotspot.question or hotspot.title,
+                pathogen_scope="",
+                data_class=2,
+                actor=actor,
             )
+            cohort = service.create_cohort(
+                study.study_id,
+                members,
+                rules={
+                    "hotspot_id": hotspot_id,
+                    "match_ids": selected_match_ids,
+                },
+                name=f"{hotspot.title} 命中集",
+                actor=actor,
+            )
+            if create_plan:
+                if genes:
+                    # 计划只能基于冻结队列；提升是命中集快照，冻结成员后再建草案。
+                    cohort = service.freeze_cohort(cohort.cohort_id, actor)
+                    plan = service.create_plan(
+                        study.study_id,
+                        cohort.cohort_id,
+                        {
+                            "analysis_type": "association",
+                            "cohort_id": cohort.cohort_id,
+                            "exposures": [{"kind": "gene", "name": gene} for gene in genes],
+                            "outcomes": [{"test_name": test} for test in outcomes],
+                            "multiple_testing": "bh",
+                            "source": {
+                                "hotspot_id": hotspot_id,
+                                "match_ids": selected_match_ids,
+                            },
+                            "note": (
+                                "draft generated from hotspot matches; review exposures/"
+                                "outcomes before freezing"
+                            ),
+                        },
+                        actor=actor,
+                    )
+                    if not outcomes:
+                        plan_warnings.append(
+                            "no binary lab outcome with both R and S; add outcomes before running"
+                        )
+                else:
+                    plan_warnings.append("no AMR gene exposures available; plan not created")
+            with HotspotStore(self.home, conn=conn) as store:
+                store.append_event(
+                    hotspot_id,
+                    "hotspot.promoted",
+                    actor,
+                    {
+                        "study_id": study.study_id,
+                        "cohort_id": cohort.cohort_id,
+                        "plan_id": plan.plan_id if plan is not None else "",
+                        "members": len(members),
+                    },
+                )
         return {
             "study": study.model_dump(mode="json"),
             "cohort": cohort.model_dump(mode="json"),

@@ -11,11 +11,13 @@ literal ``[..]`` text is preserved there.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, TextIO
 
 # C0 controls except newline/tab, DEL (0x7f), and C1 controls (0x80-0x9f).
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_JSON_CONTROL_RE = re.compile(r"[\x7f-\x9f]")
 
 
 def sanitize_terminal_text(value: Any, *, multiline: bool = True) -> str:
@@ -64,10 +66,25 @@ def safe_print(
     print(text, end=sanitize_terminal_text(end), file=file, flush=flush)
 
 
+def safe_print_json(
+    data: Any,
+    *,
+    indent: int | None = 2,
+    default: Any = None,
+    file: TextIO | None = None,
+    flush: bool = False,
+) -> None:
+    """Serialize JSON and escape DEL/C1 controls as RFC 8259 ``\\u00NN`` escapes."""
+    raw = json.dumps(data, ensure_ascii=False, indent=indent, default=default)
+    safe = _JSON_CONTROL_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", raw)
+    print(safe, file=file, flush=flush)
+
+
 __all__ = [
     "escape_rich",
     "rich_text",
     "safe_console_print",
     "safe_print",
+    "safe_print_json",
     "sanitize_terminal_text",
 ]

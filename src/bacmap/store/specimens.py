@@ -24,7 +24,7 @@ from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
 # 与 dataset/isolate 一致的宽松白名单（不含路径分隔符，拒绝 . / ..）
-_SPECIMEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SPECIMEN_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 
 SPECIMENS_DDL = """
 CREATE TABLE IF NOT EXISTS specimens (

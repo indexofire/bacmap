@@ -69,7 +69,10 @@ async function addReference() {
       pmid: form.value.pmid.trim(),
       authors: form.value.authors.trim(),
       journal: form.value.journal.trim(),
-      year: form.value.year,
+      year:
+        typeof form.value.year === 'number' && Number.isFinite(form.value.year)
+          ? Math.trunc(form.value.year)
+          : null,
       url: form.value.url.trim(),
     })
     toast.ok(

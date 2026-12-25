@@ -429,7 +429,22 @@ class BacmapTUI(App[None]):
         )
 
         lookup_id = raw_id
-        if raw_id not in self._tasks_cache:
+        resolve_fn = getattr(self.engine, "resolve_task_id", None)
+        if callable(resolve_fn):
+            try:
+                lookup_id = str(resolve_fn(raw_id))
+            except ValueError as exc:
+                self._logline(f"[#f85149]签批失败：{_esc(str(exc))}[/]")
+                self._set_hint("任务 ID 前缀不唯一或无效")
+                return
+            except KeyError:
+                if raw_id not in self._tasks_cache:
+                    matches = [
+                        key for key in self._tasks_cache if key.startswith(raw_id)
+                    ]
+                    if len(matches) == 1:
+                        lookup_id = matches[0]
+        elif raw_id not in self._tasks_cache:
             matches = [key for key in self._tasks_cache if key.startswith(raw_id)]
             if len(matches) == 1:
                 lookup_id = matches[0]
@@ -486,12 +501,16 @@ class BacmapTUI(App[None]):
 
         try:
             raw_id = str(pending["task_id"])
-            try:
-                resolved = self.engine.resolve_task_id(raw_id)
-                task_id = TaskId(str(resolved))
-            except KeyError:
-                # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
-                task_id = TaskId(raw_id)
+            pre_resolved = str(pending.get("lookup_id") or "")
+            if pre_resolved and pre_resolved != raw_id:
+                task_id = TaskId(pre_resolved)
+            else:
+                try:
+                    resolved = self.engine.resolve_task_id(raw_id)
+                    task_id = TaskId(str(resolved))
+                except KeyError:
+                    # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
+                    task_id = TaskId(raw_id)
             fallback = pending.get("snapshot")
             snapshot = load_task_snapshot(
                 self.engine,
@@ -592,6 +611,9 @@ class BacmapTUI(App[None]):
 
     def _run_slash(self, text: str) -> None:
         parts = text[1:].split(maxsplit=1)
+        if not parts:
+            self.action_help()
+            return
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd in ("help", "?"):

@@ -19,10 +19,12 @@ PDF/PNG 解析依赖）：
 
 from __future__ import annotations
 
+import contextlib
 import re
 import stat
 import zlib
 from pathlib import Path
+from typing import Any
 
 _PDF_FONT_FILE = re.compile(rb"/FontFile[123]?\b")
 _PDF_BASE_FONT = re.compile(rb"/BaseFont\b")
@@ -43,7 +45,24 @@ MIN_RASTER_DPI = 300
 _MAX_PNG_DIMENSION = 100_000
 _MAX_PNG_PIXELS = 100_000_000
 _SVG_NS = "http://www.w3.org/2000/svg"
-_CSS_URL_RE = re.compile(r"url\s*\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE)
+_CSS_URL_RE = re.compile(r"url\s*\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_SVG_BLOCKED_TAGS = frozenset(
+    {
+        "script",
+        "foreignobject",
+        "set",
+        "animate",
+        "animatetransform",
+        "animatemotion",
+        "handler",
+        "iframe",
+        "object",
+        "embed",
+    }
+)
+_MAX_SVG_BYTES = 10 * 1024 * 1024
+_MAX_BINARY_IMAGE_BYTES = 50 * 1024 * 1024
 
 
 def _pdf_problems(data: bytes) -> list[str]:
@@ -177,17 +196,96 @@ def _is_external_url(value: str) -> bool:
     return not stripped.startswith("#")
 
 
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_SIMPLE_ESCAPE_RE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
+
+
+def _decode_css(text: str) -> str:
+    """Strip CSS comments and decode CSS backslash/hex escapes before inspection."""
+    no_comments = _CSS_COMMENT_RE.sub("", text)
+
+    def _hex_sub(match: re.Match[str]) -> str:
+        codepoint = int(match.group(1), 16)
+        if 0 < codepoint <= 0x10FFFF:
+            return chr(codepoint)
+        return "\ufffd"
+
+    decoded = _CSS_HEX_ESCAPE_RE.sub(_hex_sub, no_comments)
+    return _CSS_SIMPLE_ESCAPE_RE.sub(r"\1", decoded)
+
+
+def _has_forbidden_css(text: str) -> bool:
+    cleaned = _decode_css(text)
+    if "@import" in cleaned.lower():
+        return True
+    return any(
+        _is_external_url(match.group(2))
+        for match in _CSS_URL_RE.finditer(cleaned)
+    )
+
+
+def _has_xml_dtd_or_entity(data: bytes) -> bool:
+    """Use expat callbacks to detect DTD/ENTITY/PI across UTF-8, UTF-16, and UTF-32."""
+    import xml.parsers.expat as expat
+
+    found = False
+
+    def _flag(*_args: object) -> None:
+        nonlocal found
+        found = True
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _flag
+    parser.EntityDeclHandler = _flag
+    parser.UnparsedEntityDeclHandler = _flag
+    parser.NotationDeclHandler = _flag
+    parser.ProcessingInstructionHandler = _flag
+    with contextlib.suppress(expat.ExpatError):
+        parser.Parse(data, True)
+    return found
+
+
+_SVG_EXTERNAL_URL_ATTRS = frozenset({"href", "src", "data", "action", "formaction", "poster"})
+
+
+def _check_svg_element(element: Any, problems: list[str]) -> None:
+    raw_tag = str(element.tag)
+    if raw_tag.startswith("{"):
+        ns, tag = raw_tag[1:].split("}", 1)
+    else:
+        ns, tag = "", raw_tag
+    if ns and ns != _SVG_NS:
+        problems.append(f"SVG 不允许非 SVG 命名空间元素 {raw_tag!r}")
+    if tag.lower() in _SVG_BLOCKED_TAGS:
+        problems.append(f"SVG 不允许主动/嵌入内容元素 <{tag}>")
+    for name, raw_value in element.attrib.items():
+        local_name = name.rsplit("}", 1)[1] if "}" in name else name
+        lower_name = local_name.lower()
+        value = str(raw_value)
+        if lower_name.startswith("on"):
+            problems.append(f"SVG 不允许事件处理器属性 {local_name!r}")
+        if lower_name in _SVG_EXTERNAL_URL_ATTRS and _is_external_url(value):
+            problems.append(f"SVG 不允许外部或非片段引用 {local_name}={value!r}")
+        cleaned_val = _decode_css(value)
+        for match in _CSS_URL_RE.finditer(cleaned_val):
+            if _is_external_url(match.group(2)):
+                problems.append(f"SVG 不允许外部 url() 引用 {match.group(0)!r}")
+    for chunk in (element.text, element.tail):
+        if chunk and _has_forbidden_css(chunk):
+            problems.append("SVG 文本/CSS 不允许 @import 或外部 url() 引用")
+
+
 def _svg_problems(data: bytes) -> list[str]:
     import xml.etree.ElementTree as ET
 
-    upper = data.upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
-        # 渲染器产出的 SVG 不含 DTD/实体；出现即拒绝，规避 XML 实体扩展攻击面
-        return ["SVG 含 DTD/ENTITY 声明（渲染产物不应有，拒绝解析）"]
-    if len(data) > 10 * 1024 * 1024:
+    if len(data) > _MAX_SVG_BYTES:
         return ["SVG 超过 10 MB 上限"]
+    upper = data.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper or _has_xml_dtd_or_entity(data):
+        # 渲染器产出的 SVG 不含 DTD/实体；出现即拒绝，规避跨编码 XML 实体扩展攻击面
+        return ["SVG 含 DTD/ENTITY 声明（渲染产物不应有，拒绝解析）"]
     try:
-        root = ET.fromstring(data)  # noqa: S314 — DTD/实体已前置排除，仅判良构性
+        root = ET.fromstring(data)  # noqa: S314 — DTD/实体已前置跨编码排除，仅判良构性
     except ET.ParseError as exc:
         return [f"SVG 不是良构的 XML：{exc}"]
     problems: list[str] = []
@@ -196,34 +294,16 @@ def _svg_problems(data: bytes) -> list[str]:
             f"SVG 根元素必须是命名空间 {_SVG_NS} 的 <svg>（实际 {root.tag!r}）"
         )
     for element in root.iter():
-        tag = str(element.tag)
-        if "}" in tag:
-            tag = tag.rsplit("}", 1)[1]
-        if tag.lower() in {"script", "foreignobject"}:
-            problems.append(f"SVG 不允许主动/嵌入内容元素 <{tag}>")
-        for name, raw_value in element.attrib.items():
-            local_name = name.rsplit("}", 1)[1] if "}" in name else name
-            lower_name = local_name.lower()
-            value = str(raw_value)
-            if lower_name.startswith("on"):
-                problems.append(f"SVG 不允许事件处理器属性 {local_name!r}")
-            if lower_name == "href" and _is_external_url(value):
-                problems.append(f"SVG 不允许外部或非片段引用 href={value!r}")
-            for match in _CSS_URL_RE.finditer(value):
-                if _is_external_url(match.group(2)):
-                    problems.append(f"SVG 不允许外部 url() 引用 {match.group(0)!r}")
-        if element.text and (
-            "@import" in element.text.lower()
-            or any(
-                _is_external_url(match.group(2))
-                for match in _CSS_URL_RE.finditer(element.text)
-            )
-        ):
-            problems.append("SVG 文本/CSS 不允许 @import 或外部 url() 引用")
+        _check_svg_element(element, problems)
     if problems:
         # 去重并保持确定性顺序
         return list(dict.fromkeys(problems))
     return []
+
+
+def validate_svg_bytes(data: bytes) -> list[str]:
+    """Public SVG safety & well-formedness validator."""
+    return _svg_problems(data)
 
 
 def validate_output(path: str | Path, *, min_dpi: int) -> list[str]:
@@ -241,8 +321,13 @@ def validate_output(path: str | Path, *, min_dpi: int) -> list[str]:
             f"不支持的图片格式 {suffix or '(无扩展名)'}；仅允许"
             f" {', '.join(sorted(_SUPPORTED_IMAGE_FORMATS))}"
         ]
-    if not stat.S_ISREG(target.stat().st_mode):
+    st = target.stat()
+    if not stat.S_ISREG(st.st_mode):
         return [f"图片路径不是普通文件：{target}"]
+    size_limit = _MAX_SVG_BYTES if suffix == ".svg" else _MAX_BINARY_IMAGE_BYTES
+    if st.st_size > size_limit:
+        mb = size_limit // (1024 * 1024)
+        return [f"{suffix.lstrip('.').upper()} 超过 {mb} MB 上限"]
     data = target.read_bytes()
     if suffix == ".pdf":
         return _pdf_problems(data)

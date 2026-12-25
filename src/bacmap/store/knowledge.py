@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_knowledge_schema
 
 # schema 的唯一来源（迁移按文件汇总，见 store/schema.py）
@@ -84,8 +85,13 @@ class KnowledgeStore:
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         """sqlite3 的 with 块只提交事务不关闭连接——必须显式 close。"""
-        conn = sqlite3.connect(self.db, timeout=30)
-        conn.row_factory = sqlite3.Row
+        conn = connect_sqlite(
+            self.db,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            row_factory=True,
+        )
         try:
             with conn:
                 yield conn
@@ -125,12 +131,15 @@ class KnowledgeStore:
 
     def approve(self, entry_id: int, approver: str) -> None:
         """人审通过（一次性）：已审核条目不得被后续审核者覆盖（审计链完整性）。"""
+        actor = (approver or "").strip()
+        if not actor:
+            raise ValueError("approver must be non-empty")
         with self._conn() as conn:
             # 条件 UPDATE 是原子判定：并发两次审核只有一个能写入（无 SELECT→UPDATE 竞态）。
             cur = conn.execute(
                 "UPDATE knowledge_entries SET approved_by = ?"
-                " WHERE id = ? AND approved_by IS NULL",
-                (approver, entry_id),
+                " WHERE id = ? AND (approved_by IS NULL OR trim(approved_by) = '')",
+                (actor, entry_id),
             )
             if cur.rowcount:
                 return
@@ -156,7 +165,7 @@ class KnowledgeStore:
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT {_FIELDS} FROM knowledge_entries"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
-                " WHERE approved_by IS NULL ORDER BY id"
+                " WHERE approved_by IS NULL OR trim(approved_by) = '' ORDER BY id"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -183,9 +192,10 @@ class KnowledgeStore:
         capped = max(1, int(limit))
         with self._conn() as conn:
             if _CJK_RE.search(raw):
+                cjk_tokens = list(dict.fromkeys(tokens))[:32]
                 conditions: list[str] = []
                 params: list[Any] = []
-                for tok in tokens:
+                for tok in cjk_tokens:
                     like = f"%{_escape_like(tok)}%"
                     conditions.append(
                         "(e.title LIKE ? ESCAPE '\\'"
@@ -194,8 +204,12 @@ class KnowledgeStore:
                         " OR e.identifier LIKE ? ESCAPE '\\')"
                     )
                     params.extend([like, like, like, like])
-                approved = " AND e.approved_by IS NOT NULL" if approved_only else ""
-                first = f"%{_escape_like(tokens[0])}%"
+                approved = (
+                    " AND e.approved_by IS NOT NULL AND trim(e.approved_by) != ''"
+                    if approved_only
+                    else ""
+                )
+                first = f"%{_escape_like(cjk_tokens[0])}%"
                 sql = (
                     f"SELECT {_FIELDS_E} FROM knowledge_entries e"  # noqa: S608
                     f" WHERE {' AND '.join(conditions)}{approved}"
@@ -211,7 +225,9 @@ class KnowledgeStore:
             else:
                 match = " ".join(f'"{tok}"' for tok in tokens)
                 approved_e = (
-                    " AND e.approved_by IS NOT NULL" if approved_only else ""
+                    " AND e.approved_by IS NOT NULL AND trim(e.approved_by) != ''"
+                    if approved_only
+                    else ""
                 )
                 rows = conn.execute(
                     f"SELECT {_FIELDS_E} FROM knowledge_entries e"  # noqa: S608
@@ -232,7 +248,8 @@ class KnowledgeStore:
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT identifier FROM knowledge_entries"
-                " WHERE approved_by IS NOT NULL AND identifier IS NOT NULL"
+                " WHERE approved_by IS NOT NULL AND trim(approved_by) != ''"
+                " AND identifier IS NOT NULL"
                 " AND trim(identifier) != ''"
             ).fetchall()
         out: set[str] = set()

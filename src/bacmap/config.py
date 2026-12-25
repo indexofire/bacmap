@@ -39,7 +39,7 @@ def _env_path(var: str, default: None) -> Path | None: ...
 def _env_path(var: str, default: Path | None) -> Path | None:
     val = os.environ.get(var)
     if val:
-        return Path(val).resolve()
+        return Path(val).expanduser().resolve()
     return default
 
 
@@ -53,7 +53,8 @@ def config_path(home: Path | str | None = None) -> Path:
     """当前生效的配置文件路径（即使尚未创建也返回目标路径）。
 
     ``BACMAP_CONFIG`` 显式优先。未显式指定时，使用传入的 ``home``（例如命令行
-    ``--home``）或模块级 ``BACMAP_HOME``；已有的 ``config.toml`` 继续兼容，
+    ``--home``），其次运行期 ``BACMAP_HOME`` 环境变量（除非模块级
+    ``BACMAP_HOME`` 已被显式覆盖）；已有的 ``config.toml`` 继续兼容，
     否则落到 XDG 用户配置目录。项目内临时配置可用：
 
     ``BACMAP_CONFIG=$PWD/config.toml bacmap ...``
@@ -61,7 +62,13 @@ def config_path(home: Path | str | None = None) -> Path:
     explicit = os.environ.get("BACMAP_CONFIG")
     if explicit:
         return Path(explicit).expanduser().resolve()
-    root = Path(home).expanduser() if home is not None else BACMAP_HOME
+    if home is not None:
+        root = Path(home).expanduser().resolve()
+    elif BACMAP_HOME != _INITIAL_BACMAP_HOME:
+        root = Path(BACMAP_HOME).expanduser().resolve()
+    else:
+        env_home = os.environ.get("BACMAP_HOME")
+        root = Path(env_home).expanduser().resolve() if env_home else BACMAP_HOME
     home_file = root / "config.toml"
     if home_file.is_file():
         return home_file
@@ -104,6 +111,7 @@ def _resolve_data_dir(home: Path, paths_cfg: dict[str, Any], env_value: str | No
 
 
 BACMAP_HOME: Path = _env_path("BACMAP_HOME", Path.home() / ".local" / "share" / "bacmap")
+_INITIAL_BACMAP_HOME: Path = BACMAP_HOME
 
 _toml = _load_config_toml(BACMAP_HOME)
 _paths_cfg: dict[str, Any] = _toml.get("paths", {})
@@ -151,13 +159,13 @@ def _debug_from_env() -> bool | None:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _debug_from_config() -> bool:
+def _debug_from_config(home: Path | str | None = None) -> bool:
     """Read ``[debug] enabled`` from the active ``config.toml``.
 
     The file is read on demand so operators can turn debug mode off without
     restarting every long-lived interface; malformed or missing files mean off.
     """
-    path = config_path()
+    path = config_path(home)
     if not path.is_file():
         return False
     try:
@@ -173,7 +181,7 @@ def _debug_from_config() -> bool:
     return isinstance(section, dict) and section.get("enabled") is True
 
 
-def debug_mode() -> bool:
+def debug_mode(home: Path | str | None = None) -> bool:
     """开发调试模式：环境变量或 ``[debug] enabled = true`` 时放宽运行控制。
 
     优先级：``BACMAP_DEBUG`` 显式设置 > ``config.toml``。因此 ``BACMAP_DEBUG=0``
@@ -184,13 +192,16 @@ def debug_mode() -> bool:
     enabled = _debug_from_env()
     if enabled is not None:
         return enabled
-    return _debug_from_config()
+    try:
+        return _debug_from_config(home)
+    except TypeError:
+        return _debug_from_config()
 
 
 _ALLOW_CLOUD_D4_ENV = "BACMAP_DEBUG_ALLOW_CLOUD_D4"
 
 
-def debug_allow_cloud_d4() -> bool:
+def debug_allow_cloud_d4(home: Path | str | None = None) -> bool:
     """调试双开关：允许 cloud LLM 端点接收 D3/D4（agent.llm 与 MCP cloud；local-trusted 不受影响）。
 
     ``BACMAP_DEBUG=1``（或 ``[debug].enabled=true``）**且**
@@ -199,7 +210,12 @@ def debug_allow_cloud_d4() -> bool:
     MCP `cloud` Profile 同样受此开关控制；`local-trusted` 不受影响。默认关闭。
     """
     raw = (os.environ.get(_ALLOW_CLOUD_D4_ENV) or "").strip().lower()
-    return debug_mode() and raw in {"1", "true", "yes", "on"}
+    if raw not in {"1", "true", "yes", "on"}:
+        return False
+    try:
+        return debug_mode(home)
+    except TypeError:
+        return debug_mode()
 
 
 def debug_warning(component: str) -> str:
@@ -242,9 +258,7 @@ def ui_language() -> str:
     cli_env = _cli_language_from_env()
     if cli_env is not None:
         return cli_env
-    from_env = _ui_language_from_env()
-    if from_env is not None:
-        return from_env
+    section: dict[str, Any] = {}
     path = config_path()
     if path.is_file():
         try:
@@ -252,19 +266,26 @@ def ui_language() -> str:
                 data = tomllib.load(fh)
         except tomllib.TOMLDecodeError as exc:
             _logger.warning("Failed to parse TOML config %s: %s", path, exc)
-            return "en"
+            data = {}
         except OSError as exc:
             _logger.warning("Failed to read TOML config %s: %s", path, exc)
-            return "en"
-        section = data.get("ui")
-        if isinstance(section, dict):
-            # cli_language 优先于 language（CLI 专用覆盖）
-            for key in ("cli_language", "language"):
-                raw = section.get(key)
-                if isinstance(raw, str):
-                    normalized = raw.strip().lower()
-                    if normalized in _UI_LANGUAGES:
-                        return normalized
+            data = {}
+        raw_section = data.get("ui")
+        if isinstance(raw_section, dict):
+            section = raw_section
+    raw_cli = section.get("cli_language")
+    if isinstance(raw_cli, str):
+        normalized = raw_cli.strip().lower()
+        if normalized in _UI_LANGUAGES:
+            return normalized
+    from_env = _ui_language_from_env()
+    if from_env is not None:
+        return from_env
+    raw_global = section.get("language")
+    if isinstance(raw_global, str):
+        normalized = raw_global.strip().lower()
+        if normalized in _UI_LANGUAGES:
+            return normalized
     return "en"
 
 

@@ -462,6 +462,8 @@ def _normalise_features(raw: Any, *, kind: str) -> list[dict[str, Any]]:
         name = str(item.get("name") or item.get("test_name") or "").strip()
         value = str(item.get("value") or "").strip()
         label = str(item.get("label") or "").strip()
+        if feature_kind in _INDEX_COLUMNS:
+            name = feature_kind
         if not name and not value:
             raise ResearchError("validation_error", f"{kind} entry needs a name/value")
         key = (feature_kind.casefold(), name.casefold(), value.casefold())
@@ -505,6 +507,12 @@ def analyze_association(  # noqa: C901 — 多暴露 × 多结局的显式循环
         raise ResearchError(
             "validation_error",
             f"unsupported analysis_type: {spec.get('analysis_type')!r}",
+        )
+    multiple_testing = str(spec.get("multiple_testing") or "bh").strip().lower()
+    if multiple_testing not in {"bh", "none"}:
+        raise ResearchError(
+            "validation_error",
+            f"unsupported multiple_testing: {multiple_testing!r} (expected 'bh' or 'none')",
         )
     exposures = _normalise_features(spec.get("exposures"), kind="exposure")
     outcomes = _normalise_features(spec.get("outcomes"), kind="outcome")
@@ -613,7 +621,7 @@ def analyze_association(  # noqa: C901 — 多暴露 × 多结局的显式循环
                 )
             )
 
-    if str(spec.get("multiple_testing") or "bh").lower() != "none":
+    if multiple_testing != "none":
         adjusted = benjamini_hochberg([row.p_value for row in rows])
         for row, q_value in zip(rows, adjusted, strict=False):
             row.q_value = q_value

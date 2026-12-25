@@ -232,7 +232,7 @@ class UserPasswordBody(BaseModel):
 
 class TokenCreateBody(BaseModel):
     name: str = ""
-    expires_days: int = 0
+    expires_days: int = Field(default=0, ge=0, le=3650)
 
 
 def _require_csrf(request: Request) -> None:
@@ -270,7 +270,6 @@ def _personal_login(
     supplied = body.token or body.password
     if not verify_access_key(Path(engine.home), supplied):
         raise HTTPException(401, "invalid access key")
-    _clear_login_failures(key)
     with factory() as users:
         user = users.get_by_username(access.username or PERSONAL_USERNAME)
         if user is None:
@@ -279,20 +278,45 @@ def _personal_login(
                 "personal owner account is missing; run `bacmap personal init --rotate`",
             )
         users.purge_expired_sessions()
+        try:
+            token = users.create_session(
+                user.user_id,
+                ttl_s=cfg.ttl_s,
+                client_ip=request.client.host if request.client else "",
+                user_agent=request.headers.get("user-agent", ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(401, str(exc)) from exc
+        _clear_login_failures(key)
         from bacmap.tasks.events import EventType as _ET
 
         _audit(request, _ET.AUTH_LOGIN, actor_name=user.username)
-        token = users.create_session(
-            user.user_id,
-            ttl_s=cfg.ttl_s,
-            client_ip=request.client.host if request.client else "",
-            user_agent=request.headers.get("user-agent", ""),
-        )
         response.set_cookie(SESSION_COOKIE, token, **cfg.session_cookie_kwargs())
+
+
+_SQLITE_INT64_MAX = (1 << 63) - 1
 
 
 def _limit(raw: int, ceiling: int = 200) -> int:
     return max(1, min(raw, ceiling))
+
+
+def _offset(raw: int) -> int:
+    return max(0, min(int(raw), _SQLITE_INT64_MAX))
+
+
+def _clamp_int64_req(raw: int) -> int:
+    if raw < -_SQLITE_INT64_MAX - 1:
+        return -_SQLITE_INT64_MAX - 1
+    if raw > _SQLITE_INT64_MAX:
+        return _SQLITE_INT64_MAX
+    return int(raw)
+
+
+def _clamp_int64(raw: int | None) -> int | None:
+    if raw is None:
+        return None
+    return _clamp_int64_req(raw)
 
 
 def _gvixb_sample_links(engine: DbosTaskEngine, sample_id: str) -> list[GvixbLink]:
@@ -481,17 +505,14 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
     @router.post("/auth/login")
     def auth_login(request: Request, body: LoginBody) -> Response:
         import secrets
-        from urllib.parse import urlparse
 
         from bacmap.interfaces._security import consteq
-        from bacmap.interfaces.web.auth import issue_session, safe_next
+        from bacmap.interfaces.web.auth import is_same_origin, issue_session, safe_next
 
         cfg = request.app.state.web_auth
         if not cfg.enabled:
             raise HTTPException(409, "browser login is not enabled")
-        host = request.headers.get("host", "")
-        origin = request.headers.get("origin", "")
-        if origin and urlparse(origin).netloc != host:
+        if not is_same_origin(request):
             raise HTTPException(403, "cross-origin login rejected")
         target = safe_next(body.next, default="/console/")
         response = JSONResponse({"ok": True, "next": target})
@@ -517,17 +538,20 @@ def _auth_routes(router: APIRouter) -> None:  # noqa: C901 — 登录/状态/登
                 user = users.authenticate(body.username, body.password)
                 if user is None:
                     raise HTTPException(401, "invalid username or password")
-                _clear_login_failures(key)
                 users.purge_expired_sessions()
+                try:
+                    token = users.create_session(
+                        user.user_id,
+                        ttl_s=cfg.ttl_s,
+                        client_ip=request.client.host if request.client else "",
+                        user_agent=request.headers.get("user-agent", ""),
+                    )
+                except ValueError as exc:
+                    raise HTTPException(401, str(exc)) from exc
+                _clear_login_failures(key)
                 from bacmap.tasks.events import EventType as _ET
 
                 _audit(request, _ET.AUTH_LOGIN, actor_name=user.username)
-                token = users.create_session(
-                    user.user_id,
-                    ttl_s=cfg.ttl_s,
-                    client_ip=request.client.host if request.client else "",
-                    user_agent=request.headers.get("user-agent", ""),
-                )
                 response.set_cookie(
                     SESSION_COOKIE, token, **cfg.session_cookie_kwargs()
                 )
@@ -767,7 +791,19 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 for item in chat.get("backends", [])
                 if item.get("kind") != "external"
             ]
-            chat = {**chat, "backends": backends}
+            allowed_ids = [str(item.get("id") or "") for item in backends]
+            default_backend = str(chat.get("default_backend") or "")
+            if default_backend not in allowed_ids:
+                default_backend = (
+                    "builtin"
+                    if "builtin" in allowed_ids
+                    else (allowed_ids[0] if allowed_ids else "")
+                )
+            chat = {
+                **chat,
+                "backends": backends,
+                "default_backend": default_backend,
+            }
         literature_online = literature_online_available(home=engine.home)
         return {
             "api_version": API_VERSION,
@@ -824,6 +860,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 with StrainGenotypeIndex(gom_db) as index:
                     indexed = index.count_indexed()
                     if indexed:
+                        off = _offset(offset or 0)
                         items, total = index.sample_page(
                             query=q,
                             species=species,
@@ -831,7 +868,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                             mlst_st=mlst_st,
                             amr_gene=amr_gene,
                             owner_user_id=owner,
-                            offset=max(0, offset or 0),
+                            offset=off,
                             limit=_limit(limit, 500),
                             sort=sort,
                             order=order,
@@ -840,7 +877,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                             "items": items,
                             "next_cursor": None,
                             "total": total,
-                            "offset": max(0, offset or 0),
+                            "offset": off,
                             "limit": _limit(limit, 500),
                             "indexed": True,
                         }
@@ -926,7 +963,11 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             raise NotFound(f"no such sample: {sample_id}")
         if not can_access_owner(request, owner):
             raise NotFound(f"no such sample: {sample_id}")
-        data["gvixb"] = _gvixb_sample_links(engine, sample_id)
+        principal = principal_of(request)
+        if principal is None or has_permission(principal, Permission.DATA_READ_ALL):
+            data["gvixb"] = _gvixb_sample_links(engine, sample_id)
+        else:
+            data["gvixb"] = []
         return data
 
     @router.get("/overview")
@@ -953,6 +994,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
         owner = scoped_owner(request)
         from bacmap.store.strain_index import StrainGenotypeIndex
 
+        off = _offset(offset)
         gom_db = Path(engine.home) / "gom.sqlite"
         if gom_db.is_file():
             with StrainGenotypeIndex(gom_db) as index:
@@ -963,13 +1005,13 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                         mlst_st=mlst_st,
                         amr_gene=amr_gene,
                         owner_user_id=owner,
-                        offset=offset,
+                        offset=off,
                         limit=_limit(limit, 500),
                     )
                     return {
                         "items": items,
                         "total": total,
-                        "offset": max(0, offset),
+                        "offset": off,
                         "limit": _limit(limit, 500),
                     }
         items, total = search_page(
@@ -978,7 +1020,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             serotype=serotype,
             mlst_st=mlst_st,
             amr_gene=amr_gene,
-            offset=offset,
+            offset=off,
             limit=_limit(limit, 500),
         )
         if owner is not None:
@@ -986,7 +1028,7 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
         return {
             "items": items,
             "total": total,
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 500),
         }
 
@@ -1445,19 +1487,31 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
 
     @router.get("/tasks")
     def list_tasks(
-        request: Request, limit: int = 50, offset: int = 0, task_type: str = ""
+        request: Request,
+        limit: int = 50,
+        offset: int = 0,
+        task_type: str = "",
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
-        return {
-            "items": engine.list_tasks(
+        off = _offset(offset)
+        try:
+            items = engine.list_tasks(
                 _limit(limit, 500),
-                offset=offset,
+                offset=off,
                 task_type=task_type,
                 submitted_by=owner,
-            ),
+                sort=sort,
+                order=order,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            "items": items,
             "total": engine.count_tasks(task_type=task_type, submitted_by=owner),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 500),
         }
 
@@ -1480,13 +1534,16 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             from bacmap.store.pipelines import resolve_pipeline
 
             try:
-                _pdef, pval = resolve_pipeline(engine.home, str(params["pipeline"]))
+                _pdef, pval = resolve_pipeline(
+                    engine.home, str(params["pipeline"]), allow_file_path=False
+                )
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(400, f"未知或无效分析流程模板: {exc}") from exc
             if not pval.valid:
                 raise HTTPException(
                     400, f"分析流程模板校验失败: {'; '.join(pval.errors)}"
                 )
+            params["pipeline"] = _pdef.name
         if principal is not None:
             from bacmap.store.catalog import sample_owner
             from bacmap.store.users import Role
@@ -1497,10 +1554,16 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             ):
                 raise HTTPException(403, f"role user cannot submit {tt.value} tasks")
             if principal.role is Role.USER:
-                samples = body.samples
-                requested = samples if isinstance(samples, list) else [
-                    s for s in str(samples).replace(",", " ").split() if s
-                ]
+                canonical_samples = params.get("samples")
+                if isinstance(canonical_samples, list):
+                    requested = [str(s).strip() for s in canonical_samples if str(s).strip()]
+                else:
+                    samples = body.samples
+                    requested = (
+                        [str(s).strip() for s in samples if str(s).strip()]
+                        if isinstance(samples, list)
+                        else [s for s in str(samples).replace(",", " ").split() if s]
+                    )
                 denied = [
                     s for s in requested
                     if sample_owner(engine.home, s) != principal.username
@@ -1600,16 +1663,17 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     ) -> dict[str, Any]:
         """记录任务列表（数据记录页分页；任务层只读视图）。"""
         require_permission(request, Permission.RECORD_WRITE)
+        off = _offset(offset)
         return {
             "items": engine.list_tasks(
                 _limit(limit, 500),
-                offset=offset,
+                offset=off,
                 task_type="record",
                 sort=sort,
                 order=order,
             ),
             "total": engine.count_tasks(task_type="record"),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 500),
         }
 
@@ -1702,7 +1766,7 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
     @router.get("/plans/{plan_id}")
     def get_plan(request: Request, plan_id: str, version: int | None = None) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
-        record = plans.get(plan_id, version)
+        record = plans.get(plan_id, _clamp_int64(version))
         _ensure_plan_access(request, record)
         return record.model_dump(mode="json")
 
@@ -1710,8 +1774,10 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
     def confirm_plan(request: Request, plan_id: str, body: ConfirmBody) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.PLAN_CONFIRM)
-        actor_name = actor(request, f"api:{body.confirmer.strip()}")
-        return plans.confirm(plan_id, body.version, body.plan_hash, actor_name).model_dump(
+        confirmer_label = body.confirmer.strip() or "web"
+        actor_name = actor(request, f"api:{confirmer_label}")
+        ver = _clamp_int64_req(body.version)
+        return plans.confirm(plan_id, ver, body.plan_hash, actor_name).model_dump(
             mode="json"
         )
 
@@ -1720,7 +1786,8 @@ def _plan_routes(router: APIRouter, plans: PlanService) -> None:
         _require_csrf(request)
         require_permission(request, Permission.PLAN_CONFIRM)
         actor_name = actor(request, "api")
-        return plans.reject(plan_id, body.version, body.reason, actor_name).model_dump(
+        ver = _clamp_int64_req(body.version)
+        return plans.reject(plan_id, ver, body.reason, actor_name).model_dump(
             mode="json"
         )
 
@@ -1837,6 +1904,15 @@ def _event_routes(  # noqa: C901 — 路由族内聚
                     break
         return visible, last_scanned
 
+    _SQLITE_INT64_MAX = (1 << 63) - 1
+
+    def _clamp_seq(raw: int) -> int:
+        if raw < 0:
+            return 0
+        if raw > _SQLITE_INT64_MAX:
+            return _SQLITE_INT64_MAX
+        return raw
+
     @router.get("/events")
     def list_events(
         request: Request,
@@ -1845,6 +1921,7 @@ def _event_routes(  # noqa: C901 — 路由族内聚
         task_id: str | None = None,
         plan_id: str | None = None,
     ) -> dict[str, Any]:
+        after = _clamp_seq(after)
         scope_user, principal = _scope_user(request)
         max_seq = events.last_seq()
         items, last_scanned = _visible_events(
@@ -1871,8 +1948,10 @@ def _event_routes(  # noqa: C901 — 路由族内聚
     def stream_events(request: Request, after: int = 0, timeout: int = _SSE_MAX_S) -> Any:
         scope_user, principal = _scope_user(request)
         revalidate = make_stream_revalidator(request, principal)
-        header = request.headers.get("last-event-id", "")
-        cursor = int(header) if header.isdigit() else after
+        header = request.headers.get("last-event-id", "").strip()
+        cursor = _clamp_seq(
+            int(header) if (header.isascii() and header.isdigit()) else after
+        )
         deadline = time.monotonic() + max(0, min(timeout, _SSE_MAX_S))
 
         def _poll() -> tuple[int, list[dict[str, Any]], bool]:
@@ -1938,18 +2017,19 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
+        off = _offset(offset)
         return {
             "items": specimen_rows(
                 engine.home,
                 _limit(limit, 500),
-                offset,
+                off,
                 query=q,
                 owner_user_id=owner,
                 sort=sort,
                 order=order,
             ),
             "total": count_specimens(engine.home, query=q, owner_user_id=owner),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 500),
         }
 
@@ -1979,11 +2059,12 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
+        off = _offset(offset)
         return {
             "items": isolate_rows(
                 engine.home,
                 _limit(limit, 2000),
-                offset,
+                off,
                 query=q,
                 owner_user_id=owner,
                 species=species,
@@ -1993,7 +2074,7 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             "total": count_isolates(
                 engine.home, query=q, owner_user_id=owner, species=species
             ),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 2000),
         }
 
@@ -2145,8 +2226,8 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         """统一检索：样本与菌株分页（SQL 文本检索，不再全表扫描）。"""
         require_permission(request, Permission.DATA_READ)
         owner = scoped_owner(request)
-        so = max(0, specimen_offset)
-        io = max(0, isolate_offset)
+        so = _offset(specimen_offset)
+        io = _offset(isolate_offset)
         sl = _limit(specimen_limit, 100)
         il = _limit(isolate_limit, 100)
         return {
@@ -2181,10 +2262,11 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         order: str = "desc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ_ALL)
+        off = _offset(offset)
         return {
-            "items": list_runs(engine.home, _limit(limit), offset=offset, sort=sort, order=order),
+            "items": list_runs(engine.home, _limit(limit), offset=off, sort=sort, order=order),
             "total": count_runs(engine.home),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit),
         }
 
@@ -2234,12 +2316,13 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         order: str = "desc",
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ_ALL)
+        off = _offset(offset)
         return {
             "items": list_gom_objects(
-                engine.home, type, _limit(limit, 500), offset, sort=sort, order=order
+                engine.home, type, _limit(limit, 500), off, sort=sort, order=order
             ),
             "total": count_gom_objects(engine.home, type),
-            "offset": max(0, offset),
+            "offset": off,
             "limit": _limit(limit, 500),
         }
 
@@ -2248,7 +2331,7 @@ def _evidence_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         request: Request, object_id: str, version: int | None = None
     ) -> dict[str, Any]:
         require_permission(request, Permission.DATA_READ_ALL)
-        data = gom_object(engine.home, object_id, version)
+        data = gom_object(engine.home, object_id, _clamp_int64(version))
         if data is None:
             raise NotFound(f"no such GOM object: {object_id}")
         # 仅当对象载荷指向本次运行且产物存在时非空（sample_analysis / cohort 类）。
@@ -2301,7 +2384,7 @@ def _snv_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         if profile is None:
             raise NotFound(f"no SNV profile for sample: {sample_id}")
         neighbors = store.neighbors_of(
-            sample_id, max_snps=max_snps, limit=_limit(limit, 500)
+            sample_id, max_snps=_clamp_int64(max_snps), limit=_limit(limit, 500)
         )
         return {"profile": profile, "neighbors": neighbors}
 

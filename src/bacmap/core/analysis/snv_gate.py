@@ -45,13 +45,23 @@ _UNRESOLVED_SPECIES_TOKENS = frozenset(
         "unidentified",
         "unclassified",
         "pending_gside",
+        "pending_gspec",
         "n/a",
         "na",
         "none",
         "ambiguous",
+        "failed",
+        "error",
+        "contaminated",
+        "mixed",
+        "conflict",
     }
 )
 _REJECTED_CONFIDENCE_TOKENS = frozenset({"none", "failed", "error", "ambiguous", "contaminated"})
+_REJECTED_STATUS_TOKENS = frozenset({"failed", "error", "ambiguous", "contaminated", "conflict"})
+_PLACEHOLDER_EPITHETS = frozenset(
+    {"sp", "sp.", "spp", "spp.", "cf", "cf.", "aff", "aff.", "unknown"}
+)
 
 
 class SnvGateConfig(BaseModel):
@@ -188,6 +198,10 @@ def evaluate_gside_gate(
     """校验 gside 物种鉴定门：必须产出明确、非 Unknown/UNK/冲突的物种。"""
     if not isinstance(species_payload, Mapping) or not species_payload:
         return False, "", "", ["gside_missing: species identification payload absent"]
+    top_status = str(species_payload.get("status") or "").strip().lower()
+    if top_status in _REJECTED_STATUS_TOKENS:
+        return False, "", "", [f"gside_status_rejected: status={top_status}"]
+
     raw_species = str(
         species_payload.get("species")
         or species_payload.get("verdict")
@@ -198,6 +212,10 @@ def evaluate_gside_gate(
     if lowered in _UNRESOLVED_SPECIES_TOKENS or lowered.startswith("not_"):
         return False, "", raw_species, [f"gside_unresolved: species={raw_species or 'empty'}"]
 
+    tokens = [tok for tok in raw_species.replace("_", " ").split() if tok]
+    if any(tok.lower() in _PLACEHOLDER_EPITHETS for tok in tokens[1:]):
+        return False, "", raw_species, [f"gside_genus_only: species={raw_species}"]
+
     confidence = str(species_payload.get("confidence") or "").strip().lower()
     if confidence in _REJECTED_CONFIDENCE_TOKENS:
         return False, "", raw_species, [f"gside_confidence_rejected: confidence={confidence}"]
@@ -207,10 +225,14 @@ def evaluate_gside_gate(
         verdict = gside_raw.get("verdict")
         if isinstance(verdict, Mapping):
             v_status = str(verdict.get("status") or "").strip().lower()
-            if v_status in {"failed", "error", "ambiguous", "contaminated", "conflict"}:
+            if v_status in _REJECTED_STATUS_TOKENS:
                 return False, "", raw_species, [f"gside_verdict_rejected: status={v_status}"]
 
-    code = resolve_species(raw_species) or species_code(raw_species)
+    code = resolve_species(raw_species)
+    if not code:
+        if len(tokens) < 2 or tokens[0].lower() in _UNRESOLVED_SPECIES_TOKENS:
+            return False, "", raw_species, [f"gside_non_binomial: species={raw_species}"]
+        code = species_code(raw_species)
     if not code or code == UNKNOWN_CODE:
         return False, "", raw_species, [f"gside_unmapped_species: {raw_species}"]
     return True, code, raw_species, []
@@ -317,6 +339,15 @@ def parse_ska_distance_tsv(text: str) -> list[dict[str, Any]]:
         snps = _as_int(parts[dist_i])
         if snps is None or snps < 0:
             continue
+        has_shared_col = (
+            (shared_i is not None and shared_i < len(parts))
+            or (mm_i is not None and mm_i < len(parts))
+            or (
+                match_cnt_i is not None
+                and mismatch_cnt_i is not None
+                and max(match_cnt_i, mismatch_cnt_i) < len(parts)
+            )
+        )
         mismatches = (
             _as_float(parts[mm_i])
             if mm_i is not None and mm_i < len(parts)
@@ -338,6 +369,10 @@ def parse_ska_distance_tsv(text: str) -> list[dict[str, Any]]:
             if m_cnt is not None and mm_cnt is not None and m_cnt >= 0.0 and mm_cnt >= 0.0:
                 total = m_cnt + mm_cnt
                 shared_fraction = max(0.0, min(1.0, m_cnt / total)) if total > 0 else 0.0
+        if shared_fraction is None and has_shared_col:
+            # Column was present (e.g. NaN when zero split k-mers overlapped);
+            # fail closed to 0.0 instead of leaving shared_fraction=None.
+            shared_fraction = 0.0
         rows.append(
             {
                 "sample_a": sample_a,

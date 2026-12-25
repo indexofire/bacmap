@@ -17,6 +17,7 @@ import { api } from '../api'
 import { useAuth } from '../composables/useAuth'
 import { useTaskDrawer } from '../composables/useTaskDrawer'
 import { useToast } from '../composables/useToast'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { publishPageContext } from '../composables/usePageContext'
 import { fmtTime, shortId } from '../lib/format'
 import type { BaselineDetail, BaselineList, BaselineScope, BaselineSummary, TaskRow } from '../types'
@@ -26,6 +27,8 @@ const router = useRouter()
 const { hasPermission, role, fullAccess } = useAuth()
 const { openTaskDrawer } = useTaskDrawer()
 const toast = useToast()
+const listGuard = useLatestRequest()
+const detailGuard = useLatestRequest()
 
 const list = ref<BaselineList | null>(null)
 const loading = ref(true)
@@ -90,6 +93,7 @@ function scopeTitle(scope: BaselineScope): string {
 }
 
 async function load(silent = false) {
+  const token = listGuard.next()
   if (silent) refreshing.value = true
   else loading.value = true
   try {
@@ -97,30 +101,41 @@ async function load(silent = false) {
       api.listBaselines(),
       api.taskPage(0, 100, 'curate', 'created_at', 'desc').catch(() => null),
     ])
+    if (!listGuard.isCurrent(token)) return
     list.value = baselines
     pending.value = (tasks?.items ?? []).filter(
       (task) => !['succeeded', 'failed', 'cancelled'].includes(task.state),
     )
     error.value = ''
   } catch (err) {
+    if (!listGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载特征库失败'
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (listGuard.isCurrent(token)) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
 async function loadDetail(version: number | null) {
+  const token = detailGuard.next()
   detail.value = null
   detailError.value = ''
-  if (version === null) return
+  if (version === null) {
+    detailLoading.value = false
+    return
+  }
   detailLoading.value = true
   try {
-    detail.value = await api.getBaseline(version)
+    const loaded = await api.getBaseline(version)
+    if (!detailGuard.isCurrent(token)) return
+    detail.value = loaded
   } catch (err) {
+    if (!detailGuard.isCurrent(token)) return
     detailError.value = err instanceof Error ? err.message : '加载版本失败'
   } finally {
-    detailLoading.value = false
+    if (detailGuard.isCurrent(token)) detailLoading.value = false
   }
 }
 

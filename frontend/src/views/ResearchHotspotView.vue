@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -21,6 +21,7 @@ import { fmtTime, shortId } from '../lib/format'
 import { EVIDENCE_LEVEL_OPTIONS } from '../lib/research'
 import { useToast } from '../composables/useToast'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
@@ -106,26 +107,40 @@ async function fetchMatches(offset: number) {
   })
 }
 
+const matchesGuard = useLatestRequest()
+const miningGuard = useLatestRequest()
+let unmounted = false
+
+onBeforeUnmount(() => {
+  unmounted = true
+  matchesGuard.invalidate()
+  miningGuard.invalidate()
+})
+
 async function loadMatches() {
+  const token = matchesGuard.next()
   matchesLoading.value = true
   matchesError.value = ''
   try {
     let page = await fetchMatches(matchOffset.value)
+    if (unmounted || !matchesGuard.isCurrent(token)) return
     if (page.total > 0 && matchOffset.value >= page.total) {
       matchOffset.value =
         Math.max(0, Math.floor((page.total - 1) / matchLimit.value) * matchLimit.value)
       page = await fetchMatches(matchOffset.value)
+      if (unmounted || !matchesGuard.isCurrent(token)) return
     } else if (page.total === 0 && matchOffset.value !== 0) {
       matchOffset.value = 0
     }
     matches.value = page.items
     matchTotal.value = page.total
   } catch (err) {
+    if (unmounted || !matchesGuard.isCurrent(token)) return
     matches.value = []
     matchTotal.value = 0
     matchesError.value = err instanceof Error ? err.message : '加载命中失败'
   } finally {
-    matchesLoading.value = false
+    if (!unmounted && matchesGuard.isCurrent(token)) matchesLoading.value = false
   }
 }
 
@@ -374,16 +389,20 @@ const claimForm = ref({
 })
 
 async function loadMining() {
+  const token = miningGuard.next()
   miningBusy.value = true
   miningError.value = ''
   try {
-    mining.value = await api.researchHotspotMining(hotspotId, {
+    const res = await api.researchHotspotMining(hotspotId, {
       background: miningBackground.value,
     })
+    if (unmounted || !miningGuard.isCurrent(token)) return
+    mining.value = res
   } catch (err) {
+    if (unmounted || !miningGuard.isCurrent(token)) return
     miningError.value = err instanceof Error ? err.message : '加载挖掘概览失败'
   } finally {
-    miningBusy.value = false
+    if (!unmounted && miningGuard.isCurrent(token)) miningBusy.value = false
   }
 }
 

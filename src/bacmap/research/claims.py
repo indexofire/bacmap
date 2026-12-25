@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,9 +28,20 @@ _RANK = {
     EvidenceLevel.E4: 4,
 }
 
-_CAUSAL_WORDS = ("cause", "causes", "causal", "导致", "因果", "引起")
-_MECHANISM_WORDS = ("mechanism", "mediates", "drives", "介导", "机制", "驱动")
-_TRANSMISSION_WORDS = ("transmitted", "transmission", "传播", "传给")
+_CAUSAL_ASCII_RE = re.compile(
+    r"\b(?:cause|causes|caused|causing|causal|causally|causation)\b", re.IGNORECASE
+)
+_MECHANISM_ASCII_RE = re.compile(
+    r"\b(?:mechanism|mechanistic|mediate|mediates|mediated|mediating|drive|drives|driven|driving)\b",
+    re.IGNORECASE,
+)
+_TRANSMISSION_ASCII_RE = re.compile(
+    r"\b(?:transmit|transmits|transmitted|transmitting|transmission)\b",
+    re.IGNORECASE,
+)
+_CAUSAL_CJK = ("导致", "因果", "引起")
+_MECHANISM_CJK = ("介导", "机制", "驱动")
+_TRANSMISSION_CJK = ("传播", "传给")
 _DESIGNS = {"experimental", "interventional", "natural_experiment"}
 
 
@@ -131,6 +143,9 @@ def session_effective_data_class(  # noqa: C901 — recursive object lookup
     payload_dict = payload if isinstance(payload, dict) else {}
     spec = payload_dict.get("spec")
     if isinstance(spec, dict):
+        from bacmap.research.service import _required_metadata_data_class
+
+        max_class = max(max_class, _required_metadata_data_class(spec))
         spec_study = str(spec.get("study_id") or "").strip()
         spec_cohort = str(spec.get("cohort_id") or "").strip()
         spec_plan = str(spec.get("plan_id") or "").strip()
@@ -386,14 +401,21 @@ def validate_evidence_references(  # noqa: C901 — evidence graph validation
 def claim_max_data_class(home: Path | str, claim: Claim) -> int:  # noqa: C901
     """Effective maximum data class across the claim's Study and evidence graph."""
     from bacmap.research.hotspots import HotspotStore
+    from bacmap.research.service import _required_metadata_data_class
     from bacmap.research.store import ResearchObjectStore, ResearchStore
-    from bacmap.store import runs as runs_store
 
     home_path = Path(home)
     refs = extract_evidence_refs(claim.evidence)
     with ResearchObjectStore(home_path) as objects:
         study = objects.get_study(claim.study_id)
         max_class = int(study.data_class)
+        for ref_study_id in (refs.study_id, refs.promotion_study_id):
+            if ref_study_id and ref_study_id != claim.study_id:
+                try:
+                    other = objects.get_study(ref_study_id)
+                    max_class = max(max_class, int(other.data_class))
+                except KeyError:
+                    pass
         objects_map: dict[str, Any] = {}
         for plan_id in refs.plan_ids:
             try:
@@ -401,6 +423,7 @@ def claim_max_data_class(home: Path | str, claim: Claim) -> int:  # noqa: C901
             except KeyError:
                 continue
             objects_map[plan_id] = plan
+            max_class = max(max_class, _required_metadata_data_class(plan.spec))
             if plan.study_id != claim.study_id:
                 try:
                     other = objects.get_study(plan.study_id)
@@ -439,9 +462,6 @@ def claim_max_data_class(home: Path | str, claim: Claim) -> int:  # noqa: C901
                     max_class = max(max_class, int(other.data_class))
                 except KeyError:
                     pass
-    for run_id in refs.run_ids:
-        if runs_store.read_run(run_id, home_path / "runs.sqlite") is None:
-            continue
     if refs.report_ids or refs.hotspot_id:
         with HotspotStore(home_path) as hs:
             hotspots = set()
@@ -626,6 +646,13 @@ def validate_claim(
             except KeyError as exc:
                 raise ValueError(f"claim study {claim.study_id} does not exist") from exc
         validate_evidence_references(home, study, claim.evidence)
+        if decision == "approve":
+            max_dc = claim_max_data_class(home, claim)
+            if max_dc > 2:
+                raise ValueError(
+                    f"ADR-16 violation: claim evidence reaches D{max_dc}; "
+                    "approved claims may reference at most D2 evidence"
+                )
     _validate_level(claim, home)
     _validate_wording(claim)
 
@@ -675,11 +702,15 @@ def _validate_level(claim: Claim, home: Path | str | None) -> None:
 
 
 def _validate_wording(claim: Claim) -> None:
-    text = claim.wording.casefold()
+    text = claim.wording
     if claim.claim_type in {ClaimType.OBSERVATION, ClaimType.ASSOCIATION}:
-        if any(w in text for w in _CAUSAL_WORDS):
+        if _CAUSAL_ASCII_RE.search(text) or any(w in text for w in _CAUSAL_CJK):
             raise ValueError("association wording uses causal language")
-        if any(w in text for w in _MECHANISM_WORDS):
+        if _MECHANISM_ASCII_RE.search(text) or any(w in text for w in _MECHANISM_CJK):
             raise ValueError("association wording uses mechanism language")
-    if claim.claim_type is ClaimType.OBSERVATION and any(w in text for w in _TRANSMISSION_WORDS):
-        raise ValueError("observation wording uses transmission language")
+        if _TRANSMISSION_ASCII_RE.search(text) or any(
+            w in text for w in _TRANSMISSION_CJK
+        ):
+            raise ValueError(
+                f"{claim.claim_type.value} wording uses transmission language"
+            )

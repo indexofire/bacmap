@@ -16,13 +16,14 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
@@ -115,18 +116,127 @@ def path_fingerprint(path: Path) -> str:
     raise ValidationFailed(f"input not found: {path}")
 
 
-def _input_paths(tasks: Sequence[PlanTask]) -> list[str]:
+def _custom_pipeline_paths(home: Path, pipeline_spec: str) -> list[str]:  # noqa: C901
+    """Resolve local YAML and custom .smk files referenced by a pipeline spec."""
+    found: list[str] = []
+    if pipeline_spec.startswith("/"):
+        yaml_path = Path(pipeline_spec)
+        found.append(str(yaml_path))
+        base_dir = yaml_path.parent
+    else:
+        pipe_root = home / "config" / "pipelines"
+        yaml_path = pipe_root / f"{pipeline_spec}.yaml"
+        if not yaml_path.is_file():
+            alt = pipe_root / f"{pipeline_spec}.yml"
+            if alt.is_file():
+                yaml_path = alt
+        if not yaml_path.is_file():
+            return found
+        found.append(str(yaml_path))
+        base_dir = pipe_root
+
+    if yaml_path.is_file():
+        try:
+            import yaml
+
+            raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            modules = raw.get("modules")
+            if isinstance(modules, list):
+                base_resolved = base_dir.resolve()
+                for item in modules:
+                    if not isinstance(item, dict):
+                        continue
+                    rf = item.get("rule_file")
+                    if not isinstance(rf, str) or not rf.strip():
+                        continue
+                    candidate = (base_dir / rf.strip()).resolve()
+                    if candidate.is_relative_to(base_resolved) and candidate.is_file():
+                        found.append(str(candidate))
+            # bacmap.pipeline/1 declarative templates reference custom modules under
+            # nodes[*].module == "custom:<name>" backed by workflows/custom_rules/.
+            nodes = raw.get("nodes")
+            custom_root = (home / "workflows" / "custom_rules").resolve()
+            if isinstance(nodes, list) and custom_root.is_dir():
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    mod = str(node.get("module") or "").strip()
+                    if not mod.startswith("custom:"):
+                        continue
+                    mod_name = mod.removeprefix("custom:").strip()
+                    if not mod_name or "/" in mod_name or "\\" in mod_name or ".." in mod_name:
+                        continue
+                    meta_path = (custom_root / f"{mod_name}.module.yaml").resolve()
+                    if meta_path.is_relative_to(custom_root) and meta_path.is_file():
+                        found.append(str(meta_path))
+                        try:
+                            import yaml
+
+                            meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            meta = None
+                        if isinstance(meta, dict):
+                            rf = meta.get("rule_file")
+                            if isinstance(rf, str) and rf.strip():
+                                smk = (custom_root / rf.strip()).resolve()
+                                if smk.is_relative_to(custom_root) and smk.is_file():
+                                    found.append(str(smk))
+                    direct_smk = (custom_root / f"{mod_name}.smk").resolve()
+                    if direct_smk.is_relative_to(custom_root) and direct_smk.is_file():
+                        found.append(str(direct_smk))
+    return list(dict.fromkeys(found))
+
+
+def _analyze_input_paths(t: AnalyzeParams, home: Path | None) -> list[str]:
+    out = [d for d in (t.fasta_dir, t.fastq_dir) if d]
+    if t.pipeline:
+        if home is not None:
+            out.extend(_custom_pipeline_paths(home, t.pipeline))
+        elif t.pipeline.startswith("/"):
+            out.append(t.pipeline)
+    elif home is not None:
+        default_json = home / "config" / "pipelines" / "_default.json"
+        if default_json.is_file():
+            out.append(str(default_json))
+            from bacmap.store.pipelines import get_default_pipeline_name
+
+            eff_default = get_default_pipeline_name(home)
+            if eff_default:
+                out.extend(_custom_pipeline_paths(home, eff_default))
+    if t.sample_sheet_id and home is not None:
+        sheet_dir = home / "uploads" / "sample_sheets"
+        if sheet_dir.is_dir():
+            out.extend(
+                str(c) for c in sorted(sheet_dir.glob(f"{t.sample_sheet_id}*")) if c.is_file()
+            )
+    return out
+
+
+def _research_input_paths(t: ResearchParams) -> list[str]:
+    out = [p for p in (t.data_path, t.code_path) if p]
+    if t.analysis == "gaxis" and t.source:
+        src = t.source.strip()
+        if src and not src.startswith(("http://", "https://")):
+            src_path = Path(src)
+            if src_path.is_file() or src_path.is_dir():
+                out.append(src)
+    return out
+
+
+def _input_paths(
+    tasks: Sequence[PlanTask], *, home: Path | None = None
+) -> list[str]:
     paths: list[str] = []
     for t in tasks:
         if isinstance(t, AnalyzeParams):
-            paths.extend(d for d in (t.fasta_dir, t.fastq_dir) if d)
-            if t.pipeline and t.pipeline.startswith("/"):
-                paths.append(t.pipeline)
+            paths.extend(_analyze_input_paths(t, home))
         elif isinstance(t, MineParams):
             paths.extend(t.input_paths)
-        elif isinstance(t, ResearchParams) and t.data_path:
-            # advstats 的数据表进入计划输入指纹：确认时数据已变则冲突（v1.10.11）
-            paths.append(t.data_path)
+        elif isinstance(t, ResearchParams):
+            paths.extend(_research_input_paths(t))
     return sorted(set(paths))
 
 
@@ -136,7 +246,9 @@ def canonical_json(tasks: Sequence[PlanTask], inputs: dict[str, str]) -> str:
         "tasks": [t.model_dump(mode="json") for t in tasks],
         "inputs": inputs,
     }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
 
 
 def plan_hash(tasks: Sequence[PlanTask], inputs: dict[str, str]) -> str:
@@ -151,14 +263,27 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _debug_mode() -> bool:
+def _debug_mode(home: Path | None = None) -> bool:
     from bacmap.config import debug_mode
 
-    return debug_mode()
+    try:
+        return debug_mode(home)
+    except TypeError:
+        return debug_mode()
+
+
+def _is_debug_for(home: Path) -> bool:
+    try:
+        return _debug_mode(home)
+    except TypeError:
+        return _debug_mode()
 
 
 class PlanService:
     """计划的创建、修订、查询、拒绝与确认提交（CLI/Web/MCP 共用）。"""
+
+    _submit_locks_guard: ClassVar[threading.Lock] = threading.Lock()
+    _submit_locks: ClassVar[dict[tuple[str, str, int], threading.Lock]] = {}
 
     def __init__(self, engine: TaskEngine, db_path: Path) -> None:
         self._engine = engine
@@ -198,7 +323,7 @@ class PlanService:
             self._insert(conn, plan_id, 1, tasks, rationale, actor)
             record = self._record_on(conn, plan_id, 1)
             self._emit(conn, EventType.PLAN_CREATED, record, actor)
-        if _debug_mode():
+        if _is_debug_for(self._db.parent):
             return self.confirm(plan_id, 1, record.plan_hash, "policy:debug-auto-confirm")
         return record
 
@@ -222,7 +347,7 @@ class PlanService:
             self._insert(conn, plan_id, version, tasks, rationale, actor)
             record = self._record_on(conn, plan_id, version)
             self._emit(conn, EventType.PLAN_REVISED, record, actor)
-        if _debug_mode():
+        if _is_debug_for(self._db.parent):
             return self.confirm(plan_id, version, record.plan_hash, "policy:debug-auto-confirm")
         return record
 
@@ -251,6 +376,71 @@ class PlanService:
 
     # ---- 确认并提交（仅可信界面调用） ----------------------------------------------
 
+    @classmethod
+    def _plan_submit_lock(cls, db: Path, plan_id: str, version: int) -> threading.Lock:
+        key = (str(db.resolve()), plan_id, version)
+        with cls._submit_locks_guard:
+            lock = cls._submit_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                cls._submit_locks[key] = lock
+            return lock
+
+    def _verify_inputs_unchanged(self, record: PlanRecord) -> None:
+        try:
+            current = {p: path_fingerprint(Path(p)) for p in record.inputs}
+        except ValidationFailed as exc:
+            raise Conflict(
+                f"input of plan {record.plan_id} v{record.version} is gone: {exc.message}"
+            ) from exc
+        if current != record.inputs:
+            raise Conflict(
+                f"input directories of plan {record.plan_id} v{record.version} changed since "
+                "the plan was created; revise the plan and confirm again"
+            )
+
+    def _wait_for_submission(
+        self, plan_id: str, version: int, states: tuple[PlanState, ...], label: str
+    ) -> PlanRecord:
+        import time
+
+        record = self.get(plan_id, version)
+        deadline = time.monotonic() + 2.0
+        while record.state in states and time.monotonic() < deadline:
+            time.sleep(0.005)
+            record = self.get(plan_id, version)
+        if record.state is PlanState.SUBMITTED:
+            return record
+        raise Conflict(
+            f"plan {plan_id} v{version} is already being {label} ({record.state.value})"
+        )
+
+    def _claim_confirmed(
+        self, plan_id: str, version: int, actor: str
+    ) -> tuple[PlanRecord, bool]:
+        with self._txn() as conn:
+            now = _now()
+            claimed = (
+                conn.execute(
+                    "UPDATE plans SET state = ?, confirmed_by = ?, confirmed_at = ?,"
+                    " updated_at = ? WHERE plan_id = ? AND version = ? AND state = ?",
+                    (
+                        PlanState.CONFIRMED.value,
+                        actor,
+                        now,
+                        now,
+                        plan_id,
+                        version,
+                        PlanState.AWAITING_CONFIRMATION.value,
+                    ),
+                ).rowcount
+                > 0
+            )
+            record = self._record_on(conn, plan_id, version)
+            if claimed:
+                self._emit(conn, EventType.PLAN_CONFIRMED, record, actor)
+            return record, claimed
+
     def confirm(self, plan_id: str, version: int, hash_or_prefix: str, actor: str) -> PlanRecord:
         record = self.get(plan_id, version)
         if len(hash_or_prefix) < _MIN_HASH_PREFIX or not record.plan_hash.startswith(
@@ -262,57 +452,49 @@ class PlanService:
             )
         if record.state is PlanState.SUBMITTED:
             return record
-        entered_awaiting = record.state is PlanState.AWAITING_CONFIRMATION
-        claimed_this_call = False
-        if entered_awaiting:
-            try:
-                current = {p: path_fingerprint(Path(p)) for p in record.inputs}
-            except ValidationFailed as exc:
-                raise Conflict(
-                    f"input of plan {plan_id} v{version} is gone: {exc.message}"
-                ) from exc
-            if current != record.inputs:
-                raise Conflict(
-                    f"input directories of plan {plan_id} v{version} changed since the plan was "
-                    "created; revise the plan and confirm again"
-                )
-            with self._txn() as conn:
-                claimed = conn.execute(
-                    "UPDATE plans SET state = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ?"
-                    " WHERE plan_id = ? AND version = ? AND state = ?",
-                    (
-                        PlanState.CONFIRMED.value,
-                        actor,
-                        _now(),
-                        _now(),
-                        plan_id,
-                        version,
-                        PlanState.AWAITING_CONFIRMATION.value,
-                    ),
-                ).rowcount
-                record = self._record_on(conn, plan_id, version)
-                if claimed:
-                    claimed_this_call = True
-                    self._emit(conn, EventType.PLAN_CONFIRMED, record, actor)
-        if record.state is PlanState.SUBMITTED:
-            return record
-        if record.state is not PlanState.CONFIRMED:
-            raise Conflict(f"plan {plan_id} v{version} is {record.state.value}; cannot confirm")
-        if entered_awaiting and not claimed_this_call:
-            # Another concurrent caller claimed CONFIRMED first; wait briefly for
-            # its submission to settle instead of racing a second _submit().
-            import time
-
-            deadline = time.monotonic() + 2.0
-            while record.state is PlanState.CONFIRMED and time.monotonic() < deadline:
-                time.sleep(0.005)
-                record = self.get(plan_id, version)
+        submit_lock = self._plan_submit_lock(self._db, plan_id, version)
+        if not submit_lock.acquire(blocking=False):
+            return self._wait_for_submission(
+                plan_id,
+                version,
+                (PlanState.AWAITING_CONFIRMATION, PlanState.CONFIRMED),
+                "submitted",
+            )
+        try:
+            record = self.get(plan_id, version)
             if record.state is PlanState.SUBMITTED:
                 return record
-            raise Conflict(
-                f"plan {plan_id} v{version} is already being confirmed ({record.state.value})"
-            )
-        return self._submit(record)
+            entered_awaiting = record.state is PlanState.AWAITING_CONFIRMATION
+            claimed_this_call = False
+            if entered_awaiting:
+                self._verify_inputs_unchanged(record)
+                record, claimed_this_call = self._claim_confirmed(plan_id, version, actor)
+            if record.state is PlanState.SUBMITTED:
+                return record
+            if record.state is not PlanState.CONFIRMED:
+                raise Conflict(
+                    f"plan {plan_id} v{version} is {record.state.value}; cannot confirm"
+                )
+            if entered_awaiting and not claimed_this_call:
+                return self._wait_for_submission(
+                    plan_id, version, (PlanState.CONFIRMED,), "confirmed"
+                )
+            try:
+                self._verify_inputs_unchanged(record)
+            except Conflict as exc:
+                if not record.task_ids:
+                    self._finish_and_emit(
+                        record,
+                        PlanState.FAILED,
+                        [],
+                        exc.message,
+                        EventType.PLAN_FAILED,
+                        record.confirmed_by or actor,
+                    )
+                raise
+            return self._submit(record)
+        finally:
+            submit_lock.release()
 
     def _submit(self, record: PlanRecord) -> PlanRecord:
         submitted: list[str] = []
@@ -468,7 +650,10 @@ class PlanService:
             raise ValidationFailed("a plan needs at least one task")
         if len(tasks) > MAX_TASKS_PER_PLAN:
             raise ValidationFailed(f"a plan holds at most {MAX_TASKS_PER_PLAN} tasks")
-        inputs = {p: path_fingerprint(Path(p)) for p in _input_paths(tasks)}
+        inputs = {
+            p: path_fingerprint(Path(p))
+            for p in _input_paths(tasks, home=self._db.parent)
+        }
         now = _now()
         conn.execute(
             "INSERT INTO plans (plan_id, version, state, tasks_json, canonical_json, plan_hash,"

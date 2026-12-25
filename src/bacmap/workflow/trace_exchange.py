@@ -45,10 +45,13 @@ from bacmap.store._sqlite import sqlite_session
 from bacmap.store.snv_index import SnvIndexStore
 from bacmap.workflow.snv_surveillance import (
     compare_skf_with_cohort,
+    compare_skf_with_cohort_detailed,
     find_ska_binary,
     load_snv_config,
     resolve_live_skf_path,
 )
+
+_DEFAULT_COMPARE_SKF = compare_skf_with_cohort
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +355,13 @@ def export_trace_bundle(
 ) -> dict[str, Any]:
     """导出指定样本的脱敏溯源交换包（cgMLST 谱 + 通过双门控的 SKA2 `.skf`）。"""
     sid = str(sample_id or "").strip()
-    if not sid or not _SAFE_NAME_RE.match(sid):
+    if (
+        not sid
+        or sid in {".", ".."}
+        or sid.startswith("-")
+        or ".." in sid
+        or not _SAFE_NAME_RE.match(sid)
+    ):
         raise ValueError(f"invalid sample_id: {sample_id!r}")
 
     cgmlst_payload = _load_sample_cgmlst(home, sid) if include_cgmlst else None
@@ -454,14 +463,24 @@ def resolve_exported_bundle(home: Path, bundle_ref: str) -> Path:
 
 def list_exported_bundles(home: Path, *, limit: int = 100) -> list[dict[str, Any]]:
     """列出 ``$BACMAP_HOME/exports/trace/`` 中已导出的脱敏溯源包（按时间倒序，不含宿主路径）。"""
-    root = exports_dir(home)
-    if not root.is_dir():
+    root_raw = exports_dir(home)
+    if not root_raw.is_dir():
         return []
-    files = sorted(
-        (p for p in root.glob(f"*{TRACE_BUNDLE_SUFFIX}") if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    root = root_raw.resolve()
+    candidates: list[tuple[float, Path]] = []
+    for p in root.glob(f"*{TRACE_BUNDLE_SUFFIX}"):
+        if p.is_symlink():
+            continue
+        try:
+            resolved = p.resolve()
+            if resolved.parent != root or not resolved.is_file():
+                continue
+            mtime = resolved.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, resolved))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    files = [p for _, p in candidates]
     items: list[dict[str, Any]] = []
     cap = max(1, min(int(limit), 500))
     for path in files:
@@ -868,12 +887,26 @@ def _compare_snv_modality(
     colliding_peers = [p for p in selected_peers if str(p["sample_id"]) == q_id]
 
     all_pairs: list[dict[str, Any]] = []
+    compared_count = 0
     if other_skfs:
-        all_pairs.extend(
-            compare_skf_with_cohort(
+        if compare_skf_with_cohort is not _DEFAULT_COMPARE_SKF:
+            all_pairs.extend(
+                compare_skf_with_cohort(
+                    query_skf, other_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
+                )
+            )
+            compared_count += len(other_skfs)
+        else:
+            cmp_res = compare_skf_with_cohort_detailed(
                 query_skf, other_skfs, ska_bin=ska_bin, threads=snv_cfg.threads
             )
-        )
+            if cmp_res.ok:
+                all_pairs.extend(cmp_res.pairs)
+                compared_count += len(other_skfs)
+            else:
+                notes.append(
+                    f"ska2 cohort comparison failed: {cmp_res.error or 'unknown error'}"
+                )
     for cp in colliding_peers:
         c_pair = _compare_colliding_peer(
             home,
@@ -888,10 +921,12 @@ def _compare_snv_modality(
         )
         if c_pair is not None:
             all_pairs.append(c_pair)
+            compared_count += 1
 
     if not all_pairs:
-        notes.append("ska2 comparison unavailable or returned no pairs")
-        return [], len(selected_peers), pf_meta
+        if compared_count > 0:
+            notes.append("ska2 comparison returned no pairs")
+        return [], compared_count, pf_meta
 
     matches = _collect_snv_matches(
         all_pairs,
@@ -901,7 +936,7 @@ def _compare_snv_modality(
         snp_threshold=snp_threshold,
         min_shared_fraction=snv_cfg.min_shared_fraction,
     )
-    return matches, len(selected_peers), pf_meta
+    return matches, compared_count, pf_meta
 
 
 def _merge_modality_matches(

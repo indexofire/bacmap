@@ -368,6 +368,7 @@ export async function streamChatRun(opts: {
   pageContext?: ChatPageContext | null
   attachmentIds?: string[]
   signal?: AbortSignal
+  onOpen?: () => void
   onEvent: (ev: AgUiEvent) => void
 }): Promise<void> {
   const body: Record<string, unknown> = { message: opts.message }
@@ -401,6 +402,7 @@ export async function streamChatRun(opts: {
     throw new ApiError(response.status, 'http_error', '响应不含流式正文')
   }
 
+  opts.onOpen?.()
   await consumeSseStream(response.body, {
     onEvent: opts.onEvent,
     signal: opts.signal,

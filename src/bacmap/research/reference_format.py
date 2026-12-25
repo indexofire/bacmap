@@ -158,21 +158,35 @@ def format_apa(ref: Any) -> str:
     return text
 
 
+def _bibtex_verbatim(value: Any) -> str:
+    text = _clean(value)
+    if not text:
+        return ""
+    replacements = {
+        "\\": r"\textbackslash{}",
+        "{": r"\{",
+        "}": r"\}",
+    }
+    return re.sub(r"[\\{}]", lambda m: replacements[m.group(0)], text)
+
+
 def to_bibtex(ref: Any, *, key: str | None = None) -> str:
     if key is not None:
         cleaned_key = re.sub(r"[^A-Za-z0-9]", "", _clean(key))
         entry_key = cleaned_key or citation_key(ref)
     else:
         entry_key = citation_key(ref)
-    reference_id = _clean(_get(ref, "reference_id"))
+    reference_id = _bibtex_verbatim(_get(ref, "reference_id"))
+    raw_year = _clean(_get(ref, "year"))
+    year_val = raw_year if re.fullmatch(r"\d{1,4}", raw_year) else ""
     fields: list[tuple[str, str]] = [
         ("title", _bibtex_escape(_get(ref, "title"))),
         ("author", _bibtex_escape(_bibtex_authors(_get(ref, "authors")))),
         ("journal", _bibtex_escape(_get(ref, "journal"))),
-        ("year", _clean(_get(ref, "year"))),
-        ("doi", _clean(_get(ref, "doi"))),
+        ("year", year_val),
+        ("doi", _bibtex_verbatim(_get(ref, "doi"))),
         ("pmid", _clean_pmid(_get(ref, "pmid"))),
-        ("url", _clean(_get(ref, "url"))),
+        ("url", _bibtex_verbatim(_get(ref, "url"))),
         ("abstract", _bibtex_escape(_get(ref, "abstract"))),
     ]
     if reference_id:

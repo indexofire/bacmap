@@ -16,7 +16,7 @@ import csv
 import json
 import os
 import shutil
-import subprocess
+import subprocess  # noqa: F401 - kept for test monkeypatching compatibility
 import sys
 import tempfile
 from pathlib import Path
@@ -24,6 +24,7 @@ from typing import Any
 
 from bacmap.core.analysis.snv_gate import extract_checkm2_metrics
 from bacmap.core.analysis.taxonomy_env import taxonomy_env, taxonomy_env_bin
+from bacmap.workflow.proc import run_process_group
 
 
 def _checkm2_binary(env: dict[str, str]) -> str | None:
@@ -175,20 +176,28 @@ def run(
             cmd.extend(["--database_path", str(db_path)])
 
         try:
-            proc = subprocess.run(
+            proc, timed_out = run_process_group(
                 cmd,
-                capture_output=True,
-                text=True,
                 timeout=max(1, int(timeout)),
                 env=env,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             _write_json(
                 out,
                 {
                     "status": "failed",
                     "source": "checkm2_qc",
                     "reason": f"checkm2 execution failed: {type(exc).__name__}",
+                },
+            )
+            return 0
+        if timed_out:
+            _write_json(
+                out,
+                {
+                    "status": "failed",
+                    "source": "checkm2_qc",
+                    "reason": f"checkm2 timed out after {max(1, int(timeout))}s",
                 },
             )
             return 0

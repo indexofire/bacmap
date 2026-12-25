@@ -58,7 +58,7 @@ def verify(manifest: dict, *, email: str | None, timeout: int) -> list[dict]:
                 report.append({"group": group, "accession": accession, "status": "not_found"})
                 continue
             low = title.lower()
-            ok = all(tok in low for tok in expected)
+            ok = bool(expected) and all(tok in low for tok in expected)
             report.append(
                 {
                     "group": group,

@@ -37,7 +37,10 @@ def run_compact(args: argparse.Namespace) -> None:
     """v1.10.20：gzip run 冷产物（幂等；报告/summary/gspec 等热路径不动）。"""
     from bacmap.store.results_layout import compact_run_artifacts, run_results_dir
 
-    run_dir = run_results_dir(args.home, args.run_id)
+    try:
+        run_dir = run_results_dir(args.home, args.run_id)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if not run_dir.is_dir():
         raise SystemExit(f"run directory not found: {run_dir}")
     result = compact_run_artifacts(run_dir)
@@ -103,7 +106,10 @@ def run_purge(args: argparse.Namespace) -> None:
 def run_expand(args: argparse.Namespace) -> None:
     from bacmap.store.results_layout import expand_run_artifacts, run_results_dir
 
-    run_dir = run_results_dir(args.home, args.run_id)
+    try:
+        run_dir = run_results_dir(args.home, args.run_id)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if not run_dir.is_dir():
         raise SystemExit(f"run directory not found: {run_dir}")
     count = expand_run_artifacts(run_dir)

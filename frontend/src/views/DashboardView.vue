@@ -431,8 +431,13 @@ async function renderCharts() {
   await nextTick()
   if (unmounted || seq !== renderSeq) return
   if (statusEl.value) {
-    if (statusChart) statusChart.setOption(statusOption.value)
-    else {
+    if (statusChart && statusChart.getDom() === statusEl.value) {
+      statusChart.setOption(statusOption.value)
+    } else {
+      if (statusChart) {
+        statusChart.dispose()
+        statusChart = undefined
+      }
       const mounted = await mountChart(statusEl.value, statusOption.value)
       if (unmounted || seq !== renderSeq) {
         if (mounted !== statusChart) mounted.dispose()
@@ -440,10 +445,18 @@ async function renderCharts() {
       }
       statusChart = mounted
     }
+  } else if (statusChart) {
+    statusChart.dispose()
+    statusChart = undefined
   }
   if (trendEl.value) {
-    if (trendChart) trendChart.setOption(trendOption.value)
-    else {
+    if (trendChart && trendChart.getDom() === trendEl.value) {
+      trendChart.setOption(trendOption.value)
+    } else {
+      if (trendChart) {
+        trendChart.dispose()
+        trendChart = undefined
+      }
       const mounted = await mountChart(trendEl.value, trendOption.value)
       if (unmounted || seq !== renderSeq) {
         if (mounted !== trendChart) mounted.dispose()

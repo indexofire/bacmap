@@ -93,6 +93,8 @@ def run_create(args: argparse.Namespace) -> None:
         )
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         _emit(view.model_dump(mode="json"), True)
         return
@@ -108,9 +110,12 @@ def run_create(args: argparse.Namespace) -> None:
 def run_artifact(args: argparse.Namespace) -> None:
     try:
         path = _service(args).read_artifact(args.session_id, args.kind)
+        text = path.read_text(encoding="utf-8")
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    safe_print(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError) as exc:
+        raise SystemExit(f"cannot read artifact as UTF-8 text: {exc}") from exc
+    safe_print(text)
 
 
 def _runtime_status(recipe: recipes.FigureRecipe) -> dict[str, object]:
@@ -326,7 +331,11 @@ def run_figure_template(args: argparse.Namespace) -> None:
     from bacmap.research import figure_template
 
     if not args.output:
-        safe_print(figure_template.render_template(), end="")
+        script = figure_template.render_template()
+        if args.json:
+            _emit({"script": script}, True)
+        else:
+            safe_print(script, end="")
         return
     path = figure_template.write_template(args.output)
     if args.json:
@@ -423,6 +432,12 @@ def run_phylo_xml(args: argparse.Namespace) -> None:
     try:
         profile = _load_profile(args.profile)
         plan = _load_plan(args.plan)
+        aln_override = str(getattr(args, "alignment", "") or "").strip()
+        if aln_override:
+            aln_path = Path(aln_override).expanduser().resolve()
+            if not aln_path.is_file():
+                raise ValueError(f"alignment file not found: {aln_path}")
+            profile = profile.model_copy(update={"alignment": str(aln_path)})
         result = phylo.render_beast2_xml(
             plan, profile, args.out, validate=args.validate
         )
@@ -546,12 +561,15 @@ def run_stats_logistic(args: argparse.Namespace) -> None:
         "dropped": dropped,
         "result": result.model_dump(mode="json"),
     }
-    saved = _maybe_save_analysis(
-        args,
-        "logistic",
-        result.model_dump(mode="json"),
-        {"outcome": args.outcome, "predictors": predictors},
-    )
+    try:
+        saved = _maybe_save_analysis(
+            args,
+            "logistic",
+            result.model_dump(mode="json"),
+            {"outcome": args.outcome, "predictors": predictors},
+        )
+    except (ValueError, ResearchError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
     if saved is not None:
         payload["analysis"] = saved
     if args.json:
@@ -673,7 +691,10 @@ def run_advstats_render(args: argparse.Namespace) -> None:
         else:
             safe_print(f"wrote {target}")
     else:
-        safe_print(script, end="")
+        if args.json:
+            safe_print(json.dumps({"script": script}, ensure_ascii=False))
+        else:
+            safe_print(script, end="")
 
 
 def run_package(args: argparse.Namespace) -> None:

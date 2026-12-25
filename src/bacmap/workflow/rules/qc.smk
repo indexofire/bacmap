@@ -1,7 +1,5 @@
 import sys
 
-import sys
-
 # Step 1: fastp 质控 (project.md §7.1 step 1)
 
 FASTP_Q = config["tools"]["fastp"]["qualified_quality_phred"]
@@ -12,17 +10,14 @@ FASTP_ADAPTER_FLAG = (
     else ""
 )
 
-# With kraken2 prefilter enabled AND its custom library installed (gating in
-# Snakefile), fastp consumes the unclassified (scrubbed) reads; otherwise raw.
+# kraken2_custom is a panel-linked pathogen+host QC database: feeding its
+# --unclassified-out reads to fastp would strip 90-99% of target pathogen reads.
+# Always pass raw reads to fastp and run kraken2_prefilter as a parallel QC report.
 def _r1_in(wc):
-    if _KRAKEN2_ACTIVE:
-        return str(WORKDIR) + "/" + wc.sample + "/kraken2/" + wc.sample + "_unc_1.fq"
     return r1_path(wc)
 
 
 def _r2_in(wc):
-    if _KRAKEN2_ACTIVE:
-        return str(WORKDIR) + "/" + wc.sample + "/kraken2/" + wc.sample + "_unc_2.fq"
     return r2_path(wc)
 
 
@@ -44,7 +39,7 @@ rule qc_fastp:
         minlen = FASTP_LEN,
         adapter_flag = FASTP_ADAPTER_FLAG,
     shell:
-        "mkdir -p $(dirname {output.json:q}) && "
+        'mkdir -p "$(dirname {output.json:q})" && '
         "fastp -i {input.r1:q} -I {input.r2:q} "
         "-o {output.r1_clean:q} -O {output.r2_clean:q} "
         "--qualified_quality_phred {params.qual:q} "
@@ -59,8 +54,6 @@ rule kraken2_prefilter:
         r1 = r1_path,
         r2 = r2_path
     output:
-        r1_unc = str(WORKDIR) + "/{sample}/kraken2/{sample}_unc_1.fq",
-        r2_unc = str(WORKDIR) + "/{sample}/kraken2/{sample}_unc_2.fq",
         report = str(WORKDIR) + "/{sample}/kraken2/kraken2_report.txt",
         bracken = str(WORKDIR) + "/{sample}/kraken2/bracken.tsv",
         result = str(WORKDIR) + "/{sample}/kraken2/kraken2_prefilter.json"
@@ -74,10 +67,9 @@ rule kraken2_prefilter:
     threads: _thread_cap(4)
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "export PATH={params.pixi:q}:$PATH && mkdir -p {params.outdir:q} && "
+        'export PATH={params.pixi:q}:"$PATH" && mkdir -p {params.outdir:q} && '
         "kraken2 --paired --db {params.db:q} --threads {threads} "
         "--report {output.report:q} --output {params.outdir:q}/kraken2_out.txt "
-        "--unclassified-out {params.outdir:q}/{wildcards.sample:q}_unc_#.fq "
         "{input.r1:q} {input.r2:q} && "
         "bracken -d {params.db:q} -i {output.report:q} -o {output.bracken:q} "
         "-k 35 -l S -t {threads} && "

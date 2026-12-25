@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,8 +29,10 @@ MAX_REPORT_MATCHES = 500
 
 
 def markdown_cell(value: Any, limit: int = 160) -> str:
-    text = str(value if value is not None else "").replace("\n", " ").replace("|", "\\|")
-    return text[:limit] + ("…" if len(text) > limit else "")
+    raw = re.sub(r"[\r\n\t]+", " ", str(value if value is not None else "")).strip()
+    clipped = raw[:limit]
+    escaped = clipped.replace("\\", "\\\\").replace("|", "\\|")
+    return escaped + ("…" if len(raw) > limit else "")
 
 
 def markdown_table(
@@ -398,10 +401,15 @@ def list_hotspot_reports(
     ]
 
 
-def _safe_report_path(home: Path, path: str) -> Path:
+def _safe_report_path(
+    home: Path, raw_path: str, *, hotspot_id: str | None = None
+) -> Path:
+    root = home / "research" / "hotspots"
+    if hotspot_id:
+        root = root / hotspot_id
     return safe_path_under_root(
-        home / "research" / "hotspots",
-        path,
+        root,
+        raw_path,
         missing_message="hotspot report file is missing or outside the reports root",
     )
 
@@ -420,12 +428,12 @@ def read_hotspot_report(
             if latest is None:
                 raise KeyError(f"no reports for hotspot: {hotspot_id}")
             found = latest
-    path = _safe_report_path(home, found.path)
+    path = _safe_report_path(home, found.path, hotspot_id=hotspot_id)
     text = path.read_text(encoding="utf-8")
     actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    if found.sha256 and actual != found.sha256:
+    if not found.sha256 or actual != found.sha256:
         raise ValueError(
             f"hotspot report {found.report_id} sha256 mismatch: "
-            f"expected {found.sha256}, got {actual}"
+            f"expected {found.sha256!r}, got {actual}"
         )
     return found, path, text

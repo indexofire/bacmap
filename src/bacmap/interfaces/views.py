@@ -298,45 +298,94 @@ def list_gom_objects(
     order: str = "desc",
 ) -> list[dict[str, Any]]:
     """GOM 最新版本对象（只读摘要：类型/版本/菌株/时间 + 载荷键名）。"""
-    from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
+    import contextlib
+    import sqlite3
+
+    from bacmap.store._sqlite import sqlite_ro_uri
+    from bacmap.store.genome_object_service import ObjectType
 
     db = Path(home) / "gom.sqlite"
     if not db.is_file():
         return []
+    type_value: str | None = None
     if object_type:
         try:
-            types = [ObjectType(object_type)]
+            type_value = ObjectType(object_type).value
         except ValueError:
             return []
-    else:
-        types = list(ObjectType)
-    svc = GenomeObjectService(db)
-    try:
-        out: list[dict[str, Any]] = []
-        fetch = max(1, min(offset + limit, 5000))
-        for t in types:
-            for go in svc.list_by_type(t, limit=fetch, offset=0):
-                out.append(
-                    {
-                        "object_id": go.object_id,
-                        "object_type": str(getattr(go.object_type, "value", go.object_type)),
-                        "version": go.version,
-                        "organism": go.organism,
-                        "strain_id": go.strain_id,
-                        "created_at": go.created_at.isoformat(),
-                        "created_by": go.created_by,
-                        "payload_keys": sorted(str(k) for k in go.payload),
-                    }
-                )
-    finally:
-        svc.close()
-    from bacmap.store.ordering import sort_dicts
 
-    ordered = sort_dicts(
-        out, GOM_SORT_FIELDS, sort, order, tiebreak="object_id", default="created_at"
+    sql_col_map = {
+        "object_id": "g.object_id",
+        "object_type": "g.object_type",
+        "version": "g.version",
+        "organism": "g.organism",
+        "strain_id": "g.strain_id",
+        "created_at": "g.created_at",
+        "created_by": "g.created_by",
+    }
+    col = sql_col_map.get(sort, "g.created_at")
+    direction = "ASC" if str(order).lower() == "asc" else "DESC"
+    null_expr = (
+        f"({col} IS NULL)"
+        if sort == "version"
+        else f"({col} IS NULL OR {col} = '')"
     )
-    start = max(0, offset)
-    return ordered[start : start + max(1, min(limit, 500))]
+    where_clause = "WHERE g.object_type = ?" if type_value is not None else ""
+    params: list[Any] = [type_value] if type_value is not None else []
+    page_limit = max(1, min(int(limit), 500))
+    page_offset = max(0, int(offset))
+    params.extend([page_limit, page_offset])
+
+    sql = (
+        "SELECT g.object_id, g.object_type, g.version, g.organism, g.strain_id,"  # noqa: S608
+        " g.created_at, g.created_by, g.payload_json"
+        " FROM genome_objects g"
+        " JOIN (SELECT object_id, MAX(version) AS max_ver FROM genome_objects"
+        " GROUP BY object_id) m"
+        " ON g.object_id = m.object_id AND g.version = m.max_ver "
+        f"{where_clause} "
+        f"ORDER BY {null_expr} ASC, {col} {direction}, g.object_id ASC "
+        "LIMIT ? OFFSET ?"
+    )
+    try:
+        with contextlib.closing(sqlite3.connect(sqlite_ro_uri(db), uri=True)) as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+    except sqlite3.Error:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for (
+        oid,
+        otype,
+        version,
+        organism,
+        strain_id,
+        created_at,
+        created_by,
+        payload_json,
+    ) in rows:
+        try:
+            payload = json.loads(payload_json) if payload_json else {}
+        except ValueError:
+            payload = {}
+        payload_keys = (
+            sorted(str(k) for k in payload if not str(k).startswith("__gom_"))
+            if isinstance(payload, dict)
+            else []
+        )
+        out.append(
+            {
+                "object_id": str(oid),
+                "object_type": str(otype),
+                "version": int(version),
+                "organism": organism,
+                "strain_id": strain_id,
+                "created_at": str(created_at),
+                "created_by": str(created_by),
+                "payload_keys": payload_keys,
+            }
+        )
+    return out
 
 
 def count_gom_objects(home: Path | str, object_type: str | None = None) -> int:

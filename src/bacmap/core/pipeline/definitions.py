@@ -119,7 +119,7 @@ class ModuleSpec(BaseModel):
 
 
 class PipelineNode(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str = Field(min_length=1, max_length=64)
     module: str = Field(min_length=1, max_length=64)
@@ -745,38 +745,38 @@ def scan_custom_modules(custom_rules_dir: Path) -> list[ModuleSpec]:
         if not SAFE_CUSTOM_MODULE_ID_RE.match(mod_id) or mod_id in seen_ids:
             continue
 
-        inputs_raw = raw.get("inputs")
-        outputs_raw = raw.get("outputs")
-        inputs = (
-            [PortSpec.model_validate(item) for item in inputs_raw]
-            if isinstance(inputs_raw, list) and inputs_raw
-            else [PortSpec(name="contigs", port_type="contigs", label="Contigs")]
-        )
-        outputs = (
-            [PortSpec.model_validate(item) for item in outputs_raw]
-            if isinstance(outputs_raw, list) and outputs_raw
-            else [PortSpec(name="output", port_type="custom_artifact", label="自定义产物")]
-        )
-        params_raw = raw.get("params_schema")
-        params_schema = (
-            [ParamFieldSpec.model_validate(item) for item in params_raw]
-            if isinstance(params_raw, list)
-            else []
-        )
-        target_tpl = str(raw.get("target_template") or "").strip()
-        if target_tpl:
-            if (
-                ".." in target_tpl
-                or target_tpl.startswith("/")
-                or not target_tpl.startswith("{workdir}/")
-            ):
-                continue
-            try:
-                target_tpl.format(workdir="W", sample="S")
-            except (KeyError, ValueError, IndexError):
-                continue
-
         try:
+            inputs_raw = raw.get("inputs")
+            outputs_raw = raw.get("outputs")
+            inputs = (
+                [PortSpec.model_validate(item) for item in inputs_raw]
+                if isinstance(inputs_raw, list) and inputs_raw
+                else [PortSpec(name="contigs", port_type="contigs", label="Contigs")]
+            )
+            outputs = (
+                [PortSpec.model_validate(item) for item in outputs_raw]
+                if isinstance(outputs_raw, list) and outputs_raw
+                else [PortSpec(name="output", port_type="custom_artifact", label="自定义产物")]
+            )
+            params_raw = raw.get("params_schema")
+            params_schema = (
+                [ParamFieldSpec.model_validate(item) for item in params_raw]
+                if isinstance(params_raw, list)
+                else []
+            )
+            target_tpl = str(raw.get("target_template") or "").strip()
+            if target_tpl:
+                if (
+                    ".." in target_tpl
+                    or target_tpl.startswith("/")
+                    or not target_tpl.startswith("{workdir}/")
+                ):
+                    continue
+                try:
+                    target_tpl.format(workdir="W", sample="S")
+                except (KeyError, ValueError, IndexError):
+                    continue
+
             spec = ModuleSpec(
                 id=mod_id,
                 label=str(raw.get("label") or stem)[:64],
@@ -844,13 +844,13 @@ def _apply_node_param_overrides(
         if p:
             compiled.setdefault("custom_params", {})[mod.id] = dict(p)
         return
-    if node.module == "qc" and "kraken2_prefilter" in p:
+    if node.module == "qc" and p.get("kraken2_prefilter") is not None:
         compiled["kraken2_prefilter"] = bool(p["kraken2_prefilter"])
     elif node.module == "species":
         for key in ("species_mode", "species_mode_max"):
             if p.get(key):
                 compiled[key] = str(p[key])
-        if "species_escalation" in p:
+        if p.get("species_escalation") is not None:
             compiled["species_escalation"] = bool(p["species_escalation"])
     elif node.module in {"checkm2_qc", "snv_ska"}:
         _apply_snv_node_params(node.module, p, compiled)

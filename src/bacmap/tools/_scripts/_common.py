@@ -13,7 +13,7 @@ from bacmap.config import DEPLOYED_WORKFLOWS_DIR as _DEPLOYED_WORKFLOWS_DIR
 WORKFLOW_DIR = _DEPLOYED_WORKFLOWS_DIR
 SAMPLES_TSV = WORKFLOW_DIR / "config" / "samples.tsv"
 
-_SAMPLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAMPLE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
 
 class DatabaseDownloadError(Exception):
@@ -113,9 +113,15 @@ def validate_sample_name(name: str) -> None:
     shell metacharacters (space, ;, $, backtick, etc.) would allow command
     injection. Allow only the safe identifier charset used by real sample IDs.
     """
-    if not _SAMPLE_NAME_RE.match(name):
+    if (
+        not name
+        or name in (".", "..")
+        or name.startswith("-")
+        or not _SAMPLE_NAME_RE.match(name)
+    ):
         raise ValueError(
             f"unsafe sample name {name!r}: must match ^[A-Za-z0-9._-]+$ "
+            "and must not be '.', '..', or start with '-' "
             "(shell metacharacters are rejected to prevent command injection "
             "in Snakemake rules)"
         )

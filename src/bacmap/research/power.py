@@ -34,7 +34,7 @@ _Z = NormalDist()
 
 
 def _check_proportion(name: str, value: float) -> float:
-    if not 0.0 < value < 1.0:
+    if not math.isfinite(value) or not 0.0 < value < 1.0:
         raise ValueError(f"{name} must be in (0, 1), got {value}")
     return value
 
@@ -42,8 +42,8 @@ def _check_proportion(name: str, value: float) -> float:
 def proportions_from_odds(baseline: float, odds_ratio: float) -> float:
     """基线比例 + OR → 暴露组比例：p1 = OR·p0 / (1 + p0·(OR−1))。"""
     _check_proportion("baseline", baseline)
-    if odds_ratio <= 0:
-        raise ValueError(f"odds_ratio must be positive, got {odds_ratio}")
+    if not math.isfinite(odds_ratio) or odds_ratio <= 0:
+        raise ValueError(f"odds_ratio must be finite and positive, got {odds_ratio}")
     return odds_ratio * baseline / (1 + baseline * (odds_ratio - 1))
 
 
@@ -74,8 +74,8 @@ def sample_size_two_proportions(
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
     if not 0.5 <= power < 1:
         raise ValueError(f"power must be in [0.5, 1), got {power}")
-    if ratio <= 0:
-        raise ValueError(f"ratio must be positive, got {ratio}")
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError(f"ratio must be finite and positive, got {ratio}")
     delta = p1 - p2
     if delta == 0:
         raise ValueError("p1 and p2 are equal; there is nothing to detect")
@@ -169,7 +169,9 @@ def compute(
             raise ValueError("session_id and p1/p2 are mutually exclusive")
         if not home:
             raise ValueError("session mode requires the bacmap home")
-        return power_for_session(home, session_id, target_power=power, alpha=alpha)
+        return power_for_session(
+            home, session_id, target_power=power, alpha=alpha, ratio=ratio
+        )
     if p1 is None:
         if baseline is None or odds_ratio is None:
             raise ValueError("give p1 (and p2), or baseline+odds_ratio, or session_id")
@@ -178,6 +180,8 @@ def compute(
             p2 = baseline
     if p2 is None:
         raise ValueError("p2 is required")
+    if (n1 is None) != (n2 is None):
+        raise ValueError("n1 and n2 must be provided together")
     if n1 is not None and n2 is not None:
         return achieved_power_two_proportions(
             n1=n1, n2=n2, p1=p1, p2=p2, alpha=alpha
@@ -188,7 +192,12 @@ def compute(
 
 
 def power_for_session(
-    home: str | Path, session_id: str, *, target_power: float = 0.80, alpha: float = 0.05
+    home: str | Path,
+    session_id: str,
+    *,
+    target_power: float = 0.80,
+    alpha: float = 0.05,
+    ratio: float = 1.0,
 ) -> dict:
     """以某 session 的观察比例为设计假设，报告目标把握度所需样本量。
 
@@ -204,7 +213,11 @@ def power_for_session(
     if stat is None:
         raise ResearchError("not_found", f"session {session_id} has no statistics")
     return power_from_stat(
-        stat, target_power=target_power, alpha=alpha, session_id=session_id
+        stat,
+        target_power=target_power,
+        alpha=alpha,
+        ratio=ratio,
+        session_id=session_id,
     )
 
 
@@ -213,12 +226,18 @@ def power_from_stat(
     *,
     target_power: float = 0.80,
     alpha: float = 0.05,
+    ratio: float = 1.0,
     session_id: str = "",
 ) -> dict:
     a = stat.table.get("gene_pos_resistant", 0)
     b = stat.table.get("gene_pos_susceptible", 0)
     c = stat.table.get("gene_neg_resistant", 0)
     d = stat.table.get("gene_neg_susceptible", 0)
+    if min(a, b, c, d) < 0:
+        raise ResearchError(
+            "validation_error",
+            "session table contains negative counts",
+        )
     if a + b < 1 or c + d < 1:
         raise ResearchError(
             "validation_error",
@@ -231,8 +250,14 @@ def power_from_stat(
             "validation_error",
             "observed proportions are equal; nothing to design for (delta = 0)",
         )
+    if p1 in (0.0, 1.0) or p2 in (0.0, 1.0):
+        raise ResearchError(
+            "validation_error",
+            f"observed boundary proportion (p1={p1:.4g}, p2={p2:.4g}) has zero "
+            "variance under normal approximation; supply explicit design proportions",
+        )
     plan = sample_size_two_proportions(
-        p1=p1, p2=p2, alpha=alpha, power=target_power
+        p1=p1, p2=p2, alpha=alpha, power=target_power, ratio=ratio
     )
     current = achieved_power_two_proportions(
         n1=a + b, n2=c + d, p1=p1, p2=p2, alpha=alpha

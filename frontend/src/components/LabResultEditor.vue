@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import KeyValueEditor from './KeyValueEditor.vue'
@@ -35,6 +35,11 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const pendingTaskId = ref('')
+let unmounted = false
+
+onBeforeUnmount(() => {
+  unmounted = true
+})
 
 async function submit() {
   if (busy.value || pendingTaskId.value) return
@@ -66,7 +71,10 @@ async function submit() {
           ...payload,
           strain_id: props.subjectType === 'isolate' ? props.subjectId : '',
         })
-    const waited = await waitForTask(result.task_id)
+    const waited = await waitForTask(result.task_id, {
+      shouldCancel: () => unmounted,
+    })
+    if (unmounted) return
     if (waited.outcome === 'succeeded') {
       emit('saved', result.task_id)
     } else if (waited.outcome === 'pending') {
@@ -76,9 +84,10 @@ async function submit() {
       throw new Error(waited.reason)
     }
   } catch (err) {
+    if (unmounted) return
     error.value = err instanceof Error ? err.message : '保存化验结果失败'
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
 </script>

@@ -34,9 +34,11 @@ def _task_state(home: Path, task_id: str) -> str | None:
         raise ReanalyzeError(
             "task state database (tasks.sqlite) is missing; cannot verify base run state"
         )
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     try:
         with contextlib.closing(
-            sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10.0)
         ) as conn:
             row = conn.execute(
                 "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
@@ -157,6 +159,26 @@ def _annotation_preserved(target: Path, sample: str) -> bool:
 
 
 _REANALYZE_MARKER = ".bacmap_reanalyze_prepared.json"
+_RUN_METADATA_DROP = (
+    ".database_preflight.json",
+    ".bacmap_request.json",
+    ".bacmap_samples.tsv",
+    _REANALYZE_MARKER,
+)
+_RUN_METADATA_COPY = (
+    ".bacmap_pipeline.json",
+    "tool_selection.yaml",
+)
+
+
+def _decouple_file(path: Path) -> None:
+    """Break any hardlink by replacing ``path`` with an independent copy."""
+    if not path.is_file() or path.is_symlink():
+        return
+    data = path.read_bytes()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.copy.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
 
 
 def prepare_reanalysis(
@@ -181,7 +203,6 @@ def prepare_reanalysis(
     """
     stages: list[StageSpec] = [get_stage(step) for step in steps]
     stage_names = [stage.name for stage in stages]
-    base = resolve_base_run(home, samples, base_run_id)
     target = run_results_dir(home, task_id)
     marker = target / _REANALYZE_MARKER
     if resumed and target.exists() and any(target.iterdir()):
@@ -190,12 +211,17 @@ def prepare_reanalysis(
                 saved = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 saved = {}
+            saved_base_run_id = (
+                str(saved.get("base_run_id") or "") if isinstance(saved, dict) else ""
+            )
             if (
                 isinstance(saved, dict)
                 and saved.get("samples") == list(samples)
                 and saved.get("stages") == stage_names
-                and (not base_run_id or saved.get("base_run_id") == base_run_id)
+                and (not base_run_id or saved_base_run_id == base_run_id)
+                and saved_base_run_id
             ):
+                base = resolve_base_run(home, samples, saved_base_run_id)
                 return {
                     "base": base,
                     "run_dir": target,
@@ -205,9 +231,13 @@ def prepare_reanalysis(
                 }
         shutil.rmtree(target)
 
+    base = resolve_base_run(home, samples, base_run_id)
     snapshot_run(base["run_dir"], target)
-    # 预检 marker 属于 base run 的样本集合，不能带给新任务。
-    _remove(target / ".database_preflight.json")
+    # 预检/请求/样本表等运行级元数据属于 base run，绝不能通过硬链接带给新任务。
+    for meta_name in _RUN_METADATA_DROP:
+        _remove(target / meta_name)
+    for copy_name in _RUN_METADATA_COPY:
+        _decouple_file(target / copy_name)
     for sample in samples:
         for stage in stages:
             for relative in stage.removals_for(sample, str(target)):

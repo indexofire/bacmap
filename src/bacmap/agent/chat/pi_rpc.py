@@ -44,6 +44,8 @@ from bacmap.agent.chat.agui import (
 from bacmap.agent.chat.config import ExternalAgentConfig
 from bacmap.agent.chat.external import (
     TOOL_RESULT_WIRE_LIMIT,
+    DataClassViolationError,
+    enforce_external_policy,
     extract_bacmap_cards,
     format_prompt_with_context,
     resolve_external_command,
@@ -111,6 +113,7 @@ class PiRpcEventTranslator:
         self._thinking_open = False
         self._message_id: str | None = None
         self._tool_started: set[str] = set()
+        self._tool_ended: set[str] = set()
         self._tool_names: dict[str, str] = {}
         self.errored = False
 
@@ -171,22 +174,37 @@ class PiRpcEventTranslator:
 
     def _toolcall_event(self, kind: str, sub: dict[str, Any]) -> list[AgUiEvent]:
         tool_id = str(sub.get("toolCallId") or sub.get("id") or "")
+        name = str(sub.get("toolName") or sub.get("name") or "")
+        if not tool_id:
+            partial = sub.get("partial")
+            idx = sub.get("contentIndex")
+            if isinstance(partial, dict) and isinstance(idx, int):
+                content = partial.get("content")
+                if isinstance(content, list) and 0 <= idx < len(content):
+                    block = content[idx]
+                    if isinstance(block, dict):
+                        tool_id = str(block.get("id") or block.get("toolCallId") or "")
+                        if not name:
+                            name = str(block.get("name") or block.get("toolName") or "")
         if not tool_id:
             return []
         if kind == "toolcall_start":
             self._tool_started.add(tool_id)
-            name = str(sub.get("toolName") or sub.get("name") or "tool")
-            self._tool_names[tool_id] = name
+            tool_name = name or "tool"
+            self._tool_names[tool_id] = tool_name
             return [
                 *self._close_thinking(),
                 *self._close_text(),
-                ToolCallStartEvent(toolCallId=tool_id, toolCallName=name),
+                ToolCallStartEvent(toolCallId=tool_id, toolCallName=tool_name),
             ]
         if kind == "toolcall_delta":
             delta = str(sub.get("delta") or "")
             return [ToolCallArgsEvent(toolCallId=tool_id, delta=delta)] if delta else []
         if kind == "toolcall_end":
-            return [ToolCallEndEvent(toolCallId=tool_id)]
+            if tool_id in self._tool_started and tool_id not in self._tool_ended:
+                self._tool_ended.add(tool_id)
+                return [ToolCallEndEvent(toolCallId=tool_id)]
+            return []
         return []
 
     # ---- 记录入口 ------------------------------------------------------------------
@@ -223,6 +241,7 @@ class PiRpcEventTranslator:
             text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             out.append(ToolCallArgsEvent(toolCallId=tool_id, delta=text))
         out.append(ToolCallEndEvent(toolCallId=tool_id))
+        self._tool_ended.add(tool_id)
         return out
 
     def _exec_end(self, rec: dict[str, Any]) -> list[AgUiEvent]:
@@ -231,13 +250,17 @@ class PiRpcEventTranslator:
             return []
         name = str(rec.get("toolName") or self._tool_names.get(tool_id, "tool"))
         text = _result_text(rec.get("result"))
-        out: list[AgUiEvent] = [
+        out: list[AgUiEvent] = []
+        if tool_id in self._tool_started and tool_id not in self._tool_ended:
+            self._tool_ended.add(tool_id)
+            out.append(ToolCallEndEvent(toolCallId=tool_id))
+        out.append(
             ToolCallResultEvent(
                 messageId=new_id("cm_tool_"),
                 toolCallId=tool_id,
                 content=text[:TOOL_RESULT_WIRE_LIMIT],
             )
-        ]
+        )
         if text:
             out.extend(extract_bacmap_cards(name, text, can_confirm=self._can_confirm))
         return out
@@ -265,8 +288,15 @@ class PiRpcEventTranslator:
             RunErrorEvent(message=f"外部智能体模型调用失败{origin}: {detail}"),
         ]
 
+    def _close_open_tools(self) -> list[AgUiEvent]:
+        pending = sorted(self._tool_started - self._tool_ended)
+        if not pending:
+            return []
+        self._tool_ended.update(pending)
+        return [ToolCallEndEvent(toolCallId=tid) for tid in pending]
+
     def close(self) -> list[AgUiEvent]:
-        return [*self._close_thinking(), *self._close_text()]
+        return [*self._close_open_tools(), *self._close_thinking(), *self._close_text()]
 
 
 # ---- 持久子进程池 -----------------------------------------------------------------
@@ -291,6 +321,7 @@ class _PiProcess:
         self._reader_task: asyncio.Task[None] | None = None
         self.pending_settles = 0
         self.broken = False
+        self.retryable_transport_failure = False
         self.eof = False
         self.stream_error = ""
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -423,7 +454,15 @@ async def _evict_pi_pool(exclude_key: tuple[str, str, Any] | None = None) -> Non
     loop = asyncio.get_running_loop()
     doomed: list[tuple[tuple[str, str, Any], _PiPoolEntry]] = []
     for key, entry in list(_PI_POOL.items()):
-        if key == exclude_key or key[2] is not loop or entry.lock.locked():
+        if key == exclude_key:
+            continue
+        is_closed = getattr(key[2], "is_closed", None)
+        if callable(is_closed) and is_closed():
+            popped = _PI_POOL.pop(key, None)
+            if popped is not None:
+                doomed.append((key, popped))
+            continue
+        if key[2] is not loop or entry.lock.locked():
             continue
         if (
             entry.process.broken
@@ -522,26 +561,30 @@ class PiRpcExternalBackend:
     ) -> tuple[tuple[str, str, Any], _PiPoolEntry, bool]:
         key = (self._cfg.id, ctx.session_id, asyncio.get_running_loop())
         await _evict_pi_pool(exclude_key=key)
-        async with _pi_pool_lock(key):
-            entry = _PI_POOL.get(key)
-            if entry is not None and self._dead(entry):
-                _PI_POOL.pop(key, None)
-                await entry.process.kill()
-                entry = None
-            fresh = False
-            if entry is None:
-                cmd = resolve_external_command(self._cfg)
-                cwd = resolve_external_workdir(
-                    self._home, self._cfg, session_id=ctx.session_id
-                )
-                env = build_external_env(self._cfg, cwd)
-                process = _PiProcess(cmd, cwd, env=env)
-                await process.start()
-                entry = _PiPoolEntry(process)
-                _PI_POOL[key] = entry
-                fresh = True
-            entry.last_used = time.monotonic()
-            return key, entry, fresh
+        lock = _pi_pool_lock(key)
+        try:
+            async with lock:
+                entry = _PI_POOL.get(key)
+                if entry is not None and self._dead(entry):
+                    _PI_POOL.pop(key, None)
+                    await entry.process.kill()
+                    entry = None
+                fresh = False
+                if entry is None:
+                    cmd = resolve_external_command(self._cfg)
+                    cwd = resolve_external_workdir(
+                        self._home, self._cfg, session_id=ctx.session_id
+                    )
+                    env = build_external_env(self._cfg, cwd)
+                    process = _PiProcess(cmd, cwd, env=env)
+                    await process.start()
+                    entry = _PiPoolEntry(process)
+                    _PI_POOL[key] = entry
+                    fresh = True
+                entry.last_used = time.monotonic()
+                return key, entry, fresh
+        finally:
+            _cleanup_pi_pool_lock(key)
 
     async def _drop_entry(
         self, key: tuple[str, str, Any], entry: _PiPoolEntry
@@ -574,6 +617,10 @@ class PiRpcExternalBackend:
             async with entry.lock:
                 if self._dead(entry):
                     await self._drop_entry(key, entry)
+                    if fresh or retried:
+                        yield RunErrorEvent(message="外部智能体进程意外退出")
+                        return
+                    retried = True
                     continue
                 prompt_stream = self._prompt(ctx, entry.process, fresh=fresh)
                 emitted = False
@@ -584,6 +631,7 @@ class PiRpcExternalBackend:
                             and not emitted
                             and not fresh
                             and entry.process.broken
+                            and entry.process.retryable_transport_failure
                             and not retried
                         ):
                             retry_error = event
@@ -611,8 +659,16 @@ class PiRpcExternalBackend:
         *,
         fresh: bool = True,
     ) -> AsyncGenerator[AgUiEvent, None]:
+        try:
+            ceiling = enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         translator = PiRpcEventTranslator(can_confirm=ctx.actor.can_confirm_plans)
         req_id = process.alloc_id()
+        process.retryable_transport_failure = False
         try:
             await process.write(
                 {
@@ -622,6 +678,7 @@ class PiRpcExternalBackend:
                         ctx,
                         include_history=fresh,
                         backend_id=self._cfg.id,
+                        max_data_class=ceiling,
                     ),
                 }
             )
@@ -633,6 +690,7 @@ class PiRpcExternalBackend:
             OSError,
         ) as exc:
             logger.warning("Pi stdin write failed: %s", exc)
+            process.retryable_transport_failure = not isinstance(exc, TimeoutError)
             await process.kill()
             detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
             yield RunErrorEvent(message=f"Pi 进程不可用: {detail}")
@@ -687,7 +745,7 @@ class PiRpcExternalBackend:
                 continue
             return rec
 
-    async def _read_events(
+    async def _read_events(  # noqa: C901 — JSONL 事件主循环
         self,
         process: _PiProcess,
         req_id: int,
@@ -696,28 +754,47 @@ class PiRpcExternalBackend:
     ) -> AsyncGenerator[AgUiEvent, None]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _PROMPT_TIMEOUT
+        error_drain_deadline: float | None = None
         while True:
-            remaining = deadline - loop.time()
+            eff_deadline = (
+                min(deadline, error_drain_deadline)
+                if error_drain_deadline is not None
+                else deadline
+            )
+            remaining = eff_deadline - loop.time()
             if remaining <= 0:
                 process.broken = True
-                yield RunErrorEvent(message="Pi 响应超时")
+                process.retryable_transport_failure = False
+                if not translator.errored:
+                    yield RunErrorEvent(message="Pi 响应超时", code="timeout")
                 return
             try:
                 rec = await self._read_record(process, timeout=remaining)
             except TimeoutError:
                 process.broken = True
-                yield RunErrorEvent(message="Pi 响应超时")
+                process.retryable_transport_failure = False
+                if not translator.errored:
+                    for ev in translator.close():
+                        yield ev
+                    yield RunErrorEvent(message="Pi 响应超时", code="timeout")
                 return
             if rec is None:
                 process.broken = True
-                yield RunErrorEvent(
-                    message=process.stream_error or "Pi 进程意外退出"
-                )
+                process.retryable_transport_failure = not bool(process.stream_error)
+                if not translator.errored:
+                    for ev in translator.close():
+                        yield ev
+                    yield RunErrorEvent(
+                        message=process.stream_error or "Pi 进程意外退出"
+                    )
                 return
             rtype = str(rec.get("type") or "")
             if rtype == "response" and rec.get("id") == req_id:
                 if rec.get("success") is False:
                     process.broken = True
+                    process.retryable_transport_failure = False
+                    for ev in translator.close():
+                        yield ev
                     yield RunErrorEvent(
                         message=sanitize_error_message(
                             str(rec.get("error") or ""), fallback="pi prompt failed"
@@ -735,8 +812,14 @@ class PiRpcExternalBackend:
                 ):
                     yield event
                 return
+            if translator.errored:
+                # Error already emitted; drain trailing non-lifecycle records until
+                # agent_settled / agent_end so the pooled process stays synchronized.
+                continue
             for event in translator.translate(rec):
                 yield event
+            if translator.errored and error_drain_deadline is None:
+                error_drain_deadline = loop.time() + max(_AGENT_SETTLE_GRACE_S, 2.0)
 
     async def _agent_end_events(
         self,
@@ -744,22 +827,30 @@ class PiRpcExternalBackend:
         translator: PiRpcEventTranslator,
         ctx: ChatRunContext,
     ) -> AsyncIterator[AgUiEvent]:
-        # Pi 1.7 随后即发 agent_settled；旧版本可能没有——宽限一拍。
-        try:
-            settled = await self._wait_settled(process)
-        except TimeoutError:
-            # Remember that a late agent_settled may still arrive and must
-            # be consumed before the next prompt's records.
-            process.pending_settles += 1
-            async for event in self._finish(translator, ctx):
+        # Pi 1.7 随后即发 agent_settled；中间可能夹带 turn_end 等事件，
+        # 在宽限窗口内持续消费直至看到 agent_settled，超时再记 pending_settles。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _AGENT_SETTLE_GRACE_S
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                process.pending_settles += 1
+                break
+            try:
+                rec = await self._read_record(process, timeout=remaining)
+            except TimeoutError:
+                process.pending_settles += 1
+                break
+            if rec is None:
+                process.broken = True
+                yield RunErrorEvent(message="Pi 进程意外退出")
+                return
+            if str(rec.get("type") or "") == "agent_settled":
+                for event in translator.translate(rec):
+                    yield event
+                break
+            for event in translator.translate(rec):
                 yield event
-            return
-        if settled is None:
-            process.broken = True
-            yield RunErrorEvent(message="Pi 进程意外退出")
-            return
-        for event in translator.translate(settled):
-            yield event
         async for event in self._finish(translator, ctx):
             yield event
 

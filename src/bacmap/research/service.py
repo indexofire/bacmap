@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from bacmap.research import recipes
+from bacmap.research import figure_checks, recipes
 from bacmap.research.claims import validate_evidence_references
 from bacmap.research.figures import (
     FigureArtifact,
@@ -84,6 +84,7 @@ _SENSITIVE_METADATA_FIELDS = frozenset(
         "diagnosis",
         "outcome",
         "submitting_lab",
+        "cluster_note",
     }
 )
 
@@ -634,12 +635,14 @@ class ResearchService:
             for art in store.list_artifacts(session_id):
                 if art.kind is k:
                     path = Path(art.path)
+                    if path.is_symlink():
+                        continue
                     try:
                         resolved = path.resolve()
                     except (OSError, RuntimeError):
                         continue
-                    research_root = (self.home / "research").resolve()
-                    if resolved.is_file() and resolved.is_relative_to(research_root):
+                    session_root = (self.home / "research" / session.session_id).resolve()
+                    if resolved.is_file() and resolved.is_relative_to(session_root):
                         if _sha256(resolved) != art.sha256:
                             raise ResearchError(
                                 "conflict",
@@ -662,13 +665,15 @@ class ResearchService:
             for art in store.list_artifacts(session_id):
                 if art.kind is ArtifactKind.FIGURE_SPEC:
                     path = Path(art.path)
+                    if path.is_symlink():
+                        continue
                     try:
                         resolved = path.resolve()
                     except (OSError, RuntimeError):
                         continue
-                    research_root = (self.home / "research").resolve()
+                    session_root = (self.home / "research" / session.session_id).resolve()
                     if not resolved.is_file() or not resolved.is_relative_to(
-                        research_root
+                        session_root
                     ):
                         continue
                     if _sha256(resolved) != art.sha256:
@@ -710,10 +715,31 @@ class ResearchService:
         view = self.get_session(session_id)
         if view.stat is None:
             raise ResearchError("not_found", f"session {session_id} has no statistics")
+        safe_output = self._home_path(output, "output")
         safe_code = self._home_path(code, "code") if code is not None else None
-        canonical = build_association_spec(view.session, view.stat)
         if spec_path is not None:
             spec = load_spec(self._home_path(spec_path, "spec"))
+            if spec.kind == "forest":
+                canonical = build_forest_spec(view.session, view.stat)
+            elif spec.kind == "flow":
+                from bacmap.store.runs import read_run
+
+                run = read_run(view.session.run_id, self.home / "runs.sqlite")
+                if run is None:
+                    raise ResearchError(
+                        "not_found", f"no such run: {view.session.run_id}"
+                    )
+                cohort_note = (
+                    f"cohort {view.session.cohort_id}" if view.session.cohort_id else ""
+                )
+                canonical = build_flow_spec(
+                    view.session,
+                    view.stat,
+                    run_strains=len(run.strain_ids),
+                    cohort_note=cohort_note,
+                )
+            else:
+                canonical = build_association_spec(view.session, view.stat)
             if spec.source.session_id != session_id:
                 raise ResearchError(
                     "validation_error",
@@ -744,13 +770,13 @@ class ResearchService:
                 update={"data": canonical.data, "source": canonical.source}
             )
         else:
-            spec = canonical
+            spec = build_association_spec(view.session, view.stat)
         if renderer not in {"bacmap-deterministic", "agent-script"}:
             raise ResearchError("validation_error", f"unknown figure renderer: {renderer}")
         try:
             artifact = build_artifact(
                 spec,
-                output,
+                safe_output,
                 renderer=renderer,
                 code=safe_code,
             )
@@ -840,9 +866,19 @@ class ResearchService:
     ) -> FigureDraft:
         """Record an intermediate figure draft with its hash and note."""
         view = self.get_session(session_id)
-        source = Path(output).expanduser().resolve()
+        source = self._home_path(output, "draft")
         if not source.is_file():
             raise ResearchError("validation_error", f"draft not found: {source}")
+        problems = [
+            p
+            for p in figure_checks.validate_output(source, min_dpi=72)
+            if not p.startswith("SVG 根元素必须是命名空间")
+        ]
+        if problems:
+            raise ResearchError(
+                "validation_error",
+                "figure draft failed quality gate: " + "; ".join(problems),
+            )
         digest = _sha256(source)
         outdir = self.home / "research" / session_id / "drafts"
         outdir.mkdir(parents=True, exist_ok=True)
@@ -1763,10 +1799,11 @@ class ResearchObjectService:
                 actor=actor,
                 profile=profile or ResearchProfile.RESEARCH,
             )
-            store.ensure_edge(
-                "session", view.session.session_id, "USES_RUN", "run",
-                view.session.run_id, "P1 AMR recipe", actor,
-            )
+            if view.session.run_id:
+                store.ensure_edge(
+                    "session", view.session.session_id, "USES_RUN", "run",
+                    view.session.run_id, "P1 AMR recipe", actor,
+                )
             store.ensure_edge(
                 "session", view.session.session_id, "DERIVED_FROM", "plan",
                 plan.plan_id, "frozen analysis plan", actor,
@@ -1946,7 +1983,24 @@ class ResearchRequestService:
                     )
                     session_id = view.session.session_id
                     created_dirs.append(self.home / "research" / session_id)
-                elif p1_gene and p1_test_name and p1_run_id:
+                elif (
+                    request.analysis == "association"
+                    and p1_gene
+                    and p1_test_name
+                    and p1_run_id
+                ):
+                    if cohort_id:
+                        frozen_cohort = store.get_cohort(cohort_id)
+                        if not run_belongs_to_cohort(
+                            self.home,
+                            frozen_cohort,
+                            p1_run_id,
+                            require_all_strains=True,
+                        ):
+                            raise ResearchError(
+                                "conflict",
+                                f"run {p1_run_id} strains are outside frozen cohort {cohort_id}",
+                            )
                     view = service.create_session(
                         CreateSessionRequest(
                             run_id=p1_run_id,

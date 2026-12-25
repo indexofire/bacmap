@@ -172,13 +172,18 @@ def register_research_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     ) -> dict[str, Any]:
         """单个产物的内容（只读；仅限该任务可见的产物）。"""
         require_permission(request, Permission.RESEARCH_READ)
-        from bacmap.research.dagstore import DagStore
+        from bacmap.research.dagstore import ArtifactCorruptionError, DagStore
 
         with DagStore(Path(engine.home)) as store:
             visible = {row["artifact_id"] for row in store.list_artifacts(task_id)}
             if artifact_id not in visible:
                 raise HTTPException(status_code=404, detail="artifact not found for this task")
-            payload = store.load_artifact(artifact_id)
+            try:
+                payload = store.load_artifact(artifact_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail="artifact not found") from exc
+            except ArtifactCorruptionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
             "artifact_id": artifact_id,
             "type": payload.get("type"),
@@ -319,8 +324,10 @@ def _research_worklist(engine: DbosTaskEngine, actor_name: str) -> dict[str, Any
     tasks_db = Path(engine.home) / "tasks.sqlite"
     if tasks_db.is_file():
         try:
+            from bacmap.store._sqlite import sqlite_ro_uri
+
             with contextlib.closing(
-                sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True)
+                sqlite3.connect(sqlite_ro_uri(tasks_db), uri=True)
             ) as conn:
                 conn.row_factory = sqlite3.Row
                 task_rows = [
@@ -537,7 +544,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
             return _svc().get_hotspot(
                 hotspot_id, match_limit=_limit(match_limit), user_id=actor(request)
             )
-        except KeyError as exc:
+        except (KeyError, QueryValidationError, ValueError) as exc:
             raise _bad(exc) from exc
 
     @router.patch("/research/hotspots/{hotspot_id}")
@@ -555,7 +562,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
                 status=body.status,
                 actor=actor(request),
             )
-        except KeyError as exc:
+        except (KeyError, QueryValidationError, ValueError) as exc:
             raise _bad(exc) from exc
         return hotspot.model_dump(mode="json")
 
@@ -565,7 +572,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         require_permission(request, Permission.RESEARCH_MINE)
         try:
             return _svc().scan_hotspot(hotspot_id, actor=actor(request))
-        except KeyError as exc:
+        except (KeyError, QueryValidationError, ValueError) as exc:
             raise _bad(exc) from exc
 
     @router.get("/research/hotspots/{hotspot_id}/matches")
@@ -585,7 +592,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
             unseen_only=unseen_only,
             include_dismissed=include_dismissed,
             limit=_limit(limit),
-            offset=max(0, offset),
+            offset=max(0, min(int(offset), (1 << 63) - 1)),
             user_id=actor(request),
         )
 
@@ -659,7 +666,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
         try:
             _svc().delete_queryer(queryer_id, actor=actor(request))
-        except KeyError as exc:
+        except (KeyError, QueryValidationError, ValueError) as exc:
             raise _bad(exc) from exc
         return {"ok": True}
 
@@ -754,6 +761,8 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         except KeyError as exc:
             detail = str(exc.args[0]) if exc.args else str(exc)
             raise HTTPException(404, detail) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return PlainTextResponse(
             text,
             media_type="text/markdown",

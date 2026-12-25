@@ -29,6 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from bacmap.store._sqlite import connect_sqlite
+
 _CHUNK = 8 * 1024 * 1024
 _CLASS_RANK = {"D0": 0, "D1": 1, "D2": 2, "D3": 3, "D4": 4}
 
@@ -191,9 +193,14 @@ class DatasetRegistry:
 
         self.db_path = Path(db_path)
         ensure_gom_schema(db_path)  # 与 GOM 共用 gom.sqlite 的按文件迁移清单
-        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn = connect_sqlite(
+            self.db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
+        )
         # 只读结构探针：表缺失/损坏必须在打开时 fail-closed，绝不在迁移外重建空表。
         try:
             self._conn.execute("SELECT 1 FROM datasets LIMIT 0").fetchone()
@@ -233,6 +240,37 @@ class DatasetRegistry:
                 f"dataset path must be a regular file or directory: {resolved}"
             )
         entries, manifest, total = _hash_dataset(resolved, kind)
+        # 先在无锁状态下哈希校验既有候选，避免持 BEGIN IMMEDIATE 锁期间做重 I/O。
+        pre_candidates = self._conn.execute(
+            "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
+            " ORDER BY registered_at ASC, dataset_id ASC",
+            (manifest, kind),
+        ).fetchall()
+        verified_ids: dict[str, tuple[int, int, int, int]] = {}
+        for row in pre_candidates:
+            ds_cand = self._row(row)
+            cand_path = Path(ds_cand.resolved_path)
+            try:
+                st_before = cand_path.stat()
+            except OSError:
+                continue
+            if self._candidate_valid(row):
+                try:
+                    st_after = cand_path.stat()
+                except OSError:
+                    continue
+                if (
+                    st_before.st_dev == st_after.st_dev
+                    and st_before.st_ino == st_after.st_ino
+                    and st_before.st_mtime_ns == st_after.st_mtime_ns
+                    and st_before.st_size == st_after.st_size
+                ):
+                    verified_ids[ds_cand.dataset_id] = (
+                        st_after.st_dev,
+                        st_after.st_ino,
+                        st_after.st_mtime_ns,
+                        st_after.st_size,
+                    )
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             result = self._register_locked(
@@ -244,11 +282,13 @@ class DatasetRegistry:
                 total=total,
                 registered_by=registered_by,
                 data_class=data_class,
+                verified_ids=verified_ids,
             )
             self._conn.execute("COMMIT")
             return result
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
     def _candidate_valid(self, row: sqlite3.Row) -> bool:
@@ -270,6 +310,7 @@ class DatasetRegistry:
         total: int,
         registered_by: str,
         data_class: str,
+        verified_ids: dict[str, tuple[int, int, int, int]] | None = None,
     ) -> Dataset:
         candidates = self._conn.execute(
             "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
@@ -277,7 +318,23 @@ class DatasetRegistry:
             (manifest, kind),
         ).fetchall()
         for row in candidates:
-            if not self._candidate_valid(row):
+            cand_id = str(row["dataset_id"])
+            fp = verified_ids.get(cand_id) if verified_ids else None
+            valid = False
+            if fp is not None:
+                try:
+                    st_now = Path(str(row["resolved_path"])).stat()
+                    valid = (
+                        st_now.st_dev,
+                        st_now.st_ino,
+                        st_now.st_mtime_ns,
+                        st_now.st_size,
+                    ) == fp
+                except OSError:
+                    valid = False
+            if not valid:
+                valid = self._candidate_valid(row)
+            if not valid:
                 continue
             found = self._row(row)
             # 内容去重不能降低数据级别（ADR-16）：未知旧值按最高级别保守处理。

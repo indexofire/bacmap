@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import CopyButton from '../components/CopyButton.vue'
 import Icon from '../components/Icon.vue'
@@ -12,13 +12,20 @@ import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
 import { useEventFeed } from '../composables/useEventFeed'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const toast = useToast()
 const breadcrumbs = useBreadcrumbs()
 const { auth, hasPermission } = useAuth()
+const requestGuard = useLatestRequest()
 const id = String(route.params.id)
-const version = route.query.version ? Number(route.query.version) : undefined
+const version = computed(() => {
+  const raw = Array.isArray(route.query.version) ? route.query.version[0] : route.query.version
+  if (!raw) return undefined
+  const num = Number(raw)
+  return Number.isInteger(num) && num > 0 ? num : undefined
+})
 
 const plan = ref<PlanRecord | null>(null)
 const {
@@ -199,13 +206,15 @@ const taskCards = computed<TaskCard[]>(() => {
 })
 
 async function load() {
+  const token = requestGuard.next()
   loading.value = true
   error.value = ''
   try {
     const [planResult, eventResult] = await Promise.allSettled([
-      api.getPlan(id, version),
+      api.getPlan(id, version.value),
       refreshEvents(),
     ])
+    if (!requestGuard.isCurrent(token)) return
     if (planResult.status === 'rejected') throw planResult.reason
     plan.value = planResult.value
     if (eventResult.status === 'fulfilled') {
@@ -215,11 +224,16 @@ async function load() {
         eventResult.reason instanceof Error ? eventResult.reason.message : '加载计划事件失败'
     }
   } catch (err) {
+    if (!requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载计划失败'
   } finally {
-    loading.value = false
+    if (requestGuard.isCurrent(token)) loading.value = false
   }
 }
+
+watch(version, () => {
+  void load()
+})
 
 async function confirmPlan() {
   if (!plan.value) return
@@ -240,7 +254,7 @@ async function confirmPlan() {
     plan.value = await api.confirmPlan(plan.value.plan_id, {
       version: plan.value.version,
       plan_hash: plan.value.plan_hash,
-      confirmer: confirmer.value.trim(),
+      confirmer: confirmer.value.trim() || 'web',
     })
     toast.ok('计划已确认并提交')
     await load()

@@ -184,9 +184,9 @@ def _gspec_datadir(env: Mapping[str, str]) -> Path:
 
 def _gmlst_env_sh_cache_dir(home: Path) -> Path | None:
     pattern = re.compile(
-        r'''^\s*export\s+GMLST_CACHE_DIR=(?:"([^"]+)"|'([^']+)'|(\S+))'''
+        r'''^\s*export\s+GMLST_CACHE_DIR=(?:"([^"]+)"|'([^']+)'|(\S+))''',
+        re.MULTILINE,
     )
-    value: Path | None = None
     for candidate in (
         home / ".config" / "gmlst" / "env.sh",
         home / ".gmlst" / "env.sh",
@@ -195,10 +195,13 @@ def _gmlst_env_sh_cache_dir(home: Path) -> Path | None:
             text = candidate.read_text(encoding="utf-8")
         except OSError:
             continue
+        value: Path | None = None
         for match in pattern.finditer(text):
             token = next(group for group in match.groups() if group)
             value = Path(token).expanduser()
-    return value
+        if value is not None:
+            return value
+    return None
 
 
 def _gmlst_cache_roots(env: Mapping[str, str]) -> list[Path]:

@@ -21,6 +21,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from bacmap.store._sqlite import connect_sqlite
+
 ABSENT = "absent"
 
 
@@ -40,12 +42,13 @@ def _open_ro(root: Path) -> sqlite3.Connection | None:
     db = _db_path(root)
     if not db.is_file():
         return None
-    try:
-        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
-    except sqlite3.Error:
-        return None
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_sqlite(
+        db,
+        timeout=10.0,
+        wal=False,
+        foreign_keys=False,
+        read_only=True,
+    )
 
 
 def _has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -220,12 +223,27 @@ def _specimen_version(
     )
 
 
-def _isolate_version(conn: sqlite3.Connection, target_id: str) -> str:
+def _resolve_isolate_specimen(
+    root: Path, isolate_id: str, isolate_row: dict[str, Any] | None
+) -> str:
+    from bacmap.store.catalog import IdentityConflictError, isolate_tsv_specimen
+
+    db_specimen = str(isolate_row.get("specimen_id") or "") if isolate_row else ""
+    tsv_specimen = isolate_tsv_specimen(root, isolate_id)
+    if tsv_specimen and db_specimen and tsv_specimen != db_specimen:
+        raise IdentityConflictError(
+            f"conflicting specimen link for isolate {isolate_id!r}: "
+            f"samples.tsv={tsv_specimen!r}, isolates={db_specimen!r}"
+        )
+    return tsv_specimen or db_specimen
+
+
+def _isolate_version(conn: sqlite3.Connection, root: Path, target_id: str) -> str:
     isolate_row = _fetch_dict(conn, "isolates", "isolate_id", target_id)
     if isolate_row is None:
         return ABSENT
     metadata_row = _fetch_dict(conn, "strain_metadata", "strain_id", target_id)
-    specimen_id = str(isolate_row.get("specimen_id") or "")
+    specimen_id = _resolve_isolate_specimen(root, target_id, isolate_row)
     specimen_row = (
         _fetch_dict(conn, "specimens", "specimen_id", specimen_id)
         if specimen_id
@@ -235,12 +253,13 @@ def _isolate_version(conn: sqlite3.Connection, target_id: str) -> str:
         {
             "isolate": isolate_row,
             "metadata": metadata_row,
+            "specimen_id": specimen_id,
             "specimen": specimen_row,
         }
     )
 
 
-def _lab_version(conn: sqlite3.Connection, target_id: str) -> str:
+def _lab_version(conn: sqlite3.Connection, root: Path, target_id: str) -> str:
     lab_row = _fetch_dict(conn, "lab_results", "id", target_id)
     if lab_row is None:
         return ABSENT
@@ -256,14 +275,13 @@ def _lab_version(conn: sqlite3.Connection, target_id: str) -> str:
         }
     else:
         isolate_row = _fetch_dict(conn, "isolates", "isolate_id", subject_id)
-        specimen_id = (
-            str(isolate_row.get("specimen_id") or "") if isolate_row else ""
-        )
+        specimen_id = _resolve_isolate_specimen(root, subject_id, isolate_row)
         subject_state = {
             "isolate": isolate_row,
             "metadata": _fetch_dict(
                 conn, "strain_metadata", "strain_id", subject_id
             ),
+            "specimen_id": specimen_id,
             "specimen": (
                 _fetch_dict(conn, "specimens", "specimen_id", specimen_id)
                 if specimen_id
@@ -284,9 +302,9 @@ def target_version(home: Path | str, target_type: str, target_id: str) -> str:
         if target_type == "specimen":
             return _specimen_version(conn, root, target_id)
         if target_type == "isolate":
-            return _isolate_version(conn, target_id)
+            return _isolate_version(conn, root, target_id)
         if target_type == "lab":
-            return _lab_version(conn, target_id)
+            return _lab_version(conn, root, target_id)
         return ABSENT
     finally:
         conn.close()

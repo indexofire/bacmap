@@ -354,7 +354,7 @@ rule cgmlst_distance_matrix:
         matrix=str(WORKDIR) + "/cgmlst/{group}/distance_matrix.json"
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.matrix:q}) && "
+        'mkdir -p "$(dirname {output.matrix:q})" && '
         "gmlst visual matrix --input {input.profiles:q} "
         "--output {output.matrix:q} --format json"
 
@@ -378,7 +378,7 @@ rule cgmlst_mst:
         python=sys.executable
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "mkdir -p $(dirname {output.tree:q}) && "
+        'mkdir -p "$(dirname {output.tree:q})" && '
         "gmlst visual mst --input {input.profiles:q} "
         "--aggregate-profiles "
         "--output {output.payload:q} --format json && "

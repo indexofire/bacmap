@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -43,6 +43,10 @@ const libraryDraft = ref<Record<string, unknown>>({})
 const savingLibrary = ref(false)
 const notice = ref('')
 const pendingTaskId = ref('')
+let unmounted = false
+onBeforeUnmount(() => {
+  unmounted = true
+})
 const confirmState = ref<{ title: string; message: string; confirmLabel: string; run: () => Promise<void> } | null>(null)
 const confirmBusy = ref(false)
 function askConfirm(title: string, message: string, confirmLabel: string, run: () => Promise<void>) {
@@ -100,7 +104,19 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    data.value = await api.getIsolate(id)
+    if (pendingTaskId.value) {
+      try {
+        const t = await api.getTask(pendingTaskId.value)
+        if (['succeeded', 'failed', 'cancelled'].includes(t.state)) {
+          pendingTaskId.value = ''
+        }
+      } catch {
+        pendingTaskId.value = ''
+      }
+    }
+    const detail = await api.getIsolate(id)
+    if (unmounted) return
+    data.value = detail
     const crumbs: Crumb[] = [{ label: '菌株', to: '/isolates' }]
     if (species.value) {
       crumbs.push({
@@ -111,14 +127,15 @@ async function load() {
     crumbs.push({ label: id })
     breadcrumbs.set(crumbs)
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载菌株详情失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '加载菌株详情失败'
   } finally {
-    loading.value = false
+    if (!unmounted) loading.value = false
   }
 }
 
 async function afterTask(result: WetlabWriteResult): Promise<boolean> {
   const waited = await waitForTask(result.task_id)
+  if (unmounted) return false
   if (waited.outcome === 'succeeded') {
     pendingTaskId.value = ''
     await load()

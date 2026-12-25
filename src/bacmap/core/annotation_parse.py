@@ -18,6 +18,7 @@ pseudogene 计数改由 ``features[].type``（及 ``pseudogene`` 标记）统计
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from typing import Any
 
@@ -70,7 +71,7 @@ def _coding_density_pct(stats: dict[str, Any]) -> float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     value = float(raw)
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         return None
     return round(value * 100 if value <= 1.0 else value, 2)
 
@@ -85,7 +86,7 @@ def _feature_identity(feat: dict[str, Any]) -> float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     value = float(raw)
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         return None
     return value
 

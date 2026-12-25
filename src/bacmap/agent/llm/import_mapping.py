@@ -360,6 +360,71 @@ def _serialize_mapping_payload(
     return json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
 
 
+_SAMPLE_NOTE_REDACTED = (
+    "未附带任何原始值，源列名已替换为无语义占位符（column_1…），只保留"
+    "聚合统计（D1）；source_column 必须原样使用输入中的占位列名。"
+)
+_SAMPLE_NOTE_SCHEMA = "未附带任何原始值，只有列名与聚合统计（D1）；不要臆测具体值。"
+_SAMPLE_NOTE_VALUES = (
+    "已附带最多 3 行截断样例值（本地/局域网端点，D4）；这些值仅用于判断列含义。"
+)
+_PROMPT_HEADER_TEMPLATE = """你是湿实验表格字段映射顾问。请检查下列已解析的导入批次，指出哪些列
+应映射到目标字段、哪些应保留为自定义扩展列（extra）、哪些建议忽略。
+
+硬性规则：
+- 你只给建议，绝不执行写入、绝不声称已写入、绝不猜测 GOM 对象或数据库 ID。
+- 只使用给定信息；不确定时 action=keep_extra、confidence=low，并在 reason 说明。
+- 已知字段名必须来自 target_fields；自定义列不要强行改名。
+- 重点提示：患者姓名/电话等 D4 字段是否放错层级、日期/数值/单位格式风险、
+  同一列在不同层级重复、明显无关或全空的列。
+- 中文输出；每列一条建议；warnings 只列真正需要人工复核的问题。
+- {sample_note}
+
+"""
+_TRUSTED_D1_PREFIXES: frozenset[str] = frozenset(
+    {
+        _PROMPT_HEADER_TEMPLATE.format(sample_note=_SAMPLE_NOTE_REDACTED),
+        _PROMPT_HEADER_TEMPLATE.format(sample_note=_SAMPLE_NOTE_SCHEMA),
+    }
+)
+_ALLOWED_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {"scope", "target_fields", "truncated", "layers", "omitted_columns"}
+)
+
+
+def is_trusted_schema_mapping_envelope(prefix: str, parsed: Any) -> bool:
+    """Return True only when prefix and non-layer JSON keys match static D1 templates."""
+    if prefix not in _TRUSTED_D1_PREFIXES:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("scope") != "schema-and-aggregates":
+        return False
+    if not set(parsed.keys()).issubset(_ALLOWED_ENVELOPE_KEYS):
+        return False
+    if not isinstance(parsed.get("truncated", False), bool):
+        return False
+    target_fields = parsed.get("target_fields")
+    if target_fields is not None:
+        if not isinstance(target_fields, dict):
+            return False
+        for layer, fields in target_fields.items():
+            allowed = _LAYER_FIELDS.get(str(layer))
+            if allowed is None or not isinstance(fields, list):
+                return False
+            allowed_set = set(allowed)
+            if not all(isinstance(f, str) and f in allowed_set for f in fields):
+                return False
+    omitted = parsed.get("omitted_columns")
+    if omitted is not None:
+        if not isinstance(omitted, dict):
+            return False
+        for layer, count in omitted.items():
+            if layer not in _LAYER_FIELDS or isinstance(count, bool) or not isinstance(count, int):
+                return False
+    return isinstance(parsed.get("layers", {}), dict)
+
+
 def build_mapping_prompt(
     record: BatchRecord,
     *,
@@ -392,32 +457,14 @@ def build_mapping_prompt(
         },
     }
     if include_values:
-        sample_note = (
-            "已附带最多 3 行截断样例值（本地/局域网端点，D4）；这些值仅用于判断列含义。"
-        )
+        sample_note = _SAMPLE_NOTE_VALUES
     elif redact_columns:
-        sample_note = (
-            "未附带任何原始值，源列名已替换为无语义占位符（column_1…），只保留"
-            "聚合统计（D1）；source_column 必须原样使用输入中的占位列名。"
-        )
+        sample_note = _SAMPLE_NOTE_REDACTED
     else:
-        sample_note = "未附带任何原始值，只有列名与聚合统计（D1）；不要臆测具体值。"
+        sample_note = _SAMPLE_NOTE_SCHEMA
     payload_text = _serialize_mapping_payload(payload)
-    return f"""你是湿实验表格字段映射顾问。请检查下列已解析的导入批次，指出哪些列
-应映射到目标字段、哪些应保留为自定义扩展列（extra）、哪些建议忽略。
-
-硬性规则：
-- 你只给建议，绝不执行写入、绝不声称已写入、绝不猜测 GOM 对象或数据库 ID。
-- 只使用给定信息；不确定时 action=keep_extra、confidence=low，并在 reason 说明。
-- 已知字段名必须来自 target_fields；自定义列不要强行改名。
-- 重点提示：患者姓名/电话等 D4 字段是否放错层级、日期/数值/单位格式风险、
-  同一列在不同层级重复、明显无关或全空的列。
-- 中文输出；每列一条建议；warnings 只列真正需要人工复核的问题。
-- {sample_note}
-
-批次（JSON）：
-{payload_text}
-"""
+    header = _PROMPT_HEADER_TEMPLATE.format(sample_note=sample_note)
+    return f"{header}批次（JSON）：\n{payload_text}\n"
 
 
 def advise_import_mapping(

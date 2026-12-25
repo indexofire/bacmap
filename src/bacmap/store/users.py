@@ -25,6 +25,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
 SESSION_TTL_S = 12 * 3600
@@ -203,12 +204,14 @@ class UserService:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)
-        self._conn = sqlite3.connect(
-            str(self.db_path), timeout=30, isolation_level=None
+        self._conn = connect_sqlite(
+            self.db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._auth_snapshots: dict[str, _AuthSnapshot] = {}
 
     def close(self) -> None:
@@ -228,7 +231,8 @@ class UserService:
         try:
             yield self._conn
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         self._conn.execute("COMMIT")
 
@@ -316,6 +320,7 @@ class UserService:
             )
             if cur.rowcount == 0:
                 raise KeyError(user_id)
+            self._auth_snapshots.pop(user_id, None)
         return self._require(user_id)
 
     def set_disabled(self, user_id: str, disabled: bool) -> User:
@@ -338,6 +343,7 @@ class UserService:
             if disabled:
                 self._revoke_user_sessions_in_tx(user_id)
                 self._revoke_user_tokens_in_tx(user_id)
+            self._auth_snapshots.pop(user_id, None)
         return self._require(user_id)
 
     def set_password(self, user_id: str, password: str) -> None:
@@ -357,6 +363,7 @@ class UserService:
                 raise KeyError(user_id)
             self._revoke_user_sessions_in_tx(user_id)
             self._revoke_user_tokens_in_tx(user_id)
+            self._auth_snapshots.pop(user_id, None)
 
     def authenticate(self, username: str, password: str) -> User | None:
         try:
@@ -462,6 +469,11 @@ class UserService:
             )
         return token
 
+    @staticmethod
+    def _parse_utc(raw: str) -> datetime:
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
     def resolve_session(self, token: str) -> tuple[User, str] | None:
         """返回 (user, session_hash)；过期/禁用/不存在返回 None。"""
         if not token:
@@ -473,7 +485,7 @@ class UserService:
         if row is None:
             return None
         try:
-            expires = datetime.fromisoformat(str(row["expires_at"]))
+            expires = self._parse_utc(str(row["expires_at"]))
         except ValueError:
             expires = datetime.now(UTC) - timedelta(seconds=1)
         if expires <= datetime.now(UTC):
@@ -491,7 +503,7 @@ class UserService:
             return None
         # 每 60 秒更新一次 last_seen，避免每个请求都写库。
         try:
-            last = datetime.fromisoformat(str(row["last_seen_at"]))
+            last = self._parse_utc(str(row["last_seen_at"]))
             if (datetime.now(UTC) - last).total_seconds() > 60:
                 self._conn.execute(
                     "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
@@ -532,6 +544,13 @@ class UserService:
     def create_api_token(
         self, user_id: str, name: str = "", *, expires_days: int = 0
     ) -> str:
+        if (
+            isinstance(expires_days, bool)
+            or not isinstance(expires_days, int)
+            or expires_days < 0
+            or expires_days > 3650
+        ):
+            raise ValueError("expires_days must be between 0 and 3650")
         token = "bm_" + secrets.token_urlsafe(32)
         with self._immediate():
             self._check_issuance_in_tx(user_id)
@@ -578,7 +597,7 @@ class UserService:
         expires = str(row["expires_at"] or "")
         if expires:
             try:
-                if datetime.fromisoformat(expires) <= datetime.now(UTC):
+                if self._parse_utc(expires) <= datetime.now(UTC):
                     return None
             except ValueError:
                 return None

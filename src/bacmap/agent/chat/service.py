@@ -218,14 +218,27 @@ class ChatOrchestrator:
                     return item.id
         return configured or "builtin"
 
-    def default_backend_id(self) -> str:
-        return self._default_backend_id()
+    def default_backend_id(self, actor: ChatActor | None = None) -> str:
+        base = self._default_backend_id()
+        if actor is None:
+            return base
+        permitted = self.available_backends(actor)
+        permitted_ids = [b.id for b in permitted]
+        if base in permitted_ids:
+            return base
+        if "builtin" in permitted_ids:
+            return "builtin"
+        return permitted_ids[0] if permitted_ids else ""
 
     def effective_backend_id(
-        self, requested: str | None, session_backend_id: str = ""
+        self,
+        requested: str | None,
+        session_backend_id: str = "",
+        *,
+        actor: ChatActor | None = None,
     ) -> str:
         chosen = (requested or "").strip() or (session_backend_id or "").strip()
-        return chosen or self._default_backend_id()
+        return chosen or self.default_backend_id(actor)
 
     def supports_attachments(self, backend_id: str) -> bool:
         return backend_id == "builtin"
@@ -298,14 +311,15 @@ class ChatOrchestrator:
         reason = self._config.degraded_reason or (
             "" if self._config.enabled else "chat is disabled (web.chat.mode = off)"
         )
+        backends = self.available_backends(actor)
         return {
             "enabled": self._config.enabled,
             "available": bool(
                 self._config.enabled and not self._config.degraded_reason
             ),
             "mode": self._config.mode,
-            "default_backend": self._default_backend_id(),
-            "backends": [b.model_dump(mode="json") for b in self.available_backends(actor)],
+            "default_backend": self.default_backend_id(actor),
+            "backends": [b.model_dump(mode="json") for b in backends],
             "can_confirm_plans": actor.can_confirm_plans,
             "reason": reason,
         }
@@ -350,7 +364,7 @@ class ChatOrchestrator:
     def validate_backend(self, backend_id: str | None, actor: ChatActor) -> None:
         """运行前置校验：后端对该操作者可用，否则 KeyError/RuntimeError。"""
         self._resolve_backend(
-            backend_id or self._default_backend_id(),
+            backend_id or self.default_backend_id(actor),
             actor,
         )
 
@@ -394,7 +408,7 @@ class ChatOrchestrator:
                     if session is None:
                         raise KeyError(session_id)
                     resolved_id = self.effective_backend_id(
-                        backend_id, session.backend_id
+                        backend_id, session.backend_id, actor=actor
                     )
                     resolved_backend = self._resolve_backend(resolved_id, actor)
                     if attachments and not self.supports_attachments(resolved_id):

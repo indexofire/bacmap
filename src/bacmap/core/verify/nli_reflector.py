@@ -123,26 +123,53 @@ def _build_species_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
 _SPECIES_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = _build_species_patterns()
 
 _ST_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bST[-\s]*(?:型\s*)?(?:为|:|：)?\s*(\d+)"),
-    re.compile(r"序列型\s*(?:为|是|:|：)?\s*(\d+)"),
+    re.compile(r"\bST[-\s]*(?:型\s*)?(?:为|是|:|：|=)?\s*(\d+)"),
+    re.compile(r"序列型\s*(?:为|是|:|：|=)?\s*(\d+)"),
+)
+
+_SEROTYPE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "is",
+        "was",
+        "are",
+        "were",
+        "be",
+        "not",
+        "no",
+        "none",
+        "unknown",
+        "unidentified",
+        "undetermined",
+        "prediction",
+        "predicted",
+        "analysis",
+        "result",
+        "results",
+        "call",
+        "profile",
+        "antigen",
+        "formula",
+        "group",
+        "type",
+        "status",
+    }
 )
 
 _SEROTYPE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # 值捕获支持「词(. 词)*」多词形态（"S. Typhimurium" 整体捕获），归一见
-    # _normalize_serotype；抗原式（"1,4,[5],12:i:1,2"，数字开头）按设计不
-    # 捕获——formula↔name 映射需查表，未映射文本不构成可比较 claim（防假矛盾）
+    # 值捕获支持「词(. 词)*」及冒号抗原组合（"S. Typhimurium" / "O157:H7" / "O3:K6"），
+    # 归一见 _normalize_serotype；数字开头的沙门抗原式（"1,4,[5],12:i:1,2"）仍不捕获。
     re.compile(
-        r"血清型\s*(?:为|是|:|：)?\s*"
-        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)"
+        r"血清型\s*(?:为|是|:|：|=)?\s*"
+        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?::[A-Za-z0-9\[\]'\-]+)*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)"
     ),
     re.compile(
-        r"\bserovar\s+"
-        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)",
+        r"\bserovar\s*(?:(?::|：|=)\s*|\b(?:is|was)\s+)?"
+        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?::[A-Za-z0-9\[\]'\-]+)*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bserotype\s+"
-        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)",
+        r"\bserotype\s*(?:(?::|：|=)\s*|\b(?:is|was)\s+)?"
+        r"([A-Za-z][A-Za-z0-9\[\]'\-]*(?::[A-Za-z0-9\[\]'\-]+)*(?:\.\s*[A-Za-z][A-Za-z0-9\[\]'\-]*)*)",
         re.IGNORECASE,
     ),
 )
@@ -182,9 +209,10 @@ def _is_negated(text: str, start: int) -> bool:
     return False
 
 
-# 常见 AMR 基因家族（fullmatch，casefold 比较）。
+# 常见 AMR 基因家族（fullmatch，casefold 比较；同时覆盖 CARD 无 bla 前缀的 β-内酰胺酶命名）。
 _AMR_FAMILY_RE = re.compile(
     r"(?:bla[A-Z]{2}[A-Za-z0-9]*(?:-[A-Za-z0-9]+)+"
+    r"|(?:CTX-M|NDM|KPC|VIM|IMP|OXA)-\d+[A-Za-z0-9-]*"
     r"|mcr-\d+"
     r"|tet\([A-Z]\)"
     r"|tet[A-Z]\d*"
@@ -230,10 +258,12 @@ def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
 
     sero = steps.get("serotype", {})
     serotype = (
-        str(sero.get("value") or sero.get("sistr") or "")
+        str(sero.get("value") or sero.get("sistr") or "").strip()
         if isinstance(sero, dict)
         else ""
     )
+    if serotype.casefold() in {"", "-", "n/a", "na", "none", "-:-"}:
+        serotype = ""
 
     amr = steps.get("amr", {})
     pl = steps.get("plasmid", {})
@@ -276,9 +306,12 @@ def decompose_claims(text: str) -> list[AtomicClaim]:
 
     for pattern in _SEROTYPE_PATTERNS:
         for m in pattern.finditer(text):
+            candidate = m.group(1)
+            if _normalize_serotype(candidate) in _SEROTYPE_STOPWORDS:
+                continue
             _add(
                 ClaimType.SEROTYPE,
-                m.group(1),
+                candidate,
                 m.group(0),
                 _is_negated(text, m.start()),
             )
@@ -374,11 +407,12 @@ def reflect(
             occurrences = list(re.finditer(pattern, text, re.IGNORECASE))
             if not occurrences:
                 continue
-            negated = all(_is_negated(text, m.start()) for m in occurrences)
-            key = (claim_type, gene.casefold(), negated)
-            if key not in seen:
-                seen.add(key)
-                backfilled.append(AtomicClaim(claim_type, gene, gene, negated))
+            for m in occurrences:
+                negated = _is_negated(text, m.start())
+                key = (claim_type, gene.casefold(), negated)
+                if key not in seen:
+                    seen.add(key)
+                    backfilled.append(AtomicClaim(claim_type, gene, gene, negated))
     backfilled_verdicts = tuple(
         ClaimVerdict(c, _compare(c, facts), _evidence(c, facts)) for c in backfilled
     )
@@ -522,7 +556,7 @@ def latest_review_flag(db_path: Path, sample_id: str) -> dict[str, Any] | None:
         return None
     try:
         with closing(
-            sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
+            sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
         ) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 30000")

@@ -19,9 +19,11 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from _common import validate_all_sample_names
 
@@ -95,24 +97,42 @@ def run_snakemake(
         env=env,
         start_new_session=True,
     )
-    try:
-        rc = proc.wait(timeout=timeout)
-        return rc == 0
-    except subprocess.TimeoutExpired:
+
+    def _kill_group() -> None:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(proc.pid, signal.SIGTERM)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                break
+                return
             time.sleep(0.05)
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=2.0)
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            _kill_group()
+            raise SystemExit(143)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        rc = proc.wait(timeout=timeout)
+        return rc == 0
+    except subprocess.TimeoutExpired:
+        _kill_group()
         print(f"\n❌ Snakemake 超时 ({timeout}s)。已终止整个进程组。")
         print(f"   检查: snakemake --unlock (在 {WORKFLOW_DIR} 下)")
         return False
+    except BaseException:
+        _kill_group()
+        raise
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def check_status(sample: str | None = None) -> dict:
@@ -151,13 +171,10 @@ def interpret_summary(sample: str) -> None:
 
     amr = summary.get("steps", {}).get("amr", {})
     if isinstance(amr, dict):
-        amrfp = amr.get("amrfinderplus") or amr.get("gspec_ncbi", [])
-        if amrfp:
-            genes = [
-                r.get("Gene symbol") or r.get("GENE") or "?"
-                for r in amrfp
-                if isinstance(r, dict)
-            ]
+        from bacmap.core.utils import summary_amr_genes
+
+        genes = summary_amr_genes(amr)
+        if genes:
             print(f"  💊 AMR genes ({len(genes)}): {', '.join(genes[:10])}")
         else:
             print("  💊 AMR genes: none found (susceptible)")
@@ -179,16 +196,55 @@ def _resolve_species(value: str) -> str | None:
     return resolve_species(value)
 
 
-def _read_species(samples_tsv: Path) -> list[str]:
+def _read_sample_rows(samples_tsv: Path) -> list[dict[str, str]]:
     import csv
 
-    with samples_tsv.open() as f:
-        return [row.get("species", "") for row in csv.DictReader(f, delimiter="\t")]
+    with samples_tsv.open(encoding="utf-8") as f:
+        return [dict(row) for row in csv.DictReader(f, delimiter="\t")]
 
 
-def _cohort_members(samples_tsv: Path, species_list: list[str]) -> int:
-    codes = [_resolve_species(sp) for sp in _read_species(samples_tsv)]
-    return sum(1 for c in codes if c in species_list)
+def _cohort_members(
+    samples_tsv: Path,
+    species_list: list[str],
+    *,
+    kind: str = "cgmlst",
+) -> int:
+    rows = _read_sample_rows(samples_tsv)
+    if kind == "snp":
+        from bacmap.core.pathogen_registry import load_registry
+
+        registry = load_registry()
+        count = 0
+        for row in rows:
+            has_read_cols = "R1" in row or "R2" in row
+            if has_read_cols and (
+                not (row.get("R1") or "").strip()
+                or not (row.get("R2") or "").strip()
+            ):
+                continue
+            code = _resolve_species(row.get("species", ""))
+            if not code or code not in species_list:
+                continue
+            spec = registry.pathogens.get(code)
+            if spec is not None and not spec.wants("snp"):
+                continue
+            count += 1
+        return count
+
+    from bacmap.core.tool_selection import load_selection
+
+    sel_path = WORKFLOW_DIR / "config" / "tool_selection.yaml"
+    selection = load_selection(sel_path) if sel_path.is_file() else load_selection(None)
+    count = 0
+    for row in rows:
+        code = _resolve_species(row.get("species", ""))
+        if not code or code not in species_list:
+            continue
+        eff = selection.effective_gmlst(code, sample=(row.get("sample") or "").strip() or None)
+        if "cgmlst" not in eff.modes:
+            continue
+        count += 1
+    return count
 
 
 def _cohort_targets(samples_tsv: Path, kind: str) -> list[str]:
@@ -208,7 +264,7 @@ def _cohort_targets(samples_tsv: Path, kind: str) -> list[str]:
 
     targets: list[str] = []
     for group, info in groups.items():
-        if _cohort_members(samples_tsv, info["species"]) < 2:
+        if _cohort_members(samples_tsv, info["species"], kind=kind) < 2:
             continue
         targets.append(str(RESULTS_DIR / kind / group / summary_name))
         if group in recombination:
@@ -306,11 +362,20 @@ def main() -> int:
 
     if args.snp:
         targets = _cohort_targets(WORKFLOW_DIR / "config" / "samples.tsv", "snp")
+        if not targets:
+            print("❌ No cohort group has >= 2 samples for --snp.")
+            return 1
     elif args.cgmlst:
         samples = validate_all_sample_names()
         targets = [str(RESULTS_DIR / s / "typing" / "cgmlst.json") for s in samples]
+        if not targets:
+            print("❌ No samples found for --cgmlst.")
+            return 1
     elif args.cgmlst_cohort:
         targets = _cohort_targets(WORKFLOW_DIR / "config" / "samples.tsv", "cgmlst")
+        if not targets:
+            print("❌ No cohort group has >= 2 samples for --cgmlst-cohort.")
+            return 1
     elif args.sample:
         validate_sample(args.sample)
         target = str(RESULTS_DIR / args.sample / "report" / f"{args.sample}_summary.json")
@@ -322,6 +387,25 @@ def main() -> int:
 
     validate_all_sample_names()
     config_overrides: dict[str, str] = {}
+    staged_samples_file: Path | None = None
+    if args.sample:
+        src_tsv = WORKFLOW_DIR / "config" / "samples.tsv"
+        raw_lines = src_tsv.read_text(encoding="utf-8").splitlines()
+        if raw_lines:
+            header_line = raw_lines[0]
+            matched_rows = [
+                ln for ln in raw_lines[1:] if ln.split("\t", 1)[0] == args.sample
+            ]
+            if matched_rows:
+                fd, tmp_tsv = tempfile.mkstemp(
+                    prefix=f".bacmap_sample_{args.sample}_", suffix=".tsv"
+                )
+                staged_samples_file = Path(tmp_tsv)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(header_line + "\n")
+                    for row_line in matched_rows:
+                        fh.write(row_line + "\n")
+                config_overrides["samples_file"] = str(staged_samples_file)
     if args.species_mode:
         config_overrides["species_mode"] = args.species_mode
     if args.species_mode_max:
@@ -335,12 +419,16 @@ def main() -> int:
         env_overrides["BACMAP_TAXONOMY_VALIDATION"] = (
             "1" if args.taxonomy_validation else "0"
         )
-    success = run_snakemake(
-        targets,
-        args.cores,
-        config_overrides=config_overrides or None,
-        env_overrides=env_overrides or None,
-    )
+    try:
+        success = run_snakemake(
+            targets,
+            args.cores,
+            config_overrides=config_overrides or None,
+            env_overrides=env_overrides or None,
+        )
+    finally:
+        if staged_samples_file is not None:
+            staged_samples_file.unlink(missing_ok=True)
 
     if success:
         if args.snp:

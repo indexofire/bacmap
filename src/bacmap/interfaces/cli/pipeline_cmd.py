@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ from bacmap.core.pipeline.definitions import (
     pipeline_to_yaml,
 )
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store.pipelines import (
     delete_pipeline,
@@ -30,12 +29,9 @@ def run_list(args: argparse.Namespace) -> None:
     items = list_pipelines(home)
     default_name = get_default_pipeline_name(home)
     if args.json:
-        safe_print(
-            json.dumps(
-                {"default": default_name, "items": items, "total": len(items)},
-                ensure_ascii=False,
-                indent=2,
-            )
+        safe_print_json(
+            {"default": default_name, "items": items, "total": len(items)},
+            indent=2,
         )
         return
     for row in items:
@@ -52,7 +48,7 @@ def run_modules(args: argparse.Namespace) -> None:
     catalog = module_catalog_for(Path(args.home))
     items = [m.model_dump() for m in catalog.values()]
     if args.json:
-        safe_print(json.dumps({"items": items, "total": len(items)}, ensure_ascii=False, indent=2))
+        safe_print_json({"items": items, "total": len(items)}, indent=2)
         return
     for mod in catalog.values():
         src = "builtin" if mod.builtin else "custom "
@@ -79,7 +75,7 @@ def run_show(args: argparse.Namespace) -> None:
         "is_default": defn.name == get_default_pipeline_name(home),
     }
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     safe_print(f"name      : {defn.name} ({defn.title or '-'})")
     safe_print(f"builtin   : {defn.builtin}  default={payload['is_default']}")
@@ -102,7 +98,7 @@ def run_validate(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
     out = {"name": defn.name, **val.model_dump()}
     if args.json:
-        safe_print(json.dumps(out, ensure_ascii=False, indent=2))
+        safe_print_json(out, indent=2)
     else:
         safe_print(f"pipeline={defn.name} valid={val.valid} modules={len(val.enabled_modules)}")
         for err in val.errors:
@@ -132,7 +128,7 @@ def run_apply(args: argparse.Namespace) -> None:
         "validation": val.model_dump(),
     }
     if args.json:
-        safe_print(json.dumps(res, ensure_ascii=False, indent=2))
+        safe_print_json(res, indent=2)
         return
     safe_print(
         T(
@@ -151,7 +147,7 @@ def run_set_default(args: argparse.Namespace) -> None:
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps({"default": active}, ensure_ascii=False, indent=2))
+        safe_print_json({"default": active}, indent=2)
         return
     safe_print(
         T(
@@ -172,7 +168,7 @@ def run_delete(args: argparse.Namespace) -> None:
             T(f"pipeline not found: {args.name}", f"流程模板不存在：{args.name}")
         )
     if args.json:
-        safe_print(json.dumps({"deleted": args.name}, ensure_ascii=False, indent=2))
+        safe_print_json({"deleted": args.name}, indent=2)
         return
     safe_print(T(f"deleted pipeline {args.name!r}", f"已删除流程模板 {args.name!r}"))
 

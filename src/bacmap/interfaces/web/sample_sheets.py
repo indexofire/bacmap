@@ -405,6 +405,8 @@ def build_template_xlsx() -> bytes:
 
 
 def _data_sheet(wb: Any) -> Any:
+    if not wb.worksheets:
+        raise ValueError("登记表不包含工作表")
     instructions = {_norm_header(name) for name in ("填写说明", "说明", "instructions")}
     for item in wb.worksheets:
         if _norm_header(item.title) not in instructions:
@@ -413,7 +415,10 @@ def _data_sheet(wb: Any) -> Any:
 
 
 def _find_header(rows_iter: Any) -> tuple[list[Any], int]:
+    max_scan = MAX_ROWS * 10
     for line_no, raw in enumerate(rows_iter, start=1):
+        if line_no > max_scan:
+            raise ValueError("登记表空行过多，未能找到表头")
         values = list(raw)
         if any(_cell_text(v) for v in values):
             return values, line_no
@@ -454,7 +459,11 @@ def parse_sample_sheet_bytes(
         out: list[dict[str, str]] = []
         errors: list[str] = []
         seen: set[str] = set()
-        for line_no, raw in enumerate(rows_iter, start=header_line + 1):
+        max_scan = MAX_ROWS * 10
+        for scanned, raw in enumerate(rows_iter, start=1):
+            if scanned > max_scan:
+                raise ValueError(f"登记表总行数超过上限（{max_scan} 行）")
+            line_no = header_line + scanned
             values = list(raw)
             if not any(_cell_text(v) for v in values):
                 continue
@@ -471,6 +480,10 @@ def parse_sample_sheet_bytes(
                 out.append(parsed)
             except ValueError as exc:
                 errors.append(f"第 {line_no} 行（{sid or '空 sample'}）：{exc}")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"无法解析 XLSX 工作表：{type(exc).__name__}") from exc
     finally:
         wb.close()
     if errors:
@@ -588,13 +601,16 @@ def _create_sample_sheet_task(
         from bacmap.store.pipelines import resolve_pipeline
 
         try:
-            _pdef, pval = resolve_pipeline(home, str(params["pipeline"]))
+            _pdef, pval = resolve_pipeline(
+                home, str(params["pipeline"]), allow_file_path=False
+            )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(400, f"未知或无效分析流程模板: {exc}") from exc
         if not pval.valid:
             raise HTTPException(
                 400, f"分析流程模板校验失败: {'; '.join(pval.errors)}"
             )
+        params["pipeline"] = _pdef.name
     owner = principal.username if principal is not None else ""
     if principal is not None and principal.role is Role.USER:
         denied = denied_owned_targets(home, rows, principal.username)

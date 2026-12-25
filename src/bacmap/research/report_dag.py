@@ -519,9 +519,17 @@ def _verified_svg_payload(
             f" {loaded_figure.get('format')!r}, expected 'svg'"
         )
     svg = loaded_figure.get("data")
-    if not isinstance(svg, str) or not svg.lstrip().startswith("<svg"):
+    if not isinstance(svg, str) or not svg.strip():
         raise ValueError(
             f"Figure artifact {figure_artifact_id} does not contain SVG data"
+        )
+    from bacmap.research.figure_checks import validate_svg_bytes
+
+    problems = validate_svg_bytes(svg.encode("utf-8"))
+    if problems:
+        raise ValueError(
+            f"Figure artifact {figure_artifact_id} failed SVG safety validation: "
+            + "; ".join(problems)
         )
     return dict(loaded_figure)
 

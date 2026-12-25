@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import gzip
 import os
+import shlex
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -28,15 +30,15 @@ def _sniff_read_type(reads: list[str]) -> str:
     if not reads:
         return "short"
     path = reads[0]
-    opener = gzip.open if path.endswith(".gz") else open
+    opener = gzip.open if path.lower().endswith(".gz") else open
     try:
-        with opener(path, "rt") as fh:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
             for i, line in enumerate(fh):
                 if i > 400:  # first ~100 FASTQ records
                     break
                 if i % 4 == 1 and len(line.strip()) >= _LONG_READ_MIN_LEN:
                     return "long"
-    except OSError:
+    except (OSError, EOFError, zlib.error, UnicodeError):
         pass
     return "short"
 
@@ -91,6 +93,36 @@ def _run_align_and_sort(
     subprocess.run([samtools, "index", out_bam], check=True, capture_output=True, timeout=120)
 
 
+_DISALLOWED_MAPPER_FLAGS = frozenset(
+    {
+        "-o",
+        "--output",
+        "--output-file",
+        "-d",
+        "-H",
+        "-R",
+        "-T",
+        "-S",
+        "-f",
+        "--split-prefix",
+        "--junc-bed",
+    }
+)
+
+
+def _safe_extra_args(raw: str) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    tokens = shlex.split(raw)
+    for tok in tokens:
+        head = tok.split("=", 1)[0]
+        if head in _DISALLOWED_MAPPER_FLAGS or (
+            len(tok) > 2 and tok[:2] in {"-o", "-d", "-H", "-R", "-T", "-S", "-f"}
+        ):
+            raise ValueError(f"disallowed extra_args flag: {tok!r}")
+    return tokens
+
+
 class BwaReadMapper:
     def map(
         self,
@@ -101,6 +133,7 @@ class BwaReadMapper:
     ) -> dict[str, Any]:
         threads = kwargs.get("threads", os.cpu_count() or 4)
         extra = kwargs.get("extra_args", "")
+        extra_tokens = _safe_extra_args(str(extra)) if extra else []
 
         _ensure_bwa_index(reference)
 
@@ -109,8 +142,8 @@ class BwaReadMapper:
             raise RuntimeError("bwa not found")
 
         cmd = [bwa, "mem", "-t", str(threads)]
-        if extra:
-            cmd += extra.split()
+        if extra_tokens:
+            cmd += extra_tokens
         cmd += [reference, *reads]
 
         _run_align_and_sort(cmd, out_bam, threads, "bwa mem")
@@ -136,14 +169,15 @@ class Minimap2ReadMapper:
         threads = kwargs.get("threads", os.cpu_count() or 4)
         preset = kwargs.get("preset", "map-ont")
         extra = kwargs.get("extra_args", "")
+        extra_tokens = _safe_extra_args(str(extra)) if extra else []
 
         mm2 = which("minimap2")
         if not mm2:
             raise RuntimeError("minimap2 not found")
 
         cmd = [mm2, "-ax", preset, "--secondary=no", "-Y", "-t", str(threads)]
-        if extra:
-            cmd += extra.split()
+        if extra_tokens:
+            cmd += extra_tokens
         cmd += [reference, *reads]
 
         _run_align_and_sort(cmd, out_bam, threads, "minimap2")
@@ -190,7 +224,9 @@ class ReadMapper:
     @staticmethod
     def _select(reads: list[str], read_type: str | None = None) -> str:
         for r in reads:
-            if r.endswith((".fasta", ".fa", ".fna")):
+            if r.lower().endswith(
+                (".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz")
+            ):
                 return "minimap2"
         if read_type is None:
             read_type = _sniff_read_type(reads)

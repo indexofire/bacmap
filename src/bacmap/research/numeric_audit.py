@@ -19,12 +19,16 @@ import math
 import re
 from collections.abc import Iterable
 
-# Markdown 标题前缀：仅屏蔽明确的章节编号（H2–H6 的数字章节号，或带“第…章/
-# 节”的明确中文编号），不吞掉 `# 5 samples` 这种标题正文数字。
+# Markdown 标题前缀：仅屏蔽明确的章节编号（带“第…章/节”的中文编号、多级
+# 小数章节号 1.1、带标点的 1-2 位章节号 1. / 1)，或 1-9 后跟非量词标题），
+# 绝不吞掉 `# 5 samples` / `## 999 samples` / `## 100 株` 这类数据数字。
 _HEADING_PREFIX = re.compile(
     r"(?m)^[ \t]{0,3}(?:"
-    r"#{1,6}[ \t]+第[ \t]*\d+(?:\.\d+)*[章节][ \t]*"
-    r"|#{2,6}[ \t]+\d+(?:\.\d+)*[.)、:：]?[ \t]+"
+    r"#{1,6}[ \t]+第[ \t]*\d{1,2}(?:\.\d{1,2})*[章节][ \t]*"
+    r"|#{2,6}[ \t]+\d{1,2}\.\d{1,2}(?:\.\d{1,2})*[.)、:：]?[ \t]+"
+    r"|#{2,6}[ \t]+[1-9][0-9]?[.)、:：][ \t]+"
+    r"|#{2,6}[ \t]+[1-9][ \t]+(?!(?:samples|isolates|strains|patients|cases"
+    r"|reads|contigs|genes|loci|株|例|个|份|人|%)(?![A-Za-z0-9_]))"
     r")"
 )
 # 完整 ISO 时间戳（T 或空格 + HH:MM[:SS[.fff]][Z|±HH:MM]）与纯日期。
@@ -38,19 +42,29 @@ _ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 _HEX = re.compile(
     r"(?<![0-9A-Za-z])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
-# 带括号数字的基因/分子标识符（例如 aac(6')-Ib-cr 中的 6 不是数据数字）。
+# 带括号数字的基因/分子标识符（如 aac(6')-Ib-cr、tet(A)），绝不吞掉 OR(999)/OR(999)-fold。
 _IDENTIFIER_WITH_PARENS = re.compile(
     r"(?<![A-Za-z0-9_.])[A-Za-z][A-Za-z0-9_'.-]*"
-    r"\([0-9A-Za-z'\-]+\)[A-Za-z0-9_'.-]*(?![A-Za-z0-9_.])"
+    r"(?:\([0-9A-Za-z'\-]*[A-Za-z'\-][0-9A-Za-z'\-]*\)[A-Za-z0-9_'.-]*"
+    r"|\([0-9]+\)(?!-fold\b)[A-Za-z_'-][A-Za-z0-9_'.-]*)"
+    r"(?![A-Za-z0-9_.])"
 )
-# 支持带符号、科学计数法、前导小数点；使用 ASCII 边界而非 Unicode \w，
-# 避免紧邻中文文字的伪造数字（如“检出999株”）被误判为标识符一部分而漏审；
-# 同时排除 blaCTX-M-15 这类带连字符的 ASCII 分子名称尾数。
+# 常见耐药/毒力等位基因名（如 blaCTX-M-15、OXA-48、NDM-1、KPC-2、mcr-1、vanA-1），
+# 显式屏蔽，避免用宽泛 `(?<![A-Za-z]-)` 误放过 `OR-999` / `p-0.00001`。
+_GENE_ALLELE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:bla[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+    r"|(?:CTX-M|OXA|NDM|KPC|VIM|IMP|TEM|SHV|GES|PER|VEB|CMY|DHA|FOX|ACC|ACT|MIR|ADC|PDC"
+    r"|mcr|tet|erm|qnr|aac|aad|aph|ant|cat|cml|floR|sul|dfrA|fosA|arr|mph|lnu|van|mec)"
+    r"-\d+(?:\.\d+)?)"
+    r"(?![A-Za-z0-9_])"
+)
+# 支持千分位逗号、带符号、科学计数法、前导小数点及紧邻常见单位后缀（512mg/L、99x、999CFU、500mL）；
+# 使用 ASCII 边界而非 Unicode \w，避免紧邻中文文字的伪造数字（如“检出999株”）漏审。
 _NUM = re.compile(
     r"(?<![A-Za-z0-9_.])"
-    r"(?<![A-Za-z]-)"
-    r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
-    r"(?![A-Za-z0-9_]|\.\d)"
+    r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"(?=(?:[A-Za-zμµ%]+(?:/[A-Za-z0-9]+)?)(?![A-Za-z0-9_])|(?![A-Za-z0-9_]|\.\d))"
 )
 
 # 模板结构常量：章节号、表格/图号、95% CI、α、Haldane 校正、2×2
@@ -63,13 +77,14 @@ def mask_non_data(text: str) -> str:
     masked = _ISO_TIMESTAMP.sub(" ", text)
     masked = _ISO_DATE.sub(" ", masked)
     masked = _IDENTIFIER_WITH_PARENS.sub(" ", masked)
+    masked = _GENE_ALLELE.sub(" ", masked)
     masked = _HEX.sub(" ", masked)
     return _HEADING_PREFIX.sub(" ", masked)
 
 
 def numeric_tokens(text: str) -> list[str]:
     """抽取数据数字 token（已屏蔽时间戳/日期/哈希/标识符/章节号）。"""
-    return [m.group(0) for m in _NUM.finditer(mask_non_data(text))]
+    return [m.group(0).replace(",", "") for m in _NUM.finditer(mask_non_data(text))]
 
 
 def _collect_floats(values: Iterable[object], out: set[float]) -> None:
@@ -89,14 +104,18 @@ def _collect_floats(values: Iterable[object], out: set[float]) -> None:
                 continue
             candidate = stripped[1:] if stripped[:1] in {"<", ">"} else stripped
             try:
-                out.add(float(candidate))
+                parsed_num = float(candidate)
+                if math.isfinite(parsed_num):
+                    out.add(parsed_num)
                 continue
             except ValueError:
                 pass
             # 嵌套诊断/说明字符串中的数字若是槽位值的一部分，也可回溯。
             for token in numeric_tokens(value):
                 try:
-                    out.add(float(token))
+                    parsed_tok = float(token)
+                    if math.isfinite(parsed_tok):
+                        out.add(parsed_tok)
                 except ValueError:  # pragma: no cover - regex guarantees parseable
                     continue
             continue

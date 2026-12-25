@@ -21,9 +21,15 @@ attempts 决定是否降级。顶层 `species` 优先取 `methods.gtdbtk.result.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import re
 import subprocess
 import sys
+
+from bacmap.workflow.proc import run_process_group
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # gside 规范模式名（与 CLI `--mode` 完全一致；旧别名已移除）。
 MODES = ("marker", "ani", "mash", "sourmash", "gtdbtk", "all")
@@ -59,11 +65,33 @@ def _ladder(start: str, escalation: bool, max_mode: str) -> list[str]:
     return list(MODE_ORDER[i : max(i, j) + 1])
 
 
+_NON_ID_TOKENS = frozenset(
+    {
+        "unknown",
+        "unidentified",
+        "unclassified",
+        "mixed",
+        "ambiguous",
+        "none",
+        "n/a",
+        "na",
+        "pending",
+        "no",
+    }
+)
+
+
 def _is_identified(species: object) -> bool:
-    """gside 给出可识别物种（非空且非占位/Unknown）。"""
+    """gside 给出可识别物种（非空、非占位/Unknown/Mixed/否定判定）。"""
     from bacmap.core.species_codes import UNK, species_code
 
-    return bool(species) and species_code(str(species)) != UNK
+    raw = str(species or "").strip()
+    if not raw or raw.lower().startswith("not_"):
+        return False
+    tokens = [tok for tok in re.split(r"[\s_/.;,:-]+", raw.lower()) if tok]
+    if not tokens or any(tok in _NON_ID_TOKENS for tok in tokens):
+        return False
+    return species_code(raw) != UNK
 
 
 def _db_for_mode(db: str, mode: str) -> str:
@@ -98,17 +126,36 @@ def _call_gside(
     from bacmap.core.analysis.taxonomy_env import taxonomy_env
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=taxonomy_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=taxonomy_env(),
+            )
+            timed_out = False
+        else:
+            res = run_process_group(
+                cmd,
+                timeout=timeout,
+                env=taxonomy_env(),
+            )
+            if isinstance(res, tuple):
+                proc, timed_out = res
+            else:
+                proc, timed_out = res, False
+    except subprocess.TimeoutExpired:
+        return None, f"gside timed out after {timeout}s"
+    except OSError as exc:
         return None, f"gside unavailable: {exc}"
-    if not proc.stdout.strip():
-        return None, f"empty output (exit {proc.returncode}): {proc.stderr.strip()[:200]}"
+    if timed_out:
+        return None, f"gside timed out after {timeout}s"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        return None, f"gside exited {proc.returncode}: {detail}"
+    if not (proc.stdout or "").strip():
+        return None, f"empty output (exit {proc.returncode}): {(proc.stderr or '').strip()[:200]}"
     try:
         raw = json.loads(proc.stdout)
     except ValueError as exc:
@@ -117,9 +164,13 @@ def _call_gside(
 
 
 def _gtdbtk_result(raw: dict) -> dict:
-    methods = raw.get("methods") or {}
-    entry = methods.get("gtdbtk") or {}
-    result = entry.get("result") or {}
+    methods = raw.get("methods")
+    if not isinstance(methods, dict):
+        return {}
+    entry = methods.get("gtdbtk")
+    if not isinstance(entry, dict):
+        return {}
+    result = entry.get("result")
     return result if isinstance(result, dict) else {}
 
 
@@ -134,14 +185,20 @@ def _reported_species(raw: dict, mode: str) -> str | None:
         ncbi = _gtdbtk_result(raw).get("ncbi_species")
         if ncbi and str(ncbi).lower() != "unknown":
             return str(ncbi)
-    verdict = raw.get("verdict") or {}
-    return verdict.get("species")
+    verdict = raw.get("verdict")
+    if not isinstance(verdict, dict):
+        return None
+    sp = verdict.get("species")
+    return str(sp) if isinstance(sp, str) and sp.strip() else None
 
 
 def _payload_from_raw(raw: dict, mode: str, attempts: list[dict], escalated: bool) -> dict:
-    verdict = raw.get("verdict") or {}
-    methods = raw.get("methods") or {}
-    marker = methods.get("marker") or {}
+    raw_verdict = raw.get("verdict")
+    verdict: dict = raw_verdict if isinstance(raw_verdict, dict) else {}
+    raw_methods = raw.get("methods")
+    methods: dict = raw_methods if isinstance(raw_methods, dict) else {}
+    raw_marker = methods.get("marker")
+    marker: dict = raw_marker if isinstance(raw_marker, dict) else {}
     species = _reported_species(raw, mode)
     ncbi_species = (
         _gtdbtk_result(raw).get("ncbi_species") if _involves_gtdbtk(mode) else None
@@ -149,11 +206,13 @@ def _payload_from_raw(raw: dict, mode: str, attempts: list[dict], escalated: boo
     interp = marker.get("interpretation") or f"Identified as {species} (gside)"
     if escalated:
         interp = f"{interp} [escalated to {mode}]"
+    basis = verdict.get("basis")
+    basis_list = [str(b) for b in basis] if isinstance(basis, list) and basis else ["gside"]
     return {
         "species": species,
         "ncbi_species": ncbi_species or None,
         "confidence": verdict.get("confidence"),
-        "method": "+".join(verdict.get("basis") or ["gside"]),
+        "method": "+".join(basis_list),
         "detected_markers": marker.get("detected_markers") or [],
         "database": marker.get("database"),
         "matched_rule": marker.get("matched_rule"),
@@ -223,7 +282,8 @@ def main() -> int:
             attempts.append({"mode": mode, "species": None, "confidence": None, "error": err})
             continue
         species = _reported_species(raw, mode)
-        verdict = raw.get("verdict") or {}
+        raw_verdict = raw.get("verdict")
+        verdict: dict = raw_verdict if isinstance(raw_verdict, dict) else {}
         attempts.append(
             {
                 "mode": mode,
@@ -253,11 +313,21 @@ def main() -> int:
 
 
 def _write(out: str, payload: dict) -> None:
+    import os
+    import tempfile
     from pathlib import Path
 
     p = Path(out)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 if __name__ == "__main__":

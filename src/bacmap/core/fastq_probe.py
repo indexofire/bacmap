@@ -15,6 +15,7 @@ Illumina 短读（<400 bp、集中）。只读每对文件的前 N 条 read（�
 from __future__ import annotations
 
 import gzip
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,13 +40,13 @@ class FastqProbe:
 
 
 def _read_lengths(path: Path, limit: int) -> list[int]:
-    opener = gzip.open if path.suffix == ".gz" else open
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
     lengths: list[int] = []
     with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
         for i, line in enumerate(handle):
             if i % 4 != 1:  # FASTQ：每 4 行的第 2 行是序列
                 continue
-            lengths.append(len(line.rstrip("\n")))
+            lengths.append(len(line.rstrip("\r\n")))
             if len(lengths) >= limit:
                 break
     return lengths
@@ -101,8 +102,11 @@ def detect_directory(
         raise FileNotFoundError(f"directory not found: {root}")
     files = sorted(
         p for p in root.iterdir()
-        if (p.is_file() and p.suffix.lstrip(".").lower() in {"fastq", "fq"})
-        or (p.name.lower().endswith((".fastq.gz", ".fq.gz")))
+        if p.is_file()
+        and (
+            p.suffix.lstrip(".").lower() in {"fastq", "fq"}
+            or p.name.lower().endswith((".fastq.gz", ".fq.gz"))
+        )
     )
     if not files:
         raise ValueError(f"no FASTQ files in {root}")
@@ -110,7 +114,7 @@ def detect_directory(
     for path in files:
         try:
             probes.append(probe_file(path, sample_reads=sample_reads))
-        except (OSError, ValueError):
+        except (OSError, ValueError, EOFError, zlib.error):
             continue  # 单文件损坏不阻断目录探测
     if not probes:
         raise ValueError(f"no readable FASTQ files in {root}")

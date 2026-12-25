@@ -9,7 +9,7 @@ import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { SampleRow, SpeciesSummary } from '../types'
 import { displaySpecies } from '../lib/format'
-import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { firstQuery, intQuery, queryRecordFromRoute, sameStringRecord } from '../lib/query'
 import { safeGetStorage, safeSetStorage } from '../lib/storage'
 import { useLatestRequest } from '../composables/useLatestRequest'
 import { useTableSort } from '../composables/useTableSort'
@@ -233,13 +233,21 @@ function stateFromRoute(): SamplesQueryState {
   }
 }
 
+const ROUTE_KEYS = [
+  'q',
+  'species',
+  'serotype',
+  'mlst_st',
+  'amr_gene',
+  'offset',
+  'limit',
+  'sort',
+  'order',
+] as const
+
 function writeRoute() {
   const next = buildQueryFromState()
-  const current: Record<string, string> = {}
-  for (const key of Object.keys(next)) {
-    const value = firstQuery(route.query[key], '')
-    if (value !== '') current[key] = value
-  }
+  const current = queryRecordFromRoute(route.query, ROUTE_KEYS)
   if (sameStringRecord(next, current)) return
   void router.replace({ query: next })
 }
@@ -297,7 +305,15 @@ function stateMatchesRoute(): boolean {
   )
 }
 
+function clearSearchTimer() {
+  if (timer) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+}
+
 function applyRoute() {
+  clearSearchTimer()
   const current = stateFromRoute()
   applyingRoute = true
   query.value = current.query
@@ -350,12 +366,14 @@ async function loadSpecies() {
 }
 
 function changePage(value: number) {
+  clearSearchTimer()
   offset.value = value
   writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
+  clearSearchTimer()
   limit.value = normalizeLimit(value)
   offset.value = 0
   writeRoute()
@@ -363,6 +381,7 @@ function changeLimit(value: number) {
 }
 
 function changeSort(key: SortKey) {
+  clearSearchTimer()
   applySort(key)
   offset.value = 0
   writeRoute()

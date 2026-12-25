@@ -88,7 +88,7 @@ _URL_FUNCS = frozenset(
 )
 
 
-def _walk_value(tokens: list[Any], theme_id: str) -> None:
+def _walk_value(tokens: list[Any], theme_id: str) -> None:  # noqa: C901
     for token in tokens:
         kind = token.type
         if kind == "error":
@@ -112,7 +112,12 @@ def _walk_value(tokens: list[Any], theme_id: str) -> None:
                 raise ValidationFailed(f"theme CSS uses forbidden function: {lower!r}")
             args = getattr(token, "arguments", None) or []
             if lower == "url":
-                _check_url(_tokens_text(args), theme_id)
+                non_ws = [a for a in args if a.type != "whitespace"]
+                if len(non_ws) != 1 or non_ws[0].type != "string":
+                    raise ValidationFailed(
+                        "theme CSS url() must contain a single quoted data:/fragment URL"
+                    )
+                _check_url(str(non_ws[0].value or ""), theme_id)
             elif lower in _URL_FUNCS:
                 for arg in args:
                     if arg.type == "string":
@@ -173,6 +178,8 @@ def _check_rules(rules: list[Any], theme_id: str) -> None:
                             raise ValidationFailed("theme @keyframes contains an invalid rule")
                         _check_declarations(child.content, theme_id)
                 continue
+            if rule.prelude:
+                _walk_value(rule.prelude, theme_id)
             if rule.content is not None:
                 _check_rules(
                     tinycss2.parse_rule_list(

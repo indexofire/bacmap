@@ -31,7 +31,12 @@ CODE_REVIEW_LEVELS = ("always", "plan", "off")
 
 # Dockerfile 参数白名单（镜像引用 / Python 与 apt 包规格）。
 _IMAGE_BASE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
-_PACKAGE_SPEC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:=@~\[\],/-]*$")
+_PACKAGE_SPEC = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._+-]*"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:(?:==|~=|!=|<=|>=|<|>|=)[A-Za-z0-9._+:~*-]+"
+    r"(?:,(?:==|~=|!=|<=|>=|<|>)[A-Za-z0-9._+:~*-]+)*)?$"
+)
 _URL_FORBIDDEN = set("\"'`\\;|&$<>(){}#")
 
 
@@ -83,13 +88,15 @@ def validate_image_base(value: str) -> str:
 
 
 def validate_package_spec(value: str) -> str:
-    """Validate one apt/pip package specification (no shell metacharacters)."""
+    """Validate one apt/pip package specification (no URLs, VCS refs, or shell metacharacters)."""
     if not isinstance(value, str):
         raise ValueError("apt/pip entries must be strings")
     if not value or _has_control_or_space(value):
         raise ValueError(
             "apt/pip entries must not be empty or contain whitespace/control characters"
         )
+    if "://" in value or "@" in value or "/" in value or "\\" in value:
+        raise ValueError(f"apt/pip entry must be a package name/version, not a URL/path: {value!r}")
     if not _PACKAGE_SPEC.fullmatch(value):
         raise ValueError(f"apt/pip entry contains unsafe characters: {value!r}")
     return value

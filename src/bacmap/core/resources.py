@@ -92,8 +92,14 @@ def _walk_cgroup_dirs(root: Path, rel_path: str) -> list[Path]:
 def _read_cgroup_chain(
     dirs: list[Path], limit_name: str, current_name: str
 ) -> tuple[int | None, int | None]:
+    """Return ``(min_limit_mb, effective_current_mb)`` across cgroup ancestors.
+
+    Tracks the tightest ``limit_mb`` AND the tightest remaining headroom
+    ``limit_mb - current_mb`` independently so a near-OOM parent slice cannot
+    be masked by an idle child cgroup with a slightly lower limit.
+    """
     best_limit: int | None = None
-    best_current: int | None = None
+    best_headroom: int | None = None
     for base in dirs:
         try:
             limit_raw = (base / limit_name).read_text().strip()
@@ -107,10 +113,15 @@ def _read_cgroup_chain(
             continue
         limit_mb = limit // (1024 * 1024)
         current_mb = int(current_raw) // (1024 * 1024)
+        headroom_mb = max(0, limit_mb - current_mb)
         if best_limit is None or limit_mb < best_limit:
             best_limit = limit_mb
-            best_current = current_mb
-    return best_limit, best_current
+        if best_headroom is None or headroom_mb < best_headroom:
+            best_headroom = headroom_mb
+    if best_limit is None:
+        return None, None
+    eff_headroom = min(best_limit, best_headroom if best_headroom is not None else best_limit)
+    return best_limit, max(0, best_limit - eff_headroom)
 
 
 def _cgroup_limit_mb(
@@ -204,7 +215,7 @@ def detect_resources(path: Path | str | None = None) -> HostResources:
     # genuine 0 MB reading on an OOMing host must stay 0.
     available_mb = max(0, total_mb // 2) if avail_opt is None else max(0, avail_opt)
     limit_mb, current_mb = _cgroup_limit_mb()
-    if limit_mb:
+    if limit_mb is not None:
         total_mb = min(total_mb, limit_mb) if total_mb else limit_mb
         available_mb = min(available_mb, max(0, limit_mb - (current_mb or 0)))
     if total_mb <= 0:

@@ -145,14 +145,19 @@ def make_approval_signature(
     return _signature_text(task_id, object_hash, approver, stamp, note)
 
 
+def _clean_sig_field(value: str) -> str:
+    return sanitize_terminal_text(value, multiline=False).replace(";", ",").strip()
+
+
 def _signature_text(
     task_id: str, object_hash: str, approver: str, stamp: str, note: str
 ) -> str:
     text = (
-        f"bacmap-approval/v1;task_id={task_id};object_sha256={object_hash};"
-        f"approver={approver};at={stamp}"
+        f"bacmap-approval/v1;task_id={_clean_sig_field(task_id)};"
+        f"object_sha256={_clean_sig_field(object_hash)};"
+        f"approver={_clean_sig_field(approver)};at={_clean_sig_field(stamp)}"
     )
-    clean_note = sanitize_terminal_text(note, multiline=False).replace(";", ",").strip()
+    clean_note = _clean_sig_field(note)
     if clean_note:
         text += f";note={clean_note}"
     return text

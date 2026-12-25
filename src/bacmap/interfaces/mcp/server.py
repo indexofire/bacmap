@@ -24,10 +24,17 @@ from bacmap.tools.spec import DataClass, Effect, ToolContext
 logger = logging.getLogger(__name__)
 
 
-def _default_profile() -> ProfileSpec:
-    from bacmap.config import debug_allow_cloud_d4
+def _default_profile(home: Path | None = None) -> ProfileSpec:
+    from bacmap.config import config_path, debug_allow_cloud_d4
+    from bacmap.interfaces.mcp.profiles import _ai_max_ceiling, _cloud_ceiling
 
-    ceiling = DataClass.D4 if debug_allow_cloud_d4() else DataClass.D1
+    cfg_file = config_path(home)
+    if cfg_file.is_file():
+        ceiling = min(_cloud_ceiling(cfg_file), _ai_max_ceiling(cfg_file))
+    elif debug_allow_cloud_d4(home):
+        ceiling = DataClass.D4
+    else:
+        ceiling = DataClass.D1
     return ProfileSpec(
         profile=McpProfile.CLOUD, max_data_class=ceiling, actor="mcp-stdio:cloud:unknown"
     )
@@ -64,8 +71,15 @@ def build_server(
     v1.10.24：profile 延迟取默认（原默认参数在 def 时绑定模块级常量，
     测试 monkeypatch DEFAULT_PROFILE 不生效——D4/D1 裁剪随环境漂移）。
     """
+    effective_home = (
+        Path(home) if home is not None else (Path(engine.home) if engine is not None else None)
+    )
     if profile is None:
-        profile = DEFAULT_PROFILE if DEFAULT_PROFILE is not _BOOT_PROFILE else _default_profile()
+        profile = (
+            DEFAULT_PROFILE
+            if DEFAULT_PROFILE is not _BOOT_PROFILE
+            else _default_profile(effective_home)
+        )
     server = MCPServer(
         name="bacmap",
         instructions=external_operating_rules(profile.profile.value, profile.max_data_class.name),
@@ -90,11 +104,8 @@ def build_server(
         _register_research_tools(server, engine, profile)
 
     _register_capabilities(server, profile, read_only=engine is None)
-    _register_gaxis_upstream(server, profile, read_only=engine is None)
+    _register_gaxis_upstream(server, profile, read_only=engine is None, home=effective_home)
     _register_role_prompts(server)
-    effective_home = (
-        Path(home) if home is not None else (Path(engine.home) if engine is not None else None)
-    )
     _register_trace_tools(server, effective_home, profile)
     _register_skill_resources(server, effective_home)
 
@@ -102,7 +113,11 @@ def build_server(
 
 
 def _register_gaxis_upstream(
-    server: MCPServer, profile: ProfileSpec, *, read_only: bool = False
+    server: MCPServer,
+    profile: ProfileSpec,
+    *,
+    read_only: bool = False,
+    home: Path | None = None,
 ) -> None:
     """可选：把本地 gaxis 服务的工具挂成 ``bacmap_chart_*``（ADR-03 薄适配器）。
 
@@ -115,7 +130,7 @@ def _register_gaxis_upstream(
     except ImportError as exc:  # gaxis 未安装：不影响 bacmap 自身
         logger.info("gaxis upstream skipped (%s)", exc)
         return
-    upstream = build_upstream(profile)
+    upstream = build_upstream(profile, home=home)
     if upstream is None:
         return
     try:
@@ -188,7 +203,7 @@ def _register_typed_tool(server: MCPServer, spec: Any, model: type, profile: Pro
     server.tool(name=spec.name, description=spec.description)(_fn)
 
 
-def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
+def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
     from bacmap.tasks.spec import TaskId, TaskType
 
     actor = profile.actor
@@ -274,15 +289,34 @@ def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
                 },
                 ensure_ascii=False,
             )
-        original_message = str(st.message or "")
-        data = st.model_dump(mode="json")
-        if not profile.allows(DataClass.D2):
-            # 任务消息可能含样本 ID、宿主路径等单株信息（D2）：低于 D2 的 Profile 不回传原文，
-            # 但给出脱敏的故障类别与处置建议，让智能体能协助排查（v1.8.5）。
+        return _serialize_task_status(st, profile)
+
+
+def _serialize_task_status(st: Any, profile: ProfileSpec) -> str:
+    from bacmap.agent.llm.gateway import classify_text_data_class
+
+    original_message = str(st.message or "")
+    data = st.model_dump(mode="json")
+    if not profile.allows(DataClass.D2):
+        # 任务消息可能含样本 ID、宿主路径等单株信息（D2）：低于 D2 的 Profile 不回传原文，
+        # 但给出脱敏的故障类别与处置建议，让智能体能协助排查（v1.8.5）。
+        data["message"] = ""
+        data["message_withheld"] = True
+        data["failure"] = _redacted_failure(original_message)
+    elif original_message and profile.max_data_class < DataClass.D4:
+        if classify_text_data_class(original_message) > profile.max_data_class:
             data["message"] = ""
             data["message_withheld"] = True
             data["failure"] = _redacted_failure(original_message)
-        return json.dumps(data, ensure_ascii=False)
+        else:
+            import re as _re
+
+            data["message"] = _re.sub(
+                r"(?:/(?:home|Users|tmp|var|opt|srv|data|mnt|root)/[^\s,;\"'()]+)",
+                "<host_path>",
+                original_message,
+            )
+    return json.dumps(data, ensure_ascii=False)
 
 
 def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
@@ -356,6 +390,9 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
                 host_paths.extend(p for p in task.input_paths if p)
             elif isinstance(task, ResearchParams):
                 host_paths.extend(p for p in (task.data_path, task.code_path) if p)
+                src = str(task.source or "").strip()
+                if src and not src.lower().startswith(("http://", "https://")):
+                    host_paths.append(src)
             for raw_path in host_paths:
                 try:
                     resolved = validate_input_path(raw_path)
@@ -431,7 +468,7 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
             return _err(exc)
 
     if actor.startswith("mcp-stdio"):
-        _register_local_confirm(server, service, actor)
+        _register_local_confirm(server, service, actor, _out)
 
     @server.tool(
         name="bacmap_get_plan",
@@ -553,7 +590,9 @@ def _plan_confirmation_prompt(rec: Any) -> str:
     return text + "\n\n确认并提交？"
 
 
-def _register_local_confirm(server: MCPServer, service: Any, actor: str) -> None:
+def _register_local_confirm(
+    server: MCPServer, service: Any, actor: str, format_plan: Any
+) -> None:
     """B：本地系统弹窗确认（仅 stdio；人的点击即确认事实，审计 actor=local-dialog）。"""
     from bacmap.application.errors import ApplicationError
     from bacmap.application.plans import PlanState
@@ -603,11 +642,12 @@ def _register_local_confirm(server: MCPServer, service: Any, actor: str) -> None
         prompt = _plan_confirmation_prompt(rec)
         if confirm_helpers.ask_local_confirmation(prompt) is True:
             try:
-                return json.dumps(
-                    service.confirm(
-                        plan_id, version, rec.plan_hash, confirm_helpers.DIALOG_ACTOR
-                    ).model_dump(mode="json"),
-                    ensure_ascii=False,
+                return str(
+                    format_plan(
+                        service.confirm(
+                            plan_id, version, rec.plan_hash, confirm_helpers.DIALOG_ACTOR
+                        )
+                    )
                 )
             except ApplicationError as exc:
                 return _err(exc)
@@ -802,11 +842,30 @@ def _register_database_tool(server: MCPServer, engine: Any, profile: ProfileSpec
     def database_status(samples: list[str], annotation: bool = True) -> str:
         from bacmap.core.pipeline.resources import preflight_resources
 
-        report = preflight_resources(Path(engine.home), list(samples), annotation=annotation)
+        home_path = Path(engine.home)
+        home_variants = tuple(
+            dict.fromkeys((str(home_path.resolve()), str(home_path)))
+        )
+
+        def _scrub_home(text: str) -> str:
+            out = str(text or "")
+            for prefix in home_variants:
+                if prefix:
+                    out = out.replace(prefix, "$BACMAP_HOME")
+            return out
+
+        report = preflight_resources(home_path, list(samples), annotation=annotation)
+        warning_text = _scrub_home(report.warning)
+        if not profile.allows(DataClass.D2) and warning_text:
+            warning_text = "preflight warning (sample details withheld under D1 profile)"
         payload = {
             "ok": report.ok,
             "missing": [
-                {"name": item.name, "kind": item.kind, "install": item.install}
+                {
+                    "name": item.name,
+                    "kind": item.kind,
+                    "install": _scrub_home(item.install),
+                }
                 for item in report.missing
             ],
             "checked": [item.name for item in report.checked],
@@ -815,13 +874,17 @@ def _register_database_tool(server: MCPServer, engine: Any, profile: ProfileSpec
                 {
                     "name": item.name,
                     "kind": item.kind,
-                    "install": item.install,
+                    "install": _scrub_home(item.install),
                     "cached": item.present,
-                    "detail": item.detail,
+                    "detail": (
+                        _scrub_home(item.detail)
+                        if profile.allows(DataClass.D2)
+                        else ""
+                    ),
                 }
                 for item in report.decisions
             ],
-            "warning": report.warning,
+            "warning": warning_text,
         }
         return json.dumps(payload, ensure_ascii=False)
 
@@ -850,7 +913,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             engine.cancel(TaskId(task_id))
         except ValueError as exc:
             return _err("conflict", str(exc))
-        return json.dumps(engine.status(TaskId(task_id)).model_dump(mode="json"))
+        return _serialize_task_status(engine.status(TaskId(task_id)), profile)
 
     @server.tool(
         name="bacmap_task_result",
@@ -956,7 +1019,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
         return json.dumps({"notifications": items, "cursor": cursor}, ensure_ascii=False)
 
 
-def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:
+def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
     """研究编排层 P1：DAG 节点状态与产物（调用方已完成 D2 门）。"""
     from pathlib import Path as _Path
 
@@ -991,7 +1054,11 @@ def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) ->
     )
     def research_plan(question: str, max_data_class: int = 2) -> str:
         from bacmap.agent.llm.endpoints import load_llm_config
-        from bacmap.agent.llm.gateway import LlmGateway, LlmUnavailableError
+        from bacmap.agent.llm.gateway import (
+            DataClassViolationError,
+            LlmGateway,
+            LlmUnavailableError,
+        )
         from bacmap.agent.planner import (
             PlannerConstraints,
             propose_dag,
@@ -1008,6 +1075,16 @@ def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) ->
                 gateway,
                 constraints=PlannerConstraints(max_data_class=ceiling),
                 runs=recent_run_summaries(home),
+            )
+        except DataClassViolationError as exc:
+            return json.dumps(
+                {"code": "data_policy", "error": str(exc)},
+                ensure_ascii=False,
+            )
+        except ValueError as exc:
+            return json.dumps(
+                {"code": "invalid_argument", "error": str(exc)},
+                ensure_ascii=False,
             )
         except LlmUnavailableError as exc:
             return json.dumps(
@@ -1030,13 +1107,44 @@ def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) ->
         ),
     )
     def research_dag_nodes(task_id: str) -> str:
+        from bacmap.agent.llm.chat import _scrub_host_paths
+        from bacmap.agent.llm.gateway import classify_text_data_class
         from bacmap.research.dagstore import DagStore
 
         denied = _check_owned_task(task_id)
         if denied is not None:
             return denied
         with DagStore(_Path(engine.home)) as store:
+            run = store.get_run(task_id)
+            if run is None:
+                if not profile.allows(DataClass.D4):
+                    return json.dumps([], ensure_ascii=False)
+            else:
+                run_dc = int(run.get("data_class", 4))
+                if not _mcp_allows_level(profile, run_dc):
+                    return json.dumps(
+                        {
+                            "code": "forbidden",
+                            "error": (
+                                f"DAG task {task_id} data class D{run_dc} exceeds "
+                                "MCP profile ceiling"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
             rows = store.node_rows(task_id)
+        if not profile.allows(DataClass.D4):
+            sanitized: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                err_txt = str(item.get("error") or "")
+                if err_txt:
+                    if classify_text_data_class(err_txt) > profile.max_data_class:
+                        item["error"] = "[redacted: exceeds MCP profile data class]"
+                    else:
+                        item["error"] = _scrub_host_paths(err_txt)
+                sanitized.append(item)
+            rows = sanitized
         return json.dumps(rows, ensure_ascii=False)
 
     @server.tool(
@@ -1053,8 +1161,34 @@ def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) ->
         if denied is not None:
             return denied
         with DagStore(_Path(engine.home)) as store:
+            run = store.get_run(task_id)
+            if run is None:
+                if not profile.allows(DataClass.D4):
+                    return json.dumps([], ensure_ascii=False)
+            else:
+                run_dc = int(run.get("data_class", 4))
+                if not _mcp_allows_level(profile, run_dc):
+                    return json.dumps(
+                        {
+                            "code": "forbidden",
+                            "error": (
+                                f"DAG task {task_id} data class D{run_dc} exceeds "
+                                "MCP profile ceiling"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
             rows = store.list_artifacts(task_id)
-        return json.dumps(rows, ensure_ascii=False)
+        visible: list[dict[str, Any]] = []
+        for row in rows:
+            art_dc = int(row.get("data_class", 4))
+            if not _mcp_allows_level(profile, art_dc):
+                continue
+            item = dict(row)
+            if not profile.allows(DataClass.D3):
+                item.pop("path", None)
+            visible.append(item)
+        return json.dumps(visible, ensure_ascii=False)
 
 
 def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -> None:  # noqa: C901
@@ -1258,16 +1392,29 @@ def _mcp_allows_level(profile: ProfileSpec, level: int) -> bool:
     return profile.allows(DataClass(max(0, min(4, int(level)))))
 
 
-def _evidence_item_class(store: Any, home: Path, obj_type: str, obj_id: str) -> int | None:
+def _evidence_item_class(
+    store: Any,
+    home: Path,
+    obj_type: str,
+    obj_id: str,
+    *,
+    sessions: Any | None = None,
+) -> int | None:
     """Resolve effective DataClass of a research object referenced in evidence edges."""
     from bacmap.research.claims import claim_max_data_class, session_effective_data_class
+    from bacmap.research.store import ResearchStore
 
     kind = str(obj_type or "").strip().lower()
     try:
         if kind == "study":
             return int(store.get_study(obj_id).data_class)
         if kind == "session":
-            return int(session_effective_data_class(home, store.get_session(obj_id)))
+            if sessions is not None:
+                sess = sessions.get_session(obj_id)
+            else:
+                with ResearchStore(home) as rstore:
+                    sess = rstore.get_session(obj_id)
+            return int(session_effective_data_class(home, sess))
         if kind == "claim":
             return int(claim_max_data_class(home, store.get_claim(obj_id)))
         if kind == "analysis":
@@ -1283,6 +1430,10 @@ def _evidence_item_class(store: Any, home: Path, obj_type: str, obj_id: str) -> 
             return int(store.get_study(store.get_plan(obj_id).study_id).data_class)
         if kind == "experiment":
             return int(store.get_study(store.get_experiment(obj_id).study_id).data_class)
+        if kind == "package":
+            return int(store.get_study(store.get_package(obj_id).study_id).data_class)
+        if kind in {"run", "report"}:
+            return 2
     except KeyError:
         return None
     return None
@@ -1333,10 +1484,10 @@ def _register_evidence_tools(
         ),
     )
     def research_evidence(identifier: str) -> str:
-        from bacmap.research.store import ResearchObjectStore
+        from bacmap.research.store import ResearchObjectStore, ResearchStore
 
         home = _Path(engine.home)
-        with ResearchObjectStore(home) as store:
+        with ResearchObjectStore(home) as store, ResearchStore(home) as rstore:
             for probe_kind in (
                 "study",
                 "session",
@@ -1346,8 +1497,11 @@ def _register_evidence_tools(
                 "cohort",
                 "plan",
                 "experiment",
+                "package",
             ):
-                cls = _evidence_item_class(store, home, probe_kind, identifier)
+                cls = _evidence_item_class(
+                    store, home, probe_kind, identifier, sessions=rstore
+                )
                 if cls is not None:
                     if not _mcp_allows_level(profile, cls):
                         return json.dumps(
@@ -1364,11 +1518,18 @@ def _register_evidence_tools(
             edges = store.list_edges_for_id(identifier)
             allowed_edges = []
             for edge in edges:
-                src_cls = _evidence_item_class(store, home, edge.src_type, edge.src_id)
-                dst_cls = _evidence_item_class(store, home, edge.dst_type, edge.dst_id)
-                if src_cls is not None and not _mcp_allows_level(profile, src_cls):
+                src_cls = _evidence_item_class(
+                    store, home, edge.src_type, edge.src_id, sessions=rstore
+                )
+                dst_cls = _evidence_item_class(
+                    store, home, edge.dst_type, edge.dst_id, sessions=rstore
+                )
+                # Fail closed: unknown/unmapped edge endpoint types are hidden unless D4.
+                eff_src = 4 if src_cls is None else src_cls
+                eff_dst = 4 if dst_cls is None else dst_cls
+                if not _mcp_allows_level(profile, eff_src):
                     continue
-                if dst_cls is not None and not _mcp_allows_level(profile, dst_cls):
+                if not _mcp_allows_level(profile, eff_dst):
                     continue
                 allowed_edges.append(edge)
         return json.dumps(
@@ -1538,7 +1699,21 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
 
 
 _RESEARCH_MAX_INPUT_BYTES = 100 * 1024 * 1024
-_RESEARCH_PROTECTED_DIRS = frozenset({"data", "config", "imports", "uploads", "research"})
+_RESEARCH_PROTECTED_DIRS = frozenset(
+    {
+        "data",
+        "config",
+        "imports",
+        "uploads",
+        "research",
+        "backups",
+        "workflows",
+        "auth",
+        "chat",
+        "logs",
+        "workspaces",
+    }
+)
 _RESEARCH_PROTECTED_FILES = frozenset(
     {
         "personal.json",
@@ -1548,12 +1723,15 @@ _RESEARCH_PROTECTED_FILES = frozenset(
         "gom.sqlite",
         "dbos.sqlite",
         "baseline.sqlite",
+        "config.local.yaml",
     }
 )
 
 
 def _safe_research_input_path(home: Path, raw: str, what: str) -> Path:
     """Confine local-trusted MCP research inputs inside bacmap home (matches web research)."""
+    import stat as _stat
+
     text = (raw or "").strip()
     if not text:
         raise ValueError(f"{what} path is required")
@@ -1582,14 +1760,18 @@ def _safe_research_input_path(home: Path, raw: str, what: str) -> Path:
     relative = target.relative_to(root) if target != root else Path(".")
     if relative.parts and relative.parts[0] in _RESEARCH_PROTECTED_DIRS:
         raise ValueError(f"{what} path is in a protected bacmap directory")
-    if target.name in _RESEARCH_PROTECTED_FILES or target.suffix.lower() in {
-        ".sqlite",
-        ".sqlite3",
-        ".db",
-    }:
+    if (
+        target.name in _RESEARCH_PROTECTED_FILES
+        or ".sqlite" in target.name.lower()
+        or target.suffix.lower() in {".sqlite", ".sqlite3", ".db"}
+    ):
         raise ValueError(f"{what} path is a protected bacmap file")
-    if target.is_file() and target.stat().st_size > _RESEARCH_MAX_INPUT_BYTES:
-        raise ValueError(f"{what} file is too large")
+    if target.exists():
+        st = target.lstat()
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{what} path must be a regular file")
+        if st.st_size > _RESEARCH_MAX_INPUT_BYTES:
+            raise ValueError(f"{what} file is too large")
     return target
 
 

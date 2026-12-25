@@ -19,9 +19,11 @@ from pathlib import Path
 # v1.10.19 修复：annotation 段嵌在 config 的 `tools:` 下（与 quast 同级），
 # 此前误在顶层查找——配置从未生效，全靠默认值运行。
 _ANN = config.get("tools", {}).get("annotation", {}) or {}
-_ANN_ENABLED = bool(_ANN.get("enabled", True)) and os.environ.get(
-    "BACMAP_ANNOTATION_ENABLED", "1"
-).strip().lower() not in {"0", "false", "no", "off"}
+_ANN_ENV_RAW = os.environ.get("BACMAP_ANNOTATION_ENABLED")
+if _ANN_ENV_RAW is not None and str(_ANN_ENV_RAW).strip() != "":
+    _ANN_ENABLED = str(_ANN_ENV_RAW).strip().lower() not in {"0", "false", "no", "off"}
+else:
+    _ANN_ENABLED = bool(_ANN.get("enabled", True))
 _BAKTA_CFG = _ANN.get("bakta", {}) or {}
 _EGGNOG_CFG = _ANN.get("eggnog", {}) or {}
 _QUAST_CFG = config.get("tools", {}).get("quast", {}) or {}

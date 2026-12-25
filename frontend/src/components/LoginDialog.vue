@@ -129,8 +129,9 @@ async function submit() {
                 id="login-token"
                 ref="firstField"
                 v-model="token"
+                type="password"
                 class="input input--mono"
-                autocomplete="off"
+                autocomplete="current-password"
                 :placeholder="isPersonal ? 'bk_…' : '粘贴访问令牌'"
                 required
               />

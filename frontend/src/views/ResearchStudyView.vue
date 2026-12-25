@@ -16,6 +16,7 @@ import type {
 import { fmtTime, jsonText, shortId } from '../lib/format'
 import { useToast } from '../composables/useToast'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { EVIDENCE_LEVEL_OPTIONS } from '../lib/research'
 import { RUN_PAGE_LIMIT, scanRuns } from '../lib/runs'
 
@@ -24,6 +25,7 @@ const router = useRouter()
 const toast = useToast()
 const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
+const studyGuard = useLatestRequest()
 const study = ref<ResearchStudy | null>(null)
 const cohorts = ref<ResearchCohort[]>([])
 const plans = ref<ResearchPlan[]>([])
@@ -173,9 +175,11 @@ watch(runQuery, () => {
 onBeforeUnmount(() => {
   if (runSearchTimer) clearTimeout(runSearchTimer)
   runRequestSeq += 1
+  studyGuard.invalidate()
 })
 
 async function load() {
+  const token = studyGuard.next()
   loading.value = true
   error.value = ''
   const results = await Promise.allSettled([
@@ -185,8 +189,9 @@ async function load() {
     api.listResearchClaims(id, STUDY_LIST_LIMIT),
     api.listResearchExperiments(id, STUDY_LIST_LIMIT),
     api.researchReadiness(id),
-    loadRunsInitial(),
+    runQuery.value.trim() ? searchRunsAll() : loadRunsInitial(),
   ])
+  if (!studyGuard.isCurrent(token)) return
   const errors: Record<string, string> = {}
   const [studyRes, cohortsRes, plansRes, claimsRes, expRes, readinessRes] = results
   if (studyRes.status === 'fulfilled') study.value = studyRes.value
@@ -222,6 +227,7 @@ function parseObject(text: string, label: string): Record<string, unknown> {
 }
 
 async function act(name: string, fn: () => Promise<void>) {
+  if (busy.value) return
   busy.value = name
   error.value = ''
   notice.value = ''
@@ -603,9 +609,7 @@ onMounted(() => {
                 <tbody>
                   <tr v-for="p in plans" :key="p.plan_id">
                     <td>
-                      <RouterLink class="link-cell" :to="`/plans/${encodeURIComponent(p.plan_id)}`">
-                        <LongId :value="p.plan_id" :head="10" :tail="5" :copy="false" />
-                      </RouterLink>
+                      <LongId :value="p.plan_id" :head="10" :tail="5" />
                     </td>
                     <td><code>{{ p.status }}</code></td>
                     <td><span class="muted">{{ planSpecSummary(p) }}</span></td>

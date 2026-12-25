@@ -432,6 +432,19 @@ def _screen_and_type(
                     "error": message or f"database {db} not installed"}
         return {"kind": "gene", "status": "failed", "stage": "screen",
                 "error": (message or sp.stderr or "")[-500:]}
+    try:
+        screen_doc = json.loads(screen_json.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        screen_doc = None
+    if isinstance(screen_doc, dict):
+        schema_tag = str(screen_doc.get("schema") or "").lower()
+        is_cluster_doc = (
+            "cluster" in schema_tag
+            or "composite" in schema_tag
+            or (("best" in screen_doc or "loci" in screen_doc) and "hits" not in screen_doc)
+        )
+        if is_cluster_doc:
+            return _cluster_result(screen_doc)
     screen = _derive_typing_tsv(screen_json)
     if screen is None:
         return {"kind": "gene", "status": "failed", "stage": "screen",
@@ -517,6 +530,20 @@ def _screen_and_type(
         screen.unlink(missing_ok=True)  # 派生表格用完即删（结果目录只留 JSON）
 
 
+def _write_json_atomic(out: Path, data: dict[str, Any]) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def run(
     contigs: Path,
     out: Path,
@@ -544,29 +571,22 @@ def run(
         payload["species"] = species_block
 
     if not dbs:
-        out.write_text(
-            json.dumps({**payload, "status": "empty", "databases": {}}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_json_atomic(out, {**payload, "status": "empty", "databases": {}})
         return 0
     if gspec is None:
-        out.write_text(
-            json.dumps(
-                {
-                    **payload,
-                    "status": "skipped",
-                    "reason": "gspec not found in PATH",
-                    "databases": {d: {"status": "skipped"} for d in dbs},
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        _write_json_atomic(
+            out,
+            {
+                **payload,
+                "status": "skipped",
+                "reason": "gspec not found in PATH",
+                "databases": {d: {"status": "skipped"} for d in dbs},
+            },
         )
         return 0
 
     workdir.mkdir(parents=True, exist_ok=True)
-    catalog = _catalog(datadir) if species_json is not None else {}
+    catalog = _catalog(datadir) if (species_json is not None or datadir) else {}
     results = {
         db: _screen_and_type(
             gspec,
@@ -597,11 +617,7 @@ def run(
         status = "unavailable"
     else:
         status = "empty"
-    out.write_text(
-        json.dumps({**payload, "status": status, "databases": results},
-                   ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_json_atomic(out, {**payload, "status": status, "databases": results})
     return 1 if status == "failed" else 0
 
 

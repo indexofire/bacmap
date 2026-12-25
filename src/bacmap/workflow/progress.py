@@ -106,9 +106,11 @@ def parse_assembly_stats(path: Path) -> dict[str, Any]:
 
 
 def parse_mlst(path: Path) -> dict[str, Any]:
-    """gmlst MLST：ST 与方案名。"""
+    """gmlst MLST：ST 与方案名（兼容 gmlst-typing-v1 包装与扁平对象）。"""
     data = _read_json(path)
-    if isinstance(data, list) and data:
+    if isinstance(data, dict) and isinstance(data.get("data"), list) and data["data"]:
+        data = data["data"][0]
+    elif isinstance(data, list) and data:
         data = data[0]
     if not isinstance(data, dict):
         return {}
@@ -123,6 +125,27 @@ def parse_mlst(path: Path) -> dict[str, Any]:
             out["scheme"] = str(data[key]).strip()
             break
     return out
+
+
+def _extract_entry_serotype(entry: dict[str, Any], out: dict[str, Any]) -> None:
+    for key in ("serotype", "serogroup"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip() and key not in out:
+            out[key] = value.strip()
+    schemes = entry.get("schemes")
+    if isinstance(schemes, dict):
+        for skey, svalue in schemes.items():
+            if not isinstance(svalue, str) or not svalue.strip():
+                continue
+            low_key = str(skey).lower()
+            if "serotype" in low_key and "serotype" not in out:
+                out["serotype"] = svalue.strip()
+            elif "serogroup" in low_key and "serogroup" not in out:
+                out["serogroup"] = svalue.strip()
+    if "serotype" not in out and isinstance(entry.get("phenotype"), str):
+        pheno = entry["phenotype"].strip()
+        if pheno:
+            out["serotype"] = pheno
 
 
 def parse_gspec_typing(path: Path) -> dict[str, Any]:
@@ -143,15 +166,10 @@ def parse_gspec_typing(path: Path) -> dict[str, Any]:
                 hits[str(name)] = count
         if hits:
             out["database_hits"] = hits
-        # 血清型常见嵌在物种专用库结果内
         if "serotype" not in out:
             for entry in databases.values():
                 if isinstance(entry, dict):
-                    for key in ("serotype", "serogroup"):
-                        value = entry.get(key)
-                        if isinstance(value, str) and value.strip():
-                            out[key] = value.strip()
-                            break
+                    _extract_entry_serotype(entry, out)
                 if "serotype" in out:
                     break
     return out
@@ -186,9 +204,21 @@ def parse_amrfinder(path: Path) -> dict[str, Any]:
 
 
 def parse_screen(path: Path) -> dict[str, Any]:
-    """gspec screen（通用毒力/耐药/质粒面板）：命中计数。"""
+    """gspec screen（通用毒力/耐药/质粒面板）：命中计数（兼容 gspec.report/1 files[]）。"""
     data = _read_json(path)
     count = _count_hits(data)
+    if count is None and isinstance(data, dict):
+        files = data.get("files")
+        if isinstance(files, list):
+            file_counts = [
+                c
+                for item in files
+                if isinstance(item, dict)
+                for c in (_count_hits(item),)
+                if c is not None
+            ]
+            if file_counts:
+                count = sum(file_counts)
     if count is None and isinstance(data, dict):
         count = _count_hits(data.get("databases"))
     return {"hits": count} if count is not None else {}

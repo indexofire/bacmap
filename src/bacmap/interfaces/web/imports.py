@@ -200,7 +200,11 @@ def _ensure_job_access(principal: Principal | None, job: dict[str, Any]) -> None
 
 
 def _safe_parse(
-    path: Path, home: Path, sheet_args: dict[str, Any]
+    path: Path,
+    home: Path,
+    sheet_args: dict[str, Any],
+    *,
+    owner_user_id: str | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     return parse_import_file(
         path,
@@ -211,6 +215,7 @@ def _safe_parse(
         library_sheet=str(sheet_args.get("library_sheet") or ""),
         lab_sheet=str(sheet_args.get("lab_sheet") or ""),
         lab_subject=str(sheet_args.get("lab_subject") or "auto"),
+        owner_user_id=owner_user_id,
     )
 
 
@@ -221,10 +226,11 @@ def _parse_or_http_error(
     *,
     status: int,
     message: str,
+    owner_user_id: str | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     """Run the untrusted-file parser and map any format failure to a 4xx."""
     try:
-        return _safe_parse(path, home, sheet_args)
+        return _safe_parse(path, home, sheet_args, owner_user_id=owner_user_id)
     except HTTPException:
         raise
     except Exception as exc:  # zipfile.BadZipFile/openpyxl/csv/Unicode/OSError...
@@ -232,6 +238,30 @@ def _parse_or_http_error(
         raise HTTPException(
             status, f"{message}: {type(exc).__name__}: {exc}"
         ) from exc
+
+
+_UNKNOWN_TARGET_MARKERS = (
+    "unknown isolate/library/specimen:",
+    "unknown specimen/specimen-linked id:",
+    "unknown specimen/isolate/library:",
+    "unknown library:",
+    "unknown specimen:",
+)
+
+
+def _extract_unknown_targets(errors: list[str]) -> list[str] | None:
+    """If every parse error is an unknown-target lookup miss, return submitted target tokens."""
+    if not errors:
+        return None
+    targets: list[str] = []
+    for err in errors:
+        matched_marker = next((m for m in _UNKNOWN_TARGET_MARKERS if m in err), None)
+        if matched_marker is None:
+            return None
+        tail = err.split(matched_marker, 1)[1].strip().strip("'\"")
+        if tail and tail not in targets:
+            targets.append(tail)
+    return targets
 
 
 def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C901 — 路由族内聚
@@ -279,14 +309,32 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                     else "auto"
                 ),
             }
+            scoped_owner = (
+                principal.username
+                if principal is not None and principal.role is Role.USER
+                else None
+            )
             record, summary, errors = _parse_or_http_error(
                 target,
                 Path(engine.home),
                 sheet_args,
                 status=400,
                 message="import parse failed",
+                owner_user_id=scoped_owner,
             )
             if errors or record is None:
+                if scoped_owner is not None:
+                    unknown_targets = _extract_unknown_targets(errors)
+                    if unknown_targets is not None:
+                        suffix = (
+                            ": " + ", ".join(unknown_targets[:10])
+                            if unknown_targets
+                            else ""
+                        )
+                        raise HTTPException(
+                            403,
+                            "rows target unknown or unowned data" + suffix,
+                        )
                 return JSONResponse(
                     {
                         "code": "validation_error",
@@ -344,10 +392,11 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         order: str = "desc",
     ) -> dict[str, Any]:
         principal = require_permission(request, Permission.IMPORT_SUBMIT)
+        eff_offset = max(0, min(int(offset), (1 << 63) - 1))
         with _job_service(engine) as svc:
             items = svc.list(
                 limit=max(1, min(limit, 200)),
-                offset=max(0, offset),
+                offset=eff_offset,
                 created_by=_scope_creator(principal, actor(request, "web")),
                 status=status.strip(),
                 kind=kind.strip(),
@@ -391,12 +440,18 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             path = svc.file_path(job_id)
         if path is None or not path.is_file():
             raise HTTPException(409, "import file is missing")
+        scoped_owner = (
+            principal.username
+            if principal is not None and principal.role is Role.USER
+            else None
+        )
         record, _summary, errors = _parse_or_http_error(
             path,
             Path(engine.home),
             job["sheet_args"],
             status=409,
             message="import file is no longer valid",
+            owner_user_id=scoped_owner,
         )
         if errors or record is None:
             return JSONResponse(
@@ -456,12 +511,18 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             }
         if path is None or not path.is_file():
             raise HTTPException(409, "import file is missing")
+        scoped_owner = (
+            principal.username
+            if principal is not None and principal.role is Role.USER
+            else None
+        )
         record, summary, errors = _parse_or_http_error(
             path,
             Path(engine.home),
             job["sheet_args"],
             status=409,
             message="import file is no longer valid",
+            owner_user_id=scoped_owner,
         )
         if record is None:
             return {"summary": summary, "errors": errors, "rows": []}
@@ -510,6 +571,7 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                     job["sheet_args"],
                     status=409,
                     message="import file is no longer valid",
+                    owner_user_id=job["created_by"] if role is Role.USER else None,
                 )
                 if errors or record is None:
                     return JSONResponse(

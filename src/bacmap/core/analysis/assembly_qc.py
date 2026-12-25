@@ -131,9 +131,12 @@ def from_seqkit_tsv(path: Path | str) -> dict[str, Any]:
         if len(cells) < 3:
             continue
         try:
-            length = int(float(cells[1].replace(",", "")))
+            len_val = float(cells[1].replace(",", ""))
         except ValueError:
             continue
+        if not math.isfinite(len_val):
+            continue
+        length = int(len_val)
         if length <= 0:
             continue
         try:
@@ -151,6 +154,7 @@ def from_fasta(path: Path | str) -> dict[str, Any]:
     path = Path(path)
     contigs: list[tuple[str, int, float | None]] = []
     name = ""
+    in_record = False
     length = 0
     gc_bases = 0
     atgc = 0
@@ -161,10 +165,11 @@ def from_fasta(path: Path | str) -> dict[str, Any]:
     with handle:
         for line in handle:
             if line.startswith(">"):
-                if name and length:
+                if in_record and length:
                     gc_pct = 100.0 * gc_bases / atgc if atgc else None
-                    contigs.append((name, length, gc_pct))
+                    contigs.append((name or f"contig_{len(contigs) + 1}", length, gc_pct))
                 name = line[1:].strip()
+                in_record = True
                 length = gc_bases = atgc = 0
                 continue
             seq = line.strip().upper()
@@ -173,9 +178,9 @@ def from_fasta(path: Path | str) -> dict[str, Any]:
             length += len(seq)
             gc_bases += seq.count("G") + seq.count("C")
             atgc += seq.count("G") + seq.count("C") + seq.count("A") + seq.count("T")
-    if name and length:
+    if in_record and length:
         gc_pct = 100.0 * gc_bases / atgc if atgc else None
-        contigs.append((name, length, gc_pct))
+        contigs.append((name or f"contig_{len(contigs) + 1}", length, gc_pct))
     return summarize(contigs, source="fasta fallback")
 
 
@@ -207,10 +212,15 @@ def quast_metrics(text: str) -> dict[str, str]:
 
 
 def _number(value: object, cast: type[int] | type[float]) -> int | float | None:
+    if isinstance(value, bool) or value is None:
+        return None
     try:
-        return cast(float(str(value).replace(",", "").strip()))
+        val = float(str(value).replace(",", "").strip())
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(val):
+        return None
+    return cast(val)
 
 
 def summary_metrics(steps: dict[str, Any]) -> dict[str, Any]:

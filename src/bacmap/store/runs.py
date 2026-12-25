@@ -196,14 +196,19 @@ def _workflow_git(workflow_dir: Path) -> tuple[str, bool]:
 
 
 def resolve_config(workflow_dir: Path, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    """合并 config.yaml 与覆盖项后的完整参数（深合并一层，与 Snakemake --config 语义一致）。"""
-    cfg_path = workflow_dir / "config" / "config.yaml"
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
-    for k, v in (overrides or {}).items():
-        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-            cfg[k].update(v)
-        else:
-            cfg[k] = v
+    """合并 config.yaml、config.local.yaml 与覆盖项后的完整参数（递归深合并）。"""
+    from bacmap.core.pipeline.resources import deep_merge
+
+    cfg: dict[str, Any] = {}
+    for name in ("config.yaml", "config.local.yaml"):
+        cfg_path = workflow_dir / "config" / name
+        if not cfg_path.is_file():
+            continue
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            cfg = deep_merge(cfg, loaded)
+    if overrides:
+        cfg = deep_merge(cfg, overrides)
     return cfg
 
 
@@ -602,6 +607,15 @@ def _walk_json_strings(value: Any) -> list[str]:
     return out
 
 
+def _path_matches_prefix(text: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    norm = prefix.rstrip("/\\")
+    if not norm:
+        return False
+    return text == norm or text.startswith(norm + "/") or text.startswith(norm + os.sep)
+
+
 def _baseline_run_dir_references(
     home: Path, run_id: str, run_dir: Path
 ) -> list[str]:
@@ -648,7 +662,7 @@ def _baseline_run_dir_references(
             if text == run_id:
                 refs.append(label)
                 break
-            if (run_abs and run_abs in text) or (run_rel and run_rel in text):
+            if _path_matches_prefix(text, run_abs) or _path_matches_prefix(text, run_rel):
                 refs.append(label)
                 break
     return refs
@@ -761,6 +775,19 @@ def _purge_quarantined(
     restored = False
     conn: sqlite3.Connection | None = None
     try:
+        late_state = _task_state(home, task_id)
+        if late_state in _ACTIVE_TASK_STATES:
+            quarantine.rename(run_dir)
+            restored = True
+            raise ValueError(
+                f"task {task_id} is {late_state}; wait for it to finish before purging artifacts"
+            )
+        try:
+            _ensure_task_exclusive(db_path, run_id, task_id)
+        except ValueError:
+            quarantine.rename(run_dir)
+            restored = True
+            raise
         late_links = _latest_alias_names(home, run_dir)
         if late_links:
             quarantine.rename(run_dir)
@@ -905,17 +932,23 @@ def purge_run_artifacts(
     if dry_run:
         return result
 
-    _purge_quarantined(
-        home=home,
-        run_dir=run_dir,
-        db_path=db_path,
-        run_id=run_id,
-        task_id=task_id,
-        actor=actor,
-        files=files,
-        size=size,
-        note=note,
-    )
+    try:
+        _purge_quarantined(
+            home=home,
+            run_dir=run_dir,
+            db_path=db_path,
+            run_id=run_id,
+            task_id=task_id,
+            actor=actor,
+            files=files,
+            size=size,
+            note=note,
+        )
+    except FileNotFoundError:
+        purged_at = _purged_at(db_path, run_id)
+        result["already_purged"] = purged_at is not None
+        result["purged_at"] = purged_at
+        return result
     result["purged"] = True
     return result
 

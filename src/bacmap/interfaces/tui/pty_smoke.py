@@ -75,6 +75,7 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
         return True
 
     def _wait_marker(marker: str | None, until: float) -> bool:
+        nonlocal exited
         while time.monotonic() < until:
             r, _, _ = select.select([fd], [], [], 0.2)
             if r and not _drain():
@@ -85,6 +86,7 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
                 return True
             wpid, _ = os.waitpid(pid, os.WNOHANG)
             if wpid == pid:
+                exited = True
                 return False
         return marker is None
 
@@ -114,7 +116,8 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
             exited = _wait_exit(time.monotonic() + 2)
     finally:
         if not exited:
-            os.kill(pid, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
             with contextlib.suppress(ChildProcessError):
                 os.waitpid(pid, 0)
         os.close(fd)

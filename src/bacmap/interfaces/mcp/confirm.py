@@ -106,10 +106,21 @@ def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
 
 def _dialog_command(prompt: str) -> list[str] | None:
     if shutil.which("zenity"):
-        return ["zenity", "--question", "--title", "bacmap 计划确认", "--text", prompt,
-                "--ok-label", "确认并提交", "--cancel-label", "取消"]
+        return [
+            "zenity",
+            "--question",
+            "--no-markup",
+            "--title",
+            "bacmap 计划确认",
+            "--text",
+            prompt,
+            "--ok-label",
+            "确认并提交",
+            "--cancel-label",
+            "取消",
+        ]
     if shutil.which("kdialog"):
-        return ["kdialog", "--yesno", prompt, "--title", "bacmap 计划确认"]
+        return ["kdialog", "--title", "bacmap 计划确认", "--yesno", "--", prompt]
     return None
 
 

@@ -116,6 +116,25 @@ def interactive_menu(engine: Any) -> None:
                     continue
                 console.print(_task_table(pending))
                 tid = Prompt.ask(T("Task ID", "任务 ID"), console=console)
+                resolve_fn = getattr(engine, "resolve_task_id", None)
+                resolved_tid = (
+                    resolve_fn(tid) if callable(resolve_fn) else TaskId(tid)
+                )
+                from bacmap.interfaces.cli.approval import (
+                    approval_summary_lines,
+                    load_task_snapshot,
+                    make_approval_signature,
+                    task_object_hash,
+                )
+
+                fallback = next(
+                    (row for row in pending if str(row.get("task_id", "")) == str(resolved_tid)),
+                    None,
+                )
+                snapshot = load_task_snapshot(engine, str(resolved_tid), fallback=fallback)
+                obj_hash = task_object_hash(snapshot)
+                for line in approval_summary_lines(snapshot):
+                    console.print(_safe(line))
                 approver = Prompt.ask(T("Approver", "审批人"), console=console)
                 decision = Prompt.ask(
                     T("Decision", "决定"), choices=["approve", "reject"], console=console
@@ -123,12 +142,18 @@ def interactive_menu(engine: Any) -> None:
                 typed_decision: Literal["approve", "reject"] = (
                     "approve" if decision == "approve" else "reject"
                 )
-                signature = Prompt.ask(T("Signature", "签名"), console=console)
+                at = datetime.now(UTC)
+                signature = make_approval_signature(
+                    task_id=str(resolved_tid),
+                    object_hash=obj_hash,
+                    approver=approver,
+                    timestamp=at,
+                )
                 engine.approve(
-                    TaskId(tid),
+                    TaskId(str(resolved_tid)),
                     Approval(
                         approver=approver, decision=typed_decision,
-                        signature=signature, at=datetime.now(UTC),
+                        signature=signature, at=at,
                     ),
                 )
                 console.print(T("Done.", "已处理。"))

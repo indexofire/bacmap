@@ -11,10 +11,14 @@ import type {
   PipelineValidationResult,
 } from '../types'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { useToast } from '../composables/useToast'
 
 const breadcrumbs = useBreadcrumbs()
 const toast = useToast()
+const loadGuard = useLatestRequest()
+const loadAllGuard = useLatestRequest()
+let unmounted = false
 
 const NODE_WIDTH = 224
 const NODE_HEADER_H = 44
@@ -238,11 +242,30 @@ function addModuleNode(mod: PipelineModuleSpec, x?: number, y?: number) {
   void runValidate()
 }
 
+const canDeleteCurrent = computed(() => {
+  const currentMeta = templates.value.find((t) => t.name === currentName.value)
+  return Boolean(
+    currentMeta &&
+      !currentMeta.builtin &&
+      draftName.value.trim().toLowerCase() === currentName.value &&
+      currentName.value !== defaultName.value,
+  )
+})
+
+let validateSeq = 0
+let fitTimer: ReturnType<typeof setTimeout> | undefined
+
 function switchToCustomCopyName() {
   if (!isBuiltin.value) return
   isBuiltin.value = false
   if (templates.value.some((t) => t.name === draftName.value && t.builtin)) {
-    draftName.value = `${draftName.value}-custom`
+    const base = draftName.value.replace(/-custom(-\d+)?$/, '')
+    let candidate = `${base}-custom`
+    let seq = 2
+    while (templates.value.some((t) => t.name === candidate)) {
+      candidate = `${base}-custom-${seq++}`
+    }
+    draftName.value = candidate
     draftTitle.value = `${draftTitle.value || currentName.value}（自定义）`
   }
 }
@@ -467,12 +490,14 @@ function fitView() {
 }
 
 async function loadAll(selectName?: string) {
+  const token = loadAllGuard.next()
   loading.value = true
   try {
     const [modRes, listRes] = await Promise.all([
       api.listPipelineModules(),
       api.listPipelines(),
     ])
+    if (unmounted || !loadAllGuard.isCurrent(token)) return
     modules.value = modRes.items
     customDirHint.value = modRes.custom_rules_dir_hint
     customCount.value = modRes.custom_count
@@ -481,29 +506,45 @@ async function loadAll(selectName?: string) {
     const wanted = selectName || listRes.default || 'full'
     await loadTemplate(wanted)
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : '加载流程配置失败')
+    if (!unmounted && loadAllGuard.isCurrent(token)) {
+      toast.err(err instanceof Error ? err.message : '加载流程配置失败')
+    }
   } finally {
-    loading.value = false
+    if (!unmounted && loadAllGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function loadTemplate(name: string) {
-  const detail = await api.getPipeline(name)
-  currentName.value = detail.pipeline.name
-  draftName.value = detail.pipeline.name
-  draftTitle.value = detail.pipeline.title
-  draftDesc.value = detail.pipeline.description
-  isBuiltin.value = detail.pipeline.builtin
-  nodes.value = detail.pipeline.nodes.map((n) => ({ ...n, params: { ...(n.params || {}) } }))
-  edges.value = detail.pipeline.edges.map((e) => ({ ...e }))
-  validation.value = detail.validation
-  yamlText.value = detail.yaml
-  selectedNodeId.value = null
-  selectedEdgeId.value = null
-  setTimeout(fitView, 30)
+  const token = loadGuard.next()
+  validateSeq += 1
+  validating.value = false
+  try {
+    const detail = await api.getPipeline(name)
+    if (!loadGuard.isCurrent(token)) return
+    currentName.value = detail.pipeline.name
+    draftName.value = detail.pipeline.name
+    draftTitle.value = detail.pipeline.title
+    draftDesc.value = detail.pipeline.description
+    isBuiltin.value = detail.pipeline.builtin
+    nodes.value = detail.pipeline.nodes.map((n) => ({ ...n, params: { ...(n.params || {}) } }))
+    edges.value = detail.pipeline.edges.map((e) => ({ ...e }))
+    validation.value = detail.validation
+    yamlText.value = detail.yaml
+    selectedNodeId.value = null
+    selectedEdgeId.value = null
+    if (fitTimer !== undefined) clearTimeout(fitTimer)
+    fitTimer = setTimeout(() => {
+      fitTimer = undefined
+      fitView()
+    }, 30)
+  } catch (err) {
+    if (!loadGuard.isCurrent(token)) return
+    toast.err(err instanceof Error ? err.message : `加载模板「${name}」失败`)
+  }
 }
 
 async function runValidate() {
+  const mySeq = ++validateSeq
   validating.value = true
   try {
     const res = await api.validatePipeline({
@@ -513,18 +554,24 @@ async function runValidate() {
       nodes: nodes.value,
       edges: edges.value,
     })
+    if (mySeq !== validateSeq) return
     validation.value = res
     if (res.yaml) yamlText.value = res.yaml
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : '校验失败')
+    if (mySeq === validateSeq) {
+      toast.err(err instanceof Error ? err.message : '校验失败')
+    }
   } finally {
-    validating.value = false
+    if (mySeq === validateSeq) validating.value = false
   }
 }
 
 async function applyYamlToCanvas() {
+  const mySeq = ++validateSeq
+  validating.value = true
   try {
     const res = await api.validatePipeline({ yaml_text: yamlText.value })
+    if (mySeq !== validateSeq) return
     validation.value = res
     if (res.pipeline) {
       draftName.value = res.pipeline.name
@@ -539,7 +586,11 @@ async function applyYamlToCanvas() {
       toast.err(res.errors[0] || 'YAML 格式无效')
     }
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : 'YAML 解析失败')
+    if (mySeq === validateSeq) {
+      toast.err(err instanceof Error ? err.message : 'YAML 解析失败')
+    }
+  } finally {
+    if (mySeq === validateSeq) validating.value = false
   }
 }
 
@@ -586,7 +637,7 @@ async function setCurrentAsDefault() {
 }
 
 async function deleteCurrentTemplate() {
-  if (isBuiltin.value) return
+  if (!canDeleteCurrent.value) return
   saving.value = true
   try {
     await api.deletePipeline(currentName.value)
@@ -619,7 +670,7 @@ function exportYamlFile() {
   a.href = url
   a.download = `${draftName.value || 'pipeline'}.yaml`
   a.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 async function onImportYamlFile(ev: Event) {
@@ -678,13 +729,23 @@ onMounted(() => {
   breadcrumbs.set([{ label: '管理后台' }, { label: 'Analyze 流程编排' }])
   window.addEventListener('pointermove', onWindowPointerMove)
   window.addEventListener('pointerup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerUp)
   window.addEventListener('keydown', onKeyDown)
   void loadAll()
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  loadAllGuard.invalidate()
+  loadGuard.invalidate()
+  validateSeq += 1
+  if (fitTimer !== undefined) {
+    clearTimeout(fitTimer)
+    fitTimer = undefined
+  }
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerUp)
   window.removeEventListener('keydown', onKeyDown)
 })
 </script>
@@ -746,7 +807,7 @@ onBeforeUnmount(() => {
           {{ currentName === defaultName && isBuiltin ? '当前已是默认流程' : '设为默认 analyze 流程' }}
         </button>
         <button
-          v-if="!isBuiltin && currentName !== defaultName && templates.some((t) => t.name === currentName)"
+          v-if="canDeleteCurrent"
           class="btn-danger"
           type="button"
           :disabled="saving"

@@ -46,10 +46,24 @@ def build_http_app(
     的 DNS-rebinding 防护（Host 头校验包含端口）。
     """
     if allowed_hosts is None:
-        # 通配端口模式（mcp SDK 支持 "host:*"）——绑定回环时放行任意本地端口。
-        allowed_hosts = [host, f"{host}:*", "127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*"]
+        validate_http_host(host)
+        # 通配端口模式（mcp SDK 支持 "host:*"）——绑定回环时放行任意本地端口；
+        # IPv6 字面量按 RFC 3986/9110 加方括号以匹配真实 Host 头。
+        host_token = (
+            f"[{host}]" if ":" in host and not host.startswith("[") else host
+        )
+        allowed_hosts = [
+            host_token,
+            f"{host_token}:*",
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "[::1]",
+            "[::1]:*",
+            "localhost",
+            "localhost:*",
+        ]
         if port is not None:
-            allowed_hosts.append(f"{host}:{port}")
+            allowed_hosts.append(f"{host_token}:{port}")
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=list(dict.fromkeys(allowed_hosts)),

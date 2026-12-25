@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from bacmap.core.species_codes import species_code
 
@@ -88,7 +88,7 @@ class Verdict(StrEnum):
     UNDETERMINED = "undetermined"
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True, init=False, eq=False)
 class CgmlstThresholds:
     """Per-species allele-distance thresholds (loaded from config.yaml).
 
@@ -120,10 +120,6 @@ class CgmlstThresholds:
     related_allele_dist: int | None
     clonal_allele_dist: int | None = None
 
-    _serotype_specific: ClassVar[dict[str, int]]
-    _min_comparable_loci: ClassVar[int]
-    _min_comparable_ratio: ClassVar[float]
-
     def __init__(
         self,
         outbreak_allele_dist: int | None,
@@ -136,21 +132,43 @@ class CgmlstThresholds:
         object.__setattr__(self, "outbreak_allele_dist", outbreak_allele_dist)
         object.__setattr__(self, "related_allele_dist", related_allele_dist)
         object.__setattr__(self, "clonal_allele_dist", clonal_allele_dist)
-        object.__setattr__(self, "_serotype_specific", dict(serotype_specific or {}))
+        items = tuple(sorted((str(k), int(v)) for k, v in (serotype_specific or {}).items()))
+        object.__setattr__(self, "_serotype_items", items)
         object.__setattr__(self, "_min_comparable_loci", int(min_comparable_loci))
         object.__setattr__(self, "_min_comparable_ratio", float(min_comparable_ratio))
 
     @property
     def serotype_specific(self) -> dict[str, int]:
-        return self._serotype_specific
+        items: tuple[tuple[str, int], ...] = object.__getattribute__(self, "_serotype_items")
+        return dict(items)
 
     @property
     def min_comparable_loci(self) -> int:
-        return self._min_comparable_loci
+        val: int = object.__getattribute__(self, "_min_comparable_loci")
+        return val
 
     @property
     def min_comparable_ratio(self) -> float:
-        return self._min_comparable_ratio
+        val: float = object.__getattribute__(self, "_min_comparable_ratio")
+        return val
+
+    def _identity_tuple(self) -> tuple[Any, ...]:
+        return (
+            self.outbreak_allele_dist,
+            self.related_allele_dist,
+            self.clonal_allele_dist,
+            object.__getattribute__(self, "_serotype_items"),
+            self.min_comparable_loci,
+            self.min_comparable_ratio,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CgmlstThresholds):
+            return NotImplemented
+        return self._identity_tuple() == other._identity_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_tuple())
 
 
 @dataclass(frozen=True)
@@ -240,11 +258,12 @@ def _is_ssonnei(species: str) -> bool:
 def _normalize_species_key(species: str) -> str:
     """fold 任意物种写法 → ``cgmlst.thresholds.<码>`` 的键。
 
-    统一走 `species_code`（`Salmonella`→``SAL``、`Salmonella enterica`→``SEN``；
-    `E.coli`/`Escherichia coli` → ``ECO``；`V.parahaemolyticus` → ``VPA``）。
-    未识别 → 计算出的码（或 ``UNK``），由查表给出清晰的 "no thresholds" 报错。
+    优先走 `resolve_species`（保留菌株/血清型后缀对覆盖码如 `Shigella boydii serotype 2`→``SBY``
+    的解析），未登记再回退 `species_code`；未识别由查表给出清晰的 "no thresholds" 报错。
     """
-    return species_code(species)
+    from bacmap.core.pathogen_registry import resolve_species
+
+    return resolve_species(species) or species_code(species)
 
 
 def _select_thresholds(
@@ -356,36 +375,28 @@ def project_sample(
     )
     query_n_total = profile.n_total or len(profile.alleles)
 
-    matches: list[NearestMatch] = []
-    comparable_by_id: dict[str, int] = {}
-    called_by_id: dict[str, int] = {}
-    total_by_id: dict[str, int] = {}
-    usable_by_id: dict[str, bool] = {}
+    scored: list[tuple[bool, int, str, int, int, int]] = []
     for ref in candidates:
         dist, comp = _hamming_with_comparable(profile.alleles, ref.alleles)
-        matches.append(NearestMatch(sample_id=ref.sample_id, distance=dist))
-        comparable_by_id[ref.sample_id] = comp
         ref_called = ref.n_called or sum(
             1 for value in ref.alleles.values() if value is not None
         )
         ref_total = ref.n_total or len(ref.alleles)
-        called_by_id[ref.sample_id] = ref_called
-        total_by_id[ref.sample_id] = ref_total
         denom = max(query_n_called, ref_called, query_n_total, ref_total, 1)
         ratio = comp / denom
-        usable_by_id[ref.sample_id] = (
+        usable = (
             query_n_called > 0
             and comp > 0
             and comp >= min_loci
             and ratio >= min_ratio
         )
+        scored.append((usable, dist, ref.sample_id, comp, ref_called, ref_total))
 
     # Deterministic ordering: comparable references always precede sparse/empty
     # profiles (whose 0-locus distance=0 would otherwise mask genuine matches),
     # then distance ascending, then sample_id alphabetically.
-    matches.sort(
-        key=lambda m: (0 if usable_by_id.get(m.sample_id, False) else 1, m.distance, m.sample_id)
-    )
+    scored.sort(key=lambda item: (0 if item[0] else 1, item[1], item[2]))
+    matches = [NearestMatch(sample_id=item[2], distance=item[1]) for item in scored]
     nearest = matches[:top_n] if top_n > 0 else []
 
     caveats: list[str] = []
@@ -394,7 +405,7 @@ def project_sample(
     if serotype_caveat:
         caveats.append(serotype_caveat)
 
-    if not matches:
+    if not scored:
         # Every reference belonged to a different scheme: nothing comparable.
         caveats.append(
             _ZERO_CALLED_CAVEAT if query_n_called == 0 else _ZERO_COMPARABLE_CAVEAT
@@ -414,16 +425,12 @@ def project_sample(
             min_comparable_ratio=min_ratio,
         )
 
-    nearest_id = matches[0].sample_id
-    min_dist = matches[0].distance
-    # n_comparable_loci is reported against the actual minimum-distance
-    # reference (the distance that drives the verdict), independent of top_n.
-    n_comparable = comparable_by_id.get(nearest_id, 0)
+    _top_usable, min_dist, _nearest_id, n_comparable, top_called, top_total = scored[0]
     comparability_denominator = max(
         query_n_called,
-        called_by_id.get(nearest_id, 0),
+        top_called,
         query_n_total,
-        total_by_id.get(nearest_id, 0),
+        top_total,
         1,
     )
     comparability_ratio = n_comparable / comparability_denominator
@@ -545,6 +552,10 @@ def load_thresholds_from_config(config_path: Path, species: str) -> CgmlstThresh
             raise ValueError(
                 f"cgmlst.thresholds.{species_key}.{key} must be int or null, "
                 f"got {type(value).__name__}={value!r}"
+            )
+        if value < 0:
+            raise ValueError(
+                f"cgmlst.thresholds.{species_key}.{key} must be >= 0, got {value!r}"
             )
         return value
 

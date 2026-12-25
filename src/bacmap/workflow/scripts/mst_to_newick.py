@@ -10,9 +10,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
+import os
 import re
 import sys
+import tempfile
+from pathlib import Path
 
 
 def _sanitize(label: str) -> str:
@@ -50,7 +55,15 @@ def to_newick(payload: dict) -> str:
         src, dst = e.get("source"), e.get("target")
         if src not in node_id_set or dst not in node_id_set or src == dst:
             continue
-        w = float(e.get("weight", 0) or 0)
+        raw_w = e.get("weight", 0)
+        if isinstance(raw_w, bool):
+            continue
+        try:
+            w = float(0 if raw_w is None or raw_w == "" else raw_w)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(w) or w < 0:
+            continue
         key = (src, dst) if str(src) <= str(dst) else (dst, src)
         if key not in edge_weights or w < edge_weights[key]:
             edge_weights[key] = w
@@ -109,8 +122,17 @@ def main() -> int:
         payload = json.loads(fh.read())
     newick = to_newick(payload)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(newick + "\n")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", dir=str(out_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(newick + "\n")
+            os.replace(tmp_name, out_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
     else:
         print(newick)
     return 0

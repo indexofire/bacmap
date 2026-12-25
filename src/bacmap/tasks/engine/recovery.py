@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # SUCCESS 不算卡死：工作流完成但任务行未来及对账是正常中间态，由
 # DbosTaskEngine._reconcile_running() 按工作流返回载荷映射终态
 #（SUCCEEDED / AWAITING_APPROVAL / FAILED）——误标 failed 会绕过审批门。
-_STOP_STATUSES = {"ERROR", "CANCELLED"}
+_STOP_STATUSES = {"ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"}
 
 
 def _current_app_version() -> str:
@@ -36,11 +36,13 @@ def _current_app_version() -> str:
 
 def _stopped_task_ids(path: Path) -> set[str]:
     """读取 tasks.sqlite 中已无需自动恢复（人工终态/已完成/等待审批）的任务 ID。"""
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     tasks_db = path if (path.is_file() or path.suffix == ".sqlite") else (path / "tasks.sqlite")
     if not tasks_db.is_file():
         return set()
     try:
-        with closing(sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(tasks_db), uri=True, timeout=10.0)) as conn:
             rows = conn.execute(
                 "SELECT task_id FROM tasks"
                 " WHERE state IN ('cancelled','paused','failed','succeeded','awaiting_approval')"
@@ -63,25 +65,30 @@ def adopt_stale_pending_workflows(
         return 0
     stopped = _stopped_task_ids(Path(tasks_db) if tasks_db is not None else dbos_db.parent)
     version = _current_app_version()
+    adopted = 0
     try:
-        with closing(sqlite3.connect(dbos_db)) as conn, conn:
-            if stopped:
-                marks = ",".join("?" for _ in stopped)
+        with closing(sqlite3.connect(dbos_db, timeout=30.0)) as conn, conn:
+            candidates = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT workflow_uuid FROM workflow_status"
+                    " WHERE status = 'PENDING' AND executor_id = 'local'"
+                    " AND application_version != ?",
+                    (version,),
+                ).fetchall()
+                if str(r[0]) not in stopped
+            ]
+            for start in range(0, len(candidates), 500):
+                chunk = candidates[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
                 cur = conn.execute(
                     "UPDATE workflow_status SET application_version = ?"  # noqa: S608 — marks 固定占位符
                     " WHERE status = 'PENDING' AND executor_id = 'local'"
-                    " AND application_version != ? "
-                    f"AND workflow_uuid NOT IN ({marks})",
-                    (version, version, *sorted(stopped)),
+                    " AND application_version != ?"
+                    f" AND workflow_uuid IN ({marks})",
+                    (version, version, *chunk),
                 )
-            else:
-                cur = conn.execute(
-                    "UPDATE workflow_status SET application_version = ? "
-                    "WHERE status = 'PENDING' AND executor_id = 'local' "
-                    "AND application_version != ?",
-                    (version, version),
-                )
-            adopted = cur.rowcount or 0
+                adopted += cur.rowcount or 0
     except sqlite3.Error:
         logger.warning("adopt_stale_pending_workflows failed", exc_info=True)
         return 0
@@ -107,16 +114,43 @@ def reconcile_stuck_tasks(home: Path, *, dbos_db: Path | None = None) -> list[st
     if not tasks_db.is_file():
         return []
     try:
-        with closing(sqlite3.connect(tasks_db)) as conn:
-            rows = conn.execute(
-                "SELECT task_id FROM tasks WHERE state = 'running'"
-            ).fetchall()
+        with closing(sqlite3.connect(tasks_db, timeout=30.0)) as conn:
+            has_fin = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type='table' AND name='approval_finalizations'"
+                ).fetchone()
+            )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            has_wf_col = "workflow_id" in cols
+            has_bound_wf_schema = {"workflow_id", "task_type"}.issubset(cols)
+            select_cols = "task_id, workflow_id" if has_wf_col else "task_id, task_id"
+            if has_fin:
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM tasks WHERE state = 'running'"  # noqa: S608
+                    " AND NOT EXISTS (SELECT 1 FROM approval_finalizations"
+                    " WHERE task_id = tasks.task_id AND status = 'pending')"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM tasks WHERE state = 'running'"  # noqa: S608
+                ).fetchall()
     except sqlite3.Error:
         return []
     stuck: list[tuple[str, str]] = []
-    for (task_id,) in rows:
+    for task_id_raw, workflow_id_raw in rows:
+        task_id_s = str(task_id_raw)
+        if has_bound_wf_schema and not str(workflow_id_raw or "").strip():
+            # Restart/approve cleared workflow_id before start_workflow completed
+            # and crashed before re-binding it; _reconcile_running skips empty
+            # workflow_id rows, so mark it stuck directly.
+            stuck.append((task_id_s, "unbound"))
+            continue
         try:
-            status = _workflow_status(dbos_db, str(task_id))
+            status = _workflow_status(dbos_db, task_id_s)
         except sqlite3.Error:
             # dbos.sqlite 存在但读失败（锁/损坏）：基础设施故障不能当成
             # "工作流缺失"——放弃本轮对账，任务行保留 running 待下轮。
@@ -126,7 +160,7 @@ def reconcile_stuck_tasks(home: Path, *, dbos_db: Path | None = None) -> list[st
             )
             return []
         if status is None or status in _STOP_STATUSES:
-            stuck.append((str(task_id), status or "absent"))
+            stuck.append((task_id_s, status or "absent"))
     if not stuck:
         return []
     from bacmap.tasks import notifications
@@ -194,9 +228,11 @@ def reconcile_stuck_tasks(home: Path, *, dbos_db: Path | None = None) -> list[st
 def _workflow_status(dbos_db: Path, workflow_uuid: str) -> str | None:
     """None = 工作流行不存在（或 dbos.sqlite 缺失）；sqlite3.Error 向上传播——
     读取失败与缺失是两件事，调用方不得把前者当成"任务卡死"的证据。"""
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     if not dbos_db.is_file():
         return None
-    with closing(sqlite3.connect(f"file:{dbos_db}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(sqlite_ro_uri(dbos_db), uri=True, timeout=10.0)) as conn:
         row = conn.execute(
             "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
             (workflow_uuid,),

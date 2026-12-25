@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,11 @@ def _payload(user: Any) -> dict[str, Any]:
 
 
 def _password(args: argparse.Namespace) -> str:
+    if getattr(args, "password_stdin", False):
+        line = sys.stdin.readline().rstrip("\r\n")
+        if not line:
+            raise SystemExit(T("password on stdin is empty", "标准输入的密码为空"))
+        return line
     value = getattr(args, "password", "") or ""
     if value:
         return value
@@ -126,10 +132,14 @@ def run_token(args: argparse.Namespace) -> None:
             raise SystemExit(T(f"user not found: {args.username}",
                                f"用户不存在：{args.username}"))
         if args.token_command == "create":  # noqa: S105 — argparse dest, not a secret
-            token = users.create_api_token(
-                target.user_id, getattr(args, "name", "") or "",
-                expires_days=int(getattr(args, "expires_days", 0) or 0),
-            )
+            try:
+                token = users.create_api_token(
+                    target.user_id,
+                    getattr(args, "name", "") or "",
+                    expires_days=int(getattr(args, "expires_days", 0) or 0),
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             if args.json:
                 safe_print(json.dumps({"username": target.username, "token": token},
                                  ensure_ascii=False, indent=2))
@@ -174,6 +184,14 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         help=T("password (prompted if omitted)", "密码（省略则交互输入）"),
     )
     p_create.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help=T(
+            "read password from stdin (avoids argv exposure)",
+            "从标准输入读取密码（避免暴露在进程参数中）",
+        ),
+    )
+    p_create.add_argument(
         "--role", choices=["admin", "analyst", "researcher", "user"], default="user"
     )
     p_create.add_argument("--display-name", default="")
@@ -198,6 +216,14 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
         "--password",
         default="",
         help=T("password (prompted if omitted)", "密码（省略则交互输入）"),
+    )
+    p_passwd.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help=T(
+            "read password from stdin (avoids argv exposure)",
+            "从标准输入读取密码（避免暴露在进程参数中）",
+        ),
     )
     p_passwd.set_defaults(func=run_passwd)
 

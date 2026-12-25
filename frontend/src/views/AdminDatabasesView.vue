@@ -34,6 +34,8 @@ const installBusy = ref('')
 const gmlstQuery = ref('')
 const onlyDownloaded = ref(false)
 let statusTimer: number | undefined
+let unmounted = false
+let pollInFlight = false
 
 const panelOptions = computed(() => options.value?.panel_options ?? [])
 const panelNames = computed(() => new Set(options.value?.all_panel_databases ?? []))
@@ -264,7 +266,10 @@ async function save() {
     const data = await api.updateSelection({ panels: panels.value, species })
     options.value = data
     savedSnapshot.value = currentSnapshot()
-    applyInstalls(data.installs ?? [])
+    const preservedOtherTools = Object.values(installs.value).filter(
+      (job) => (job.tool ?? 'gspec') !== 'gspec',
+    )
+    applyInstalls([...preservedOtherTools, ...(data.installs ?? [])])
     toast.ok('数据库默认值已保存')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存失败'
@@ -377,10 +382,15 @@ function applyInstalled(databases: Record<string, DatabaseStatusEntry>): void {
 }
 
 async function pollStatus() {
-  if (document.hidden) return
+  if (unmounted || document.hidden || pollInFlight) return
+  pollInFlight = true
   try {
     const data = await api.selectionStatus()
-    const wasActive = Boolean(activeJob.value)
+    if (unmounted) return
+    const prevActive = activeJob.value
+    const activeKey = prevActive
+      ? Object.entries(installs.value).find(([, job]) => job === prevActive)?.[0] ?? ''
+      : ''
     applyInstalls(data.installs)
     applyInstalled(data.databases)
     if (data.gside) {
@@ -393,32 +403,48 @@ async function pollStatus() {
       }
     }
     if (data.gmlst) {
+      const nextSchemes = (gmlst.value?.schemes ?? []).map((row) => ({
+        ...row,
+        downloaded: data.gmlst?.[row.name]?.downloaded ?? row.downloaded,
+      }))
       gmlst.value = {
         ...(gmlst.value ?? { available: true, schemes: [], downloaded: 0, installs: [] }),
-        schemes: (gmlst.value?.schemes ?? []).map((row) => ({
-          ...row,
-          downloaded: data.gmlst?.[row.name]?.downloaded ?? row.downloaded,
-        })),
+        schemes: nextSchemes,
+        downloaded: nextSchemes.filter((s) => s.downloaded).length,
       }
     }
-    if (wasActive && !activeJob.value) {
-      const latest = Object.values(installs.value).find((job) => job.state === 'failed')
-      if (latest) installError.value = latest.message || `安装 ${latest.name} 失败`
+    if (activeKey && !activeJob.value) {
+      const finished = installs.value[activeKey]
+      if (finished && finished.state === 'failed') {
+        installError.value = finished.message || `安装 ${finished.name} 失败`
+      }
       await load(true)
     }
   } catch {
     // 轮询失败不打断页面；下次重试。外部 CLI 安装完成后会在这里自动出现。
+  } finally {
+    pollInFlight = false
   }
 }
 
+function scheduleNextPoll() {
+  if (unmounted) return
+  statusTimer = window.setTimeout(async () => {
+    statusTimer = undefined
+    await pollStatus()
+    scheduleNextPoll()
+  }, 4000)
+}
+
 function startStatusPolling() {
-  if (statusTimer) return
-  statusTimer = window.setInterval(() => void pollStatus(), 4000)
+  if (statusTimer || unmounted) return
+  scheduleNextPoll()
 }
 
 function stopStatusPolling() {
+  unmounted = true
   if (statusTimer) {
-    window.clearInterval(statusTimer)
+    window.clearTimeout(statusTimer)
     statusTimer = undefined
   }
 }
@@ -499,6 +525,24 @@ onBeforeUnmount(stopStatusPolling)
       </button>
     </div>
 
+    <section v-if="activeJob" class="install-banner">
+      <span class="spinner" />
+      <div class="install-banner__body">
+        <strong>正在{{ activeJob.action === 'update' ? '更新' : '安装' }} {{ activeJob.name }}…</strong>
+        <span class="card__hint">{{ activeJob.message || '下载并构建数据库，可能需要几分钟。' }}</span>
+      </div>
+    </section>
+
+    <section v-if="failedJobs.length && !activeJob" class="install-banner install-banner--failed">
+      <Icon name="alert-circle" />
+      <div class="install-banner__body">
+        <strong>最近有 {{ failedJobs.length }} 个数据库安装/更新失败</strong>
+        <span v-for="job in failedJobs" :key="job.name" class="card__hint">
+          {{ job.name }}：{{ job.message || '未知错误' }}
+        </span>
+      </div>
+    </section>
+
     <template v-if="options && activeTool === 'gspec'">
       <section class="stat-strip">
         <div class="stat-strip__item">
@@ -516,24 +560,6 @@ onBeforeUnmount(stopStatusPolling)
         <div class="stat-strip__item">
           <span class="stat-strip__label"><Icon name="folder" :size="14" /> gspec 目录</span>
           <strong class="mono">{{ options.catalog_available ? '可用' : '不可用' }}</strong>
-        </div>
-      </section>
-
-      <section v-if="activeJob" class="install-banner">
-        <span class="spinner" />
-        <div class="install-banner__body">
-          <strong>正在{{ activeJob.action === 'update' ? '更新' : '安装' }} {{ activeJob.name }}…</strong>
-          <span class="card__hint">{{ activeJob.message || '下载并构建数据库，可能需要几分钟。' }}</span>
-        </div>
-      </section>
-
-      <section v-if="failedJobs.length && !activeJob" class="install-banner install-banner--failed">
-        <Icon name="alert-circle" />
-        <div class="install-banner__body">
-          <strong>最近有 {{ failedJobs.length }} 个数据库安装/更新失败</strong>
-          <span v-for="job in failedJobs" :key="job.name" class="card__hint">
-            {{ job.name }}：{{ job.message || '未知错误' }}
-          </span>
         </div>
       </section>
 

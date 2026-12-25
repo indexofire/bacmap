@@ -160,6 +160,8 @@ def build_curate_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
     def get_baseline(request: Request, version: int) -> dict[str, Any]:
         """单个已发布版本：摘要 + 候选视图（与预览/审批页同形）+ 聚合统计。"""
         require_permission(request, Permission.DATA_READ_ALL)
+        if version < 1 or version > (1 << 63) - 1:
+            raise NotFound(f"no baseline release: v{version}")
         db = _baseline_db()
         stored = baseline.get_release_view(db, version) if db.is_file() else None
         if stored is None:

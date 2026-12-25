@@ -101,9 +101,11 @@ def code_map(labels: list[str]) -> dict[str, list[str]]:
         code = species_code(label)
         grouped.setdefault(code, []).append(label)
     for code, members in grouped.items():
-        if len(members) > 1 and set(members) != set(INTENTIONAL_MERGES.get(code, frozenset())):
+        unique = set(members)
+        allowed = INTENTIONAL_MERGES.get(code, frozenset())
+        if len(unique) > 1 and not unique.issubset(allowed):
             raise ValueError(
-                f"species code collision: {code} ← {sorted(members)}"
+                f"species code collision: {code} ← {sorted(unique)}"
                 "（请加显式覆盖或确认有意合并）"
             )
     return grouped

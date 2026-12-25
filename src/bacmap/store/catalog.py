@@ -33,14 +33,11 @@ def samples_tsv(home: Path | str) -> Path:
 
 
 def _read_rows(path: Path) -> list[dict[str, str]]:
-    try:
-        with path.open(encoding="utf-8", newline="") as fh:
-            return [
-                {str(k): str(v or "") for k, v in row.items()}
-                for row in csv.DictReader(fh, delimiter="\t")
-            ]
-    except (OSError, UnicodeError, csv.Error):
-        return []
+    with path.open(encoding="utf-8", newline="") as fh:
+        return [
+            {str(k): str(v or "") for k, v in row.items()}
+            for row in csv.DictReader(fh, delimiter="\t")
+        ]
 
 
 @dataclass(frozen=True)
@@ -76,7 +73,10 @@ def _snapshot_cached(
     陈旧身份快照；调用方只拿到复制后的 dict，不能污染缓存对象。
     """
     del mtime_ns, ctime_ns, size, device, inode  # key 仅用于 lru_cache 失效
-    rows = _read_rows(Path(path_s))
+    try:
+        rows = _read_rows(Path(path_s))
+    except (UnicodeError, csv.Error):
+        return _EMPTY_SNAPSHOT
     counts: dict[str, int] = {}
     for row in rows:
         sample = row.get("sample", "")
@@ -116,14 +116,17 @@ def _snapshot(home: Path | str) -> _CatalogSnapshot:
         stat = path.stat()
     except OSError:
         return _EMPTY_SNAPSHOT
-    return _snapshot_cached(
-        str(path),
-        stat.st_mtime_ns,
-        stat.st_ctime_ns,
-        stat.st_size,
-        int(stat.st_dev),
-        int(stat.st_ino),
-    )
+    try:
+        return _snapshot_cached(
+            str(path),
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            stat.st_size,
+            int(stat.st_dev),
+            int(stat.st_ino),
+        )
+    except OSError:
+        return _EMPTY_SNAPSHOT
 
 
 def _require_unique(snapshot: _CatalogSnapshot) -> None:
@@ -255,8 +258,10 @@ def _apply_data_owners(
     isolate_ids: set[str],
     data_db: Path,
 ) -> None:
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     with closing(
-        sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=10)
+        sqlite3.connect(sqlite_ro_uri(data_db), uri=True, timeout=10)
     ) as conn:
         isolate_rows = _load_isolate_rows(conn, sorted(isolate_ids))
         specimen_ids = {
@@ -311,13 +316,23 @@ def library_identities(
     isolate_ids: set[str] = set()
     for sample_id in ids:
         links = _links_for_snapshot(snapshot, sample_id)
+        isolate_id = links["isolate_id"]
+        specimen_id = links["specimen_id"]
+        if isolate_id:
+            tsv_specimen = _isolate_tsv_specimen(snapshot, isolate_id)
+            if specimen_id and tsv_specimen and specimen_id != tsv_specimen:
+                raise IdentityConflictError(
+                    f"conflicting specimen link for isolate {isolate_id!r}: "
+                    f"library={specimen_id!r}, samples.tsv={tsv_specimen!r}"
+                )
+            if not specimen_id and tsv_specimen:
+                specimen_id = tsv_specimen
+            isolate_ids.add(isolate_id)
         result[sample_id] = {
-            "isolate_id": links["isolate_id"],
-            "specimen_id": links["specimen_id"],
+            "isolate_id": isolate_id,
+            "specimen_id": specimen_id,
             "owner_user_id": "",
         }
-        if links["isolate_id"]:
-            isolate_ids.add(links["isolate_id"])
 
     data_db = Path(home) / "data" / "bacmap.sqlite"
     if data_db.is_file():
@@ -362,6 +377,28 @@ def _isolate_tsv_specimen(snapshot: _CatalogSnapshot, isolate_id: str) -> str:
     return specimens[0] if specimens else ""
 
 
+def isolate_tsv_specimen(home: Path | str, isolate_id: str) -> str:
+    """samples.tsv 中某菌株映射到的唯一样本 ID；冲突时抛 IdentityConflictError。"""
+    if not isolate_id:
+        return ""
+    snapshot = _snapshot(home)
+    _require_unique(snapshot)
+    return _isolate_tsv_specimen(snapshot, isolate_id)
+
+
+def specimen_tsv_isolates(home: Path | str, specimen_id: str) -> tuple[str, ...]:
+    """samples.tsv 中映射到某样本的全部非空 isolate_id（去重排序）。"""
+    if not specimen_id:
+        return ()
+    snapshot = _snapshot(home)
+    _require_unique(snapshot)
+    isolates = {
+        _identity_from_row(snapshot.rows[idx])[0]
+        for idx in snapshot.specimen_indices.get(specimen_id, ())
+    }
+    return tuple(sorted(iso for iso in isolates if iso))
+
+
 def owner_for_isolate(home: Path | str, isolate_id: str) -> str:
     """菌株有效归属（specimen.owner > isolate.owner），与 catalog 同一规则。"""
     snapshot = _snapshot(home)
@@ -370,8 +407,10 @@ def owner_for_isolate(home: Path | str, isolate_id: str) -> str:
     db = Path(home) / "data" / "bacmap.sqlite"
     if not db.is_file():
         return ""
+    from bacmap.store._sqlite import sqlite_ro_uri
+
     with closing(
-        sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10)
     ) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(

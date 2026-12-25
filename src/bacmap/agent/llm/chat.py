@@ -13,9 +13,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
+import inspect
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -259,7 +263,7 @@ def _attachment_content_class(
                 text = carry + raw.decode("utf-8", errors="replace")
                 if first_chunk:
                     first_chunk = False
-                    first_line = text.splitlines()[0] if text else ""
+                    first_line = (text.splitlines()[0] if text else "").lstrip("\ufeff")
                     if _CSV_D4_HEADER_RE.search(first_line):
                         return DataClass.D4
                     if _CSV_D3_HEADER_RE.search(first_line):
@@ -737,7 +741,36 @@ class _TaskTooling:
         rows = self._engine.list_tasks(limit, task_type=task_type or "")
         return _dump({"items": [self._redact(dict(r)) for r in rows]})
 
-    def _structural_result_class(
+    def _read_task_params(self, task_id: str) -> dict[str, Any] | None:
+        import sqlite3
+        from contextlib import closing
+
+        home = getattr(self._engine, "home", None)
+        if not home:
+            return None
+        db = Path(home) / "tasks.sqlite"
+        if not db.is_file():
+            return None
+        from bacmap.store._sqlite import sqlite_ro_uri
+
+        try:
+            with closing(
+                sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=5.0)
+            ) as conn:
+                row = conn.execute(
+                    "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None or not row[0]:
+            return {}
+        try:
+            parsed = json.loads(str(row[0]))
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _structural_result_class(  # noqa: C901 — ADR-16 任务结果结构分级判定
         self, task_id: str, result: dict[str, Any]
     ) -> DataClass:
         """Derive minimum ADR-16 DataClass for a task's workflow_result."""
@@ -751,7 +784,17 @@ class _TaskTooling:
         if isinstance(task, dict):
             task_type = str(task.get("task_type") or "").strip().lower()
             raw_params = task.get("params")
-            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+            params: dict[str, Any]
+            if isinstance(raw_params, dict):
+                params = raw_params
+            else:
+                loaded_params = self._read_task_params(task_id)
+                if loaded_params is None:
+                    if task_type in {"mine", "research"}:
+                        return DataClass.D4
+                    params = {}
+                else:
+                    params = loaded_params
             declared_raw = str(params.get("input_data_class") or "").strip().upper()
             declared = DataClass.D0
             if declared_raw in {"D0", "D1", "D2", "D3", "D4"}:
@@ -760,6 +803,28 @@ class _TaskTooling:
                 return DataClass.D4
             if task_type in {"mine", "write"}:
                 return max(DataClass.D3, declared)
+            if task_type == "research":
+                dag_dc = DataClass.D0
+                dag_spec = params.get("dag")
+                if isinstance(dag_spec, dict) and dag_spec.get("data_class") is not None:
+                    try:
+                        dag_dc = DataClass(int(dag_spec["data_class"]))
+                    except (TypeError, ValueError):
+                        return DataClass.D4
+                home = getattr(self._engine, "home", None)
+                if home:
+                    try:
+                        from bacmap.research.dagstore import DagStore
+
+                        with DagStore(Path(home)) as dstore:
+                            run_row = dstore.get_run(task_id)
+                        if run_row is not None and run_row.get("data_class") is not None:
+                            dag_dc = max(dag_dc, DataClass(int(run_row["data_class"])))
+                    except Exception:
+                        logger.debug(
+                            "dag run lookup failed for %s", task_id, exc_info=True
+                        )
+                return max(DataClass.D2, declared, dag_dc)
             return max(DataClass.D2, declared)
         # Fallback for synthetic stubs without get_task() after status() succeeded:
         if "record" in result:
@@ -811,14 +876,18 @@ class _TaskTooling:
                         f"effective ceiling {self._ceiling.name}"
                     )
                     if isinstance(result.get("gates"), dict):
-                        out["gates"] = {
-                            str(k): {
-                                "verdict": (
-                                    v.get("verdict") if isinstance(v, dict) else str(v)
-                                )
+                        raw_gates = result["gates"]
+                        if "verdict" in raw_gates:
+                            gate_name = str(raw_gates.get("gate") or "gate")
+                            out["gates"] = {
+                                gate_name: {"verdict": str(raw_gates.get("verdict") or "")}
                             }
-                            for k, v in result["gates"].items()
-                        }
+                        else:
+                            out["gates"] = {
+                                str(k): {"verdict": str(v.get("verdict") or "")}
+                                for k, v in raw_gates.items()
+                                if isinstance(v, dict)
+                            }
                     return _dump(out)
                 scrubbed = _scrub_host_paths(result)
                 serialized = _dump(scrubbed)
@@ -1034,10 +1103,24 @@ class _PlanTooling:
             )
         return rec
 
-    def _check_user_tasks(self, tasks: list[Any]) -> str | None:
+    def _check_user_tasks(self, tasks: list[Any]) -> str | None:  # noqa: C901 — 计划任务权限与宿主路径集中校验
+        from bacmap.agent.sandbox.access import (
+            PROTECTED_HOME_DIRS,
+            PROTECTED_HOME_FILES,
+            InputPathError,
+            validate_input_path,
+        )
         from bacmap.core.pipeline.definitions import SAFE_PIPELINE_NAME_RE
-        from bacmap.tasks.params import AnalyzeParams, ReanalyzeParams
+        from bacmap.tasks.params import (
+            AnalyzeParams,
+            MineParams,
+            ReanalyzeParams,
+            ResearchParams,
+        )
 
+        home_root = Path(self._engine.home).resolve()
+        protected_dirs = PROTECTED_HOME_DIRS
+        protected_files = PROTECTED_HOME_FILES
         for t in tasks:
             if (
                 isinstance(t, AnalyzeParams)
@@ -1050,6 +1133,32 @@ class _PlanTooling:
                         "不允许传入宿主本地 YAML 文件路径"
                     }
                 )
+            host_paths: list[str] = []
+            if isinstance(t, AnalyzeParams):
+                host_paths.extend(p for p in (t.fasta_dir, t.fastq_dir) if p)
+            elif isinstance(t, MineParams):
+                host_paths.extend(p for p in t.input_paths if p)
+            elif isinstance(t, ResearchParams):
+                host_paths.extend(p for p in (t.data_path, t.code_path) if p)
+                src = str(t.source or "").strip()
+                if src and not src.lower().startswith(("http://", "https://")):
+                    host_paths.append(src)
+            for raw_path in host_paths:
+                try:
+                    resolved = validate_input_path(raw_path)
+                except InputPathError as exc:
+                    return _dump({"error": f"rejected plan input path: {exc}"})
+                if resolved == home_root or resolved.is_relative_to(home_root):
+                    rel = resolved.relative_to(home_root)
+                    if (
+                        not rel.parts
+                        or rel.parts[0] in protected_dirs
+                        or rel.name in protected_files
+                        or ".sqlite" in rel.name.lower()
+                    ):
+                        return _dump(
+                            {"error": "rejected plan input path inside protected bacmap home area"}
+                        )
         role_def = _actor_role_def(self._actor)
         if role_def is not None:
             for t in tasks:
@@ -1066,6 +1175,10 @@ class _PlanTooling:
                 if isinstance(t, AnalyzeParams) and (t.fasta_dir or t.fastq_dir):
                     return _dump(
                         {"error": "普通用户角色不能通过计划访问宿主目录（fasta_dir/fastq_dir）"}
+                    )
+                if isinstance(t, AnalyzeParams) and t.sample_sheet_id:
+                    return _dump(
+                        {"error": "普通用户角色不能在对话计划中直接引用 sample_sheet_id"}
                     )
                 if isinstance(t, (AnalyzeParams, ReanalyzeParams)) and t.samples:
                     denied = [
@@ -1210,11 +1323,26 @@ class _GaxisChatTooling:
         self._upstream = build_upstream(profile)
         return self._upstream
 
-    _HOME_PROTECTED_DIRS = frozenset({"data", "config", "imports", "uploads"})
+    _HOME_PROTECTED_DIRS = frozenset(
+        {
+            "data",
+            "config",
+            "imports",
+            "uploads",
+            "research",
+            "backups",
+            "workflows",
+            "auth",
+            "chat",
+            "logs",
+            "workspaces",
+        }
+    )
     _HOME_PROTECTED_FILES = frozenset(
         {
             "personal.json",
             "config.toml",
+            "config.local.yaml",
             "runs.sqlite",
             "tasks.sqlite",
             "gom.sqlite",
@@ -2292,7 +2420,7 @@ class BuiltinChatBackend:
         try:
             from bacmap.interfaces.web.auth import WebAuthConfig
 
-            return not WebAuthConfig.from_env(None).enabled
+            return not WebAuthConfig.from_env(os.environ.get("BACMAP_WEB_TOKEN")).enabled
         except Exception as exc:
             logger.debug("chat: web auth check failed: %s", exc)
             return False
@@ -2527,7 +2655,7 @@ class BuiltinChatBackend:
             else:
                 included_classes.append(metadata_class)
             if ceiling < DataClass.D4:
-                content_class = _attachment_content_class(item)
+                content_class = _attachment_content_class(item, stop_above=ceiling)
                 if content_class > ceiling:
                     audit_llm_event(
                         "llm.block",
@@ -2589,6 +2717,24 @@ class BuiltinChatBackend:
 
         return build_openai_model(endpoint)
 
+    @staticmethod
+    async def _close_model_client(model: Any) -> None:
+        provider = getattr(model, "_provider", None) or getattr(model, "provider", None)
+        client = getattr(provider, "client", None) if provider is not None else None
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+        http_client = getattr(client, "_client", None) if client is not None else None
+        aclose_fn = getattr(http_client, "aclose", None)
+        if callable(aclose_fn):
+            with contextlib.suppress(Exception):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+
     async def run_stream(self, ctx: ChatRunContext) -> AsyncIterator[AgUiEvent]:
         yield RunStartedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
         role = self._policy_role(ctx.actor)
@@ -2616,8 +2762,13 @@ class BuiltinChatBackend:
         yield StepStartedEvent(stepName="policy_check")
         history = self._model_history(ctx.history, ceiling=ceiling)
         try:
-            context_redacted = self._enforce_turn_policy(
-                endpoint, ceiling, ctx, history, role=role
+            context_redacted = await asyncio.to_thread(
+                self._enforce_turn_policy,
+                endpoint,
+                ceiling,
+                ctx,
+                history,
+                role=role,
             )
         except DataClassViolationError as exc:
             yield StepFinishedEvent(stepName="policy_check")
@@ -2646,11 +2797,13 @@ class BuiltinChatBackend:
                     {"op": "replace", "path": "/phase", "value": "running"},
                 ]
             )
+        queue_cleared = not was_queued
         try:
             async with limiter.async_slot(
                 acquire_timeout=float(endpoint.request_timeout_s)
             ):
                 if was_queued:
+                    queue_cleared = True
                     yield CustomEvent(
                         name="bacmap.queue_status",
                         value={"queued": False, "endpoint": endpoint.name},
@@ -2662,25 +2815,39 @@ class BuiltinChatBackend:
                         ]
                     )
                 side = _SideEventBuffer()
-                agent = Agent(
-                    self._build_model(endpoint),
-                    instructions=self._instructions(ctx, ceiling=ceiling),
-                    tools=self._build_tools(
-                        ctx, ceiling, side, endpoint.location, endpoint=endpoint
-                    ),
-                    model_settings=_model_settings(endpoint),
-                    retries=0,
-                )
-                async for event in self._stream_agent(
-                    agent, ctx, side, ceiling, history=history
-                ):
-                    yield event
+                built_model = self._build_model(endpoint)
+                owns_model = self._model_override is None
+                try:
+                    agent = Agent(
+                        built_model,
+                        instructions=self._instructions(ctx, ceiling=ceiling),
+                        tools=self._build_tools(
+                            ctx, ceiling, side, endpoint.location, endpoint=endpoint
+                        ),
+                        model_settings=_model_settings(endpoint),
+                        retries=0,
+                    )
+                    async for event in self._stream_agent(
+                        agent, ctx, side, ceiling, history=history
+                    ):
+                        yield event
+                finally:
+                    if owns_model:
+                        await self._close_model_client(built_model)
         except Exception as exc:
             logger.warning("chat builtin run failed: %s", exc, exc_info=True)
+            if not queue_cleared:
+                yield CustomEvent(
+                    name="bacmap.queue_status",
+                    value={"queued": False, "endpoint": endpoint.name},
+                )
+                yield StateDeltaEvent(
+                    delta=[{"op": "replace", "path": "/queue_waiting", "value": False}]
+                )
             yield RunErrorEvent(message=_safe_error(exc))
             return
 
-    async def _stream_agent(
+    async def _stream_agent(  # noqa: C901 — AG-UI 模型/工具节点状态机
         self,
         agent: Any,
         ctx: ChatRunContext,
@@ -2702,41 +2869,50 @@ class BuiltinChatBackend:
                             delta=[{"op": "replace", "path": "/phase", "value": "running"}]
                         )
                     yield StepStartedEvent(stepName="model_turn")
-                    async with node.stream(run.ctx) as req_stream:
-                        async for event in self._stream_model_events(req_stream, ctx):
-                            yield event
+                    try:
+                        async with node.stream(run.ctx) as req_stream:
+                            async for event in self._stream_model_events(req_stream, ctx):
+                                yield event
+                    except Exception:
+                        yield StepFinishedEvent(stepName="model_turn")
+                        raise
                     yield StepFinishedEvent(stepName="model_turn")
                 elif isinstance(node, CallToolsNode):
                     tool_step_open = False
-                    async with node.stream(run.ctx) as handle_stream:
-                        async for event in self._stream_tool_events(handle_stream, side):
-                            if not tool_step_open:
-                                tool_step_open = True
-                                if phase != "tools":
-                                    phase = "tools"
-                                    yield StateDeltaEvent(
-                                        delta=[
-                                            {
-                                                "op": "replace",
-                                                "path": "/phase",
-                                                "value": "tools",
-                                            }
-                                        ]
-                                    )
-                                yield StepStartedEvent(stepName="tool_execution")
-                            if (
-                                isinstance(event, CustomEvent)
-                                and event.name == "bacmap.plan_card"
-                                and isinstance(event.value, dict)
-                                and event.value.get("state") == "awaiting_confirmation"
-                            ):
-                                pending_interrupt = {
-                                    "type": "plan_confirmation",
-                                    "plan_id": str(event.value.get("plan_id") or ""),
-                                    "version": event.value.get("version"),
-                                    "plan_hash": str(event.value.get("plan_hash") or ""),
-                                }
-                            yield event
+                    try:
+                        async with node.stream(run.ctx) as handle_stream:
+                            async for event in self._stream_tool_events(handle_stream, side):
+                                if not tool_step_open:
+                                    tool_step_open = True
+                                    if phase != "tools":
+                                        phase = "tools"
+                                        yield StateDeltaEvent(
+                                            delta=[
+                                                {
+                                                    "op": "replace",
+                                                    "path": "/phase",
+                                                    "value": "tools",
+                                                }
+                                            ]
+                                        )
+                                    yield StepStartedEvent(stepName="tool_execution")
+                                if (
+                                    isinstance(event, CustomEvent)
+                                    and event.name == "bacmap.plan_card"
+                                    and isinstance(event.value, dict)
+                                    and event.value.get("state") == "awaiting_confirmation"
+                                ):
+                                    pending_interrupt = {
+                                        "type": "plan_confirmation",
+                                        "plan_id": str(event.value.get("plan_id") or ""),
+                                        "version": event.value.get("version"),
+                                        "plan_hash": str(event.value.get("plan_hash") or ""),
+                                    }
+                                yield event
+                    except Exception:
+                        if tool_step_open:
+                            yield StepFinishedEvent(stepName="tool_execution")
+                        raise
                     if tool_step_open:
                         yield StepFinishedEvent(stepName="tool_execution")
         yield StateDeltaEvent(
@@ -2752,39 +2928,49 @@ class BuiltinChatBackend:
         else:
             yield RunFinishedEvent(threadId=ctx.thread_id, runId=ctx.run_id)
 
-    async def _stream_model_events(
+    async def _stream_model_events(  # noqa: C901 — 流式思考/文本段闭合处理
         self, req_stream: Any, ctx: ChatRunContext
     ) -> AsyncIterator[AgUiEvent]:
         text_ids: dict[int, str] = {}
         thinking_open: dict[int, bool] = {}
-        async for event in req_stream:
-            if isinstance(event, PartStartEvent):
-                async for out in self._part_start_events(event, text_ids, thinking_open):
-                    yield out
-            elif isinstance(event, PartDeltaEvent):
-                delta = event.delta
-                if isinstance(delta, ThinkingPartDelta) and delta.content_delta:
-                    if not thinking_open.get(event.index):
-                        # 部分实现在 delta 前不发 PartStart——懒开思考段，避免前端悬空。
-                        thinking_open[event.index] = True
-                        yield ThinkingStartEvent()
-                        yield ThinkingTextMessageStartEvent()
-                    yield ThinkingTextMessageContentEvent(delta=delta.content_delta)
-                elif isinstance(delta, TextPartDelta) and delta.content_delta:
-                    mid = text_ids.get(event.index)
-                    if mid is None:
-                        # 部分实现在 delta 前不发 PartStart——懒开文本段，避免丢字。
-                        mid = new_id("cm_msg_")
-                        text_ids[event.index] = mid
-                        yield TextMessageStartEvent(messageId=mid)
-                    yield TextMessageContentEvent(messageId=mid, delta=delta.content_delta)
-            elif isinstance(event, PartEndEvent):
-                part = event.part
-                if isinstance(part, ThinkingPart) and thinking_open.pop(event.index, False):
-                    yield ThinkingTextMessageEndEvent()
-                    yield ThinkingEndEvent()
-                elif isinstance(part, TextPart) and event.index in text_ids:
-                    yield TextMessageEndEvent(messageId=text_ids.pop(event.index))
+        try:
+            async for event in req_stream:
+                if isinstance(event, PartStartEvent):
+                    async for out in self._part_start_events(event, text_ids, thinking_open):
+                        yield out
+                elif isinstance(event, PartDeltaEvent):
+                    delta = event.delta
+                    if isinstance(delta, ThinkingPartDelta) and delta.content_delta:
+                        if not thinking_open.get(event.index):
+                            # 部分实现在 delta 前不发 PartStart——懒开思考段，避免前端悬空。
+                            thinking_open[event.index] = True
+                            yield ThinkingStartEvent()
+                            yield ThinkingTextMessageStartEvent()
+                        yield ThinkingTextMessageContentEvent(delta=delta.content_delta)
+                    elif isinstance(delta, TextPartDelta) and delta.content_delta:
+                        mid = text_ids.get(event.index)
+                        if mid is None:
+                            # 部分实现在 delta 前不发 PartStart——懒开文本段，避免丢字。
+                            mid = new_id("cm_msg_")
+                            text_ids[event.index] = mid
+                            yield TextMessageStartEvent(messageId=mid)
+                        yield TextMessageContentEvent(messageId=mid, delta=delta.content_delta)
+                elif isinstance(event, PartEndEvent):
+                    part = event.part
+                    if isinstance(part, ThinkingPart) and thinking_open.pop(event.index, False):
+                        yield ThinkingTextMessageEndEvent()
+                        yield ThinkingEndEvent()
+                    elif isinstance(part, TextPart) and event.index in text_ids:
+                        yield TextMessageEndEvent(messageId=text_ids.pop(event.index))
+        except Exception:
+            for _index in sorted(thinking_open):
+                yield ThinkingTextMessageEndEvent()
+                yield ThinkingEndEvent()
+            thinking_open.clear()
+            for index in sorted(text_ids):
+                yield TextMessageEndEvent(messageId=text_ids[index])
+            text_ids.clear()
+            raise
         # 流中断/上游缺 PartEnd：关闭仍开放的思考段与文本消息，前端不得悬停。
         for _index in sorted(thinking_open):
             yield ThinkingTextMessageEndEvent()

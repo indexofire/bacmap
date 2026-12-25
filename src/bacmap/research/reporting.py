@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -344,6 +345,15 @@ def checklist_for_study(home: Path | str, study_id: str) -> Checklist:
         )
 
 
+def _escape_md_cell(value: Any) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(value if value is not None else "")).strip()
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _escape_tsv_cell(value: Any) -> str:
+    return re.sub(r"[\r\n\t]+", " ", str(value if value is not None else "")).strip()
+
+
 def checklist_markdown(checklist: Checklist) -> str:
     lines = [
         f"# STROBE checklist draft — {checklist.study_id}",
@@ -356,8 +366,9 @@ def checklist_markdown(checklist: Checklist) -> str:
     for item in checklist.items:
         evidence = "; ".join(item.evidence) if item.evidence else item.note
         lines.append(
-            f"| {item.item_id} | {item.section} | {item.requirement} | "
-            f"{item.status} | {evidence} |"
+            f"| {_escape_md_cell(item.item_id)} | {_escape_md_cell(item.section)} | "
+            f"{_escape_md_cell(item.requirement)} | {_escape_md_cell(item.status)} | "
+            f"{_escape_md_cell(evidence)} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -407,18 +418,33 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
             session_dir = (artifacts_dir / sid).resolve()
             if not session_dir.is_relative_to(artifacts_dir.resolve()):
                 continue
+            session_source_root = (research_root / sid).resolve()
+            if not session_source_root.is_relative_to(research_root):
+                artifact_blockers.append(
+                    f"session {sid} has invalid research artifact directory"
+                )
+                continue
             for artifact in research.list_artifacts(session.session_id):
                 source = Path(artifact.path)
                 try:
                     resolved_source = source.resolve()
                 except OSError:
+                    artifact_blockers.append(
+                        f"session {sid} artifact {artifact.kind.value} path cannot be resolved"
+                    )
                     continue
-                # 只允许复制 research 目录内真实存在的产物，防止伪造路径把
-                # 任意本机文件（如 /etc/passwd）打进投稿包。
-                if (
-                    not resolved_source.is_relative_to(research_root)
-                    or not resolved_source.is_file()
-                ):
+                # 只允许复制当前 session 专属目录内真实存在的产物，防止伪造路径或
+                # 跨 session（如 D3/D4 会话）文件打进投稿包。
+                if not resolved_source.is_relative_to(session_source_root):
+                    artifact_blockers.append(
+                        f"session {sid} artifact {artifact.kind.value} is outside "
+                        "session artifact directory"
+                    )
+                    continue
+                if not resolved_source.is_file():
+                    artifact_blockers.append(
+                        f"session {sid} artifact {artifact.kind.value} is missing on disk"
+                    )
                     continue
                 if _sha256(resolved_source) != artifact.sha256:
                     artifact_blockers.append(
@@ -427,10 +453,15 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
                     )
                     continue
                 session_dir.mkdir(exist_ok=True)
-                # Keep the source file name: a session can carry several figures
-                # of the same kind (e.g. figure.svg + figure_forest.svg) and a
-                # kind-based name would silently overwrite the earlier copy.
-                dest = session_dir / f"{resolved_source.stem}{resolved_source.suffix.lower()}"
+                # Preserve relative path under session_source_root and disambiguate
+                # collisions so distinct artifacts with the same filename never clobber.
+                rel = resolved_source.relative_to(session_source_root)
+                dest = session_dir / rel.with_suffix(rel.suffix.lower())
+                if dest.exists():
+                    dest = dest.with_name(
+                        f"{dest.stem}_{artifact.sha256[:8]}{dest.suffix}"
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved_source, dest)
                 files.append(
                     PackageFile(
@@ -458,8 +489,9 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
         "analysis_id\tanalysis_type\ttitle\tresult_sha256\tcreated_at"
     ]
     tsv_lines += [
-        f"{item.analysis_id}\t{item.analysis_type}\t{item.title}\t"
-        f"{item.result_sha256}\t{item.created_at}"
+        f"{_escape_tsv_cell(item.analysis_id)}\t{_escape_tsv_cell(item.analysis_type)}\t"
+        f"{_escape_tsv_cell(item.title)}\t{_escape_tsv_cell(item.result_sha256)}\t"
+        f"{_escape_tsv_cell(item.created_at)}"
         for item in analyses
     ]
     analyses_tsv.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")

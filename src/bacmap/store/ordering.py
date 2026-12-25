@@ -81,13 +81,13 @@ def sort_dicts(
 
     与 :func:`order_clause` 语义一致：缺失值最后、同值按 tiebreak 升序。
     """
-    key, _ = resolve(fields, sort, default)
+    _, attr = resolve(fields, sort, default)
     items = list(rows)
-    present = [row for row in items if not _is_missing(row.get(key))]
-    missing = [row for row in items if _is_missing(row.get(key))]
+    present = [row for row in items if not _is_missing(row.get(attr))]
+    missing = [row for row in items if _is_missing(row.get(attr))]
     # 先按 tiebreak 排好，再按值稳定排序：同值时保留 tiebreak 升序（降序也是），
     # 与 order_clause 的 ", {tiebreak} ASC" 语义一致。
     present.sort(key=lambda row: _tiebreak_key(row, tiebreak))
-    present.sort(key=lambda row: _value_key(row.get(key)), reverse=order == "desc")
+    present.sort(key=lambda row: _value_key(row.get(attr)), reverse=order == "desc")
     missing.sort(key=lambda row: _tiebreak_key(row, tiebreak))
     return present + missing

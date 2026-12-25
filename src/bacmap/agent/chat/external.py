@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from bacmap.agent.chat.agui import CustomEvent
 from bacmap.agent.chat.config import ExternalAgentConfig
 from bacmap.agent.chat.types import ChatBackend, ChatRunContext
+from bacmap.agent.llm.gateway import DataClassViolationError
 
 TOOL_RESULT_WIRE_LIMIT = 16_000
 _SAFE_RESOURCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -757,32 +758,121 @@ def extract_bacmap_cards(
 
 
 def _effective_history_backends(history: list[Any]) -> list[str]:
-    """Infer effective backend_id per message (pairs untagged user turns with reply)."""
+    """Infer effective backend_id per message (pairs untagged turns with reply/request)."""
     effective = [str(getattr(msg, "backend_id", "") or "").strip() for msg in history]
+    # Forward pass: associate an untagged assistant reply with its preceding tagged user turn.
     for idx, msg in enumerate(history):
-        if effective[idx] or getattr(msg, "role", "") != "user":
+        if effective[idx] or getattr(msg, "role", "") != "assistant":
             continue
-        if idx + 1 < len(history) and getattr(history[idx + 1], "role", "") == "assistant":
-            next_backend = effective[idx + 1]
-            if next_backend:
-                effective[idx] = next_backend
+        if idx > 0 and getattr(history[idx - 1], "role", "") == "user" and effective[idx - 1]:
+            effective[idx] = effective[idx - 1]
+    # Backward pass: pair an untagged user prompt with its immediate tagged assistant reply.
+    for idx in range(len(history) - 1, -1, -1):
+        if effective[idx] or getattr(msg := history[idx], "role", "") != "user":
+            continue
+        if idx + 1 < len(history) and effective[idx + 1]:
+            next_role = getattr(history[idx + 1], "role", "")
+            if next_role == "assistant":
+                effective[idx] = effective[idx + 1]
     return effective
 
 
-def format_prompt_with_context(
+def enforce_external_policy(
+    ctx: ChatRunContext,
+    *,
+    backend_id: str = "",
+    home: Path | None = None,
+) -> Any:
+    """Enforce ADR-16 DataPolicy ceiling on prompts sent to external chat backends.
+
+    External adapters may forward prompts to cloud LLMs or untrusted external
+    harnesses, so the ceiling is capped at ``min(cloud_max_data_class,
+    ai_max_data_class, D2)`` unless ``BACMAP_DEBUG_ALLOW_CLOUD_D4`` is enabled.
+    """
+    from bacmap.agent.llm.endpoints import load_llm_config
+    from bacmap.agent.llm.gateway import audit_llm_event, classify_text_data_class
+    from bacmap.config import config_path, debug_allow_cloud_d4
+    from bacmap.tools.spec import DataClass
+
+    ceiling = DataClass.D1
+    if home is not None:
+        cfg_file = config_path(home)
+        try:
+            llm_cfg = load_llm_config(cfg_file)
+            policy = llm_cfg.policy
+            cloud_max = (
+                policy.cloud_max_data_class
+                if isinstance(policy.cloud_max_data_class, DataClass)
+                else DataClass[str(policy.cloud_max_data_class)]
+            )
+            ai_max = (
+                policy.ai_max_data_class
+                if isinstance(policy.ai_max_data_class, DataClass)
+                else DataClass[str(policy.ai_max_data_class)]
+            )
+            ceiling = (
+                min(cloud_max, ai_max)
+                if debug_allow_cloud_d4(home)
+                else min(cloud_max, ai_max, DataClass.D2)
+            )
+        except Exception:
+            # Fail closed on malformed/conflicting config while still honoring ai_max=D0.
+            ceiling = DataClass.D0
+            if cfg_file.is_file():
+                try:
+                    import tomllib
+
+                    raw_cfg = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+                    dp = (raw_cfg.get("llm") or {}).get("data_policy") or {}
+                    raw_ai = str(dp.get("ai_max_data_class") or "").strip().upper()
+                    if raw_ai in {"D0", "D1", "D2", "D3", "D4"}:
+                        ceiling = min(DataClass[raw_ai], DataClass.D1)
+                    else:
+                        ceiling = DataClass.D1
+                except Exception:
+                    ceiling = DataClass.D0
+            else:
+                ceiling = DataClass.D1
+    elif debug_allow_cloud_d4():
+        ceiling = DataClass.D1
+
+    msg_class = classify_text_data_class(ctx.message)
+    if msg_class > ceiling:
+        audit_llm_event(
+            "llm.block",
+            purpose="chat.external",
+            endpoint=backend_id or ctx.backend_id or "external",
+            location="external",
+            data_class=msg_class,
+            ceiling=ceiling,
+            role=ctx.actor.role,
+            reason="external_prompt_exceeds_ceiling",
+        )
+        raise DataClassViolationError(
+            f"external chat message {msg_class.name} exceeds ADR-16 ceiling {ceiling.name}"
+        )
+    return ceiling
+
+
+def format_prompt_with_context(  # noqa: C901 — 历史回放与页面分级过滤
     ctx: ChatRunContext,
     *,
     include_history: bool = True,
     max_history_messages: int = HISTORY_REPLAY_MESSAGES,
     backend_id: str | None = None,
+    max_data_class: Any = None,
 ) -> str:
     """页面上下文与受限持久化历史折叠为头部提示（提示层面，不构成权限依据）。
 
     外部 Harness 进程/HTTP 会话重建时由适配器传入 ``include_history=True``
     回放最近文本历史；常驻进程复用的轮次传入 False 避免重复喂入。
     为防止内置后端（可能含本地 D4 数据）或其他后端的历史在切换后端时越界
-    外泄，仅回放归属同一后端（或无其他后端标记的同会话历史）的消息。
+    外泄，仅回放归属同一后端且满足 ADR-16 分级上限的历史消息。
     """
+    from bacmap.agent.llm.gateway import classify_text_data_class
+    from bacmap.tools.spec import DataClass
+
+    ceiling = max_data_class if isinstance(max_data_class, DataClass) else DataClass.D2
     parts: list[str] = []
     if include_history and ctx.history:
         target_backend = (
@@ -790,16 +880,22 @@ def format_prompt_with_context(
         ).strip()
         window = list(ctx.history[-max(1, max_history_messages):])
         backends = _effective_history_backends(window)
+        has_tagged = any(backends)
         lines: list[str] = []
         for msg, msg_backend in zip(window, backends, strict=True):
             if msg.role not in ("user", "assistant"):
                 continue
             if msg_backend == "builtin":
                 continue
-            if msg_backend and target_backend and msg_backend != target_backend:
-                continue
+            if target_backend:
+                if msg_backend and msg_backend != target_backend:
+                    continue
+                if has_tagged and not msg_backend:
+                    continue
             content = msg.content.strip()
             if not content:
+                continue
+            if classify_text_data_class(content) > ceiling:
                 continue
             if len(content) > HISTORY_REPLAY_CHARS:
                 content = content[:HISTORY_REPLAY_CHARS] + "…"
@@ -812,10 +908,20 @@ def format_prompt_with_context(
             )
     page = ctx.page_context
     if page and (page.entity_type or page.route):
-        bits = page.entity_type or "page"
+        page_dc = str(getattr(page, "data_class", "") or "").strip().upper()
+        page_level = (
+            DataClass[page_dc]
+            if page_dc in {"D0", "D1", "D2", "D3", "D4"}
+            else DataClass.D0
+        )
         if page.entity_id:
-            bits = f"{bits} {page.entity_id}"
-        parts.append(f"[bacmap context: {bits} ({page.route})]")
+            page_level = max(page_level, DataClass.D2)
+        page_probe = f"{page.entity_type} {page.entity_id} {page.route}"
+        if page_level <= ceiling and classify_text_data_class(page_probe) <= ceiling:
+            bits = page.entity_type or "page"
+            if page.entity_id:
+                bits = f"{bits} {page.entity_id}"
+            parts.append(f"[bacmap context: {bits} ({page.route})]")
     parts.append(ctx.message)
     return "\n\n".join(parts)
 

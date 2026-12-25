@@ -68,13 +68,12 @@ def _record(
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             try:
-                # 只更新非终态任务：终态（succeeded/failed/cancelled）的
-                # updated_at/finished_at/current_step 都是冻结审计字段。
+                # 只更新运行中任务：终态（succeeded/failed/cancelled）与 paused /
+                # awaiting_approval 的 current_step/updated_at 均不得被迟到事件覆盖。
                 changed = bool(
                     conn.execute(
                         "UPDATE tasks SET current_step = ?, updated_at = ?"
-                        " WHERE task_id = ? AND state NOT IN"
-                        " ('succeeded','failed','cancelled')",
+                        " WHERE task_id = ? AND state = 'running'",
                         (step, datetime.now(UTC).isoformat(), task_id),
                     ).rowcount
                 )

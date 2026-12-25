@@ -75,6 +75,7 @@ class StepWatcher:
         self._since = since
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
         # (step, subject) 首次发现去重；path → (size, mtime_ns) 稳定性签名
         self._seen: set[tuple[str, str]] = set()
         self._signatures: dict[Path, tuple[int, int]] = {}
@@ -97,10 +98,13 @@ class StepWatcher:
         """停止轮询并做最后一次扫描（收尾产物大多已完整写盘）。"""
         self._stop.set()
         thread = self._thread
+        still_alive = False
         if thread is not None:
             thread.join(timeout=timeout)
-            self._thread = None
-        if self.enabled:
+            still_alive = thread.is_alive()
+            if not still_alive:
+                self._thread = None
+        if self.enabled and not still_alive:
             try:
                 self.scan(force=True)
             except Exception:
@@ -131,7 +135,10 @@ class StepWatcher:
         return emitted
 
     def _check(self, key: str, subject: str, path: Path, force: bool) -> int:
-        if (key, subject) in self._seen or not path.is_file():
+        with self._lock:
+            if (key, subject) in self._seen:
+                return 0
+        if not path.is_file():
             return 0
         try:
             stat = path.stat()
@@ -140,14 +147,16 @@ class StepWatcher:
         if stat.st_size == 0:
             return 0  # 空文件多为写入中途，等下一轮
         if self._since is not None and stat.st_mtime < self._since - 1:
-            self._seen.add((key, subject))  # 旧产物直接标记，避免每轮重复 stat 判断
             return 0
         signature = (stat.st_size, stat.st_mtime_ns)
         # 稳定性：同一文件连续两轮签名不变才认为写完（避免半截 JSON/TSV）。
-        if not force and self._signatures.get(path) != signature:
-            self._signatures[path] = signature
-            return 0
-        self._seen.add((key, subject))
+        with self._lock:
+            if (key, subject) in self._seen:
+                return 0
+            if not force and self._signatures.get(path) != signature:
+                self._signatures[path] = signature
+                return 0
+            self._seen.add((key, subject))
         self._emit(key, subject, path)
         return 1
 

@@ -21,7 +21,12 @@ function fromRecord(value: Record<string, unknown>): Row[] {
   return Object.entries(value ?? {}).map(([key, item]) => ({
     id: nextId++,
     key,
-    value: item === null || item === undefined ? '' : String(item),
+    value:
+      item === null || item === undefined
+        ? ''
+        : typeof item === 'object'
+          ? JSON.stringify(item)
+          : String(item),
     original: item,
   }))
 }
@@ -35,6 +40,13 @@ function coerce(row: Row): unknown {
   }
   if (typeof row.original === 'boolean') {
     return row.value.trim().toLowerCase() === 'true'
+  }
+  if (row.original !== null && typeof row.original === 'object') {
+    try {
+      return JSON.parse(row.value)
+    } catch {
+      return row.value
+    }
   }
   return row.value
 }

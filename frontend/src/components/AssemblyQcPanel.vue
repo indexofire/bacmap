@@ -182,43 +182,38 @@ const kpis = computed(() => {
 let unmounted = false
 let renderSeq = 0
 
+async function syncChart(
+  el: HTMLElement | undefined,
+  current: ECharts | undefined,
+  option: Record<string, unknown>,
+  seq: number,
+): Promise<ECharts | undefined> {
+  if (!el) {
+    current?.dispose()
+    return undefined
+  }
+  if (current && current.getDom() === el) {
+    current.setOption(option)
+    return current
+  }
+  current?.dispose()
+  const mounted = await mountChart(el, option)
+  if (unmounted || seq !== renderSeq) {
+    mounted.dispose()
+    return undefined
+  }
+  return mounted
+}
+
 async function renderCharts() {
   const seq = ++renderSeq
   await nextTick()
   if (unmounted || seq !== renderSeq) return
-  if (lengthEl.value) {
-    if (lengthChart) lengthChart.setOption(lengthOption.value)
-    else {
-      const mounted = await mountChart(lengthEl.value, lengthOption.value)
-      if (unmounted || seq !== renderSeq) {
-        if (mounted !== lengthChart) mounted.dispose()
-        return
-      }
-      lengthChart = mounted
-    }
-  }
-  if (gcEl.value) {
-    if (gcChart) gcChart.setOption(gcOption.value)
-    else {
-      const mounted = await mountChart(gcEl.value, gcOption.value)
-      if (unmounted || seq !== renderSeq) {
-        if (mounted !== gcChart) mounted.dispose()
-        return
-      }
-      gcChart = mounted
-    }
-  }
-  if (nxEl.value) {
-    if (nxChart) nxChart.setOption(nxOption.value)
-    else {
-      const mounted = await mountChart(nxEl.value, nxOption.value)
-      if (unmounted || seq !== renderSeq) {
-        if (mounted !== nxChart) mounted.dispose()
-        return
-      }
-      nxChart = mounted
-    }
-  }
+  lengthChart = await syncChart(lengthEl.value, lengthChart, lengthOption.value, seq)
+  if (unmounted || seq !== renderSeq) return
+  gcChart = await syncChart(gcEl.value, gcChart, gcOption.value, seq)
+  if (unmounted || seq !== renderSeq) return
+  nxChart = await syncChart(nxEl.value, nxChart, nxOption.value, seq)
 }
 
 function onResize() {

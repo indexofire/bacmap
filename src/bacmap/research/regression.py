@@ -70,6 +70,9 @@ def _validate_logistic_inputs(
         raise ValueError("outcomes must be 0/1") from exc
     if not np.isin(y, [0.0, 1.0]).all():
         raise ValueError("outcomes must be 0/1")
+    n_events = int(np.sum(y))
+    if n_events <= 0 or n_events >= len(y):
+        raise ValueError("outcomes must contain both 0 and 1")
     try:
         features = np.asarray(rows, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -102,41 +105,76 @@ def fit_logistic(
     singular information matrix is rejected instead of reporting pseudo-inverse
     Wald estimates as if they were identifiable.
     """
+    if isinstance(max_iter, bool) or max_iter < 1:
+        raise ValueError("max_iter must be >= 1")
+    if isinstance(tolerance, bool) or not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("tolerance must be finite and positive")
     y, X, names = _validate_logistic_inputs(rows, outcomes, feature_names)
-    beta = np.zeros(X.shape[1], dtype=float)
+    p = X.shape[1]
+    # Standardize non-intercept columns internally so large-scale predictors
+    # (e.g. genome size ~5e6 bp) stay well-conditioned in IRLS and QR/SVD.
+    means = np.zeros(p, dtype=float)
+    scales = np.ones(p, dtype=float)
+    X_z = X.copy()
+    if p > 1:
+        means[1:] = np.mean(X[:, 1:], axis=0)
+        scales[1:] = np.std(X[:, 1:], axis=0)
+        if np.any(scales[1:] <= 0.0):
+            raise ValueError(
+                "design matrix has a constant predictor; coefficients are not identifiable"
+            )
+        X_z[:, 1:] = (X[:, 1:] - means[1:]) / scales[1:]
+
+    beta_z = np.zeros(p, dtype=float)
     converged = False
     iterations = 0
     for iteration in range(1, max_iter + 1):
         iterations = iteration
-        eta = X @ beta
+        eta = X_z @ beta_z
         mu = np.clip(_sigmoid(eta), 1e-9, 1 - 1e-9)
         weights = np.clip(mu * (1.0 - mu), 1e-10, None)
         z = eta + (y - mu) / weights
         root_w = np.sqrt(weights)
-        design = X * root_w[:, None]
+        design = X_z * root_w[:, None]
         target = z * root_w
         candidate, *_ = np.linalg.lstsq(design, target, rcond=None)
-        delta = candidate - beta
-        beta = candidate
+        delta = candidate - beta_z
+        beta_z = candidate
         if float(np.max(np.abs(delta))) < tolerance:
             converged = True
             break
 
-    eta = X @ beta
+    eta = X_z @ beta_z
     mu = np.clip(_sigmoid(eta), 1e-9, 1 - 1e-9)
     weights = np.clip(mu * (1.0 - mu), 1e-10, None)
-    information = X.T @ (X * weights[:, None])
-    if int(np.linalg.matrix_rank(information)) < information.shape[1]:
+    weighted_x = X_z * np.sqrt(weights)[:, None]
+    _u, singular_values, vt = np.linalg.svd(weighted_x, full_matrices=False)
+    rank_tol = float(max(weighted_x.shape) * np.finfo(float).eps * singular_values[0])
+    if (
+        len(singular_values) < p
+        or singular_values[0] <= 0.0
+        or int(np.sum(singular_values > rank_tol)) < p
+    ):
         raise ValueError(
             "information matrix is rank deficient; coefficients are not identifiable"
         )
-    try:
-        covariance = np.linalg.inv(information)
-    except np.linalg.LinAlgError as exc:
+    cov_z = (vt.T * (1.0 / (singular_values**2))) @ vt
+
+    # Transform back from standardized coordinates to original scale:
+    # beta_orig = J @ beta_z, cov_orig = J @ cov_z @ J.T
+    jac = np.zeros((p, p), dtype=float)
+    jac[0, 0] = 1.0
+    for j in range(1, p):
+        jac[0, j] = -means[j] / scales[j]
+        jac[j, j] = 1.0 / scales[j]
+    beta = jac @ beta_z
+    covariance = jac @ cov_z @ jac.T
+    variances = np.diag(covariance)
+    if not np.all(np.isfinite(variances)) or np.any(variances <= 0.0):
         raise ValueError(
-            "information matrix is singular; coefficients are not identifiable"
-        ) from exc
-    std_errors = np.sqrt(np.clip(np.diag(covariance), 0.0, None))
+            "information matrix produced non-positive variance; coefficients are not identifiable"
+        )
+    std_errors = np.sqrt(variances)
     z_values = np.divide(beta, std_errors, out=np.zeros_like(beta), where=std_errors > 0)
     odds_ratios = np.exp(np.clip(beta, -50.0, 50.0))
     ci_low = np.exp(np.clip(beta - 1.96 * std_errors, -50.0, 50.0))
@@ -145,8 +183,11 @@ def fit_logistic(
     warnings: list[str] = []
     if not converged:
         warnings.append("IRLS did not converge; estimates are unstable")
-    if int(np.sum(y)) < 10:
-        warnings.append("fewer than 10 events; logistic estimates may be biased")
+    events_count = int(np.sum(y))
+    if min(events_count, len(rows) - events_count) < 10:
+        warnings.append(
+            "fewer than 10 events or non-events; logistic estimates may be biased"
+        )
     if float(np.max(np.abs(beta))) > 20 or float(np.max(std_errors)) > 10:
         warnings.append("possible separation or sparse data; interpret with caution")
     return LogisticResult(
@@ -226,6 +267,8 @@ def standardized_mean_difference(treated: list[float], control: list[float]) -> 
         raise ValueError("both groups need at least two observations")
     a = np.asarray(treated, dtype=float)
     b = np.asarray(control, dtype=float)
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("observations must be finite")
     pooled = math.sqrt((float(np.var(a, ddof=1)) + float(np.var(b, ddof=1))) / 2.0)
     if pooled == 0:
         return 0.0 if float(np.mean(a)) == float(np.mean(b)) else float("inf")

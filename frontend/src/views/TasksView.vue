@@ -13,7 +13,7 @@ import { useLatestRequest } from '../composables/useLatestRequest'
 import { useTaskDrawer } from '../composables/useTaskDrawer'
 import { publishPageContext } from '../composables/usePageContext'
 import { sortRows } from '../lib/sortRows'
-import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { firstQuery, intQuery, queryRecordFromRoute, sameStringRecord } from '../lib/query'
 import type { TaskRow, TaskState } from '../types'
 import { appUrl, fmtDuration, fmtTime, shortId, stepLabel, submitterShort, taskTypeIcon, taskTypeLabel } from '../lib/format'
 import { failureReason } from '../lib/tasks'
@@ -133,16 +133,14 @@ const stateChips: Array<{ value: 'all' | TaskState; label: string }> = [
 ]
 
 /**
- * 后端 `/tasks` 仅支持 offset/limit/total 与 task_type；状态/关键词/时间范围
- * 以及非默认排序必须扫描全部任务页后在本地过滤排序，避免只筛最近一页。
+ * 后端 `/tasks` 支持 offset/limit/total、task_type 与 sort/order；仅状态/关键词/时间范围
+ * 过滤需要扫描全部任务页并在本地过滤，避免只筛最近一页。
  */
 const needsFullScan = computed(
   () =>
     stateFilter.value !== 'all' ||
     query.value.trim() !== '' ||
-    range.value !== 'all' ||
-    sort.value !== 'created_at' ||
-    order.value !== 'desc',
+    range.value !== 'all',
 )
 
 const orderedAll = computed(() => {
@@ -169,7 +167,7 @@ const orderedAll = computed(() => {
 })
 
 const viewLoading = computed(
-  () => loading.value || (needsFullScan.value && !allTasksLoaded.value),
+  () => loading.value || (needsFullScan.value && !allTasksLoaded.value && !error.value),
 )
 const filteredCount = computed(() =>
   needsFullScan.value ? orderedAll.value.length : serverTotal.value,
@@ -246,7 +244,15 @@ function stateMatchesRoute(): boolean {
   )
 }
 
+function clearQueryTimer() {
+  if (queryTimer) {
+    clearTimeout(queryTimer)
+    queryTimer = undefined
+  }
+}
+
 function applyRoute() {
+  clearQueryTimer()
   const current = stateFromRoute()
   applyingRoute = true
   stateFilter.value = current.state
@@ -260,24 +266,24 @@ function applyRoute() {
   applyingRoute = false
 }
 
+const ROUTE_KEYS = ['state', 'type', 'q', 'range', 'offset', 'limit', 'sort', 'order'] as const
+
 function writeRoute() {
   const next = buildQueryFromState()
-  const current: Record<string, string> = {}
-  for (const key of Object.keys(next)) {
-    const value = firstQuery(route.query[key], '')
-    if (value !== '') current[key] = value
-  }
+  const current = queryRecordFromRoute(route.query, ROUTE_KEYS)
   if (sameStringRecord(next, current)) return
   void router.replace({ query: next })
 }
 
 function changePage(value: number) {
+  clearQueryTimer()
   offset.value = value
   writeRoute()
   void load()
 }
 
 function changeLimit(value: number) {
+  clearQueryTimer()
   limit.value = normalizeLimit(value)
   offset.value = 0
   writeRoute()
@@ -285,6 +291,7 @@ function changeLimit(value: number) {
 }
 
 function changeSort(key: SortKey) {
+  clearQueryTimer()
   applySort(key)
   offset.value = 0
   writeRoute()

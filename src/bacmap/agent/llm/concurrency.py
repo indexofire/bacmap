@@ -43,7 +43,7 @@ class EndpointLimiter:
     def __init__(self, max_concurrency: int) -> None:
         self._limit = max(max_concurrency, 1)
         self._condition = threading.Condition()
-        self._available = self._limit
+        self._in_use = 0
 
     @property
     def limit(self) -> int:
@@ -54,17 +54,15 @@ class EndpointLimiter:
         """Atomically update an existing limiter's concurrency limit."""
         new_limit = max(max_concurrency, 1)
         with self._condition:
-            delta = new_limit - self._limit
             self._limit = new_limit
-            self._available = max(0, min(new_limit, self._available + delta))
-            if delta > 0:
+            if self._in_use < self._limit:
                 self._condition.notify_all()
 
     def _try_acquire(self) -> bool:
         with self._condition:
-            if self._available <= 0:
+            if self._in_use >= self._limit:
                 return False
-            self._available -= 1
+            self._in_use += 1
             return True
 
     def _acquire(self, acquire_timeout: float | None = None) -> None:
@@ -74,7 +72,7 @@ class EndpointLimiter:
             else time.monotonic() + max(acquire_timeout, 0.0)
         )
         with self._condition:
-            while self._available <= 0:
+            while self._in_use >= self._limit:
                 if deadline is None:
                     self._condition.wait()
                     continue
@@ -82,17 +80,18 @@ class EndpointLimiter:
                 if remaining <= 0:
                     raise _queue_timeout(max(acquire_timeout or 0.0, 0.0), self._limit)
                 self._condition.wait(remaining)
-            self._available -= 1
+            self._in_use += 1
 
     def _release(self) -> None:
         with self._condition:
-            if self._available < self._limit:
-                self._available += 1
+            if self._in_use > 0:
+                self._in_use -= 1
+            if self._in_use < self._limit:
                 self._condition.notify()
 
     def is_full(self) -> bool:
         with self._condition:
-            return self._available <= 0
+            return self._in_use >= self._limit
 
     @contextmanager
     def slot(

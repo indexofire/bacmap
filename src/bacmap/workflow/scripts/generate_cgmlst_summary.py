@@ -252,9 +252,15 @@ def main() -> int:
 
     newick = tree_path.read_text().strip()
     matrix_payload = json.loads(matrix_path.read_text())
+    if not isinstance(matrix_payload, dict):
+        print(
+            f"ERROR: matrix JSON must be an object, got {type(matrix_payload).__name__}",
+            file=sys.stderr,
+        )
+        return 1
     # gmlst 0.5.5 `visual matrix --format json` 把 labels/matrix 放在顶层 data 键下；
     # 顶层缺关键字段时解封装，否则 samples/n_loci/allele_distances 全空。
-    if isinstance(matrix_payload, dict) and not any(
+    if not any(
         k in matrix_payload
         for k in ("labels", "matrix", "samples", "distances", "allele_distances")
     ):
@@ -328,10 +334,21 @@ def main() -> int:
             for i in range(len(samples)):
                 for j in range(i + 1, len(samples)):
                     a, b = samples[i], samples[j]
-                    if distances:
-                        allele_distances[f"{a}|{b}"] = distances.get(a, {}).get(b, 0)
+                    if isinstance(distances, dict) and distances:
+                        dist_val = None
+                        row_a = distances.get(a)
+                        if isinstance(row_a, dict) and b in row_a:
+                            dist_val = row_a[b]
+                        else:
+                            row_b = distances.get(b)
+                            if isinstance(row_b, dict) and a in row_b:
+                                dist_val = row_b[a]
+                        if dist_val is not None:
+                            allele_distances[f"{a}|{b}"] = dist_val
                     elif isinstance(flat, list) and i < len(flat) and j < len(flat[i]):
-                        allele_distances[f"{a}|{b}"] = flat[i][j]
+                        val = flat[i][j]
+                        if val is not None:
+                            allele_distances[f"{a}|{b}"] = val
 
     try:
         thresholds_applied, thresholds_source, thresholds_sha256 = (
@@ -361,9 +378,21 @@ def main() -> int:
     if args.organism:
         summary["organism"] = args.organism
 
+    import contextlib
+    import os
+    import tempfile
+
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(summary, indent=2))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(summary, indent=2))
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
     print(
         f"cgMLST summary: {len(samples)} samples, {n_loci} loci, "

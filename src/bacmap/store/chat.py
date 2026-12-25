@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
 CHAT_SESSIONS_DDL = """
@@ -143,13 +144,14 @@ class ChatStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         ensure_data_schema(self.db_path)
-        self._conn = sqlite3.connect(
-            str(self.db_path), timeout=30, isolation_level=None
+        self._conn = connect_sqlite(
+            self.db_path,
+            timeout=30.0,
+            wal=True,
+            foreign_keys=True,
+            isolation_level=None,
+            row_factory=True,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        self._conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         self._conn.close()
@@ -163,15 +165,20 @@ class ChatStore:
     def _tasks_for_sessions(self, session_ids: list[str]) -> dict[str, list[str]]:
         if not session_ids:
             return {}
-        marks = ",".join("?" for _ in session_ids)
-        rows = self._conn.execute(
-            f"SELECT session_id, task_id FROM chat_session_tasks"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
-            f" WHERE session_id IN ({marks}) ORDER BY rowid",
-            tuple(session_ids),
-        ).fetchall()
+        unique_ids = list(dict.fromkeys(session_ids))
         grouped: dict[str, list[str]] = {}
-        for row in rows:
-            grouped.setdefault(str(row["session_id"]), []).append(str(row["task_id"]))
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                "SELECT session_id, task_id FROM chat_session_tasks"  # noqa: S608 — IN 占位符数量由列表长度决定，值全部参数化
+                f" WHERE session_id IN ({marks}) ORDER BY rowid",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                grouped.setdefault(str(row["session_id"]), []).append(
+                    str(row["task_id"])
+                )
         return grouped
 
     def _sessions_from_rows(self, rows: list[sqlite3.Row]) -> list[ChatSession]:
@@ -286,7 +293,8 @@ class ChatStore:
             )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
     def sessions_for_task(self, task_id: str) -> list[ChatSession]:
@@ -343,7 +351,8 @@ class ChatStore:
             )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return True
 
@@ -404,7 +413,8 @@ class ChatStore:
                 raise KeyError(session_id)
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return ChatMessage(
             message_id=message_id,

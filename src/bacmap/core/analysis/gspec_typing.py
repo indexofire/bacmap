@@ -142,13 +142,19 @@ def ecoh_serotype_summary(entry: Any) -> dict[str, Any] | None:
         return None
     schemes_raw = entry.get("schemes")
     schemes = schemes_raw if isinstance(schemes_raw, dict) else {}
-    oh = str(schemes.get("oh_serotype", "") or "")
-    o_type = str(schemes.get("o_type", "") or "")
-    h_type = str(schemes.get("h_type", "") or "")
+    placeholders = {"", "-", "-:-", "n/a", "na", "none", "unknown"}
+
+    def _clean(raw: Any) -> str:
+        val = str(raw or "").strip()
+        return "" if val.lower() in placeholders else val
+
+    oh = _clean(schemes.get("oh_serotype", ""))
+    o_type = _clean(schemes.get("o_type", ""))
+    h_type = _clean(schemes.get("h_type", ""))
     status = str(entry.get("status", ""))
     if oh or o_type or h_type:
         return {
-            "serotype": oh or "-:-",
+            "serotype": oh or f"{o_type or '-'}:{h_type or '-'}",
             "o_type": o_type or "-",
             "h_type": h_type or "-",
             "interpretation": "gspec ecoh typing",

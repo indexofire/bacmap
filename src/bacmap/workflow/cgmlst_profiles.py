@@ -38,6 +38,30 @@ def _failure_info(text: str) -> tuple[str, str]:
     return status, error
 
 
+def _row_error_status(text: str) -> tuple[str, str] | None:
+    """Return ``(status, error)`` if a JSON cgMLST payload explicitly failed."""
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except ValueError:
+        return "FAILED", "invalid cgMLST JSON payload"
+    if not isinstance(payload, dict):
+        return "FAILED", "cgMLST JSON payload is not an object"
+    rows = payload.get("data")
+    if not isinstance(rows, list) or not rows:
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get("status") or "").strip().upper()
+        err = str(row.get("error") or "").strip()
+        if (status and status not in {"OK", "SUCCESS", "COMPLETE", "COMPLETED"}) or err:
+            return status or "FAILED", err or f"cgMLST status={status or 'FAILED'}"
+    return None
+
+
 def build_cgmlst_profiles(
     entries: list[tuple[str, Path]],
     *,
@@ -46,18 +70,25 @@ def build_cgmlst_profiles(
     """Return ``(profiles_tsv, meta)`` for the cohort entries.
 
     ``entries`` is ``[(sample_id, typing_json_path), ...]``.  Each entry with
-    ``n_total > 0`` contributes a profile row; failed/no-scheme stubs and
+    ``n_total > 0`` and ``n_called > 0`` (and without an explicit failure
+    status) contributes a profile row; failed/no-scheme stubs and
     unreadable/corrupt files are excluded and recorded in ``meta``.  Raises
     ``ValueError`` when no valid profile remains (an empty cohort matrix would
-    otherwise be meaningless), when fewer than two valid profiles exist, or
-    when any sample failed unless ``allow_degraded=True`` was explicitly
-    configured for the run.
+    otherwise be meaningless), when fewer than two valid profiles exist, when
+    profiles come from heterogeneous schemes, or when any sample failed unless
+    ``allow_degraded=True`` was explicitly configured for the run.
     """
     profiles: list[CgmlstProfile] = []
     failed: list[dict[str, str]] = []
     for sample_id, path in entries:
         try:
             text = Path(path).read_text(encoding="utf-8")
+            row_err = _row_error_status(text)
+            if row_err is not None:
+                failed.append(
+                    {"sample_id": sample_id, "status": row_err[0], "error": row_err[1]}
+                )
+                continue
             parsed = parse_cgmlst_profiles(text)
         except (OSError, ValueError) as exc:
             failed.append(
@@ -68,7 +99,11 @@ def build_cgmlst_profiles(
                 }
             )
             continue
-        valid = [profile for profile in parsed if profile.n_total > 0]
+        valid = [
+            profile
+            for profile in parsed
+            if profile.n_total > 0 and profile.n_called > 0
+        ]
         if not valid:
             status, error = _failure_info(text)
             failed.append(
@@ -84,6 +119,11 @@ def build_cgmlst_profiles(
     if not profiles:
         raise ValueError(
             "no valid cgMLST profiles in cohort" + (f" [{details}]" if details else "")
+        )
+    schemes = {p.scheme for p in profiles if p.scheme}
+    if len(schemes) > 1:
+        raise ValueError(
+            f"cgMLST cohort contains heterogeneous schemes: {sorted(schemes)}"
         )
     if not allow_degraded:
         if len(profiles) < 2:

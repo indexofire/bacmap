@@ -106,7 +106,7 @@ def _table(case: dict[str, Any]) -> tuple[int, int, int, int]:
 
 
 def _effect_weight(odds_ratio: float | None) -> float:
-    if odds_ratio is None or odds_ratio <= 0:
+    if odds_ratio is None or not math.isfinite(odds_ratio) or odds_ratio <= 0:
         return 0.0
     return abs(math.log(odds_ratio))
 

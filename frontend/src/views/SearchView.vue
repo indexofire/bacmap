@@ -7,7 +7,7 @@ import EmptyState from '../components/EmptyState.vue'
 import Pager from '../components/Pager.vue'
 import { api } from '../api'
 import type { IsolateRow, Page, SampleRow, SpecimenRow } from '../types'
-import { firstQuery, intQuery, sameStringRecord } from '../lib/query'
+import { firstQuery, intQuery, queryRecordFromRoute, sameStringRecord } from '../lib/query'
 import { useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
@@ -148,13 +148,22 @@ function applyRoute() {
   isolateLimit.value = current.isolateLimit
 }
 
+const ROUTE_KEYS = [
+  'q',
+  'serotype',
+  'mlst_st',
+  'amr_gene',
+  'offset',
+  'limit',
+  'specimen_offset',
+  'specimen_limit',
+  'isolate_offset',
+  'isolate_limit',
+] as const
+
 function writeRoute() {
   const next = buildQueryFromState()
-  const current: Record<string, string> = {}
-  for (const key of Object.keys(next)) {
-    const value = firstQuery(route.query[key], '')
-    if (value !== '') current[key] = value
-  }
+  const current = queryRecordFromRoute(route.query, ROUTE_KEYS)
   if (sameStringRecord(next, current)) return
   void router.replace({ query: next })
 }

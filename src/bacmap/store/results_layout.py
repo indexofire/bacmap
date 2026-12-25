@@ -298,13 +298,27 @@ def link_run_results(home: Path | str, task_id: str, samples: Iterable[str]) -> 
     if _flat_result_dirs(home):
         migrate_flat_results(home)
     rd = run_results_dir(home, task_id)
+    rd_root = rd.resolve()
     root = results_root(home)
     for sample in samples:
-        if (rd / sample).is_dir():
-            _link(root / sample, rd / sample)
+        name = _validate_segment(sample, "sample")
+        if name == RUNS_DIRNAME:
+            raise ValueError(f"invalid sample name: {sample!r}")
+        target = rd / name
+        if (
+            not target.is_symlink()
+            and target.is_dir()
+            and _is_within_root(target, rd_root)
+        ):
+            _link(root / name, target)
     for name in COHORT_DIRS:
-        if (rd / name).is_dir():
-            _link(root / name, rd / name)
+        target = rd / name
+        if (
+            not target.is_symlink()
+            and target.is_dir()
+            and _is_within_root(target, rd_root)
+        ):
+            _link(root / name, target)
 
 
 def _flat_result_dirs(home: Path) -> list[Path]:

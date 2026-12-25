@@ -53,7 +53,7 @@ class PipelineSaveBody(BaseModel):
 class PipelineValidateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(default="draft", max_length=64)
+    name: str | None = Field(default=None, max_length=64)
     title: str = Field(default="", max_length=128)
     description: str = Field(default="", max_length=512)
     nodes: list[dict[str, Any]] | None = None
@@ -62,7 +62,7 @@ class PipelineValidateBody(BaseModel):
 
 
 def _parse_definition(
-    name: str,
+    name: str | None,
     *,
     title: str,
     description: str,
@@ -71,12 +71,12 @@ def _parse_definition(
     yaml_text: str | None,
 ) -> PipelineDefinition:
     if yaml_text is not None and yaml_text.strip():
-        return pipeline_from_yaml(yaml_text, name_override=name)
+        return pipeline_from_yaml(yaml_text, name_override=(name or None))
     if nodes is None or edges is None:
         raise ValueError("either yaml_text or both nodes and edges must be provided")
     return PipelineDefinition.model_validate(
         {
-            "name": name,
+            "name": name or "draft",
             "title": title,
             "description": description,
             "builtin": False,
@@ -177,7 +177,7 @@ def build_pipeline_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         require_csrf(request)
         try:
             defn = _parse_definition(
-                body.name or "draft",
+                body.name,
                 title=body.title,
                 description=body.description,
                 nodes=body.nodes,
@@ -207,7 +207,10 @@ def build_pipeline_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def pipelines_get(request: Request, name: str) -> dict[str, Any]:
         """读取单个流程模板完整节点/连线、校验结果与 YAML 文本。"""
         require_permission(request, Permission.TASK_SUBMIT)
-        defn = get_pipeline(engine.home, name)
+        try:
+            defn = get_pipeline(engine.home, name)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(422, f"corrupt pipeline template {name!r}: {exc}") from exc
         if defn is None:
             raise NotFound(f"pipeline not found: {name}")
         val = validate_pipeline(defn, module_catalog_for(engine.home))
