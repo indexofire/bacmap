@@ -1,10 +1,13 @@
 """Architectural decomposition & DBOS module-identity contract tests.
 
-Guardrails against re-bloating the two historically largest high-defect-density
-modules (``agent/llm/chat.py`` and ``tasks/engine/dbos_engine.py``), while
-enforcing:
+Guardrails against re-bloating the historically largest high-defect-density
+modules across batches 1-3 (``agent/llm/chat.py``,
+``tasks/engine/dbos_engine.py``, ``interfaces/web/api.py``,
+``research/hotspots.py``, ``research/store.py``, ``interfaces/mcp/server.py``,
+``research/service.py``, and ``interfaces/cli/research.py``), while enforcing:
 1. Strict acyclic helper boundaries (helpers never import their facade).
-2. Zero ``dbos`` imports in pure ``tasks/engine`` domain helpers.
+2. Zero ``dbos`` imports in pure ``tasks/engine`` domain helpers and zero
+   ``mcp`` SDK imports in ``interfaces/mcp/_server_security.py``.
 3. Exact DBOS workflow/step ``__module__`` identity on
    ``bacmap.tasks.engine.dbos_engine`` for persisted checkpoint compatibility.
 4. Backward-compatible facade re-exports and test monkeypatch hook seams.
@@ -13,12 +16,15 @@ enforcing:
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_LLM_DIR = ROOT / "src" / "bacmap" / "agent" / "llm"
 TASKS_ENGINE_DIR = ROOT / "src" / "bacmap" / "tasks" / "engine"
 WEB_API_DIR = ROOT / "src" / "bacmap" / "interfaces" / "web"
+MCP_DIR = ROOT / "src" / "bacmap" / "interfaces" / "mcp"
+CLI_DIR = ROOT / "src" / "bacmap" / "interfaces" / "cli"
 RESEARCH_DIR = ROOT / "src" / "bacmap" / "research"
 
 _CHAT_HELPERS = (
@@ -58,6 +64,30 @@ _RESEARCH_STORE_HELPERS = (
     "_store_sessions.py",
     "_store_cohort_helpers.py",
     "_store_evidence_mixin.py",
+)
+
+_MCP_SERVER_HELPERS = (
+    "_server_security.py",
+    "_tools_tasks.py",
+    "_tools_research.py",
+    "_tools_trace.py",
+)
+
+_RESEARCH_SERVICE_HELPERS = (
+    "_service_common.py",
+    "_service_figures.py",
+    "_service_sessions.py",
+    "_service_objects.py",
+    "_service_requests.py",
+)
+
+_CLI_RESEARCH_HELPERS = (
+    "_research_common.py",
+    "_research_sessions_figures.py",
+    "_research_phylo_stats.py",
+    "_research_objects.py",
+    "_research_hotspots_refs.py",
+    "_research_parsers.py",
 )
 
 
@@ -362,3 +392,142 @@ def test_research_store_facade_reexports_preserve_identity() -> None:
     assert issubclass(
         store.ResearchObjectStore, _store_evidence_mixin._ResearchEvidenceStoreMixin
     )
+
+
+def _has_future_annotations(path: Path) -> bool:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+        ):
+            return True
+    return False
+
+
+def test_mcp_server_decomposition_size_ceiling_and_acyclic() -> None:
+    server_file = MCP_DIR / "server.py"
+    assert _line_count(server_file) <= 350, (
+        f"interfaces/mcp/server.py regrew beyond ceiling ({_line_count(server_file)} > 350); "
+        "keep tool groups and security helpers in sibling _server_security/_tools_* modules"
+    )
+    assert not _has_future_annotations(server_file), (
+        "server.py must not enable PEP 563 future annotations (breaks MCP SDK runtime inspection)"
+    )
+    for filename in _MCP_SERVER_HELPERS:
+        helper = MCP_DIR / filename
+        assert helper.is_file(), f"missing MCP server helper module: {filename}"
+        assert _line_count(helper) <= 1050, f"{filename} exceeded 1050 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.interfaces.mcp.server" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.interfaces.mcp.server"
+        )
+        if filename.startswith("_tools_"):
+            assert not _has_future_annotations(helper), (
+                f"{filename} must not enable PEP 563 future annotations "
+                "(breaks MCP SDK runtime schema inspection for closure-scoped types)"
+            )
+    sec_imports = _imported_modules(MCP_DIR / "_server_security.py")
+    assert not any(m == "mcp" or m.startswith("mcp.") for m in sec_imports), (
+        "_server_security.py must remain free of MCP SDK imports"
+    )
+
+
+def test_mcp_server_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.interfaces.mcp import (
+        _server_security,
+        _tools_research,
+        _tools_tasks,
+        _tools_trace,
+        server,
+    )
+
+    assert callable(server.build_server)
+    assert callable(server.exposed_specs)
+    assert server.DEFAULT_PROFILE is not None
+    assert server._scrub_mcp_host_paths is _server_security._scrub_mcp_host_paths
+    assert server._safe_research_input_path is _server_security._safe_research_input_path
+    assert server._evidence_item_class is _server_security._evidence_item_class
+    assert server._register_plan_tools is _tools_tasks._register_plan_tools
+    assert server._register_dag_tools is _tools_research._register_dag_tools
+    assert server._register_trace_tools is _tools_trace._register_trace_tools
+
+
+def test_research_service_decomposition_size_ceiling_and_acyclic() -> None:
+    service_file = RESEARCH_DIR / "service.py"
+    assert _line_count(service_file) <= 150, (
+        f"research/service.py regrew beyond ceiling ({_line_count(service_file)} > 150); "
+        "keep service implementations in sibling _service_*.py modules"
+    )
+    for filename in _RESEARCH_SERVICE_HELPERS:
+        helper = RESEARCH_DIR / filename
+        assert helper.is_file(), f"missing research service helper module: {filename}"
+        assert _line_count(helper) <= 1050, f"{filename} exceeded 1050 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.research.service" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.research.service"
+        )
+
+
+def test_research_service_facade_reexports_and_os_patch_seam() -> None:
+    from bacmap.research import (
+        _service_common,
+        _service_figures,
+        _service_objects,
+        _service_requests,
+        _service_sessions,
+        service,
+    )
+
+    assert service.ResearchService is _service_sessions.ResearchService
+    assert service.ResearchObjectService is _service_objects.ResearchObjectService
+    assert service.ResearchRequestService is _service_requests.ResearchRequestService
+    assert service.default_profile is _service_common.default_profile
+    assert service._atomic_write_bytes is _service_common._atomic_write_bytes
+    assert service.os is os
+    assert issubclass(service.ResearchService, _service_figures._ResearchFiguresMixin)
+
+
+def test_cli_research_decomposition_size_ceiling_and_acyclic() -> None:
+    cli_file = CLI_DIR / "research.py"
+    assert _line_count(cli_file) <= 400, (
+        f"interfaces/cli/research.py regrew beyond ceiling ({_line_count(cli_file)} > 400); "
+        "keep command handlers and parser trees in sibling _research_*.py modules"
+    )
+    for filename in _CLI_RESEARCH_HELPERS:
+        helper = CLI_DIR / filename
+        assert helper.is_file(), f"missing CLI research helper module: {filename}"
+        ceiling = 1300 if filename == "_research_parsers.py" else 650
+        assert _line_count(helper) <= ceiling, f"{filename} exceeded {ceiling} lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.interfaces.cli.research" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.interfaces.cli.research"
+        )
+
+
+def test_cli_research_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.interfaces.cli import (
+        _research_common,
+        _research_hotspots_refs,
+        _research_objects,
+        _research_phylo_stats,
+        _research_sessions_figures,
+    )
+    from bacmap.interfaces.cli import research as cli_research
+    from bacmap.research import phylo
+
+    assert callable(cli_research.add_parser)
+    assert cli_research.phylo is phylo
+    assert cli_research._load_profile is _research_phylo_stats._load_profile
+    assert cli_research._load_plan is _research_phylo_stats._load_plan
+    assert cli_research._reference_service is _research_common._reference_service
+    assert cli_research.run_create is _research_sessions_figures.run_create
+    assert cli_research.run_sensitivity is _research_objects.run_sensitivity
+    assert cli_research.run_hotspot_scan is _research_hotspots_refs.run_hotspot_scan
+    for hook in ("run_phylo_validate", "run_phylo_xml", "run_reference_show"):
+        fn = getattr(cli_research, hook)
+        assert callable(fn)
+        assert fn.__module__ == "bacmap.interfaces.cli.research", (
+            f"monkeypatch wrapper {hook} must live on bacmap.interfaces.cli.research"
+        )
