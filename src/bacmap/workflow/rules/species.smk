@@ -6,10 +6,17 @@
 # 故此处不再保留 species_ani/species_sourmash 等分档占位规则。
 # 可选 `taxonomy_validate` 经 gside validate 跑 CheckM2 + GTDB-Tk。
 
+import json
 import os
 import shlex
 import sys
 from pathlib import Path
+
+from bacmap.core.analysis.species_modes import (
+    ladder_involves_gtdbtk,
+    parse_species_dbs,
+    species_ladder,
+)
 
 def _flag_env(name: str, default: object = False) -> bool:
     raw = os.environ.get(name)
@@ -31,7 +38,8 @@ def _resolve_ncbi_metadata() -> str:
         os.environ.get("BACMAP_GTDBTK_NCBI_METADATA")
         or str(config.get("species_ncbi_metadata") or "")
     ).strip()
-    refs = Path(os.environ.get("BACMAP_REFS_DIR", str(PROJECT_ROOT / "refs")))
+    refs_env = str(os.environ.get("BACMAP_REFS_DIR") or "").strip()
+    refs = Path(refs_env) if refs_env else (PROJECT_ROOT / "refs")
     candidates = [configured] if configured else []
     candidates += [
         str(refs / "gside" / "bac120_metadata.tsv.gz"),
@@ -56,25 +64,43 @@ _NCBI_ARG = (
 # bacmap requires the GTDB→NCBI translation metadata whenever the configured
 # species ladder can invoke gtdbtk/all (full NCBI lineage + ncbi_species);
 # gside also converts GTDB-native species to the NCBI baseline by default.
-_SPECIES_ORDER = ("marker", "ani", "mash", "sourmash", "gtdbtk", "all")
-
-
 def _species_ladder() -> list[str]:
     start = str(config.get("species_mode", "marker"))
-    if not SPECIES_ESCALATION_ACTIVE:
-        return [start]
     max_mode = str(config.get("species_mode_max", "all"))
-    i, j = _SPECIES_ORDER.index(start), _SPECIES_ORDER.index(max_mode)
-    return list(_SPECIES_ORDER[i : max(i, j) + 1])
+    return species_ladder(start, escalation=SPECIES_ESCALATION_ACTIVE, mode_max=max_mode)
 
 
-if any(mode in {"gtdbtk", "all"} for mode in _species_ladder()) and not _NCBI_METADATA:
+_SPECIES_INVOLVES_GTDBTK = ladder_involves_gtdbtk(
+    str(config.get("species_mode", "marker")),
+    escalation=SPECIES_ESCALATION_ACTIVE,
+    mode_max=str(config.get("species_mode_max", "all")),
+)
+if _SPECIES_INVOLVES_GTDBTK and not _NCBI_METADATA:
     raise ValueError(
         "species_ncbi_metadata is required when species_mode or escalation involves"
         " gtdbtk/all; place GTDB metadata at refs/gside/bac120_metadata.tsv.gz or set"
         " BACMAP_GTDBTK_NCBI_METADATA (the workflow must pass --gtdbtk-ncbi-metadata"
         " for full NCBI lineage/translation)"
     )
+
+
+def _species_db_args() -> str:
+    env_raw = str(os.environ.get("BACMAP_SPECIES_DB") or "").strip()
+    if env_raw:
+        if env_raw.startswith("["):
+            try:
+                parsed = json.loads(env_raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid BACMAP_SPECIES_DB JSON: {exc}") from exc
+            dbs = parse_species_dbs(parsed)
+        else:
+            dbs = parse_species_dbs(env_raw)
+    else:
+        dbs = parse_species_dbs(config.get("species_db"))
+    return " ".join(f"--db {shlex.quote(item)}" for item in dbs)
+
+
+_SPECIES_DB_ARG = _species_db_args()
 
 def _species_thread_cap() -> int:
     try:
@@ -92,18 +118,15 @@ rule species_identify:
     params:
         py_script = str(PROJECT_ROOT / "workflows/bacmap/scripts/gside_species.py"),
         python = sys.executable,
-        mode = config["species_mode"],
+        mode = str(config.get("species_mode", "marker")).strip(),
         escalation = "--escalation" if SPECIES_ESCALATION_ACTIVE else "",
-        mode_max = config.get("species_mode_max", "all"),
-        db = (
-            "--db " + shlex.quote(str(config["species_db"]))
-            if config.get("species_db")
-            else ""
-        ),
+        mode_max = str(config.get("species_mode_max", "all")).strip(),
+        db = _SPECIES_DB_ARG,
         ncbi = _NCBI_ARG,
         timeout = 3600
     threads: _species_thread_cap()
-    resources: mem_mb=_mem_mb("default_mb")
+    resources:
+        mem_mb=_mem_mb("gtdbtk_mb") if _SPECIES_INVOLVES_GTDBTK else _mem_mb("default_mb")
     shell:
         'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} "

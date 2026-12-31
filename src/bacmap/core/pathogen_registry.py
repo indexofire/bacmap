@@ -24,9 +24,15 @@ import yaml
 
 from bacmap.config import DATA_DIR
 from bacmap.core._pkg import pkg_dir
-from bacmap.core.species_codes import _OVERRIDES, species_code
+from bacmap.core.species_codes import (
+    _OVERRIDES,
+    UNK,
+    species_code,
+    strip_bom,
+    unwrap_gtdb_taxon,
+)
 
-_CODE_RE = re.compile(r"^[A-Z]{3}$")
+_CODE_RE = re.compile(r"\A[A-Z]{3}\Z")
 
 
 class RegistryError(Exception):
@@ -111,17 +117,24 @@ class PathogenRegistry:
     # -- 归一（双接受） ------------------------------------------------------
     def resolve(self, value: str) -> str | None:
         """码 / gside 标签 / 显示名 / 已知二名法（含菌株/血清型后缀）→ 码；未识别 → None。"""
-        text = (value or "").strip()
+        text = strip_bom(value)
         if not text:
             return None
+        extracted, _rank, was_gtdb = unwrap_gtdb_taxon(text)
+        if was_gtdb:
+            if not extracted:
+                return None
+            text = extracted
+        elif extracted:
+            text = extracted
         low = text.lower()
-        if low.startswith("not_"):
+        if low.startswith(("not_", "not ", "not-")):
             return None
         hit = self._index.get(low)
         if hit:
             return hit
         tokens = _norm_tokens(text)
-        if not tokens:
+        if not tokens or tokens[0] == "not":
             return None
         lengths = (len(tokens), 2) if len(tokens) >= 2 else (1,)
         for length in lengths:
@@ -225,11 +238,52 @@ class PathogenRegistry:
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _validate_pathogen(code: str, raw: dict[str, Any]) -> PathogenSpec:
-    if not _CODE_RE.match(code):
+def _validate_gside_labels(code: str, labels: Any) -> tuple[str, ...]:
+    if not isinstance(labels, list) or not labels:
+        raise RegistryError(f"pathogen {code!r}: gside_labels must be a non-empty list")
+    cleaned: list[str] = []
+    for label in labels:
+        if not isinstance(label, str) or not label.strip():
+            raise RegistryError(f"pathogen {code!r}: gside_labels entries must be strings")
+        if species_code(label) != code:
+            raise RegistryError(
+                f"pathogen {code!r}: gside_label {label!r} maps to "
+                f"{species_code(label)!r} (code mismatch)"
+            )
+        cleaned.append(label)
+    return tuple(cleaned)
+
+
+def _validate_plan(code: str, raw_plan: Any) -> dict[str, bool]:
+    if raw_plan is None:
+        return {}
+    if not isinstance(raw_plan, dict) or set(raw_plan) - _PLAN_KEYS:
+        raise RegistryError(f"pathogen {code!r}: plan keys must be within {sorted(_PLAN_KEYS)}")
+    plan: dict[str, bool] = {}
+    for k, v in raw_plan.items():
+        if not isinstance(v, bool):
+            raise RegistryError(f"pathogen {code!r}: plan.{k} must be a boolean")
+        plan[str(k)] = v
+    return plan
+
+
+def _validate_gspec_screens(code: str, raw_screens: Any) -> tuple[str, ...]:
+    if raw_screens is None:
+        return ()
+    if not isinstance(raw_screens, list) or any(
+        not isinstance(x, str) or not x.strip() for x in raw_screens
+    ):
+        raise RegistryError(f"pathogen {code!r}: gspec_screens must be a list of strings")
+    return tuple(raw_screens)
+
+
+def _validate_pathogen(code: Any, raw: Any) -> PathogenSpec:
+    if not isinstance(code, str) or not _CODE_RE.fullmatch(code) or code == UNK:
         raise RegistryError(
             f"pathogen key {code!r} must be a 3-letter species code (core/species_codes.py)"
         )
+    if not isinstance(raw, dict):
+        raise RegistryError(f"pathogen {code!r}: specification must be a mapping")
     unknown = set(raw) - _PATHOGEN_FIELDS
     if unknown:
         raise RegistryError(
@@ -240,42 +294,38 @@ def _validate_pathogen(code: str, raw: dict[str, Any]) -> PathogenSpec:
     if missing:
         raise RegistryError(f"pathogen {code!r}: missing required field(s) {missing}")
 
-    labels = raw["gside_labels"]
-    if not isinstance(labels, list) or not labels:
-        raise RegistryError(f"pathogen {code!r}: gside_labels must be a non-empty list")
-    for label in labels:
-        if species_code(str(label)) != code:
-            raise RegistryError(
-                f"pathogen {code!r}: gside_label {label!r} maps to "
-                f"{species_code(str(label))!r} (code mismatch)"
-            )
+    display_name = raw["display_name"]
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise RegistryError(f"pathogen {code!r}: display_name must be a non-empty string")
 
-    plan = raw.get("plan") or {}
-    if not isinstance(plan, dict) or set(plan) - _PLAN_KEYS:
-        raise RegistryError(f"pathogen {code!r}: plan keys must be within {sorted(_PLAN_KEYS)}")
+    for opt_field in ("mlst_scheme", "cgmlst_scheme", "amrfinder_organism", "snp_group"):
+        val = raw.get(opt_field)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise RegistryError(f"pathogen {code!r}: {opt_field} must be a string or null")
 
-    screens = raw.get("gspec_screens") or []
-    if not isinstance(screens, list):
-        raise RegistryError(f"pathogen {code!r}: gspec_screens must be a list")
-    snp_group = raw.get("snp_group")
-    if snp_group is not None and not isinstance(snp_group, str):
-        raise RegistryError(f"pathogen {code!r}: snp_group must be a string or null")
+    raw_enabled = raw.get("enabled", True)
+    if not isinstance(raw_enabled, bool):
+        raise RegistryError(f"pathogen {code!r}: enabled must be a boolean")
 
     return PathogenSpec(
         code=code,
-        display_name=str(raw["display_name"]),
-        gside_labels=tuple(str(x) for x in labels),
+        display_name=display_name,
+        gside_labels=_validate_gside_labels(code, raw["gside_labels"]),
         mlst_scheme=raw.get("mlst_scheme"),
         cgmlst_scheme=raw.get("cgmlst_scheme"),
         amrfinder_organism=raw.get("amrfinder_organism"),
-        gspec_screens=tuple(str(x) for x in screens),
-        snp_group=snp_group,
-        plan={k: bool(v) for k, v in plan.items()},
-        enabled=bool(raw.get("enabled", True)),
+        gspec_screens=_validate_gspec_screens(code, raw.get("gspec_screens")),
+        snp_group=raw.get("snp_group"),
+        plan=_validate_plan(code, raw.get("plan")),
+        enabled=raw_enabled,
     )
 
 
-def _validate_snp_group(name: str, raw: dict[str, Any]) -> SnpGroup:
+def _validate_snp_group(name: Any, raw: Any) -> SnpGroup:
+    if not isinstance(name, str) or not name.strip():
+        raise RegistryError(f"snp_group key {name!r} must be a non-empty string")
+    if not isinstance(raw, dict):
+        raise RegistryError(f"snp_group {name!r}: specification must be a mapping")
     unknown = set(raw) - _SNP_GROUP_FIELDS
     if unknown:
         raise RegistryError(
@@ -285,10 +335,26 @@ def _validate_snp_group(name: str, raw: dict[str, Any]) -> SnpGroup:
     for required in ("ref", "organism"):
         if required not in raw:
             raise RegistryError(f"snp_group {name!r}: missing field {required!r}")
+        if not isinstance(raw[required], str) or not raw[required].strip():
+            raise RegistryError(f"snp_group {name!r}: {required} must be a non-empty string")
+    raw_ref = raw["ref"].strip()
+    if "\x00" in raw_ref:
+        raise RegistryError(f"snp_group {name!r}: ref must not contain NUL bytes")
+    ref_rel = raw_ref.removeprefix("data/")
+    if Path(raw_ref).is_absolute() or Path(ref_rel).is_absolute():
+        raise RegistryError(
+            f"snp_group {name!r}: ref must be relative to data directory: {raw_ref!r}"
+        )
+    data_root = DATA_DIR.resolve()
+    resolved_ref = (data_root / ref_rel).resolve()
+    if not resolved_ref.is_relative_to(data_root):
+        raise RegistryError(
+            f"snp_group {name!r}: ref escapes data directory: {raw_ref!r}"
+        )
     return SnpGroup(
         name=name,
-        ref=(DATA_DIR / str(raw["ref"]).removeprefix("data/")).resolve(),
-        organism=str(raw["organism"]),
+        ref=resolved_ref,
+        organism=raw["organism"],
     )
 
 
@@ -296,9 +362,26 @@ def default_registry_path() -> Path:
     return pkg_dir() / "pathogens.yaml"
 
 
-@lru_cache(maxsize=8)
-def _load_cached(path: str) -> PathogenRegistry:
+def _registry_cache_key(path_str: str) -> tuple[str, int, int, int, int]:
+    try:
+        st = Path(path_str).stat()
+        return (path_str, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return (path_str, -1, -1, -1, -1)
+
+
+@lru_cache(maxsize=16)
+def _load_cached(
+    path: str, _ino: int, _mtime_ns: int, _ctime_ns: int, _size: int
+) -> PathogenRegistry:
     return _load(Path(path))
+
+
+@lru_cache(maxsize=16)
+def _signature_cached(
+    path: str, ino: int, mtime_ns: int, ctime_ns: int, size: int
+) -> str:
+    return _load_cached(path, ino, mtime_ns, ctime_ns, size).signature()
 
 
 def _build_index(pathogens: dict[str, PathogenSpec]) -> dict[str, str]:
@@ -333,6 +416,8 @@ def _load(path: Path) -> PathogenRegistry:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError as e:
         raise RegistryError(f"registry file not found: {path}") from e
+    except (OSError, UnicodeDecodeError) as e:
+        raise RegistryError(f"cannot read registry file: {path}: {e}") from e
     except yaml.YAMLError as e:
         raise RegistryError(f"registry file is not valid YAML: {path}: {e}") from e
 
@@ -342,13 +427,25 @@ def _load(path: Path) -> PathogenRegistry:
             f"registry top-level keys must be 'pathogens'/'snp_groups', got: {keys}"
         )
 
+    raw_pathogens = raw.get("pathogens")
+    if raw_pathogens is None:
+        raw_pathogens = {}
+    elif not isinstance(raw_pathogens, dict):
+        raise RegistryError("registry 'pathogens' must be a mapping")
+
+    raw_snp_groups = raw.get("snp_groups")
+    if raw_snp_groups is None:
+        raw_snp_groups = {}
+    elif not isinstance(raw_snp_groups, dict):
+        raise RegistryError("registry 'snp_groups' must be a mapping")
+
     pathogens = {
         code: _validate_pathogen(code, spec)
-        for code, spec in (raw.get("pathogens") or {}).items()
+        for code, spec in raw_pathogens.items()
     }
     snp_groups = {
         name: _validate_snp_group(name, spec)
-        for name, spec in (raw.get("snp_groups") or {}).items()
+        for name, spec in raw_snp_groups.items()
     }
 
     for code, p in pathogens.items():
@@ -363,19 +460,20 @@ def _load(path: Path) -> PathogenRegistry:
 
 
 def _resolved_registry_key() -> str:
-    env = os.environ.get("BACMAP_PATHOGEN_REGISTRY")
-    return str(Path(env).resolve() if env else default_registry_path())
+    env = (os.environ.get("BACMAP_PATHOGEN_REGISTRY") or "").strip()
+    return str(Path(env).expanduser().resolve() if env else default_registry_path())
 
 
 def load_registry(path: str | Path | None = None) -> PathogenRegistry:
     if path is not None:
         return _load(Path(path))
-    return _load_cached(_resolved_registry_key())
+    cache_key = _registry_cache_key(_resolved_registry_key())
+    return _load_cached(*cache_key)
 
 
-@lru_cache(maxsize=8)
-def _workflow_tables_cached(path: str) -> WorkflowTables:
-    reg = _load_cached(path)
+def get_workflow_tables() -> WorkflowTables:
+    cache_key = _registry_cache_key(_resolved_registry_key())
+    reg = _load_cached(*cache_key)
     return WorkflowTables(
         mlst_schemes=reg.mlst_schemes(),
         cgmlst_schemes=reg.cgmlst_schemes(),
@@ -384,12 +482,8 @@ def _workflow_tables_cached(path: str) -> WorkflowTables:
         snp_groups=reg.snp_groups(),
         cgmlst_species_groups=reg.cgmlst_species_groups(),
         recombination_groups=reg.groups_with_plan("recombination"),
-        signature=reg.signature(),
+        signature=_signature_cached(*cache_key),
     )
-
-
-def get_workflow_tables() -> WorkflowTables:
-    return _workflow_tables_cached(_resolved_registry_key())
 
 
 def resolve_species(value: str) -> str | None:

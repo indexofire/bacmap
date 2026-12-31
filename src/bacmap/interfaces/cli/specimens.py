@@ -8,12 +8,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -27,7 +26,7 @@ def run_ls(args: argparse.Namespace) -> None:
     with _service(args.home) as svc:
         rows = svc.list(args.limit)
     if args.json:
-        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print_json(rows, indent=2)
         return
     if not rows:
         safe_print(T("no specimens registered", "暂无样本登记"))
@@ -49,7 +48,7 @@ def run_show(args: argparse.Namespace) -> None:
         )
     payload = {**row, "isolates": isolates}
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     safe_print(f"specimen : {row['specimen_id']}")
     safe_print(f"origin   : {row['origin'] or '-'}")
@@ -111,7 +110,7 @@ def run_import(args: argparse.Namespace) -> None:
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     safe_print(
         T(
@@ -155,7 +154,7 @@ def run_assign(args: argparse.Namespace) -> None:
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(results, ensure_ascii=False, indent=2))
+        safe_print_json(results, indent=2)
         return
     for r in results:
         safe_print(
@@ -173,7 +172,7 @@ def run_backfill(args: argparse.Namespace) -> None:
 
     result = backfill_same_name_specimens(Path(args.home), dry_run=args.dry_run)
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     if result.get("dry_run"):
         safe_print(
@@ -212,7 +211,7 @@ def run_delete(args: argparse.Namespace) -> None:
             T(f"specimen not found: {args.specimen_id}", f"样本不存在：{args.specimen_id}")
         )
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     safe_print(
         T(
@@ -242,6 +241,10 @@ def run_assign_owner(args: argparse.Namespace) -> None:
 
     home = Path(args.home)
     owner = None
+    if args.clear and args.username:
+        raise SystemExit(
+            T("cannot specify both username and --clear", "不能同时指定用户名与 --clear")
+        )
     if not args.clear and not args.username:
         raise SystemExit(
             T("give a username or --clear", "请给用户名或 --clear")
@@ -266,9 +269,14 @@ def run_assign_owner(args: argparse.Namespace) -> None:
         with StrainGenotypeIndex(gom_db) as index:
             updated = index.set_owner(owner, specimen_id=args.specimen_id)
     if args.json:
-        safe_print(json.dumps(
-            {"specimen_id": args.specimen_id, "owner_user_id": owner,
-             "index_rows": updated}, ensure_ascii=False, indent=2))
+        safe_print_json(
+            {
+                "specimen_id": args.specimen_id,
+                "owner_user_id": owner,
+                "index_rows": updated,
+            },
+            indent=2,
+        )
         return
     safe_print(T(
         f"specimen {args.specimen_id} owner={owner or '-'} (index rows: {updated})",

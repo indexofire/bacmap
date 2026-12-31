@@ -106,9 +106,10 @@ PROMPT_VERSION = (
 def _shrink_value(value: Any, budget: int) -> Any:
     """Recursively abridge a JSON value to roughly ``budget`` characters.
 
-    Oversized containers are reduced to a subset plus an explicit truncation
-    marker, and oversized strings keep a prefix ending in a marker. The result
-    is always JSON-serializable so the prompt never contains a broken fragment.
+    Oversized containers are reduced to a subset plus an O(1)-sized truncation
+    marker, and oversized strings keep a prefix ending in a marker. Serialized
+    size is tracked incrementally in O(1) per entry so wide containers never
+    trigger O(N^2) re-serialization or unbounded marker growth.
     """
     encoded = json.dumps(value, ensure_ascii=False)
     if len(encoded) <= budget:
@@ -116,25 +117,49 @@ def _shrink_value(value: Any, budget: int) -> Any:
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         items = list(value.items())
+        used = 2  # "{}"
+        total = len(items)
         for index, (key, item) in enumerate(items):
-            used = len(json.dumps(out, ensure_ascii=False))
-            remaining = budget - used - 2
-            if remaining < 16:
-                out["_truncated_keys"] = [str(k) for k, _ in items[index:]]
+            key_str = str(key)
+            key_cost = len(json.dumps(key_str, ensure_ascii=False)) + 2
+            sep_cost = 2 if out else 0
+            remaining_count = total - index
+            reserve = 48 if remaining_count > 1 else 0
+            remaining = budget - used - sep_cost - reserve
+            if remaining < key_cost + 12:
+                out["_truncated_keys"] = f"[truncated {remaining_count} keys]"
                 break
-            share = max(12, remaining // max(1, len(items) - index))
-            out[str(key)] = _shrink_value(item, share)
+            val_budget = max(12, (remaining // remaining_count) - key_cost)
+            shrunk = _shrink_value(item, val_budget)
+            val_cost = len(json.dumps(shrunk, ensure_ascii=False))
+            entry_cost = sep_cost + key_cost + val_cost
+            if out and used + entry_cost + reserve > budget:
+                out["_truncated_keys"] = f"[truncated {remaining_count} keys]"
+                break
+            out[key_str] = shrunk
+            used += entry_cost
         return out
     if isinstance(value, list):
         out_list: list[Any] = []
+        used = 2  # "[]"
+        total = len(value)
         for index, item in enumerate(value):
-            used = len(json.dumps(out_list, ensure_ascii=False))
-            remaining = budget - used - 2
-            if remaining < 16:
-                out_list.append(f"[truncated {len(value) - index} items]")
+            sep_cost = 2 if out_list else 0
+            remaining_count = total - index
+            reserve = 40 if remaining_count > 1 else 0
+            remaining = budget - used - sep_cost - reserve
+            if remaining < 12:
+                out_list.append(f"[truncated {remaining_count} items]")
                 break
-            share = max(12, remaining // max(1, len(value) - index))
-            out_list.append(_shrink_value(item, share))
+            share = max(12, remaining // remaining_count)
+            shrunk = _shrink_value(item, share)
+            item_cost = len(json.dumps(shrunk, ensure_ascii=False))
+            entry_cost = sep_cost + item_cost
+            if out_list and used + entry_cost + reserve > budget:
+                out_list.append(f"[truncated {remaining_count} items]")
+                break
+            out_list.append(shrunk)
+            used += entry_cost
         return out_list
     if isinstance(value, str):
         marker_cost = len(json.dumps(_TRUNCATION_MARKER, ensure_ascii=False))

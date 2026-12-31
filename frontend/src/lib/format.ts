@@ -8,22 +8,32 @@ export function fmtTime(value: string | null | undefined): string {
   )}:${pad(date.getMinutes())}`
 }
 
+const RELATIVE_UNITS: ReadonlyArray<readonly [Intl.RelativeTimeFormatUnit, number]> = [
+  ['year', 365 * 24 * 3600],
+  ['month', 30 * 24 * 3600],
+  ['day', 24 * 3600],
+  ['hour', 3600],
+  ['minute', 60],
+  ['second', 1],
+]
+
+let relativeTimeFormatter: Intl.RelativeTimeFormat | null = null
+
+function getRelativeTimeFormatter(): Intl.RelativeTimeFormat {
+  if (!relativeTimeFormatter) {
+    relativeTimeFormatter = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
+  }
+  return relativeTimeFormatter
+}
+
 export function fmtRelative(value: string | null | undefined): string {
   if (!value) return '—'
   const then = new Date(value).getTime()
   if (Number.isNaN(then)) return value
   const seconds = Math.round((then - Date.now()) / 1000)
   const abs = Math.abs(seconds)
-  const units: Array<[Intl.RelativeTimeFormatUnit, number]> = [
-    ['year', 365 * 24 * 3600],
-    ['month', 30 * 24 * 3600],
-    ['day', 24 * 3600],
-    ['hour', 3600],
-    ['minute', 60],
-    ['second', 1],
-  ]
-  const formatter = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
-  for (const [unit, size] of units) {
+  const formatter = getRelativeTimeFormatter()
+  for (const [unit, size] of RELATIVE_UNITS) {
     if (abs >= size || unit === 'second') {
       return formatter.format(Math.round(seconds / size), unit)
     }
@@ -68,7 +78,13 @@ const STEP_LABELS: Record<string, string> = {
   serotype: '血清型',
   amr: '耐药基因',
   vfdb: '毒力基因',
+  victors: 'Victors 毒力库',
   card: 'CARD 耐药库',
+  argannot: 'ARG-ANNOT 耐药库',
+  bacmet2: 'BacMet2 耐药库',
+  ncbi: 'NCBI 耐药库',
+  megares: 'MEGARes 耐药库',
+  resfinder: 'ResFinder 耐药库',
   plasmid: '质粒',
   prelim_summary: '初步汇总',
   final_summary: '最终汇总',
@@ -118,10 +134,19 @@ export function fmtBytes(value: number): string {
 /** Prefix a root-absolute app URL for the DSH reverse-proxy mount. */
 export function appUrl(path: string): string {
   if (!path.startsWith('/')) return path
-  const raw = (window.__BACMAP_MOUNT__ ?? '').trim()
-  const mount = raw === '/' ? '' : raw.replace(/\/+$/, '')
+  const raw = (typeof window !== 'undefined' ? window.__BACMAP_MOUNT__ : '')?.trim() ?? ''
+  if (!raw || raw === '/') return path
+  const prefixed = raw.startsWith('/') ? raw : `/${raw}`
+  const mount = prefixed.replace(/\/+$/, '')
   if (!mount) return path
-  if (path === mount || path.startsWith(`${mount}/`)) return path
+  if (
+    path === mount ||
+    path.startsWith(`${mount}/`) ||
+    path.startsWith(`${mount}?`) ||
+    path.startsWith(`${mount}#`)
+  ) {
+    return path
+  }
   return `${mount}${path}`
 }
 

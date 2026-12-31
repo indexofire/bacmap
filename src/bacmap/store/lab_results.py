@@ -158,7 +158,9 @@ class LabResultService:
 
         explicit_extra = kwargs.get("extra")
         extra_keys = {
-            k: v for k, v in kwargs.items() if k not in core_fields and k != "extra" and v
+            k: v
+            for k, v in kwargs.items()
+            if k not in core_fields and k != "extra" and v is not None and v != ""
         }
         if isinstance(explicit_extra, dict):
             extra_keys = {**explicit_extra, **extra_keys}
@@ -307,6 +309,8 @@ class LabResultService:
         strain_ids: list[str] | None = None,
         limit: int = 200,
     ) -> list[LabResult]:
+        if limit <= 0:
+            return []
         conditions = []
         params: list[Any] = []
 
@@ -334,17 +338,24 @@ class LabResultService:
                 params.extend(unique_ids)
             else:
                 all_rows: dict[str, sqlite3.Row] = {}
-                for i in range(0, len(unique_ids), 500):
-                    chunk = unique_ids[i : i + 500]
-                    placeholders = ", ".join("?" for _ in chunk)
-                    chunk_conditions = [
-                        *conditions,
-                        f"(subject_type = 'isolate' AND subject_id IN ({placeholders}))",
-                    ]
-                    where = " WHERE " + " AND ".join(chunk_conditions)
-                    sql = f"SELECT * FROM lab_results{where} ORDER BY created_at DESC LIMIT ?"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
-                    for row in self._conn.execute(sql, [*params, *chunk, limit]).fetchall():
-                        all_rows[str(row["id"])] = row
+                started_tx = not self._conn.in_transaction
+                if started_tx:
+                    self._conn.execute("BEGIN")
+                try:
+                    for i in range(0, len(unique_ids), 500):
+                        chunk = unique_ids[i : i + 500]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        chunk_conditions = [
+                            *conditions,
+                            f"(subject_type = 'isolate' AND subject_id IN ({placeholders}))",
+                        ]
+                        where = " WHERE " + " AND ".join(chunk_conditions)
+                        sql = f"SELECT * FROM lab_results{where} ORDER BY created_at DESC LIMIT ?"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
+                        for row in self._conn.execute(sql, [*params, *chunk, limit]).fetchall():
+                            all_rows[str(row["id"])] = row
+                finally:
+                    if started_tx and self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
                 ordered = sorted(
                     all_rows.values(),
                     key=lambda r: str(r["created_at"] or ""),
@@ -391,7 +402,7 @@ class LabResultService:
             self._conn.execute("BEGIN IMMEDIATE")
         count = 0
         try:
-            with open(tsv_path, newline="", encoding="utf-8") as f:
+            with open(tsv_path, newline="", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f, delimiter="\t")
                 for row in reader:
                     strain_id = row.get("strain_id", "")

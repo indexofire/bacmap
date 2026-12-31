@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import string
 from collections import deque
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -24,6 +25,11 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap.core.analysis.database_panels import PANEL_DATABASES
+from bacmap.core.analysis.species_modes import (
+    normalize_species_mode,
+    parse_species_dbs,
+    parse_species_mode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +38,26 @@ SAFE_PIPELINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SAFE_CUSTOM_SMK_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}\.smk$")
 SAFE_CUSTOM_MODULE_ID_RE = re.compile(r"^custom:[a-z][a-z0-9_]{1,47}$")
+_GENOME_SIZE_RE = re.compile(r"^\d+(?:\.\d+)?[kKmMgG]?$")
+
+# 允许按任务临时跳过的可选模块白名单（核心必选模块 input_samples/assembly/species/report
+# 不可跳过）。供 tasks.params 与任务引擎共享，保持单一事实来源（ADR-02）。
+SKIPPABLE_ANALYZE_MODULES: tuple[str, ...] = (
+    "qc",
+    "taxonomy_validate",
+    "checkm2_qc",
+    "snv_ska",
+    "mlst",
+    "amr",
+    "gspec_typing",
+    "panel_screens",
+    "dec_shigella",
+    "cgmlst",
+    "snp",
+    "recombination",
+    "annotation",
+)
+SKIPPABLE_ANALYZE_MODULE_SET: frozenset[str] = frozenset(SKIPPABLE_ANALYZE_MODULES)
 
 ModuleCategory = Literal[
     "input",
@@ -100,7 +126,7 @@ class ParamFieldSpec(BaseModel):
 class ModuleSpec(BaseModel):
     """单个可拖拽 `.smk` 分析模块的声明式契约。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str = Field(min_length=1, max_length=64)
     label: str = Field(min_length=1, max_length=64)
@@ -211,12 +237,40 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="qc",
         label="Reads 质控 (fastp)",
-        description="短读质量修剪与可选 Kraken2 污染预筛",
+        description=(
+            "短读质量修剪与可选 Kraken2 污染预筛"
+            "（输入已为 clean data 时可移除本节点直连组装）"
+        ),
         category="preprocess",
         smk_file="rules/qc.smk",
         inputs=[PortSpec(name="reads", port_type="reads", label="原始 Reads")],
         outputs=[PortSpec(name="clean_reads", port_type="clean_reads", label="质控 Reads")],
         params_schema=[
+            ParamFieldSpec(
+                name="qualified_quality_phred",
+                label="碱基质量阈值 (Phred)",
+                kind="number",
+                default=20,
+                min_value=0,
+                max_value=45,
+                description="fastp --qualified_quality_phred（默认 20）",
+            ),
+            ParamFieldSpec(
+                name="length_required",
+                label="最短 Read 长度 (bp)",
+                kind="number",
+                default=50,
+                min_value=0,
+                max_value=10000,
+                description="fastp --length_required（默认 50）",
+            ),
+            ParamFieldSpec(
+                name="detect_adapter_for_pe",
+                label="自动识别 PE 接头",
+                kind="boolean",
+                default=True,
+                description="fastp --detect_adapter_for_pe（默认开启）",
+            ),
             ParamFieldSpec(
                 name="kraken2_prefilter",
                 label="启用 Kraken2 预筛",
@@ -231,7 +285,7 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="assembly",
         label="基因组组装",
-        description="短读 Shovill / 长读 Flye / 混合组装与 QUAST/SeqKit 评估",
+        description="短读 Shovill / 长读 Flye / 混合 Unicycler 组装与 QUAST/SeqKit 评估",
         category="assembly",
         smk_file="rules/assembly.smk",
         required_in_pipeline=True,
@@ -243,6 +297,12 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
                 required=False,
             ),
             PortSpec(
+                name="reads",
+                port_type="reads",
+                label="原始 Reads（跳过 fastp）",
+                required=False,
+            ),
+            PortSpec(
                 name="contigs",
                 port_type="contigs",
                 label="直入 Contigs",
@@ -250,6 +310,72 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
             ),
         ],
         outputs=[PortSpec(name="contigs", port_type="contigs", label="Contigs FASTA")],
+        params_schema=[
+            ParamFieldSpec(
+                name="shovill_minlen",
+                label="Shovill 最短 Contig (bp)",
+                kind="number",
+                default=500,
+                min_value=0,
+                max_value=50000,
+            ),
+            ParamFieldSpec(
+                name="shovill_depth",
+                label="Shovill 下采样深度",
+                kind="number",
+                default=100,
+                min_value=1,
+                max_value=2000,
+            ),
+            ParamFieldSpec(
+                name="flye_ont_mode",
+                label="Flye ONT 模式",
+                kind="enum",
+                default="hq",
+                choices=["hq", "corr", "raw"],
+                description="hq=--nano-hq (R10.4+ SUP)；corr=--nano-corr；raw=--nano-raw (旧 R9.4)",
+            ),
+            ParamFieldSpec(
+                name="flye_min_overlap",
+                label="Flye min-overlap (0=自动)",
+                kind="number",
+                default=0,
+                min_value=0,
+                max_value=10000,
+                description=(
+                    "0 表示省略 --min-overlap 由 Flye 自动选择 [auto]（推荐）；"
+                    "非零须在 1000–10000"
+                ),
+            ),
+            ParamFieldSpec(
+                name="flye_genome_size",
+                label="Flye 估计基因组大小",
+                kind="string",
+                default="",
+                description="留空由 Flye 2.9+ 自动估计；特殊场景可填如 5m / 4.8m",
+            ),
+            ParamFieldSpec(
+                name="flye_iterations",
+                label="Flye polishing 轮次",
+                kind="number",
+                default=1,
+                min_value=0,
+                max_value=10,
+            ),
+            ParamFieldSpec(
+                name="flye_meta",
+                label="Flye --meta 不均一覆盖模式",
+                kind="boolean",
+                default=False,
+            ),
+            ParamFieldSpec(
+                name="unicycler_mode",
+                label="Unicycler 混合模式",
+                kind="enum",
+                default="normal",
+                choices=["normal", "bold", "conservative"],
+            ),
+        ],
         default_x=540,
         default_y=260,
     ),
@@ -266,9 +392,10 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
             ParamFieldSpec(
                 name="species_mode",
                 label="鉴定模式",
-                kind="enum",
+                kind="string",
                 default="marker",
                 choices=["marker", "ani", "mash", "sourmash", "gtdbtk", "all"],
+                description="支持单档或 + 组合并发仲裁（如 marker+ani、marker+ani+sourmash、all）",
             ),
             ParamFieldSpec(
                 name="species_escalation",
@@ -282,6 +409,16 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
                 kind="enum",
                 default="all",
                 choices=["marker", "ani", "mash", "sourmash", "gtdbtk", "all"],
+            ),
+            ParamFieldSpec(
+                name="species_db",
+                label="指定 gside 数据库",
+                kind="string_list",
+                default=[],
+                description=(
+                    "可选，按档位显式指定数据库（如 marker:cpin、ani:default 或本地路径），"
+                    "留空用默认库"
+                ),
             ),
         ],
         default_x=800,
@@ -308,7 +445,10 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="checkm2_qc",
         label="CheckM2 质控门",
-        description="轻量独立 CheckM2 质控（~8GB 内存；如开启 GTDB-Tk 验证则自动复用）",
+        description=(
+            "轻量独立 CheckM2 红/黄/绿质控门（~8GB 内存；如开启 GTDB-Tk 验证则复用；"
+            "红色不完整/高污染基因组自动阻断后续分析）"
+        ),
         category="qc_gate",
         smk_file="rules/snv.smk",
         inputs=[
@@ -323,8 +463,24 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
         outputs=[PortSpec(name="checkm2", port_type="checkm2", label="CheckM2 QC")],
         params_schema=[
             ParamFieldSpec(
+                name="green_min_completeness",
+                label="绿灯完整度下限 (%)",
+                kind="number",
+                default=95.0,
+                min_value=0.0,
+                max_value=100.0,
+            ),
+            ParamFieldSpec(
+                name="green_max_contamination",
+                label="绿灯污染度上限 (%)",
+                kind="number",
+                default=10.0,
+                min_value=0.0,
+                max_value=100.0,
+            ),
+            ParamFieldSpec(
                 name="checkm2_min_completeness",
-                label="最低完整度 (%)",
+                label="红线完整度下限 (%)",
                 kind="number",
                 default=90.0,
                 min_value=0.0,
@@ -332,9 +488,9 @@ BUILTIN_MODULES: tuple[ModuleSpec, ...] = (
             ),
             ParamFieldSpec(
                 name="checkm2_max_contamination",
-                label="最高污染度 (%)",
+                label="红线污染度上限 (%)",
                 kind="number",
-                default=10.0,
+                default=20.0,
                 min_value=0.0,
                 max_value=100.0,
             ),
@@ -709,6 +865,38 @@ BUILTIN_PIPELINES: dict[str, PipelineDefinition] = {
 DEFAULT_BUILTIN_PIPELINE = "full"
 
 
+def _is_safe_target_template(template: str) -> bool:
+    if (
+        not template
+        or any(ch in template for ch in ("\x00", "\r", "\n"))
+        or ".." in template
+        or template.startswith("/")
+        or not template.startswith("{workdir}/")
+    ):
+        return False
+    try:
+        fields = list(string.Formatter().parse(template))
+    except ValueError:
+        return False
+    for _literal, field_name, format_spec, conversion in fields:
+        if field_name is None:
+            continue
+        if field_name not in {"workdir", "sample"} or format_spec or conversion is not None:
+            return False
+    return True
+
+
+def _finite_coord(raw_val: Any, default: float) -> float:
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        raise ValueError(f"coordinate must be a finite number, got {raw_val!r}")
+    coord = float(raw_val)
+    if not math.isfinite(coord):
+        raise ValueError(f"coordinate must be finite, got {raw_val!r}")
+    return coord
+
+
 def scan_custom_modules(custom_rules_dir: Path) -> list[ModuleSpec]:
     """扫描受控目录 ``workflows/custom_rules/`` 下的管理员自定义 ``.smk`` 模块声明。
 
@@ -765,17 +953,8 @@ def scan_custom_modules(custom_rules_dir: Path) -> list[ModuleSpec]:
                 else []
             )
             target_tpl = str(raw.get("target_template") or "").strip()
-            if target_tpl:
-                if (
-                    ".." in target_tpl
-                    or target_tpl.startswith("/")
-                    or not target_tpl.startswith("{workdir}/")
-                ):
-                    continue
-                try:
-                    target_tpl.format(workdir="W", sample="S")
-                except (KeyError, ValueError, IndexError):
-                    continue
+            if target_tpl and not _is_safe_target_template(target_tpl):
+                continue
 
             spec = ModuleSpec(
                 id=mod_id,
@@ -790,8 +969,8 @@ def scan_custom_modules(custom_rules_dir: Path) -> list[ModuleSpec]:
                 outputs=outputs,
                 params_schema=params_schema,
                 target_template=target_tpl,
-                default_x=float(raw.get("default_x", 1080)),
-                default_y=float(raw.get("default_y", 980)),
+                default_x=_finite_coord(raw.get("default_x"), 1080.0),
+                default_y=_finite_coord(raw.get("default_y"), 980.0),
             )
         except Exception as exc:
             logger.warning("skipping invalid custom module %s: %s", meta_path.name, exc)
@@ -820,13 +999,69 @@ def _apply_snv_node_params(
 ) -> None:
     snv_over = compiled.setdefault("snv", {})
     if module_id == "checkm2_qc":
-        for key in ("checkm2_min_completeness", "checkm2_max_contamination"):
-            if params.get(key) is not None:
-                snv_over[key] = float(params[key])
+        gqc_over = compiled.setdefault("genome_qc", {})
+        if params.get("checkm2_min_completeness") is not None:
+            val = float(params["checkm2_min_completeness"])
+            snv_over["checkm2_min_completeness"] = val
+            gqc_over["yellow_min_completeness"] = val
+        if params.get("checkm2_max_contamination") is not None:
+            val = float(params["checkm2_max_contamination"])
+            gqc_over["yellow_max_contamination"] = val
+        if params.get("green_min_completeness") is not None:
+            gqc_over["green_min_completeness"] = float(params["green_min_completeness"])
+        if params.get("green_max_contamination") is not None:
+            gqc_over["green_max_contamination"] = float(params["green_max_contamination"])
     elif module_id == "snv_ska":
         for key in ("kmer_size", "alert_snp_threshold"):
             if params.get(key) is not None:
                 snv_over[key] = int(params[key])
+
+
+def _apply_qc_node_params(params: Mapping[str, Any], compiled: dict[str, Any]) -> None:
+    if params.get("kraken2_prefilter") is not None:
+        compiled["kraken2_prefilter"] = bool(params["kraken2_prefilter"])
+    fastp_over: dict[str, Any] = {}
+    for key in ("qualified_quality_phred", "length_required"):
+        if params.get(key) is not None:
+            fastp_over[key] = int(params[key])
+    if params.get("detect_adapter_for_pe") is not None:
+        fastp_over["detect_adapter_for_pe"] = bool(params["detect_adapter_for_pe"])
+    if fastp_over:
+        compiled.setdefault("tools", {}).setdefault("fastp", {}).update(fastp_over)
+
+
+def _apply_assembly_node_params(
+    params: Mapping[str, Any], compiled: dict[str, Any]
+) -> None:
+    shovill_over: dict[str, Any] = {}
+    if params.get("shovill_minlen") is not None:
+        shovill_over["minlen"] = int(params["shovill_minlen"])
+    if params.get("shovill_depth") is not None:
+        shovill_over["depth"] = int(params["shovill_depth"])
+    if shovill_over:
+        compiled.setdefault("tools", {}).setdefault("shovill", {}).update(shovill_over)
+
+    flye_over: dict[str, Any] = {}
+    if params.get("flye_ont_mode"):
+        flye_over["ont_mode"] = str(params["flye_ont_mode"])
+    if params.get("flye_min_overlap") is not None:
+        ov = int(params["flye_min_overlap"])
+        flye_over["min_overlap"] = ov if ov > 0 else 0
+    if params.get("flye_genome_size") is not None:
+        gs = str(params["flye_genome_size"]).strip()
+        if gs:
+            flye_over["genome_size"] = gs
+    if params.get("flye_iterations") is not None:
+        flye_over["iterations"] = int(params["flye_iterations"])
+    if params.get("flye_meta") is not None:
+        flye_over["meta"] = bool(params["flye_meta"])
+    if flye_over:
+        compiled.setdefault("tools", {}).setdefault("flye", {}).update(flye_over)
+
+    if params.get("unicycler_mode"):
+        compiled.setdefault("tools", {}).setdefault("unicycler", {})["mode"] = str(
+            params["unicycler_mode"]
+        )
 
 
 def _apply_node_param_overrides(
@@ -844,14 +1079,21 @@ def _apply_node_param_overrides(
         if p:
             compiled.setdefault("custom_params", {})[mod.id] = dict(p)
         return
-    if node.module == "qc" and p.get("kraken2_prefilter") is not None:
-        compiled["kraken2_prefilter"] = bool(p["kraken2_prefilter"])
+    if node.module == "qc":
+        _apply_qc_node_params(p, compiled)
+    elif node.module == "assembly":
+        _apply_assembly_node_params(p, compiled)
     elif node.module == "species":
-        for key in ("species_mode", "species_mode_max"):
-            if p.get(key):
-                compiled[key] = str(p[key])
+        if p.get("species_mode"):
+            compiled["species_mode"] = normalize_species_mode(str(p["species_mode"]))
+        if p.get("species_mode_max"):
+            compiled["species_mode_max"] = str(p["species_mode_max"])
         if p.get("species_escalation") is not None:
             compiled["species_escalation"] = bool(p["species_escalation"])
+        if p.get("species_db"):
+            species_dbs = parse_species_dbs(p["species_db"])
+            if species_dbs:
+                compiled["species_db"] = species_dbs
     elif node.module in {"checkm2_qc", "snv_ska"}:
         _apply_snv_node_params(node.module, p, compiled)
     elif node.module == "panel_screens":
@@ -968,7 +1210,7 @@ def _check_required_inputs(
             if not any(incoming_ports.get((node.id, p.name), 0) > 0 for p in spec.inputs):
                 errors.append(
                     f"node {node.id!r} (assembly) requires at least one upstream connection "
-                    "(clean_reads or contigs)"
+                    "(clean_reads, reads, or contigs)"
                 )
             continue
         for port in spec.inputs:
@@ -1003,14 +1245,75 @@ def _validate_number_param(
         errors.append(
             f"node {node_id!r} param {key!r} must be <= {fspec.max_value}, got {value!r}"
         )
+    _INTEGER_NODE_PARAMS = {
+        ("snv_ska", "alert_snp_threshold"),
+        ("qc", "qualified_quality_phred"),
+        ("qc", "length_required"),
+        ("assembly", "shovill_minlen"),
+        ("assembly", "shovill_depth"),
+        ("assembly", "flye_min_overlap"),
+        ("assembly", "flye_iterations"),
+    }
     if module_id == "snv_ska" and key == "kmer_size" and (int(num) != num or int(num) % 2 == 0):
         errors.append(
             f"node {node_id!r} param 'kmer_size' must be an odd integer, got {value!r}"
         )
-    elif module_id == "snv_ska" and key == "alert_snp_threshold" and int(num) != num:
+    elif (module_id, key) in _INTEGER_NODE_PARAMS and int(num) != num:
         errors.append(
-            f"node {node_id!r} param 'alert_snp_threshold' must be an integer, got {value!r}"
+            f"node {node_id!r} param {key!r} must be an integer, got {value!r}"
         )
+    elif module_id == "assembly" and key == "flye_min_overlap" and 0 < int(num) < 1000:
+        errors.append(
+            f"node {node_id!r} param 'flye_min_overlap' must be 0 (auto) or in [1000, 10000], "
+            f"got {value!r}"
+        )
+
+
+def _validate_string_param(
+    node_id: str,
+    module_id: str,
+    key: str,
+    value: Any,
+    errors: list[str],
+) -> None:
+    if not isinstance(value, str):
+        errors.append(f"node {node_id!r} param {key!r} must be a string")
+        return
+    if module_id == "species" and key == "species_mode":
+        try:
+            parse_species_mode(value)
+        except ValueError as exc:
+            errors.append(f"node {node_id!r} param 'species_mode' invalid: {exc}")
+    elif module_id == "assembly" and key == "flye_genome_size":
+        token = value.strip()
+        if token and not _GENOME_SIZE_RE.match(token):
+            errors.append(
+                f"node {node_id!r} param 'flye_genome_size' invalid: {value!r} "
+                "(expected e.g. '5m', '4.8m', '5000k')"
+            )
+
+
+def _validate_string_list_param(
+    node_id: str,
+    module_id: str,
+    key: str,
+    value: Any,
+    errors: list[str],
+) -> None:
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        errors.append(f"node {node_id!r} param {key!r} must be a list of strings")
+        return
+    if module_id == "panel_screens" and key == "panel_databases":
+        bad = [x for x in value if x not in PANEL_DATABASES]
+        if bad:
+            errors.append(
+                f"node {node_id!r} param 'panel_databases' contains unknown database(s): {bad!r}"
+            )
+    elif module_id == "species" and key == "species_db":
+        try:
+            parse_species_dbs(value)
+        except ValueError as exc:
+            errors.append(f"node {node_id!r} param 'species_db' invalid: {exc}")
 
 
 def _validate_single_param(
@@ -1035,20 +1338,38 @@ def _validate_single_param(
             )
         return
     if fspec.kind == "string":
-        if not isinstance(value, str):
-            errors.append(f"node {node_id!r} param {key!r} must be a string")
+        _validate_string_param(node_id, module_id, key, value, errors)
         return
     if fspec.kind == "string_list":
-        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-            errors.append(f"node {node_id!r} param {key!r} must be a list of strings")
-            return
-        if module_id == "panel_screens" and key == "panel_databases":
-            bad = [x for x in value if x not in PANEL_DATABASES]
-            if bad:
-                errors.append(
-                    f"node {node_id!r} param 'panel_databases' contains unknown database(s): "
-                    f"{bad!r}"
-                )
+        _validate_string_list_param(node_id, module_id, key, value, errors)
+
+
+def _finite_number_or_default(params: Mapping[str, Any], key: str, default: float) -> float | None:
+    raw = params.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
+def _validate_checkm2_qc_thresholds(node: PipelineNode, errors: list[str]) -> None:
+    params = node.params or {}
+    green_comp = _finite_number_or_default(params, "green_min_completeness", 95.0)
+    yellow_comp = _finite_number_or_default(params, "checkm2_min_completeness", 90.0)
+    if green_comp is not None and yellow_comp is not None and yellow_comp > green_comp:
+        errors.append(
+            f"node {node.id!r} param 'checkm2_min_completeness' ({yellow_comp}) "
+            f"must be <= 'green_min_completeness' ({green_comp})"
+        )
+    green_cont = _finite_number_or_default(params, "green_max_contamination", 10.0)
+    yellow_cont = _finite_number_or_default(params, "checkm2_max_contamination", 20.0)
+    if green_cont is not None and yellow_cont is not None and green_cont > yellow_cont:
+        errors.append(
+            f"node {node.id!r} param 'green_max_contamination' ({green_cont}) "
+            f"must be <= 'checkm2_max_contamination' ({yellow_cont})"
+        )
 
 
 def _validate_node_params(
@@ -1072,16 +1393,62 @@ def _validate_node_params(
                     )
                 continue
             _validate_single_param(node.id, node.module, key, value, fspec, errors)
+        if node.module == "checkm2_qc":
+            _validate_checkm2_qc_thresholds(node, errors)
 
 
 _PREFLIGHT_STAGE_MODULES: frozenset[str] = frozenset(
-    {"annotation", "amr", "panel_screens", "gspec_typing", "mlst", "cgmlst", "snp"}
+    {
+        "species",
+        "taxonomy_validate",
+        "annotation",
+        "amr",
+        "panel_screens",
+        "gspec_typing",
+        "dec_shigella",
+        "mlst",
+        "cgmlst",
+        "snp",
+    }
 )
 
 
 def pipeline_preflight_stages(enabled_modules: Collection[str]) -> frozenset[str]:
     """将流程启用的模块集合映射为 ``preflight_resources(..., stages=...)`` 的阶段集合。"""
     return frozenset(str(m) for m in enabled_modules if str(m) in _PREFLIGHT_STAGE_MODULES)
+
+
+def apply_skip_steps(
+    enabled_modules: Collection[str],
+    skip_steps: Collection[str],
+) -> set[str]:
+    """按任务 ``skip_steps`` 从启用模块集中移除可选步骤，并级联关闭其强依赖下游。
+
+    - 拒绝跳过核心必选模块（``input_samples``/``assembly``/``species``/``report``）或未知模块；
+    - 跳过 ``snp`` 级联关闭 ``recombination``；
+    - 跳过 ``checkm2_qc`` 或缺少任何 CheckM2 上游（``checkm2_qc``/``taxonomy_validate``）
+      时级联关闭 ``snv_ska``（避免 SKA2 规则反拉 CheckM2）。
+    """
+    mods = {str(m) for m in enabled_modules}
+    skipped: set[str] = set()
+    for raw in skip_steps:
+        step = str(raw).strip()
+        if not step:
+            continue
+        if step not in SKIPPABLE_ANALYZE_MODULE_SET:
+            raise ValueError(
+                f"cannot skip required or unknown analyze step {step!r}; "
+                f"skippable steps: {', '.join(SKIPPABLE_ANALYZE_MODULES)}"
+            )
+        mods.discard(step)
+        skipped.add(step)
+    if "snp" not in mods:
+        mods.discard("recombination")
+    if "checkm2_qc" in skipped or (
+        "checkm2_qc" not in mods and "taxonomy_validate" not in mods
+    ):
+        mods.discard("snv_ska")
+    return mods
 
 
 def validate_pipeline(
@@ -1109,7 +1476,7 @@ def validate_pipeline(
             if spec.singleton and mod_count[node.module] > 1:
                 errors.append(f"module {node.module!r} may only appear once in a pipeline")
 
-    active_nodes = [n for n in defn.nodes if n.enabled and n.module in mods]
+    active_nodes = [n for n in node_map.values() if n.enabled and n.module in mods]
     active_ids = {n.id for n in active_nodes}
     active_mods = {n.module for n in active_nodes}
 

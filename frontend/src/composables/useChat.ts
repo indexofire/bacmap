@@ -39,7 +39,7 @@ const sessionCreating = ref(false)
 const queueWaiting = ref(false)
 const activeStep = ref<string | null>(null)
 const runtimeMeta = ref<ChatRuntimeMeta | null>(null)
-const selectedBackendId = ref('builtin')
+const selectedBackendId = ref('')
 const includePageContext = ref(true)
 const error = ref('')
 const loadingSession = ref(false)
@@ -105,20 +105,28 @@ function setDrawer(open: boolean) {
 }
 
 const ENTITY_ROUTES: Array<[RegExp, string]> = [
-  [/^\/samples\/([^/?#]+)/, 'sample'],
-  [/^\/specimens\/([^/?#]+)/, 'specimen'],
-  [/^\/isolates\/([^/?#]+)/, 'isolate'],
-  [/^\/runs\/([^/?#]+)/, 'run'],
-  [/^\/tasks\/([^/?#]+)/, 'task'],
-  [/^\/plans\/([^/?#]+)/, 'plan'],
-  [/^\/gom\/([^/?#]+)/, 'gom'],
-  [/^\/research\/dag\/([^/?#]+)/, 'dag'],
-  [/^\/research\/studies\/([^/?#]+)/, 'study'],
-  [/^\/research\/sessions\/([^/?#]+)/, 'research_session'],
-  [/^\/research\/hotspots\/([^/?#]+)/, 'research_hotspot'],
-  [/^\/research\/claims\/([^/?#]+)/, 'research_claim'],
-  [/^\/research\/references(?:\/|$)/, 'research_reference'],
+  [/^\/samples\/([^/?#]+)\/?$/, 'sample'],
+  [/^\/specimens\/([^/?#]+)\/?$/, 'specimen'],
+  [/^\/isolates\/(?!species(?:\/|$))([^/?#]+)\/?$/, 'isolate'],
+  [/^\/runs\/([^/?#]+)\/?$/, 'run'],
+  [/^\/tasks\/([^/?#]+)\/?$/, 'task'],
+  [/^\/plans\/([^/?#]+)\/?$/, 'plan'],
+  [/^\/gom\/([^/?#]+)\/?$/, 'gom'],
+  [/^\/research\/dag\/([^/?#]+)\/?$/, 'dag'],
+  [/^\/research\/studies\/([^/?#]+)(?:\/package)?\/?$/, 'study'],
+  [/^\/research\/sessions\/([^/?#]+)\/?$/, 'research_session'],
+  [/^\/research\/hotspots\/([^/?#]+)\/?$/, 'research_hotspot'],
+  [/^\/research\/claims\/([^/?#]+)\/?$/, 'research_claim'],
+  [/^\/research\/references\/?$/, 'research_reference'],
 ]
+
+function safeDecodeRouteSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
 
 function stripQueryAndHash(raw: string): string {
   const q = raw.indexOf('?')
@@ -137,7 +145,7 @@ export function pageContextFromRoute(
       return {
         route: route.fullPath,
         entity_type: entityType,
-        entity_id: match[1] ? decodeURIComponent(match[1]) : '',
+        entity_id: match[1] ? safeDecodeRouteSegment(match[1]) : '',
         title: String(route.meta.title ?? ''),
       }
     }
@@ -173,6 +181,27 @@ export function effectivePageContext(
   }
 }
 
+/**
+ * 根据当前可用后端目录解析最终选用的 backend_id：
+ * - 优先保留已启用且可用的 candidate；
+ * - 若 candidate 已下线或不可用，则回落到默认可用后端 → 首个可用后端；
+ * - 仅当没有任何可用后端时才保留仍存在于目录中的 candidate / default / 首项，目录为空则清空。
+ */
+function resolveAvailableBackend(candidate?: string): string {
+  const cap = config.value
+  const target = (candidate ?? '').trim()
+  if (!cap) return target
+  const current = target ? cap.backends.find((b) => b.id === target) : undefined
+  if (current?.available) return current.id
+  const preferred =
+    cap.backends.find((b) => b.id === cap.default_backend && b.available) ??
+    cap.backends.find((b) => b.available) ??
+    current ??
+    cap.backends.find((b) => b.id === cap.default_backend) ??
+    cap.backends[0]
+  return preferred ? preferred.id : ''
+}
+
 async function init(cap?: ChatCapabilities) {
   const startedAt = performance.now()
   configError.value = ''
@@ -186,13 +215,7 @@ async function init(cap?: ChatCapabilities) {
     }
   }
   if (!config.value?.enabled) return
-  if (!config.value.backends.some((b) => b.id === selectedBackendId.value)) {
-    const preferred =
-      config.value.backends.find(
-        (b) => b.id === config.value?.default_backend && b.available,
-      ) ?? config.value.backends.find((b) => b.available)
-    if (preferred) selectedBackendId.value = preferred.id
-  }
+  selectedBackendId.value = resolveAvailableBackend(selectedBackendId.value)
   if (initialized) return
   initialized = true
   if (!chatMessageSubscribed) {
@@ -283,6 +306,7 @@ async function selectSession(id: string): Promise<boolean> {
   const generation = ++sessionGeneration
   runSeq += 1
   ensureSessionPromise = null
+  sessionCreating.value = false
   activeSessionId.value = id
   markSessionRead(id)
   messages.value = []
@@ -294,7 +318,9 @@ async function selectSession(id: string): Promise<boolean> {
     const body = await api.getChatSession(id)
     if (generation !== sessionGeneration || activeSessionId.value !== id) return false
     messages.value = body.messages
-    if (body.session.backend_id) selectedBackendId.value = body.session.backend_id
+    if (body.session.backend_id) {
+      selectedBackendId.value = resolveAvailableBackend(body.session.backend_id)
+    }
     void hydratePendingPlanCards(body.messages, id, generation)
     return true
   } catch (exc) {
@@ -316,6 +342,7 @@ function newSession(): boolean {
   sessionGeneration += 1
   runSeq += 1
   ensureSessionPromise = null
+  sessionCreating.value = false
   activeSessionId.value = ''
   messages.value = []
   runtimeMeta.value = null
@@ -323,6 +350,7 @@ function newSession(): boolean {
   error.value = ''
   loadingSession.value = false
   queueWaiting.value = false
+  selectedBackendId.value = resolveAvailableBackend(selectedBackendId.value)
   return true
 }
 
@@ -473,6 +501,27 @@ function markPlanInterruptOnCards(cards: ChatCard[], interrupt: ChatInterrupt): 
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasDraftContent(msg: ChatMessage | null | undefined): boolean {
+  if (!msg) return false
+  return Boolean(msg.content || msg.thinking || msg.tool_calls.length || msg.cards.length)
+}
+
+function isAbortError(exc: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted) return true
+  if (
+    typeof DOMException !== 'undefined' &&
+    exc instanceof DOMException &&
+    exc.name === 'AbortError'
+  ) {
+    return true
+  }
+  return exc instanceof Error && exc.name === 'AbortError'
+}
+
 function normalizeRuntimeMeta(snap: Record<string, unknown>): ChatRuntimeMeta {
   const next: ChatRuntimeMeta = { ...snap }
   if (typeof snap.endpoint === 'string') next.endpoint = snap.endpoint
@@ -517,8 +566,8 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       }
       break
     case 'STATE_SNAPSHOT': {
-      const snap = ev.snapshot as Record<string, unknown>
-      const meta = normalizeRuntimeMeta(snap)
+      if (!isPlainObject(ev.snapshot)) break
+      const meta = normalizeRuntimeMeta(ev.snapshot)
       runtimeMeta.value = meta
       if (typeof meta.queue_waiting === 'boolean') {
         queueWaiting.value = meta.queue_waiting
@@ -526,6 +575,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       break
     }
     case 'STATE_DELTA': {
+      if (!Array.isArray(ev.delta)) break
       try {
         const nextMeta = applyJsonPatch<ChatRuntimeMeta>(runtimeMeta.value ?? {}, ev.delta)
         runtimeMeta.value = nextMeta
@@ -545,7 +595,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       break
     case 'THINKING_TEXT_MESSAGE_CONTENT':
       draft.thinkingActive = true
-      draft.thinking += ev.delta
+      if (typeof ev.delta === 'string') draft.thinking += ev.delta
       break
     case 'THINKING_TEXT_MESSAGE_END':
     case 'THINKING_END':
@@ -559,7 +609,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
       break
     case 'TEXT_MESSAGE_CONTENT':
       draft.thinkingActive = false
-      draft.content += ev.delta
+      if (typeof ev.delta === 'string') draft.content += ev.delta
       break
     case 'TEXT_MESSAGE_END':
       break
@@ -584,7 +634,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
     case 'TOOL_CALL_ARGS': {
       const call = draft.tool_calls.find((c) => c.id === ev.toolCallId)
       if (call) {
-        call.args += ev.delta
+        if (typeof ev.delta === 'string') call.args += ev.delta
         call.phase = 'args'
       }
       break
@@ -600,7 +650,7 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
     case 'TOOL_CALL_RESULT': {
       const call = draft.tool_calls.find((c) => c.id === ev.toolCallId)
       if (call) {
-        call.result = ev.content
+        call.result = typeof ev.content === 'string' ? ev.content : ''
         call.done = true
         call.phase = 'done'
       }
@@ -608,30 +658,30 @@ function applyEvent(ev: AgUiEvent, draft: ChatMessage): void {
     }
     case 'CUSTOM': {
       if (ev.name === 'bacmap.queue_status') {
-        const value = ev.value as { queued?: boolean }
-        queueWaiting.value = value.queued === true
+        if (isPlainObject(ev.value)) {
+          queueWaiting.value = ev.value.queued === true
+        }
       } else if (
         ev.name === 'bacmap.plan_card' ||
         ev.name === 'bacmap.task_ref' ||
         ev.name === 'bacmap.figure_ref'
       ) {
-        const value = ev.value as Record<string, unknown>
-        upsertCard(draft.cards, { kind: ev.name, ...value } as ChatCard)
+        if (isPlainObject(ev.value)) {
+          upsertCard(draft.cards, { kind: ev.name, ...ev.value } as ChatCard)
+        }
       } else if (ev.name === 'bacmap.ui_action') {
-        if (ev.value && typeof ev.value === 'object') {
-          const value = ev.value as Record<string, unknown>
-          upsertCard(draft.cards, { ...value, type: 'bacmap.ui_action' } as ChatUiActionCard)
+        if (isPlainObject(ev.value)) {
+          upsertCard(draft.cards, { ...ev.value, type: 'bacmap.ui_action' } as ChatUiActionCard)
         }
       } else if (ev.name === 'bacmap.data_card') {
-        if (ev.value && typeof ev.value === 'object') {
-          const value = ev.value as Record<string, unknown>
-          upsertCard(draft.cards, { ...value, type: 'bacmap.data_card' } as ChatDataCard)
+        if (isPlainObject(ev.value)) {
+          upsertCard(draft.cards, { ...ev.value, type: 'bacmap.data_card' } as ChatDataCard)
         }
       }
       break
     }
     case 'RUN_ERROR':
-      error.value = ev.message
+      error.value = typeof ev.message === 'string' && ev.message ? ev.message : '对话执行出错'
       draft.thinkingActive = false
       activeStep.value = null
       finalizeOpenTools(draft)
@@ -646,9 +696,12 @@ async function ensureSession(): Promise<string | null> {
   if (ensureSessionPromise) return ensureSessionPromise
   const generation = sessionGeneration
   sessionCreating.value = true
-  ensureSessionPromise = (async () => {
+  let promise: Promise<string | null> | null = null
+  promise = (async () => {
     try {
-      const session = await api.createChatSession({ backend_id: selectedBackendId.value })
+      const session = await api.createChatSession(
+        selectedBackendId.value ? { backend_id: selectedBackendId.value } : {},
+      )
       if (generation === sessionGeneration) {
         activeSessionId.value = session.session_id
       }
@@ -656,14 +709,19 @@ async function ensureSession(): Promise<string | null> {
       if (generation !== sessionGeneration) return null
       return session.session_id
     } catch (exc) {
-      error.value = exc instanceof Error ? exc.message : String(exc)
+      if (generation === sessionGeneration) {
+        error.value = exc instanceof Error ? exc.message : String(exc)
+      }
       return null
     } finally {
-      sessionCreating.value = false
-      ensureSessionPromise = null
+      if (ensureSessionPromise === promise) {
+        sessionCreating.value = false
+        ensureSessionPromise = null
+      }
     }
   })()
-  return ensureSessionPromise
+  ensureSessionPromise = promise
+  return promise
 }
 
 /**
@@ -693,6 +751,7 @@ async function sendMessage(
   controller = localController
   let accepted = false
   let aborted = false
+  let streamErrored = false
   let runSessionId = ''
   let userMsgId = ''
   let draftId = ''
@@ -723,7 +782,7 @@ async function sendMessage(
     await streamChatRun({
       sessionId: runSessionId,
       message: display,
-      backendId: selectedBackendId.value,
+      backendId: selectedBackendId.value || undefined,
       pageContext: includePageContext.value ? pageContext : null,
       attachmentIds: attachments.map((item) => item.attachment_id),
       signal: localController.signal,
@@ -731,7 +790,8 @@ async function sendMessage(
         accepted = true
       },
       onEvent: (ev) => {
-        if (runSeq !== mySeq) return
+        if (runSeq !== mySeq || localController.signal.aborted) return
+        if (ev.type === 'RUN_ERROR') streamErrored = true
         const liveDraft =
           messages.value.find((m) => m.message_id === draftId) ?? draft
         if (liveDraft) {
@@ -741,11 +801,14 @@ async function sendMessage(
       },
     })
   } catch (exc) {
-    if (exc instanceof DOMException && exc.name === 'AbortError') {
+    if (isAbortError(exc, localController.signal)) {
       // 用户主动停止：保留已收到的内容。
       aborted = true
-    } else if (runSeq === mySeq) {
-      error.value = exc instanceof Error ? exc.message : String(exc)
+    } else {
+      streamErrored = true
+      if (runSeq === mySeq) {
+        error.value = exc instanceof Error ? exc.message : String(exc)
+      }
     }
     if (!accepted && runSeq === mySeq && (userMsgId || draftId)) {
       messages.value = messages.value.filter(
@@ -772,23 +835,31 @@ async function sendMessage(
     if (accepted && !aborted && runSessionId && runSeq === mySeq) {
       // 与服务端持久化对齐（真实 message_id / tool_calls / cards）。
       // 用 runSeq 防御竞态：若用户已发起下一轮对话或切换会话，绝不覆盖 messages.value。
+      // 若流中途异常/截断且服务端未落盘该条助手回复，保留本地已收到的草稿内容。
       const expectedGen = sessionGeneration
       const draftInterrupt = liveDraft?.interrupt
+      const hadPartialDraft = streamErrored && hasDraftContent(liveDraft)
+      const localCount = messages.value.length
       try {
         const body = await api.getChatSession(runSessionId)
         if (runSeq === mySeq && activeSessionId.value === runSessionId && !streaming.value) {
           const synced = body.messages
-          if (draftInterrupt && synced.length) {
-            for (let i = synced.length - 1; i >= 0; i -= 1) {
-              if (synced[i].role === 'assistant') {
-                synced[i] = { ...synced[i], interrupt: synced[i].interrupt ?? draftInterrupt }
-                markPlanInterruptOnCards(synced[i].cards, draftInterrupt)
-                break
+          const serverMissingAssistant =
+            hadPartialDraft &&
+            (synced.length < localCount || synced[synced.length - 1]?.role !== 'assistant')
+          if (!serverMissingAssistant) {
+            if (draftInterrupt && synced.length) {
+              for (let i = synced.length - 1; i >= 0; i -= 1) {
+                if (synced[i].role === 'assistant') {
+                  synced[i] = { ...synced[i], interrupt: synced[i].interrupt ?? draftInterrupt }
+                  markPlanInterruptOnCards(synced[i].cards, draftInterrupt)
+                  break
+                }
               }
             }
+            messages.value = synced
+            void hydratePendingPlanCards(synced, runSessionId, expectedGen)
           }
-          messages.value = synced
-          void hydratePendingPlanCards(synced, runSessionId, expectedGen)
         }
       } catch {
         // 保留本地草稿，不打断。
@@ -882,40 +953,64 @@ async function hydratePendingPlanCards(
   )
 }
 
+const planConfirmInFlight = new Map<string, Promise<PlanRecord | null>>()
+const planRejectInFlight = new Map<string, Promise<void>>()
+
 async function confirmPlanCard(card: ChatPlanCard): Promise<PlanRecord | null> {
+  const key = `${card.plan_id}:${card.version}`
+  const existing = planConfirmInFlight.get(key)
+  if (existing) return existing
   const toast = useToast()
   const taskEvents = useTaskEvents()
   const { auth } = useAuth()
   const confirmer = auth.value?.username || auth.value?.operator || 'web'
-  try {
-    const rec = await api.confirmPlan(card.plan_id, {
-      version: card.version,
-      plan_hash: card.plan_hash,
-      confirmer,
-    })
-    const taskIds = rec.task_ids ?? []
-    patchPlanCardInMessages(card.plan_id, card.version, {
-      state: rec.state,
-      task_ids: taskIds,
-      interrupted: false,
-    })
-    for (const tid of taskIds) {
-      void taskEvents.backfill(tid)
+  const expectedSessionId = activeSessionId.value
+  const expectedGen = sessionGeneration
+  let promise: Promise<PlanRecord | null> | null = null
+  promise = (async (): Promise<PlanRecord | null> => {
+    try {
+      const rec = await api.confirmPlan(card.plan_id, {
+        version: card.version,
+        plan_hash: card.plan_hash,
+        confirmer,
+      })
+      const taskIds = rec.task_ids ?? []
+      if (sessionGeneration === expectedGen && activeSessionId.value === expectedSessionId) {
+        patchPlanCardInMessages(card.plan_id, card.version, {
+          state: rec.state,
+          task_ids: taskIds,
+          interrupted: false,
+        })
+      }
+      for (const tid of taskIds) {
+        void taskEvents.backfill(tid)
+      }
+      toast.ok(`计划 ${card.plan_id.slice(0, 8)} 已确认提交`)
+      return rec
+    } catch (exc) {
+      toast.err(exc instanceof Error ? exc.message : String(exc))
+      return null
+    } finally {
+      if (planConfirmInFlight.get(key) === promise) {
+        planConfirmInFlight.delete(key)
+      }
     }
-    toast.ok(`计划 ${card.plan_id.slice(0, 8)} 已确认提交`)
-    return rec
-  } catch (exc) {
-    toast.err(exc instanceof Error ? exc.message : String(exc))
-    return null
-  }
+  })()
+  planConfirmInFlight.set(key, promise)
+  return promise
 }
 
 async function confirmAndResumePlanCard(
   card: ChatPlanCard,
   pageContext: ChatPageContext | null = null,
 ): Promise<boolean> {
+  const expectedSessionId = activeSessionId.value
+  const expectedGen = sessionGeneration
   const rec = await confirmPlanCard(card)
   if (!rec) return false
+  if (sessionGeneration !== expectedGen || activeSessionId.value !== expectedSessionId) {
+    return false
+  }
   const taskIds = rec.task_ids ?? []
   const taskNote = taskIds.length ? `，已提交任务：${taskIds.join(', ')}` : ''
   const resumeText = `我已确认计划 ${card.plan_id}（v${card.version}）${taskNote}，请继续。`
@@ -923,14 +1018,33 @@ async function confirmAndResumePlanCard(
 }
 
 async function rejectPlanCard(card: ChatPlanCard, reason: string) {
+  const key = `${card.plan_id}:${card.version}`
+  const existing = planRejectInFlight.get(key)
+  if (existing) return existing
   const toast = useToast()
-  try {
-    const rec = await api.rejectPlan(card.plan_id, { version: card.version, reason })
-    patchPlanCardInMessages(card.plan_id, card.version, { state: rec.state, interrupted: false })
-    toast.info(`计划 ${card.plan_id.slice(0, 8)} 已拒绝`)
-  } catch (exc) {
-    toast.err(exc instanceof Error ? exc.message : String(exc))
-  }
+  const expectedSessionId = activeSessionId.value
+  const expectedGen = sessionGeneration
+  let promise: Promise<void> | null = null
+  promise = (async (): Promise<void> => {
+    try {
+      const rec = await api.rejectPlan(card.plan_id, { version: card.version, reason })
+      if (sessionGeneration === expectedGen && activeSessionId.value === expectedSessionId) {
+        patchPlanCardInMessages(card.plan_id, card.version, {
+          state: rec.state,
+          interrupted: false,
+        })
+      }
+      toast.info(`计划 ${card.plan_id.slice(0, 8)} 已拒绝`)
+    } catch (exc) {
+      toast.err(exc instanceof Error ? exc.message : String(exc))
+    } finally {
+      if (planRejectInFlight.get(key) === promise) {
+        planRejectInFlight.delete(key)
+      }
+    }
+  })()
+  planRejectInFlight.set(key, promise)
+  return promise
 }
 
 export function useChat() {

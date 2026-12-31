@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,10 +39,11 @@ def gene_rows_names(rows: Any) -> list[str]:
             continue
         for key in _GENE_NAME_FIELDS:
             value = row.get(key)
-            if value not in (None, ""):
-                text = str(value).strip()
-                if text:
-                    out.append(text)
+            if value in (None, "") or isinstance(value, (bool, dict, list)):
+                continue
+            text = str(value).strip()
+            if text:
+                out.append(text)
                 break
     return out
 
@@ -50,10 +52,20 @@ def summary_amr_genes(amr: Any) -> list[str]:
     """All AMR panel gene names from ``steps.amr`` (legacy keys + v1.10.72 panels)."""
     if not isinstance(amr, dict):
         return []
+    from bacmap.core.analysis.database_panels import (
+        PLASMID_PANEL_DATABASES,
+        VIRULENCE_PANEL_DATABASES,
+    )
+
+    non_amr = frozenset(
+        name.lower() for name in (*VIRULENCE_PANEL_DATABASES, *PLASMID_PANEL_DATABASES)
+    )
     out: list[str] = []
     databases = amr.get("databases")
     if isinstance(databases, dict):
-        for rows in databases.values():
+        for db_name, rows in databases.items():
+            if str(db_name).strip().lower() in non_amr:
+                continue
             out.extend(gene_rows_names(rows))
     for key in ("abricate_card", "amrfinderplus", "gspec_ncbi"):
         out.extend(gene_rows_names(amr.get(key)))
@@ -321,17 +333,17 @@ def _mlst_from_native(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _mlst_from_tsv(text: str) -> dict[str, Any]:
     """旧版 ``gmlst typing mlst`` TSV（header + 数据行）→ 归一结构。"""
-    lines = text.strip().splitlines()
+    lines = [ln for ln in text.strip("\r\n").splitlines() if ln.strip()]
     if len(lines) < 2:
         return {"st": "N/A", "scheme": "", "alleles": {}}
     header = lines[0].split("\t")
     data = lines[1].split("\t")
     result: dict[str, Any] = {"st": "N/A", "scheme": "", "alleles": {}}
     for i, col in enumerate(header):
-        if i >= len(data):
-            break
         key = col.strip().lower()
-        value = data[i]
+        if not key:
+            continue
+        value = data[i] if i < len(data) else ""
         if key == "st":
             result["st"] = value
         elif key == "scheme":
@@ -423,7 +435,7 @@ def parse_abricate_tsv(tsv_text: str) -> list[dict[str, str]]:
     """Parse abricate-format TSV into list of dicts."""
     if not tsv_text:
         return []
-    lines = tsv_text.strip().split("\n")
+    lines = tsv_text.strip().splitlines()
     if len(lines) < 2:
         return []
     header = [h.lstrip("#") for h in lines[0].split("\t")]
@@ -535,23 +547,29 @@ def parse_gspec_report_result(json_text: str) -> GspecReportParseResult:
                     schema=schema,
                     code="MALFORMED_HIT",
                 )
+            def _hit_str(val: Any) -> str:
+                return "" if val is None else str(val)
+
+            file_val = hit.get("file")
+            if file_val is None:
+                file_val = f.get("file")
             rows.append(
                 {
-                    "#FILE": str(hit.get("file", f.get("file", "")) or ""),
-                    "SEQUENCE": str(hit.get("sequence", "")),
-                    "START": str(hit.get("start", "")),
-                    "END": str(hit.get("end", "")),
-                    "STRAND": str(hit.get("strand", "")),
-                    "GENE": str(hit.get("gene", "")),
-                    "COVERAGE": str(hit.get("coverage", "")),
-                    "COVERAGE_MAP": str(hit.get("coverage_map", "")),
-                    "GAPS": str(hit.get("gaps", "")),
-                    "%COVERAGE": str(hit.get("coverage_pct", "")),
-                    "%IDENTITY": str(hit.get("identity_pct", "")),
-                    "DATABASE": str(hit.get("database", "")),
-                    "ACCESSION": str(hit.get("accession", "")),
-                    "PRODUCT": str(hit.get("product", "")),
-                    "RESISTANCE": str(hit.get("resistance", "")),
+                    "#FILE": _hit_str(file_val),
+                    "SEQUENCE": _hit_str(hit.get("sequence")),
+                    "START": _hit_str(hit.get("start")),
+                    "END": _hit_str(hit.get("end")),
+                    "STRAND": _hit_str(hit.get("strand")),
+                    "GENE": _hit_str(hit.get("gene")),
+                    "COVERAGE": _hit_str(hit.get("coverage")),
+                    "COVERAGE_MAP": _hit_str(hit.get("coverage_map")),
+                    "GAPS": _hit_str(hit.get("gaps")),
+                    "%COVERAGE": _hit_str(hit.get("coverage_pct")),
+                    "%IDENTITY": _hit_str(hit.get("identity_pct")),
+                    "DATABASE": _hit_str(hit.get("database")),
+                    "ACCESSION": _hit_str(hit.get("accession")),
+                    "PRODUCT": _hit_str(hit.get("product")),
+                    "RESISTANCE": _hit_str(hit.get("resistance")),
                 }
             )
     return GspecReportParseResult(status="ok", rows=rows, schema=schema)
@@ -576,6 +594,19 @@ def parse_gspec_report(json_text: str) -> list[dict[str, str]]:
     return result.rows
 
 
+_SAFE_SCREEN_KIND_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def _confined_screen_file(path: Path, resolved_root: Path, kind: str) -> Path | None:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError(f"screen hit path escapes sample_dir: {kind!r}")
+    return resolved if resolved.is_file() else None
+
+
 def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
     """读取一个样本的 gspec screen 结果（JSON 优先，回退旧 TSV 布局）。
 
@@ -585,17 +616,22 @@ def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
     兼容。合法空报告返回 ``[]``（不回退旧 TSV）；非空但无效 JSON 若存在
     旧 TSV 则回退，否则抛出 :class:`GspecReportError`（不静默当阴性）。
     """
+    db_kind = kind.strip() if isinstance(kind, str) else ""
+    if not db_kind or ".." in db_kind or not _SAFE_SCREEN_KIND_RE.fullmatch(db_kind):
+        raise ValueError(f"invalid screen hit database kind: {kind!r}")
     root = Path(sample_dir)
+    resolved_root = root.resolve()
     json_error: GspecReportError | None = None
     # v1.10.72：通用面板写入 gspec/panels/<kind>.json；旧固定三库路径保留回退。
     for json_path in (
-        root / "gspec" / "panels" / f"{kind}.json",
-        root / "gspec" / f"{kind}.json",
+        root / "gspec" / "panels" / f"{db_kind}.json",
+        root / "gspec" / f"{db_kind}.json",
     ):
-        if not json_path.is_file():
+        resolved_json = _confined_screen_file(json_path, resolved_root, kind)
+        if resolved_json is None:
             continue
         try:
-            text = json_path.read_text(encoding="utf-8")
+            text = resolved_json.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             json_error = GspecReportError(
                 f"cannot read gspec report {json_path}: {exc}", code="IO_ERROR"
@@ -610,13 +646,14 @@ def load_screen_hits(sample_dir: str | Path, kind: str) -> list[dict[str, str]]:
             continue
     tsv_candidates = (
         [root / "plasmid" / "abricate_plasmidfinder.tsv"]
-        if kind == "plasmidfinder"
-        else [root / "amr" / f"abricate_{kind}.tsv"]
+        if db_kind == "plasmidfinder"
+        else [root / "amr" / f"abricate_{db_kind}.tsv"]
     )
     for tsv_path in tsv_candidates:
-        if tsv_path.is_file():
+        resolved_tsv = _confined_screen_file(tsv_path, resolved_root, kind)
+        if resolved_tsv is not None:
             try:
-                return parse_abricate_tsv(tsv_path.read_text(encoding="utf-8"))
+                return parse_abricate_tsv(resolved_tsv.read_text(encoding="utf-8"))
             except (OSError, UnicodeError) as exc:
                 if json_error is not None:
                     raise json_error from exc

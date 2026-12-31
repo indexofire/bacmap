@@ -9,15 +9,15 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.research.dag import DagValidationError, ResearchDag
+from bacmap.store._sqlite import sqlite_session
 
 
 def _actor() -> str:
@@ -36,12 +36,12 @@ def _load(path: str) -> ResearchDag:
 
 def _emit(payload: Any, as_json: bool) -> None:
     if as_json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     if isinstance(payload, str):
         safe_print(payload)
     else:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
 
 
 def run_ask(args: argparse.Namespace) -> None:
@@ -84,7 +84,7 @@ def run_ask(args: argparse.Namespace) -> None:
             safe_print(f"  - {question}")
     if proposal.dag:
         safe_print(T("DAG draft (not submitted):", "DAG 草案（未提交）："))
-        safe_print(json.dumps(proposal.dag, ensure_ascii=False, indent=2))
+        safe_print_json(proposal.dag, indent=2)
         if proposal.problems:
             safe_print(T("validation problems:", "校验问题："))
             for problem in proposal.problems:
@@ -252,7 +252,7 @@ def _load_task_dag(
     if not db.is_file():
         return None
     try:
-        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        with sqlite_session(db, read_only=True, timeout=10.0, row_factory=False) as conn:
             row = conn.execute(
                 "SELECT params_json FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -375,8 +375,6 @@ def run_export(args: argparse.Namespace) -> None:
 
 def run_replay(args: argparse.Namespace) -> None:
     """单节点重放：同一算子/参数/输入，绕过缓存重算并比对产物哈希。"""
-    import sqlite3
-
     from bacmap.research.dag import ResearchDag
     from bacmap.research.dagstore import DagStore
     from bacmap.tasks.engine import dag_engine
@@ -385,7 +383,7 @@ def run_replay(args: argparse.Namespace) -> None:
     db = home / "tasks.sqlite"
     if not db.is_file():
         raise SystemExit(T("tasks.sqlite not found", "找不到 tasks.sqlite"))
-    with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+    with sqlite_session(db, read_only=True, timeout=10.0, row_factory=False) as conn:
         row = conn.execute(
             "SELECT params_json FROM tasks WHERE task_id = ?", (args.task_id,)
         ).fetchone()
@@ -458,6 +456,13 @@ def run_replay(args: argparse.Namespace) -> None:
 def run_gc(args: argparse.Namespace) -> None:
     from bacmap.research.dagstore import DagStore
 
+    if isinstance(args.keep_days, bool) or args.keep_days < 0:
+        raise SystemExit(
+            T(
+                f"--keep-days must be >= 0 (got {args.keep_days!r})",
+                f"--keep-days 不能小于 0（收到 {args.keep_days!r}）",
+            )
+        )
     with DagStore(Path(args.home)) as store:
         result = store.gc(keep_days=args.keep_days, dry_run=not args.apply)
     if args.json:

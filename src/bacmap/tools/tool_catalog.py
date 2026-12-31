@@ -8,6 +8,7 @@ sources of database/scheme facts.  The species defaults stay in
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -72,6 +73,15 @@ def fetch_gspec_catalog(
 fetch_catalog = fetch_gspec_catalog
 
 
+_HOST_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+
+
+def _is_safe_cli_value(value: str) -> bool:
+    if not value or value.startswith("-"):
+        return False
+    return not any(ord(ch) < 32 for ch in value)
+
+
 def fetch_gmlst_schemes(
     *,
     gmlst: str | None = None,
@@ -87,6 +97,8 @@ def fetch_gmlst_schemes(
     if downloaded_only:
         cmd.append("-a")
     if name_pattern:
+        if not _is_safe_cli_value(name_pattern):
+            return {}
         cmd += ["-n", name_pattern]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -110,6 +122,8 @@ def fetch_gmlst_scheme(
     name: str, *, gmlst: str | None = None, timeout: int = 60
 ) -> GmlstScheme | None:
     """Fetch one scheme via ``gmlst scheme show NAME -f json``."""
+    if not _is_safe_cli_value(name):
+        return None
     executable = gmlst or shutil.which("gmlst")
     if not executable:
         return None
@@ -193,18 +207,37 @@ def _restrict_selection_path(raw: str) -> str:
     text = str(raw or "").strip()
     if not text:
         return ""
-    candidate = Path(text).expanduser().resolve()
     root = Path(_config.BACMAP_HOME).expanduser().resolve()
-    allowed = {
-        (root / DEFAULT_SELECTION_REL).resolve(),
-        (root / LEGACY_SELECTION_REL).resolve(),
-    }
+    candidate = Path(text).expanduser().resolve()
+    if not candidate.is_relative_to(root):
+        raise SelectionError(
+            "selection_path is restricted to the BACMAP_HOME config "
+            "tool_selection.yaml/db_selection.yaml location"
+        )
+    allowed: set[Path] = set()
+    for rel in (DEFAULT_SELECTION_REL, LEGACY_SELECTION_REL):
+        resolved_slot = (root / rel).resolve()
+        if resolved_slot.is_relative_to(root):
+            allowed.add(resolved_slot)
     if candidate not in allowed:
         raise SelectionError(
             "selection_path is restricted to the BACMAP_HOME config "
             "tool_selection.yaml/db_selection.yaml location"
         )
     return str(candidate)
+
+
+def _redact_selection_error(exc: SelectionError) -> str:
+    """Return a D0-safe error message without host-absolute paths or raw file lines."""
+    msg = str(exc)
+    first_line = msg.splitlines()[0].strip() if msg else "invalid tool selection"
+    try:
+        home_str = str(Path(_config.BACMAP_HOME).expanduser().resolve())
+    except OSError:
+        home_str = ""
+    if home_str:
+        first_line = first_line.replace(home_str, "$BACMAP_HOME")
+    return _HOST_ABS_PATH_RE.sub("<redacted-path>", first_line)
 
 
 def _portable_selection_path(raw: str) -> str:
@@ -241,7 +274,7 @@ def tool_selection_options(args: dict[str, Any], **kwargs: Any) -> str:
             include_remote_schemes=params.include_remote_schemes,
         )
     except SelectionError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"error": _redact_selection_error(exc)}, ensure_ascii=False)
     if isinstance(payload, dict):
         payload["selection_path"] = _portable_selection_path(
             str(payload.get("selection_path", ""))

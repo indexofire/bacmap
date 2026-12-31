@@ -45,6 +45,7 @@ const STUDY_LIST_LIMIT = 200
 const RUN_SEARCH_MATCH_LIMIT = 50
 let runSearchTimer: ReturnType<typeof setTimeout> | undefined
 let runRequestSeq = 0
+let unmounted = false
 const loading = ref(true)
 const busy = ref('')
 const error = ref('')
@@ -173,12 +174,14 @@ watch(runQuery, () => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   if (runSearchTimer) clearTimeout(runSearchTimer)
   runRequestSeq += 1
   studyGuard.invalidate()
 })
 
 async function load() {
+  if (unmounted) return
   const token = studyGuard.next()
   loading.value = true
   error.value = ''
@@ -191,7 +194,7 @@ async function load() {
     api.researchReadiness(id),
     runQuery.value.trim() ? searchRunsAll() : loadRunsInitial(),
   ])
-  if (!studyGuard.isCurrent(token)) return
+  if (unmounted || !studyGuard.isCurrent(token)) return
   const errors: Record<string, string> = {}
   const [studyRes, cohortsRes, plansRes, claimsRes, expRes, readinessRes] = results
   if (studyRes.status === 'fulfilled') study.value = studyRes.value
@@ -200,8 +203,14 @@ async function load() {
   else errors.cohorts = '队列加载失败'
   if (plansRes.status === 'fulfilled') plans.value = plansRes.value
   else errors.plans = '分析计划加载失败'
-  if (claimsRes.status === 'fulfilled') claims.value = claimsRes.value
-  else errors.claims = '断言加载失败'
+  if (claimsRes.status === 'fulfilled') {
+    claims.value = claimsRes.value
+    const nextDecisions = { ...reviewDecisions.value }
+    for (const claim of claimsRes.value) {
+      if (!nextDecisions[claim.claim_id]) nextDecisions[claim.claim_id] = 'support'
+    }
+    reviewDecisions.value = nextDecisions
+  } else errors.claims = '断言加载失败'
   if (expRes.status === 'fulfilled') experiments.value = expRes.value
   else errors.experiments = 'Experiment 加载失败'
   if (readinessRes.status === 'fulfilled') readiness.value = readinessRes.value
@@ -228,15 +237,16 @@ function parseObject(text: string, label: string): Record<string, unknown> {
 
 async function act(name: string, fn: () => Promise<void>) {
   if (busy.value) return
+  if (unmounted) return
   busy.value = name
   error.value = ''
   notice.value = ''
   try {
     await fn()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '操作失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '操作失败'
   } finally {
-    busy.value = ''
+    if (!unmounted) busy.value = ''
   }
 }
 
@@ -342,8 +352,9 @@ async function freezePlan(planId: string) {
 async function runPlan(planId: string) {
   await act(`plan-run-${planId}`, async () => {
     const view = await api.runResearchPlan(planId)
+    if (unmounted) return
     toast.ok(`已生成会话 ${view.session.session_id}`)
-    await router.push(`/research/sessions/${view.session.session_id}`)
+    await router.push(`/research/sessions/${encodeURIComponent(view.session.session_id)}`)
   })
 }
 
@@ -414,19 +425,19 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
-          <RouterLink to="/research" class="btn btn--ghost btn--sm">
-            <Icon name="arrow-left" />
+        <div class="detail-back-row">
+          <RouterLink to="/research" class="detail-back">
+            <Icon name="arrow-left" :size="13" />
             返回研究
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="flask-conical" :size="25" /></span>
+        <span class="pagehead__overline"><Icon name="flask-conical" :size="14" /> 工作台</span>
         <h1 class="pagehead__title study-title">
           {{ study?.question || '研究项目' }}
         </h1>
         <p v-if="study" class="pagehead__sub inline-actions" style="gap: 8px">
           <LongId :value="study.study_id" :head="12" :tail="8" label="Study ID" />
-          <span>· {{ study.status }} · D{{ study.data_class }}</span>
+          <span>· <code>{{ study.status }}</code> · <span class="mono">D{{ study.data_class }}</span></span>
           <span v-if="study.pathogen_scope">· {{ study.pathogen_scope }}</span>
         </p>
       </div>
@@ -446,6 +457,9 @@ onMounted(() => {
       {{ error }}
       <button class="btn btn--ghost btn--sm" type="button" @click="load"><Icon name="refresh-cw" :size="14" />重试</button>
     </div>
+    <div v-if="notice" class="form-success" style="margin-bottom: 16px" role="status">
+      {{ notice }}
+    </div>
     <p
       v-if="!loading && [cohorts.length, plans.length, claims.length, experiments.length].some((n) => n >= STUDY_LIST_LIMIT)"
       class="card__hint"
@@ -456,52 +470,8 @@ onMounted(() => {
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="study">
-      <div class="detail-grid">
+      <div class="article-grid">
         <div class="stack">
-          <section class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="flask-conical" /> 研究概况</h2>
-              <span class="card__hint">{{ study.status }} · D{{ study.data_class }}</span>
-            </div>
-            <div class="card__body">
-              <dl class="statuslist">
-                <div class="statuslist__row"><dt>研究问题</dt><dd class="study-question">{{ study.question }}</dd></div>
-                <div class="statuslist__row"><dt>病原范围</dt><dd>{{ study.pathogen_scope || '—' }}</dd></div>
-                <div class="statuslist__row"><dt>数据级别</dt><dd class="mono">D{{ study.data_class }}</dd></div>
-                <div class="statuslist__row"><dt>状态</dt><dd><code>{{ study.status }}</code></dd></div>
-                <div v-if="study.created_at" class="statuslist__row"><dt>创建时间</dt><dd class="mono">{{ fmtTime(String(study.created_at)) }}</dd></div>
-              </dl>
-            </div>
-          </section>
-
-          <section v-if="readiness" class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="check-circle" /> 发表就绪度</h2>
-              <span class="card__hint" :class="readiness.ready ? 'ok' : 'warn'">{{ readiness.ready ? 'GATES PASSED' : 'BLOCKED' }}</span>
-            </div>
-            <div class="card__body">
-              <div v-for="gate in readiness.gates ?? []" :key="String(gate.id)" class="gate-row">
-                <div class="gate-row__head">
-                  <span class="mono gate-row__id">{{ gate.id }}</span>
-                  <span class="gate-row__label">{{ gate.title }}</span>
-                  <span class="gate-row__state" :class="gate.ok ? 'ok' : 'warn'">
-                    {{ gate.ok ? 'PASS' : 'BLOCKED' }}
-                  </span>
-                </div>
-                <div
-                  v-if="Array.isArray(gate.blockers) && gate.blockers.length"
-                  class="gate-row__blockers"
-                >
-                  {{ gate.blockers.join('; ') }}
-                </div>
-              </div>
-              <p v-if="readiness.debug_bypass" class="form-error" style="margin-top: 10px">
-                Debug 模式：发表门已被绕过，结果仅用于开发验证。
-              </p>
-              <p class="card__hint" style="margin-top: 10px">{{ readiness.note }}</p>
-            </div>
-          </section>
-
           <section class="card">
             <div class="card__head">
               <h2 class="card__title"><Icon name="layers" /> 队列</h2>
@@ -509,13 +479,13 @@ onMounted(() => {
             </div>
             <div v-if="cohorts.length" class="table-wrap">
               <table class="table">
-                <thead><tr><th>队列 ID</th><th>状态</th><th>成员数</th><th>操作</th></tr></thead>
+                <thead><tr><th>队列 ID</th><th>状态</th><th class="num">成员数</th><th>操作</th></tr></thead>
                 <tbody>
                   <tr v-for="c in cohorts" :key="c.cohort_id">
-                    <td><LongId :value="c.cohort_id" :head="10" :tail="5" :copy="false" /></td>
-                    <td><code>{{ c.status }}</code></td>
-                    <td class="mono">{{ c.n_members ?? c.members?.length ?? '—' }}</td>
-                    <td>
+                    <td data-label="队列 ID"><LongId :value="c.cohort_id" :head="10" :tail="5" :copy="false" /></td>
+                    <td data-label="状态"><code>{{ c.status }}</code></td>
+                    <td data-label="成员数" class="num">{{ c.n_members ?? c.members?.length ?? '—' }}</td>
+                    <td data-label="操作">
                       <button
                         v-if="c.status === 'draft'"
                         class="btn btn--ghost btn--sm"
@@ -529,15 +499,15 @@ onMounted(() => {
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有队列。</p>
-            <form class="card__body form" @submit.prevent="createCohort">
+            <p v-else class="muted section-empty">还没有队列。</p>
+            <form class="card__body form section-form" @submit.prevent="createCohort">
               <div class="field">
                 <label class="field__label" for="co-name">新建队列名称 <span class="field__optional">可选</span></label>
                 <input id="co-name" v-model="cohortForm.name" class="input" placeholder="discovery" />
               </div>
               <div class="field">
                 <label class="field__label" for="co-run-search">选择 run（可多选，成员可跨 run）</label>
-                <label class="search-mini">
+                <label class="search-mini run-search-box">
                   <Icon name="search" :size="14" />
                   <input
                     id="co-run-search"
@@ -608,12 +578,12 @@ onMounted(() => {
                 <thead><tr><th>计划 ID</th><th>状态</th><th>规格</th><th>操作</th></tr></thead>
                 <tbody>
                   <tr v-for="p in plans" :key="p.plan_id">
-                    <td>
+                    <td data-label="计划 ID">
                       <LongId :value="p.plan_id" :head="10" :tail="5" />
                     </td>
-                    <td><code>{{ p.status }}</code></td>
-                    <td><span class="muted">{{ planSpecSummary(p) }}</span></td>
-                    <td class="inline-actions">
+                    <td data-label="状态"><code>{{ p.status }}</code></td>
+                    <td data-label="规格"><span class="muted">{{ planSpecSummary(p) }}</span></td>
+                    <td data-label="操作" class="inline-actions">
                       <button
                         v-if="p.status === 'draft'"
                         class="btn btn--ghost btn--sm"
@@ -639,11 +609,13 @@ onMounted(() => {
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有分析计划。</p>
-            <div v-if="planEditing" class="card" style="margin: 12px 16px">
-              <div class="card__body">
-                <h3 class="card__title"><Icon name="plans" /> 编辑计划草案</h3>
-                <p class="muted mono">{{ planEditing }}</p>
+            <p v-else class="muted section-empty">还没有分析计划。</p>
+            <div v-if="planEditing" class="plan-editor">
+              <div class="card__body form">
+                <div>
+                  <h3 class="card__title"><Icon name="plans" /> 编辑计划草案</h3>
+                  <p class="card__hint mono" style="margin-top: 4px">{{ planEditing }}</p>
+                </div>
                 <textarea
                   v-model="planDraft"
                   class="textarea textarea--mono"
@@ -665,7 +637,7 @@ onMounted(() => {
                 </div>
               </div>
             </div>
-            <form class="card__body form" @submit.prevent="createPlan">
+            <form class="card__body form section-form" @submit.prevent="createPlan">
               <div class="field">
                 <label class="field__label" for="pl-cohort">冻结的 Cohort</label>
                 <select id="pl-cohort" v-model="planForm.cohort_id" class="select" required>
@@ -703,17 +675,17 @@ onMounted(() => {
                 <thead><tr><th>Experiment</th><th>计划</th><th>状态</th><th>run</th><th>偏离</th></tr></thead>
                 <tbody>
                   <tr v-for="e in experiments" :key="e.experiment_id">
-                    <td class="mono">{{ shortId(e.experiment_id) }}</td>
-                    <td class="mono">{{ shortId(e.plan_id) }}</td>
-                    <td><code>{{ e.status }}</code></td>
-                    <td class="mono">{{ e.run_ids.join(', ') || '—' }}</td>
-                    <td>{{ e.deviation || '—' }}</td>
+                    <td data-label="Experiment" class="mono">{{ shortId(e.experiment_id) }}</td>
+                    <td data-label="计划" class="mono">{{ shortId(e.plan_id) }}</td>
+                    <td data-label="状态"><code>{{ e.status }}</code></td>
+                    <td data-label="run" class="mono">{{ e.run_ids.join(', ') || '—' }}</td>
+                    <td data-label="偏离">{{ e.deviation || '—' }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有 Experiment。</p>
-            <form class="card__body form" @submit.prevent="createExperiment">
+            <p v-else class="muted section-empty">还没有 Experiment。</p>
+            <form class="card__body form section-form" @submit.prevent="createExperiment">
               <div class="field">
                 <label class="field__label" for="ex-plan">冻结计划</label>
                 <select id="ex-plan" v-model="experimentForm.plan_id" class="select" required>
@@ -762,16 +734,16 @@ onMounted(() => {
                 <thead><tr><th>断言 ID</th><th>类型</th><th>证据等级</th><th>状态</th><th>表述</th><th>证据</th><th>审核</th></tr></thead>
                 <tbody>
                   <tr v-for="c in claims" :key="c.claim_id">
-                    <td class="mono">
+                    <td data-label="断言 ID" class="mono">
                       <RouterLink class="link-cell" :to="`/research/claims/${encodeURIComponent(c.claim_id)}`">
                         {{ shortId(c.claim_id) }}
                       </RouterLink>
                     </td>
-                    <td>{{ c.claim_type }}</td>
-                    <td>{{ c.evidence_level }}</td>
-                    <td><code>{{ c.status }}</code></td>
-                    <td class="research-question">{{ c.wording }}</td>
-                    <td>
+                    <td data-label="类型">{{ c.claim_type }}</td>
+                    <td data-label="证据等级"><code>{{ c.evidence_level }}</code></td>
+                    <td data-label="状态"><code>{{ c.status }}</code></td>
+                    <td data-label="表述" class="study-question">{{ c.wording }}</td>
+                    <td data-label="证据">
                       <a
                         v-if="claimReportUrl(c)"
                         :href="claimReportUrl(c)"
@@ -791,7 +763,7 @@ onMounted(() => {
                       >运行记录</RouterLink>
                       <span v-else class="muted">—</span>
                     </td>
-                    <td>
+                    <td data-label="审核">
                       <div class="inline-actions">
                         <select v-model="reviewDecisions[c.claim_id]" class="select select--sm">
                           <option value="support">support</option>
@@ -811,8 +783,8 @@ onMounted(() => {
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">还没有断言。</p>
-            <form class="card__body form" @submit.prevent="createClaim">
+            <p v-else class="muted section-empty">还没有断言。</p>
+            <form class="card__body form section-form" @submit.prevent="createClaim">
               <div class="field">
                 <label class="field__label" for="cl-type">类型</label>
                 <select id="cl-type" v-model="claimForm.claim_type" class="select">
@@ -854,86 +826,270 @@ onMounted(() => {
           </section>
         </div>
 
-        <div class="stack">
-          <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 12px"><Icon name="file-text" /> 原始研究</h2>
-            <pre class="code-block">{{ jsonText(study) }}</pre>
+        <aside class="article-aside">
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="flask-conical" /> 研究概况</h2>
+              <span class="card__hint">{{ study.status }} · D{{ study.data_class }}</span>
+            </div>
+            <div class="kpi-grid aside-kpis">
+              <div class="kpi aside-kpi">
+                <span class="kpi__label">队列</span>
+                <strong class="kpi__value">{{ cohorts.length }}</strong>
+              </div>
+              <div class="kpi aside-kpi">
+                <span class="kpi__label">计划</span>
+                <strong class="kpi__value">{{ plans.length }}</strong>
+              </div>
+              <div class="kpi aside-kpi">
+                <span class="kpi__label">Experiment</span>
+                <strong class="kpi__value">{{ experiments.length }}</strong>
+              </div>
+              <div class="kpi aside-kpi">
+                <span class="kpi__label">断言</span>
+                <strong class="kpi__value">{{ claims.length }}</strong>
+              </div>
+            </div>
+            <div class="card__body">
+              <dl class="statuslist">
+                <div class="statuslist__row"><dt>研究问题</dt><dd class="study-question">{{ study.question }}</dd></div>
+                <div class="statuslist__row"><dt>病原范围</dt><dd>{{ study.pathogen_scope || '—' }}</dd></div>
+                <div class="statuslist__row"><dt>数据级别</dt><dd class="mono">D{{ study.data_class }}</dd></div>
+                <div class="statuslist__row"><dt>状态</dt><dd><code>{{ study.status }}</code></dd></div>
+                <div v-if="study.created_at" class="statuslist__row"><dt>创建时间</dt><dd class="mono">{{ fmtTime(String(study.created_at)) }}</dd></div>
+              </dl>
+            </div>
           </section>
-        </div>
+
+          <section v-if="readiness" class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="check-circle" /> 发表就绪度</h2>
+              <span class="gate-pill" :class="readiness.ready ? 'gate-pill--ok' : 'gate-pill--warn'">
+                {{ readiness.ready ? 'GATES PASSED' : 'BLOCKED' }}
+              </span>
+            </div>
+            <div class="card__body">
+              <div v-for="gate in readiness.gates ?? []" :key="String(gate.id)" class="gate-row">
+                <div class="gate-row__head">
+                  <span class="mono gate-row__id">{{ gate.id }}</span>
+                  <span class="gate-row__label">{{ gate.title }}</span>
+                  <span class="gate-row__state" :class="gate.ok ? 'ok' : 'warn'">
+                    {{ gate.ok ? 'PASS' : 'BLOCKED' }}
+                  </span>
+                </div>
+                <div
+                  v-if="Array.isArray(gate.blockers) && gate.blockers.length"
+                  class="gate-row__blockers"
+                >
+                  {{ gate.blockers.join('; ') }}
+                </div>
+              </div>
+              <p v-if="readiness.debug_bypass" class="form-error" style="margin-top: 10px">
+                Debug 模式：发表门已被绕过，结果仅用于开发验证。
+              </p>
+              <p class="card__hint" style="margin-top: 10px">{{ readiness.note }}</p>
+            </div>
+          </section>
+
+          <details class="card dev-details">
+            <summary class="dev-details__summary">
+              <span class="dev-details__label">
+                <Icon name="chevron-right" class="dev-details__chevron" :size="14" />
+                原始研究 JSON
+              </span>
+              <span class="card__hint">默认折叠</span>
+            </summary>
+            <div class="card__body">
+              <pre class="code-block">{{ jsonText(study) }}</pre>
+            </div>
+          </details>
+        </aside>
       </div>
     </template>
   </div>
 </template>
 
-
 <style scoped>
+.detail-back-row {
+  margin-bottom: 10px;
+}
+
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  transition: color var(--t-micro) var(--ease-out);
+}
+
+.detail-back:hover {
+  color: var(--accent);
+}
+
 .study-title {
   max-width: 78ch;
   overflow-wrap: anywhere;
 }
+
 .study-question {
   overflow-wrap: anywhere;
 }
+
+.section-empty {
+  padding: 18px 22px;
+  font-size: var(--fs-sm);
+}
+
+.section-form {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--panel);
+}
+
+.plan-editor {
+  margin: 14px 18px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-ctl);
+  background: var(--panel);
+}
+
+.aside-kpis {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 0;
+  border-top: 0;
+}
+
+.aside-kpi {
+  padding: 12px 16px;
+  background: var(--panel);
+}
+
+.aside-kpi .kpi__value {
+  margin-top: 6px;
+  font-size: var(--fs-xl);
+}
+
+.gate-pill {
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.gate-pill--ok {
+  border-color: var(--st-ok-line);
+  background: var(--st-ok-bg);
+  color: var(--st-ok-text);
+}
+
+.gate-pill--warn {
+  border-color: var(--st-fail-line);
+  background: var(--st-fail-bg);
+  color: var(--st-fail-text);
+}
+
 .gate-row {
   display: grid;
   gap: 6px;
-  padding: 9px 0;
+  padding: 10px 0;
   border-bottom: 1px solid var(--border-subtle);
   font-size: var(--fs-sm);
 }
+
 .gate-row:last-of-type {
   border-bottom: 0;
 }
+
 .gate-row__head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
+
 .gate-row__id {
   min-width: 34px;
   color: var(--text-3);
+  font-size: var(--fs-xs);
 }
+
 .gate-row__label {
-  flex: 1 1 220px;
+  flex: 1 1 140px;
   color: var(--text-2);
 }
+
 .gate-row__state {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
+
+.gate-row__blockers {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.gate-row .ok {
+  color: var(--st-ok-text);
+}
+
+.gate-row .warn {
+  color: var(--st-fail-text);
+}
+
+.run-search-box {
+  width: 100%;
+  max-width: 360px;
+}
+
 .run-checklist {
   max-height: 240px;
   overflow: auto;
-  margin-top: 6px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-control);
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
   background: var(--surface);
 }
+
 .run-checklist__row {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 7px 10px;
+  padding: 8px 11px;
   border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
 }
+
+.run-checklist__row input {
+  accent-color: var(--accent);
+}
+
 .run-checklist__row:last-child {
   border-bottom: 0;
 }
+
 .run-checklist__row:hover {
   background: var(--surface-hover);
 }
+
 .run-checklist__main {
   display: grid;
   flex: 1;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
+
 .run-checklist__main strong {
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 600;
 }
+
 .run-checklist__samples {
   overflow: hidden;
   color: var(--text-3);
@@ -942,20 +1098,55 @@ onMounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 .run-checklist__id {
   color: var(--text-4);
   font-size: var(--fs-2xs);
   white-space: nowrap;
 }
-.gate-row__blockers {
-  color: var(--text-3);
+
+.select--sm {
+  width: auto;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 28px 0 10px;
   font-size: var(--fs-xs);
-  overflow-wrap: anywhere;
 }
-.gate-row .ok {
-  color: var(--st-ok, #227a4b);
+
+.dev-details__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 14px 20px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
 }
-.gate-row .warn {
-  color: var(--st-fail, #a33);
+
+.dev-details__summary::-webkit-details-marker {
+  display: none;
+}
+
+.dev-details__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dev-details__chevron {
+  color: var(--text-3);
+  transition: transform var(--t-micro) var(--ease-out);
+}
+
+.dev-details[open] .dev-details__summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dev-details[open] .dev-details__chevron {
+  transform: rotate(90deg);
 }
 </style>

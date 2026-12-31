@@ -344,6 +344,25 @@ class TestVersioning:
             assert v2.organism == sample_sample_object.organism
             assert v2.strain_id == sample_sample_object.strain_id
 
+    def test_new_version_can_update_organism_without_mutating_v1(
+        self, tmp_db_path, sample_sample_object
+    ):
+        with GenomeObjectService(tmp_db_path) as svc:
+            svc.create(sample_sample_object)
+            v2 = svc.create_new_version(
+                sample_sample_object.object_id,
+                payload={"species_verdict": "Salmonella_enterica"},
+                organism="Salmonella_enterica",
+            )
+            assert v2.version == 2
+            assert v2.organism == "Salmonella_enterica"
+            v1 = svc.read(sample_sample_object.object_id, version=1)
+            assert v1.organism == sample_sample_object.organism
+            assert [o.object_id for o in svc.list_by_organism("Salmonella_enterica")] == [
+                sample_sample_object.object_id
+            ]
+            assert svc.list_by_organism(sample_sample_object.organism or "") == []
+
 
 class TestFileArtifacts:
     def test_register_file_artifact(self, tmp_db_path, sample_sample_object, tmp_path):

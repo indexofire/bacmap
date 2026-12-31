@@ -163,3 +163,80 @@ print("ARGS", " ".join(sys.argv[1:]))
     assert job["state"] == "succeeded"
     assert "scheme update -s ecoli_1 --format json" in job["output"]
     assert "updated gmlst:ecoli_1" in job["message"]
+
+
+def test_gspec_json_error_humanized_and_dismiss_failed(tmp_path: Path):
+    gspec_fail = _script(
+        tmp_path,
+        """
+import json, sys
+print(json.dumps({
+    "schema": "gspec.error/1",
+    "code": "DOWNLOAD_FAILED",
+    "message": "failed to download https://phidias.us/victors/downloads/gen_downloads.php: "
+               "<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] EOF>",
+}), file=sys.stderr)
+raise SystemExit(4)
+""",
+        "gspec_fail",
+    )
+    service = DatabaseInstallService(tmp_path, gspec=str(gspec_fail))
+    service.start("victors")
+    job = _wait(service, "victors")
+    assert job["state"] == "failed"
+    assert not job["message"].startswith("{")
+    assert "下载失败" in job["message"]
+    assert "TLS" in job["message"]
+
+    assert service.dismiss_failed(name="victors", tool="gspec") == 1
+    assert service.job("victors") is None
+    assert service.dismiss_failed() == 0
+
+
+def test_api_dismiss_failed_installs_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi.testclient import TestClient
+
+    from bacmap.interfaces.web.app import create_app
+    from bacmap.tasks.engine.dbos_engine import DbosTaskEngine, shutdown_dbos
+
+    gspec_fail = _script(
+        tmp_path,
+        """
+import sys
+print('{"schema":"gspec.error/1","code":"DOWNLOAD_FAILED","message":"boom"}', file=sys.stderr)
+raise SystemExit(4)
+""",
+        "gspec_fail_api",
+    )
+    monkeypatch.setattr(
+        "bacmap.interfaces.web.databases.shutil.which",
+        lambda name: str(gspec_fail) if name == "gspec" else None,
+    )
+    monkeypatch.setattr(
+        "bacmap.tools.tool_catalog.fetch_gspec_catalog",
+        lambda **_kw: {},
+    )
+    engine = DbosTaskEngine(tmp_path / "home")
+    try:
+        client = TestClient(create_app(engine), base_url="http://127.0.0.1:8800")
+        r_start = client.post("/api/v1/selection/databases/victors/install")
+        assert r_start.status_code == 202
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            jobs = client.get("/api/v1/selection/installs").json()["installs"]
+            if jobs and jobs[0]["state"] == "failed":
+                assert "下载失败" in jobs[0]["message"]
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("victors job did not fail in time")
+
+        r_dismiss = client.post("/api/v1/selection/installs/dismiss-failed")
+        assert r_dismiss.status_code == 200
+        body = r_dismiss.json()
+        assert body["dismissed"] == 1
+        assert body["installs"] == []
+    finally:
+        shutdown_dbos()

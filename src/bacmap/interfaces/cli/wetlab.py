@@ -17,15 +17,16 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 import datetime as _dt
-import json
+import math
+import xml.etree.ElementTree as _ET
+import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store.strain_metadata import METADATA_FIELDS
 from bacmap.tasks.records import (
@@ -258,8 +259,14 @@ def _age(value: Any) -> int | None:
     if not text:
         return None
     try:
-        return int(float(text))
+        parsed = float(text)
     except ValueError:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    try:
+        return int(parsed)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -274,32 +281,33 @@ _MAX_IMPORT_DATA_ROWS = 20_000
 
 def _validate_xlsx_zip(path: Path) -> None:
     """Reject ZIP bombs (huge uncompressed size, entry count, or ratio) before openpyxl opens it."""
-    import zipfile
-
     if not zipfile.is_zipfile(path):
         raise ValueError("invalid .xlsx file: not a ZIP archive")
     total_uncompressed = 0
-    with zipfile.ZipFile(path, "r") as zf:
-        infos = zf.infolist()
-        if len(infos) > _MAX_XLSX_ENTRIES:
-            raise ValueError(
-                f"workbook has too many archive entries ({len(infos)} > {_MAX_XLSX_ENTRIES})"
-            )
-        for info in infos:
-            total_uncompressed += info.file_size
-            if total_uncompressed > _MAX_XLSX_UNCOMPRESSED_BYTES:
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_XLSX_ENTRIES:
                 raise ValueError(
-                    "workbook uncompressed size exceeds limit "
-                    f"({_MAX_XLSX_UNCOMPRESSED_BYTES} bytes)"
+                    f"workbook has too many archive entries ({len(infos)} > {_MAX_XLSX_ENTRIES})"
                 )
-            if (
-                info.file_size > 1024 * 1024
-                and info.compress_size > 0
-                and (info.file_size / info.compress_size) > _MAX_XLSX_COMPRESSION_RATIO
-            ):
-                raise ValueError(
-                    f"workbook entry {info.filename!r} compression ratio exceeds limit"
-                )
+            for info in infos:
+                total_uncompressed += info.file_size
+                if total_uncompressed > _MAX_XLSX_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        "workbook uncompressed size exceeds limit "
+                        f"({_MAX_XLSX_UNCOMPRESSED_BYTES} bytes)"
+                    )
+                if (
+                    info.file_size > 1024 * 1024
+                    and info.compress_size > 0
+                    and (info.file_size / info.compress_size) > _MAX_XLSX_COMPRESSION_RATIO
+                ):
+                    raise ValueError(
+                        f"workbook entry {info.filename!r} compression ratio exceeds limit"
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"invalid .xlsx archive: {exc}") from exc
 
 
 def _rows_from_iter(
@@ -354,9 +362,12 @@ def _rows_from_iter(
 
 
 def _csv_rows(path: Path, delimiter: str) -> list[tuple[int, dict[str, str]]]:
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh, delimiter=delimiter)
-        return _rows_from_iter(reader)
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            return _rows_from_iter(reader)
+    except csv.Error as exc:
+        raise ValueError(f"malformed CSV/TSV input: {exc}") from exc
 
 
 def _rows_from_matrix(rows: list[list[Any]]) -> list[tuple[int, dict[str, str]]]:
@@ -369,11 +380,15 @@ def _workbook_rows(
     _validate_xlsx_zip(path)
     try:
         from openpyxl import load_workbook
+        from openpyxl.utils.exceptions import InvalidFileException
     except ImportError as exc:  # pragma: no cover — pixi 环境默认安装
         raise ValueError(
             "reading .xlsx requires openpyxl; run `pixi install` or use CSV/TSV"
         ) from exc
-    wb = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    except (zipfile.BadZipFile, KeyError, _ET.ParseError, InvalidFileException) as exc:
+        raise ValueError(f"unreadable .xlsx workbook: {exc}") from exc
     out: dict[str, list[tuple[int, dict[str, str]]]] = {}
     remaining_budget = [_MAX_IMPORT_DATA_ROWS]
     try:
@@ -391,6 +406,8 @@ def _workbook_rows(
                 if str(exc) == "input has no header row":
                     continue
                 raise
+            except (zipfile.BadZipFile, KeyError, _ET.ParseError) as exc:
+                raise ValueError(f"unreadable worksheet {sheet.title!r}: {exc}") from exc
             out[sheet.title] = parsed
     finally:
         wb.close()
@@ -402,6 +419,110 @@ def _classify(headers: Iterable[str]) -> str:
     if keys & {"category", "test_name", "result", "类别", "项目", "结果", "检验项目"}:
         return "lab"
     return "metadata"
+
+
+def _tsv_isolate_specimens(library_rows: list[dict[str, str]]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for row in library_rows:
+        iso = str(row.get("isolate") or "")
+        spec = str(row.get("specimen") or "")
+        if iso and spec:
+            out.setdefault(iso, set()).add(spec)
+    return out
+
+
+def _effective_specimen_for_isolate(
+    db_specimen: str, tsv_specs: set[str]
+) -> str | None:
+    """Resolve db_specimen vs samples.tsv specimen; return None on conflict."""
+    if len(tsv_specs) > 1:
+        return None
+    tsv_specimen = next(iter(tsv_specs), "")
+    if db_specimen and tsv_specimen and db_specimen != tsv_specimen:
+        return None
+    return db_specimen or tsv_specimen
+
+
+def _load_owned_db_identities(
+    conn: Any,
+    owner_user_id: str,
+    tsv_iso_specimens: dict[str, set[str]],
+) -> tuple[dict[str, str], dict[str, list[str]], set[str], dict[str, str]]:
+    """遵循 catalog.py 单一归属优先级：specimen.owner > isolate.owner。"""
+    isolates: dict[str, str] = {}
+    specimens: dict[str, list[str]] = {}
+    specimen_ids: set[str] = set()
+    isolate_specimen: dict[str, str] = {}
+    spec_owners: dict[str, str] = {}
+    for spec_id, spec_owner in conn.execute(
+        "SELECT specimen_id, owner_user_id FROM specimens"
+    ):
+        sid = str(spec_id or "")
+        if not sid:
+            continue
+        owner_str = str(spec_owner or "")
+        spec_owners[sid] = owner_str
+        if owner_str == owner_user_id:
+            specimen_ids.add(sid)
+    for isolate_id, db_specimen_raw, iso_owner_raw in conn.execute(
+        "SELECT isolate_id, specimen_id, owner_user_id FROM isolates"
+    ):
+        value = str(isolate_id or "")
+        if not value:
+            continue
+        effective_specimen = _effective_specimen_for_isolate(
+            str(db_specimen_raw or ""), tsv_iso_specimens.get(value, set())
+        )
+        if effective_specimen is None:
+            continue
+        specimen_owner = (
+            spec_owners.get(effective_specimen, "") if effective_specimen else ""
+        )
+        if (specimen_owner or str(iso_owner_raw or "")) != owner_user_id:
+            continue
+        isolates[value] = value
+        if effective_specimen:
+            isolate_specimen[value] = effective_specimen
+            specimens.setdefault(effective_specimen, []).append(value)
+    return isolates, specimens, specimen_ids, isolate_specimen
+
+
+def _load_db_identities(
+    db: Path,
+    *,
+    owner_user_id: str | None,
+    tsv_iso_specimens: dict[str, set[str]],
+) -> tuple[dict[str, str], dict[str, list[str]], set[str], dict[str, str]]:
+    import sqlite3
+
+    from bacmap.store._sqlite import sqlite_session
+
+    isolates: dict[str, str] = {}
+    specimens: dict[str, list[str]] = {}
+    specimen_ids: set[str] = set()
+    isolate_specimen: dict[str, str] = {}
+    if not db.is_file():
+        return isolates, specimens, specimen_ids, isolate_specimen
+    try:
+        with sqlite_session(db, read_only=True, timeout=10.0, row_factory=False) as conn:
+            if owner_user_id is not None:
+                return _load_owned_db_identities(conn, owner_user_id, tsv_iso_specimens)
+            for isolate_id, specimen in conn.execute(
+                "SELECT isolate_id, specimen_id FROM isolates"
+            ):
+                value = str(isolate_id or "")
+                if not value:
+                    continue
+                isolates[value] = value
+                if specimen:
+                    isolate_specimen[value] = str(specimen)
+                    specimens.setdefault(str(specimen), []).append(value)
+            for (specimen_id,) in conn.execute("SELECT specimen_id FROM specimens"):
+                specimen_ids.add(str(specimen_id))
+    except sqlite3.Error:
+        # 旧库/尚未迁移：身份表不存在时按空表处理；导入会在提交前报未知菌株。
+        pass
+    return isolates, specimens, specimen_ids, isolate_specimen
 
 
 def _lookup_tables(
@@ -423,52 +544,23 @@ def _lookup_tables(
     ``owner_user_id`` 非空时仅加载该用户可见的菌株/样本/测序数据，避免普通用户
     借助解析错误信息探测他人数据的存在性或标本下属菌株数量。
     """
-    import sqlite3
+    from bacmap.store.catalog import cached_libraries, sample_owners
 
-    from bacmap.store.catalog import cached_libraries, sample_owner
-
-    db = home / "data" / "bacmap.sqlite"
-    isolates: dict[str, str] = {}
-    specimens: dict[str, list[str]] = {}
-    specimen_ids: set[str] = set()
-    isolate_specimen: dict[str, str] = {}
-    if db.is_file():
-        try:
-            from bacmap.store._sqlite import sqlite_ro_uri
-
-            with contextlib.closing(sqlite3.connect(sqlite_ro_uri(db), uri=True)) as conn:
-                if owner_user_id is not None:
-                    iso_rows = conn.execute(
-                        "SELECT isolate_id, specimen_id FROM isolates WHERE owner_user_id = ?",
-                        (owner_user_id,),
-                    )
-                    spec_rows = conn.execute(
-                        "SELECT specimen_id FROM specimens WHERE owner_user_id = ?",
-                        (owner_user_id,),
-                    )
-                else:
-                    iso_rows = conn.execute("SELECT isolate_id, specimen_id FROM isolates")
-                    spec_rows = conn.execute("SELECT specimen_id FROM specimens")
-                for isolate_id, specimen in iso_rows:
-                    value = str(isolate_id or "")
-                    if not value:
-                        continue
-                    isolates[value] = value
-                    if specimen:
-                        isolate_specimen[value] = str(specimen)
-                        specimens.setdefault(str(specimen), []).append(value)
-                for (specimen_id,) in spec_rows:
-                    specimen_ids.add(str(specimen_id))
-        except sqlite3.Error:
-            # 旧库/尚未迁移：身份表不存在时按空表处理；导入会在提交前报未知菌株。
-            pass
     library_rows = cached_libraries(home)
+    isolates, specimens, specimen_ids, isolate_specimen = _load_db_identities(
+        home / "data" / "bacmap.sqlite",
+        owner_user_id=owner_user_id,
+        tsv_iso_specimens=_tsv_isolate_specimens(library_rows),
+    )
     if owner_user_id is not None:
+        sample_ids = [
+            str(row.get("sample")) for row in library_rows if row.get("sample")
+        ]
+        owners = sample_owners(home, sample_ids) if sample_ids else {}
         library_rows = [
             row
             for row in library_rows
-            if row.get("sample")
-            and sample_owner(home, str(row.get("sample"))) == owner_user_id
+            if row.get("sample") and owners.get(str(row.get("sample"))) == owner_user_id
         ]
     libraries = {
         str(row.get("sample") or ""): str(row.get("isolate") or "")
@@ -940,7 +1032,7 @@ def run_import(args: argparse.Namespace) -> None:
         raise SystemExit(T("no data rows found", "没有可导入的数据行"))
     if args.dry_run:
         if args.json:
-            safe_print(json.dumps({**summary, "dry_run": True}, ensure_ascii=False, indent=2))
+            safe_print_json({**summary, "dry_run": True}, indent=2)
         else:
             safe_print(
                 T(
@@ -976,13 +1068,7 @@ def run_import(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(T(f"submission failed: {exc}", f"提交失败：{exc}")) from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                {**summary, "task_id": tid, "kind": "batch"},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json({**summary, "task_id": tid, "kind": "batch"}, indent=2)
         return
     safe_print(
         T(

@@ -64,12 +64,22 @@ def _parse(value: str) -> datetime | None:
 
 
 def _median_duration(conn: sqlite3.Connection, task_type: str) -> float | None:
-    rows = conn.execute(
-        "SELECT created_at, updated_at FROM tasks"
-        " WHERE task_type = ? AND state = 'succeeded'"
-        " ORDER BY updated_at DESC LIMIT 20",
-        (task_type,),
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            "SELECT created_at, COALESCE(NULLIF(finished_at, ''), updated_at)"
+            " FROM tasks"
+            " WHERE task_type = ? AND state = 'succeeded'"
+            " ORDER BY COALESCE(NULLIF(finished_at, ''), updated_at) DESC LIMIT 20",
+            (task_type,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        # 兼容尚未迁移到版本 5（无 finished_at 列）的旧测试夹具库。
+        rows = conn.execute(
+            "SELECT created_at, updated_at FROM tasks"
+            " WHERE task_type = ? AND state = 'succeeded'"
+            " ORDER BY updated_at DESC LIMIT 20",
+            (task_type,),
+        ).fetchall()
     durations: list[float] = []
     for row in rows:
         start = _parse(str(row[0]))
@@ -96,7 +106,12 @@ def _row_value(row: TaskRowLike, key: str) -> Any:
         return None
 
 
-def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
+def compute(
+    conn: sqlite3.Connection,
+    row: TaskRowLike,
+    *,
+    median_cache: dict[str, float | None] | None = None,
+) -> dict[str, object]:
     """任务行 → 可序列化进度块（API/MCP/通知共用）。"""
     state = str(row["state"])
     step = str(row["current_step"] or row["task_type"])
@@ -134,15 +149,22 @@ def compute(conn: sqlite3.Connection, row: TaskRowLike) -> dict[str, object]:
             "estimated": False,
         }
 
-    median_duration = _median_duration(conn, str(row["task_type"]))
     pct = floor
     eta: int | None = None
     estimated = False
-    if median_duration and median_duration > 0 and state == "running":
-        time_pct = min(95, int(elapsed / median_duration * 100))
-        pct = max(floor, time_pct)
-        eta = max(0, int(median_duration - elapsed))
-        estimated = True
+    if state == "running":
+        task_type = str(row["task_type"])
+        if median_cache is not None and task_type in median_cache:
+            median_duration = median_cache[task_type]
+        else:
+            median_duration = _median_duration(conn, task_type)
+            if median_cache is not None:
+                median_cache[task_type] = median_duration
+        if median_duration and median_duration > 0:
+            time_pct = min(95, int(elapsed / median_duration * 100))
+            pct = max(floor, time_pct)
+            eta = max(0, int(median_duration - elapsed))
+            estimated = True
     if state == "awaiting_approval":
         pct = max(pct, 90)
     return {

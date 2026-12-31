@@ -16,6 +16,7 @@ ADR-20：基因筛查仍由 gspec 执行；本模块只定义 bacmap 侧的**产
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 PANEL_GROUPS: Final[dict[str, tuple[str, ...]]] = {
@@ -47,8 +48,11 @@ PLASMID_PANEL_DATABASES: Final[tuple[str, ...]] = PANEL_GROUPS["plasmid"]
 
 def panel_category(database: str) -> str | None:
     """数据库名 → 面板分组；非面板库返回 None。"""
+    name = str(database).strip()
+    if not name:
+        return None
     for group, databases in PANEL_GROUPS.items():
-        if database in databases:
+        if name in databases:
             return group
     return None
 
@@ -57,18 +61,22 @@ def is_panel_database(database: str) -> bool:
     return panel_category(database) is not None
 
 
-def panel_databases(groups: dict[str, list[str]] | None = None) -> list[str]:
+def panel_databases(
+    groups: Mapping[str, Sequence[str] | None] | None = None,
+) -> list[str]:
     """按固定顺序展开（默认面板或给定分组）为去重数据库列表。"""
-    source = (
-        groups
-        if groups is not None
-        else {name: list(values) for name, values in DEFAULT_PANELS.items()}
+    source: Mapping[str, Sequence[str] | None] = (
+        groups if groups is not None else DEFAULT_PANELS
     )
     out: list[str] = []
     for group in PANEL_GROUPS:
-        for database in source.get(group, []):
-            if database not in out:
-                out.append(str(database))
+        entries = source.get(group)
+        if not entries:
+            continue
+        for database in entries:
+            name = str(database).strip()
+            if name and name not in out:
+                out.append(name)
     return out
 
 

@@ -316,7 +316,13 @@ export async function consumeSseStream(
 ): Promise<void> {
   const reader = body.getReader()
   const decoder = new TextDecoder('utf-8')
-  let buffer = ''
+  const abortedOnEntry = Boolean(opts.signal?.aborted)
+  const shouldStop = (): boolean => !abortedOnEntry && Boolean(opts.signal?.aborted)
+
+  // O(N) 增量分帧缓冲：未遇到 `\n\n` 时仅收集分片不重扫历史文本，跨 chunk 拆分 `\r\n` 保持语义等价。
+  let chunks: string[] = []
+  let trailingCr = false
+  let trailingLf = false
   let sawTerminal = false
   let completed = false
 
@@ -327,16 +333,74 @@ export async function consumeSseStream(
     opts.onEvent(ev)
   }
 
+  const pushChunk = (rawChunk: string): void => {
+    if (!rawChunk || shouldStop()) return
+    let piece = rawChunk.replace(/\r\n/g, '\n')
+    if (trailingCr) {
+      if (piece.startsWith('\n')) {
+        trailingCr = false
+      } else {
+        chunks.push('\r')
+        trailingLf = false
+        trailingCr = false
+      }
+    }
+    if (piece.endsWith('\r')) {
+      piece = piece.slice(0, -1)
+      trailingCr = true
+      if (!piece) return
+    }
+    const boundaryFound =
+      (trailingLf && piece.startsWith('\n')) || piece.indexOf('\n\n') >= 0
+    if (!boundaryFound) {
+      chunks.push(piece)
+      trailingLf = piece.endsWith('\n')
+      return
+    }
+    let rest = chunks.length ? `${chunks.join('')}${piece}` : piece
+    chunks = []
+    trailingLf = false
+    for (;;) {
+      if (shouldStop()) return
+      const idx = rest.indexOf('\n\n')
+      if (idx < 0) break
+      const frame = rest.slice(0, idx)
+      rest = rest.slice(idx + 2)
+      const ev = parseSseFrame(frame)
+      if (ev) dispatch(ev)
+    }
+    if (rest) {
+      chunks.push(rest)
+      trailingLf = rest.endsWith('\n')
+    }
+  }
+
   try {
     for (;;) {
+      if (shouldStop()) break
       const { done, value } = await reader.read()
       if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      buffer = drainSseFrames(buffer, dispatch)
+      pushChunk(decoder.decode(value, { stream: true }))
+      if (shouldStop()) break
     }
-    buffer += decoder.decode()
-    drainSseFrames(buffer, dispatch, true)
-    completed = true
+    if (!shouldStop()) {
+      pushChunk(decoder.decode())
+      if (!shouldStop()) {
+        if (trailingCr) {
+          chunks.push('\r')
+          trailingCr = false
+        }
+        if (chunks.length) {
+          const tail = chunks.join('')
+          chunks = []
+          if (tail.trim()) {
+            const ev = parseSseFrame(tail)
+            if (ev) dispatch(ev)
+          }
+        }
+        completed = true
+      }
+    }
   } finally {
     if (!completed) {
       try {

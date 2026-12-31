@@ -51,6 +51,7 @@ from bacmap.store.chat import ChatStore
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 16_000
+_TOOL_ARGS_PERSIST_LIMIT = 16_000
 _CARD_EVENTS = (
     "bacmap.plan_card",
     "bacmap.task_ref",
@@ -99,6 +100,19 @@ def _release_active_run(key: ActiveRunKey) -> None:
             _ACTIVE_RUNS.pop(pair, None)
 
 
+def summarize_llm_config_error(exc: Exception) -> str:
+    """Return a concise, path-free summary of an LLM config failure."""
+    if isinstance(exc, PydanticValidationError):
+        errors = exc.errors()
+        if errors:
+            first = errors[0]
+            loc = ".".join(str(part) for part in first.get("loc", ()) if str(part))
+            msg = str(first.get("msg") or "").removeprefix("Value error, ").strip()
+            raw = f"{loc}: {msg}" if loc and msg else (msg or loc)
+            return sanitize_error_message(raw, fallback="config.toml [llm] 配置校验失败")
+    return sanitize_error_message(str(exc), fallback=type(exc).__name__)
+
+
 def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
     """内置后端可用性：purpose（或 interpretation 回退）能解析到启用端点。"""
     from bacmap.agent.llm.endpoints import load_llm_config
@@ -108,7 +122,7 @@ def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
         config = load_llm_config(config_path(home))
     except Exception as exc:  # 配置损坏不阻断 Web 启动，仅标记不可用
         logger.warning("chat builtin: llm config unreadable: %s", exc)
-        return False, "LLM 配置不可读，内置对话不可用"
+        return False, f"LLM 配置无效：{summarize_llm_config_error(exc)}"
     endpoint = config.resolve(purpose)
     if endpoint is None and purpose != "interpretation":
         endpoint = config.resolve("interpretation")
@@ -121,7 +135,7 @@ def _builtin_availability(home: Path, purpose: str) -> tuple[bool, str]:
 
     ready, reason = credential_status(endpoint)
     if not ready:
-        return False, reason
+        return False, sanitize_error_message(reason, fallback="LLM 端点凭据未就绪")
     return True, ""
 
 
@@ -218,17 +232,19 @@ class ChatOrchestrator:
                     return item.id
         return configured or "builtin"
 
-    def default_backend_id(self, actor: ChatActor | None = None) -> str:
+    def _select_default_backend_id(self, permitted: list[BackendInfo]) -> str:
         base = self._default_backend_id()
-        if actor is None:
-            return base
-        permitted = self.available_backends(actor)
         permitted_ids = [b.id for b in permitted]
         if base in permitted_ids:
             return base
         if "builtin" in permitted_ids:
             return "builtin"
         return permitted_ids[0] if permitted_ids else ""
+
+    def default_backend_id(self, actor: ChatActor | None = None) -> str:
+        if actor is None:
+            return self._default_backend_id()
+        return self._select_default_backend_id(self.available_backends(actor))
 
     def effective_backend_id(
         self,
@@ -318,7 +334,7 @@ class ChatOrchestrator:
                 self._config.enabled and not self._config.degraded_reason
             ),
             "mode": self._config.mode,
-            "default_backend": self.default_backend_id(actor),
+            "default_backend": self._select_default_backend_id(backends),
             "backends": [b.model_dump(mode="json") for b in backends],
             "can_confirm_plans": actor.can_confirm_plans,
             "reason": reason,
@@ -334,7 +350,15 @@ class ChatOrchestrator:
                 raise KeyError(f"backend not available for this user: {backend_id}")
             if self._builtin_factory is None:
                 raise RuntimeError("builtin chat backend is not configured")
-            return self._builtin_factory()
+            try:
+                return self._builtin_factory()
+            except RuntimeError:
+                raise
+            except (PydanticValidationError, ValueError, OSError) as exc:
+                logger.warning("chat builtin: backend construction failed: %s", exc)
+                raise RuntimeError(
+                    f"LLM 配置无效：{summarize_llm_config_error(exc)}"
+                ) from exc
         if self._config.mode not in ("external", "both"):
             raise KeyError(f"backend not available for this user: {backend_id}")
         ext = next((item for item in self._config.external if item.id == backend_id), None)
@@ -361,12 +385,16 @@ class ChatOrchestrator:
 
         return build_external_backend(ext, self._home)
 
-    def validate_backend(self, backend_id: str | None, actor: ChatActor) -> None:
-        """运行前置校验：后端对该操作者可用，否则 KeyError/RuntimeError。"""
-        self._resolve_backend(
+    def resolve_backend(self, backend_id: str | None, actor: ChatActor) -> ChatBackend:
+        """解析并校验对操作者可用的后端实例，否则 KeyError/RuntimeError。"""
+        return self._resolve_backend(
             backend_id or self.default_backend_id(actor),
             actor,
         )
+
+    def validate_backend(self, backend_id: str | None, actor: ChatActor) -> None:
+        """运行前置校验：后端对该操作者可用，否则 KeyError/RuntimeError。"""
+        self.resolve_backend(backend_id, actor)
 
     # ---- 运行与持久化 -------------------------------------------------------------
 
@@ -385,6 +413,7 @@ class ChatOrchestrator:
         client_state: dict[str, Any] | None = None,
         client_tools: list[dict[str, Any]] | None = None,
         _claimed_key: ActiveRunKey | None = None,
+        _resolved_backend: tuple[str, ChatBackend] | None = None,
     ) -> AsyncIterator[AgUiEvent]:
         text = message.strip()
         if not text:
@@ -402,15 +431,22 @@ class ChatOrchestrator:
             else _claim_active_run(self._home, session_id)
         )
         try:
-            def _prepare_run() -> tuple[str, ChatBackend, list[Any]]:
+            def _prepare_run() -> tuple[str, str, ChatBackend, list[Any]]:
                 with ChatStore(self._db) as store:
                     session = store.get_session(session_id, actor.user_id)
                     if session is None:
                         raise KeyError(session_id)
+                    previous_backend = (session.backend_id or "").strip()
                     resolved_id = self.effective_backend_id(
                         backend_id, session.backend_id, actor=actor
                     )
-                    resolved_backend = self._resolve_backend(resolved_id, actor)
+                    if (
+                        _resolved_backend is not None
+                        and _resolved_backend[0] == resolved_id
+                    ):
+                        resolved_backend = _resolved_backend[1]
+                    else:
+                        resolved_backend = self._resolve_backend(resolved_id, actor)
                     if attachments and not self.supports_attachments(resolved_id):
                         raise ValueError("chat backend does not support attachments")
                     recent_history = store.list_recent_messages(
@@ -429,11 +465,28 @@ class ChatOrchestrator:
                         store.update_session(
                             session_id, actor.user_id, backend_id=resolved_id
                         )
-                    return resolved_id, resolved_backend, recent_history
+                    return previous_backend, resolved_id, resolved_backend, recent_history
 
-            resolved_backend_id, backend, history = await asyncio.to_thread(
-                _prepare_run
-            )
+            (
+                previous_backend_id,
+                resolved_backend_id,
+                backend,
+                history,
+            ) = await asyncio.to_thread(_prepare_run)
+            if (
+                previous_backend_id
+                and previous_backend_id != "builtin"
+                and previous_backend_id != resolved_backend_id
+            ):
+                from bacmap.agent.chat.external import aclose_external_session
+
+                try:
+                    await aclose_external_session(session_id)
+                except Exception:
+                    logger.debug(
+                        "chat: external session cleanup on backend switch failed",
+                        exc_info=True,
+                    )
 
             ctx = ChatRunContext(
                 session_id=session_id,
@@ -509,11 +562,45 @@ class _RunCollector:
         self._content: list[str] = []
         self._thinking: list[str] = []
         self._tool_calls: dict[str, dict[str, Any]] = {}
+        self._tool_args: dict[str, list[str]] = {}
+        self._tool_args_len: dict[str, int] = {}
         self._tool_order: list[str] = []
         self._cards: list[dict[str, Any]] = []
         self._linked: set[str] = set()
         self._errors: list[str] = []
         self._finished = False
+
+    def _collect_tool_event(self, event: AgUiEvent) -> None:
+        if isinstance(event, ToolCallStartEvent):
+            tid = event.tool_call_id
+            if tid not in self._tool_calls:
+                self._tool_calls[tid] = {
+                    "id": tid,
+                    "name": event.tool_call_name,
+                    "args": "",
+                    "result": "",
+                }
+                self._tool_args[tid] = []
+                self._tool_args_len[tid] = 0
+                self._tool_order.append(tid)
+            elif (
+                event.tool_call_name
+                and self._tool_calls[tid]["name"] in ("", "tool")
+            ):
+                self._tool_calls[tid]["name"] = event.tool_call_name
+        elif isinstance(event, ToolCallArgsEvent):
+            tid = event.tool_call_id
+            if tid in self._tool_calls and event.delta:
+                cur_len = self._tool_args_len.get(tid, 0)
+                remaining = _TOOL_ARGS_PERSIST_LIMIT - cur_len
+                if remaining > 0:
+                    piece = event.delta[:remaining]
+                    self._tool_args[tid].append(piece)
+                    self._tool_args_len[tid] = cur_len + len(piece)
+        elif isinstance(event, ToolCallResultEvent):
+            entry = self._tool_calls.get(event.tool_call_id)
+            if entry is not None:
+                entry["result"] = event.content[:4000]
 
     def collect(self, event: AgUiEvent) -> AgUiEvent | None:
         if isinstance(event, CustomEvent):
@@ -540,22 +627,10 @@ class _RunCollector:
             self._content.append(event.delta)
         elif isinstance(event, ThinkingTextMessageContentEvent):
             self._thinking.append(event.delta)
-        elif isinstance(event, ToolCallStartEvent):
-            self._tool_calls[event.tool_call_id] = {
-                "id": event.tool_call_id,
-                "name": event.tool_call_name,
-                "args": "",
-                "result": "",
-            }
-            self._tool_order.append(event.tool_call_id)
-        elif isinstance(event, ToolCallArgsEvent):
-            entry = self._tool_calls.get(event.tool_call_id)
-            if entry is not None:
-                entry["args"] += event.delta
-        elif isinstance(event, ToolCallResultEvent):
-            entry = self._tool_calls.get(event.tool_call_id)
-            if entry is not None:
-                entry["result"] = event.content[:4000]
+        elif isinstance(
+            event, (ToolCallStartEvent, ToolCallArgsEvent, ToolCallResultEvent)
+        ):
+            self._collect_tool_event(event)
         elif isinstance(event, RunErrorEvent):
             self._errors.append(event.message)
         elif isinstance(event, RunFinishedEvent):
@@ -759,7 +834,10 @@ class _RunCollector:
     def persist(self, backend_id: str, *, cancelled: bool = False) -> None:
         content = "".join(self._content)
         thinking = "".join(self._thinking)
-        calls = [self._tool_calls[k] for k in self._tool_order]
+        calls = [
+            {**self._tool_calls[k], "args": "".join(self._tool_args.get(k, ()))}
+            for k in self._tool_order
+        ]
         annotations: list[str] = []
         if self._errors:
             annotations.extend(f"[运行错误] {message}" for message in self._errors)

@@ -31,7 +31,8 @@ const icon = computed(() => stateIcons[props.state] ?? 'circle-dot')
 
 <template>
   <span class="badge" :class="`badge--${state}`">
-    <Icon :name="icon" :size="12" class="badge__icon" />
+    <span class="badge__dot" aria-hidden="true" />
+    <Icon :name="icon" :size="11" class="badge__icon" />
     {{ label }}
   </span>
 </template>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -14,6 +14,7 @@ import { objectTypeMeta, payloadKeyMeta } from '../lib/gomPayload'
 
 const router = useRouter()
 const requestGuard = useLatestRequest()
+let unmounted = false
 type SortKey =
   | 'object_id'
   | 'object_type'
@@ -71,7 +72,7 @@ async function load() {
       sort.value,
       order.value,
     )
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     objects.value = page.items
     total.value = page.total
     if (!type.value.trim()) {
@@ -80,10 +81,10 @@ async function load() {
       ).sort()
     }
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载 GOM 对象失败'
   } finally {
-    if (requestGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
@@ -104,6 +105,10 @@ watch([sort, order], () => {
 })
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  unmounted = true
+  requestGuard.invalidate()
+})
 watch(type, () => {
   offset.value = 0
   void load()
@@ -114,7 +119,7 @@ watch(type, () => {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="server" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="server" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">GOM 对象</h1>
         <p class="pagehead__sub">基因组对象是不可变事实（ADR-13）；这里展示最新版本的只读视图。</p>
       </div>
@@ -129,12 +134,12 @@ watch(type, () => {
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
     <section class="card">
-      <div class="filters">
-        <select v-model="type" class="select text-xs" style="width: 180px; height: 30px; padding: 0 30px 0 10px">
+      <div class="filters filters--toolbar">
+        <select v-model="type" class="select gom-type-select" aria-label="对象类型筛选">
           <option value="">全部类型</option>
           <option v-for="item in allTypes" :key="item" :value="item">{{ item }}</option>
         </select>
-        <span class="filter-spacer" />
+        <span class="filters__spacer" />
         <span class="card__hint">{{ objects.length }} 条</span>
       </div>
 
@@ -158,13 +163,13 @@ watch(type, () => {
               :key="`${obj.object_id}-${obj.version}`"
               class="row-click"
               tabindex="0"
-              @click="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
-              @keydown.enter="goRow($event, `/gom/${obj.object_id}?version=${obj.version}`)"
+              @click="goRow($event, `/gom/${encodeURIComponent(obj.object_id)}?version=${obj.version}`)"
+              @keydown.enter="goRow($event, `/gom/${encodeURIComponent(obj.object_id)}?version=${obj.version}`)"
             >
               <td data-label="对象 ID">
                 <RouterLink
                   class="gom-id"
-                  :to="`/gom/${obj.object_id}?version=${obj.version}`"
+                  :to="`/gom/${encodeURIComponent(obj.object_id)}?version=${obj.version}`"
                   :title="obj.object_id"
                 >
                   {{ idHead(obj.object_id) }}<template v-if="idTail(obj.object_id)"><span class="gom-id__gap">…</span>{{ idTail(obj.object_id) }}</template>
@@ -224,22 +229,35 @@ watch(type, () => {
 </template>
 
 <style scoped>
+.gom-type-select {
+  width: 196px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 30px 0 10px;
+  font-size: var(--fs-xs);
+}
+
 .gom-id {
   display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
-  border: 1px solid var(--border-subtle);
+  padding: 2px 8px;
+  border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface-soft);
-  color: var(--text-2);
+  background: var(--surface-inset);
+  color: var(--text-1);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   white-space: nowrap;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
 
 .gom-id:hover {
   border-color: var(--accent-line);
-  color: var(--text-1);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .gom-id__gap {
@@ -251,11 +269,13 @@ watch(type, () => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1px 8px;
+  padding: 2px 9px;
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: var(--surface-faint);
+  background: var(--panel);
   color: var(--text-2);
   font-size: var(--fs-2xs);
+  font-weight: 550;
   white-space: nowrap;
 }
 
@@ -273,7 +293,7 @@ watch(type, () => {
   padding: 1px 7px;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: var(--surface-soft);
+  background: var(--surface-faint);
   color: var(--text-3);
   font-size: var(--fs-2xs);
   white-space: nowrap;
@@ -281,6 +301,8 @@ watch(type, () => {
 
 .key-chip--more {
   border-style: dashed;
+  background: transparent;
   color: var(--text-4);
+  font-family: var(--font-mono);
 }
 </style>

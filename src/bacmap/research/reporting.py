@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,7 +34,12 @@ from bacmap.research.models import (
     Study,
 )
 from bacmap.research.publication import publication_readiness
-from bacmap.research.store import ResearchObjectStore, ResearchStore
+from bacmap.research.store import (
+    ResearchObjectStore,
+    ResearchStore,
+    safe_confined_path,
+    safe_entity_root,
+)
 
 CHECKLIST_SCHEMA: Literal["bacmap.reporting_checklist/1"] = "bacmap.reporting_checklist/1"
 PACKAGE_SCHEMA: Literal["bacmap.submission_package/1"] = "bacmap.submission_package/1"
@@ -328,9 +336,14 @@ def build_checklist(
     )
 
 
-def checklist_for_study(home: Path | str, study_id: str) -> Checklist:
+def checklist_for_study(
+    home: Path | str,
+    study_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> Checklist:
     """Load objects and build the deterministic checklist for one study."""
-    with ResearchObjectStore(home) as store:
+    with ResearchObjectStore(home, conn=conn) as store:
         try:
             study = store.get_study(study_id)
         except KeyError as exc:
@@ -374,6 +387,43 @@ def checklist_markdown(checklist: Checklist) -> str:
     return "\n".join(lines)
 
 
+def _ensure_no_symlink_dir(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink: {path}")
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"package output file cannot be a symlink: {dest}")
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy_no_symlink(src: Path, dest: Path, *, root: Path) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"package output file cannot be a symlink: {dest}")
+    rel = dest.relative_to(root)
+    cursor = root
+    for part in rel.parts[:-1]:
+        cursor = cursor / part
+        _ensure_no_symlink_dir(cursor, "package artifact directory")
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def build_submission_package(  # noqa: C901 — manifest assembly is sequential
     home: Path | str,
     study_id: str,
@@ -382,10 +432,13 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
     checklist: Checklist | None = None,
     checklist_review: dict[str, Any] | None = None,
     actor: str = "package",
+    conn: sqlite3.Connection | None = None,
+    _export_validated: bool = False,
 ) -> SubmissionPackage:
     """Collect research artifacts and write a reproducible submission manifest."""
     home_path = Path(home)
-    with ResearchObjectStore(home_path) as store:
+    with ResearchObjectStore(home_path, conn=conn) as store:
+        shared_conn = store._conn
         try:
             study = store.get_study(study_id)
         except KeyError as exc:
@@ -396,180 +449,218 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
         experiments = store.list_experiments(study_id, limit=None)
         sessions = store.list_sessions_by_study(study_id, limit=None)
         analyses = store.list_analyses(study_id, limit=None)
-    # 投稿包会离开本机进入投稿流程：ADR-16 数据边界只允许 D0–D2。
-    # 递归检查 Study 的所有会话与 Claim 证据引用，禁止静默 LIMIT 截断。
-    validate_study_export_allowed(home_path, study_id)
-    target = Path(out_dir).expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    artifacts_dir = target / "artifacts"
-    artifacts_dir.mkdir(exist_ok=True)
-    research_root = (home_path / "research").resolve()
+        # 投稿包会离开本机进入投稿流程：ADR-16 数据边界只允许 D0–D2。
+        # 递归检查 Study 的所有会话与 Claim 证据引用，禁止静默 LIMIT 截断。
+        if not _export_validated:
+            validate_study_export_allowed(home_path, study_id, conn=shared_conn)
+        raw_out = Path(out_dir).expanduser()
+        if raw_out.is_symlink():
+            raise ValueError(f"package output directory cannot be a symlink: {raw_out}")
+        target = raw_out.resolve()
+        _ensure_no_symlink_dir(target, "package output directory")
+        artifacts_dir = target / "artifacts"
+        _ensure_no_symlink_dir(artifacts_dir, "package artifacts directory")
 
-    if checklist is None:
-        checklist = build_checklist(study, cohorts, plans, claims, experiments, sessions)
-    readiness = publication_readiness(home_path, study_id)
-    files: list[PackageFile] = []
-    artifact_blockers: list[str] = []
-    with ResearchStore(home_path) as research:
-        for session in sessions:
-            sid = session.session_id
-            if "/" in sid or "\\" in sid or sid in {".", ".."}:
-                continue
-            session_dir = (artifacts_dir / sid).resolve()
-            if not session_dir.is_relative_to(artifacts_dir.resolve()):
-                continue
-            session_source_root = (research_root / sid).resolve()
-            if not session_source_root.is_relative_to(research_root):
-                artifact_blockers.append(
-                    f"session {sid} has invalid research artifact directory"
-                )
-                continue
-            for artifact in research.list_artifacts(session.session_id):
-                source = Path(artifact.path)
-                try:
-                    resolved_source = source.resolve()
-                except OSError:
-                    artifact_blockers.append(
-                        f"session {sid} artifact {artifact.kind.value} path cannot be resolved"
-                    )
-                    continue
-                # 只允许复制当前 session 专属目录内真实存在的产物，防止伪造路径或
-                # 跨 session（如 D3/D4 会话）文件打进投稿包。
-                if not resolved_source.is_relative_to(session_source_root):
-                    artifact_blockers.append(
-                        f"session {sid} artifact {artifact.kind.value} is outside "
-                        "session artifact directory"
-                    )
-                    continue
-                if not resolved_source.is_file():
-                    artifact_blockers.append(
-                        f"session {sid} artifact {artifact.kind.value} is missing on disk"
-                    )
-                    continue
-                if _sha256(resolved_source) != artifact.sha256:
-                    artifact_blockers.append(
-                        f"session {sid} artifact {artifact.kind.value} failed "
-                        "SHA256 verification"
-                    )
-                    continue
-                session_dir.mkdir(exist_ok=True)
-                # Preserve relative path under session_source_root and disambiguate
-                # collisions so distinct artifacts with the same filename never clobber.
-                rel = resolved_source.relative_to(session_source_root)
-                dest = session_dir / rel.with_suffix(rel.suffix.lower())
-                if dest.exists():
-                    dest = dest.with_name(
-                        f"{dest.stem}_{artifact.sha256[:8]}{dest.suffix}"
-                    )
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(resolved_source, dest)
-                files.append(
-                    PackageFile(
-                        kind=artifact.kind.value,
-                        source=str(resolved_source),
-                        path=str(dest),
-                        sha256=_sha256(dest),
-                    )
-                )
-
-    supplementary_dir = target / "supplementary"
-    supplementary_dir.mkdir(exist_ok=True)
-    analyses_json = supplementary_dir / "analyses.json"
-    analyses_json.write_text(
-        json.dumps(
-            [item.model_dump(mode="json") for item in analyses],
-            ensure_ascii=False,
-            indent=2,
+        stored_review = (
+            store.get_checklist_review(study_id)
+            if (checklist is None or checklist_review is None)
+            else None
         )
-        + "\n",
-        encoding="utf-8",
-    )
-    analyses_tsv = supplementary_dir / "analyses.tsv"
-    tsv_lines = [
-        "analysis_id\tanalysis_type\ttitle\tresult_sha256\tcreated_at"
-    ]
-    tsv_lines += [
-        f"{_escape_tsv_cell(item.analysis_id)}\t{_escape_tsv_cell(item.analysis_type)}\t"
-        f"{_escape_tsv_cell(item.title)}\t{_escape_tsv_cell(item.result_sha256)}\t"
-        f"{_escape_tsv_cell(item.created_at)}"
-        for item in analyses
-    ]
-    analyses_tsv.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
-    for path in (analyses_json, analyses_tsv):
-        files.append(
-            PackageFile(
-                kind="supplementary",
-                source=str(path),
-                path=str(path),
-                sha256=_sha256(path),
+        if checklist is None:
+            base_checklist = build_checklist(
+                study, cohorts, plans, claims, experiments, sessions
             )
+            if stored_review is not None:
+                from bacmap.research.checklist import _apply
+
+                checklist = _apply(base_checklist, stored_review.overrides)
+            else:
+                checklist = base_checklist
+        if checklist_review is None and stored_review is not None:
+            checklist_review = stored_review.model_dump(mode="json")
+        readiness = publication_readiness(home_path, study_id, conn=shared_conn)
+        files: list[PackageFile] = []
+        artifact_blockers: list[str] = []
+        with ResearchStore(home_path, conn=shared_conn) as research:
+            for session in sessions:
+                sid = session.session_id
+                if "/" in sid or "\\" in sid or sid in {".", ".."}:
+                    artifact_blockers.append(
+                        f"session {sid} has invalid research artifact directory"
+                    )
+                    continue
+                raw_session_dir = artifacts_dir / sid
+                if raw_session_dir.is_symlink():
+                    raise ValueError(
+                        f"package session directory cannot be a symlink: {raw_session_dir}"
+                    )
+                session_dir = raw_session_dir.resolve()
+                if not session_dir.is_relative_to(artifacts_dir.resolve()):
+                    continue
+                try:
+                    session_source_root = safe_entity_root(
+                        home_path / "research", sid, "session", anchor=home_path
+                    )
+                except ValueError:
+                    artifact_blockers.append(
+                        f"session {sid} has invalid research artifact directory"
+                    )
+                    continue
+                unres_root = home_path / "research" / sid
+                for artifact in research.list_artifacts(session.session_id):
+                    # 只允许复制当前 session 专属目录内真实存在的非符号链接产物，
+                    # 防止伪造路径、符号链接目录或跨 session（如 D3/D4 会话）文件打进投稿包。
+                    try:
+                        resolved_source = safe_confined_path(
+                            session_source_root,
+                            artifact.path,
+                            unres_root=unres_root,
+                            label="artifact",
+                        )
+                    except ValueError:
+                        artifact_blockers.append(
+                            f"session {sid} artifact {artifact.kind.value} is outside "
+                            "session artifact directory"
+                        )
+                        continue
+                    if not resolved_source.is_file():
+                        artifact_blockers.append(
+                            f"session {sid} artifact {artifact.kind.value} is missing on disk"
+                        )
+                        continue
+                    if _sha256(resolved_source) != artifact.sha256:
+                        artifact_blockers.append(
+                            f"session {sid} artifact {artifact.kind.value} failed "
+                            "SHA256 verification"
+                        )
+                        continue
+                    _ensure_no_symlink_dir(session_dir, "package session directory")
+                    # Preserve relative path under session_source_root and disambiguate
+                    # collisions so distinct artifacts with the same filename never clobber.
+                    rel = resolved_source.relative_to(session_source_root)
+                    dest = session_dir / rel.with_suffix(rel.suffix.lower())
+                    if dest.exists() or dest.is_symlink():
+                        if dest.is_symlink():
+                            raise ValueError(
+                                f"package output file cannot be a symlink: {dest}"
+                            )
+                        dest = dest.with_name(
+                            f"{dest.stem}_{artifact.sha256[:8]}{dest.suffix}"
+                        )
+                    _atomic_copy_no_symlink(resolved_source, dest, root=session_dir)
+                    files.append(
+                        PackageFile(
+                            kind=artifact.kind.value,
+                            source=str(resolved_source),
+                            path=str(dest),
+                            sha256=_sha256(dest),
+                        )
+                    )
+
+        supplementary_dir = target / "supplementary"
+        _ensure_no_symlink_dir(supplementary_dir, "package supplementary directory")
+        analyses_json = supplementary_dir / "analyses.json"
+        _atomic_write_text(
+            analyses_json,
+            json.dumps(
+                [item.model_dump(mode="json") for item in analyses],
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
         )
-
-    claim_blockers: list[str] = []
-    claim_rows: list[dict[str, Any]] = []
-    claims_dir = supplementary_dir / "claim-evidence"
-    claims_dir.mkdir(exist_ok=True)
-    if claims:
-        from bacmap.research.claim_export import render_claim_evidence
-        from bacmap.research.service import ResearchObjectService
-
-        context_service = ResearchObjectService(home_path)
-        generated_at = datetime.now(UTC).isoformat()
-        for claim in claims:
-            try:
-                context = context_service.claim_context(claim.claim_id)
-            except (KeyError, OSError, ValueError, ResearchError) as exc:
-                claim_blockers.append(
-                    f"claim {claim.claim_id}: evidence export failed: {exc}"
-                )
-                continue
-            missing_evidence = list(context.get("missing_evidence") or [])
-            if missing_evidence:
-                claim_blockers.append(
-                    f"claim {claim.claim_id}: missing evidence: "
-                    + ", ".join(missing_evidence)
-                )
-            try:
-                text = render_claim_evidence(
-                    context, generated_at=generated_at, generated_by=actor
-                )
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                dest = claims_dir / f"{claim.claim_id}.md"
-                dest.write_text(text, encoding="utf-8")
-            except (KeyError, OSError, ValueError, ResearchError) as exc:
-                claim_blockers.append(
-                    f"claim {claim.claim_id}: evidence render failed: {exc}"
-                )
-                continue
-            if not Path(dest).is_file():
-                claim_blockers.append(
-                    f"claim {claim.claim_id}: evidence file missing"
-                )
-                continue
+        analyses_tsv = supplementary_dir / "analyses.tsv"
+        tsv_lines = [
+            "analysis_id\tanalysis_type\ttitle\tresult_sha256\tcreated_at"
+        ]
+        tsv_lines += [
+            f"{_escape_tsv_cell(item.analysis_id)}\t{_escape_tsv_cell(item.analysis_type)}\t"
+            f"{_escape_tsv_cell(item.title)}\t{_escape_tsv_cell(item.result_sha256)}\t"
+            f"{_escape_tsv_cell(item.created_at)}"
+            for item in analyses
+        ]
+        _atomic_write_text(analyses_tsv, "\n".join(tsv_lines) + "\n")
+        for path in (analyses_json, analyses_tsv):
             files.append(
                 PackageFile(
-                    kind="claim_evidence",
-                    source=str(dest),
-                    path=str(dest),
-                    sha256=digest,
+                    kind="supplementary",
+                    source=str(path),
+                    path=str(path),
+                    sha256=_sha256(path),
                 )
             )
-            claim_rows.append(
-                {
-                    "claim_id": claim.claim_id,
-                    "claim_type": claim.claim_type.value,
-                    "status": claim.status.value,
-                    "evidence_level": claim.evidence_level.value,
-                    "wording": claim.wording,
-                    "export_id": "",
-                    "export_sha256": digest,
-                    "missing_evidence": missing_evidence,
-                }
-            )
+
+        claim_blockers: list[str] = []
+        claim_rows: list[dict[str, Any]] = []
+        claims_dir = supplementary_dir / "claim-evidence"
+        _ensure_no_symlink_dir(claims_dir, "package claim-evidence directory")
+        if claims:
+            from bacmap.research.claim_export import render_claim_evidence
+            from bacmap.research.service import ResearchObjectService
+
+            context_service = ResearchObjectService(home_path, conn=shared_conn)
+            generated_at = datetime.now(UTC).isoformat()
+            for claim in claims:
+                cid = claim.claim_id
+                if "/" in cid or "\\" in cid or cid in {"", ".", ".."}:
+                    claim_blockers.append(f"claim {cid}: invalid claim identifier")
+                    continue
+                try:
+                    context = context_service.claim_context(cid)
+                except (KeyError, OSError, ValueError, ResearchError) as exc:
+                    claim_blockers.append(
+                        f"claim {cid}: evidence export failed: {exc}"
+                    )
+                    continue
+                missing_evidence = list(context.get("missing_evidence") or [])
+                if missing_evidence:
+                    claim_blockers.append(
+                        f"claim {cid}: missing evidence: "
+                        + ", ".join(missing_evidence)
+                    )
+                dest = claims_dir / f"{cid}.md"
+                if dest.is_symlink():
+                    raise ValueError(f"package output file cannot be a symlink: {dest}")
+                try:
+                    text = render_claim_evidence(
+                        context, generated_at=generated_at, generated_by=actor
+                    )
+                    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    _atomic_write_text(dest, text)
+                except (KeyError, OSError, ValueError, ResearchError) as exc:
+                    claim_blockers.append(
+                        f"claim {cid}: evidence render failed: {exc}"
+                    )
+                    continue
+                if not Path(dest).is_file():
+                    claim_blockers.append(
+                        f"claim {cid}: evidence file missing"
+                    )
+                    continue
+                files.append(
+                    PackageFile(
+                        kind="claim_evidence",
+                        source=str(dest),
+                        path=str(dest),
+                        sha256=digest,
+                    )
+                )
+                claim_rows.append(
+                    {
+                        "claim_id": cid,
+                        "claim_type": claim.claim_type.value,
+                        "status": claim.status.value,
+                        "evidence_level": claim.evidence_level.value,
+                        "wording": claim.wording,
+                        "export_id": "",
+                        "export_sha256": digest,
+                        "missing_evidence": missing_evidence,
+                    }
+                )
     claims_json = supplementary_dir / "claims.json"
-    claims_json.write_text(
+    _atomic_write_text(
+        claims_json,
         json.dumps(claim_rows, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
     files.append(
         PackageFile(
@@ -581,17 +672,17 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
     )
 
     checklist_json = target / "strobe_checklist.json"
-    checklist_json.write_text(
+    _atomic_write_text(
+        checklist_json,
         json.dumps(
             checklist.model_dump(mode="json", by_alias=True),
             ensure_ascii=False,
             indent=2,
         )
         + "\n",
-        encoding="utf-8",
     )
     checklist_md = target / "strobe_checklist.md"
-    checklist_md.write_text(checklist_markdown(checklist), encoding="utf-8")
+    _atomic_write_text(checklist_md, checklist_markdown(checklist))
     for path in (checklist_json, checklist_md):
         files.append(
             PackageFile(
@@ -637,9 +728,13 @@ def build_submission_package(  # noqa: C901 — manifest assembly is sequential
         ),
     )
     manifest = target / "submission_manifest.json"
-    manifest.write_text(
-        json.dumps(package.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2)
+    _atomic_write_text(
+        manifest,
+        json.dumps(
+            package.model_dump(mode="json", by_alias=True),
+            ensure_ascii=False,
+            indent=2,
+        )
         + "\n",
-        encoding="utf-8",
     )
     return package

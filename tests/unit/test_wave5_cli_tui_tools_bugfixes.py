@@ -21,7 +21,8 @@ from bacmap.store.import_jobs import ImportJobService
 from bacmap.store.ordering import sort_dicts
 from bacmap.store.specimens import validate_specimen_id
 from bacmap.tasks import progress as task_progress
-from bacmap.tasks.engine import _outcomes, step_watch
+from bacmap.tasks.engine import _outcomes, step_watch, task_engine
+from bacmap.tasks.engine.dbos_engine import shutdown_dbos
 from bacmap.tasks.engine.task_engine import DbosTaskEngine
 from bacmap.tasks.spec import TaskState, TaskType
 from bacmap.tools import cli as tools_cli
@@ -273,17 +274,23 @@ def test_w5_s5_8_run_analysis_cohort_returns_nonzero_when_no_group_has_two_sampl
 def test_w5_s5_10_console_approvals_resolve_short_task_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = DbosTaskEngine(tmp_path)
-    tid = engine.submit(TaskType.CURATE, {"scope": {"pathogen": "SAL"}}, "alice")
-    with sqlite3.connect(engine.db) as con:
-        con.execute("UPDATE tasks SET state = 'awaiting_approval' WHERE task_id = ?", (str(tid),))
+    monkeypatch.setattr(task_engine.DBOS, "start_workflow", lambda wf, p: None)
+    try:
+        engine = DbosTaskEngine(tmp_path)
+        tid = engine.submit(TaskType.CURATE, {"scope": {"pathogen": "SAL"}}, "alice")
+        with sqlite3.connect(engine.db) as con:
+            con.execute(
+                "UPDATE tasks SET state = 'awaiting_approval' WHERE task_id = ?", (str(tid),)
+            )
 
-    answers = iter(["4", str(tid)[:12], "bob", "reject", "sig-1", "0"])
-    monkeypatch.setattr(cli_console.Prompt, "ask", lambda *_a, **_k: next(answers))
-    cli_console.interactive_menu(engine)
-    row = engine.get_task(tid)
-    assert row is not None
-    assert row["state"] != "awaiting_approval"
+        answers = iter(["4", str(tid)[:12], "bob", "reject", "sig-1", "0"])
+        monkeypatch.setattr(cli_console.Prompt, "ask", lambda *_a, **_k: next(answers))
+        cli_console.interactive_menu(engine)
+        row = engine.get_task(tid)
+        assert row is not None
+        assert row["state"] != "awaiting_approval"
+    finally:
+        shutdown_dbos()
 
 
 # ---------------------------------------------------------------------------

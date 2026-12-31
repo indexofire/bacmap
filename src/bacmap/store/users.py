@@ -480,38 +480,41 @@ class UserService:
             return None
         digest = self._session_hash(token)
         row = self._conn.execute(
-            "SELECT * FROM web_sessions WHERE session_hash = ?", (digest,)
+            "SELECT s.expires_at, s.last_seen_at,"
+            "       u.user_id, u.username, u.role, u.display_name,"
+            "       u.disabled, u.created_at, u.updated_at"
+            "  FROM web_sessions s"
+            "  LEFT JOIN users u ON u.user_id = s.user_id"
+            " WHERE s.session_hash = ?",
+            (digest,),
         ).fetchone()
         if row is None:
             return None
+        now = datetime.now(UTC)
         try:
             expires = self._parse_utc(str(row["expires_at"]))
         except ValueError:
-            expires = datetime.now(UTC) - timedelta(seconds=1)
-        if expires <= datetime.now(UTC):
+            expires = now - timedelta(seconds=1)
+        if expires <= now or row["user_id"] is None or bool(row["disabled"]):
             self._conn.execute(
                 "DELETE FROM web_sessions WHERE session_hash = ?", (digest,)
             )
-            self._conn.commit()
             return None
-        user = self.get(str(row["user_id"]))
-        if user is None or user.disabled:
-            self._conn.execute(
-                "DELETE FROM web_sessions WHERE session_hash = ?", (digest,)
-            )
-            self._conn.commit()
-            return None
-        # 每 60 秒更新一次 last_seen，避免每个请求都写库。
+        user = _row_to_user(row)
+        # 每 60 秒更新一次 last_seen，避免每个请求都写库；若并发撤销导致 0 行命中则拒绝。
+        should_touch = False
         try:
             last = self._parse_utc(str(row["last_seen_at"]))
-            if (datetime.now(UTC) - last).total_seconds() > 60:
-                self._conn.execute(
-                    "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
-                    (_now(), digest),
-                )
-                self._conn.commit()
+            should_touch = (now - last).total_seconds() > 60
         except ValueError:
-            pass
+            should_touch = True
+        if should_touch:
+            cur = self._conn.execute(
+                "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
+                (now.isoformat(), digest),
+            )
+            if cur.rowcount == 0:
+                return None
         return user, digest
 
     def revoke_session(self, session_hash: str) -> None:
@@ -528,12 +531,30 @@ class UserService:
         self._conn.commit()
 
     def purge_expired_sessions(self) -> int:
-        cur = self._conn.execute(
-            "DELETE FROM web_sessions WHERE expires_at <= ?",
-            (datetime.now(UTC).isoformat(),),
-        )
-        self._conn.commit()
-        return int(cur.rowcount)
+        now = datetime.now(UTC)
+        with self._immediate():
+            rows = self._conn.execute(
+                "SELECT session_hash, expires_at FROM web_sessions"
+            ).fetchall()
+            expired: list[str] = []
+            for row in rows:
+                try:
+                    exp = self._parse_utc(str(row["expires_at"] or ""))
+                except ValueError:
+                    expired.append(str(row["session_hash"]))
+                    continue
+                if exp <= now:
+                    expired.append(str(row["session_hash"]))
+            deleted = 0
+            for start in range(0, len(expired), 500):
+                chunk = expired[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM web_sessions WHERE session_hash IN ({marks})",  # noqa: S608 — IN 占位符数量由列表长度决定，值参数化
+                    tuple(chunk),
+                )
+                deleted += int(cur.rowcount)
+            return deleted
 
     # ---- API 令牌 ---------------------------------------------------------------
 
@@ -590,25 +611,45 @@ class UserService:
             return None
         digest = self._token_hash(token)
         row = self._conn.execute(
-            "SELECT * FROM api_tokens WHERE token_hash = ?", (digest,)
+            "SELECT t.expires_at, t.revoked_at, t.last_used_at,"
+            "       u.user_id, u.username, u.role, u.display_name,"
+            "       u.disabled, u.created_at, u.updated_at"
+            "  FROM api_tokens t"
+            " INNER JOIN users u ON u.user_id = t.user_id"
+            " WHERE t.token_hash = ?",
+            (digest,),
         ).fetchone()
-        if row is None or str(row["revoked_at"] or ""):
+        if row is None or str(row["revoked_at"] or "") or bool(row["disabled"]):
             return None
+        now = datetime.now(UTC)
         expires = str(row["expires_at"] or "")
         if expires:
             try:
-                if self._parse_utc(expires) <= datetime.now(UTC):
+                if self._parse_utc(expires) <= now:
                     return None
             except ValueError:
                 return None
-        user = self.get(str(row["user_id"]))
-        if user is None or user.disabled:
-            return None
-        self._conn.execute(
-            "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
-            (_now(), digest),
-        )
-        self._conn.commit()
+        user = _row_to_user(row)
+        # 首次使用或超过 60 秒才写 last_used_at，避免每次只读请求竞争写锁；
+        # 写入附带 revoked_at = '' 守卫，并发撤销后不得改写或放行。
+        last_raw = str(row["last_used_at"] or "")
+        should_touch = False
+        if not last_raw:
+            should_touch = True
+        else:
+            try:
+                last = self._parse_utc(last_raw)
+                should_touch = (now - last).total_seconds() > 60
+            except ValueError:
+                should_touch = True
+        if should_touch:
+            cur = self._conn.execute(
+                "UPDATE api_tokens SET last_used_at = ?"
+                " WHERE token_hash = ? AND revoked_at = ''",
+                (now.isoformat(), digest),
+            )
+            if cur.rowcount == 0:
+                return None
         return user
 
     def list_api_tokens(self, user_id: str) -> list[dict[str, Any]]:
@@ -649,6 +690,21 @@ class UserService:
     def revoke_user_tokens(self, user_id: str) -> None:
         self._revoke_user_tokens_in_tx(user_id)
         self._conn.commit()
+
+    def revoke_user_credentials(self, user_id: str) -> None:
+        """原子撤销指定账号的全部会话与 API 令牌并推进凭据版本栅栏。"""
+        with self._immediate():
+            row = self._conn.execute(
+                "SELECT updated_at FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    "UPDATE users SET updated_at = ? WHERE user_id = ?",
+                    (_next_stamp(str(row["updated_at"] or "")), user_id),
+                )
+            self._revoke_user_sessions_in_tx(user_id)
+            self._revoke_user_tokens_in_tx(user_id)
+            self._auth_snapshots.pop(user_id, None)
 
 
 # 未知用户名的等时校验占位（不可用密码登录，仅消耗相近时间）。

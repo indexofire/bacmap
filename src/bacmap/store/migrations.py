@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import secrets
 import sqlite3
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,13 +68,18 @@ def _backup(db_path: Path, current: int) -> Path:
     """在持有写锁（调用方已 BEGIN IMMEDIATE）时备份当前已提交快照。
 
     备份经独立只读连接完成，避免主连接上的写事务与 backup 互等；
-    先写唯一临时文件名再 ``os.replace``，并发启动不会互相覆盖半截备份。
+    先以不宽于源库权限的模式预建唯一临时文件名再 ``os.replace``，并发启动
+    不会互相覆盖半截备份，也不会把 0600 敏感库扩权成全局可读。
     """
     target = db_path.with_name(f"{db_path.name}.bak-v{current}")
     tmp = target.with_name(
         f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     )
+    src_mode = stat.S_IMODE(db_path.stat().st_mode)
+    backup_mode = (src_mode & 0o666) | 0o600
     try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, backup_mode)
+        os.close(fd)
         with (
             sqlite_session(
                 db_path,

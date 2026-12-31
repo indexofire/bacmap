@@ -15,8 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
@@ -33,11 +35,49 @@ _MINE_MANIFEST_SCHEMA = "bacmap.mine_manifest/1"
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _find_workspace_symlinks(workspace: Path) -> list[str]:
+    """Return workspace-relative paths of any symlinks (excluding real ``repairs/`` internals)."""
+    workspace = Path(workspace)
+    if workspace.is_symlink():
+        return ["<workspace>"]
+    if not workspace.is_dir():
+        return []
+    found: list[str] = []
+    for root, dirs, files in os.walk(workspace, followlinks=False):
+        root_path = Path(root)
+        keep_dirs: list[str] = []
+        for name in sorted(dirs):
+            candidate = root_path / name
+            rel = candidate.relative_to(workspace).as_posix()
+            if candidate.is_symlink():
+                found.append(rel)
+                continue
+            if rel == "repairs":
+                continue
+            keep_dirs.append(name)
+        dirs[:] = keep_dirs
+        for name in sorted(files):
+            candidate = root_path / name
+            if candidate.is_symlink():
+                found.append(candidate.relative_to(workspace).as_posix())
+    return sorted(found)
 
 
 def _mine_artifacts(workspace: Path, script_sha256: str = "") -> list[dict[str, Any]]:
@@ -48,30 +88,52 @@ def _mine_artifacts(workspace: Path, script_sha256: str = "") -> list[dict[str, 
     文件即拒绝），不再相信可被人修改的现场扫描。
     """
     workspace = Path(workspace)
-    if not workspace.is_dir():
+    if workspace.is_symlink() or not workspace.is_dir():
+        return []
+    try:
+        workspace_root = workspace.resolve(strict=True)
+    except OSError:
         return []
     out: list[dict[str, Any]] = []
-    for path in sorted(p for p in workspace.rglob("*") if p.is_file()):
-        if path.is_symlink():
-            continue
-        rel = path.relative_to(workspace).as_posix()
-        if rel in _MINE_INTERNAL_FILES or rel.startswith("repairs/"):
-            continue
-        try:
-            st = path.stat()
-            digest = _sha256_file(path)
-        except OSError:
-            continue
-        out.append(
-            {
-                "name": rel,
-                "path": rel,
-                "size": int(st.st_size),
-                "sha256": digest,
-                "script_sha256": script_sha256,
-                "reproducible": True,
-            }
-        )
+    for root, dirs, files in os.walk(workspace, followlinks=False):
+        root_path = Path(root)
+        keep_dirs: list[str] = []
+        for name in sorted(dirs):
+            candidate = root_path / name
+            if candidate.is_symlink():
+                continue
+            rel_dir = candidate.relative_to(workspace).as_posix()
+            if rel_dir == "repairs":
+                continue
+            keep_dirs.append(name)
+        dirs[:] = keep_dirs
+        for name in sorted(files):
+            path = root_path / name
+            if path.is_symlink():
+                continue
+            rel = path.relative_to(workspace).as_posix()
+            if rel in _MINE_INTERNAL_FILES or rel.startswith("repairs/"):
+                continue
+            try:
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if not path.resolve(strict=True).is_relative_to(workspace_root):
+                    continue
+                digest = _sha256_file(path)
+            except OSError:
+                continue
+            out.append(
+                {
+                    "name": rel,
+                    "path": rel,
+                    "size": int(st.st_size),
+                    "sha256": digest,
+                    "script_sha256": script_sha256,
+                    "reproducible": True,
+                }
+            )
+    out.sort(key=lambda item: str(item["name"]))
     return out
 
 
@@ -84,14 +146,30 @@ def _build_mine_manifest(
 ) -> dict[str, Any]:
     """构建完整不可变挖掘 manifest（脚本哈希 + 镜像/命令摘要 + 产物哈希）。"""
     workspace = Path(workspace)
+    if workspace.is_symlink():
+        return {
+            "schema": _MINE_MANIFEST_SCHEMA,
+            "script_sha256": "",
+            "sandbox_image": sandbox_image,
+            "command": list(command or []),
+            "artifacts": [],
+        }
     script_path = workspace / "analysis.py"
-    if script_path.is_file():
+    if script_path.is_symlink():
+        script_sha = ""
+    elif script_path.is_file():
         try:
             script_sha = _sha256_file(script_path)
         except OSError:
-            script_sha = hashlib.sha256((script_text or "").encode("utf-8")).hexdigest()
+            script_sha = (
+                hashlib.sha256(script_text.encode("utf-8")).hexdigest()
+                if script_text is not None
+                else ""
+            )
+    elif script_text is not None:
+        script_sha = hashlib.sha256(script_text.encode("utf-8")).hexdigest()
     else:
-        script_sha = hashlib.sha256((script_text or "").encode("utf-8")).hexdigest()
+        script_sha = ""
     artifacts = _mine_artifacts(workspace, script_sha)
     return {
         "schema": _MINE_MANIFEST_SCHEMA,
@@ -202,7 +280,24 @@ def _finalize_mine_approval(
     if stored is None:
         return TaskState.FAILED, "mining gate rejected: artifact manifest missing; cannot verify"
     workspace = Path(home) / "workspaces" / task_id
+    if workspace.is_symlink() or not workspace.is_dir():
+        return (
+            TaskState.FAILED,
+            "mining gate rejected: workspace missing or symlinked; cannot verify",
+        )
+    unsafe_symlinks = _find_workspace_symlinks(workspace)
+    if unsafe_symlinks:
+        return (
+            TaskState.FAILED,
+            "mining gate rejected: unsafe symlink(s) in workspace "
+            f"({unsafe_symlinks[:5]})",
+        )
     expected_script = str(stored.get("script_sha256") or "")
+    if not expected_script:
+        return (
+            TaskState.FAILED,
+            "mining gate rejected: artifact manifest missing script_sha256",
+        )
     current = _build_mine_manifest(
         workspace,
         sandbox_image=str(stored.get("sandbox_image") or ""),
@@ -225,7 +320,7 @@ def _finalize_mine_approval(
     modified = sorted(
         name for name in set(stored_map) & set(current_map) if stored_map[name] != current_map[name]
     )
-    script_changed = bool(expected_script) and current["script_sha256"] != expected_script
+    script_changed = current["script_sha256"] != expected_script
     if added or removed or modified or script_changed:
         problems = []
         if added:

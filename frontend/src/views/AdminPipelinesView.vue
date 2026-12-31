@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import type {
+  GsideDatabaseRow,
   PipelineEdge,
   PipelineModuleSpec,
   PipelineNode,
@@ -20,28 +21,31 @@ const loadGuard = useLatestRequest()
 const loadAllGuard = useLatestRequest()
 let unmounted = false
 
-const NODE_WIDTH = 224
-const NODE_HEADER_H = 44
+const NODE_WIDTH = 228
+const NODE_HEADER_H = 48
 const PORT_ROW_H = 26
 const PORT_PAD_TOP = 10
 
 const CATEGORY_META: Record<string, { label: string; color: string }> = {
-  input: { label: '输入', color: '#38bdf8' },
-  preprocess: { label: '质控预处理', color: '#818cf8' },
-  assembly: { label: '基因组组装', color: '#a78bfa' },
-  taxonomy: { label: '物种与分类', color: '#2dd4bf' },
-  qc_gate: { label: '质控门控', color: '#fbbf24' },
-  typing: { label: '分型与耐药', color: '#34d399' },
-  surveillance: { label: '溯源与队列', color: '#f472b6' },
-  annotation: { label: '基因注释', color: '#fb923c' },
-  output: { label: '报告汇总', color: '#60a5fa' },
-  custom: { label: '本地自定义 .smk', color: '#e879f9' },
+  input: { label: '输入', color: 'var(--chart-5)' },
+  preprocess: { label: '质控预处理', color: 'var(--chart-1)' },
+  assembly: { label: '基因组组装', color: 'var(--chart-6)' },
+  taxonomy: { label: '物种与分类', color: 'var(--st-ok-dot)' },
+  qc_gate: { label: '质控门控', color: 'var(--chart-3)' },
+  typing: { label: '分型与耐药', color: 'var(--chart-4)' },
+  surveillance: { label: '溯源与队列', color: 'var(--accent)' },
+  annotation: { label: '基因注释', color: 'var(--st-await-dot)' },
+  output: { label: '报告汇总', color: 'var(--st-running-dot)' },
+  custom: { label: '本地自定义 .smk', color: 'var(--chart-7)' },
 }
 
 const loading = ref(true)
 const saving = ref(false)
 const validating = ref(false)
 const modules = ref<PipelineModuleSpec[]>([])
+const gsideDatabases = ref<GsideDatabaseRow[]>([])
+const customGsideDbInput = ref('')
+const SINGLE_SPECIES_TIERS = ['marker', 'ani', 'mash', 'sourmash', 'gtdbtk'] as const
 const customDirHint = ref('workflows/custom_rules/')
 const customCount = ref(0)
 const templates = ref<PipelineSummaryRow[]>([])
@@ -174,15 +178,17 @@ const renderedEdges = computed(() =>
       const p1 = portCoords(e.source, e.source_port, 'out')
       const p2 = portCoords(e.target, e.target_port, 'in')
       if (!p1 || !p2) return null
-      const srcNode = nodes.value.find((n) => n.id === e.source)
-      const srcSpec = srcNode ? moduleMap.value.get(srcNode.module) : undefined
-      const color = CATEGORY_META[srcSpec?.category ?? 'typing']?.color ?? '#38bdf8'
+      const active =
+        selectedEdgeId.value === e.id ||
+        selectedNodeId.value === e.source ||
+        selectedNodeId.value === e.target
       return {
         edge: e,
         d: bezierPath(p1.x, p1.y, p2.x, p2.y),
         midX: (p1.x + p2.x) / 2,
         midY: (p1.y + p2.y) / 2,
-        color,
+        active,
+        selected: selectedEdgeId.value === e.id,
       }
     })
     .filter((item): item is NonNullable<typeof item> => item !== null),
@@ -466,7 +472,7 @@ function autoLayout() {
   for (const [l, list] of buckets.entries()) {
     let yCursor = 40
     for (const n of list) {
-      n.x = 40 + l * 290
+      n.x = 40 + l * 296
       n.y = yCursor
       yCursor += nodeHeight(n) + 34
     }
@@ -493,12 +499,14 @@ async function loadAll(selectName?: string) {
   const token = loadAllGuard.next()
   loading.value = true
   try {
-    const [modRes, listRes] = await Promise.all([
+    const [modRes, listRes, gsideRes] = await Promise.all([
       api.listPipelineModules(),
       api.listPipelines(),
+      api.selectionGside().catch(() => null),
     ])
     if (unmounted || !loadAllGuard.isCurrent(token)) return
     modules.value = modRes.items
+    gsideDatabases.value = gsideRes?.databases ?? []
     customDirHint.value = modRes.custom_rules_dir_hint
     customCount.value = modRes.custom_count
     templates.value = listRes.items
@@ -544,6 +552,7 @@ async function loadTemplate(name: string) {
 }
 
 async function runValidate() {
+  if (unmounted) return
   const mySeq = ++validateSeq
   validating.value = true
   try {
@@ -554,24 +563,25 @@ async function runValidate() {
       nodes: nodes.value,
       edges: edges.value,
     })
-    if (mySeq !== validateSeq) return
+    if (unmounted || mySeq !== validateSeq) return
     validation.value = res
     if (res.yaml) yamlText.value = res.yaml
   } catch (err) {
-    if (mySeq === validateSeq) {
+    if (!unmounted && mySeq === validateSeq) {
       toast.err(err instanceof Error ? err.message : '校验失败')
     }
   } finally {
-    if (mySeq === validateSeq) validating.value = false
+    if (!unmounted && mySeq === validateSeq) validating.value = false
   }
 }
 
 async function applyYamlToCanvas() {
+  if (unmounted) return
   const mySeq = ++validateSeq
   validating.value = true
   try {
     const res = await api.validatePipeline({ yaml_text: yamlText.value })
-    if (mySeq !== validateSeq) return
+    if (unmounted || mySeq !== validateSeq) return
     validation.value = res
     if (res.pipeline) {
       draftName.value = res.pipeline.name
@@ -580,21 +590,24 @@ async function applyYamlToCanvas() {
       isBuiltin.value = false
       nodes.value = res.pipeline.nodes
       edges.value = res.pipeline.edges
+      selectedNodeId.value = null
+      selectedEdgeId.value = null
       toast.ok('已将 YAML 同步至可视化画布')
       fitView()
     } else if (!res.valid) {
       toast.err(res.errors[0] || 'YAML 格式无效')
     }
   } catch (err) {
-    if (mySeq === validateSeq) {
+    if (!unmounted && mySeq === validateSeq) {
       toast.err(err instanceof Error ? err.message : 'YAML 解析失败')
     }
   } finally {
-    if (mySeq === validateSeq) validating.value = false
+    if (!unmounted && mySeq === validateSeq) validating.value = false
   }
 }
 
 async function saveDraft(alsoDefault = false) {
+  if (saving.value || unmounted) return
   if (isBuiltin.value) {
     switchToCustomCopyName()
   }
@@ -612,41 +625,47 @@ async function saveDraft(alsoDefault = false) {
       edges: edges.value,
       set_default: alsoDefault,
     })
-    toast.ok(alsoDefault ? `已保存「${slug}」并设为默认 analyze 流程` : `已保存流程模板「${slug}」`)
+    if (unmounted) return
+    toast.ok(alsoDefault ? `已保存「${slug}」并设为默认流程` : `已保存流程模板「${slug}」`)
     await loadAll(res.pipeline.name)
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : '保存失败')
+    if (!unmounted) toast.err(err instanceof Error ? err.message : '保存失败')
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
 async function setCurrentAsDefault() {
+  if (saving.value || unmounted) return
   saving.value = true
   try {
     const res = await api.setDefaultPipeline(currentName.value)
+    if (unmounted) return
     defaultName.value = res.default
-    toast.ok(`已将默认 analyze 流程切换为「${res.default}」`)
+    toast.ok(`已将默认流程切换为「${res.default}」`)
     const listRes = await api.listPipelines()
+    if (unmounted) return
     templates.value = listRes.items
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : '设置默认失败')
+    if (!unmounted) toast.err(err instanceof Error ? err.message : '设置默认失败')
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
 async function deleteCurrentTemplate() {
-  if (!canDeleteCurrent.value) return
+  if (saving.value || unmounted || !canDeleteCurrent.value) return
+  const targetName = currentName.value
   saving.value = true
   try {
-    await api.deletePipeline(currentName.value)
-    toast.ok(`已删除模板「${currentName.value}」`)
+    await api.deletePipeline(targetName)
+    if (unmounted) return
+    toast.ok(`已删除模板「${targetName}」`)
     await loadAll(defaultName.value)
   } catch (err) {
-    toast.err(err instanceof Error ? err.message : '删除失败')
+    if (!unmounted) toast.err(err instanceof Error ? err.message : '删除失败')
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
@@ -674,12 +693,20 @@ function exportYamlFile() {
 }
 
 async function onImportYamlFile(ev: Event) {
-  const file = (ev.target as HTMLInputElement).files?.[0]
-  if (!file) return
-  yamlText.value = await file.text()
-  inspectorTab.value = 'yaml'
-  await applyYamlToCanvas()
-  ;(ev.target as HTMLInputElement).value = ''
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || unmounted) return
+  try {
+    const content = await file.text()
+    if (unmounted) return
+    yamlText.value = content
+    inspectorTab.value = 'yaml'
+    await applyYamlToCanvas()
+  } catch (err) {
+    if (!unmounted) toast.err(err instanceof Error ? err.message : '读取 YAML 文件失败')
+  } finally {
+    input.value = ''
+  }
 }
 
 function updateNodeParam(key: string, value: unknown) {
@@ -709,24 +736,73 @@ function updateListParam(key: string, raw: string) {
   updateNodeParam(key, arr)
 }
 
+function selectedSpeciesTiers(raw: unknown): string[] {
+  const text = String(raw ?? 'marker').trim()
+  if (!text || text === 'all') return []
+  return text
+    .split('+')
+    .map((s) => s.trim())
+    .filter((s) => (SINGLE_SPECIES_TIERS as readonly string[]).includes(s))
+}
+
+function toggleSpeciesModeTier(tier: string) {
+  if (!selectedNode.value) return
+  const cur = new Set(selectedSpeciesTiers(selectedNode.value.params.species_mode ?? 'marker'))
+  if (cur.has(tier)) {
+    cur.delete(tier)
+  } else {
+    cur.add(tier)
+  }
+  const ordered = SINGLE_SPECIES_TIERS.filter((t) => cur.has(t))
+  updateNodeParam('species_mode', ordered.length ? ordered.join('+') : 'marker')
+}
+
+function speciesDbList(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map((x) => String(x).trim()).filter(Boolean) : []
+}
+
+function toggleSpeciesNodeDb(selector: string) {
+  if (!selectedNode.value) return
+  const cur = speciesDbList(selectedNode.value.params.species_db)
+  const next = cur.includes(selector)
+    ? cur.filter((item) => item !== selector)
+    : [...cur, selector]
+  updateNodeParam('species_db', next)
+}
+
+function addCustomSpeciesNodeDb() {
+  if (!selectedNode.value) return
+  const val = customGsideDbInput.value.trim()
+  if (!val) return
+  const cur = speciesDbList(selectedNode.value.params.species_db)
+  if (!cur.includes(val)) {
+    updateNodeParam('species_db', [...cur, val])
+  }
+  customGsideDbInput.value = ''
+}
+
+function gsideSelector(row: GsideDatabaseRow): string {
+  return row.selector || `${row.mode}:${row.name}`
+}
+
 function portColor(portType: string): string {
   const palette: Record<string, string> = {
-    reads: '#38bdf8',
-    clean_reads: '#818cf8',
-    contigs: '#a78bfa',
-    species_id: '#2dd4bf',
-    checkm2: '#fbbf24',
-    taxonomy_validation: '#14b8a6',
-    snv_skf: '#f472b6',
-    cgmlst_profile: '#ec4899',
-    snp_cohort: '#f97316',
-    any: '#60a5fa',
+    reads: 'var(--chart-5)',
+    clean_reads: 'var(--chart-1)',
+    contigs: 'var(--chart-6)',
+    species_id: 'var(--st-ok-dot)',
+    checkm2: 'var(--chart-3)',
+    taxonomy_validation: 'var(--chart-4)',
+    snv_skf: 'var(--accent)',
+    cgmlst_profile: 'var(--chart-2)',
+    snp_cohort: 'var(--st-await-dot)',
+    any: 'var(--st-running-dot)',
   }
-  return palette[portType] ?? '#34d399'
+  return palette[portType] ?? 'var(--chart-4)'
 }
 
 onMounted(() => {
-  breadcrumbs.set([{ label: '管理后台' }, { label: 'Analyze 流程编排' }])
+  breadcrumbs.set([{ label: '管理后台' }, { label: '流程编排' }])
   window.addEventListener('pointermove', onWindowPointerMove)
   window.addEventListener('pointerup', onWindowPointerUp)
   window.addEventListener('pointercancel', onWindowPointerUp)
@@ -752,10 +828,68 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="pipe-page">
-    <header class="pipe-toolbar">
+    <header class="pagehead pipe-head">
+      <div>
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="sliders" :size="14" /></span>
+          系统
+        </div>
+        <h1 class="pagehead__title">流程编排</h1>
+        <p class="pagehead__sub">
+          拖拽编排 Snakemake 模块与端口连线，完成 DAG 拓扑校验后保存为自定义分析流程模板。
+        </p>
+      </div>
+      <div class="pagehead__actions">
+        <span
+          v-if="validation"
+          class="badge"
+          :class="validation.valid ? 'badge--succeeded' : 'badge--failed'"
+        >
+          <span class="badge__dot" aria-hidden="true" />
+          {{ validation.valid ? `DAG 有效 · ${validation.enabled_modules.length} 模块` : `${validation.errors.length} 处校验错误` }}
+        </span>
+        <button class="btn btn--ghost btn--sm" type="button" :disabled="validating" @click="runValidate">
+          <span v-if="validating" class="spinner" />
+          <Icon v-else name="shield-check" :size="13" />
+          校验
+        </button>
+        <button
+          v-if="!isBuiltin"
+          class="btn btn--primary btn--sm"
+          type="button"
+          :disabled="saving || !validation?.valid"
+          @click="saveDraft(false)"
+        >
+          <Icon name="save" :size="13" />
+          保存模板
+        </button>
+        <button
+          class="btn btn--sm"
+          :class="currentName === defaultName && isBuiltin ? 'btn--ghost' : 'pipe-btn-accent'"
+          type="button"
+          :disabled="saving || !validation?.valid"
+          @click="isBuiltin ? setCurrentAsDefault() : saveDraft(true)"
+        >
+          <Icon name="check" :size="13" />
+          {{ currentName === defaultName && isBuiltin ? '当前已是默认流程' : '设为默认流程' }}
+        </button>
+        <button
+          v-if="canDeleteCurrent"
+          class="btn btn--danger btn--sm"
+          type="button"
+          :disabled="saving"
+          @click="deleteCurrentTemplate"
+        >
+          <Icon name="trash" :size="13" />
+          删除
+        </button>
+      </div>
+    </header>
+
+    <div class="pipe-toolbar">
       <div class="pipe-toolbar__left">
         <select
-          class="pipe-select"
+          class="select pipe-select"
           :value="currentName"
           aria-label="选择分析流程模板"
           @change="loadTemplate(($event.target as HTMLSelectElement).value)"
@@ -764,10 +898,25 @@ onBeforeUnmount(() => {
             {{ tpl.title }} ({{ tpl.name }}){{ tpl.is_default ? ' · 默认' : '' }}{{ tpl.builtin ? ' [内置]' : '' }}
           </option>
         </select>
-        <button class="btn-ghost" type="button" @click="duplicateAsNew">复制为新模板</button>
-        <button class="btn-ghost" type="button" @click="autoLayout">自动排版</button>
-        <button class="btn-ghost" type="button" @click="fitView">适应画布</button>
-        <button class="btn-ghost" type="button" @click="yamlImportInput?.click()">导入 YAML</button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="duplicateAsNew">
+          <Icon name="copy" :size="13" />
+          复制为新模板
+        </button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="autoLayout">
+          <Icon name="grid" :size="13" />
+          自动排版
+        </button>
+        <button class="btn btn--ghost btn--sm" type="button" @click="fitView">
+          <Icon name="maximize" :size="13" />
+          适应画布
+        </button>
+      </div>
+
+      <div class="pipe-toolbar__right">
+        <button class="btn btn--ghost btn--sm" type="button" @click="yamlImportInput?.click()">
+          <Icon name="upload" :size="13" />
+          导入 YAML
+        </button>
         <input
           ref="yamlImportInput"
           type="file"
@@ -775,50 +924,17 @@ onBeforeUnmount(() => {
           style="display: none"
           @change="onImportYamlFile"
         />
-        <button class="btn-ghost" type="button" @click="exportYamlFile">导出 YAML</button>
-      </div>
-
-      <div class="pipe-toolbar__right">
-        <span
-          v-if="validation"
-          class="val-pill"
-          :class="validation.valid ? 'val-pill--ok' : 'val-pill--err'"
-        >
-          {{ validation.valid ? `DAG 有效 · ${validation.enabled_modules.length} 模块` : `${validation.errors.length} 处校验错误` }}
-        </span>
-        <button class="btn-ghost" type="button" :disabled="validating" @click="runValidate">
-          校验
-        </button>
-        <button
-          v-if="!isBuiltin"
-          class="btn-primary"
-          type="button"
-          :disabled="saving || !validation?.valid"
-          @click="saveDraft(false)"
-        >
-          保存模板
-        </button>
-        <button
-          class="btn-accent"
-          type="button"
-          :disabled="saving || !validation?.valid"
-          @click="isBuiltin ? setCurrentAsDefault() : saveDraft(true)"
-        >
-          {{ currentName === defaultName && isBuiltin ? '当前已是默认流程' : '设为默认 analyze 流程' }}
-        </button>
-        <button
-          v-if="canDeleteCurrent"
-          class="btn-danger"
-          type="button"
-          :disabled="saving"
-          @click="deleteCurrentTemplate"
-        >
-          删除
+        <button class="btn btn--ghost btn--sm" type="button" @click="exportYamlFile">
+          <Icon name="download" :size="13" />
+          导出 YAML
         </button>
       </div>
-    </header>
+    </div>
 
-    <div v-if="loading" class="pipe-loading">正在加载 .smk 模块与分析流程…</div>
+    <div v-if="loading" class="card card--pad pipe-loading">
+      <span class="spinner" />
+      <span>正在加载 .smk 模块与分析流程…</span>
+    </div>
 
     <div v-else class="pipe-studio">
       <!-- 左侧 .smk 模块库 -->
@@ -827,7 +943,7 @@ onBeforeUnmount(() => {
           <div class="pipe-palette__title">Snakemake 模块库</div>
           <input
             v-model="paletteFilter"
-            class="pipe-search"
+            class="input pipe-search"
             type="search"
             placeholder="筛选模块或 .smk…"
           />
@@ -861,21 +977,35 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <!-- 中间可缩放/拖拽/鼠标连线画布 -->
+      <!-- 中间可缩放/拖拽/鼠标连线画布（制图纸底纹） -->
       <main
         ref="canvasRef"
-        class="pipe-canvas"
+        class="pipe-canvas canvas-paper"
         @dragover.prevent
         @drop.prevent="onCanvasDrop"
         @pointerdown="onCanvasPointerDown"
         @wheel="onWheel"
       >
         <div class="canvas-hud">
-          <span>拖动模块整理位置 · 从右侧输出圆点拉线到目标输入圆点建立路径 · 选中连线按 Delete 删除</span>
+          <span class="canvas-hud__hint">
+            拖动模块整理位置 · 从右侧输出圆点拉线到目标输入圆点建立路径 · 选中连线按 Delete 删除
+          </span>
           <div class="zoom-controls">
-            <button type="button" @click="zoom = Math.max(0.4, Number((zoom - 0.1).toFixed(2)))">−</button>
-            <span>{{ Math.round(zoom * 100) }}%</span>
-            <button type="button" @click="zoom = Math.min(1.6, Number((zoom + 0.1).toFixed(2)))">+</button>
+            <button
+              type="button"
+              aria-label="缩小画布"
+              @click="zoom = Math.max(0.4, Number((zoom - 0.1).toFixed(2)))"
+            >
+              −
+            </button>
+            <span class="mono">{{ Math.round(zoom * 100) }}%</span>
+            <button
+              type="button"
+              aria-label="放大画布"
+              @click="zoom = Math.min(1.6, Number((zoom + 0.1).toFixed(2)))"
+            >
+              +
+            </button>
           </div>
         </div>
 
@@ -883,7 +1013,7 @@ onBeforeUnmount(() => {
           class="canvas-world"
           :style="{ transform: `translate(${panX}px, ${panY}px) scale(${zoom})` }"
         >
-          <!-- SVG 连线层 -->
+          <!-- SVG 连线层（1.5px 墨色贝塞尔曲线，朱红高亮选中态） -->
           <svg class="canvas-svg" width="3600" height="2400">
             <g v-for="item in renderedEdges" :key="item.edge.id">
               <path
@@ -896,20 +1026,31 @@ onBeforeUnmount(() => {
               />
               <path
                 class="edge-curve"
-                :class="{ 'edge-curve--selected': selectedEdgeId === item.edge.id }"
+                :class="{
+                  'edge-curve--active': item.active,
+                  'edge-curve--selected': item.selected,
+                }"
                 :d="item.d"
                 fill="none"
-                :stroke="selectedEdgeId === item.edge.id ? '#f8fafc' : item.color"
-                :stroke-width="selectedEdgeId === item.edge.id ? 3 : 2"
+                :stroke="item.active ? 'var(--accent)' : 'var(--text-3)'"
+                :stroke-width="item.selected ? 2.25 : item.active ? 1.75 : 1.5"
               />
               <g
-                v-if="selectedEdgeId === item.edge.id"
+                v-if="item.selected"
                 class="edge-del"
                 :transform="`translate(${item.midX}, ${item.midY})`"
                 @click.stop="removeEdge(item.edge.id)"
               >
-                <circle r="10" fill="#ef4444" />
-                <text text-anchor="middle" dy="4" fill="#fff" font-size="12" font-weight="700">×</text>
+                <circle r="10" fill="var(--st-fail-dot)" />
+                <text
+                  text-anchor="middle"
+                  dy="4"
+                  fill="var(--on-accent)"
+                  font-size="12"
+                  font-weight="700"
+                >
+                  ×
+                </text>
               </g>
             </g>
 
@@ -918,13 +1059,13 @@ onBeforeUnmount(() => {
               class="edge-draft"
               :d="connectingPath"
               fill="none"
-              :stroke="portColor(connecting?.portType ?? 'any')"
-              stroke-width="2.5"
-              stroke-dasharray="6 4"
+              stroke="var(--accent)"
+              stroke-width="2"
+              stroke-dasharray="5 4"
             />
           </svg>
 
-          <!-- 节点层 -->
+          <!-- 档案索引卡节点层 -->
           <div
             v-for="node in nodes"
             :key="node.id"
@@ -945,7 +1086,7 @@ onBeforeUnmount(() => {
               class="pipe-node__head"
               :style="{
                 borderTopColor:
-                  CATEGORY_META[moduleMap.get(node.module)?.category ?? 'typing']?.color ?? '#38bdf8',
+                  CATEGORY_META[moduleMap.get(node.module)?.category ?? 'typing']?.color ?? 'var(--chart-4)',
               }"
             >
               <div class="pipe-node__title">
@@ -1036,15 +1177,15 @@ onBeforeUnmount(() => {
             <div class="insp-card__title">模板信息</div>
             <label class="insp-field">
               <span>模板标识（slug）</span>
-              <input v-model="draftName" :disabled="isBuiltin" placeholder="my-surveillance" />
+              <input v-model="draftName" class="input" :disabled="isBuiltin" placeholder="my-surveillance" />
             </label>
             <label class="insp-field">
               <span>显示名称</span>
-              <input v-model="draftTitle" :disabled="isBuiltin" placeholder="自定义分析流程" />
+              <input v-model="draftTitle" class="input" :disabled="isBuiltin" placeholder="自定义分析流程" />
             </label>
             <label class="insp-field">
               <span>说明</span>
-              <textarea v-model="draftDesc" rows="2" :disabled="isBuiltin" />
+              <textarea v-model="draftDesc" class="textarea" rows="2" :disabled="isBuiltin" />
             </label>
             <p v-if="isBuiltin" class="insp-hint">
               当前为只读内置模板。拖拽修改或点击「复制为新模板」可另存为自定义模板。
@@ -1055,7 +1196,7 @@ onBeforeUnmount(() => {
             <div class="insp-card__title">{{ selectedModule.label }}</div>
             <div class="insp-meta">
               <code>{{ selectedModule.smk_file }}</code>
-              <span>节点 ID：{{ selectedNode.id }}</span>
+              <span class="mono">节点 ID：{{ selectedNode.id }}</span>
             </div>
             <p class="insp-hint">{{ selectedModule.description }}</p>
 
@@ -1065,16 +1206,93 @@ onBeforeUnmount(() => {
                 v-for="field in selectedModule.params_schema"
                 :key="field.name"
                 class="insp-field"
+                :class="{ 'insp-field--bool': field.kind === 'boolean' }"
               >
                 <span>{{ field.label || field.name }}</span>
                 <input
                   v-if="field.kind === 'boolean'"
+                  class="insp-checkbox"
                   type="checkbox"
                   :checked="Boolean(selectedNode.params[field.name] ?? field.default)"
                   @change="updateNodeParam(field.name, ($event.target as HTMLInputElement).checked)"
                 />
+                <div
+                  v-else-if="selectedNode.module === 'species' && field.name === 'species_mode'"
+                  class="insp-species-picker"
+                >
+                  <div class="insp-chip-row">
+                    <button
+                      v-for="tier in SINGLE_SPECIES_TIERS"
+                      :key="tier"
+                      type="button"
+                      class="insp-chip"
+                      :class="{ 'is-active': selectedSpeciesTiers(selectedNode.params[field.name] ?? field.default).includes(tier) }"
+                      @click="toggleSpeciesModeTier(tier)"
+                    >
+                      {{ tier }}
+                    </button>
+                    <button
+                      type="button"
+                      class="insp-chip"
+                      :class="{ 'is-active': String(selectedNode.params[field.name] ?? field.default) === 'all' }"
+                      @click="updateNodeParam('species_mode', 'all')"
+                    >
+                      all
+                    </button>
+                  </div>
+                  <input
+                    class="input mono"
+                    type="text"
+                    :value="String(selectedNode.params[field.name] ?? field.default ?? 'marker')"
+                    placeholder="如 marker+ani 或 all"
+                    @change="updateNodeParam(field.name, ($event.target as HTMLInputElement).value.trim() || 'marker')"
+                  />
+                </div>
+                <div
+                  v-else-if="selectedNode.module === 'species' && field.name === 'species_db'"
+                  class="insp-species-picker"
+                >
+                  <div v-if="gsideDatabases.length" class="insp-chip-row">
+                    <button
+                      v-for="row in gsideDatabases"
+                      :key="gsideSelector(row)"
+                      type="button"
+                      class="insp-chip mono"
+                      :class="{ 'is-active': speciesDbList(selectedNode.params[field.name]).includes(gsideSelector(row)) }"
+                      :title="`${gsideSelector(row)}${row.ready ? '（已就绪）' : '（未就绪）'}${row.description ? ' · ' + row.description : ''}`"
+                      @click="toggleSpeciesNodeDb(gsideSelector(row))"
+                    >
+                      {{ gsideSelector(row) }}<span v-if="!row.ready" class="insp-chip__dim"> 未装</span>
+                    </button>
+                  </div>
+                  <div class="insp-db-add">
+                    <input
+                      v-model="customGsideDbInput"
+                      class="input mono"
+                      type="text"
+                      placeholder="layer:name 或本地路径，如 marker:cpin"
+                      @keydown.enter.prevent="addCustomSpeciesNodeDb"
+                    />
+                    <button type="button" class="btn btn--ghost btn--sm" @click="addCustomSpeciesNodeDb">
+                      添加
+                    </button>
+                  </div>
+                  <div v-if="speciesDbList(selectedNode.params[field.name]).length" class="insp-chip-row">
+                    <button
+                      v-for="sel in speciesDbList(selectedNode.params[field.name])"
+                      :key="`sel-${sel}`"
+                      type="button"
+                      class="insp-chip is-active mono"
+                      title="点击移除"
+                      @click="toggleSpeciesNodeDb(sel)"
+                    >
+                      {{ sel }} ×
+                    </button>
+                  </div>
+                </div>
                 <select
                   v-else-if="field.kind === 'enum'"
+                  class="select"
                   :value="String(selectedNode.params[field.name] ?? field.default ?? '')"
                   @change="updateNodeParam(field.name, ($event.target as HTMLSelectElement).value)"
                 >
@@ -1082,6 +1300,7 @@ onBeforeUnmount(() => {
                 </select>
                 <input
                   v-else-if="field.kind === 'number'"
+                  class="input"
                   type="number"
                   :min="field.min_value ?? undefined"
                   :max="field.max_value ?? undefined"
@@ -1090,6 +1309,7 @@ onBeforeUnmount(() => {
                 />
                 <input
                   v-else-if="field.kind === 'string_list'"
+                  class="input"
                   type="text"
                   :value="Array.isArray(selectedNode.params[field.name]) ? (selectedNode.params[field.name] as string[]).join(', ') : ''"
                   placeholder="逗号分隔，如 vfdb, card"
@@ -1097,6 +1317,7 @@ onBeforeUnmount(() => {
                 />
                 <input
                   v-else
+                  class="input"
                   type="text"
                   :value="String(selectedNode.params[field.name] ?? field.default ?? '')"
                   @change="updateNodeParam(field.name, ($event.target as HTMLInputElement).value)"
@@ -1107,8 +1328,11 @@ onBeforeUnmount(() => {
             <div class="insp-sub">关联连线（{{ selectedNodeEdges.length }}）</div>
             <div v-for="e in selectedNodeEdges" :key="e.id" class="insp-edge-row">
               <span>{{ e.source }}.{{ e.source_port }} → {{ e.target }}.{{ e.target_port }}</span>
-              <button type="button" @click="removeEdge(e.id)">断开</button>
+              <button class="btn btn--danger btn--sm pipe-edge-btn" type="button" @click="removeEdge(e.id)">
+                断开
+              </button>
             </div>
+            <p v-if="!selectedNodeEdges.length" class="insp-hint">该节点暂无连线。</p>
           </section>
 
           <section v-else class="insp-card">
@@ -1125,14 +1349,14 @@ onBeforeUnmount(() => {
             <p v-else class="insp-ok">所有节点、端口契约与无环拓扑校验均通过。</p>
             <div v-if="validation.topological_order.length" class="insp-order">
               <strong>执行顺序：</strong>
-              <span>{{ validation.topological_order.join(' → ') }}</span>
+              <span class="mono">{{ validation.topological_order.join(' → ') }}</span>
             </div>
           </section>
 
           <section class="insp-card insp-yaml-card">
             <div class="insp-yaml-head">
               <span>YAML 配置（可同步至 CLI 使用）</span>
-              <button class="btn-ghost btn-sm" type="button" @click="applyYamlToCanvas">
+              <button class="btn btn--ghost btn--sm" type="button" @click="applyYamlToCanvas">
                 从 YAML 同步到画布
               </button>
             </div>
@@ -1148,10 +1372,26 @@ onBeforeUnmount(() => {
 .pipe-page {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 64px);
-  gap: 12px;
-  padding: 12px 16px 16px;
+  gap: var(--sp-3);
 }
+
+.pipe-head {
+  margin-bottom: var(--sp-2);
+  padding-bottom: var(--sp-4);
+}
+
+.pipe-btn-accent {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pipe-btn-accent:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
 .pipe-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -1159,10 +1399,11 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 14px;
-  background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--r-card);
+  background: var(--panel);
 }
+
 .pipe-toolbar__left,
 .pipe-toolbar__right {
   display: flex;
@@ -1170,222 +1411,221 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
 }
+
 .pipe-select {
+  width: auto;
   min-width: 240px;
-  padding: 6px 10px;
-  background: var(--bg-elevated, var(--bg));
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  font-size: 13px;
+  min-height: 32px;
+  padding: 4px 30px 4px 10px;
+  font-size: var(--fs-xs);
 }
-.btn-ghost,
-.btn-primary,
-.btn-accent,
-.btn-danger {
-  padding: 6px 12px;
-  border-radius: 7px;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
-}
-.btn-ghost:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
-}
-.btn-primary {
-  background: var(--accent);
-  color: #071218;
-  border-color: transparent;
-  font-weight: 600;
-}
-.btn-accent {
-  background: rgba(45, 212, 191, 0.16);
-  color: var(--accent);
-  border-color: rgba(45, 212, 191, 0.45);
-}
-.btn-danger {
-  color: #f87171;
-  border-color: rgba(248, 113, 113, 0.4);
-}
-.btn-sm {
-  padding: 3px 8px;
-  font-size: 11.5px;
-}
-.val-pill {
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-}
-.val-pill--ok {
-  background: rgba(52, 211, 153, 0.15);
-  color: #34d399;
-}
-.val-pill--err {
-  background: rgba(248, 113, 113, 0.18);
-  color: #f87171;
-}
+
 .pipe-loading {
-  padding: 48px;
-  text-align: center;
-  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 220px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
 }
+
 .pipe-studio {
   display: grid;
-  grid-template-columns: 260px 1fr 310px;
-  gap: 12px;
-  flex: 1;
-  min-height: 0;
+  grid-template-columns: 264px minmax(0, 1fr) 316px;
+  gap: var(--sp-3);
+  height: max(620px, calc(100dvh - 270px));
+  min-height: 580px;
 }
+
 .pipe-palette,
 .pipe-inspector {
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
   overflow: hidden;
   min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--panel);
 }
+
 .pipe-palette__head {
-  padding: 12px;
-  border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 14px;
+  border-bottom: 1px solid var(--border-subtle);
 }
+
 .pipe-palette__title {
-  font-weight: 600;
-  font-size: 13.5px;
+  color: var(--text-1);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 520;
 }
+
 .pipe-search {
-  width: 100%;
-  padding: 6px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 12.5px;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: var(--fs-xs);
 }
+
 .pipe-palette__hint {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.4;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  line-height: 1.45;
 }
+
 .pipe-palette__list {
-  overflow-y: auto;
-  padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  overflow-y: auto;
+  padding: 12px;
 }
+
 .pal-group__title {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 7px;
+  margin-bottom: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
   font-weight: 600;
-  color: var(--text-muted);
-  margin-bottom: 6px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
 }
+
 .pal-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
+  flex: none;
 }
+
 .pal-item {
-  padding: 8px 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 8px 10px;
   margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
   cursor: grab;
-  background: var(--bg);
-  transition: border-color 0.15s, transform 0.12s;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out);
 }
+
 .pal-item:hover {
   border-color: var(--accent);
+  background: var(--surface-raised);
 }
+
 .pal-item--used {
-  opacity: 0.62;
+  opacity: 0.6;
 }
+
 .pal-item__top {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
 }
+
 .pal-item__name {
-  font-size: 12.5px;
+  color: var(--text-1);
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
+
 .pal-item__smk {
-  font-family: var(--font-mono, monospace);
-  font-size: 10.5px;
-  color: var(--text-muted);
+  color: var(--text-4);
+  font-family: var(--font-mono);
+  font-size: 10px;
 }
+
 .pal-item__desc {
   margin-top: 3px;
+  color: var(--text-3);
   font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.35;
+  line-height: 1.4;
 }
+
+/* Drafting-paper canvas (extends global .canvas-paper) */
 .pipe-canvas {
   position: relative;
   overflow: hidden;
-  border-radius: 10px;
   border: 1px solid var(--border);
-  background-color: var(--bg);
-  background-image: radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
-  background-size: 20px 20px;
+  border-radius: var(--r-card);
   user-select: none;
   cursor: grab;
 }
+
+.pipe-canvas:active {
+  cursor: grabbing;
+}
+
 .canvas-hud {
   position: absolute;
-  top: 10px;
-  left: 12px;
+  top: 12px;
   right: 12px;
+  left: 12px;
   z-index: 5;
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
+  gap: 10px;
   pointer-events: none;
-  font-size: 11.5px;
-  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
 }
-.canvas-hud > span {
-  background: rgba(10, 16, 26, 0.72);
-  padding: 4px 10px;
+
+.canvas-hud__hint {
+  padding: 5px 11px;
+  border: 1px solid var(--border);
   border-radius: 999px;
-  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text-3);
 }
+
 .zoom-controls {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-ctl);
+  background: var(--surface-raised);
+  color: var(--text-2);
   pointer-events: auto;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 2px 6px;
 }
+
 .zoom-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--r-sm);
   background: transparent;
-  border: none;
-  color: var(--text);
-  cursor: pointer;
-  padding: 2px 6px;
+  color: var(--text-2);
   font-size: 14px;
+  cursor: pointer;
+  transition: background-color var(--t-micro) var(--ease-out), color var(--t-micro) var(--ease-out);
 }
+
+.zoom-controls button:hover {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
 .canvas-world {
   position: absolute;
   top: 0;
   left: 0;
   transform-origin: 0 0;
 }
+
 .canvas-svg {
   position: absolute;
   top: 0;
@@ -1393,246 +1633,449 @@ onBeforeUnmount(() => {
   overflow: visible;
   pointer-events: none;
 }
+
+.edge-curve {
+  transition: stroke var(--t-micro) var(--ease-out), stroke-width var(--t-micro) var(--ease-out);
+}
+
 .edge-hit,
 .edge-del {
   pointer-events: auto;
   cursor: pointer;
 }
+
+/* Archival index-card pipeline node */
 .pipe-node {
   position: absolute;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-card);
+  background: var(--surface-raised);
+  box-shadow: 0 1px 0 var(--border-subtle);
   cursor: move;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    box-shadow var(--t-micro) var(--ease-out);
 }
+
+.pipe-node:hover {
+  border-color: var(--control-border-hover);
+}
+
 .pipe-node--selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.3), 0 10px 24px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
+
 .pipe-node--disabled {
   opacity: 0.5;
 }
+
 .pipe-node__head {
-  height: 44px;
-  padding: 6px 10px;
-  border-top: 3px solid #38bdf8;
-  border-bottom: 1px solid var(--border);
-  border-radius: 9px 9px 0 0;
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
+  height: 48px;
+  padding: 6px 10px 6px 12px;
+  border-top: 3px solid var(--chart-4);
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: calc(var(--r-card) - 1px) calc(var(--r-card) - 1px) 0 0;
+  background: var(--panel);
 }
+
+.pipe-node--selected .pipe-node__head {
+  background: var(--accent-soft);
+}
+
 .pipe-node__title {
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
+
 .pipe-node__title strong {
-  font-size: 12.5px;
-  white-space: nowrap;
   overflow: hidden;
+  color: var(--text-1);
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 560;
+  line-height: 1.2;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
+
 .pipe-node__smk {
-  font-family: var(--font-mono, monospace);
+  overflow: hidden;
+  color: var(--text-4);
+  font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+
 .node-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--r-sm);
   background: transparent;
-  border: none;
-  color: var(--text-muted);
+  color: var(--text-4);
   cursor: pointer;
-  padding: 2px;
-  border-radius: 4px;
+  flex-shrink: 0;
+  transition: background-color var(--t-micro) var(--ease-out), color var(--t-micro) var(--ease-out);
 }
+
 .node-action:hover {
-  color: #f87171;
-  background: rgba(248, 113, 113, 0.12);
+  background: var(--st-fail-bg);
+  color: var(--st-fail-text);
 }
+
 .pipe-node__ports {
   display: flex;
   justify-content: space-between;
-  padding: 10px 0;
   gap: 8px;
+  padding: 10px 0;
 }
+
 .port-col {
   display: flex;
   flex-direction: column;
 }
+
 .port-row {
-  height: 26px;
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
+  height: 26px;
 }
+
 .port-row--out {
   justify-content: flex-end;
 }
+
 .port-dot {
   width: 12px;
   height: 12px;
   border-radius: 999px;
   flex-shrink: 0;
   cursor: crosshair;
-  transition: transform 0.12s, box-shadow 0.12s;
+  transition:
+    transform var(--t-micro) var(--ease-out),
+    box-shadow var(--t-micro) var(--ease-out);
 }
+
 .port-dot--in {
   margin-left: -6px;
-  background: var(--bg);
-  border: 2.5px solid #38bdf8;
+  background: var(--surface-raised);
+  border: 2.5px solid var(--chart-5);
 }
+
 .port-dot--out {
   margin-right: -6px;
-  border: 2px solid var(--bg);
+  border: 2px solid var(--surface-raised);
 }
+
 .port-dot:hover,
 .port-dot--compat {
-  transform: scale(1.35);
-  box-shadow: 0 0 0 4px rgba(45, 212, 191, 0.35);
+  transform: scale(1.3);
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 4px var(--focus-ring);
 }
+
 .port-dot--incompat {
   opacity: 0.25;
 }
+
 .port-label {
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   white-space: nowrap;
 }
+
+/* Right inspector */
 .insp-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
 }
+
 .insp-tabs button {
-  padding: 10px;
+  height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
   background: transparent;
-  border: none;
-  color: var(--text-muted);
-  font-size: 12.5px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
   font-weight: 600;
   cursor: pointer;
+  transition:
+    color var(--t-micro) var(--ease-out),
+    border-color var(--t-micro) var(--ease-out);
 }
+
+.insp-tabs button:hover {
+  color: var(--text-1);
+}
+
 .insp-tabs button.active {
   color: var(--accent);
-  border-bottom: 2px solid var(--accent);
+  border-bottom-color: var(--accent);
 }
+
 .insp-body {
-  padding: 12px;
-  overflow-y: auto;
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 12px;
-  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
 }
+
 .insp-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
 }
+
 .insp-card__title {
-  font-weight: 600;
-  font-size: 13px;
+  color: var(--text-1);
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 550;
 }
+
 .insp-meta {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--text-muted);
+  gap: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
 }
+
+.insp-params {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .insp-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
 }
-.insp-field input[type='text'],
-.insp-field input[type='number'],
-.insp-field input:not([type]),
-.insp-field select,
-.insp-field textarea {
-  width: 100%;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text);
-  font-size: 12px;
-}
-.insp-sub {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-muted);
-  margin-top: 4px;
-}
-.insp-hint {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  margin: 0;
-  line-height: 1.4;
-}
-.insp-edge-row {
-  display: flex;
-  justify-content: space-between;
+
+.insp-field--bool {
+  flex-direction: row;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-family: var(--font-mono, monospace);
+  justify-content: space-between;
 }
-.insp-edge-row button {
+
+.insp-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.insp-field .input,
+.insp-field .select,
+.insp-field .textarea {
+  min-height: 32px;
+  padding: 5px 9px;
+  font-size: var(--fs-xs);
+}
+
+.insp-field .textarea {
+  min-height: 58px;
+}
+
+.insp-sub {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.insp-hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.insp-species-picker {
+  display: grid;
+  gap: 6px;
+}
+
+.insp-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.insp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
   border: 1px solid var(--border);
-  background: transparent;
-  color: #f87171;
-  border-radius: 4px;
-  padding: 2px 6px;
+  background: var(--surface);
+  color: var(--text-2);
   font-size: 11px;
   cursor: pointer;
 }
+
+.insp-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.insp-chip.is-active {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.insp-chip__dim {
+  opacity: 0.6;
+  font-size: 10px;
+}
+
+.insp-db-add {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.insp-db-add .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.insp-edge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.insp-edge-row:last-of-type {
+  border-bottom: 0;
+}
+
+.pipe-edge-btn {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
 .insp-err-list {
   margin: 0;
-  padding-left: 16px;
-  color: #f87171;
-  font-size: 12px;
-}
-.insp-ok {
-  margin: 0;
-  color: #34d399;
-  font-size: 12px;
-}
-.insp-order {
-  font-size: 11.5px;
-  color: var(--text-muted);
+  padding: 8px 10px 8px 24px;
+  border: 1px solid var(--st-fail-line);
+  border-radius: var(--r-sm);
+  background: var(--st-fail-bg);
+  color: var(--st-fail-text);
+  font-size: var(--fs-xs);
   line-height: 1.5;
 }
+
+.insp-ok {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--st-ok-line);
+  border-radius: var(--r-sm);
+  background: var(--st-ok-bg);
+  color: var(--st-ok-text);
+  font-size: var(--fs-xs);
+}
+
+.insp-order {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
 .insp-yaml-card {
   flex: 1;
   min-height: 280px;
 }
+
 .insp-yaml-head {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  font-size: 12px;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
+
 .yaml-editor {
   flex: 1;
   min-height: 240px;
   width: 100%;
-  font-family: var(--font-mono, monospace);
-  font-size: 11.5px;
-  line-height: 1.45;
-  padding: 8px;
-  border-radius: 6px;
+  padding: 10px;
   border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text);
+  border-radius: var(--r-ctl);
+  background: var(--code-bg);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
   resize: vertical;
+}
+
+.yaml-editor:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+@media (max-width: 1100px) {
+  .pipe-studio {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+
+  .pipe-canvas {
+    min-height: 500px;
+  }
+
+  .pipe-palette,
+  .pipe-inspector {
+    max-height: 440px;
+  }
+
+  .canvas-hud__hint {
+    display: none;
+  }
 }
 </style>

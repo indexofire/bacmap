@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import shutil
 import sys
@@ -42,6 +43,25 @@ def _drop_output(out: Path) -> None:
         out.unlink(missing_ok=True)
 
 
+def _validate_json_object(out: Path) -> str | None:
+    """Return an error string if ``out`` is missing, empty, or not a JSON object."""
+    if not out.is_file():
+        return f"gside produced no {out.name} in {out.parent}"
+    try:
+        text = out.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"cannot read {out.name}: {exc}"
+    if not text.strip():
+        return f"gside produced empty {out.name}"
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        return f"gside produced invalid JSON in {out.name}: {exc}"
+    if not isinstance(parsed, dict):
+        return f"gside {out.name} root must be a JSON object"
+    return None
+
+
 def run(
     contigs: Path,
     out: Path,
@@ -52,20 +72,24 @@ def run(
     contigs = Path(contigs)
     out = Path(out)
     if not contigs.is_file():
+        _drop_output(out)
         print(f"taxonomy validation failed: contigs not found: {contigs}", file=sys.stderr)
         return 2
     env = taxonomy_env()
     gside = _gside_binary(env)
     if gside is None:
+        _drop_output(out)
         print("taxonomy validation failed: gside not found in PATH", file=sys.stderr)
         return 127
     if not str(env.get("CHECKM2DB") or "").strip():
+        _drop_output(out)
         print(
             "taxonomy validation failed: set CHECKM2DB (or CHECKM2_DB) to the CheckM2 database directory",
             file=sys.stderr,
         )
         return 2
     if not str(env.get("GTDBTK_DATA_PATH") or "").strip():
+        _drop_output(out)
         print(
             "taxonomy validation failed: set GTDBTK_DATA_PATH (or GTDBDB) to the GTDB-Tk data directory",
             file=sys.stderr,
@@ -97,6 +121,9 @@ def run(
         _drop_output(out)
         print(f"taxonomy validation failed to run gside: {exc}", file=sys.stderr)
         return 1
+    except BaseException:
+        _drop_output(out)
+        raise
     if timed_out:
         _drop_output(out)
         print(
@@ -115,11 +142,10 @@ def run(
             file=sys.stderr,
         )
         return proc.returncode if proc.returncode > 0 else 1
-    if not out.is_file():
-        print(
-            f"taxonomy validation failed: gside produced no {out.name} in {out.parent}",
-            file=sys.stderr,
-        )
+    validation_err = _validate_json_object(out)
+    if validation_err is not None:
+        _drop_output(out)
+        print(f"taxonomy validation failed: {validation_err}", file=sys.stderr)
         return 1
     return 0
 

@@ -8,10 +8,10 @@ from __future__ import annotations
 import hmac
 from typing import Any
 
-_UNAUTHORIZED_HEADERS = [
+_UNAUTHORIZED_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"content-type", b"text/plain; charset=utf-8"),
     (b"www-authenticate", b"Bearer"),
-]
+)
 
 
 class BearerTokenMiddleware:
@@ -36,7 +36,11 @@ class BearerTokenMiddleware:
         # 走 latin-1 编码，CJK token 会直接 UnicodeEncodeError → 500）。
         if not hmac.compare_digest(provided, f"Bearer {self._token}".encode()):
             await send(
-                {"type": "http.response.start", "status": 401, "headers": _UNAUTHORIZED_HEADERS}
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": list(_UNAUTHORIZED_HEADERS),
+                }
             )
             await send({"type": "http.response.body", "body": b"unauthorized"})
             return

@@ -8,9 +8,12 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import inspect
 import json
+import math
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -33,14 +36,21 @@ _DISALLOWED_CLI_FLAGS = frozenset(
         "-o",
         "--output",
         "--output-file",
+        "--unoutput",
+        "--output-unselected",
+        "--save-counts",
         "-T",
+        "--reference",
         "-S",
         "--samples-file",
         "-f",
+        "--fasta-ref",
         "-R",
+        "--read-group-file",
         "-H",
         "-h",
         "--header-lines",
+        "--region-file",
         "--regions-file",
         "--targets-file",
         "--annotations",
@@ -48,6 +58,7 @@ _DISALLOWED_CLI_FLAGS = frozenset(
         "-U",
         "--uncompressed-out",
         "-M",
+        "--mask-file",
         "-c",
         "--chain",
         "-m",
@@ -57,33 +68,149 @@ _DISALLOWED_CLI_FLAGS = frozenset(
         "-t",
         "--fai-reference",
         "--write-index",
+        "-W",
         "-b",
         "--bam-list",
+        "--file-list",
         "-G",
         "--read-groups",
         "--rename-chrs",
+        "--rename-annots",
+        "-N",
+        "--qname-file",
+        "-D",
+        "--tag-file",
+        "-X",
+        "--customized-index",
+        "-C",
+        "--columns-file",
+        "-v",
+        "--vcf-list",
+        "-I",
+        "-d",
+        "--split-prefix",
+        "--junc-bed",
+        "--alt",
+        "--output-fmt-option",
+        "--input-fmt-option",
     }
 )
-_DISALLOWED_SHORT_LETTERS = frozenset("oTSfRHhaUMcmLtbG")
+_DISALLOWED_LONG_FLAGS = frozenset(
+    flag for flag in _DISALLOWED_CLI_FLAGS if flag.startswith("--")
+)
+_SAFE_LONG_EXACT = frozenset(
+    {
+        "--regions",
+        "--targets",
+        "--samples",
+        "--header-line",
+        "--output-type",
+        "--output-fmt",
+        "--read-group",
+        "--bam",
+        "--cram",
+        "--count",
+        "--mask-with",
+        "--mask-overlap",
+        "--no-header",
+    }
+)
+_DISALLOWED_SHORT_LETTERS = frozenset("oTSfRHhaUMcmLtbGNDXCWvIdj")
+_ALLOWED_BLAST_PROGRAMS = frozenset({"blastn", "blastp", "blastx", "tblastn", "tblastx"})
+_URI_SCHEME_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:file|data):)", re.IGNORECASE)
+_BCFTOOLS_AT_FILE_RE = re.compile(r"(?:^|[=!(,~\s])@")
+
+
+def _looks_like_file_path(val: str) -> bool:
+    """Return True if a CLI arg value looks like a filesystem path, URI, or existing file."""
+    if not val:
+        return False
+    if _URI_SCHEME_RE.match(val) or "://" in val:
+        return True
+    if val.startswith(("/", "~", "./", "../", "^/", "^~", "^./", "^../")) or val in {
+        ".",
+        "..",
+        "~",
+    }:
+        return True
+    if ".." in val.replace("\\", "/").split("/"):
+        return True
+    candidate = val[1:] if val.startswith("^") else val
+    if _URI_SCHEME_RE.match(candidate):
+        return True
+    if ":" in candidate:
+        _prefix, _, suffix = candidate.partition(":")
+        if suffix.startswith(("/", "~", "./", "../")) or _URI_SCHEME_RE.match(suffix):
+            return True
+    try:
+        return os.path.exists(os.path.expanduser(candidate))
+    except OSError:
+        return False
+
+
+def _check_safe_option_token(tok: str, label: str) -> tuple[bool, str]:
+    """Validate an option token (``-x`` / ``--long[=val]``); return ``(expects_next_arg, err)``."""
+    head, sep, eq_val = tok.partition("=")
+    if head in _DISALLOWED_CLI_FLAGS:
+        return False, f"Disallowed flag in {label}: {tok!r}"
+    if head.startswith("--"):
+        if (
+            len(head) >= 3
+            and head not in _SAFE_LONG_EXACT
+            and any(dis.startswith(head) for dis in _DISALLOWED_LONG_FLAGS)
+        ):
+            return False, f"Disallowed flag prefix in {label}: {tok!r}"
+    elif len(head) > 1 and any(ch in _DISALLOWED_SHORT_LETTERS for ch in head[1:]):
+        return False, f"Disallowed flag in {label}: {tok!r}"
+    if sep and _looks_like_file_path(eq_val):
+        return False, f"Disallowed path value in {label}: {tok!r}"
+    return not sep, ""
 
 
 def _parse_safe_args(raw: str, label: str = "extra_args") -> tuple[list[str] | None, str]:
-    """Split CLI extra_args/flags via shlex and reject path/output override flags."""
+    """Split CLI extra_args/flags via shlex and reject path/URI/output override flags."""
     if not raw or not str(raw).strip():
         return [], ""
     try:
         tokens = shlex.split(str(raw))
     except ValueError as exc:
         return None, f"Invalid {label}: {exc}"
-    for tok in tokens:
-        head = tok.split("=", 1)[0]
-        if head in _DISALLOWED_CLI_FLAGS:
+    prev_was_option = False
+    for idx, tok in enumerate(tokens):
+        if tok == "--":
+            return None, f"Disallowed option terminator in {label}: {tok!r}"
+        lower_tok = tok.lower()
+        if lower_tok.startswith("reference=") or ",reference=" in lower_tok:
             return None, f"Disallowed flag in {label}: {tok!r}"
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            short_body = tok[1:]
-            if any(ch in _DISALLOWED_SHORT_LETTERS for ch in short_body):
-                return None, f"Disallowed flag in {label}: {tok!r}"
+        if "://" in tok or _URI_SCHEME_RE.match(tok):
+            return None, f"Disallowed URI argument in {label}: {tok!r}"
+        if _BCFTOOLS_AT_FILE_RE.search(tok):
+            return None, f"Disallowed file reference ('@') in {label}: {tok!r}"
+        if tok.startswith("-"):
+            prev_was_option, opt_err = _check_safe_option_token(tok, label)
+            if opt_err:
+                return None, opt_err
+        else:
+            if idx == 0 or not prev_was_option:
+                return None, f"Disallowed positional argument in {label}: {tok!r}"
+            if _looks_like_file_path(tok):
+                return None, f"Disallowed path argument in {label}: {tok!r}"
+            prev_was_option = False
     return tokens, ""
+
+
+def _validate_region(raw: object) -> tuple[str | None, str]:
+    """Validate a samtools genomic region string (must not inject CLI options)."""
+    if raw is None:
+        return "", ""
+    region = str(raw).strip()
+    if not region:
+        return "", ""
+    if any(ord(ch) < 32 for ch in region):
+        return None, "Invalid region: control characters are not allowed"
+    if region.startswith("-") or any(part.startswith("-") for part in region.split()):
+        return None, f"Invalid region (option-like token rejected): {region!r}"
+    return region, ""
 
 
 def _run_cmd_full(cmd: list[str], timeout: int = 3600) -> dict[str, Any]:
@@ -109,9 +236,42 @@ def blast(args: dict[str, Any], **kwargs: Any) -> str:
     if not query:
         return json.dumps({"error": "Provide 'query'."})
 
-    program = args.get("program", "blastn")
-    evalue = args.get("expect", 10)
-    max_hits = args.get("max_hits", 10)
+    program = str(args.get("program") or "blastn")
+    if program not in _ALLOWED_BLAST_PROGRAMS:
+        return json.dumps(
+            {
+                "error": (
+                    f"Unsupported BLAST program: {program!r}. "
+                    f"Allowed: {', '.join(sorted(_ALLOWED_BLAST_PROGRAMS))}."
+                )
+            }
+        )
+    raw_evalue = args.get("expect")
+    if raw_evalue is None:
+        evalue = 10.0
+    elif isinstance(raw_evalue, bool):
+        return json.dumps({"error": "Invalid 'expect': must be a non-negative number."})
+    else:
+        try:
+            evalue = float(raw_evalue)
+        except (TypeError, ValueError):
+            return json.dumps({"error": "Invalid 'expect': must be a non-negative number."})
+        if not math.isfinite(evalue) or evalue < 0:
+            return json.dumps({"error": "Invalid 'expect': must be a non-negative number."})
+
+    raw_max_hits = args.get("max_hits")
+    if raw_max_hits is None:
+        max_hits = 10
+    elif isinstance(raw_max_hits, bool):
+        return json.dumps({"error": "Invalid 'max_hits': must be an integer >= 1."})
+    else:
+        try:
+            max_hits = int(raw_max_hits)
+        except (TypeError, ValueError):
+            return json.dumps({"error": "Invalid 'max_hits': must be an integer >= 1."})
+        if max_hits < 1:
+            return json.dumps({"error": "Invalid 'max_hits': must be an integer >= 1."})
+
     out_file = args.get("output_file")
 
     if mode == "remote":
@@ -167,11 +327,33 @@ def _ensure_blast_db(
         (".nhr", ".nin", ".nsq") if dbtype == "nucl" else (".phr", ".pin", ".psq")
     )
     db_prefix = subj_path + ".blastdb"
-    if not any(os.path.exists(db_prefix + ext) for ext in expected_db_files):
+    existing_db_paths = [
+        db_prefix + ext for ext in expected_db_files if os.path.exists(db_prefix + ext)
+    ]
+    needs_build = not existing_db_paths
+    if not needs_build:
+        try:
+            subj_mtime = os.path.getmtime(subj_path)
+            db_mtime = max(os.path.getmtime(p) for p in existing_db_paths)
+            needs_build = subj_mtime > db_mtime
+        except OSError:
+            needs_build = True
+    if needs_build:
         r = _run_cmd([makedb, "-in", subj_path, "-dbtype", dbtype, "-out", db_prefix])
         if r["returncode"] != 0:
             return None, {"error": "makeblastdb failed", "stderr": r["stderr"]}
     return db_prefix, None
+
+
+def _write_temp_blast_query(query: str) -> str:
+    """Write a raw sequence or FASTA string to a temporary FASTA file and return its path."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".fa", delete=False) as tf:
+        stripped = query.lstrip()
+        if stripped.startswith(">"):
+            tf.write(stripped if stripped.endswith("\n") else f"{stripped}\n")
+        else:
+            tf.write(f">query\n{query}\n")
+        return tf.name
 
 
 def _blast_local(
@@ -215,9 +397,7 @@ def _blast_local(
         query_path = str(q_resolved)
     tmp_path: str | None = None
     if not query_path:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".fa", delete=False) as tf:
-            tf.write(f">query\n{query}\n")
-            tmp_path = tf.name
+        tmp_path = _write_temp_blast_query(query)
         query_path = tmp_path
 
     cmd = [
@@ -273,7 +453,7 @@ def align(args: dict[str, Any], **kwargs: Any) -> str:
     ref = args.get("reference", "")
     reads = args.get("reads", [])
     out_bam = args.get("output_bam", "")
-    extra = args.get("extra_args", "")
+    extra = str(args.get("extra_args") or "")
 
     if not ref or not reads:
         return json.dumps({"error": "Need 'reference' and 'reads'."})
@@ -367,7 +547,7 @@ def _samtools_build_cmd(
             cmd += extra_tokens
         if output_path:
             cmd += ["-o", output_path]
-        cmd += [inp_path]
+        cmd += ["--", inp_path]
         if region:
             cmd.append(region)
     elif op == "depth":
@@ -440,6 +620,11 @@ def samtools_op(args: dict[str, Any], **kwargs: Any) -> str:
     extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
     if extra_tokens is None:
         return json.dumps({"error": extra_err})
+    clean_region, region_err = _validate_region(args.get("region"))
+    if clean_region is None:
+        return json.dumps({"error": region_err})
+    if clean_region != args.get("region", ""):
+        args = {**args, "region": clean_region}
 
     cmd = (
         _samtools_build_cmd(
@@ -454,7 +639,7 @@ def samtools_op(args: dict[str, Any], **kwargs: Any) -> str:
         or []
     )
     output = args.get("output")
-    r = _run_cmd(cmd)
+    r = _run_cmd_full(cmd)
     if r["returncode"] != 0:
         return json.dumps({"error": f"samtools {op} failed", "stderr": r["stderr"]})
 
@@ -538,6 +723,7 @@ def _run_mpileup_pipe(
     fd, tmp_out = tempfile.mkstemp(
         prefix=f".{out_resolved.name}.", dir=str(out_resolved.parent)
     )
+    fd_owned = True
     try:
         with tempfile.TemporaryFile() as mpileup_err:
             p1 = subprocess.Popen(
@@ -547,13 +733,13 @@ def _run_mpileup_pipe(
                 env=_PIXI_ENV,
             )
             if p1.stdout is None:  # pragma: no cover — stdout=PIPE 保证非空
-                os.close(fd)
                 raise RuntimeError("mpileup stdout pipe not established")
             try:
                 if out_resolved.is_dir():
-                    os.close(fd)
                     raise IsADirectoryError(f"Output path is a directory: {out_resolved}")
-                with os.fdopen(fd, "wb") as f:
+                out_handle = os.fdopen(fd, "wb")
+                fd_owned = False
+                with out_handle as f:
                     p2 = subprocess.run(
                         call_cmd,
                         stdin=p1.stdout,
@@ -572,7 +758,28 @@ def _run_mpileup_pipe(
                 raise
             finally:
                 p1.stdout.close()
-            rc1 = p1.wait()
+
+            if p2.returncode != 0 and hasattr(p1, "poll") and p1.poll() is None:
+                if hasattr(p1, "terminate"):
+                    p1.terminate()
+                else:
+                    p1.kill()
+            wait_sig = inspect.signature(p1.wait)
+            accepts_timeout = "timeout" in wait_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in wait_sig.parameters.values()
+            )
+            try:
+                rc1 = (
+                    p1.wait(timeout=600 if p2.returncode == 0 else 5.0)
+                    if accepts_timeout
+                    else p1.wait()
+                )
+            except subprocess.TimeoutExpired:
+                p1.kill()
+                p1.wait()
+                if p2.returncode == 0:
+                    return json.dumps({"error": "bcftools mpileup timed out (600s)"})
+                rc1 = -9
             mpileup_err.seek(0)
             err = mpileup_err.read().decode(errors="replace") + _decode_stderr(p2.stderr)
 
@@ -581,6 +788,9 @@ def _run_mpileup_pipe(
         os.replace(tmp_out, str(out_resolved))
         tmp_out = ""
     finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         if tmp_out:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_out)
@@ -649,14 +859,18 @@ def _var_filter(inp: str, args: dict[str, Any]) -> str:
     if inp_resolved is None:
         return json.dumps({"error": inp_err})
     inp_path = str(inp_resolved)
-    output = args.get("output", inp_path + ".filtered.vcf")
+    output = args.get("output") or (inp_path + ".filtered.vcf")
     out_resolved, out_err = _validate_output_file(str(output), label="output")
     if out_resolved is None:
         return json.dumps({"error": out_err})
     out_path = str(out_resolved)
-    expr = args.get("filter_expr", "")
+    expr = str(args.get("filter_expr") or "").strip()
     if not expr:
         return json.dumps({"error": "Need 'filter_expr' (e.g. 'QUAL>30 && DP>10')"})
+    if _BCFTOOLS_AT_FILE_RE.search(expr):
+        return json.dumps(
+            {"error": f"Disallowed file reference ('@') in filter_expr: {expr!r}"}
+        )
     extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
     if extra_tokens is None:
         return json.dumps({"error": extra_err})
@@ -688,7 +902,7 @@ def _var_query(inp: str, args: dict[str, Any]) -> str:
     if inp_resolved is None:
         return json.dumps({"error": inp_err})
     inp_path = str(inp_resolved)
-    qfmt = args.get("query", "%CHROM\\t%POS\\t%REF\\t%ALT\\t%QUAL\\n")
+    qfmt = args.get("query") or "%CHROM\\t%POS\\t%REF\\t%ALT\\t%QUAL\\n"
     extra_tokens, extra_err = _parse_safe_args(str(args.get("extra_args", "") or ""), "extra_args")
     if extra_tokens is None:
         return json.dumps({"error": extra_err})
@@ -720,7 +934,7 @@ def _var_annotate(inp: str, args: dict[str, Any]) -> str:
     if inp_resolved is None:
         return json.dumps({"error": inp_err})
     inp_path = str(inp_resolved)
-    output = args.get("output", inp_path + ".annotated.vcf")
+    output = args.get("output") or (inp_path + ".annotated.vcf")
     out_resolved, out_err = _validate_output_file(str(output), label="output")
     if out_resolved is None:
         return json.dumps({"error": out_err})
@@ -824,12 +1038,52 @@ def _var_consensus(inp: str, args: dict[str, Any]) -> str:
     )
 
 
+def _count_bcf_records(path: str) -> int:
+    bcftools = _which_or_error("bcftools")
+    if not bcftools:
+        return 0
+    try:
+        proc = subprocess.run(
+            [bcftools, "view", "-H", path],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=_PIXI_ENV,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    if proc.returncode != 0:
+        return 0
+    return sum(1 for ln in proc.stdout.splitlines() if ln.strip())
+
+
 def _count_vcf_records(path: str) -> int:
-    """Count non-header, non-empty lines in a VCF."""
+    """Count non-header, non-empty lines in a plain, gzipped/bgzipped VCF, or BCF."""
     if not os.path.isfile(path):
         return 0
+    try:
+        with open(path, "rb") as raw:
+            magic = raw.read(3)
+    except OSError:
+        return 0
+    if magic.startswith(b"BCF"):
+        return _count_bcf_records(path)
+    if magic[:2] == b"\x1f\x8b":
+        try:
+            with gzip.open(path, "rb") as gz_raw:
+                inner_magic = gz_raw.read(3)
+        except OSError:
+            return 0
+        if inner_magic.startswith(b"BCF"):
+            return _count_bcf_records(path)
+        count = 0
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip() and not line.startswith("#"):
+                    count += 1
+        return count
     count = 0
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.strip() and not line.startswith("#"):
                 count += 1

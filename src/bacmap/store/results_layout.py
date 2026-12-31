@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import secrets
 import shutil
@@ -55,13 +56,36 @@ def _is_within_root(path: Path, root: Path) -> bool:
         return False
 
 
+def _has_symlink_component(path: Path, base: Path) -> bool:
+    """Return True if any path segment from ``base`` (exclusive) to ``path`` is a symlink."""
+    try:
+        rel_parts = path.relative_to(base).parts
+    except ValueError:
+        return True
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _confined_regular_file(path: Path, base: Path, base_root: Path) -> bool:
+    if _has_symlink_component(path, base):
+        return False
+    return path.is_file() and _is_within_root(path, base_root)
+
+
 def _iter_confined_files(
     subdir: Path,
     run_root: Path,
     *,
+    base: Path | None = None,
     suffix: str | None = None,
     exclude_names: set[str] | None = None,
 ) -> list[Path]:
+    if base is not None and _has_symlink_component(subdir, base):
+        return []
     if subdir.is_symlink() or not subdir.is_dir() or not _is_within_root(subdir, run_root):
         return []
     found: list[Path] = []
@@ -138,6 +162,8 @@ def compact_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = N
     :func:`expand_run_artifacts` 展开或手工 ``gunzip``。
     """
     run_dir = Path(run_dir)
+    if run_dir.is_symlink():
+        raise ValueError(f"refusing to compact symlinked run directory: {run_dir}")
     run_root = run_dir.resolve()
     if samples is not None:
         names = [_validate_segment(s, "sample") for s in samples]
@@ -153,20 +179,20 @@ def compact_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = N
         base = run_dir / sample
         if base.is_symlink() or not base.is_dir() or not _is_within_root(base, run_root):
             continue
+        base_root = base.resolve()
         cold: list[Path] = []
         for rel in _COLD_DIRS:
-            cold.extend(_iter_confined_files(base / rel, run_root))
+            cold.extend(_iter_confined_files(base / rel, base_root, base=base))
         for rel in _COLD_FILES:
             p = base / rel
-            if (
-                not p.is_symlink()
-                and p.is_file()
-                and _is_within_root(p, run_root)
-            ):
+            if _confined_regular_file(p, base, base_root):
                 cold.append(p)
         cold.extend(
             _iter_confined_files(
-                base / "assembly" / "quast", run_root, exclude_names=_QUAST_KEEP
+                base / "assembly" / "quast",
+                base_root,
+                base=base,
+                exclude_names=_QUAST_KEEP,
             )
         )
         for path in cold:
@@ -177,6 +203,47 @@ def compact_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = N
     return {"files": files, "bytes_saved": saved, "samples": names}
 
 
+def _confined_html_report(
+    sample_dir: Path, sample: str, runs_root_resolved: Path
+) -> Path | None:
+    report_dir = sample_dir / "report"
+    report = report_dir / f"{sample}_report.html"
+    if (
+        sample_dir.is_symlink()
+        or report_dir.is_symlink()
+        or report.is_symlink()
+        or not report.is_file()
+        or not _is_within_root(report, runs_root_resolved)
+    ):
+        return None
+    return report
+
+
+def _is_red_qc_run_dir(
+    sample_dir: Path, sample: str, runs_root_resolved: Path
+) -> bool:
+    """True when ``sample_dir`` holds a confined CheckM2 red-QC blocked summary."""
+    report_dir = sample_dir / "report"
+    summary_file = report_dir / f"{sample}_summary.json"
+    if (
+        sample_dir.is_symlink()
+        or report_dir.is_symlink()
+        or summary_file.is_symlink()
+        or not summary_file.is_file()
+        or not _is_within_root(summary_file, runs_root_resolved)
+    ):
+        return False
+    try:
+        payload = json.loads(summary_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    from bacmap.core.analysis.genome_qc import is_red_genome_summary
+
+    return is_red_genome_summary(payload)
+
+
 def repair_flat_aliases(home: Path | str) -> dict:
     """v1.10.24 别名自愈：把指向"无最终报告 run"的样本别名重指到最新完整 run。
 
@@ -184,32 +251,43 @@ def repair_flat_aliases(home: Path | str) -> dict:
     中断——别名从此指向无报告的残缺 run，控制台"完整报告"按钮消失、
     报告 iframe 404。规则：别名指向的 run 缺 `<sample>_report.html` 时，
     按报告文件 mtime 找**最新含最终报告** 的 run 重指；没有完整 run 时保持
-    原状（至少 prelim 可见）。跳过隐藏/隔离目录（如 `.purging-*`）及符号链接。
+    原状（至少 prelim 可见）。跳过 CheckM2 红色阻断运行（合法无 HTML 报告，
+    绝不回退到旧绿灯运行）、隐藏/隔离目录（如 `.purging-*`）及任何越界符号链接。
     """
     home = Path(home)
-    runs_root = results_root(home) / RUNS_DIRNAME
-    if not runs_root.is_dir():
+    res_root = results_root(home)
+    if res_root.is_symlink() or not res_root.is_dir():
         return {"repaired": 0}
+    runs_root = res_root / RUNS_DIRNAME
+    if runs_root.is_symlink() or not runs_root.is_dir():
+        return {"repaired": 0}
+    runs_root_resolved = runs_root.resolve()
     run_dirs = [
         p
         for p in runs_root.iterdir()
-        if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+        if p.is_dir()
+        and not p.is_symlink()
+        and not p.name.startswith(".")
+        and _is_within_root(p, runs_root_resolved)
     ]
     repaired = 0
-    for link in results_root(home).iterdir():
+    for link in res_root.iterdir():
         if link.name in COHORT_DIRS or not link.is_symlink():
             continue
         sample = link.name
         target = link.resolve()
-        if (target / "report" / f"{sample}_report.html").is_file():
-            continue  # 指向的 run 已有完整报告——无需修复
+        if _is_within_root(target, runs_root_resolved):
+            if _confined_html_report(target, sample, runs_root_resolved) is not None:
+                continue  # 指向的 run 已有完整报告——无需修复
+            if _is_red_qc_run_dir(target, sample, runs_root_resolved):
+                continue  # CheckM2 红色阻断运行合法无 HTML 报告——绝不回退旧绿灯运行
         best: tuple[float, Path] | None = None
         for run in run_dirs:
             candidate = run / sample
             if candidate.is_symlink() or not candidate.is_dir():
                 continue
-            report = candidate / "report" / f"{sample}_report.html"
-            if report.is_file() and not report.is_symlink():
+            report = _confined_html_report(candidate, sample, runs_root_resolved)
+            if report is not None:
                 try:
                     mtime = report.stat().st_mtime
                 except OSError:
@@ -230,6 +308,8 @@ def expand_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = No
     （如 Flye/Unicycler 导出的 .fasta.gz），误解压会破坏产物。
     """
     run_dir = Path(run_dir)
+    if run_dir.is_symlink():
+        raise ValueError(f"refusing to expand symlinked run directory: {run_dir}")
     run_root = run_dir.resolve()
     if samples is not None:
         names = [_validate_segment(s, "sample") for s in samples]
@@ -244,14 +324,19 @@ def expand_run_artifacts(run_dir: Path | str, samples: Iterable[str] | None = No
         base = run_dir / sample
         if base.is_symlink() or not base.is_dir() or not _is_within_root(base, run_root):
             continue
+        base_root = base.resolve()
         cold: list[Path] = []
         for rel in _COLD_DIRS:
-            cold.extend(_iter_confined_files(base / rel, run_root, suffix=".gz"))
+            cold.extend(
+                _iter_confined_files(base / rel, base_root, base=base, suffix=".gz")
+            )
         ann = base / "annotation" / "annotation.json.gz"
-        if not ann.is_symlink() and ann.is_file() and _is_within_root(ann, run_root):
+        if _confined_regular_file(ann, base, base_root):
             cold.append(ann)
         cold.extend(
-            _iter_confined_files(base / "assembly" / "quast", run_root, suffix=".gz")
+            _iter_confined_files(
+                base / "assembly" / "quast", base_root, base=base, suffix=".gz"
+            )
         )
         for p in cold:
             count += _gunzip_file(p)

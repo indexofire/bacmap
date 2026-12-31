@@ -42,7 +42,7 @@ from bacmap.core.tool_selection_validate import (
     gmlst_catalog_hash,
     validate_selection,
 )
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.tools.tool_catalog import (
     fetch_gmlst_schemes,
     fetch_gspec_catalog,
@@ -53,7 +53,7 @@ _TOOL_CHOICES = ("gspec", "gmlst", "all")
 
 
 def _emit_json(data: Any) -> None:
-    safe_print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print_json(data, indent=2, default=str)
 
 
 def _console() -> Any:
@@ -107,16 +107,24 @@ def _gmlst_catalog(args: Any) -> dict[str, GmlstScheme]:
 def _sample_species(home: Path) -> dict[str, str]:
     """Read the deployed samples.tsv (if any) for sample-aware validation."""
     path = home / "workflows" / "bacmap" / "config" / "samples.tsv"
-    if not path.is_file():
+    try:
+        home_root = home.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return {}
+    if not resolved.is_relative_to(home_root) or not resolved.is_file():
         return {}
     import csv
 
-    with path.open(encoding="utf-8", newline="") as handle:
-        return {
-            str(row.get("sample") or "").strip(): str(row.get("species") or "").strip()
-            for row in csv.DictReader(handle, delimiter="\t")
-            if str(row.get("sample") or "").strip()
-        }
+    try:
+        with resolved.open(encoding="utf-8", newline="") as handle:
+            return {
+                str(row.get("sample") or "").strip(): str(row.get("species") or "").strip()
+                for row in csv.DictReader(handle, delimiter="\t")
+                if str(row.get("sample") or "").strip()
+            }
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return {}
 
 
 def _species_code(value: str) -> str:
@@ -386,9 +394,10 @@ def _print_report(report: ValidationReport) -> None:
 def run_selection_validate(args: Any) -> None:
     explicit = str(getattr(args, "path", "") or "").strip()
     if explicit:
-        path = explicit
-        if not Path(path).is_file():
-            raise SystemExit(f"tool selection not found: {path}")
+        expanded = Path(explicit).expanduser()
+        if not expanded.is_file():
+            raise SystemExit(f"tool selection not found: {explicit}")
+        path = str(expanded)
     else:
         resolved = resolve_selection_path(home=Path(args.home).expanduser())
         path = str(resolved or _target_path(args))
@@ -535,40 +544,47 @@ def _interactive_gmlst(args: Any, selection: ToolSelection, code: str) -> ToolSe
 
 
 def _selection_from_file(args: Any) -> ToolSelection:
-    source = str(getattr(args, "from_json", "") or "").strip()
-    if source:
+    json_source = str(getattr(args, "from_json", "") or "").strip()
+    yaml_source = str(getattr(args, "from_yaml", "") or "").strip()
+    if json_source and yaml_source:
+        raise SystemExit("--from-json 与 --from-yaml 不能同时使用")
+    if json_source:
         try:
-            raw = json.loads(Path(source).read_text(encoding="utf-8"))
+            raw = json.loads(Path(json_source).expanduser().read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise SelectionError(f"cannot read proposal {source}: {exc}") from exc
-        return load_selection_data(raw, source=source)
-    source = str(getattr(args, "from_yaml", "") or "").strip()
-    if source:
+            raise SelectionError(f"cannot read proposal {json_source}: {exc}") from exc
+        return load_selection_data(raw, source=json_source)
+    if yaml_source:
         import yaml
 
         try:
-            raw = yaml.safe_load(Path(source).read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            raise SelectionError(f"cannot read proposal {source}: {exc}") from exc
-        return load_selection_data(raw, source=source)
+            raw = yaml.safe_load(Path(yaml_source).expanduser().read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise SelectionError(f"cannot read proposal {yaml_source}: {exc}") from exc
+        return load_selection_data(raw, source=yaml_source)
     raise SelectionError("internal: no proposal file")
 
 
 def _apply_noninteractive(
     args: Any, selection: ToolSelection, tool: str
 ) -> ToolSelection:
-    if tool == "gmlst" and str(getattr(args, "databases", "") or "").strip():
+    databases_raw = str(getattr(args, "databases", "") or "").strip()
+    modes_raw = str(getattr(args, "modes", "") or "").strip()
+    schemes_raw = str(getattr(args, "schemes", "") or "").strip()
+    if tool == "gmlst" and databases_raw:
         raise SystemExit("--databases 只用于 --tool gspec")
-    if tool == "gspec" and str(getattr(args, "modes", "") or "").strip():
+    if tool == "gspec" and (modes_raw or schemes_raw):
         raise SystemExit("--modes/--schemes 只用于 --tool gmlst")
+    if schemes_raw and not modes_raw:
+        raise SystemExit("--schemes 需要配合 --modes 使用")
     species_value = str(getattr(args, "species", "") or "").strip()
     if not species_value:
         raise SystemExit("--json 模式需要 --species 或 --from-json/--from-yaml")
     code = _species_code(species_value)
-    if tool in ("gspec", "all") and str(getattr(args, "databases", "") or "").strip():
+    if tool in ("gspec", "all") and databases_raw:
         chosen = [
             item.strip()
-            for item in str(args.databases).split(",")
+            for item in databases_raw.split(",")
             if item.strip()
         ]
         selection = _update_entry(
@@ -576,9 +592,9 @@ def _apply_noninteractive(
             code,
             gspec=GspecSelection(mode=args.mode, databases=chosen),
         )
-    if tool in ("gmlst", "all") and str(getattr(args, "modes", "") or "").strip():
-        modes = _parse_modes(str(args.modes))
-        schemes = _parse_schemes(str(getattr(args, "schemes", "") or ""))
+    if tool in ("gmlst", "all") and modes_raw:
+        modes = _parse_modes(modes_raw)
+        schemes = _parse_schemes(schemes_raw)
         selection = _update_entry(
             selection,
             code,
@@ -648,6 +664,11 @@ def _preview_or_write(
             safe_print(selection_to_yaml(selection))
         return
 
+    if target.is_symlink():
+        raise SystemExit(f"拒绝通过符号链接写入工具选择文件：{target}")
+    if target.exists() and target.is_dir():
+        raise SystemExit(f"工具选择目标路径是目录：{target}")
+
     if not args.yes:
         if args.json:
             raise SystemExit("--json 模式写入需要 --yes 或 --dry-run")
@@ -687,6 +708,7 @@ def run_selection_select(args: Any) -> None:
     elif (
         str(getattr(args, "databases", "") or "").strip()
         or str(getattr(args, "modes", "") or "").strip()
+        or str(getattr(args, "schemes", "") or "").strip()
     ):
         selection = _apply_noninteractive(args, selection, tool)
     else:

@@ -10,9 +10,11 @@ create_app(engine) 与 build_server(engine) 同构——引擎注入，测试可
 from __future__ import annotations
 
 import logging
+import mimetypes
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -45,6 +47,8 @@ from bacmap.interfaces.web.static import STATIC_DIR
 from bacmap.store.users import UserService
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.tools._common import _validate_sample_id
+
+mimetypes.add_type("font/woff2", ".woff2")
 
 
 class _Templates(Jinja2Templates):
@@ -81,7 +85,7 @@ _TEMPLATES = _Templates(directory=str(Path(__file__).parent / "templates"))
 logger = logging.getLogger(__name__)
 
 # 报告模板版本标记：旧模板生成的 HTML 在首次访问时原地重渲染。
-_REPORT_MARKER = b'name="bacmap-report" content="13"'
+_REPORT_MARKER = b'name="bacmap-report" content="15"'
 
 # 内嵌模式（控制台 iframe）：隐藏报告自带的返回链接，避免 iframe 里再套控制台。
 _REPORT_EMBED_STYLE = (
@@ -91,7 +95,38 @@ _REPORT_EMBED_STYLE = (
     'html[data-report-embed="1"] .report-layout{padding:12px}'
     "</style>"
 )
-_REPORT_LOCK = threading.Lock()
+_REPORT_LOCKS_GUARD = threading.Lock()
+_REPORT_PATH_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+_PRELIM_RESULTS_DIR_LOCK = threading.Lock()
+
+
+@contextmanager
+def _acquire_report_lock(target: Path, *, blocking: bool) -> Iterator[bool]:
+    """Per-report-path lock with refcounted cleanup (no cross-sample blocking or growth)."""
+    key = str(target.resolve(strict=False))
+    with _REPORT_LOCKS_GUARD:
+        entry = _REPORT_PATH_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _REPORT_PATH_LOCKS[key] = (lock, 1)
+        else:
+            lock, refs = entry
+            _REPORT_PATH_LOCKS[key] = (lock, refs + 1)
+    acquired = False
+    try:
+        acquired = lock.acquire(blocking=blocking)
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+        with _REPORT_LOCKS_GUARD:
+            cur = _REPORT_PATH_LOCKS.get(key)
+            if cur is not None:
+                cur_lock, cur_refs = cur
+                if cur_refs <= 1:
+                    _REPORT_PATH_LOCKS.pop(key, None)
+                else:
+                    _REPORT_PATH_LOCKS[key] = (cur_lock, cur_refs - 1)
 
 
 def _report_is_current(path: Path) -> bool:
@@ -103,52 +138,85 @@ def _report_is_current(path: Path) -> bool:
 
 
 def _ensure_current_report(engine: DbosTaskEngine, sample_id: str, path: Path) -> None:
-    """把旧版浅色报告升级为当前暗色模板（有 summary 才重渲染）。
+    """把旧版报告升级为当前 FOLIO 模板（有 summary 才重渲染）。
 
-    只读请求触发一次幂等写入；失败时保留旧文件继续可读。
+    只读请求触发一次幂等写入；已有旧文件时非阻塞让路保持可读，目标文件尚不存在
+    时按样本路径阻塞等待，避免并发首访产生误报 404。
     """
-    if _report_is_current(path):
+    if not _safe_results_path(engine, path) or _report_is_current(path):
         return
     summary = path.parent / f"{sample_id}_summary.json"
-    if not summary.is_file():
+    if not _safe_results_path(engine, summary) or not summary.is_file():
         return
-    if not _REPORT_LOCK.acquire(blocking=False):
-        return  # 另一个请求正在重渲染；先返回现有文件
-    try:
-        if _report_is_current(path):
-            return
-        from bacmap.tools.pipeline import generate_report
+    blocking = not path.is_file()
+    with _acquire_report_lock(path, blocking=blocking) as acquired:
+        if not acquired:
+            return  # 另一个请求正在升级已有旧报告；先返回现有可读文件
+        try:
+            if _report_is_current(path):
+                return
+            from bacmap.tools.pipeline import generate_report
 
-        out = generate_report(
-            {"sample_id": sample_id, "results_dir": str(Path(engine.home) / "results")}
-        )
-        if not _report_is_current(path):
-            logger.warning("报告重渲染未生效 sample=%s out=%s", sample_id, out[:300])
-    except Exception:
-        logger.warning("报告重渲染失败 sample=%s", sample_id, exc_info=True)
-    finally:
-        _REPORT_LOCK.release()
+            out = generate_report(
+                {"sample_id": sample_id, "results_dir": str(Path(engine.home) / "results")}
+            )
+            if not _report_is_current(path):
+                logger.warning("报告重渲染未生效 sample=%s out=%s", sample_id, out[:300])
+        except Exception:
+            logger.warning("报告重渲染失败 sample=%s", sample_id, exc_info=True)
 
 
 
 def _safe_results_path(engine: DbosTaskEngine, candidate: Path) -> bool:
-    """Ensure candidate stays inside results/ with no symlink components."""
-    results_dir = (Path(engine.home) / "results").resolve()
+    """Ensure candidate stays inside results/, allowing only latest-run sample aliases.
+
+    Production results live under ``results/runs/<task_id>/<sample_id>/...`` with
+    ``results/<sample_id>`` as a relative symlink into ``results/runs/`` (v1.8.1).
+    Only that top-level sample alias may be a symlink, and only when its resolved
+    target stays strictly inside ``results/runs/`` with no further symlink hops.
+    """
     probe = Path(engine.home) / "results"
     if probe.is_symlink():
         return False
+    results_dir = probe.resolve()
     try:
         rel = candidate.relative_to(probe)
     except ValueError:
         return False
+    if not rel.parts:
+        return False
+
     cur = probe
-    for part in rel.parts:
+    used_run_alias = False
+    runs_probe = probe / "runs"
+    runs_dir = runs_probe.resolve()
+    for idx, part in enumerate(rel.parts):
         cur = cur / part
-        if cur.is_symlink():
+        if not cur.is_symlink():
+            continue
+        if idx != 0 or runs_probe.is_symlink():
             return False
+        try:
+            target = cur.resolve()
+        except (OSError, RuntimeError):
+            return False
+        if not target.is_relative_to(runs_dir) or target == runs_dir:
+            return False
+        # Ensure no intermediate directory inside results/runs/ is itself a symlink.
+        target_rel = target.relative_to(runs_dir)
+        run_cur = runs_probe
+        for seg in target_rel.parts:
+            run_cur = run_cur / seg
+            if run_cur.is_symlink():
+                return False
+        cur = target
+        used_run_alias = True
+
     try:
         resolved = candidate.resolve()
     except (OSError, RuntimeError):
+        return False
+    if used_run_alias and not resolved.is_relative_to(runs_dir):
         return False
     return resolved.is_relative_to(results_dir)
 
@@ -166,25 +234,33 @@ def _ensure_prelim_report(engine: DbosTaskEngine, sample_id: str) -> Path | None
         return None
     if prelim_html.is_file():
         return prelim_html
-    if not _REPORT_LOCK.acquire(blocking=False):
-        return prelim_html if prelim_html.is_file() else None
-    try:
-        if prelim_html.is_file():
+    with _acquire_report_lock(prelim_html, blocking=True) as acquired:
+        if not acquired:
+            return prelim_html if prelim_html.is_file() else None
+        try:
+            if prelim_html.is_file():
+                return prelim_html
+            import json as _json
+
+            import bacmap.tools._scripts.generate_report as gen_report
+            from bacmap.core.verify.deterministic_verifier import DeterministicVerifier
+
+            summary = _json.loads(prelim_summary.read_text(encoding="utf-8"))
+            verification = DeterministicVerifier().verify_all(summary)
+            results_dir = (Path(engine.home) / "results").resolve()
+            with _PRELIM_RESULTS_DIR_LOCK:
+                prev_results_dir = gen_report.RESULTS_DIR
+                gen_report.RESULTS_DIR = results_dir
+                try:
+                    gen_report.generate_html(
+                        sample_id, summary, verification, prelim_html
+                    )
+                finally:
+                    gen_report.RESULTS_DIR = prev_results_dir
             return prelim_html
-        import json as _json
-
-        from bacmap.core.verify.deterministic_verifier import DeterministicVerifier
-        from bacmap.tools._scripts.generate_report import generate_html
-
-        summary = _json.loads(prelim_summary.read_text(encoding="utf-8"))
-        verification = DeterministicVerifier().verify_all(summary)
-        generate_html(sample_id, summary, verification, prelim_html)
-        return prelim_html
-    except Exception:
-        logger.warning("prelim 报告生成失败 sample=%s", sample_id, exc_info=True)
-        return None
-    finally:
-        _REPORT_LOCK.release()
+        except Exception:
+            logger.warning("prelim 报告生成失败 sample=%s", sample_id, exc_info=True)
+            return None
 
 
 def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
@@ -234,7 +310,11 @@ def _build_auth_routes(app: FastAPI, cfg: WebAuthConfig) -> None:
             return _TEMPLATES.TemplateResponse(
                 request,
                 "login.html",
-                {"next": safe_next(next), "error": "令牌不正确"},
+                {
+                    "next": safe_next(next),
+                    "error": "令牌不正确",
+                    "mode": cfg.mode,
+                },
                 status_code=401,
             )
         clear_login_failures(key)

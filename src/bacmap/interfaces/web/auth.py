@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -172,32 +173,40 @@ class LoginThrottle:
         return recent
 
     def _evict_unblocked_locked(self, now: float, *, ip: str | None = None) -> bool:
-        victim = next(
-            (
-                k
-                for k, stamps in self._entries.items()
-                if (ip is None or self._ip_of(k) == ip)
-                and sum(1 for s in stamps if now - s < self._window_s)
-                < self._max_failures
-            ),
-            None,
-        )
+        victim: str | None = None
+        victim_rank: tuple[int, float] | None = None
+        for k, stamps in self._entries.items():
+            if ip is not None and self._ip_of(k) != ip:
+                continue
+            recent = [s for s in stamps if now - s < self._window_s]
+            if len(recent) >= self._max_failures:
+                continue
+            rank = (len(recent), max(recent) if recent else 0.0)
+            if victim_rank is None or rank < victim_rank:
+                victim = k
+                victim_rank = rank
         if victim is None:
             return False
         self._entries.pop(victim, None)
         return True
 
     def _prepare_insert_locked(self, key: str, now: float) -> bool:
+        pruned = False
         if now - self._last_prune >= 1.0 or len(self._entries) >= self._max_keys:
             self._prune_locked(now)
+            pruned = True
         if key in self._entries:
             return True
         ip = self._ip_of(key)
         if ip:
             ip_count = sum(1 for k in self._entries if self._ip_of(k) == ip)
-            if ip_count >= self._max_keys_per_ip and not self._evict_unblocked_locked(
-                now, ip=ip
-            ):
+            if ip_count >= self._max_keys_per_ip and not pruned:
+                self._prune_locked(now)
+                ip_count = sum(1 for k in self._entries if self._ip_of(k) == ip)
+            if ip_count >= self._max_keys_per_ip:
+                # Never evict an active failure counter for the same IP:
+                # evicting an unblocked (max_failures - 1) key lets a single IP
+                # reset lockout by spraying dummy usernames.
                 return False
         if len(self._entries) >= self._max_keys:
             return self._evict_unblocked_locked(now)
@@ -572,20 +581,16 @@ class WebAuthMiddleware:
         self._cfg = cfg
         self._users_factory = users_factory
 
-    def _resolve_principal(self, scope: dict[str, Any]) -> Principal | None:
-        """解析账号主体；账号服务不可用时返回 None（请求随后 401）。"""
-        if self._users_factory is None:
-            return None
+    def _extract_credential(self, scope: dict[str, Any]) -> tuple[str, str]:
         header = _headers(scope).get("authorization", "")
-        token = ""
-        method = ""
         if header.lower().startswith("bearer "):
-            token = header[7:].strip()
-            method = "api_token"
-        elif self._cfg.accounts or self._cfg.personal:
-            token = _cookies(scope).get(SESSION_COOKIE, "")
-            method = "session"
-        if not token:
+            return header[7:].strip(), "api_token"
+        if self._cfg.accounts or self._cfg.personal:
+            return _cookies(scope).get(SESSION_COOKIE, ""), "session"
+        return "", ""
+
+    def _resolve_principal_credential(self, token: str, method: str) -> Principal | None:
+        if self._users_factory is None or not token:
             return None
         users: UserService = self._users_factory()
         try:
@@ -601,6 +606,11 @@ class WebAuthMiddleware:
             )
         finally:
             users.close()
+
+    def _resolve_principal(self, scope: dict[str, Any]) -> Principal | None:
+        """解析账号主体；账号服务不可用时返回 None（请求随后 401）。"""
+        token, method = self._extract_credential(scope)
+        return self._resolve_principal_credential(token, method)
 
     def _authenticated(self, scope: dict[str, Any]) -> bool:
         header = _headers(scope).get("authorization", "")
@@ -620,6 +630,33 @@ class WebAuthMiddleware:
             if principal is not None:
                 state = scope.setdefault("state", {})
                 state["principal"] = principal
+                return True
+            return False
+        if self._cfg.mode == "cookie":
+            return self._cfg.cookie_ok(_cookies(scope).get(SESSION_COOKIE, ""))
+        return False
+
+    async def _authenticate_async(self, scope: dict[str, Any]) -> bool:
+        """ASGI-safe auth: offload SQLite account/session lookups to worker thread."""
+        header = _headers(scope).get("authorization", "")
+        if header and self._cfg.bearer_ok(header):
+            scope.setdefault("state", {})["principal"] = Principal(
+                user_id="system",
+                username=operator_label(self._cfg),
+                role=Role.ADMIN,
+                display_name="deployment token",
+                auth_method="legacy_admin",
+            )
+            return True
+        if self._cfg.accounts or self._cfg.personal:
+            token, method = self._extract_credential(scope)
+            if not token:
+                return False
+            principal = await asyncio.to_thread(
+                self._resolve_principal_credential, token, method
+            )
+            if principal is not None:
+                scope.setdefault("state", {})["principal"] = principal
                 return True
             return False
         if self._cfg.mode == "cookie":
@@ -650,10 +687,10 @@ class WebAuthMiddleware:
             if (self._cfg.accounts or self._cfg.personal) and path in (
                 "/api/v1/auth/status", "/api/v1/auth/logout"
             ):
-                self._authenticated(scope)
+                await self._authenticate_async(scope)
             await self._app(scope, receive, send)
             return
-        if self._authenticated(scope):
+        if await self._authenticate_async(scope):
             principal = scope.get("state", {}).get("principal")
             if (
                 isinstance(principal, Principal)

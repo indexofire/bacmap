@@ -30,7 +30,8 @@ from bacmap.store.datasets import _SCHEMA as _DATASETS_SCHEMA
 from bacmap.store.migrations import Migration, migrate
 from bacmap.store.schema import STRAIN_INDEX_DDL
 
-_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.]+)?$")
+_SEMVER_RE = re.compile(r"\A\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.]+)?\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 
 _logger = logging.getLogger(__name__)
 
@@ -183,7 +184,7 @@ class GenomeObject:
         elif not isinstance(self.object_type, ObjectType):
             raise GOMValidationError(f"Invalid object_type: {self.object_type!r}")
 
-        if not isinstance(self.version, int) or self.version < 1:
+        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
             raise GOMValidationError(f"version must be a positive integer, got {self.version!r}")
 
         if not _SEMVER_RE.match(self.schema_version):
@@ -332,6 +333,19 @@ GOM_MIGRATIONS: tuple[Migration, ...] = (
             " ON strain_genotype_index(analysis_date)",
         ),
     ),
+    # CheckM2 三档红/黄/绿基因组质控状态（只追加列，历史行默认 NULL=unchecked）。
+    Migration(
+        4,
+        "strain genotype index: checkm2 genome qc status",
+        (
+            "ALTER TABLE strain_genotype_index ADD COLUMN qc_status TEXT",
+            "ALTER TABLE strain_genotype_index ADD COLUMN checkm2_completeness REAL",
+            "ALTER TABLE strain_genotype_index ADD COLUMN checkm2_contamination REAL",
+            "ALTER TABLE strain_genotype_index ADD COLUMN qc_reasons TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_gi_qc_status"
+            " ON strain_genotype_index(qc_status)",
+        ),
+    ),
 )
 
 
@@ -447,6 +461,16 @@ class GenomeObjectService:
                 f"GenomeObject ({obj.object_id}, v{obj.version}) already exists. "
                 "Use create_new_version() for new versions (project.md §4.6 Immutable)."
             )
+        existing_type = self._conn.execute(
+            "SELECT object_type FROM genome_objects WHERE object_id = ? LIMIT 1",
+            (obj.object_id,),
+        ).fetchone()
+        if existing_type is not None and str(existing_type["object_type"]) != row["object_type"]:
+            raise GOMImmutableError(
+                f"GenomeObject {obj.object_id!r} already exists with object_type="
+                f"{existing_type['object_type']!r}; cannot create version with "
+                f"object_type={row['object_type']!r}."
+            )
         cur = self._conn.execute(
             """INSERT INTO genome_objects
                (object_id, object_type, version, schema_version, created_at, created_by,
@@ -517,14 +541,14 @@ class GenomeObjectService:
 
         ``where`` 只允许本模块内拼入（参数一律走 ``params`` 绑定，不拼用户输入）。
         """
-        cond = f"WHERE {where}" if where else ""
-
+        latest_cond = (
+            "g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+            " WHERE g2.object_id = g.object_id)"
+        )
+        where_clause = f"WHERE ({where}) AND {latest_cond}" if where else f"WHERE {latest_cond}"
         sql = (
             "SELECT g.* FROM genome_objects g"  # noqa: S608 — 片段为本模块常量拼装，值经 params 绑定
-            " INNER JOIN (SELECT object_id, MAX(version) AS max_v FROM genome_objects"
-            f" {cond} GROUP BY object_id)"
-            " latest ON g.object_id = latest.object_id AND g.version = latest.max_v"
-            f" {suffix}"
+            f" {where_clause} {suffix}"
         )
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -541,28 +565,30 @@ class GenomeObjectService:
         if limit is None:
             if offset and offset > 0:
                 return self._list_latest(
-                    "object_type = ?",
+                    "g.object_type = ?",
                     (object_type.value, max(0, int(offset))),
                     suffix="ORDER BY g.created_at DESC, g.object_id DESC"
                     " LIMIT -1 OFFSET ?",
                 )
             return self._list_latest(
-                "object_type = ?",
+                "g.object_type = ?",
                 (object_type.value,),
                 suffix="ORDER BY g.created_at DESC, g.object_id DESC",
             )
         return self._list_latest(
-            "object_type = ?",
+            "g.object_type = ?",
             (object_type.value, max(1, int(limit)), max(0, int(offset))),
             suffix="ORDER BY g.created_at DESC, g.object_id DESC LIMIT ? OFFSET ?",
         )
 
     def count_by_type(self, object_type: ObjectType) -> int:
-        """最新版本对象数（分页 total；每个 object_id 只计一次）。"""
+        """最新版本对象数（分页 total；每个 object_id 只计其最新版本）。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM (SELECT object_id FROM genome_objects"
-                " WHERE object_type = ? GROUP BY object_id)",
+                "SELECT COUNT(*) FROM genome_objects g"
+                " WHERE g.object_type = ?"
+                " AND g.version = (SELECT MAX(g2.version) FROM genome_objects g2"
+                " WHERE g2.object_id = g.object_id)",
                 (object_type.value,),
             ).fetchone()
         return int(row[0]) if row else 0
@@ -657,9 +683,9 @@ class GenomeObjectService:
         self, organism: str, limit: int = 100, offset: int = 0
     ) -> list[GenomeObject]:
         return self._list_latest(
-            "organism = ?",
-            (organism, limit, offset),
-            suffix="ORDER BY g.created_at DESC LIMIT ? OFFSET ?",
+            "g.organism = ?",
+            (organism, max(1, int(limit)), max(0, int(offset))),
+            suffix="ORDER BY g.created_at DESC, g.object_id DESC LIMIT ? OFFSET ?",
         )
 
     def create_new_version(
@@ -670,6 +696,7 @@ class GenomeObjectService:
         pipeline_version: str | None = None,
         database_versions: dict[str, str] | None = None,
         tool_versions: dict[str, str] | None = None,
+        organism: str | None = None,
     ) -> GenomeObject:
         with self._lock:
             self._begin()
@@ -707,7 +734,7 @@ class GenomeObjectService:
                     tool_versions=tool_versions
                     if tool_versions is not None
                     else old.tool_versions,
-                    organism=old.organism,
+                    organism=organism if organism is not None else old.organism,
                     strain_id=old.strain_id,
                     database_signature=old.database_signature,
                 )
@@ -762,8 +789,10 @@ class GenomeObjectService:
         self.read(object_id, version)  # 对象不存在 → GOMNotFoundError 透传
 
         # 格式校验前置：避免先白读一遍大文件再报格式错误。
-        if not sha256 or len(sha256) != 64:
+        if not isinstance(sha256, str) or not _SHA256_HEX_RE.match(sha256):
             raise GOMValidationError("sha256 must be a 64-character hex string")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise GOMValidationError("size_bytes must be a non-negative integer")
         import stat as _stat
 
         try:
@@ -926,24 +955,34 @@ class GenomeObjectService:
         Searches organism, strain_id, and full payload JSON.
         Returns latest version per matching object_id.
         """
+        if isinstance(limit, bool):
+            raise GOMValidationError("limit must be an integer, not bool")
+        capped_limit = int(limit)
+        if capped_limit <= 0:
+            return []
 
-        if not query.strip():
+        cleaned = query.replace("\x00", "").strip()
+        if not cleaned:
+            return []
+
+        terms = [term for term in cleaned.split() if term]
+        if not terms:
             return []
 
         fts_query = " OR ".join(
-            f'"{term.replace('"', '""')}"' for term in query.split() if term.strip()
+            f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
         )
 
-        # 注：FTS5 的 MATCH 左侧须为表名形式（别名 fts 仅用于 ON 连接）。
+        # 由 FTS5 索引先行过滤命中的 rowid，再用主键索引 (object_id, version)
+        # 相关标量子查询校验最新版本号——避免全表 GROUP BY CO-ROUTINE 与 TEMP DISTINCT。
         sql = """
-            SELECT DISTINCT g.* FROM genome_objects g
-            INNER JOIN (
-                SELECT rowid, object_id, MAX(version) AS max_v
-                FROM genome_objects
-                GROUP BY object_id
-            ) latest ON g.object_id = latest.object_id AND g.version = latest.max_v
-            INNER JOIN genome_objects_fts fts ON fts.rowid = g.rowid
+            SELECT g.* FROM genome_objects_fts fts
+            INNER JOIN genome_objects g ON g.rowid = fts.rowid
             WHERE genome_objects_fts MATCH ?
+              AND g.version = (
+                  SELECT MAX(g2.version) FROM genome_objects g2
+                  WHERE g2.object_id = g.object_id
+              )
         """
         params: list[Any] = [fts_query]
 
@@ -951,8 +990,8 @@ class GenomeObjectService:
             sql += " AND g.object_type = ?"
             params.append(object_type.value)
 
-        sql += " ORDER BY g.created_at DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY g.created_at DESC, g.object_id DESC LIMIT ?"
+        params.append(capped_limit)
 
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()

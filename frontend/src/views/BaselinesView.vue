@@ -8,7 +8,7 @@
  *   再加一份按 病原×年份×地区×来源 的聚合快照。
  * - 「构建新版本」在**当前页**打开全局提交抽屉并预填 curate + pathogen（`?new=<pathogen>` 可深链接）。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -29,6 +29,7 @@ const { openTaskDrawer } = useTaskDrawer()
 const toast = useToast()
 const listGuard = useLatestRequest()
 const detailGuard = useLatestRequest()
+let unmounted = false
 
 const list = ref<BaselineList | null>(null)
 const loading = ref(true)
@@ -58,6 +59,23 @@ const pendingApproval = computed(() =>
 const pendingRunning = computed(() =>
   pending.value.filter((task) => task.state === 'running' || task.state === 'pending'),
 )
+const pendingOther = computed(() =>
+  pending.value.filter(
+    (task) =>
+      task.state !== 'awaiting_approval' && task.state !== 'running' && task.state !== 'pending',
+  ),
+)
+const orderedPending = computed(() => [
+  ...pendingApproval.value,
+  ...pendingRunning.value,
+  ...pendingOther.value,
+])
+
+function pendingStateLabel(state: string): string {
+  if (state === 'awaiting_approval') return '待签批'
+  if (state === 'paused') return '已暂停'
+  return '构建中'
+}
 
 interface StatRow {
   species: string
@@ -68,7 +86,7 @@ interface StatRow {
 }
 
 const statRows = computed<StatRow[]>(() => {
-  const raw = detail.value?.stats.by_species_year_region_source ?? {}
+  const raw = detail.value?.stats?.by_species_year_region_source ?? {}
   return Object.entries(raw)
     .map(([key, n]) => {
       const [species, year, region, source] = key.split('|')
@@ -101,17 +119,17 @@ async function load(silent = false) {
       api.listBaselines(),
       api.taskPage(0, 100, 'curate', 'created_at', 'desc').catch(() => null),
     ])
-    if (!listGuard.isCurrent(token)) return
+    if (unmounted || !listGuard.isCurrent(token)) return
     list.value = baselines
     pending.value = (tasks?.items ?? []).filter(
       (task) => !['succeeded', 'failed', 'cancelled'].includes(task.state),
     )
     error.value = ''
   } catch (err) {
-    if (!listGuard.isCurrent(token)) return
+    if (unmounted || !listGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载特征库失败'
   } finally {
-    if (listGuard.isCurrent(token)) {
+    if (!unmounted && listGuard.isCurrent(token)) {
       loading.value = false
       refreshing.value = false
     }
@@ -129,13 +147,13 @@ async function loadDetail(version: number | null) {
   detailLoading.value = true
   try {
     const loaded = await api.getBaseline(version)
-    if (!detailGuard.isCurrent(token)) return
+    if (unmounted || !detailGuard.isCurrent(token)) return
     detail.value = loaded
   } catch (err) {
-    if (!detailGuard.isCurrent(token)) return
+    if (unmounted || !detailGuard.isCurrent(token)) return
     detailError.value = err instanceof Error ? err.message : '加载版本失败'
   } finally {
-    if (detailGuard.isCurrent(token)) detailLoading.value = false
+    if (!unmounted && detailGuard.isCurrent(token)) detailLoading.value = false
   }
 }
 
@@ -168,6 +186,7 @@ function openBuildDrawer(pathogen = '') {
     taskType: 'curate',
     scope: pathogen ? { pathogen } : {},
     onCreated: (id) => {
+      if (unmounted) return
       noticeTaskId.value = id
       notice.value = '已提交 curate 任务；签批通过后会作为新版本出现在这里。'
       toast.ok(`curate 任务已提交：${shortId(id)}`)
@@ -215,13 +234,19 @@ onMounted(() => {
   const deepLink = consumeNewQuery()
   if (deepLink !== null) openBuildDrawer(deepLink)
 })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  listGuard.invalidate()
+  detailGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="layers" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="layers" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">特征库</h1>
         <p class="pagehead__sub">
           本地流行特征库的发布版本
@@ -253,7 +278,7 @@ onMounted(() => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="notice" class="card card--pad inline-actions" style="margin-bottom: 16px" role="status">
+    <div v-if="notice" class="card card--pad info-callout inline-actions" style="margin-bottom: 16px" role="status">
       <Icon name="check-circle" :size="15" />
       <span>{{ notice }}</span>
       <RouterLink v-if="noticeTaskId" class="link-cell mono" :to="`/tasks/${noticeTaskId}`">
@@ -290,83 +315,91 @@ onMounted(() => {
           <div class="kpi__label"><Icon name="clock" :size="14" /> 待签批候选</div>
           <div class="kpi__value">{{ pendingApproval.length }}</div>
           <div class="kpi__foot">
-            <template v-if="pendingRunning.length">另有 {{ pendingRunning.length }} 个构建中</template>
+            <template v-if="pendingRunning.length && pendingOther.length">
+              另有 {{ pendingRunning.length }} 个构建中、{{ pendingOther.length }} 个已暂停
+            </template>
+            <template v-else-if="pendingRunning.length">另有 {{ pendingRunning.length }} 个构建中</template>
+            <template v-else-if="pendingOther.length">另有 {{ pendingOther.length }} 个已暂停</template>
             <template v-else>{{ canApprove ? '无待办' : '签批需 task.approve' }}</template>
           </div>
         </div>
       </div>
 
       <!-- 版本详情 -->
-      <section v-if="selectedVersion !== null" class="card card--pad" style="margin-bottom: 16px" data-testid="baseline-detail">
-        <div v-if="detailLoading" class="skeleton" style="height: 160px" />
-        <div v-else-if="detailError" class="form-error" role="alert">{{ detailError }}</div>
+      <section v-if="selectedVersion !== null" class="card" style="margin-bottom: 20px" data-testid="baseline-detail">
+        <div v-if="detailLoading" class="card__body"><div class="skeleton" style="height: 160px" /></div>
+        <div v-else-if="detailError" class="card__body"><div class="form-error" role="alert">{{ detailError }}</div></div>
         <template v-else-if="detail">
-          <div class="card__head" style="margin: 0 0 12px">
-            <h2 class="card__title" style="margin: 0">
+          <div class="card__head baseline-detail__head">
+            <h2 class="card__title">
               <Icon name="layers" :size="16" />
               v{{ detail.release.version }}
               <span v-if="latest && detail.release.version === latest.version" class="badge badge--succeeded">当前</span>
               <span v-if="detail.release.parent_version !== null" class="badge badge--superseded">替代 v{{ detail.release.parent_version }}</span>
             </h2>
-            <span class="card__hint mono" :title="`发布时间 ${detail.release.created_at}`">
-              {{ fmtTime(detail.release.created_at) }} · {{ detail.release.created_by }} ·
-              范围 {{ scopeText(detail.release.scope) }}
-              <template v-if="detail.release.source_task_id">
-                · 来源任务
-                <RouterLink class="link-cell" :to="`/tasks/${detail.release.source_task_id}`">
-                  {{ shortId(detail.release.source_task_id) }}
-                </RouterLink>
-              </template>
-            </span>
-            <button class="btn btn--ghost btn--sm" type="button" title="关闭版本详情" @click="closeDetail">
-              <Icon name="x" :size="13" />
-              关闭
-            </button>
-          </div>
-          <CurateCandidatePanel :view="detail.view" />
-          <details v-if="statRows.length" class="baseline-stats">
-            <summary class="card__hint" style="cursor: pointer">
-              聚合统计快照（病原 × 年份 × 地区 × 来源，{{ statRows.length }} 格）
-            </summary>
-            <div class="table-wrap">
-              <table class="table">
-                <thead>
-                  <tr>
-                    <th>病原</th>
-                    <th>年份</th>
-                    <th>地区</th>
-                    <th>来源</th>
-                    <th class="num">菌株数</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in statRows" :key="`${row.species}|${row.year}|${row.region}|${row.source}`">
-                    <td>{{ row.species }}</td>
-                    <td class="mono">{{ row.year }}</td>
-                    <td>{{ row.region }}</td>
-                    <td>{{ row.source }}</td>
-                    <td class="num">{{ row.n }}</td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="baseline-detail__meta">
+              <span class="card__hint mono" :title="`发布时间 ${detail.release.created_at}`">
+                {{ fmtTime(detail.release.created_at) }} · {{ detail.release.created_by }} ·
+                范围 {{ scopeText(detail.release.scope) }}
+                <template v-if="detail.release.source_task_id">
+                  · 来源任务
+                  <RouterLink class="link-cell" :to="`/tasks/${detail.release.source_task_id}`">
+                    {{ shortId(detail.release.source_task_id) }}
+                  </RouterLink>
+                </template>
+              </span>
+              <button class="btn btn--ghost btn--sm" type="button" title="关闭版本详情" @click="closeDetail">
+                <Icon name="x" :size="13" />
+                关闭
+              </button>
             </div>
-          </details>
+          </div>
+          <div class="card__body">
+            <CurateCandidatePanel :view="detail.view" />
+            <details v-if="statRows.length" class="baseline-stats">
+              <summary class="card__hint">
+                聚合统计快照（病原 × 年份 × 地区 × 来源，{{ statRows.length }} 格）
+              </summary>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>病原</th>
+                      <th>年份</th>
+                      <th>地区</th>
+                      <th>来源</th>
+                      <th class="num">菌株数</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in statRows" :key="`${row.species}|${row.year}|${row.region}|${row.source}`">
+                      <td>{{ row.species }}</td>
+                      <td class="mono">{{ row.year }}</td>
+                      <td>{{ row.region }}</td>
+                      <td>{{ row.source }}</td>
+                      <td class="num">{{ row.n }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
         </template>
       </section>
 
       <!-- 待签批 / 构建中 -->
-      <section v-if="pending.length" class="card card--pad" style="margin-bottom: 16px; border-top: 2px solid var(--st-await-dot)">
-        <div class="card__head" style="margin: 0 0 8px">
-          <h2 class="card__title" style="margin: 0"><Icon name="clock" :size="16" /> 待签批与构建中的候选</h2>
+      <section v-if="pending.length" class="card baseline-pending-card">
+        <div class="card__head">
+          <h2 class="card__title"><Icon name="clock" :size="16" /> 待签批与构建中的候选</h2>
           <span class="card__hint">签批通过后作为新版本进入下方历史</span>
         </div>
         <ul class="baseline-pending">
-          <li v-for="task in [...pendingApproval, ...pendingRunning]" :key="task.task_id" class="baseline-pending__row">
-            <span class="badge" :class="`badge--${task.state}`">{{ task.state === 'awaiting_approval' ? '待签批' : '构建中' }}</span>
-            <RouterLink class="link-cell mono" :to="`/tasks/${task.task_id}`">{{ shortId(task.task_id, 16) }}</RouterLink>
+          <li v-for="task in orderedPending" :key="task.task_id" class="baseline-pending__row">
+            <span class="badge" :class="`badge--${task.state}`">{{ pendingStateLabel(task.state) }}</span>
+            <RouterLink class="link-cell mono" :to="`/tasks/${encodeURIComponent(task.task_id)}`">{{ shortId(task.task_id, 16) }}</RouterLink>
             <span class="mono muted">{{ fmtTime(task.created_at) }}</span>
             <span class="muted baseline-pending__msg" :title="task.message || ''">{{ task.message ? task.message.slice(0, 80) : '' }}</span>
-            <RouterLink v-if="task.state === 'awaiting_approval' && canApprove" class="btn btn--ghost btn--sm" :to="`/tasks/${task.task_id}`" title="在任务详情页核对候选清单并签名">
+            <RouterLink v-if="task.state === 'awaiting_approval' && canApprove" class="btn btn--ghost btn--sm" :to="`/tasks/${encodeURIComponent(task.task_id)}`" title="在任务详情页核对候选清单并签名">
               <Icon name="check" :size="13" />
               去签批
             </RouterLink>
@@ -447,9 +480,25 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.baseline-detail__head {
+  flex-wrap: wrap;
+}
+
+.baseline-detail__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-left: auto;
+}
+
+.baseline-pending-card {
+  margin-bottom: 20px;
+  border-left: 3px solid var(--st-await-dot);
+}
+
 .baseline-pending {
   display: grid;
-  gap: 6px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -460,10 +509,18 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 11px 22px;
+  border-bottom: 1px solid var(--border-subtle);
   font-size: var(--fs-xs);
+  transition: background-color var(--t-micro) var(--ease-out);
+}
+
+.baseline-pending__row:last-child {
+  border-bottom: 0;
+}
+
+.baseline-pending__row:hover {
+  background: var(--surface-hover);
 }
 
 .baseline-pending__msg {
@@ -476,11 +533,14 @@ onMounted(() => {
 }
 
 .baseline-stats {
-  margin-top: 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .baseline-stats > summary {
-  margin-bottom: 8px;
+  margin-bottom: 10px;
+  cursor: pointer;
 }
 
 .baseline-stats .table {

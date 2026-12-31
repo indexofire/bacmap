@@ -80,7 +80,8 @@ def _report_inputs(wc):
                     f"custom target {_cid!r} escapes workdir: {_formatted!r}"
                 )
             _safe_key = "custom_" + _cid.replace(":", "_")
-            files[_safe_key] = str(_cand)
+            _rel = _cand.relative_to(_workdir_resolved)
+            files[_safe_key] = str(Path(str(WORKDIR)) / _rel)
     return files
 
 

@@ -85,10 +85,15 @@ class InputPathError(ValueError):
 
 
 def reject_protected_home_path(resolved: Path, home: Path) -> None:
-    """Reject paths pointing at or inside protected areas of a bacmap home directory."""
+    """Reject paths pointing at, containing, or inside protected areas of a bacmap home."""
+    resolved_path = Path(resolved).resolve()
     home_root = Path(home).resolve()
-    if resolved == home_root or resolved.is_relative_to(home_root):
-        rel = resolved.relative_to(home_root)
+    if resolved_path == home_root or home_root.is_relative_to(resolved_path):
+        raise InputPathError(
+            f"refusing path pointing at or containing protected bacmap home: {resolved_path}"
+        )
+    if resolved_path.is_relative_to(home_root):
+        rel = resolved_path.relative_to(home_root)
         name_low = rel.name.lower()
         if (
             not rel.parts
@@ -98,7 +103,7 @@ def reject_protected_home_path(resolved: Path, home: Path) -> None:
             or name_low.endswith(_PROTECTED_DB_SUFFIXES)
         ):
             raise InputPathError(
-                f"refusing path inside protected bacmap home area: {resolved}"
+                f"refusing path inside protected bacmap home area: {resolved_path}"
             )
 
 
@@ -188,8 +193,8 @@ def _scan_input_entry(
     root: Path,
     depth: int,
     stack: list[tuple[Path, int]],
-) -> tuple[int, int]:
-    """Validate one directory entry; return ``(file_count, total_bytes)``."""
+) -> tuple[int, int, int]:
+    """Validate one directory entry; return ``(file_count, non_file_count, total_bytes)``."""
     entry_path = Path(entry.path)
     if entry.name.lower() in _SENSITIVE_COMPONENTS:
         raise InputPathError(
@@ -218,21 +223,22 @@ def _scan_input_entry(
             raise InputPathError(
                 f"symlink points to special file in sandbox input: {entry_path} -> {target}"
             )
-        return 0, 0
+        return 0, 1, 0
     if stat.S_ISDIR(lst.st_mode):
         stack.append((entry_path, depth + 1))
-        return 0, 0
+        return 0, 1, 0
     if not stat.S_ISREG(lst.st_mode):
         raise InputPathError(
             f"special file in sandbox input directory is refused: {entry_path}"
         )
-    return 1, int(lst.st_size)
+    return 1, 0, int(lst.st_size)
 
 
 def _scan_input_directory(
     root: Path, *, max_files: int, max_total_bytes: int, max_depth: int
 ) -> None:
     count = 0
+    non_file_count = 0
     total = 0
     stack: list[tuple[Path, int]] = [(root, 0)]
     while stack:
@@ -242,23 +248,29 @@ def _scan_input_directory(
                 f"sandbox input directory depth exceeds {max_depth}: {root}"
             )
         try:
-            entries = list(os.scandir(directory))
+            with os.scandir(directory) as scanner:
+                for entry in scanner:
+                    files, non_files, size = _scan_input_entry(entry, root, depth, stack)
+                    count += files
+                    non_file_count += non_files
+                    total += size
+                    if count > max_files:
+                        raise InputPathError(
+                            f"sandbox input directory exceeds {max_files} files: {root}"
+                        )
+                    if non_file_count > max_files:
+                        raise InputPathError(
+                            f"sandbox input directory exceeds {max_files} "
+                            f"directory/symlink entries: {root}"
+                        )
+                    if total > max_total_bytes:
+                        raise InputPathError(
+                            f"sandbox input directory exceeds size limit: {root}"
+                        )
         except OSError as exc:
             raise InputPathError(
                 f"cannot scan sandbox input directory {directory}: {exc}"
             ) from exc
-        for entry in entries:
-            files, size = _scan_input_entry(entry, root, depth, stack)
-            count += files
-            total += size
-            if count > max_files:
-                raise InputPathError(
-                    f"sandbox input directory exceeds {max_files} files: {root}"
-                )
-            if total > max_total_bytes:
-                raise InputPathError(
-                    f"sandbox input directory exceeds size limit: {root}"
-                )
 
 
 def validate_input_paths(
@@ -295,22 +307,26 @@ def build_access(
     mounts: dict[str, str] = {}
     if backend in _CONTAINER_BACKENDS:
         ctx: dict = {"backend": backend, "datasets": {}}
+        # 一个 input_paths 恰好指向 home/results（或 gom.sqlite），或多个数据集
+        # 解析到同一宿主路径时，宿主路径同 key 会覆盖既有挂载把先前的 guest 路径
+        # 挤掉。经 canonical 复用到已挂载的规范 guest 路径，确保 context 中每个路径
+        # 在容器内都真实可读。
+        canonical: dict[str, str] = {}
         if results.is_dir():
             mounts[str(results)] = "/data/results"
             ctx["results_dir"] = "/data/results"
+            canonical[str(results)] = "/data/results"
         if gom.is_file():
             mounts[str(gom)] = "/data/gom.sqlite"
             ctx["gom_db"] = "/data/gom.sqlite"
-        # 一个 input_paths 恰好指向 home/results（或 gom.sqlite）时，宿主路径同 key
-        # 会覆盖上面的规范挂载、把 /data/results 挤掉（v1.4.40 前的实测坑）。
-        # 该数据经规范 guest 路径已可读，登记到 context 指向真实路径即可。
-        canonical = {str(results): "/data/results", str(gom): "/data/gom.sqlite"}
+            canonical[str(gom)] = "/data/gom.sqlite"
         for ds in datasets:
             ds_path = str(Path(ds.resolved_path).expanduser().resolve())
             guest = canonical.get(ds_path)
             if guest is None:
                 mounts[ds_path] = ds.mount_guest
                 guest = ds.mount_guest
+                canonical[ds_path] = guest
             ctx["datasets"][ds.dataset_id] = guest
     elif backend == "direct":
         ctx = {"backend": backend, "datasets": {}}

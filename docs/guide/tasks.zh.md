@@ -82,6 +82,23 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 名称）；工作流的 GTDB-Tk 翻译补充完整 `ncbi_classification` 与 `ncbi_species`，bacmap
 优先采用 `ncbi_species`。
 
+#### gside 多档位仲裁、指定库与跨种冲突门控 {#gside-multi-tier-arbitration}
+
+在 bacmap 中调用 `gside` 运行多个鉴定档位有两种模式，均支持按档位显式指定数据库（`species_db`）：
+
+1. **多档并发仲裁（`species_mode` 使用 `+` 组合或 `all`）**：除单档位（`marker`/`ani`/`mash`/`sourmash`/`gtdbtk`）外，支持自由组合多个档位并发仲裁（如 `marker+ani`、`marker+ani+sourmash`；`all` 不可再与 `+` 拼接）。`gside` 在内部按**“层级优先 > 置信度优先”**确定唯一胜出结论（不是简单多数投票）：
+   - **层级权重**：`gtdbtk (3)`（系统发育）> `ani / mash / sourmash (2)`（全基因组 ANI / k-mer）> `marker (1)`（靶基因规则）；
+   - **同层裁决**：同一层级内按 `high (2) > medium (1) > low (0)` 比较；分数相同时先完成者优先（`ani → mash → sourmash`）；
+   - **缺库/失败跳过**：返回 `error` 或 `Unknown` 的档位不参与竞争；
+   - **一致性与多档位证据呈现**：胜出档位（`basis`）、一致档位（`supporting`）、一致比例（`agreement`，如 `"2/3"`）、范围（`scope`）、指定库（`species_dbs`）以及逐档位对照结果（`tier_results`）会提升写入 `species_id.json` / `summary.json`，并在 Web 样本详情页与离线 HTML 完整报告（`#species-evidence`）中展示对照表与升档轨迹；完整原始输出保留在 `gside_raw`；
+   - **三档分歧处置策略（`conflict_level`）**：
+     - **`none`（一致或属级细化）**：单档或全部有效档位一致（如 `marker` 判 `Salmonella` 属、`ani` 细化为 `Salmonella_enterica` 属正常细化），正常放行；
+     - **`complex`（近缘复合群歧义）**：当分歧全部落在 `gside` 内置的 9 个近缘复合群内（如 *E. coli* / *Shigella*、*Bacillus cereus* 群、*C. botulinum* 复合群、*E. faecium*/*E. lactis*、*B. pseudomallei*/*B. mallei*、*V. cholerae*/*V. paracholerae*、*A. hydrophila*/*A. oralensis*、*L. pneumophila* 群、*H. influenzae* 群）时，`scope` 升级为 `"complex"`；**允许继续进入下游分型**（如 `gspec` 的 `ipaH`/`eco_dec`/`shi_sero` 进一步确证），并在 Web 与完整报告中给出黄色「近缘复合群歧义」提示与候选解释（`alternatives` / `ambiguity_reason`）；
+     - **`hard_conflict`（跨种/跨属硬冲突）**：当不同有效档位给出不属于同一复合群的不同物种（高度提示混菌、外源污染或低质量装配）时，bacmap 发射 `species.conflict`（D2）实时预警事件（Web LIVE WIRE 红色提示），Web 与完整报告亮起红色「多法物种冲突」横幅，`DeterministicVerifier` 将 `species` 项判为失败并置 `needs_human_review=true`，且**自动阻断进入 SKA2 SNV 溯源比对与本地特征库（baseline `curate`）发布**；
+   - **NCBI 译名优先**：当模式包含 `gtdbtk`/`all` 且提供了 `--gtdbtk-ncbi-metadata` 时，`gside_species.py` 优先采用 `methods.gtdbtk.result.ncbi_species` 作为上报物种，否则回退 `verdict.species`。
+2. **自动升档（`species_escalation: true`）**：从 `species_mode` 出发（单档或 `+` 组合均可），沿 `marker → ani → mash → sourmash → gtdbtk → all` 依次执行，上限为 `species_mode_max`；**只要当前档位成功给出可识别物种即立刻停止（first-hit stop）**，不再运行更重的后续档位。只有当前档位返回 `Unknown` / 占位值 / 缺库报错时才会自动升到下一档，所有尝试过程按顺序记入 `attempts` 并展示在详情页与报告中。
+3. **显式指定 gside 数据库（`species_db`）**：支持在流程编排（`species` 节点）、Web 提交抽屉（「鉴定与验证」）、CLI（可重复 `--species-db` 或逗号分隔）或 `config.yaml`（字符串或 YAML 列表）中显式指定 `[LAYER:]NAME_OR_PATH` 选择器（如 `marker:cpin`、`ani:default`、`sourmash:/data/gtdb-k31.rocksdb`）。适配器仅向对应激活档位转发匹配层的 `-d` 参数，留空则沿用各档默认库。
+
 `taxonomy_validation: true` 会加入 `taxonomy_validate` 规则，在独立 `taxonomy` 环境中运行
 `gside validate`（先 CheckM2 完整度/污染，再 GTDB-Tk 分类），写出
 `{sample}/taxonomy/validation.json`；最终报告摘要把结果写入 `steps.taxonomy_validation`
@@ -94,6 +111,7 @@ bacmap task cancel <task_id>        # only non-terminal tasks
 
 ```bash
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode marker+ani --species-db marker:cpin --species-db ani:default
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode all
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-escalation --species-mode-max gtdbtk
 bacmap task submit --type analyze --samples SAM-TYP-001 --taxonomy-validation
@@ -111,10 +129,29 @@ bacmap task submit --type analyze --samples SAM-TYP-001 --taxonomy-validation
 `taxonomy_validate` 使用 `taxonomy_threads`（同样受 `threads` 裁剪），两者都向 gside 传
 `--threads`。CheckM2 与 GTDB-Tk 顺序执行，故 `taxonomy_validate` 的内存声明取两者较大值
 （主机预算裁剪后的 `max(checkm2_mb, gtdbtk_mb)`）。`gside_species.py` 每个 gside scan 档位超时
-3600 s；验证包装器外层规则允许 7200 s（gside 0.2.6 内部 CheckM2 600 s、GTDB-Tk 3600 s）。
+3600 s；验证包装器外层规则允许 7200 s（gside 0.2.7 内部 CheckM2 600 s、GTDB-Tk 3600 s）。
 任务引擎在任务启动时按实时 CPU 负载与可用内存重新计算主机感知资源方案（`resource_profile`）；
 任务运行中不支持动态修改 Snakemake 作业的线程/内存（Snakemake 资源声明是调度估计而非 cgroup
 硬限制，`gside validate` 也没有运行中调参通道）——需要重新提交任务，或在启动前调整部署配置。
+
+### 基因组 CheckM2 质控门（红/黄/绿三档） {#checkm2-genome-qc-gate}
+
+提交已组装 FASTA（`--fasta-dir` 或已登记组装体）或由二代/三代/混合测序数据组装生成
+`{sample}/assembly/{sample}.fasta` 后，**只要本机已安装 `checkm2` 并配置 `CHECKM2DB`（或
+`CHECKM2_DB`）**，`analyze` 引擎会自动在下游分型前先执行一次 CheckM2 基因组完整度与外源污染检测
+（Stage 0 预门控）；本机未安装 `checkm2` 时自动降级为 `unchecked`（未检测），不阻断主流程。
+
+阈值可在 `workflows/bacmap/config/config.yaml`（或 `config.local.yaml`）的 `genome_qc` 段配置，
+默认遵循细菌基因组 MIMAG 三档标准：
+
+| 档位 | 状态标识 | 默认阈值 | 行为与下游权限 |
+|---|---|---|---|
+| 绿色（通过） | `green` | 完整度 ≥ 95.0% 且污染度 ≤ 10.0% | 正常进入全部下游分析与监控 |
+| 黄色（存在风险） | `yellow` | 完整度 90.0–95.0% 或污染度 10.0–20.0% | 写入 `genome_qc.alert` 警告事件并在 Web/报告展示黄色风险标记，允许继续分析（SKA2 增量 SNV 溯源门仍保持更严格的污染度 ≤ 10.0%） |
+| 红色（质控未通过） | `red` | 完整度 < 90.0% 或污染度 > 20.0% | 写入红色告警，**禁止纳入后续所有下游分析**：同次运行仅输出轻量组装统计与质控阻断报告（不运行物种鉴定、MLST、耐药/毒力/质粒、cgMLST、SNP、重组、注释与 SKA2）；后续 `reanalyze`、`curate` 基线、SNV 溯源监控、跨实验室 `trace export`、Research 队列/通用分析与热点监控全部自动拦截或排除 |
+| 未检测 | `unchecked` | 本机未安装 `checkm2`/`CHECKM2DB` | 优雅跳过，不影响既有分析流程 |
+
+Web 控制台「样本」列表支持按 `qc_status` 筛选与排序（API：`GET /api/v1/samples?qc_status=red|yellow|green|unchecked&sort=qc_status`），样本详情页与离线 HTML 报告展示三色状态徽章、完整度/污染度数值及阻断/风险提示横幅，首页 LIVE WIRE 实时展示 `genome_qc.alert` 告警条目。
 
 ### 筛查数据库
 
@@ -136,14 +173,16 @@ bacmap task submit --type analyze --samples SAM-TYP-001 \
   --panel-databases vfdb,victors,resfinder
 ```
 
-物种特异的分子血清型、毒素与分型库由注册表按物种自动路由（例如沙门菌
+物种特异的分子血清型、毒素与分型库由注册表按物种自动路由（例如沙门菌/邦戈尔沙门菌
 `sen_sero`、致泻性大肠 `eco_dec/ecoh`、志贺菌 `shi_sero`、副溶血弧菌
 `vpa_ok/vpa_vf/vpa_pai`、霍乱弧菌 `vch_oagc/vch_vf`、空肠弯曲菌
-`cje_penner/cam_vf`、鲍曼 `ab_k/ab_o`、肺炎克雷伯 `kpsc_k/kpsc_o`、单增李斯特
+`cje_penner/cam_vf`、结肠弯曲菌 `cam_vf`、鲍曼 `aba_ok`、肺炎克雷伯 `kpn_ok`、
+产酸克雷伯 `kox_ok`、单增李斯特
 `lmo_sero`、肺炎链球菌 `spn_sero`、脑膜炎奈瑟菌 `nme_sero`、铜绿假单胞菌
 `pau_sero`、无乳链球菌 `sag_sero`、嗜肺军团菌 `lpn_sero/lpn_vf`、A 群链球菌
-`spy_emm`、金黄色葡萄球菌 `sau_ent/sau_spa`、艰难梭菌 `cdi_vf`）。这些库不下载
-就不会硬跑：预检会列出缺失库和 `gspec db fetch -d <库>` 安装命令，绝不隐式下载。
+`spy_emm`、金黄色葡萄球菌 `sau_ent/sau_spa`、艰难梭菌 `cdi_vf`）。内置库可运行
+`gspec db setup --all` 一键离线初始化；其余库不下载就不会硬跑，预检会列出缺失库和
+`gspec db fetch -d <库>` 安装命令，绝不隐式下载。
 
 > 管理员可在控制台「系统 → 数据库管理」直接点击未安装库的「安装」按钮（后台执行
 > `gspec db fetch`），已安装库可点击「更新」按钮原地刷新（gmlst 方案执行
@@ -155,6 +194,30 @@ bacmap task submit --type analyze --samples SAM-TYP-001 \
 > 注：`spy_emm` 是化脓性链球菌（A 群链球菌，SPY）的 emm 分型库；无乳链球菌
 > （B 群，SAG）使用荚膜血清分型 `sag_sero`。若要做 B 群 emm 检测，需要上游提供
 > SAG 专用参考库，bacmap 不会把 SPY 库挪用到 SAG。
+
+### 步骤省略与工具参数覆盖（AI 计划 / CLI / API） {#flexible-step-omission-and-tool-params}
+
+单次 `analyze` 任务无需改动全局流程模板或 `config.yaml`，即可按用户输入前提做**逐任务步骤省略**与**白名单工具参数覆盖**（AI 对话/MCP 通过 `bacmap_create_plan` 生成计划卡片，仍由人工核对确认；CLI/API 也可直接传入）：
+
+- **`skip_steps`**：从当前流程模板中临时省略可选模块，例如：
+  - `["qc"]`：输入短读已为 clean data 时跳过 `fastp`（及 Kraken2 预筛），原始 `R1`/`R2` 直接进入 `shovill`、`unicycler` 与 `snp_calling`；
+  - `["annotation"]`、`["snp"]`（级联省略 `recombination`）、`["checkm2_qc"]`（级联省略 `snv_ska`）、`["cgmlst"]` 等。
+  - 核心必选模块（`input_samples`、`assembly`、`species`、`report`）不可跳过。
+- **`tool_params`**：严格白名单的外部工具标量覆盖（覆盖模板与 `config.yaml` 默认值，绝不拼接任意 shell 参数）：
+  - `fastp`：`qualified_quality_phred`、`length_required`、`detect_adapter_for_pe`、`kraken2_prefilter`；
+  - `shovill`：`minlen`、`depth`、`ram`；
+  - `flye`：`ont_mode`（`hq` / `corr` / `raw`）、`min_overlap`（默认 `null`/省略，由 Flye 自动选择 `[auto]`；传 `0` 可显式覆盖本地固定值回自动，正整数须在 `1000–10000`）、`genome_size`（如 `"5m"`，省略/空串自动估计）、`iterations`（0–10）、`meta`；
+  - `unicycler`：`mode`（`normal` / `bold` / `conservative`）。
+- **`input_assumptions`**：记录用户输入前提与调参依据（如 `"输入短读已为 clean data，跳过 fastp"`、`"Nanopore 已过滤 1kb 以下小片段，Flye 使用默认 min-overlap"`），在计划卡片、计划详情页与运行元数据（`.bacmap_pipeline.json` / `.bacmap_request.json`）完整留痕。
+
+```bash
+# 输入短读已是 clean data 且 Nanopore 已预过滤：跳过 fastp，Flye 使用默认 auto min-overlap
+bacmap task submit --type analyze --fastq-dir /data/hybrid_clean --species ECO \
+  --skip-steps qc,annotation \
+  --tool-params '{"flye":{"ont_mode":"hq","min_overlap":0},"unicycler":{"mode":"normal"}}' \
+  --assumption "输入短读已为 clean data，跳过 fastp" \
+  --assumption "Nanopore 已过滤 <1kb，Flye min-overlap 使用默认 auto"
+```
 
 ### 示例
 

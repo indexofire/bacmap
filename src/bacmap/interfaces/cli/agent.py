@@ -7,17 +7,16 @@ commands only generate the thin L2 files a user-selected harness needs.
 from __future__ import annotations
 
 import argparse
-import json
 from typing import Any
 
 from bacmap.agent import harnesses, roledef
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
 def _emit(data: Any) -> None:
-    safe_print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print_json(data, indent=2, default=str)
 
 
 def run_list(args: argparse.Namespace) -> None:

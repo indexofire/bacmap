@@ -33,7 +33,13 @@ VALIDATION_SCHEMA = "bacmap.external_validation/1"
 _Z = NormalDist()
 
 
+def _reject_bool(name: str, value: Any) -> None:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must not be a boolean, got {value!r}")
+
+
 def _check_proportion(name: str, value: float) -> float:
+    _reject_bool(name, value)
     if not math.isfinite(value) or not 0.0 < value < 1.0:
         raise ValueError(f"{name} must be in (0, 1), got {value}")
     return value
@@ -42,6 +48,7 @@ def _check_proportion(name: str, value: float) -> float:
 def proportions_from_odds(baseline: float, odds_ratio: float) -> float:
     """基线比例 + OR → 暴露组比例：p1 = OR·p0 / (1 + p0·(OR−1))。"""
     _check_proportion("baseline", baseline)
+    _reject_bool("odds_ratio", odds_ratio)
     if not math.isfinite(odds_ratio) or odds_ratio <= 0:
         raise ValueError(f"odds_ratio must be finite and positive, got {odds_ratio}")
     return odds_ratio * baseline / (1 + baseline * (odds_ratio - 1))
@@ -70,9 +77,12 @@ def sample_size_two_proportions(
     """
     _check_proportion("p1", p1)
     _check_proportion("p2", p2)
-    if not 0 < alpha < 0.5:
+    _reject_bool("alpha", alpha)
+    _reject_bool("power", power)
+    _reject_bool("ratio", ratio)
+    if not math.isfinite(alpha) or not 0 < alpha < 0.5:
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
-    if not 0.5 <= power < 1:
+    if not math.isfinite(power) or not 0.5 <= power < 1:
         raise ValueError(f"power must be in [0.5, 1), got {power}")
     if not math.isfinite(ratio) or ratio <= 0:
         raise ValueError(f"ratio must be finite and positive, got {ratio}")
@@ -85,9 +95,19 @@ def sample_size_two_proportions(
     p_bar = (p1 + ratio * p2) / (1 + ratio)
     se0 = math.sqrt((1 + 1 / ratio) * p_bar * (1 - p_bar))
     se1 = math.sqrt(p1 * (1 - p1) + p2 * (1 - p2) / ratio)
-    n1_raw = ((z_alpha * se0 + z_beta * se1) / delta) ** 2
+    try:
+        n1_raw = ((z_alpha * se0 + z_beta * se1) / delta) ** 2
+        n2_raw = ratio * n1_raw
+    except OverflowError as exc:
+        raise ValueError(
+            "required sample size overflows finite bounds for the given parameters"
+        ) from exc
+    if not math.isfinite(n1_raw) or not math.isfinite(n2_raw):
+        raise ValueError(
+            "required sample size overflows finite bounds for the given parameters"
+        )
     n1 = math.ceil(n1_raw)
-    n2 = math.ceil(ratio * n1_raw)
+    n2 = math.ceil(n2_raw)
     return {
         "schema": POWER_SCHEMA,
         "method": "two-proportion normal approximation (unpooled, no continuity correction)",
@@ -118,9 +138,12 @@ def achieved_power_two_proportions(
     """给定每组样本量与预期比例 → 达到的把握度（双侧检验）。"""
     _check_proportion("p1", p1)
     _check_proportion("p2", p2)
-    if n1 < 1 or n2 < 1:
-        raise ValueError("n1 and n2 must be >= 1")
-    if not 0 < alpha < 0.5:
+    _reject_bool("n1", n1)
+    _reject_bool("n2", n2)
+    _reject_bool("alpha", alpha)
+    if not isinstance(n1, int) or not isinstance(n2, int) or n1 < 1 or n2 < 1:
+        raise ValueError("n1 and n2 must be integers >= 1")
+    if not math.isfinite(alpha) or not 0 < alpha < 0.5:
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
     delta = abs(p1 - p2)
     if delta == 0:
@@ -130,8 +153,13 @@ def achieved_power_two_proportions(
     p_bar = (n1 * p1 + n2 * p2) / (n1 + n2)
     se0 = math.sqrt(p_bar * (1 - p_bar) * (1 / n1 + 1 / n2))
     se1 = math.sqrt(p1 * (1 - p1) / n1 + p2 * (1 - p2) / n2)
-    upper = _Z.cdf((delta - z_alpha * se0) / se1)
-    lower = _Z.cdf((-delta - z_alpha * se0) / se1)
+    if se1 <= 0.0:
+        threshold = z_alpha * se0
+        upper = 1.0 if delta > threshold else (0.5 if delta == threshold else 0.0)
+        lower = 0.0
+    else:
+        upper = _Z.cdf((delta - z_alpha * se0) / se1)
+        lower = _Z.cdf((-delta - z_alpha * se0) / se1)
     return {
         "schema": POWER_SCHEMA,
         "method": "two-proportion normal approximation (achieved power)",
@@ -296,7 +324,8 @@ def external_validation(
     结论只回答"两队列估计是否可合并/一致"，不把验证队列的显著性当作
     复现成功——验证队列自身可能把握度不足（配 ``power`` 字段辅助解读）。
     """
-    if not 0 < alpha < 0.5:
+    _reject_bool("alpha", alpha)
+    if not math.isfinite(alpha) or not 0 < alpha < 0.5:
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
     z_alpha = _Z.inv_cdf(1 - alpha / 2)
     strata: list[dict[str, Any]] = []

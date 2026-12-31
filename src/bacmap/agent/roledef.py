@@ -198,7 +198,10 @@ def _split_skill_frontmatter(text: str) -> tuple[dict[str, object], str]:
         if lines[index].strip() != "---":
             continue
         raw = "".join(lines[1:index])
-        meta = yaml.safe_load(raw) if raw.strip() else {}
+        try:
+            meta = yaml.safe_load(raw) if raw.strip() else {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f"invalid SKILL.md YAML frontmatter: {exc}") from exc
         if meta is None:
             meta = {}
         if not isinstance(meta, dict):
@@ -256,7 +259,10 @@ def load_role_def(role: str) -> RoleDef:
     path = _ROLES_DIR / f"{role}.role.yaml"
     if not path.is_file():
         raise FileNotFoundError(f"role manifest not found: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid role manifest YAML ({path}): {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"invalid role manifest (not a mapping): {path}")
     rd = RoleDef.model_validate(raw)

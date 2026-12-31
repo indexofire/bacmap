@@ -42,14 +42,26 @@ export const STEP_ORDER: Array<[string, string]> = [
   ['mlst', 'MLST 分型'],
   ['serotype', '血清型/基因型'],
   ['amr', '耐药检测'],
-  ['vfdb', '毒力基因筛查'],
-  ['card', '耐药基因筛查'],
+  ['vfdb', '毒力基因筛查（VFDB）'],
+  ['victors', '毒力基因筛查（Victors）'],
+  ['card', '耐药基因筛查（CARD）'],
+  ['argannot', '耐药基因筛查（ARG-ANNOT）'],
+  ['bacmet2', '耐药基因筛查（BacMet2）'],
+  ['ncbi', '耐药基因筛查（NCBI）'],
+  ['megares', '耐药基因筛查（MEGARes）'],
+  ['resfinder', '耐药基因筛查（ResFinder）'],
   ['plasmid', '质粒筛查'],
   ['prelim_summary', '初步汇总'],
   ['final_summary', '最终汇总'],
   ['report', '完整报告'],
   ['cgmlst', 'cgMLST 队列'],
 ]
+
+function safeSeq(value: unknown, fallback = 0): number {
+  if (value === null || value === undefined || value === '') return fallback
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
 
 function stepIndex(step: string): number {
   const idx = STEP_ORDER.findIndex(([key]) => key === step)
@@ -95,63 +107,104 @@ function ingest(events: TaskEvent[]): void {
  * 进入视野，backfill 会重新拉取，语义无损。
  */
 const MAX_TRACKED_TASKS = 50
+const MAX_TRACKED_STATES = 200
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
 function evictIfNeeded(): void {
   const keys = Object.keys(progress)
-  if (keys.length <= MAX_TRACKED_TASKS) return
-  const terminalFirst = [...keys].sort((a, b) => {
-    const ta = TERMINAL.has(states[a] ?? '') ? 0 : 1
-    const tb = TERMINAL.has(states[b] ?? '') ? 0 : 1
-    return ta - tb
-  })
-  for (const key of terminalFirst.slice(0, keys.length - MAX_TRACKED_TASKS)) {
-    delete progress[key]
-    delete states[key]
-    delete taskCursors[key]
-    for (const [subject, taskId] of Object.entries(subjectIndex)) {
-      if (taskId === key) delete subjectIndex[subject]
+  if (keys.length > MAX_TRACKED_TASKS) {
+    const terminalFirst = [...keys].sort((a, b) => {
+      const ta = TERMINAL.has(states[a] ?? '') ? 0 : 1
+      const tb = TERMINAL.has(states[b] ?? '') ? 0 : 1
+      return ta - tb
+    })
+    for (const key of terminalFirst.slice(0, keys.length - MAX_TRACKED_TASKS)) {
+      delete progress[key]
+      delete states[key]
+      delete taskCursors[key]
+      for (const [subject, taskId] of Object.entries(subjectIndex)) {
+        if (taskId === key) delete subjectIndex[subject]
+      }
+    }
+  }
+
+  const stateKeys = Object.keys(states)
+  if (stateKeys.length > MAX_TRACKED_STATES) {
+    const candidates = stateKeys
+      .filter((key) => !(key in progress))
+      .sort((a, b) => {
+        const ta = TERMINAL.has(states[a] ?? '') ? 0 : 1
+        const tb = TERMINAL.has(states[b] ?? '') ? 0 : 1
+        return ta - tb
+      })
+    for (const key of candidates.slice(0, stateKeys.length - MAX_TRACKED_STATES)) {
+      delete states[key]
+      delete taskCursors[key]
+    }
+  }
+
+  const cursorKeys = Object.keys(taskCursors)
+  if (cursorKeys.length > MAX_TRACKED_STATES) {
+    const candidates = cursorKeys.filter((key) => !(key in progress) && !(key in states))
+    for (const key of candidates.slice(0, cursorKeys.length - MAX_TRACKED_STATES)) {
+      delete taskCursors[key]
     }
   }
 }
 
 const EVENT_PAGE_LIMIT = 200
+const backfillInFlight = new Map<string, Promise<void>>()
 
 /**
  * 拉取某任务的历史步级事件补齐 store（进入页面/会话时调用）。
  *
  * `/api/v1/events?after=` 是升序分页，after=0 返回最老一页；这里必须沿着
  * last_seq 连续翻页直到取完，不能固定 limit=200 只看最老一页（长任务会截断）。
- * 后续调用从上次游标增量读取。
+ * 后续调用从上次游标增量读取，并对同一 taskId 的并发回填做单飞去重。
  */
 async function backfill(taskId: string): Promise<void> {
   if (!taskId) return
-  let cursor = taskCursors[taskId] ?? 0
-  try {
-    for (let page = 0; page < 200; page += 1) {
-      const body = await api.listEvents({
-        task_id: taskId,
-        after: cursor,
-        limit: EVENT_PAGE_LIMIT,
-      })
-      if (body.events.length) {
-        ingest(body.events)
-        const lastSeq = Number(body.events[body.events.length - 1]?.seq ?? cursor)
-        cursor = Math.max(cursor, Number(body.last_seq ?? 0), lastSeq)
-        taskCursors[taskId] = cursor
-        if (body.events.length < EVENT_PAGE_LIMIT) break
-      } else {
-        if (Number(body.last_seq ?? 0) > cursor) {
-          cursor = Number(body.last_seq)
-          taskCursors[taskId] = cursor
+  const existing = backfillInFlight.get(taskId)
+  if (existing) return existing
+  let promise: Promise<void> | null = null
+  promise = (async () => {
+    let cursor = safeSeq(taskCursors[taskId], 0)
+    try {
+      for (let page = 0; page < 200; page += 1) {
+        const body = await api.listEvents({
+          task_id: taskId,
+          after: cursor,
+          limit: EVENT_PAGE_LIMIT,
+        })
+        if (body.events.length) {
+          ingest(body.events)
+          const lastSeq = safeSeq(body.events[body.events.length - 1]?.seq, 0)
+          const bodyLast = safeSeq(body.last_seq, 0)
+          const nextCursor = Math.max(cursor, bodyLast, lastSeq)
+          taskCursors[taskId] = nextCursor
+          const advanced = nextCursor > cursor
+          cursor = nextCursor
+          if (body.events.length < EVENT_PAGE_LIMIT || !advanced) break
+        } else {
+          const bodyLast = safeSeq(body.last_seq, 0)
+          if (bodyLast > cursor) {
+            cursor = bodyLast
+            taskCursors[taskId] = cursor
+          }
+          break
         }
-        break
+      }
+    } catch {
+      // 事件接口不可用时静默——详情页自身的轮询会覆盖；保留已推进的游标。
+      taskCursors[taskId] = cursor
+    } finally {
+      if (backfillInFlight.get(taskId) === promise) {
+        backfillInFlight.delete(taskId)
       }
     }
-  } catch {
-    // 事件接口不可用时静默——详情页自身的轮询会覆盖；保留已推进的游标。
-    taskCursors[taskId] = cursor
-  }
+  })()
+  backfillInFlight.set(taskId, promise)
+  return promise
 }
 
 /**
@@ -190,7 +243,11 @@ function stepsFor(taskId: string): StepEntry[] {
 let eventSource: EventSource | null = null
 let streamEpoch = 0
 let errorCount = 0
-let authCheckInFlight = false
+let authCheckEpoch = -1
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let reconnectAttempts = 0
+let lastStreamSeq: number | null = null
+const MAX_RECONNECT_ATTEMPTS = 6
 
 export interface ChatMessageSseEvent {
   seq?: number
@@ -225,10 +282,48 @@ export function onChatMessageEvent(cb: ChatMessageListener): () => void {
   }
 }
 
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== undefined) {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(reconnectTimer)
+    } else {
+      globalThis.clearTimeout(reconnectTimer)
+    }
+    reconnectTimer = undefined
+  }
+}
+
+function recordStreamSeq(value: unknown): void {
+  const seq = safeSeq(value, -1)
+  if (seq >= 0 && (lastStreamSeq === null || seq > lastStreamSeq)) {
+    lastStreamSeq = seq
+  }
+}
+
+function scheduleReconnect(expectedEpoch: number): void {
+  if (expectedEpoch !== streamEpoch || reconnectTimer !== undefined) return
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return
+  const delay = Math.min(30_000, 2_000 * 2 ** reconnectAttempts)
+  reconnectAttempts += 1
+  const fire = () => {
+    reconnectTimer = undefined
+    if (expectedEpoch !== streamEpoch) return
+    void openStream(expectedEpoch, true)
+  }
+  reconnectTimer =
+    typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout(fire, delay)
+      : globalThis.setTimeout(fire, delay)
+}
+
 /** 主动关闭全局 SSE 连接（登出、权限下降、根壳卸载或 401 时调用）。 */
 export function closeTaskEvents(): void {
   streamEpoch += 1
   errorCount = 0
+  authCheckEpoch = -1
+  reconnectAttempts = 0
+  lastStreamSeq = null
+  clearReconnectTimer()
   if (eventSource) {
     eventSource.close()
     eventSource = null
@@ -236,21 +331,37 @@ export function closeTaskEvents(): void {
   streaming.value = false
 }
 
-/** 全局 SSE 单例：从最新 seq 起订阅 task.step / task.state。 */
-async function ensureStream(): Promise<void> {
-  if (eventSource || streaming.value) return
-  const epoch = ++streamEpoch
+async function openStream(epoch: number, isReconnect: boolean): Promise<void> {
+  if (epoch !== streamEpoch || streaming.value) return
+  if (eventSource) {
+    if (eventSource.readyState === EventSource.CLOSED) {
+      eventSource = null
+    } else {
+      return
+    }
+  }
   streaming.value = true
   try {
-    const { max_seq } = await api.listEvents({ limit: 1 })
-    if (epoch !== streamEpoch || eventSource) return
-    const es = new EventSource(appUrl(`/api/v1/events/stream?after=${max_seq}`))
+    let after: number
+    if (isReconnect && lastStreamSeq !== null) {
+      after = lastStreamSeq
+    } else {
+      const { max_seq } = await api.listEvents({ limit: 1 })
+      if (epoch !== streamEpoch || eventSource) return
+      after = safeSeq(max_seq, 0)
+      lastStreamSeq = after
+    }
+    const es = new EventSource(appUrl(`/api/v1/events/stream?after=${after}`))
     eventSource = es
     errorCount = 0
 
     const onStep = (event: MessageEvent<string>) => {
       try {
-        ingestEvent(JSON.parse(event.data) as TaskEvent)
+        const raw: unknown = JSON.parse(event.data)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+        const parsed = raw as TaskEvent
+        recordStreamSeq(parsed.seq)
+        ingestEvent(parsed)
         evictIfNeeded()
       } catch {
         // 非 JSON 或未知事件：SSE 连接保持。
@@ -259,10 +370,13 @@ async function ensureStream(): Promise<void> {
     const onState = (event: MessageEvent<string>) => {
       let parsed: TaskEvent
       try {
-        parsed = JSON.parse(event.data) as TaskEvent
+        const raw: unknown = JSON.parse(event.data)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+        parsed = raw as TaskEvent
       } catch {
         return
       }
+      recordStreamSeq(parsed.seq)
       ingestEvent(parsed)
       evictIfNeeded()
       for (const listener of taskStateListeners) {
@@ -283,6 +397,7 @@ async function ensureStream(): Promise<void> {
       } catch {
         return
       }
+      recordStreamSeq(raw.seq)
       const payload =
         raw.payload && typeof raw.payload === 'object'
           ? (raw.payload as Record<string, unknown>)
@@ -323,41 +438,89 @@ async function ensureStream(): Promise<void> {
     es.addEventListener('task.state', onState as EventListener)
     es.addEventListener('chat.message', onChatMessage as EventListener)
     es.onopen = () => {
-      if (eventSource === es) errorCount = 0
+      if (eventSource === es && epoch === streamEpoch) {
+        errorCount = 0
+        reconnectAttempts = 0
+      }
     }
     es.onerror = () => {
-      if (eventSource !== es) return
+      if (eventSource !== es || epoch !== streamEpoch) return
       errorCount += 1
+      const isClosed = es.readyState === EventSource.CLOSED
+      if (isClosed || errorCount >= 5) {
+        es.close()
+        eventSource = null
+      }
       // EventSource 不暴露 HTTP 状态码：连续失败或 CLOSED 时查一次鉴权状态，
-      // 避免未登录/会话过期后陷入无限 401 重连风暴。
-      if (authCheckInFlight) return
-      if (errorCount >= 2 || es.readyState === EventSource.CLOSED) {
-        authCheckInFlight = true
+      // 避免未登录/会话过期后陷入无限 401 重连风暴；若仍已登录且连接已关闭，
+      // 及时释放失效句柄并按退避重连恢复实时推送。
+      if (authCheckEpoch === epoch) return
+      if (errorCount >= 2 || isClosed) {
+        authCheckEpoch = epoch
         void api
           .authStatus()
           .then((status) => {
-            if (eventSource !== es) return
+            if (epoch !== streamEpoch) return
             if (status.enabled && !status.authenticated) {
               closeTaskEvents()
-            } else if (errorCount >= 5) {
-              closeTaskEvents()
+              return
+            }
+            const dropped =
+              eventSource === null ||
+              es.readyState === EventSource.CLOSED ||
+              errorCount >= 5
+            if (dropped) {
+              if (eventSource === es) {
+                es.close()
+                eventSource = null
+              }
+              scheduleReconnect(epoch)
             }
           })
           .catch(() => {
-            if (eventSource === es && errorCount >= 5) {
-              closeTaskEvents()
+            if (epoch !== streamEpoch) return
+            const dropped =
+              eventSource === null ||
+              es.readyState === EventSource.CLOSED ||
+              errorCount >= 5
+            if (dropped) {
+              if (eventSource === es) {
+                es.close()
+                eventSource = null
+              }
+              scheduleReconnect(epoch)
             }
           })
           .finally(() => {
-            authCheckInFlight = false
+            if (authCheckEpoch === epoch) authCheckEpoch = -1
           })
       }
     }
   } catch {
-    // 未登录/旧服务：无实时流，轮询通道仍可用。
+    // 未登录/旧服务：初始连接失败不循环重试，轮询通道仍可用；
+    // 仅在已确认鉴权的退避重连期间继续按上限重试。
+    if (isReconnect && epoch === streamEpoch) {
+      scheduleReconnect(epoch)
+    }
   } finally {
     if (epoch === streamEpoch) streaming.value = false
   }
+}
+
+/** 全局 SSE 单例：从最新 seq 起订阅 task.step / task.state。 */
+async function ensureStream(): Promise<void> {
+  if (eventSource) {
+    if (eventSource.readyState === EventSource.CLOSED) {
+      eventSource = null
+    } else {
+      return
+    }
+  }
+  if (streaming.value) return
+  clearReconnectTimer()
+  reconnectAttempts = 0
+  const epoch = ++streamEpoch
+  await openStream(epoch, false)
 }
 
 export function useTaskEvents() {

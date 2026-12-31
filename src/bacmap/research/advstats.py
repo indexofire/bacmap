@@ -20,9 +20,13 @@ WeightIt+survey（IPTW）、jsonlite（输出）。输出统一 schema
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -441,14 +445,33 @@ def method_title(method: str) -> str:
     return _METHOD_TITLES.get(method, method)
 
 
-def _has_nonfinite(value: Any) -> bool:
+_NONFINITE_TOKENS = frozenset(
+    {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"}
+)
+
+
+def _has_nonfinite(value: Any, *, key: str = "") -> bool:
     if isinstance(value, float):
         return not math.isfinite(value)
+    if isinstance(value, str):
+        # R's jsonlite::toJSON(..., na="null") serializes Inf/-Inf as JSON strings
+        # "Inf"/"-Inf"; reject non-finite string tokens on non-label fields.
+        return key != "name" and value.strip().lower() in _NONFINITE_TOKENS
     if isinstance(value, dict):
-        return any(_has_nonfinite(v) for v in value.values())
+        return any(_has_nonfinite(v, key=str(k)) for k, v in value.items())
     if isinstance(value, list):
-        return any(_has_nonfinite(v) for v in value)
+        return any(_has_nonfinite(v, key=key) for v in value)
     return False
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    return value
 
 
 def _reject_nonfinite_constant(token: str) -> Any:
@@ -460,23 +483,30 @@ def summarize(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         payload = {}
     method = str(payload.get("method", "") or "")
+    n_val = payload.get("n")
     n_used = payload.get("n_used")
     ok_value = payload.get("ok")
     ok = ok_value if isinstance(ok_value, bool) else False
     estimates = payload.get("estimates", []) or []
+    diagnostics = payload.get("diagnostics", {}) or {}
     nonfinite_err = ""
-    if ok and _has_nonfinite(estimates):
+    if ok and (
+        _has_nonfinite(estimates)
+        or _has_nonfinite(diagnostics)
+        or _has_nonfinite(n_val)
+        or _has_nonfinite(n_used)
+    ):
         ok = False
-        nonfinite_err = "non-finite numeric value in statistical estimates"
+        nonfinite_err = "non-finite numeric value in statistical output"
     out: dict[str, Any] = {
         "schema": ADVSTATS_RESULT_SCHEMA,
         "method": method,
         "title": method_title(method),
         "ok": ok,
-        "n": payload.get("n"),
-        "n_used": n_used if n_used is not None else payload.get("n"),
+        "n": n_val,
+        "n_used": n_used if n_used is not None else n_val,
         "estimates": estimates,
-        "diagnostics": payload.get("diagnostics", {}) or {},
+        "diagnostics": diagnostics,
     }
     if not ok:
         error_value = nonfinite_err or payload.get("error")
@@ -489,6 +519,86 @@ def summarize(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 RESULT_FILENAME = "result.json"
+MAX_RESULT_BYTES = 4 * 1024 * 1024
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file + os.replace."""
+    payload = text.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+
+
+def _check_result_entry(
+    target: Path, *, workspace: Path | None = None
+) -> str | None:
+    """Verify result.json exists as a non-symlink regular file confined to workspace."""
+    try:
+        entry = target.lstat()
+    except FileNotFoundError:
+        return "result.json missing"
+    except OSError as exc:
+        return f"result.json unreadable: {exc}"
+    if stat.S_ISLNK(entry.st_mode):
+        return "result.json must be a regular file, not a symlink"
+    if not stat.S_ISREG(entry.st_mode):
+        return "result.json must be a regular file (FIFO/device/directory rejected)"
+    if workspace is not None:
+        try:
+            workspace_root = workspace.resolve(strict=True)
+            resolved = target.resolve(strict=True)
+        except OSError as exc:
+            return f"result.json cannot be resolved: {exc}"
+        if not resolved.is_relative_to(workspace_root):
+            return "result.json escapes the sandbox workspace"
+    return None
+
+
+def _read_bounded_result_text(
+    path: Path,
+    *,
+    workspace: Path | None = None,
+    max_bytes: int = MAX_RESULT_BYTES,
+) -> tuple[str | None, str]:
+    """Read result.json safely without following symlinks, blocking on FIFOs, or OOMing."""
+    err = _check_result_entry(path, workspace=workspace)
+    if err is not None:
+        return None, err
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, f"result.json unreadable: {exc}"
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return None, "result.json must be a regular file"
+        if file_stat.st_size > max_bytes:
+            return None, f"result.json exceeds {max_bytes} bytes"
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        return None, f"result.json unreadable: {exc}"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        return None, f"result.json exceeds {max_bytes} bytes"
+    try:
+        return raw.decode("utf-8"), ""
+    except UnicodeDecodeError as exc:
+        return None, f"result.json unreadable: {exc}"
 
 
 def parse_result_text(text: str) -> tuple[dict[str, Any] | None, str]:
@@ -512,13 +622,9 @@ def parse_result_text(text: str) -> tuple[dict[str, Any] | None, str]:
 
 def read_result_payload(path: Path | str) -> tuple[dict[str, Any] | None, str]:
     """Read and validate a sandbox result.json; never raises on bad JSON."""
-    target = Path(path)
-    if not target.is_file():
-        return None, "result.json missing"
-    try:
-        text = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, f"result.json unreadable: {exc}"
+    text, err = _read_bounded_result_text(Path(path))
+    if text is None:
+        return None, err
     return parse_result_text(text)
 
 
@@ -616,19 +722,15 @@ def prepare_result(
     """
     workspace_path = Path(workspace)
     result_path = workspace_path / RESULT_FILENAME
-    payload_text = ""
-    read_error = ""
-    if result_path.is_file():
-        try:
-            payload_text = result_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            read_error = f"result.json unreadable: {exc}"
-            payload: dict[str, Any] | None = None
-        else:
-            payload, read_error = parse_result_text(payload_text)
+    raw_text, read_error = _read_bounded_result_text(
+        result_path, workspace=workspace_path
+    )
+    payload_text = raw_text or ""
+    payload: dict[str, Any] | None
+    if raw_text is not None:
+        payload, read_error = parse_result_text(raw_text)
     else:
         payload = None
-        read_error = "result.json missing"
     if result_error:
         read_error = result_error
     summary = summarize_run(
@@ -651,10 +753,17 @@ def prepare_result(
     summary["image"] = image
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    (out_path / "advstats.R").write_text(script, encoding="utf-8")
-    (out_path / "stderr.log").write_text(stderr, encoding="utf-8")
-    (out_path / RESULT_FILENAME).write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    _atomic_write_text(out_path / "advstats.R", script)
+    _atomic_write_text(out_path / "stderr.log", stderr)
+    _atomic_write_text(
+        out_path / RESULT_FILENAME,
+        json.dumps(
+            _sanitize_json_value(summary),
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n",
     )
     return summary
 

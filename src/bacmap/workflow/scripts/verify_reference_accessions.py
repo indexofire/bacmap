@@ -14,10 +14,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 _ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+_MAX_SUMMARY_BYTES = 16 * 1024 * 1024
 
 
 def _tokens(organism: str) -> list[str]:
@@ -27,28 +29,54 @@ def _tokens(organism: str) -> list[str]:
 
 
 def _title(accession: str, email: str | None, timeout: int) -> str | None:
-    base = accession.split(".")[0]
-    params = f"db=nuccore&id={base}&retmode=json&tool=bacmap"
+    base = accession.split(".")[0].strip()
+    query: dict[str, str] = {
+        "db": "nuccore",
+        "id": base,
+        "retmode": "json",
+        "tool": "bacmap",
+    }
     if email:
-        params += f"&email={email}"
+        query["email"] = email
+    params = urllib.parse.urlencode(query)
     req = urllib.request.Request(  # noqa: S310 —— 公网 NCBI 只读查询
         f"{_ESUMMARY}?{params}", headers={"User-Agent": "bacmap/ref-verify"}
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        data = json.loads(resp.read().decode("utf-8"))
-    result = data.get("result") or {}
-    uids = result.get("uids") or []
-    if not uids:
+        raw = resp.read(_MAX_SUMMARY_BYTES + 1)
+    if len(raw) > _MAX_SUMMARY_BYTES:
+        raise OSError(f"NCBI esummary response exceeded {_MAX_SUMMARY_BYTES} bytes")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
         return None
-    return str(result.get(uids[0], {}).get("title", "")) or None
+    result = data.get("result")
+    if not isinstance(result, dict):
+        return None
+    uids = result.get("uids")
+    if not isinstance(uids, list) or not uids:
+        return None
+    record = result.get(str(uids[0]))
+    if not isinstance(record, dict):
+        return None
+    return str(record.get("title", "")) or None
 
 
 def verify(manifest: dict, *, email: str | None, timeout: int) -> list[dict]:
     report: list[dict] = []
-    for group, spec in (manifest.get("genomes") or {}).items():
+    if not isinstance(manifest, dict):
+        return report
+    genomes = manifest.get("genomes")
+    if not isinstance(genomes, dict):
+        return report
+    for group, spec in genomes.items():
+        if not isinstance(spec, dict):
+            continue
         organism = str(spec.get("organism", ""))
         expected = _tokens(organism)
-        for accession in spec.get("accessions") or []:
+        accessions = spec.get("accessions")
+        if not isinstance(accessions, list):
+            continue
+        for accession in accessions:
             try:
                 title = _title(str(accession), email, timeout)
             except (OSError, ValueError) as exc:

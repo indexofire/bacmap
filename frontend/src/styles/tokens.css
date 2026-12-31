@@ -1,119 +1,135 @@
-/* bacmap console · design tokens
-   Zero external assets (ADR-16): system fonts, inline SVG icons, local CSS.
+/* bacmap console · design tokens (FOLIO v1.10.112)
+   Zero remote assets (ADR-16): self-hosted OFL-1.1 Latin+mono WOFF2 fonts in
+   fonts.css, system CJK fallbacks, inline SVG icons and illustrations.
 
-   Default INK theme — "bioluminescent observatory": a deep blue-green ink
-   canvas, chartreuse bioluminescence for interaction, aqua/coral/amber
-   data hues, editorial serif accents and instrument-grade mono readouts.
-   Other built-in themes override the semantic tokens in themes/*.css. */
+   Default FOLIO theme ("light") — editorial pathogen-genomics research journal:
+   warm archival paper surfaces, deep ink typography, vermilion editorial accent,
+   hairline dividers, optical-sized serif display headings, tabular mono readouts.
+   FOLIO NIGHT ("dark") overrides semantic tokens in themes/night.css. */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  --bg: #060a09;
-  --panel: #090f0e;
-  --surface: #0d1513;
-  --surface-raised: #13201c;
-  --surface-hover: rgba(190, 255, 220, 0.055);
-  --surface-inset: rgba(1, 6, 5, 0.52);
-  --surface-soft: rgba(190, 255, 220, 0.024);
-  --surface-faint: rgba(190, 255, 220, 0.065);
-  --surface-track: rgba(190, 255, 220, 0.075);
-  --surface-sheen: rgba(198, 243, 106, 0.12);
+  /* Archival paper surfaces */
+  --bg: #f6f3ec;
+  --panel: #fbf9f4;
+  --surface: #fffdf8;
+  --surface-raised: #ffffff;
+  --surface-hover: #efeadf;
+  --surface-inset: #f1ece2;
+  --surface-soft: rgba(22, 21, 15, 0.02);
+  --surface-faint: #f0ebe1;
+  --surface-track: #e9e3d6;
+  --surface-sheen: rgba(180, 55, 31, 0.06);
+  --surface-2: var(--surface-inset);
 
-  --text-1: #f3f7ee;
-  --text-2: #c9d6cd;
-  --text-3: #90a399;
-  --text-4: #73867c;
+  /* Ink typography hierarchy (all >= 4.5:1 on --surface/--bg) */
+  --text-1: #16150f;
+  --text-2: #3b3a33;
+  --text-3: #5f5d54;
+  --text-4: #6f6c62;
 
-  --accent: #c6f36a;
-  --accent-hover: #d8ff8e;
-  --accent-soft: rgba(198, 243, 106, 0.13);
-  --accent-line: rgba(198, 243, 106, 0.38);
-  --on-accent: #0a1206;
-  --link: #b8ee98;
+  /* Primary CTA ink pair */
+  --ink: #16150f;
+  --on-ink: #fbf9f4;
 
-  /* Secondary data hues (charts, KPI tones and hero ornaments). */
-  --glow-aqua: #5eead4;
-  --glow-blue: #6fb7ff;
-  --glow-amber: #ffc66d;
-  --glow-coral: #ff8a73;
-  --glow-violet: #b8a7ff;
-  --glow-rose: #f0a6d0;
+  /* Vermilion editorial annotation accent */
+  --accent: #b4371f;
+  --accent-hover: #962a15;
+  --accent-soft: rgba(180, 55, 31, 0.09);
+  --accent-line: rgba(180, 55, 31, 0.32);
+  --on-accent: #fffaf3;
+  --link: #a3311b;
 
-  /* Categorical chart palette (read by lib/themeColors.ts). */
-  --chart-1: #c6f36a;
-  --chart-2: #5eead4;
-  --chart-3: #ffc66d;
-  --chart-4: #ff8a73;
-  --chart-5: #b8a7ff;
-  --chart-6: #6fb7ff;
-  --chart-7: #f0a6d0;
-  --chart-accent-soft: #e4ffb0;
+  /* Secondary data hues (preserved token names mapped to editorial palette) */
+  --glow-aqua: #2f7f86;
+  --glow-blue: #1f3a5f;
+  --glow-amber: #b7862b;
+  --glow-coral: #b4371f;
+  --glow-violet: #7b4b8a;
+  --glow-rose: #a35c74;
 
-  --border: rgba(190, 255, 220, 0.11);
-  --border-subtle: rgba(190, 255, 220, 0.065);
-  --border-strong: rgba(190, 255, 220, 0.24);
-  --control-border-hover: rgba(198, 243, 106, 0.34);
-  --focus-ring: rgba(198, 243, 106, 0.26);
+  /* Categorical chart palette (read dynamically by lib/themeColors.ts) */
+  --chart-1: #1f3a5f;
+  --chart-2: #b4371f;
+  --chart-3: #b7862b;
+  --chart-4: #5d7f5a;
+  --chart-5: #2f7f86;
+  --chart-6: #7b4b8a;
+  --chart-7: #a39171;
+  --chart-accent-soft: #e9c9bd;
 
-  --topbar-bg: rgba(6, 10, 9, 0.72);
-  --body-glow: rgba(94, 234, 212, 0.11);
-  --code-bg: rgba(1, 6, 5, 0.55);
-  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%2390a399%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
-  --scrim: rgba(1, 5, 4, 0.72);
-  --spinner-track: rgba(190, 255, 220, 0.16);
+  /* Hairline rules & controls */
+  --border: #e2dccf;
+  --border-subtle: #ece6da;
+  --border-strong: #cbc3b1;
+  --control-border-hover: #b9b09c;
+  --focus-ring: rgba(180, 55, 31, 0.22);
 
-  --st-pending-dot: #8ca199;
-  --st-pending-text: #b3c4bc;
-  --st-pending-bg: rgba(140, 161, 153, 0.12);
-  --st-pending-line: rgba(140, 161, 153, 0.28);
-  --st-running-dot: #63b3ff;
-  --st-running-text: #93c9ff;
-  --st-running-bg: rgba(99, 179, 255, 0.13);
-  --st-running-line: rgba(99, 179, 255, 0.32);
-  --st-await-dot: #f4bd5c;
-  --st-await-text: #ffd98f;
-  --st-await-bg: rgba(244, 189, 92, 0.13);
-  --st-await-line: rgba(244, 189, 92, 0.34);
-  --st-ok-dot: #52d99a;
-  --st-ok-text: #82f0b9;
-  --st-ok-bg: rgba(82, 217, 154, 0.13);
-  --st-ok-line: rgba(82, 217, 154, 0.32);
-  --st-fail-dot: #ff6b75;
-  --st-fail-text: #ffa0a6;
-  --st-fail-bg: rgba(255, 107, 117, 0.13);
-  --st-fail-line: rgba(255, 107, 117, 0.34);
-  --st-cancel-dot: #73877d;
-  --st-cancel-text: #9fb1a8;
-  --st-cancel-bg: rgba(115, 135, 125, 0.13);
-  --st-cancel-line: rgba(115, 135, 125, 0.28);
+  --topbar-bg: rgba(246, 243, 236, 0.82);
+  --body-glow: transparent;
+  --code-bg: #f1ece2;
+  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%235f5d54%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  --scrim: rgba(22, 21, 15, 0.38);
+  --spinner-track: rgba(22, 21, 15, 0.14);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
-    "Source Han Sans SC", Roboto, sans-serif;
-  --font-display: "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
-    "Source Han Sans SC", Roboto, sans-serif;
-  --font-editorial: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
-    "Songti SC", "Noto Serif CJK SC", serif;
-  --font-mono: "SFMono-Regular", "Cascadia Code", "JetBrains Mono",
-    "IBM Plex Mono", ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK SC",
-    monospace;
+  /* Six task-state semantic tuples */
+  --st-pending-dot: #8a877c;
+  --st-pending-text: #54524a;
+  --st-pending-bg: rgba(138, 135, 124, 0.09);
+  --st-pending-line: rgba(138, 135, 124, 0.28);
 
+  --st-running-dot: #2759a8;
+  --st-running-text: #1d4482;
+  --st-running-bg: rgba(39, 89, 168, 0.08);
+  --st-running-line: rgba(39, 89, 168, 0.28);
+
+  --st-await-dot: #b7791f;
+  --st-await-text: #7d500d;
+  --st-await-bg: rgba(183, 121, 31, 0.09);
+  --st-await-line: rgba(183, 121, 31, 0.3);
+
+  --st-ok-dot: #2f7d4f;
+  --st-ok-text: #1f5c39;
+  --st-ok-bg: rgba(47, 125, 79, 0.08);
+  --st-ok-line: rgba(47, 125, 79, 0.28);
+
+  --st-fail-dot: #b42318;
+  --st-fail-text: #8c1b12;
+  --st-fail-bg: rgba(180, 35, 24, 0.08);
+  --st-fail-line: rgba(180, 35, 24, 0.28);
+
+  --st-cancel-dot: #6e6a60;
+  --st-cancel-text: #545149;
+  --st-cancel-bg: rgba(110, 106, 96, 0.09);
+  --st-cancel-line: rgba(110, 106, 96, 0.26);
+
+  /* Typography */
+  --font-display: "Newsreader", "Songti SC", "Noto Serif CJK SC",
+    "Source Han Serif SC", "STSong", Georgia, serif;
+  --font-editorial: var(--font-display);
+  --font-sans: "Instrument Sans", "PingFang SC", "Hiragino Sans GB",
+    "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo,
+    "Noto Sans Mono CJK SC", monospace;
+
+  /* Type scale */
   --fs-2xs: 11px;
   --fs-xs: 12px;
   --fs-sm: 13px;
-  --fs-body: 14px;
+  --fs-body: 14.5px;
   --fs-md: 16px;
   --fs-lg: 20px;
-  --fs-xl: 24px;
-  --fs-2xl: 32px;
-  --fs-display: var(--fs-2xl);
-  --fs-h2: var(--fs-md);
+  --fs-xl: 26px;
+  --fs-2xl: 34px;
+  --fs-display: 44px;
+  --fs-hero: 64px;
+  --fs-h2: 18px;
   --fs-label: var(--fs-sm);
   --fs-caption: var(--fs-xs);
   --fs-mono: var(--fs-xs);
 
+  /* Spacing (4px base) */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -124,30 +140,37 @@
   --sp-10: 40px;
   --sp-12: 48px;
 
+  /* Radii */
   --r-sm: 6px;
-  --r-ctl: 10px;
-  --r-card: 18px;
-  --r-lg: 24px;
+  --r-ctl: 8px;
+  --r-card: 12px;
+  --r-lg: 16px;
 
-  --sidebar-width: 252px;
-  --topbar-height: 68px;
-  --content-max: 1320px;
-  --sidebar-rail-width: 76px;
+  /* Shell geometry */
+  --sidebar-width: 248px;
+  --topbar-height: 56px;
+  --content-max: 1360px;
+  --sidebar-rail-width: 64px;
 
-  --shadow-pop: 0 32px 80px -16px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(190, 255, 220, 0.06);
-  --chart-axis: var(--border);
-  --chart-split: var(--border-subtle);
-  --chart-tooltip-bg: var(--panel);
-  --chart-tooltip-border: var(--border-strong);
-  --card-shadow: 0 1px 0 rgba(255, 255, 255, 0.035) inset,
-    0 24px 60px -38px rgba(0, 0, 0, 0.95);
-  --topbar-shadow: 0 1px 0 rgba(190, 255, 220, 0.04);
+  /* Elevation & charts */
+  --shadow-pop: 0 1px 0 rgba(22, 21, 15, 0.04),
+    0 18px 48px -18px rgba(22, 21, 15, 0.22);
+  --card-shadow: none;
+  --topbar-shadow: none;
   --chat-panel-shadow: -1px 0 0 var(--border),
-    -24px 0 60px -26px rgba(0, 0, 0, 0.7);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    -18px 0 44px -24px rgba(22, 21, 15, 0.16);
+  --chart-axis: var(--border-strong);
+  --chart-split: var(--border-subtle);
+  --chart-tooltip-bg: var(--surface-raised);
+  --chart-tooltip-border: var(--border-strong);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
   --t-micro: 140ms;
-  --t-panel: 240ms;
+  --t-panel: 260ms;
+
+  /* Paper grain texture (enabled in FOLIO light only) */
+  --paper-grain-opacity: 0.035;
 }
 
 *,
@@ -157,26 +180,41 @@
 }
 
 html {
-  color-scheme: dark;
+  color-scheme: light;
   -webkit-text-size-adjust: 100%;
 }
 
 body {
+  position: relative;
   margin: 0;
   min-height: 100dvh;
   background-color: var(--bg);
-  background-image: radial-gradient(
-    70% 440px at 50% -10%,
-    var(--body-glow),
-    transparent 72%
-  );
-  background-repeat: no-repeat;
   color: var(--text-2);
   font-family: var(--font-sans);
   font-size: var(--fs-body);
-  line-height: 1.6;
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums lining-nums;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+/* Subtle archival paper grain overlay (light theme only; off in print & night) */
+body::before {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  pointer-events: none;
+  opacity: var(--paper-grain-opacity, 0.035);
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22180%22%20height%3D%22180%22%20viewBox%3D%220%200%20180%20180%22%3E%3Cfilter%20id%3D%22g%22%3E%3CfeTurbulence%20type%3D%22fractalNoise%22%20baseFrequency%3D%220.85%22%20numOctaves%3D%222%22%20stitchTiles%3D%22stitch%22%2F%3E%3C%2Ffilter%3E%3Crect%20width%3D%22100%25%22%20height%3D%22100%25%22%20filter%3D%22url(%23g)%22%2F%3E%3C%2Fsvg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+  content: "";
+}
+
+@media print {
+  body::before {
+    display: none;
+  }
 }
 
 h1,
@@ -212,13 +250,13 @@ svg {
 }
 
 :focus-visible {
-  outline: 2px solid var(--link);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 .mono {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
 .muted {

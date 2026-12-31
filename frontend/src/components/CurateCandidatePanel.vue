@@ -9,7 +9,7 @@
  * 元数据补录走既有的 /wetlab/isolates/{id}/metadata（record 任务，replace=false 合并），
  * 不新增写路径。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from './Icon.vue'
 import { api } from '../api'
@@ -121,9 +121,29 @@ const editing = ref<string | null>(null)
 const draft = ref<Partial<Record<CurateMissingField, string>>>({})
 const saving = ref(false)
 const editError = ref('')
+let unmounted = false
+
+onBeforeUnmount(() => {
+  unmounted = true
+})
+
+function excludedRowKey(row: CurateExcludedRow): string {
+  return `${row.isolate_id}:${row.strain_id}`
+}
+
+watch(
+  () => props.view,
+  () => {
+    if (!saving.value) {
+      editing.value = null
+      editError.value = ''
+      draft.value = {}
+    }
+  },
+)
 
 function startEdit(row: CurateExcludedRow) {
-  editing.value = row.isolate_id
+  editing.value = excludedRowKey(row)
   editError.value = ''
   draft.value = {}
 }
@@ -139,6 +159,7 @@ function fieldKind(field: CurateMissingField): string {
 }
 
 async function saveEdit(row: CurateExcludedRow) {
+  if (saving.value || !canEditMetadata.value) return
   const fields: Record<string, string> = {}
   for (const field of row.missing ?? []) {
     const value = String(draft.value[field] ?? '').trim()
@@ -158,7 +179,11 @@ async function saveEdit(row: CurateExcludedRow) {
       '',
       false,
     )
-    const waited = await waitForTask(result.task_id)
+    if (unmounted) return
+    const waited = await waitForTask(result.task_id, {
+      shouldCancel: () => unmounted,
+    })
+    if (unmounted) return
     if (waited.outcome !== 'succeeded') {
       editError.value = waited.reason || '元数据任务未成功'
       return
@@ -167,15 +192,16 @@ async function saveEdit(row: CurateExcludedRow) {
     toast.ok(`${row.isolate_id} 元数据已保存，正在重新预览`)
     emit('refresh')
   } catch (err) {
+    if (unmounted) return
     editError.value = err instanceof Error ? err.message : '保存元数据失败'
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
 /* ---------- 代表运行切换 ---------- */
 function switchRepresentative(isolate: string, dataset: string) {
-  if (!props.interactive) return
+  if (!props.interactive || props.loading) return
   const current = props.view.representative_runs[isolate]?.dataset_id
   if (dataset === current) return
   const scope: Record<string, unknown> = { ...props.view.scope }
@@ -328,7 +354,7 @@ function switchRepresentative(isolate: string, dataset: string) {
         <button type="button" class="chip" :class="{ 'is-active': reasonFilter === 'other' }" :aria-pressed="reasonFilter === 'other'" @click="reasonFilter = 'other'">其他 {{ view.n_excluded - metadataExcludedCount }}</button>
       </div>
       <ul class="ccp__list">
-        <li v-for="row in visibleExcluded" :key="`${row.isolate_id}:${row.strain_id}`" class="ccp__row">
+        <li v-for="row in visibleExcluded" :key="excludedRowKey(row)" class="ccp__row">
           <div class="ccp__row-main">
             <RouterLink class="link-cell mono ccp__id" :to="`/isolates/${encodeURIComponent(row.isolate_id)}`" :title="`菌株实体 ${row.isolate_id}`">{{ row.isolate_id }}</RouterLink>
             <span class="mono muted ccp__ds" :title="`数据集 ${row.strain_id}`">{{ row.strain_id }}</span>
@@ -348,7 +374,7 @@ function switchRepresentative(isolate: string, dataset: string) {
               详情
             </RouterLink>
           </div>
-          <form v-if="editing === row.isolate_id" class="ccp__edit" @submit.prevent="saveEdit(row)">
+          <form v-if="editing === excludedRowKey(row)" class="ccp__edit" @submit.prevent="saveEdit(row)">
             <label v-for="field in row.missing ?? []" :key="field" class="field ccp__field">
               <span class="field__label">{{ METADATA_FIELD_LABELS[field] ?? field }}<template v-if="field === 'province'">（或城市）</template></span>
               <input
@@ -398,6 +424,7 @@ function switchRepresentative(isolate: string, dataset: string) {
                 v-if="interactive && run.alternatives.length"
                 class="select mono"
                 :value="run.dataset_id"
+                :disabled="loading"
                 :title="`同实体下 ${run.alternatives.length} 个通过检查的其他结果`"
                 @change="switchRepresentative(isolate, ($event.target as HTMLSelectElement).value)"
               >
@@ -424,8 +451,8 @@ function switchRepresentative(isolate: string, dataset: string) {
 <style scoped>
 .ccp {
   display: grid;
-  gap: 12px;
-  transition: opacity var(--t-micro) ease-out;
+  gap: 14px;
+  transition: opacity var(--t-micro) var(--ease-out);
 }
 
 .ccp.is-loading {
@@ -435,6 +462,7 @@ function switchRepresentative(isolate: string, dataset: string) {
 
 .ccp__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -442,11 +470,13 @@ function switchRepresentative(isolate: string, dataset: string) {
 .ccp__title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   margin: 0 auto 0 0;
   color: var(--text-1);
-  font-size: var(--fs-sm);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 520;
+  letter-spacing: -0.01em;
 }
 
 .ccp__title svg {
@@ -458,20 +488,31 @@ function switchRepresentative(isolate: string, dataset: string) {
 }
 
 .ccp__kpis {
-  /* 按容器宽度自适应：抽屉 4 列，详情页窄栏或手机折成 2 列 */
+  /* 按容器宽度自适应：抽屉 4 列，详情页窄栏或手机折成 2 列；FOLIO 细线分隔数据带 */
   grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
-  gap: var(--sp-2);
+  gap: 1px;
   margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--border);
+  overflow: hidden;
 }
 
 .ccp__kpis .kpi {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 0;
+  background: var(--panel);
   box-shadow: none;
 }
 
 .ccp__kpis .kpi__value {
+  margin-top: 6px;
   font-size: var(--fs-xl);
+}
+
+.ccp__kpis .kpi__foot {
+  margin-top: 5px;
+  font-size: var(--fs-2xs);
 }
 
 .ccp__problems {
@@ -479,19 +520,20 @@ function switchRepresentative(isolate: string, dataset: string) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--st-fail-dot, var(--danger, #c0392b));
-  background: var(--surface-soft);
+  padding: 9px 12px;
+  border: 1px solid var(--st-fail-line);
+  border-left: 3px solid var(--st-fail-dot);
+  border-radius: var(--r-sm);
+  background: var(--st-fail-bg);
   font-size: var(--fs-xs);
 }
 
 .ccp__problems svg {
-  color: var(--st-fail-dot, var(--danger, #c0392b));
+  color: var(--st-fail-dot);
 }
 
 .ccp__problems-label {
-  color: var(--text-2);
+  color: var(--st-fail-text);
   font-weight: 600;
 }
 
@@ -505,12 +547,13 @@ function switchRepresentative(isolate: string, dataset: string) {
   gap: 8px;
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--st-await-line);
   border-left: 3px solid var(--st-await-dot);
-  background: var(--surface-soft);
+  border-radius: var(--r-sm);
+  background: var(--st-await-bg);
   color: var(--text-2);
   font-size: var(--fs-xs);
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .ccp__empty svg {
@@ -527,28 +570,38 @@ function switchRepresentative(isolate: string, dataset: string) {
   display: inline-block;
   min-width: 16px;
   margin-left: 4px;
-  padding: 0 4px;
-  border-radius: 8px;
+  padding: 0 5px;
+  border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--text-1);
+  color: var(--accent);
+  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-weight: 600;
   line-height: 16px;
   text-align: center;
 }
 
 .segmented__item.is-active .ccp__tab-dot {
-  background: rgba(255, 255, 255, 0.25);
-  color: #fff;
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .ccp__table {
   max-width: 100%;
   overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
 }
 
 .ccp__table .table {
   min-width: 640px;
   font-size: var(--fs-xs);
+}
+
+.ccp__excluded {
+  display: grid;
+  gap: 10px;
 }
 
 .ccp__filter {
@@ -559,10 +612,14 @@ function switchRepresentative(isolate: string, dataset: string) {
 
 .ccp__list {
   display: grid;
-  gap: 6px;
+  gap: 0;
   margin: 0;
   padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
   list-style: none;
+  overflow: hidden;
 }
 
 .ccp__row {
@@ -570,9 +627,17 @@ function switchRepresentative(isolate: string, dataset: string) {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 6px 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color var(--t-micro) var(--ease-out);
+}
+
+.ccp__row:last-child {
+  border-bottom: 0;
+}
+
+.ccp__row:hover {
+  background: var(--surface-hover);
 }
 
 .ccp__row-main {
@@ -614,8 +679,11 @@ function switchRepresentative(isolate: string, dataset: string) {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border);
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--panel);
 }
 
 .ccp__field {
@@ -640,7 +708,7 @@ function switchRepresentative(isolate: string, dataset: string) {
 }
 
 .ccp__none {
-  padding: 8px 10px;
+  padding: 12px 14px;
   font-size: var(--fs-xs);
 }
 

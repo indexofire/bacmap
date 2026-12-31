@@ -242,15 +242,17 @@ onBeforeUnmount(() => {
 }
 .chat-dock__panel {
   position: absolute;
-  top: var(--topbar-height);
+  top: 0;
   right: 0;
   bottom: 0;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   min-width: 0;
   pointer-events: auto;
   background: var(--panel);
-  border-left: 1px solid var(--border-strong);
+  border-left: 1px solid var(--border);
+  border-radius: 0;
   box-shadow: var(--chat-panel-shadow, var(--shadow-pop));
 }
 .chat-dock--resizing .chat-dock__panel {
@@ -275,17 +277,24 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 50%;
   left: 2px;
-  width: 3px;
-  height: 44px;
+  width: 2px;
+  height: 48px;
   transform: translateY(-50%);
   border-radius: 999px;
   background: var(--border-strong);
   opacity: 0;
-  transition: opacity var(--t-micro) var(--ease-out);
+  transition:
+    opacity var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out);
 }
 .chat-dock__resizer:hover::after,
-.chat-dock__resizer:focus-visible::after {
+.chat-dock__resizer:focus-visible::after,
+.chat-dock--resizing .chat-dock__resizer::after {
   opacity: 1;
+}
+.chat-dock__resizer:focus-visible::after,
+.chat-dock--resizing .chat-dock__resizer::after {
+  background: var(--accent);
 }
 .chat-dock__resizer:focus-visible {
   outline: 2px solid var(--accent);
@@ -310,11 +319,14 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   background: var(--scrim);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 .chat-dock--narrow .chat-dock__panel {
   top: 0;
   width: 100%;
   border-left: none;
+  border-radius: 0;
 }
 .chat-dock--narrow.chat-dock-enter-from,
 .chat-dock--narrow.chat-dock-leave-to {

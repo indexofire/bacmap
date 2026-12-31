@@ -27,8 +27,11 @@ def taxonomy_env_bin(env: Mapping[str, str] | None = None) -> Path | None:
     source = os.environ if env is None else env
     raw = str(source.get("BACMAP_TAXONOMY_BIN") or "").strip()
     if raw:
-        candidate = Path(raw).expanduser()
-        return candidate if candidate.is_dir() else None
+        try:
+            candidate = Path(raw).expanduser()
+            return candidate if candidate.is_dir() else None
+        except (OSError, ValueError, RuntimeError):
+            return None
     # Sibling of the currently active pixi/conda environment.  In a pixi
     # checkout this is ``.pixi/envs/taxonomy/bin`` when run from default/dev.
     try:
@@ -37,9 +40,13 @@ def taxonomy_env_bin(env: Mapping[str, str] | None = None) -> Path | None:
             return candidate
     except OSError:
         pass
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
     for candidate in (
-        Path.home() / ".pixi" / "envs" / "taxonomy" / "bin",
-        Path.home() / ".bacmap" / ".pixi" / "envs" / "taxonomy" / "bin",
+        home / ".pixi" / "envs" / "taxonomy" / "bin",
+        home / ".bacmap" / ".pixi" / "envs" / "taxonomy" / "bin",
     ):
         try:
             if candidate.is_dir():

@@ -24,6 +24,7 @@ from ..analysis.species_canon import (
     collapse_binomial,
     resolve_species_code,
 )
+from ..analysis.species_modes import extract_species_diagnostics
 
 _KNOWN_SEROGROUPS = frozenset(
     {
@@ -77,19 +78,42 @@ _DOUMITH_SEROGROUPS = frozenset(
 
 # Registry gspec screens that produce a real serovar/serotype determination.
 _SEROTYPE_SCREEN_SCHEMES = frozenset({"sen_sero", "shi_sero", "ecoh", "vpa_ok"})
-_SEROTYPE_FAILED_STATUSES = frozenset(
+_SEROTYPE_PLACEHOLDERS = frozenset(
     {
-        "failed",
-        "failure",
-        "error",
-        "unavailable",
-        "no_scheme",
-        "skipped",
-        "pending",
-        "invalid",
+        "",
+        "-",
+        "-:-",
+        "n/a",
+        "na",
+        "none",
         "unknown",
+        "unidentified",
+        "undetermined",
     }
 )
+_SEROTYPE_ERROR_STATUSES = frozenset({"failed", "failure", "error", "invalid"})
+_SEROTYPE_UNAVAILABLE_STATUSES = frozenset(
+    {"unavailable", "no_scheme", "skipped", "pending", "unknown"}
+)
+_SEROTYPE_FAILED_STATUSES = _SEROTYPE_ERROR_STATUSES | _SEROTYPE_UNAVAILABLE_STATUSES
+
+
+def _extract_species_verdict(sp_raw: Any, sp_diag_species: str | None = None) -> str:
+    if isinstance(sp_raw, dict):
+        raw_verdict = sp_raw.get("verdict")
+        if isinstance(raw_verdict, str) and raw_verdict.strip():
+            return raw_verdict
+        if isinstance(raw_verdict, dict):
+            nested = raw_verdict.get("species")
+            if isinstance(nested, str) and nested.strip():
+                return nested
+        raw_species = sp_raw.get("species")
+        if isinstance(raw_species, str) and raw_species.strip():
+            return raw_species
+        return sp_diag_species or ""
+    if sp_raw is None:
+        return ""
+    return str(sp_raw)
 
 
 def _serotype_schemes_for_code(code: str) -> tuple[str, ...]:
@@ -266,7 +290,7 @@ class DeterministicVerifier:
         species: str = "",
     ) -> CheckResult:
         value = str(serovar or "").strip()
-        if value.lower() in {"", "-", "-:-", "n/a", "na", "none", "unknown", "unidentified"}:
+        if value.lower() in _SEROTYPE_PLACEHOLDERS:
             return CheckResult("serotype", False, "Serovar missing", {"state": "missing"})
 
         details: dict[str, Any] = {"serovar": value}
@@ -296,8 +320,10 @@ class DeterministicVerifier:
                 status = str(raw.get(key)).strip().lower()
                 break
 
-        if status in _SEROTYPE_FAILED_STATUSES:
-            schemes = _serotype_schemes_for_code(species_code)
+        schemes = _serotype_schemes_for_code(species_code)
+        if status in _SEROTYPE_ERROR_STATUSES or (
+            status in _SEROTYPE_UNAVAILABLE_STATUSES and schemes
+        ):
             return CheckResult(
                 "serotype",
                 False,
@@ -310,16 +336,7 @@ class DeterministicVerifier:
                 },
             )
 
-        meaningful_value = value.lower() not in {
-            "",
-            "-",
-            "-:-",
-            "n/a",
-            "na",
-            "none",
-            "unknown",
-            "unidentified",
-        }
+        meaningful_value = value.lower() not in _SEROTYPE_PLACEHOLDERS
         if meaningful_value:
             result = self.verify_serotype(
                 value,
@@ -357,7 +374,6 @@ class DeterministicVerifier:
                 na_details,
             )
 
-        schemes = _serotype_schemes_for_code(species_code)
         if not schemes:
             not_applicable_details: dict[str, Any] = {
                 "applicable": False,
@@ -380,18 +396,6 @@ class DeterministicVerifier:
                 not_applicable_details,
             )
 
-        if status in _SEROTYPE_FAILED_STATUSES:
-            return CheckResult(
-                "serotype",
-                False,
-                f"Serotype failed for species {species_code or 'unknown'} (status={status})",
-                {
-                    "applicable": True,
-                    "state": "failed",
-                    "status": status,
-                    "schemes": list(schemes),
-                },
-            )
         return CheckResult(
             "serotype",
             False,
@@ -452,16 +456,17 @@ class DeterministicVerifier:
         critical = []
 
         for gene in genes:
-            if not gene or not gene.strip():
+            cleaned = gene.strip() if isinstance(gene, str) else ""
+            if not cleaned:
                 return CheckResult("amr", False, "Empty AMR gene name found")
 
             for pattern in _CRITICAL_AMR_PATTERNS:
-                if pattern.search(gene):
-                    critical.append(gene)
+                if pattern.search(cleaned):
+                    critical.append(cleaned)
                     break
 
-            if len(gene) < 3 or "XXX" in gene.upper() or "FAKE" in gene.upper():
-                warnings.append(gene)
+            if len(cleaned) < 3 or "XXX" in cleaned.upper() or "FAKE" in cleaned.upper():
+                warnings.append(cleaned)
 
         details: dict[str, Any] = {"gene_count": len(genes)}
         if warnings:
@@ -489,16 +494,40 @@ class DeterministicVerifier:
         return CheckResult("amr", True, msg, details)
 
     def verify_all(self, summary: dict[str, Any]) -> VerificationResult:
-        steps = summary.get("steps", {})
+        raw_steps = summary.get("steps") if isinstance(summary, dict) else None
+        steps: dict[str, Any] = raw_steps if isinstance(raw_steps, dict) else {}
 
         sp_raw = steps.get("species", {})
+        sp_diag = extract_species_diagnostics(sp_raw if isinstance(sp_raw, dict) else None)
         # 真实 summary（species.smk 统一输出）用 "species" 键存判决；
-        # 旧 fixtures 用 "verdict"。两者都读（与 nli_reflector.extract_facts 一致）。
-        if isinstance(sp_raw, dict):
-            verdict = str(sp_raw.get("verdict") or sp_raw.get("species") or "")
-        else:
-            verdict = str(sp_raw)
+        # 旧 fixtures 用 "verdict"（或嵌套 gside_raw dict）。两者均安全提取。
+        verdict = _extract_species_verdict(sp_raw, sp_diag.species)
         species_check = self.verify_species(collapse_binomial(verdict))
+        if sp_diag.conflict_level == "hard_conflict":
+            species_check = CheckResult(
+                "species",
+                False,
+                sp_diag.conflict_summary or f"Multi-tier species conflict: {verdict!r}",
+                {
+                    "conflict_level": "hard_conflict",
+                    "agreement": sp_diag.agreement,
+                    "scope": sp_diag.scope,
+                    "basis": sp_diag.basis,
+                    "tier_results": [tr.model_dump(mode="json") for tr in sp_diag.tier_results],
+                },
+            )
+        elif sp_diag.conflict_level == "complex" and species_check.passed:
+            species_check = CheckResult(
+                "species",
+                True,
+                species_check.message,
+                {
+                    "conflict_level": "complex",
+                    "agreement": sp_diag.agreement,
+                    "scope": sp_diag.scope,
+                    "ambiguity_reason": sp_diag.ambiguity_reason,
+                },
+            )
         species_code = resolve_species_code(verdict) or ""
 
         mlst_raw = steps.get("mlst", "")
@@ -527,7 +556,9 @@ class DeterministicVerifier:
         checks = [species_check, mlst_check, sero_check, amr_check]
         failed = [c for c in checks if not c.passed]
 
-        needs_review = bool(amr_check.details.get("critical_resistance"))
+        needs_review = bool(amr_check.details.get("critical_resistance")) or (
+            sp_diag.conflict_level == "hard_conflict"
+        )
 
         return VerificationResult(
             passed=len(failed) == 0,
@@ -561,8 +592,18 @@ class DeterministicVerifier:
         if isinstance(raw_call_types, dict):
             for locus, call_type in raw_call_types.items():
                 key = str(locus).lower()
-                if key in _MLST_META_COLUMNS:
+                if key in _MLST_META_COLUMNS or key == "st":
                     continue
                 call_types[key] = str(call_type).strip().lower()
+                alleles.setdefault(key, None)
+
+        raw_missing = parsed.get("missing_loci")
+        if isinstance(raw_missing, list):
+            for item in raw_missing:
+                if not isinstance(item, str):
+                    continue
+                key = item.strip().lower()
+                if key and key not in _MLST_META_COLUMNS and key != "st":
+                    alleles.setdefault(key, None)
 
         return st, alleles, scheme, call_types

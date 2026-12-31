@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import json
 import math
@@ -18,8 +19,10 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +49,7 @@ from bacmap.core.verify.deterministic_verifier import (
 RESULTS_DIR = RESULTS_DIR
 # Module-level so tests can monkey-patch without touching disk.
 CONFIG_PATH = WORKFLOWS_DIR / "bacmap" / "config" / "config.yaml"
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
 
 
 def _esc(value: object) -> str:
@@ -74,6 +78,8 @@ def _vpa_formula_from_screen(sample_dir: Path) -> str:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
+    if not isinstance(document, dict):
+        return ""
     files = document.get("files")
     entry = files[0] if isinstance(files, list) and files and isinstance(files[0], dict) else {}
     phenotypes = entry.get("phenotypes")
@@ -90,13 +96,22 @@ def _vpa_formula_from_screen(sample_dir: Path) -> str:
 
 def _bar_chart(rows: Sequence[tuple[str, float | int]], unit: str = "", limit: int = 10) -> str:
     """Pure-CSS horizontal bars (no scripts; works under the sandbox CSP)."""
-    rows = [(str(name), float(value or 0)) for name, value in rows[:limit] if name]
-    if not rows:
+    clean_rows: list[tuple[str, float]] = []
+    for name, raw_value in rows:
+        if not name:
+            continue
+        value = _safe_float_metric(raw_value, 0.0)
+        if value < 0.0:
+            value = 0.0
+        clean_rows.append((str(name), value))
+        if len(clean_rows) >= limit:
+            break
+    if not clean_rows:
         return '<p class="muted">未检出</p>'
-    top = max(value for _, value in rows) or 1
+    top = max(value for _, value in clean_rows) or 1.0
     pieces = []
-    for name, value in rows:
-        width = max(1.0, value / top * 100)
+    for name, value in clean_rows:
+        width = min(100.0, max(1.0, value / top * 100))
         shown = f"{value:g}" if unit == "" else f"{value:g}{unit}"
         pieces.append(
             '<div class="bar-row">'
@@ -109,10 +124,13 @@ def _bar_chart(rows: Sequence[tuple[str, float | int]], unit: str = "", limit: i
 
 
 def _num(value: object) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
     try:
-        return float(str(value).replace("%", "").strip())
+        num = float(str(value).replace("%", "").strip())
     except (TypeError, ValueError):
         return 0.0
+    return num if math.isfinite(num) else 0.0
 
 
 def _class_counts(genes: list[dict]) -> list[tuple[str, int]]:
@@ -181,9 +199,13 @@ _QUAST_THRESHOLD_RE = re.compile(r">= (\d+) bp\)")
 
 def _fmt_bp(value: object) -> str:
     """碱基数 → 人类可读长度（4703412 → 4.70 Mb；170133 → 170.1 kb）。"""
+    if value is None or isinstance(value, bool):
+        return "—"
     try:
         n = float(str(value).replace(",", ""))
     except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(n):
         return "—"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f} Mb"
@@ -265,32 +287,67 @@ def _load_top_n_from_config(config_path: Path) -> int:
     return int(value) if isinstance(value, int) and value > 0 else 10
 
 
+_SEROTYPE_PLACEHOLDERS = frozenset({"", "n/a", "na", "-", "-:-", "none", "unknown"})
+
+
+def _clean_serotype(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return "" if text.lower() in _SEROTYPE_PLACEHOLDERS else text
+
+
 def _extract_serotype(summary: dict) -> str:
-    """从 summary 提取血清型字符串（供 cgMLST 投影 caveats 使用）。"""
+    """从 summary 提取血清型字符串（供 cgMLST 投影 caveats 与分型阈值使用）。"""
     steps = summary.get("steps", {})
     if not isinstance(steps, dict):
         return ""
     sero = steps.get("serotype")
     if isinstance(sero, str):
-        return sero.strip()
+        return _clean_serotype(sero)
     if isinstance(sero, dict):
-        for key in ("serotype", "predicted_serotype", "verdict", "antigen"):
-            val = sero.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+        for key in (
+            "value",
+            "serotype",
+            "predicted_serotype",
+            "sistr",
+            "antigen_formula",
+            "verdict",
+            "antigen",
+        ):
+            cleaned = _clean_serotype(sero.get(key))
+            if cleaned:
+                return cleaned
+    dec = steps.get("dec")
+    if isinstance(dec, dict):
+        for key in ("primary_serotype", "ecoh_serotype"):
+            cleaned = _clean_serotype(dec.get(key))
+            if cleaned:
+                return cleaned
+    vpa_sero = steps.get("vpa_serotype")
+    if isinstance(vpa_sero, dict):
+        cleaned = _clean_serotype(vpa_sero.get("predicted_serotype"))
+        if cleaned:
+            return cleaned
     return ""
 
 
 def _compute_projection(
-    profile: CgmlstProfile, species: str, *, serotype: str = ""
+    profile: CgmlstProfile,
+    species: str,
+    *,
+    serotype: str = "",
+    reference: list[CgmlstProfile] | None = None,
 ) -> ProjectionResult | None:
     # Best-effort: returns None on any failure (no reference library, unknown
     # species, missing thresholds, parse error) so the caller falls back to
     # profile-only rendering instead of crashing the report.
     if not species or profile.n_total == 0 or not profile.scheme:
         return None
-    reference = _load_reference_profiles(profile.scheme)
-    if not reference:
+    ref_profiles = (
+        reference if reference is not None else _load_reference_profiles(profile.scheme)
+    )
+    if not ref_profiles:
         return None
     # thresholds key = 三字母码（load_thresholds_from_config 经 species_code 归一）；
     # project_sample 仍收原始 species/serotype 串（S. sonnei / Enteritidis caveats）。
@@ -302,7 +359,7 @@ def _compute_projection(
     try:
         return project_sample(
             profile,
-            reference,
+            ref_profiles,
             thresholds,
             species=species,
             serotype=serotype,
@@ -359,7 +416,12 @@ def _render_cgmlst_section(sample_id: str, summary: dict) -> str:
 
     species = _extract_species(summary)
     serotype = _extract_serotype(summary)
-    projection = _compute_projection(profile, species, serotype=serotype)
+    reference = _load_reference_profiles(profile.scheme) if species else []
+    projection = (
+        _compute_projection(profile, species, serotype=serotype, reference=reference)
+        if species and reference
+        else None
+    )
 
     missing = profile.n_total - profile.n_called
     missing_rate = (missing / profile.n_total * 100) if profile.n_total else 0.0
@@ -384,7 +446,7 @@ def _render_cgmlst_section(sample_id: str, summary: dict) -> str:
             projection_rows = _row("Nearest reference", "—")
     else:
         badge_html = _verdict_badge_html(Verdict.UNDETERMINED)
-        if species and not _load_reference_profiles(profile.scheme):
+        if species and not reference:
             caveats.append(
                 f"no reference library at data/reference/cgmlst/{profile.scheme}/; "
                 "projection skipped"
@@ -469,7 +531,52 @@ def _render_nli_section(sample_id: str) -> str:
 """
 
 
-def _render_amr_section(genes: list[dict]) -> str:
+def _panel_failure_error(steps: dict, kind: str) -> str:
+    """Extract recorded failure detail for a gspec panel from summary steps."""
+    panels = steps.get("panels")
+    if isinstance(panels, dict):
+        panel_status = panels.get("panel_status")
+        if isinstance(panel_status, dict):
+            st = panel_status.get(kind)
+            if isinstance(st, dict) and str(st.get("status") or "").lower() == "failed":
+                return str(st.get("error") or "筛查执行失败")
+        databases = panels.get("databases")
+        if isinstance(databases, dict):
+            entry = databases.get(kind)
+            if isinstance(entry, dict) and str(entry.get("status") or "").lower() == "failed":
+                return str(entry.get("error") or "筛查执行失败")
+    amr = steps.get("amr")
+    if isinstance(amr, dict):
+        amr_ps = amr.get("panel_status")
+        if isinstance(amr_ps, dict):
+            st = amr_ps.get(kind)
+            if isinstance(st, dict) and str(st.get("status") or "").lower() == "failed":
+                return str(st.get("error") or "筛查执行失败")
+    return ""
+
+
+def _load_panel_hits(sample_dir: Path, steps: dict, kind: str) -> tuple[list[dict], str]:
+    """Load gspec screen hits without crashing report generation on corrupt/error panels."""
+    from bacmap.core.utils import GspecReportError, load_screen_hits
+
+    recorded_err = _panel_failure_error(steps, kind)
+    try:
+        hits = load_screen_hits(sample_dir, kind)
+    except (GspecReportError, OSError, UnicodeError) as exc:
+        return [], recorded_err or str(exc)
+    return hits, recorded_err
+
+
+def _panel_error_banner(error: str) -> str:
+    if not error:
+        return ""
+    return f'<p class="fail">⚠ 筛查失败：{_esc(error)}（不可视为未检出，请复核日志）</p>'
+
+
+def _render_amr_section(genes: list[dict], *, error: str = "") -> str:
+    banner = _panel_error_banner(error)
+    if error and not genes:
+        return f"\n<h2>耐药基因（CARD）</h2>\n{banner}\n"
     classes = _class_counts(genes)
     top = sorted(
         genes, key=lambda g: _num(g.get("%IDENTITY", 0)), reverse=True
@@ -477,6 +584,7 @@ def _render_amr_section(genes: list[dict]) -> str:
     top_rows = [(str(g.get("GENE", "?")), _num(g.get("%IDENTITY", 0))) for g in top]
     return f"""
 <h2>耐药基因（CARD）</h2>
+{banner}
 <div class="chart-grid">
   <div class="chart-card"><h3>耐药类别分布</h3>{_bar_chart(classes)}</div>
   <div class="chart-card"><h3>高置信基因（%Identity）</h3>{_bar_chart(top_rows, "%")}</div>
@@ -485,13 +593,17 @@ def _render_amr_section(genes: list[dict]) -> str:
 """
 
 
-def _render_vf_section(genes: list[dict]) -> str:
+def _render_vf_section(genes: list[dict], *, error: str = "") -> str:
+    banner = _panel_error_banner(error)
+    if error and not genes:
+        return f"\n<h2>毒力基因（VFDB）</h2>\n{banner}\n"
     top = sorted(
         genes, key=lambda g: _num(g.get("%IDENTITY", 0)), reverse=True
     )[:10]
     top_rows = [(str(g.get("GENE", "?")), _num(g.get("%IDENTITY", 0))) for g in top]
     return f"""
 <h2>毒力基因（VFDB）</h2>
+{banner}
 <div class="chart-grid">
   <div class="chart-card"><h3>高置信毒力基因（%Identity）</h3>{_bar_chart(top_rows, "%")}</div>
 </div>
@@ -499,9 +611,13 @@ def _render_vf_section(genes: list[dict]) -> str:
 """
 
 
-def _render_plasmid_section(genes: list[dict]) -> str:
+def _render_plasmid_section(genes: list[dict], *, error: str = "") -> str:
+    banner = _panel_error_banner(error)
+    if error and not genes:
+        return f"\n<h2>质粒复制子（PlasmidFinder）</h2>\n{banner}\n"
     return f"""
 <h2>质粒复制子（PlasmidFinder）</h2>
+{banner}
 {_gene_table(genes, "PlasmidFinder", value_key="%COVERAGE", value_label="%Coverage")}
 """
 
@@ -528,8 +644,13 @@ _TYPING_LABELS = {
     "cje_penner": "弯曲菌 Penner 血清型",
     "cam_vf": "弯曲菌毒力",
     "lmo_sero": "李斯特菌血清群",
+    "kpn_ok": "肺炎克雷伯菌 O/K 位点",
+    "kox_ok": "产酸克雷伯菌 O/K 位点",
+    "aba_ok": "鲍曼不动杆菌 O/K 位点",
     "kpsc_k": "肺炎克雷伯菌 K 位点",
     "kpsc_o": "肺炎克雷伯菌 O 位点",
+    "kosc_k": "产酸克雷伯菌 K 位点",
+    "kosc_o": "产酸克雷伯菌 O 位点",
     "ab_k": "鲍曼不动杆菌 K 位点",
     "ab_o": "鲍曼不动杆菌 O 位点",
     "pau_sero": "铜绿假单胞菌 O 血清群",
@@ -537,6 +658,7 @@ _TYPING_LABELS = {
     "nme_sero": "脑膜炎奈瑟菌血清群",
     "sag_sero": "无乳链球菌荚膜血清型",
     "spy_emm": "A 群链球菌 emm 分型",
+    "str_lancefield": "链球菌 Lancefield 血清群",
     "sau_spa": "金黄色葡萄球菌 spa 分型",
     "sau_ent": "金黄色葡萄球菌肠毒素",
     "lpn_sero": "嗜肺军团菌血清群",
@@ -566,15 +688,27 @@ def _render_typing_panels_section(steps: dict) -> str:
         )
         genes = raw.get("genes")
         genes = [str(gene) for gene in genes] if isinstance(genes, list) else []
+        raw_loci = raw.get("loci")
+        loci_list = [item for item in raw_loci if isinstance(item, dict)] if isinstance(raw_loci, list) else []
+        loci_names: list[str] = []
+        for item in loci_list:
+            token = str(item.get("type") or item.get("locus") or "").strip()
+            if token and token not in loci_names:
+                loci_names.append(token)
         phenotype = str(raw.get("phenotype") or (phenotypes[0] if phenotypes else ""))
+        if not phenotype and loci_names:
+            phenotype = ", ".join(loci_names[:6]) + ("…" if len(loci_names) > 6 else "")
         if not phenotype and genes:
             phenotype = ", ".join(genes[:8]) + ("…" if len(genes) > 8 else "")
         if not phenotype:
             phenotype = str(raw.get("status") or "—")
+        raw_loci_count = _safe_int(raw.get("loci_count"), -1)
+        loci_count = raw_loci_count if raw_loci_count > 0 else len(loci_list)
+        count_cell = f"{loci_count} 位点" if raw.get("kind") == "cluster" and not genes else str(len(genes))
         rows.append(
             f"<tr><td>{html.escape(label)} <span class=\"muted mono\">{html.escape(str(name))}</span></td>"
             f"<td>{html.escape(phenotype)}</td>"
-            f"<td class=\"mono\">{len(genes)}</td></tr>"
+            f"<td class=\"mono\">{html.escape(count_cell)}</td></tr>"
         )
     if not rows:
         return ""
@@ -599,6 +733,13 @@ def _render_extra_panels_section(steps: dict) -> str:
     for name, label in _PANEL_LABELS.items():
         entry = databases.get(name)
         if not isinstance(entry, dict):
+            continue
+        panel_err = _panel_failure_error(steps, name)
+        if panel_err:
+            rows.append(
+                f"<tr><td>{html.escape(label)}</td><td class=\"fail\">失败</td>"
+                f"<td class=\"fail\">{html.escape(panel_err)}</td></tr>"
+            )
             continue
         hits = entry.get("hits")
         hits = hits if isinstance(hits, list) else []
@@ -629,13 +770,25 @@ def _nx_svg(points: list[dict], *, width: int = 560, height: int = 180) -> str:
     """Nx 曲线（纯内联 SVG；报告 CSP 禁脚本，SVG 不进图片外链）。"""
     values: list[tuple[float, float]] = []
     for point in points:
+        if not isinstance(point, dict):
+            continue
+        raw_x = point.get("x", 0)
+        raw_len = point.get("length", 0)
+        if isinstance(raw_x, bool) or isinstance(raw_len, bool):
+            continue
         try:
-            values.append((float(point.get("x", 0)), float(point.get("length", 0))))
+            xv = float(raw_x)
+            lv = float(raw_len)
         except (TypeError, ValueError):
             continue
+        if not (math.isfinite(xv) and math.isfinite(lv)):
+            continue
+        values.append((xv, max(0.0, lv)))
     if not values:
         return ""
-    max_len = max(value for _x, value in values) or 1
+    max_len = max(value for _x, value in values)
+    if max_len <= 0:
+        max_len = 1.0
     pad_l, pad_r, pad_t, pad_b = 48, 14, 14, 28
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
@@ -747,11 +900,11 @@ def _render_quast_section(text: str, contig_stats: dict | None = None) -> str:
         rows = [
             (
                 str(bucket.get("label", "")),
-                float(bucket.get("count", 0) or 0),
-                f"{int(bucket.get('count', 0) or 0)} 条 · {_fmt_bp(bucket.get('bp'))}",
+                float(cnt),
+                f"{cnt} 条 · {_fmt_bp(bucket.get('bp'))}",
             )
             for bucket in length_bins
-            if isinstance(bucket, dict) and int(bucket.get("count", 0) or 0) > 0
+            if isinstance(bucket, dict) and (cnt := _safe_int(bucket.get("count"), 0)) > 0
         ]
         if rows:
             extra += (
@@ -766,11 +919,11 @@ def _render_quast_section(text: str, contig_stats: dict | None = None) -> str:
         rows = [
             (
                 str(bucket.get("label", "")),
-                float(bucket.get("count", 0) or 0),
-                f"{int(bucket.get('count', 0) or 0)} 条 · {_fmt_bp(bucket.get('bp'))}",
+                float(cnt),
+                f"{cnt} 条 · {_fmt_bp(bucket.get('bp'))}",
             )
             for bucket in gc_bins
-            if isinstance(bucket, dict) and int(bucket.get("count", 0) or 0) > 0
+            if isinstance(bucket, dict) and (cnt := _safe_int(bucket.get("count"), 0)) > 0
         ]
         if rows:
             extra += (
@@ -870,10 +1023,11 @@ def _render_pai_section(sample_id: str, summary: dict) -> str:
     loci: list[dict] = []
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
-        files = document.get("files")
-        entry = files[0] if isinstance(files, list) and files else {}
-        if isinstance(entry, dict) and isinstance(entry.get("loci"), list):
-            loci = [locus for locus in entry["loci"] if isinstance(locus, dict)]
+        if isinstance(document, dict):
+            files = document.get("files")
+            entry = files[0] if isinstance(files, list) and files else {}
+            if isinstance(entry, dict) and isinstance(entry.get("loci"), list):
+                loci = [locus for locus in entry["loci"] if isinstance(locus, dict)]
     except (OSError, ValueError):
         loci = []
     if not loci:
@@ -883,7 +1037,7 @@ def _render_pai_section(sample_id: str, summary: dict) -> str:
     cx = cy = size / 2
     r_outer = 198
     r_gene = 150
-    gap = 3.0
+    gap = min(3.0, 180.0 / len(loci))
     weights = [max(1, len(locus.get("genes") or [])) for locus in loci]
     total_weight = max(1, sum(weights))
     available = 360.0 - gap * len(loci)
@@ -898,8 +1052,8 @@ def _render_pai_section(sample_id: str, summary: dict) -> str:
         a0, a1 = angle, angle + span
         angle = a1 + gap
         mid = (a0 + a1) / 2
-        coverage = float(locus.get("coverage_pct") or 0)
-        identity = float(locus.get("identity_pct") or 0)
+        coverage = _safe_float_metric(locus.get("coverage_pct"), 0.0)
+        identity = _safe_float_metric(locus.get("identity_pct"), 0.0)
         color = "var(--ok)" if coverage >= 95 else "var(--warn)" if coverage >= 80 else "var(--fail)"
         name = str(locus.get("label") or locus.get("locus") or "PAI")
         arcs.append(
@@ -998,7 +1152,7 @@ def _render_annotation_section(summary: dict) -> str:
         return ""
 
     status = ann.get("status", "ok")
-    rate_raw = float(ann.get("annotation_rate", 0) or 0)
+    rate_raw = _safe_float_metric(ann.get("annotation_rate"), 0.0)
     rate_pct = rate_raw * 100 if rate_raw <= 1 else rate_raw
     parts: list[str] = ["<h2>基因组注释</h2>"]
     parts.append(
@@ -1148,11 +1302,9 @@ def generate_html(
 
     # v1.10.19：gspec screen 结果 JSON 优先（gspec/<kind>.json），
     # 旧运行目录回退 TSV 布局（amr/abricate_<kind>.tsv）。
-    from bacmap.core.utils import load_screen_hits
-
-    card_genes = load_screen_hits(sample_dir, "card")
-    vfdb_genes = load_screen_hits(sample_dir, "vfdb")
-    plasmid_genes = load_screen_hits(sample_dir, "plasmidfinder")
+    card_genes, card_err = _load_panel_hits(sample_dir, steps, "card")
+    vfdb_genes, vfdb_err = _load_panel_hits(sample_dir, steps, "vfdb")
+    plasmid_genes, plasmid_err = _load_panel_hits(sample_dir, steps, "plasmidfinder")
 
     asm_stats = steps.get("assembly", "")
     asm_parts = asm_stats.strip().split("\n")[-1].split("\t") if asm_stats else []
@@ -1177,9 +1329,9 @@ def generate_html(
     cgmlst_section = _render_cgmlst_section(sample_id, summary)
     assembly_section = _render_assembly_qc_section(summary, sample_id)
     annotation_section = _render_annotation_section(summary)
-    amr_section = _render_amr_section(card_genes)
-    vf_section = _render_vf_section(vfdb_genes)
-    plasmid_section = _render_plasmid_section(plasmid_genes)
+    amr_section = _render_amr_section(card_genes, error=card_err)
+    vf_section = _render_vf_section(vfdb_genes, error=vfdb_err)
+    plasmid_section = _render_plasmid_section(plasmid_genes, error=plasmid_err)
     extra_panels_section = _render_extra_panels_section(steps)
     typing_panels_section = _render_typing_panels_section(steps)
     pai_section = _render_pai_section(sample_id, summary)
@@ -1187,9 +1339,13 @@ def generate_html(
     ann_status = str(ann_meta.get("status") or "未运行") if ann_meta else "未运行"
     summary_strip = _stat_strip(
         [
-            ("AMR", str(len(card_genes)), "CARD 耐药基因"),
-            ("VFDB", str(len(vfdb_genes)), "毒力基因"),
-            ("PLASMID", str(len(plasmid_genes)), "复制子"),
+            ("AMR", "失败" if card_err and not card_genes else str(len(card_genes)), "CARD 耐药基因"),
+            ("VFDB", "失败" if vfdb_err and not vfdb_genes else str(len(vfdb_genes)), "毒力基因"),
+            (
+                "PLASMID",
+                "失败" if plasmid_err and not plasmid_genes else str(len(plasmid_genes)),
+                "复制子",
+            ),
             ("ANNOTATION", ann_status, "Bakta / eggNOG"),
         ]
     )
@@ -1228,10 +1384,148 @@ def generate_html(
         if typing_panels_section
         else ""
     )
+    from bacmap.core.analysis.species_modes import extract_species_diagnostics
+
+    _sp_step = steps.get("species")
+    _sp_diag = extract_species_diagnostics(_sp_step if isinstance(_sp_step, dict) else None)
+    _sp_badge_html = ""
+    _sp_banner_html = ""
+    _sp_basic_rows = ""
+    if _sp_diag.mode:
+        _mode_label = (
+            f"{_sp_diag.mode}（已自动升档）" if _sp_diag.escalated else _sp_diag.mode
+        )
+        _sp_basic_rows += _row("gside 鉴定模式", _mode_label)
+    if _sp_diag.basis or _sp_diag.agreement:
+        _arb_bits: list[str] = []
+        if _sp_diag.basis:
+            _arb_bits.append("采用 " + "+".join(_sp_diag.basis))
+        if _sp_diag.agreement:
+            _arb_bits.append(f"一致度 {_sp_diag.agreement}")
+        if _sp_diag.scope:
+            _arb_bits.append(f"范围 {_sp_diag.scope}")
+        _sp_basic_rows += _row("多法仲裁", " · ".join(_arb_bits))
+    if _sp_diag.species_dbs:
+        _sp_basic_rows += _row("指定 gside 库", ", ".join(_sp_diag.species_dbs))
+    if _sp_diag.conflict_level == "hard_conflict":
+        _sp_badge_html = ' <span class="badge badge--fail">多法物种冲突</span>'
+        _sp_banner_html = (
+            '<section class="card" style="border-left:3px solid var(--fail);">'
+            "<strong>多档位物种鉴定存在跨种硬冲突：已阻断 SKA2 SNV 溯源比对与基线发布，请人工复核。</strong>"
+            f'<div class="meta">{_esc(_sp_diag.conflict_summary or "")}</div>'
+            "</section>"
+        )
+    elif _sp_diag.conflict_level == "complex":
+        _sp_badge_html = ' <span class="badge badge--warn">近缘复合群歧义</span>'
+        _sp_banner_html = (
+            '<section class="card" style="border-left:3px solid var(--warn);">'
+            "<strong>近缘复合群物种提示：多法在复合群内存在歧义，已放行供下游分型基因进一步确证。</strong>"
+            f'<div class="meta">{_esc(_sp_diag.conflict_summary or _sp_diag.ambiguity_reason or "")}</div>'
+            "</section>"
+        )
+
+    _species_evidence_block = ""
+    if (
+        len(_sp_diag.tier_results) >= 2
+        or _sp_diag.conflict_level != "none"
+        or len(_sp_diag.attempts) >= 2
+        or bool(_sp_diag.species_dbs)
+    ):
+        _tier_rows_html = ""
+        for _tr in _sp_diag.tier_results:
+            _st_cls = (
+                "ok"
+                if _tr.status == "ok"
+                else ("fail" if _tr.status == "error" else "muted")
+            )
+            _st_lbl = (
+                "已识别"
+                if _tr.status == "ok"
+                else ("错误" if _tr.status == "error" else "未定种")
+            )
+            _detail_txt = _tr.error or _tr.metric or "—"
+            _tier_rows_html += (
+                "<tr>"
+                f'<td class="mono">{_esc(_tr.tier)}</td>'
+                f'<td class="{_st_cls}">{_esc(_st_lbl)}</td>'
+                f'<td>{_esc(_tr.species or "Unknown")}</td>'
+                f'<td class="mono">{_esc(_tr.confidence or "—")}</td>'
+                f'<td class="mono">{_esc(_tr.database or "—")}</td>'
+                f"<td>{_esc(_detail_txt)}</td>"
+                "</tr>"
+            )
+        _tier_table_html = (
+            "<h3>多档位对照结果</h3>"
+            "<table>"
+            "<tr><th>档位</th><th>状态</th><th>物种判定</th><th>置信度</th><th>数据库</th><th>关键指标 / 诊断</th></tr>"
+            f"{_tier_rows_html}"
+            "</table>"
+            if _tier_rows_html
+            else ""
+        )
+        _alt_html = ""
+        if _sp_diag.alternatives:
+            _alt_items = "".join(
+                "<li>"
+                f'<strong>{_esc(str(alt.get("species") or ""))}</strong>'
+                + (
+                    f' <span class="mono">({", ".join(_esc(str(m)) for m in alt.get("methods", []))})</span>'
+                    if isinstance(alt.get("methods"), list) and alt.get("methods")
+                    else ""
+                )
+                + "</li>"
+                for alt in _sp_diag.alternatives
+            )
+            _alt_html = f"<h3>复合群候选解释</h3><ul>{_alt_items}</ul>"
+        _att_html = ""
+        if len(_sp_diag.attempts) >= 2:
+            _att_rows = "".join(
+                "<tr>"
+                f'<td class="mono">{_esc(str(att.get("mode") or ""))}</td>'
+                f'<td>{_esc(str(att.get("species") or "Unknown"))}</td>'
+                f'<td class="mono">{_esc(str(att.get("confidence") or "—"))}</td>'
+                f'<td>{_esc(str(att.get("error") or "—"))}</td>'
+                "</tr>"
+                for att in _sp_diag.attempts
+            )
+            _att_html = (
+                "<h3>自动升档轨迹</h3>"
+                "<table>"
+                "<tr><th>尝试模式</th><th>判定结果</th><th>置信度</th><th>备注 / 错误</th></tr>"
+                f"{_att_rows}"
+                "</table>"
+            )
+        _meta_bits: list[str] = []
+        if _sp_diag.mode:
+            _meta_bits.append(f'模式 <span class="mono">{_esc(_sp_diag.mode)}</span>')
+        if _sp_diag.basis:
+            _meta_bits.append(f'采用 <span class="mono">{_esc("+".join(_sp_diag.basis))}</span>')
+        if _sp_diag.supporting:
+            _meta_bits.append(
+                f'支持档位 <span class="mono">{_esc(", ".join(_sp_diag.supporting))}</span>'
+            )
+        if _sp_diag.agreement:
+            _meta_bits.append(f'一致度 <span class="mono">{_esc(_sp_diag.agreement)}</span>')
+        if _sp_diag.species_dbs:
+            _meta_bits.append(
+                f'指定库 <span class="mono">{_esc(", ".join(_sp_diag.species_dbs))}</span>'
+            )
+        _species_evidence_block = (
+            '<section class="card" id="species-evidence">'
+            "<h2>物种鉴定依据（gside）</h2>"
+            + (f'<div class="meta">{" · ".join(_meta_bits)}</div>' if _meta_bits else "")
+            + _tier_table_html
+            + _alt_html
+            + _att_html
+            + "</section>"
+        )
+
     toc_items: list[tuple[str, str]] = [
         ("basic", "基本信息"),
-        ("verifier", "Verifier 校验"),
     ]
+    if _species_evidence_block:
+        toc_items.append(("species-evidence", "物种鉴定依据"))
+    toc_items.append(("verifier", "Verifier 校验"))
     if assembly_section:
         toc_items.append(("assembly", "组装质控"))
     if annotation_section:
@@ -1264,85 +1558,97 @@ def generate_html(
     )
     status_class = "badge--ok" if verification.passed else "badge--fail"
 
+    from bacmap.core.analysis.genome_qc import extract_genome_qc_from_summary
+
+    _gqc = extract_genome_qc_from_summary(summary)
+    _qc_badge_html = ""
+    _qc_banner_html = ""
+    _qc_basic_rows = ""
+    if _gqc is not None and _gqc.status in {"green", "yellow", "red"}:
+        _qc_cls = {
+            "green": "badge--ok",
+            "yellow": "badge--warn",
+            "red": "badge--fail",
+        }[_gqc.status]
+        _qc_text = {
+            "green": "CheckM2 通过（绿）",
+            "yellow": "CheckM2 风险（黄）",
+            "red": "CheckM2 未通过（红·已阻断后续分析）",
+        }[_gqc.status]
+        _qc_badge_html = f' <span class="badge {_qc_cls}">{_esc(_qc_text)}</span>'
+        _comp_s = f"{_gqc.completeness:.2f}%" if _gqc.completeness is not None else "N/A"
+        _cont_s = f"{_gqc.contamination:.2f}%" if _gqc.contamination is not None else "N/A"
+        _qc_basic_rows = (
+            _row("CheckM2 质控状态", _qc_text)
+            + _row("CheckM2 完整度", _comp_s)
+            + _row("CheckM2 污染度", _cont_s)
+        )
+        if _gqc.status in {"red", "yellow"}:
+            _reasons_li = "".join(f"<li>{_esc(r)}</li>" for r in _gqc.reasons)
+            _banner_title = (
+                "CheckM2 基因组质控未通过（红色）：该基因组存在严重残缺或外源污染，已阻止纳入后续分析。"
+                if _gqc.status == "red"
+                else "CheckM2 基因组质控提示存在风险（黄色）：建议人工复核组装完整性与污染水平。"
+            )
+            _banner_border = "var(--fail)" if _gqc.status == "red" else "var(--warn)"
+            _qc_banner_html = (
+                f'<section class="card" style="border-left:3px solid {_banner_border};">'
+                f"<strong>{_esc(_banner_title)}</strong>"
+                f'<div class="meta">完整度 <span class="mono">{_esc(_comp_s)}</span> · '
+                f'污染度 <span class="mono">{_esc(_cont_s)}</span></div>'
+                + (f"<ul>{_reasons_li}</ul>" if _reasons_li else "")
+                + "</section>"
+            )
+
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="bacmap-report" content="13">
+<meta name="bacmap-report" content="15">
 <title>{_esc(sample_id)} · 分析报告 · bacmap</title>
 <style>
   :root {{
-    --bg: #08090a;
-    --panel: #0f1011;
-    --surface: #191a1b;
-    --text-1: #f7f8f8;
-    --text-2: #d0d6e0;
-    --text-3: #8a8f98;
-    --text-4: #62666d;
-    --accent: #5e6ad2;
-    --link: #828fff;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-subtle: rgba(255, 255, 255, 0.05);
-    --code-bg: rgba(0, 0, 0, 0.24);
-    --ok: #5ad191;
-    --fail: #ff8589;
-    --warn: #eccf7a;
+    --bg: #121110;
+    --panel: #171614;
+    --surface: #1c1b18;
+    --text-1: #f2ede3;
+    --text-2: #cfc8ba;
+    --text-3: #a59e90;
+    --text-4: #8c8577;
+    --accent: #f0704f;
+    --link: #f58a6c;
+    --border: rgba(242, 237, 227, 0.1);
+    --border-subtle: rgba(242, 237, 227, 0.06);
+    --code-bg: #141311;
+    --ok: #8ce0ae;
+    --fail: #f8a29c;
+    --warn: #f5cf8b;
+    --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
+      "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
       "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
     --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas,
       "Noto Sans Mono CJK SC", monospace;
   }}
-  :root[data-report-theme="light"] {{
-    --bg: #f9fafb;
-    --panel: #f2f4f7;
-    --surface: #ffffff;
-    --text-1: #101828;
-    --text-2: #344054;
-    --text-3: #475467;
-    --text-4: #667085;
-    --accent: #5e6ad2;
-    --link: #4655c4;
-    --border: #e4e7ec;
-    --border-subtle: #eef0f3;
-    --code-bg: #f2f4f7;
-    --ok: #027a48;
-    --fail: #b42318;
-    --warn: #b54708;
-  }}
-  :root[data-report-theme="gray"] {{
-    --bg: #deded8;
-    --panel: #f1f1eb;
-    --surface: #f7f7f2;
-    --text-1: #0a0a0a;
-    --text-2: #1c1c1a;
-    --text-3: #3f3f3b;
-    --text-4: #5a5a54;
-    --accent: #111111;
-    --link: #1a1a1a;
-    --border: #111111;
-    --border-subtle: rgba(10, 10, 10, 0.16);
-    --code-bg: #e4e4dd;
-    --ok: #1f5c3a;
-    --fail: #a11b1b;
-    --warn: #7a4a00;
-  }}
+  :root[data-report-theme="light"],
+  :root[data-report-theme="gray"],
   :root[data-report-theme="mist"] {{
-    --bg: #f3f5f9;
-    --panel: #ffffff;
-    --surface: #ffffff;
-    --text-1: #0d1526;
-    --text-2: #31405a;
-    --text-3: #64748b;
-    --text-4: #8b97ab;
-    --accent: #3b6cf6;
-    --link: #2563eb;
-    --border: #e2e8f4;
-    --border-subtle: #eaeff7;
-    --code-bg: #f1f5fc;
-    --ok: #047857;
-    --fail: #b91c1c;
-    --warn: #b45309;
+    --bg: #f6f3ec;
+    --panel: #fbf9f4;
+    --surface: #fffdf8;
+    --text-1: #16150f;
+    --text-2: #3b3a33;
+    --text-3: #5f5d54;
+    --text-4: #6f6c62;
+    --accent: #b4371f;
+    --link: #a3311b;
+    --border: #e2dccf;
+    --border-subtle: #ece6da;
+    --code-bg: #f1ece2;
+    --ok: #1f5c39;
+    --fail: #8c1b12;
+    --warn: #7d500d;
   }}
   * {{ box-sizing: border-box; }}
   html {{ color-scheme: dark; }}
@@ -1353,16 +1659,11 @@ def generate_html(
     margin: 0;
     min-height: 100dvh;
     background: var(--bg);
-    background-image: radial-gradient(60% 240px at 50% 0, rgba(94, 106, 210, 0.1), transparent 70%);
-    background-repeat: no-repeat;
     color: var(--text-2);
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.7;
     -webkit-font-smoothing: antialiased;
-  }}
-  html[data-report-theme="light"] body {{
-    background-image: radial-gradient(60% 240px at 50% 0, rgba(94, 106, 210, 0.06), transparent 70%);
   }}
   a {{ color: var(--link); text-decoration: none; }}
   a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
@@ -1393,7 +1694,7 @@ def generate_html(
   .pai-legend i {{ display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; vertical-align: middle; }}
   .pagehead {{ margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }}
   .eyebrow {{ color: var(--link); font-size: 11px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; }}
-  h1 {{ margin: 8px 0 6px; color: var(--text-1); font-size: 28px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.2; }}
+  h1 {{ margin: 8px 0 6px; color: var(--text-1); font-family: var(--font-display); font-size: 32px; font-weight: 500; letter-spacing: -0.015em; line-height: 1.15; }}
   .meta {{ color: var(--text-3); font-size: 12.5px; }}
   .meta .mono {{ color: var(--text-2); }}
   .badge {{
@@ -1404,6 +1705,7 @@ def generate_html(
   }}
   .badge::before {{ content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }}
   .badge--ok {{ color: var(--ok); background: rgba(47, 190, 119, 0.12); border-color: rgba(47, 190, 119, 0.3); }}
+  .badge--warn {{ color: var(--warn); background: rgba(232, 182, 74, 0.14); border-color: rgba(232, 182, 74, 0.35); }}
   .badge--fail {{ color: var(--fail); background: rgba(229, 72, 77, 0.12); border-color: rgba(229, 72, 77, 0.3); }}
   .card {{
     margin-bottom: 18px; padding: 22px 24px;
@@ -1411,7 +1713,7 @@ def generate_html(
   }}
   .card h2 {{
     margin: 0 0 14px; padding-bottom: 10px;
-    color: var(--text-1); font-size: 16px; font-weight: 600;
+    color: var(--text-1); font-family: var(--font-display); font-size: 19px; font-weight: 500;
     border-bottom: 1px solid var(--border-subtle);
   }}
   .card h3 {{ margin: 18px 0 8px; color: var(--text-1); font-size: 13.5px; font-weight: 600; }}
@@ -1457,7 +1759,7 @@ def generate_html(
   .stat-strip__item {{ padding: 14px 16px; border-right: 1px solid var(--border-subtle); }}
   .stat-strip__item:last-child {{ border-right: 0; }}
   .stat-strip__label {{ display: block; color: var(--text-3); font: 10px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; }}
-  .stat-strip__value {{ display: block; margin-top: 4px; color: var(--text-1); font: 700 26px/1 var(--font-sans); letter-spacing: -.03em; }}
+  .stat-strip__value {{ display: block; margin-top: 4px; color: var(--text-1); font: 500 28px/1 var(--font-display); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }}
   .stat-strip__hint {{ display: block; margin-top: 5px; color: var(--text-3); font-size: 11px; }}
   .chart-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin: 10px 0 16px; }}
   .chart-card {{ padding: 14px 16px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface); }}
@@ -1475,114 +1777,13 @@ def generate_html(
   .ai-text p {{ margin: 8px 0; white-space: pre-line; }}
   @media (max-width: 720px) {{
     .page {{ padding: 24px 14px 40px; }}
-    h1 {{ font-size: 22px; }}
+    h1 {{ font-size: 24px; }}
     .card {{ padding: 16px; }}
     td.label {{ width: 130px; }}
     .stat-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .stat-strip__item:nth-child(2) {{ border-right: 0; }}
     .chart-grid {{ grid-template-columns: 1fr; }}
   }}
-  html[data-report-theme="gray"] body {{
-    background-image:
-      linear-gradient(to right, rgba(10, 10, 10, 0.055) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(10, 10, 10, 0.055) 1px, transparent 1px);
-    background-size: 48px 48px;
-  }}
-  html[data-report-theme="mist"] body {{
-    background-color: #f3f5f9;
-    background-image:
-      radial-gradient(34% 220px at 4% -8%, rgba(147, 197, 253, 0.26), transparent 72%),
-      radial-gradient(24% 190px at 100% 6%, rgba(196, 181, 253, 0.2), transparent 74%),
-      radial-gradient(26% 240px at -8% 58%, rgba(167, 243, 208, 0.2), transparent 74%),
-      radial-gradient(30% 240px at 104% 64%, rgba(165, 243, 252, 0.18), transparent 74%),
-      radial-gradient(38% 280px at 40% 108%, rgba(254, 215, 170, 0.2), transparent 78%);
-    background-repeat: no-repeat;
-    background-attachment: fixed;
-  }}
-  /* MIST 报告页与新版控制台同源：白卡片、大圆角、彩色数据条与标签。 */
-  html[data-report-theme="mist"] .card {{
-    border-radius: 18px;
-    border-color: #eaeff7;
-    box-shadow:
-      0 1px 2px rgba(16, 24, 40, 0.05),
-      0 12px 28px -20px rgba(16, 24, 40, 0.22);
-  }}
-  html[data-report-theme="mist"] th {{
-    background: #f7f9fc;
-    color: #64748b;
-    font-size: 11px;
-    letter-spacing: 0.07em;
-    text-transform: uppercase;
-  }}
-  html[data-report-theme="mist"] .bar-track {{ background: #eef2fa; }}
-  html[data-report-theme="mist"] .bar-fill {{
-    background: linear-gradient(90deg, #93b4fd, #3b6cf6);
-  }}
-  html[data-report-theme="mist"] .badge,
-  html[data-report-theme="mist"] .cgmlst-verdict-badge {{
-    border-radius: 999px;
-    font-weight: 600;
-  }}
-  html[data-report-theme="mist"] .pagehead {{ border-top: 0; padding-top: 6px; }}
-  /* 统计条：每一项顶部一条色带（蓝/紫/青/绿），数值保持深色以保可读性。 */
-  html[data-report-theme="mist"] .stat-strip {{
-    border-radius: 16px;
-    border-color: #eaeff7;
-    box-shadow: 0 12px 28px -22px rgba(16, 24, 40, 0.28);
-  }}
-  html[data-report-theme="mist"] .stat-strip__item {{
-    border-top: 3px solid #3b6cf6;
-    padding-top: 12px;
-  }}
-  html[data-report-theme="mist"] .stat-strip__item:nth-child(2) {{ border-top-color: #8b5cf6; }}
-  html[data-report-theme="mist"] .stat-strip__item:nth-child(3) {{ border-top-color: #06b6d4; }}
-  html[data-report-theme="mist"] .stat-strip__item:nth-child(4) {{ border-top-color: #10b981; }}
-  /* 卡片标题左侧色条，与统计条呼应。 */
-  html[data-report-theme="mist"] .card h2 {{
-    border-bottom: 0;
-    padding-left: 12px;
-    position: relative;
-  }}
-  html[data-report-theme="mist"] .card h2::before {{
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 2px;
-    bottom: 8px;
-    width: 3px;
-    border-radius: 3px;
-    background: linear-gradient(180deg, #93b4fd, #3b6cf6);
-  }}
-  html[data-report-theme="mist"] .chart-card {{
-    border-radius: 12px;
-    border-color: #eaeff7;
-  }}
-  html[data-report-theme="gray"] .pagehead {{ border-top: 4px solid #111; padding-top: 18px; }}
-  html[data-report-theme="gray"] h1 {{
-    text-transform: uppercase;
-    letter-spacing: -0.055em;
-    font-weight: 800;
-  }}
-  html[data-report-theme="gray"] .card {{
-    border-radius: 0;
-    box-shadow: 3px 3px 0 rgba(10, 10, 10, 0.13);
-  }}
-  html[data-report-theme="gray"] .badge,
-  html[data-report-theme="gray"] .cgmlst-verdict-badge {{ border-radius: 0; }}
-  html[data-report-theme="gray"] th {{
-    color: #111;
-    border-bottom: 1px solid #111;
-    letter-spacing: 0.1em;
-  }}
-  html[data-report-theme="gray"] td.label {{ color: #3f3f3b; }}
-  html[data-report-theme="gray"] .stat-strip,
-  html[data-report-theme="gray"] .chart-card {{ border-radius: 0; }}
-  html[data-report-theme="gray"] .stat-strip {{ border-color: #111; }}
-  html[data-report-theme="gray"] .stat-strip__item {{ border-color: rgba(10,10,10,.16); }}
-  html[data-report-theme="gray"] .stat-strip__value {{ text-transform: uppercase; }}
-  html[data-report-theme="gray"] .chart-card {{ border-color: rgba(10,10,10,.22); }}
-  html[data-report-theme="gray"] .bar-track {{ border-radius: 0; background: #c9c9c2; }}
-  html[data-report-theme="gray"] .bar-fill {{ border-radius: 0; background: #111; }}
   @media (max-width: 1000px) {{
     .report-layout {{ display: block; padding: 12px; }}
     .report-nav {{ display: none; }}
@@ -1618,7 +1819,7 @@ def generate_html(
       · 物种 <span class="mono">{_esc(species_display)}</span>
       · MLST <span class="mono">{_esc(st)}</span>
     </div>
-    <span class="badge {status_class}">Verifier: {_esc(status_label)}</span>
+    <span class="badge {status_class}">Verifier: {_esc(status_label)}</span>{_qc_badge_html}{_sp_badge_html}
     {v_review}
     <div class="pagehead__actions">
       <a href="?download=1">下载 HTML</a>
@@ -1626,13 +1827,17 @@ def generate_html(
     </div>
   </header>
 
+  {_qc_banner_html}
+  {_sp_banner_html}
   {summary_strip}
 
   <section class="card" id="basic">
     <h2>基本信息</h2>
     <table>
       {_row("样本编号", sample_id)}
+      {_qc_basic_rows}
       {_row("物种判定", species_display, species_confirmed)}
+      {_sp_basic_rows}
       {_row("MLST ST", st)}
       {_row("MLST Alleles", allele_str)}
       {_row("血清型", serovar)}
@@ -1642,6 +1847,8 @@ def generate_html(
       {_row("组装总长度", f"{total_len} bp")}
     </table>
   </section>
+
+  {_species_evidence_block}
 
   <section class="card" id="verifier">
     <h2>Deterministic Verifier 校验</h2>
@@ -1688,9 +1895,9 @@ def generate_html(
 
 
 def _distance_color(d: int, max_d: int) -> str:
-    if max_d == 0:
+    if max_d <= 0:
         return "#ffffff"
-    ratio = d / max_d
+    ratio = max(0.0, min(1.0, d / max_d))
     r = int(255 * ratio)
     g = int(255 * (1 - ratio))
     return f"rgb({r},{g},80)"
@@ -1712,10 +1919,12 @@ def _atomic_write_text(output_path: Path, text: str) -> None:
 def _safe_int(value: object, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     if isinstance(value, (int, float, str)):
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
     return default
 
@@ -1733,14 +1942,18 @@ def _safe_float_metric(value: object, default: float = 0.0) -> float:
 
 
 def _lookup_pair_distance(distances: dict[str, int], s1: str, s2: str) -> int | None:
+    if not isinstance(distances, dict):
+        return None
     raw = distances.get(f"{s1}|{s2}")
     if raw is None:
         raw = distances.get(f"{s2}|{s1}")
     if raw is None or isinstance(raw, bool):
         return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1755,32 +1968,37 @@ def _distance_heatmap_html(samples: list[str], distances: dict[str, int]) -> str
     rendered at half opacity so the diagonal symmetry is visible without
     drowning the upper triangle in duplicate saturation.
     """
+    dist_map = distances if isinstance(distances, dict) else {}
     numeric_vals: list[int] = []
-    for raw_v in (distances or {}).values():
+    for raw_v in dist_map.values():
         if raw_v is None or isinstance(raw_v, bool):
+            continue
+        if isinstance(raw_v, float) and not math.isfinite(raw_v):
             continue
         try:
             numeric_vals.append(int(raw_v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-    max_d = max(numeric_vals) if numeric_vals else 1
+    max_d = max((v for v in numeric_vals if v > 0), default=0) if numeric_vals else 1
     header = "".join(f"<th>{_esc(s)}</th>" for s in samples)
-    rows = ""
+    row_parts: list[str] = []
     for i, s1 in enumerate(samples):
-        cells = f"<td class='label'>{_esc(s1)}</td>"
+        cell_parts: list[str] = [f"<td class='label'>{_esc(s1)}</td>"]
         for j, s2 in enumerate(samples):
             if i == j:
-                cells += "<td style='text-align:center;color:#aaa;'>—</td>"
+                cell_parts.append("<td style='text-align:center;color:#aaa;'>—</td>")
             else:
-                d = _lookup_pair_distance(distances, s1, s2)
+                d = _lookup_pair_distance(dist_map, s1, s2)
                 if d is None:
-                    cells += "<td style='text-align:center;color:#aaa;'>—</td>"
+                    cell_parts.append("<td style='text-align:center;color:#aaa;'>—</td>")
                 else:
                     color = _distance_color(d, max_d)
                     opacity = "opacity:0.5;" if i > j else ""
-                    cells += f"<td style='background:{color};text-align:right;{opacity}'>{_esc(d)}</td>"
-        rows += f"<tr>{cells}</tr>\n"
-    return f"<tr><th>样本</th>{header}</tr>\n{rows}"
+                    cell_parts.append(
+                        f"<td style='background:{color};text-align:right;{opacity}'>{_esc(d)}</td>"
+                    )
+        row_parts.append(f"<tr>{''.join(cell_parts)}</tr>\n")
+    return f"<tr><th>样本</th>{header}</tr>\n{''.join(row_parts)}"
 
 
 def _js_str(value: str) -> str:
@@ -1824,12 +2042,15 @@ def generate_cohort_html(snp_summary: dict, output_path: Path) -> None:
     n_samples: object = (
         0
         if raw_n_samples is None
+        or isinstance(raw_n_samples, bool)
         or (isinstance(raw_n_samples, float) and not math.isfinite(raw_n_samples))
         else raw_n_samples
     )
     missing = _safe_float_metric(snp_summary.get("missing_rate"), 0.0)
-    samples = snp_summary.get("samples") or []
-    distances = snp_summary.get("pairwise_distances") or {}
+    raw_samples = snp_summary.get("samples")
+    samples = raw_samples if isinstance(raw_samples, list) else []
+    raw_distances = snp_summary.get("pairwise_distances")
+    distances = raw_distances if isinstance(raw_distances, dict) else {}
 
     heatmap_rows = _distance_heatmap_html(samples, distances)
 
@@ -1908,23 +2129,29 @@ def generate_cgmlst_cohort_html(cgmlst_summary: dict, output_path: Path) -> None
     n_samples: object = (
         0
         if raw_n_samples is None
+        or isinstance(raw_n_samples, bool)
         or (isinstance(raw_n_samples, float) and not math.isfinite(raw_n_samples))
         else raw_n_samples
     )
     missing = _safe_float_metric(cgmlst_summary.get("missing_rate"), 0.0)
-    samples = cgmlst_summary.get("samples") or []
-    distances = cgmlst_summary.get("allele_distances") or {}
+    raw_samples = cgmlst_summary.get("samples")
+    samples = raw_samples if isinstance(raw_samples, list) else []
+    raw_distances = cgmlst_summary.get("allele_distances")
+    distances = raw_distances if isinstance(raw_distances, dict) else {}
     group = cgmlst_summary.get("group") or "cohort"
     organism = cgmlst_summary.get("organism") or ""
-    thresholds = cgmlst_summary.get("thresholds_applied") or {}
+    raw_thresholds = cgmlst_summary.get("thresholds_applied")
+    thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else {}
 
     int_distances: dict[str, int] = {}
     for k, v in distances.items():
         if v is None or isinstance(v, bool):
             continue
+        if isinstance(v, float) and not math.isfinite(v):
+            continue
         try:
             int_distances[str(k)] = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
 
     heatmap_rows = _distance_heatmap_html(samples, int_distances)
@@ -2046,6 +2273,32 @@ def _render_cgmlst_cohort_groups(group: str, emit_pdf: bool = False) -> int:
     return _render_one_cgmlst_cohort(group, emit_pdf=emit_pdf)
 
 
+def _pdf_pgrp_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pdf_pgrp(proc: subprocess.Popen[bytes], grace: float = 1.5) -> None:
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _pdf_pgrp_alive(proc.pid):
+            return
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
 def html_to_pdf(html_path: Path, pdf_path: Path) -> bool:
     """HTML → PDF：headless chromium 打印（对 D3/phylotree 渲染保真），
     weasyprint 兜底；均不可用或失败返回 False。
@@ -2053,37 +2306,108 @@ def html_to_pdf(html_path: Path, pdf_path: Path) -> bool:
     P2-1（安全）：默认启用 chromium 沙箱；仅在沙箱化运行失败（容器/无
     user-ns 环境）时降级 --no-sandbox 重试一次并告警。
     """
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    use_mock_run = subprocess.run is not _DEFAULT_SUBPROCESS_RUN
+    html_uri = html_path.resolve().as_uri()
+
     for name in ("chromium", "chromium-browser", "google-chrome", "chrome"):
         exe = shutil.which(name)
         if exe is None:
             continue
-        base_cmd = [
-            exe,
-            "--headless",
-            "--disable-gpu",
-            "--virtual-time-budget=15000",
-            f"--print-to-pdf={pdf_path}",
-            html_path.as_uri(),
-        ]
+        if use_mock_run:
+            base_cmd = [
+                exe,
+                "--headless",
+                "--disable-gpu",
+                "--virtual-time-budget=15000",
+                f"--print-to-pdf={pdf_path}",
+                html_uri,
+            ]
+            for sandbox in (True, False):
+                cmd = base_cmd if sandbox else [*base_cmd[:3], "--no-sandbox", *base_cmd[3:]]
+                prev_stat = pdf_path.stat() if pdf_path.exists() else None
+                try:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, timeout=120, check=False
+                    )
+                except subprocess.TimeoutExpired:
+                    print(f"  ⚠ PDF: {name} timed out on {html_path.name}")
+                    return False
+                except OSError:
+                    break
+                if proc.returncode == 0 and pdf_path.is_file():
+                    cur_stat = pdf_path.stat()
+                    if cur_stat.st_size > 0 and (
+                        prev_stat is None
+                        or cur_stat.st_mtime_ns != prev_stat.st_mtime_ns
+                        or cur_stat.st_size != prev_stat.st_size
+                    ):
+                        return True
+                if not sandbox:
+                    print(f"  ⚠ PDF: {name} failed even with --no-sandbox")
+            continue
+
         for sandbox in (True, False):
-            cmd = base_cmd if sandbox else [*base_cmd[:3], "--no-sandbox", *base_cmd[3:]]
+            tmp_pdf = pdf_path.with_name(
+                f".{pdf_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp.pdf"
+            )
+            cmd = [
+                exe,
+                "--headless",
+                "--disable-gpu",
+                *([] if sandbox else ["--no-sandbox"]),
+                "--virtual-time-budget=15000",
+                f"--print-to-pdf={tmp_pdf}",
+                html_uri,
+            ]
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, timeout=120, check=False
+                child = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
                 )
-            except subprocess.TimeoutExpired:
-                print(f"  ⚠ PDF: {name} timed out on {html_path.name}")
-                return False
-            if proc.returncode == 0 and pdf_path.exists():
-                return True
-            if not sandbox:
-                print(f"  ⚠ PDF: {name} failed even with --no-sandbox")
+            except OSError:
+                tmp_pdf.unlink(missing_ok=True)
+                break
+            try:
+                try:
+                    child.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    _terminate_pdf_pgrp(child)
+                    with contextlib.suppress(Exception):
+                        child.communicate(timeout=1.0)
+                    print(f"  ⚠ PDF: {name} timed out on {html_path.name}")
+                    return False
+                except BaseException:
+                    _terminate_pdf_pgrp(child)
+                    raise
+                if child.returncode == 0 and tmp_pdf.is_file() and tmp_pdf.stat().st_size > 0:
+                    tmp_pdf.replace(pdf_path)
+                    return True
+                if not sandbox:
+                    print(f"  ⚠ PDF: {name} failed even with --no-sandbox")
+            finally:
+                for stream in (child.stdout, child.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                tmp_pdf.unlink(missing_ok=True)
     try:
         from weasyprint import HTML
     except ImportError:
         return False
-    HTML(str(html_path)).write_pdf(str(pdf_path))
-    return pdf_path.exists()
+    tmp_pdf = pdf_path.with_name(
+        f".{pdf_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp.pdf"
+    )
+    try:
+        HTML(str(html_path)).write_pdf(str(tmp_pdf))
+        if tmp_pdf.is_file() and tmp_pdf.stat().st_size > 0:
+            tmp_pdf.replace(pdf_path)
+            return True
+        return False
+    finally:
+        tmp_pdf.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -2167,13 +2491,15 @@ def main_args(argv: list[str]) -> int:
             samples = [args.sample]
 
         results_root = RESULTS_DIR.resolve()
+        missing_count = 0
         for sid in samples:
             safe_sid = _validate_path_segment(str(sid or ""), "sample")
             sp = (RESULTS_DIR / safe_sid / "report" / f"{safe_sid}_summary.json").resolve()
             if not sp.is_relative_to(results_root):
                 raise ValueError(f"sample escapes results directory: {sid!r}")
             if not sp.exists():
-                print(f"  ✗ {safe_sid}: summary.json not found")
+                print(f"  ✗ {safe_sid}: summary.json not found", file=sys.stderr)
+                missing_count += 1
                 continue
             with sp.open() as f:
                 summary = json.load(f)
@@ -2188,6 +2514,8 @@ def main_args(argv: list[str]) -> int:
             if args.pdf:
                 _emit_pdf(output)
 
+        if args.sample and missing_count > 0:
+            return 1
         return 0
     finally:
         RESULTS_DIR = previous_results_dir

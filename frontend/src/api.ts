@@ -3,6 +3,7 @@ import {
   consoleBase,
   consoleLoginPath,
   consoleRootPath,
+  isLoginPathname,
   safeNextPath,
 } from './lib/navigation'
 import type {
@@ -60,6 +61,7 @@ import type {
   SelectionOptions,
   DatabaseInstallJob,
   DatabaseStatus,
+  GsideDatabaseOption,
   GsidePayload,
   GmlstPayload,
   PipelineDetailResponse,
@@ -82,8 +84,14 @@ export class ApiError extends Error {
 }
 
 export function csrfToken(): string {
+  if (typeof document === 'undefined') return ''
   const match = document.cookie.match(/(?:^|;\s*)bacmap_csrf=([^;]+)/)
-  return match ? decodeURIComponent(match[1]) : ''
+  if (!match) return ''
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
 }
 
 /**
@@ -92,10 +100,7 @@ export function csrfToken(): string {
  */
 export function handleUnauthorized(path = ''): void {
   if (path === '/auth/login' || path.startsWith('/auth/login?')) return
-  const loginPath = consoleLoginPath()
-  const onLoginPage =
-    window.location.pathname === loginPath || window.location.pathname === `${loginPath}/`
-  if (onLoginPage) return
+  if (isLoginPathname(window.location.pathname, consoleLoginPath())) return
   const raw = window.location.pathname + window.location.search
   const safe = safeNextPath(raw, consoleRootPath())
   const next = encodeURIComponent(safe.length > 512 ? consoleRootPath() : safe)
@@ -103,14 +108,24 @@ export function handleUnauthorized(path = ''): void {
   window.location.assign(appUrl(loginUrl))
 }
 
-export async function readResponseBody(response: Response): Promise<unknown> {
+interface ParsedResponseBody {
+  body: unknown
+  isEmpty: boolean
+  isJson: boolean
+}
+
+async function readBodyWithStatus(response: Response): Promise<ParsedResponseBody> {
   const text = await response.text()
-  if (!text) return null
+  if (!text) return { body: null, isEmpty: true, isJson: true }
   try {
-    return JSON.parse(text)
+    return { body: JSON.parse(text), isEmpty: false, isJson: true }
   } catch {
-    return text
+    return { body: text, isEmpty: false, isJson: false }
   }
+}
+
+export async function readResponseBody(response: Response): Promise<unknown> {
+  return (await readBodyWithStatus(response)).body
 }
 
 function formatErrorPart(item: unknown): string {
@@ -201,9 +216,16 @@ async function parseResponse<T>(
     }
     throw new ApiError(401, 'unauthorized', '需要登录')
   }
-  const body = await readResponseBody(response)
+  const { body, isEmpty, isJson } = await readBodyWithStatus(response)
   if (!response.ok) {
     throw parseApiError(response.status, response.statusText, body, options.fallback)
+  }
+  if (!isEmpty && !isJson) {
+    throw new ApiError(
+      response.status,
+      'invalid_json',
+      options.fallback || '服务端返回了非 JSON 响应',
+    )
   }
   return body as T
 }
@@ -493,6 +515,7 @@ export const api = {
     species_mode?: string
     species_escalation?: boolean
     species_mode_max?: string
+    species_db?: string[]
     taxonomy_validation?: boolean
     pipeline?: string
   }) => request<TaskRow>('/tasks', json(body)),
@@ -504,6 +527,7 @@ export const api = {
       species_mode?: string
       species_escalation?: boolean
       species_mode_max?: string
+      species_db?: string[]
       taxonomy_validation?: boolean
     },
   ) => {
@@ -519,6 +543,9 @@ export const api = {
       body.append('species_escalation', String(options.species_escalation))
     }
     if (options?.species_mode_max) body.append('species_mode_max', options.species_mode_max)
+    if (options?.species_db && options.species_db.length) {
+      body.append('species_db', options.species_db.join(','))
+    }
     if (options?.taxonomy_validation !== undefined) {
       body.append('taxonomy_validation', String(options.taxonomy_validation))
     }
@@ -535,9 +562,11 @@ export const api = {
   },
   selectionOptions: () => request<SelectionOptions>('/selection/options'),
   selectionPanels: () =>
-    request<Pick<SelectionOptions, 'panels' | 'panel_groups' | 'panel_options'>>(
-      '/selection/panels',
-    ),
+    request<
+      Pick<SelectionOptions, 'panels' | 'panel_groups' | 'panel_options'> & {
+        gside_databases?: GsideDatabaseOption[]
+      }
+    >('/selection/panels'),
   updateSelection: (body: {
     panels?: Record<string, string[]>
     species?: Record<string, string[]>
@@ -554,6 +583,16 @@ export const api = {
     ),
   selectionInstalls: () =>
     request<{ installs: DatabaseInstallJob[] }>('/selection/installs'),
+  dismissFailedInstalls: (params?: { name?: string; tool?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.name) qs.set('name', params.name)
+    if (params?.tool) qs.set('tool', params.tool)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ dismissed: number; installs: DatabaseInstallJob[] }>(
+      `/selection/installs/dismiss-failed${suffix}`,
+      json({}),
+    )
+  },
   selectionStatus: () => request<DatabaseStatus>('/selection/status'),
   selectionGside: () => request<GsidePayload>('/selection/gside'),
   installGsideLayer: (name: string) =>
@@ -692,6 +731,7 @@ export const api = {
       serotype?: string
       mlst_st?: string
       amr_gene?: string
+      qc_status?: string
     } = {},
   ) => {
     const q = new URLSearchParams({
@@ -705,6 +745,7 @@ export const api = {
     if (params.serotype) q.set('serotype', params.serotype)
     if (params.mlst_st) q.set('mlst_st', params.mlst_st)
     if (params.amr_gene) q.set('amr_gene', params.amr_gene)
+    if (params.qc_status) q.set('qc_status', params.qc_status)
     return request<Page<SampleRow> & { next_cursor: string | null; indexed?: boolean }>(
       `/samples?${q.toString()}`,
     )

@@ -43,19 +43,22 @@ def read_file(path, default="N/A"):
     if not path:
         return default
     p = Path(path)
-    if p.is_file() and p.stat().st_size > 0:
-        return p.read_text().strip()
+    try:
+        if p.is_file() and p.stat().st_size > 0:
+            return p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return default
     return default
 
 def read_json(path, default=None):
     if not path:
         return default
     p = Path(path)
-    if p.is_file() and p.stat().st_size > 0:
-        try:
-            return json.loads(p.read_text())
-        except json.JSONDecodeError:
-            return default
+    try:
+        if p.is_file() and p.stat().st_size > 0:
+            return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return default
     return default
 
 
@@ -164,10 +167,39 @@ if _validation_path:
         summary["steps"]["taxonomy_validation"] = _validation
 
 _checkm2_path = opt_input("checkm2")
+_checkm2_payload = None
 if _checkm2_path:
     _checkm2 = read_json(_checkm2_path, {})
     if isinstance(_checkm2, dict):
         summary["steps"]["checkm2"] = _checkm2
+        _checkm2_payload = _checkm2
+
+# 三档红/黄/绿 CheckM2 基因组质控结论（优先取含完整度/污染度指标的源；
+# checkm2 仅 skipped_tool/failed 时回退 taxonomy_validation，避免掩盖红灯）
+_tax_val_payload = summary["steps"].get("taxonomy_validation")
+_qc_source = _checkm2_payload
+_qc_default_source = "checkm2_qc"
+if isinstance(_tax_val_payload, dict) and _tax_val_payload:
+    from bacmap.core.analysis.snv_gate import extract_checkm2_metrics as _extract_cm2
+
+    if _checkm2_payload is None or (
+        _extract_cm2(_checkm2_payload) is None
+        and _extract_cm2(_tax_val_payload) is not None
+    ):
+        _qc_source = _tax_val_payload
+        _qc_default_source = "taxonomy_validation"
+if isinstance(_qc_source, dict) and _qc_source:
+    from bacmap.core.analysis.genome_qc import GenomeQcConfig, evaluate_genome_qc
+
+    _gqc_cfg = GenomeQcConfig.from_workflow_config(getattr(snakemake, "config", None))
+    _gqc_verdict = evaluate_genome_qc(
+        _qc_source, _gqc_cfg, default_source=_qc_default_source
+    )
+    _gqc_dict = _gqc_verdict.model_dump(mode="json")
+    summary["genome_qc"] = _gqc_dict
+    summary["steps"]["genome_qc"] = _gqc_dict
+    if _gqc_verdict.blocks_downstream:
+        summary["qc_blocked"] = True
 
 _snv_path = opt_input("snv")
 if _snv_path:
@@ -202,9 +234,13 @@ _cgmlst_path = opt_input("cgmlst")
 if _cgmlst_path:
     from bacmap.core.utils import parse_cgmlst_profiles as _parse_cgmlst_profiles
 
-    _cgmlst_text = read_file(_cgmlst_path, "")
-    _cgmlst_raw = read_json(_cgmlst_path, {})
-    _cgmlst_profiles = _parse_cgmlst_profiles(_cgmlst_text) if _cgmlst_text else []
+    _cgmlst_raw = read_json(_cgmlst_path, None)
+    if isinstance(_cgmlst_raw, dict):
+        _cgmlst_profiles = _parse_cgmlst_profiles(_cgmlst_raw)
+    else:
+        _cgmlst_text = read_file(_cgmlst_path, "")
+        _cgmlst_profiles = _parse_cgmlst_profiles(_cgmlst_text) if _cgmlst_text else []
+        _cgmlst_raw = {}
     _cgmlst_step = {"status": "NO_SCHEME"}
     if _cgmlst_profiles:
         _profile = _cgmlst_profiles[0]
@@ -446,7 +482,7 @@ if _dec_applicable:
         serotype_method = str(
             shigella_serotype.get("method") or "gspec shi_sero"
         )
-    elif ecoh_serotype_val != "-:-":
+    elif _meaningful(ecoh_serotype_val) and ecoh_serotype_val != "-:-":
         primary_serotype = ecoh_serotype_val
         serotype_method = "ecoh_serotyper (DEC/EIEC)"
     else:
@@ -537,9 +573,13 @@ if isinstance(_vpa_ok, dict) and _vpa_ok.get("status") == "ran":
 # O/K 血清型的 unavailable 语义按样本物种（registry 解析）判定。
 from bacmap.core.pathogen_registry import resolve_species as _resolve_species  # noqa: E402
 
-_sample_code = _resolve_species(
-    str(species_id.get("species") or species_id.get("verdict") or "")
+_sp_verdict = species_id.get("verdict")
+_sp_label = (
+    species_id.get("species")
+    or (_sp_verdict.get("species") if isinstance(_sp_verdict, dict) else _sp_verdict)
+    or ""
 )
+_sample_code = _resolve_species(str(_sp_label))
 _vpa_virulence = _virulence_marks(gspec_tp["databases"])
 if _vpa_virulence is None and _sample_code == "VPA":
     # 过渡措施（v1.10.26）：gspec 目录当前没有 vpa_vf 库（新版 gspec 将提供，
@@ -587,8 +627,8 @@ _is_prelim_output = (
 )
 if _is_prelim_output and not annotation:
     summary["prelim"] = True
-if isinstance(annotation, dict) and annotation.get("summary"):
-    ann_summary = annotation.get("summary", {})
+if isinstance(annotation, dict) and isinstance(annotation.get("summary"), dict) and annotation["summary"]:
+    ann_summary = annotation["summary"]
     top_genes = []
     _features = annotation.get("features", [])
     for feat in (_features if isinstance(_features, list) else [])[:20]:

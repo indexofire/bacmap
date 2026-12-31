@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.research.reference_format import normalize_pmid, sanitize_inline
-from bacmap.research.references import ReferenceService, normalize_doi
+from bacmap.research.references import add_reference_in_store, normalize_doi
+from bacmap.research.store import ResearchObjectStore, research_transaction
 
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 MAX_IMPORT_ENTRIES = 1000
@@ -71,6 +72,19 @@ def _strip_braces(value: str) -> str:
     return "".join(result)
 
 
+def _mark_dead_states(
+    dead_states: bytearray,
+    visited_unquoted: list[int],
+    visited_in_quote: list[int],
+    bit_unquoted: int,
+    bit_in_quote: int,
+) -> None:
+    for pos in visited_unquoted:
+        dead_states[pos] |= bit_unquoted
+    for pos in visited_in_quote:
+        dead_states[pos] |= bit_in_quote
+
+
 def _scan_braced(  # noqa: C901 — BibTeX 嵌套括号与引号状态机
     text: str,
     start: int,
@@ -78,13 +92,44 @@ def _scan_braced(  # noqa: C901 — BibTeX 嵌套括号与引号状态机
     close_char: str,
     *,
     track_quotes: bool,
+    dead_states: bytearray | None = None,
 ) -> tuple[str, int] | None:
     depth = 0
     brace_depth = 0
     quote_brace_depth = 0
     in_quotes = False
     index = start
-    while index < len(text):
+    length = len(text)
+    memo = dead_states if track_quotes else None
+    visited_unquoted: list[int] = []
+    visited_in_quote: list[int] = []
+    bit_unquoted = 4 if open_char == "(" else 1
+    bit_in_quote = 8 if open_char == "(" else 2
+    while index < length:
+        if memo is not None and depth == 1 and brace_depth == 0:
+            if in_quotes:
+                if quote_brace_depth == 0:
+                    if memo[index] & bit_in_quote:
+                        _mark_dead_states(
+                            memo,
+                            visited_unquoted,
+                            visited_in_quote,
+                            bit_unquoted,
+                            bit_in_quote,
+                        )
+                        return None
+                    visited_in_quote.append(index)
+            else:
+                if memo[index] & bit_unquoted:
+                    _mark_dead_states(
+                        memo,
+                        visited_unquoted,
+                        visited_in_quote,
+                        bit_unquoted,
+                        bit_in_quote,
+                    )
+                    return None
+                visited_unquoted.append(index)
         char = text[index]
         if char == "\\":
             index += 2
@@ -132,6 +177,10 @@ def _scan_braced(  # noqa: C901 — BibTeX 嵌套括号与引号状态机
                 if depth == 0:
                     return text[start + 1 : index], index + 1
         index += 1
+    if memo is not None:
+        _mark_dead_states(
+            memo, visited_unquoted, visited_in_quote, bit_unquoted, bit_in_quote
+        )
     return None
 
 
@@ -142,9 +191,17 @@ def _read_braced(
     close_char: str,
     *,
     respect_quotes: bool = True,
+    dead_states: bytearray | None = None,
 ) -> tuple[str, int]:
     if respect_quotes:
-        found = _scan_braced(text, start, open_char, close_char, track_quotes=True)
+        found = _scan_braced(
+            text,
+            start,
+            open_char,
+            close_char,
+            track_quotes=True,
+            dead_states=dead_states,
+        )
         if found is not None:
             return found
     # Either field-level braced values (where `"` is literal) or an unclosed quote
@@ -324,6 +381,7 @@ def _bibtex_record(fields: dict[str, str]) -> dict[str, Any]:
 def parse_bibtex(text: str) -> list[dict[str, Any]]:
     text = text.lstrip("\ufeff")
     refs: list[dict[str, Any]] = []
+    dead_states = bytearray(len(text))
     index = 0
     while True:
         at = text.find("@", index)
@@ -337,7 +395,9 @@ def parse_bibtex(text: str) -> list[dict[str, Any]]:
         open_char = match.group(2)
         close_char = "}" if open_char == "{" else ")"
         open_index = match.end() - 1
-        body, next_index = _read_braced(text, open_index, open_char, close_char)
+        body, next_index = _read_braced(
+            text, open_index, open_char, close_char, dead_states=dead_states
+        )
         index = next_index
         if entry_type in {"comment", "preamble", "string"}:
             continue
@@ -488,47 +548,57 @@ def import_references(
     actor: str = "cli",
 ) -> dict[str, Any]:
     parsed = parse_references(text, fmt)
-    service = ReferenceService(home)
     imported: list[dict[str, Any]] = []
     errors: list[str] = []
     deduplicated = 0
+    candidates: list[tuple[int, dict[str, Any]]] = []
     for index, item in enumerate(parsed, start=1):
         if item.get("_error") or not item.get("title"):
             errors.append(f"entry {index}: {item.get('_error', 'missing title')}")
             continue
-        payload = {
-            key: value
-            for key, value in item.items()
-            if key
-            in {
-                "title",
-                "doi",
-                "pmid",
-                "authors",
-                "journal",
-                "year",
-                "abstract",
-                "url",
-            }
-        }
-        try:
-            result = service.add_reference(
-                **payload,
-                source=str(item.get("source") or "import"),
-                actor=actor,
-            )
-        except (ValueError, KeyError) as exc:
-            errors.append(f"entry {index}: {exc}")
-            continue
-        if result.get("deduplicated"):
-            deduplicated += 1
-        imported.append(
-            {
-                "reference_id": result["reference_id"],
-                "title": result["title"],
-                "deduplicated": bool(result.get("deduplicated")),
-            }
-        )
+        candidates.append((index, item))
+    if candidates:
+        with research_transaction(home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(home, conn=conn) as store:
+                for index, item in candidates:
+                    payload = {
+                        key: value
+                        for key, value in item.items()
+                        if key
+                        in {
+                            "title",
+                            "doi",
+                            "pmid",
+                            "authors",
+                            "journal",
+                            "year",
+                            "abstract",
+                            "url",
+                        }
+                    }
+                    conn.execute("SAVEPOINT ref_import_item")
+                    try:
+                        result = add_reference_in_store(
+                            store,
+                            **payload,
+                            source=str(item.get("source") or "import"),
+                            actor=actor,
+                        )
+                    except (ValueError, KeyError) as exc:
+                        conn.execute("ROLLBACK TO SAVEPOINT ref_import_item")
+                        conn.execute("RELEASE SAVEPOINT ref_import_item")
+                        errors.append(f"entry {index}: {exc}")
+                        continue
+                    conn.execute("RELEASE SAVEPOINT ref_import_item")
+                    if result.get("deduplicated"):
+                        deduplicated += 1
+                    imported.append(
+                        {
+                            "reference_id": result["reference_id"],
+                            "title": result["title"],
+                            "deduplicated": bool(result.get("deduplicated")),
+                        }
+                    )
     return {
         "parsed": len(parsed),
         "imported": len(imported),

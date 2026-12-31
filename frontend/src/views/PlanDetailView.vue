@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import CopyButton from '../components/CopyButton.vue'
 import Icon from '../components/Icon.vue'
@@ -33,6 +33,7 @@ const {
   total: eventTotal,
   hasMoreOlder,
   loadOlder,
+  reset: resetEvents,
   refresh: refreshEvents,
 } = useEventFeed({ planId: id, displayLimit: 200 })
 const eventError = ref('')
@@ -46,6 +47,23 @@ const rejectReason = ref('')
 const reviewed = ref(false)
 const rejectOpen = ref(false)
 const rejectField = ref<HTMLInputElement>()
+let unmounted = false
+let rejectFocusRaf: number | null = null
+
+function clearRejectFocusRaf() {
+  if (rejectFocusRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(rejectFocusRaf)
+  }
+  rejectFocusRaf = null
+}
+
+function resetReviewState() {
+  clearRejectFocusRaf()
+  reviewed.value = false
+  rejectOpen.value = false
+  rejectReason.value = ''
+  actionError.value = ''
+}
 
 const hashPrefix = computed(() => plan.value?.plan_hash.slice(0, 12) ?? '')
 const canConfirm = computed(() => hasPermission('plan.confirm'))
@@ -77,6 +95,17 @@ const paramLabels: Record<string, string> = {
   fasta_dir: 'FASTA 目录',
   fastq_dir: 'FASTQ 目录',
   species: '物种',
+  pipeline: '分析流程模板',
+  skip_steps: '省略步骤',
+  tool_params: '工具参数覆盖',
+  input_assumptions: '输入前提与调参说明',
+  species_mode: '物种鉴定模式',
+  species_escalation: '物种鉴定自动升档',
+  species_mode_max: '升档上限',
+  species_db: '指定 gside 数据库',
+  taxonomy_validation: 'CheckM2 + GTDB-Tk 验证',
+  annotation: '基因组注释',
+  resource_profile: '主机资源档位',
   analysis: '分析',
   analysis_type: '分析类型',
   method: '方法',
@@ -113,6 +142,17 @@ const paramOrder = [
   'fasta_dir',
   'fastq_dir',
   'species',
+  'pipeline',
+  'skip_steps',
+  'tool_params',
+  'input_assumptions',
+  'species_mode',
+  'species_escalation',
+  'species_mode_max',
+  'species_db',
+  'taxonomy_validation',
+  'annotation',
+  'resource_profile',
   'analysis',
   'analysis_type',
   'method',
@@ -168,7 +208,9 @@ function buildRow(key: string, value: unknown): ParamRow {
     key === 'input_paths' ||
     key === 'input_files' ||
     key === 'known_citations' ||
-    key === 'panel_databases'
+    key === 'panel_databases' ||
+    key === 'skip_steps' ||
+    key === 'input_assumptions'
   ) {
     return { key, label, kind: 'list', text: '', list: asList(value), value }
   }
@@ -188,10 +230,20 @@ function buildRow(key: string, value: unknown): ParamRow {
   return { key, label, kind: mono ? 'mono' : 'text', text: asText(value), list: [], value }
 }
 
+const _HIDE_WHEN_EMPTY = new Set(['skip_steps', 'tool_params', 'input_assumptions'])
+
+function isEmptyOptional(key: string, value: unknown): boolean {
+  if (!_HIDE_WHEN_EMPTY.has(key)) return false
+  if (value === null || value === undefined) return true
+  if (Array.isArray(value)) return value.length === 0
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length === 0
+  return false
+}
+
 const taskCards = computed<TaskCard[]>(() => {
   const tasks = plan.value?.tasks ?? []
   return tasks.map((task, index) => {
-    const keys = Object.keys(task)
+    const keys = Object.keys(task).filter((key) => !isEmptyOptional(key, task[key]))
     const ordered = [
       ...paramOrder.filter((key) => keys.includes(key)),
       ...keys.filter((key) => !paramOrder.includes(key)),
@@ -206,6 +258,7 @@ const taskCards = computed<TaskCard[]>(() => {
 })
 
 async function load() {
+  if (unmounted) return
   const token = requestGuard.next()
   loading.value = true
   error.value = ''
@@ -214,7 +267,7 @@ async function load() {
       api.getPlan(id, version.value),
       refreshEvents(),
     ])
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     if (planResult.status === 'rejected') throw planResult.reason
     plan.value = planResult.value
     if (eventResult.status === 'fulfilled') {
@@ -224,19 +277,21 @@ async function load() {
         eventResult.reason instanceof Error ? eventResult.reason.message : '加载计划事件失败'
     }
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载计划失败'
   } finally {
-    if (requestGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
 watch(version, () => {
+  resetReviewState()
   void load()
 })
 
 async function confirmPlan() {
-  if (!plan.value) return
+  const current = plan.value
+  if (!current || submitting.value) return
   if (!canConfirm.value) {
     actionError.value = '当前账号无权确认计划'
     return
@@ -251,32 +306,43 @@ async function confirmPlan() {
   submitting.value = true
   actionError.value = ''
   try {
-    plan.value = await api.confirmPlan(plan.value.plan_id, {
-      version: plan.value.version,
-      plan_hash: plan.value.plan_hash,
+    const updated = await api.confirmPlan(current.plan_id, {
+      version: current.version,
+      plan_hash: current.plan_hash,
       confirmer: confirmer.value.trim() || 'web',
     })
+    if (unmounted) return
+    plan.value = updated
     toast.ok('计划已确认并提交')
     await load()
   } catch (err) {
+    if (unmounted) return
     actionError.value = err instanceof Error ? err.message : '确认失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
 function openReject() {
+  if (submitting.value) return
   if (!canConfirm.value) {
     actionError.value = '当前账号无权拒绝计划'
     return
   }
   actionError.value = ''
   rejectOpen.value = true
-  requestAnimationFrame(() => rejectField.value?.focus())
+  clearRejectFocusRaf()
+  if (typeof requestAnimationFrame === 'function') {
+    rejectFocusRaf = requestAnimationFrame(() => {
+      rejectFocusRaf = null
+      if (!unmounted) rejectField.value?.focus()
+    })
+  }
 }
 
 async function rejectPlan() {
-  if (!plan.value) return
+  const current = plan.value
+  if (!current || submitting.value) return
   if (!canConfirm.value) {
     actionError.value = '当前账号无权拒绝计划'
     return
@@ -288,19 +354,29 @@ async function rejectPlan() {
   submitting.value = true
   actionError.value = ''
   try {
-    plan.value = await api.rejectPlan(plan.value.plan_id, {
-      version: plan.value.version,
+    const updated = await api.rejectPlan(current.plan_id, {
+      version: current.version,
       reason: rejectReason.value.trim(),
     })
+    if (unmounted) return
+    plan.value = updated
     rejectOpen.value = false
     toast.ok('计划已拒绝')
     await load()
   } catch (err) {
+    if (unmounted) return
     actionError.value = err instanceof Error ? err.message : '拒绝失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  unmounted = true
+  clearRejectFocusRaf()
+  requestGuard.invalidate()
+  resetEvents()
+})
 
 onMounted(async () => {
   breadcrumbs.set([
@@ -316,14 +392,17 @@ onMounted(async () => {
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
-          <RouterLink to="/plans" class="btn btn--ghost btn--sm">
-            <Icon name="arrow-left" />
+        <div class="detail-back-row">
+          <RouterLink to="/plans" class="detail-back">
+            <Icon name="arrow-left" :size="13" />
             返回计划
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="plans" :size="25" /></span>
-        <h1 class="pagehead__title inline-actions" style="gap: 10px">
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="plans" :size="14" /></span>
+          工作台
+        </div>
+        <h1 class="pagehead__title inline-actions" style="gap: 12px">
           {{ plan ? intent : '计划详情' }}
           <PlanBadge v-if="plan" :state="plan.state" />
           <span v-if="plan" class="mono pagehead__version">v{{ plan.version }}</span>
@@ -351,18 +430,14 @@ onMounted(async () => {
     </template>
 
     <template v-else-if="plan">
-      <div class="detail-grid">
+      <div class="article-grid detail-grid">
         <div class="stack">
           <section class="card">
             <div class="card__head">
-              <div>
-                <div class="detail-head" style="margin: 0">
-                  <PlanBadge :state="plan.state" />
-                  <span class="card__hint">
-                    v{{ plan.version }} · hash {{ plan.plan_hash.slice(0, 16) }}… · {{ plan.created_by }}
-                  </span>
-                </div>
-              </div>
+              <h2 class="card__title"><Icon name="file-text" /> 计划概要</h2>
+              <span class="card__hint">
+                v{{ plan.version }} · hash {{ plan.plan_hash.slice(0, 16) }}…
+              </span>
             </div>
             <div class="card__body">
               <dl class="statuslist">
@@ -404,13 +479,10 @@ onMounted(async () => {
               <div
                 v-for="card in taskCards"
                 :key="card.index"
-                class="card card--pad"
-                style="background: var(--surface-inset)"
+                class="plan-task-item"
               >
-                <div class="inline-actions" style="margin-bottom: 8px">
-                  <span class="badge badge--pending">
-                    <Icon name="clock" :size="12" class="badge__icon" />
-                  </span>
+                <div class="plan-task-item__head">
+                  <span class="plan-task-item__index mono">#{{ card.index + 1 }}</span>
                   <span class="card__hint">任务 {{ card.index + 1 }}</span>
                   <code>{{ card.type }}</code>
                 </div>
@@ -512,9 +584,9 @@ onMounted(async () => {
           </section>
         </div>
 
-        <div class="stack">
+        <aside class="article-aside">
           <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="layers" /> 版本信息</h2>
+            <h2 class="card__title plan-aside-title"><Icon name="layers" /> 版本信息</h2>
             <dl class="meta-grid">
               <div class="meta-item">
                 <dt>计划 ID</dt>
@@ -549,8 +621,7 @@ onMounted(async () => {
 
           <section
             v-if="plan.state === 'awaiting_confirmation'"
-            class="card card--pad"
-            style="border-top: 2px solid var(--st-await-dot)"
+            class="card card--pad aside-card--await"
           >
             <h2 class="card__title"><Icon name="plans" /> {{ canConfirm ? '确认计划' : '等待确认' }}</h2>
             <template v-if="canConfirm">
@@ -599,7 +670,7 @@ onMounted(async () => {
               当前账号无权确认或拒绝该计划（需要 plan.confirm 权限）；请等待分析员、研究员或管理员处理。
             </p>
           </section>
-        </div>
+        </aside>
       </div>
     </template>
 
@@ -640,3 +711,63 @@ onMounted(async () => {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+.detail-back-row {
+  margin-bottom: 10px;
+}
+
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  transition: color var(--t-micro) var(--ease-out);
+}
+
+.detail-back:hover {
+  color: var(--accent);
+}
+
+.plan-task-item {
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--panel);
+}
+
+.plan-task-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.plan-task-item__index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+}
+
+.plan-aside-title {
+  margin-bottom: 14px;
+}
+
+.aside-card--await {
+  border-top: 2px solid var(--st-await-dot);
+}
+</style>

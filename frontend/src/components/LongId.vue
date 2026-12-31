@@ -19,7 +19,7 @@ const shown = computed(() =>
 <template>
   <span class="long-id">
     <code class="long-id__code" :title="value">{{ shown }}</code>
-    <CopyButton v-if="copy" :value="value" :label="label" />
+    <CopyButton v-if="copy" class="long-id__copy" :value="value" :label="label" />
   </span>
 </template>
 
@@ -27,21 +27,53 @@ const shown = computed(() =>
 .long-id {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
 }
 
 .long-id__code {
   overflow: hidden;
-  padding: 2px 9px;
+  padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface-soft);
+  border-radius: var(--r-sm);
+  background: var(--surface-faint);
   color: var(--text-2);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
-  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: 0.015em;
+  line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
+}
+
+.long-id:hover .long-id__code,
+.long-id:focus-within .long-id__code {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+@media (hover: hover) {
+  .long-id__copy {
+    opacity: 0.68;
+    transition:
+      opacity var(--t-micro) var(--ease-out),
+      background-color var(--t-micro) var(--ease-out),
+      border-color var(--t-micro) var(--ease-out),
+      color var(--t-micro) var(--ease-out);
+  }
+
+  .long-id:hover .long-id__copy,
+  .long-id:focus-within .long-id__copy,
+  .long-id__copy.copy-btn--copied {
+    opacity: 1;
+  }
 }
 </style>

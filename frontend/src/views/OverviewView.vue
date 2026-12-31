@@ -41,7 +41,7 @@ onMounted(() => void load())
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="monitor" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="monitor" :size="14" /></span>系统</div>
         <h1 class="pagehead__title">系统概览</h1>
         <p class="pagehead__sub">
           端点、数据策略、工具版本、路径与沙箱状态。只读，不含密钥。
@@ -68,7 +68,7 @@ onMounted(() => void load())
         </div>
         <div class="kpi">
           <div class="kpi__label"><Icon name="server" /> 沙箱</div>
-          <div class="kpi__value" style="font-size: var(--fs-md)">{{ overview.sandbox }}</div>
+          <div class="kpi__value kpi__value--text">{{ overview.sandbox }}</div>
           <div class="kpi__foot">mine / write 执行后端</div>
         </div>
         <div class="kpi">
@@ -117,7 +117,7 @@ onMounted(() => void load())
                 </tbody>
               </table>
             </div>
-            <p v-else class="muted" style="padding: 20px">未配置 LLM 端点。</p>
+            <p v-else class="card__body muted">未配置 LLM 端点。</p>
           </section>
 
           <section class="card">
@@ -134,8 +134,8 @@ onMounted(() => void load())
               <h2 class="card__title"><Icon name="folder" /> 路径</h2>
             </div>
             <div class="card__body">
-              <div class="stack">
-                <div v-for="(value, key) in overview.paths" :key="key" class="kv">
+              <div class="overview-kv-list">
+                <div v-for="(value, key) in overview.paths" :key="key" class="kv overview-kv">
                   <span class="kv__k">{{ key }}</span>
                   <span class="kv__v mono">{{ value }}</span>
                 </div>
@@ -145,24 +145,32 @@ onMounted(() => void load())
         </div>
 
         <div class="stack">
-          <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="terminal" /> 工具版本</h2>
-            <div class="stack">
-              <div v-for="(value, key) in overview.versions" :key="key" class="kv">
-                <span class="kv__k">{{ key }}</span>
-                <span class="kv__v mono">{{ value }}</span>
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="terminal" /> 工具版本</h2>
+            </div>
+            <div class="card__body">
+              <div class="overview-kv-list">
+                <div v-for="(value, key) in overview.versions" :key="key" class="kv overview-kv">
+                  <span class="kv__k">{{ key }}</span>
+                  <span class="kv__v mono">{{ value }}</span>
+                </div>
               </div>
             </div>
           </section>
 
-          <section class="card card--pad">
-            <h2 class="card__title" style="margin-bottom: 14px"><Icon name="tasks" /> 任务状态计数</h2>
-            <div class="stack">
-              <div v-for="(value, key) in overview.task_counts" :key="key" class="kv">
-                <span class="kv__k">{{ stateLabel(String(key)) }}</span>
-                <span class="kv__v mono">{{ value }}</span>
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="tasks" /> 任务状态计数</h2>
+            </div>
+            <div class="card__body">
+              <div v-if="Object.keys(overview.task_counts).length" class="overview-ledger">
+                <div v-for="(value, key) in overview.task_counts" :key="key" class="overview-ledger__row">
+                  <span class="kv__k">{{ stateLabel(String(key)) }}</span>
+                  <span class="overview-ledger__val mono">{{ value }}</span>
+                </div>
               </div>
-              <p v-if="!Object.keys(overview.task_counts).length" class="muted">还没有任务。</p>
+              <p v-else class="muted">还没有任务。</p>
             </div>
           </section>
         </div>
@@ -170,3 +178,56 @@ onMounted(() => void load())
     </template>
   </div>
 </template>
+
+<style scoped>
+.kpi__value--text {
+  font-size: clamp(22px, 2.2vw, var(--fs-xl));
+  line-height: 1.25;
+}
+
+.overview-kv-list {
+  display: grid;
+}
+
+.overview-kv {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.overview-kv:first-child {
+  padding-top: 0;
+}
+
+.overview-kv:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.overview-ledger {
+  display: grid;
+}
+
+.overview-ledger__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.overview-ledger__row:first-child {
+  padding-top: 0;
+}
+
+.overview-ledger__row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.overview-ledger__val {
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  font-weight: 560;
+}
+</style>

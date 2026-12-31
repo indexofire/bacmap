@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +16,12 @@ from bacmap.research import reporting
 from bacmap.research.checklist import ChecklistService
 from bacmap.research.claims import validate_study_export_allowed
 from bacmap.research.models import SubmissionPackageRecord
-from bacmap.research.store import ResearchObjectStore
+from bacmap.research.store import (
+    ResearchObjectStore,
+    research_transaction,
+    safe_confined_path,
+    safe_entity_root,
+)
 
 
 def _sha256(path: Path) -> str:
@@ -35,36 +41,52 @@ class ResearchPackageService:
     def build(
         self, study_id: str, *, actor: str = "web", label: str = ""
     ) -> SubmissionPackageRecord:
-        validate_study_export_allowed(self.home, study_id)
+        research_dir = self.home / "research"
+        if research_dir.is_symlink():
+            raise ValueError("research root cannot be a symlink")
+        packages_dir = research_dir / "packages"
+        if packages_dir.is_symlink():
+            raise ValueError("packages root cannot be a symlink")
+        study_root = safe_entity_root(
+            packages_dir, study_id, "package study", anchor=self.home
+        )
         package_id = f"pkg-{uuid4().hex[:12]}"
-        target = self.home / "research" / "packages" / study_id / package_id
-        checklist_service = ChecklistService(self.home)
-        checklist = checklist_service.merged(study_id)
-        review = checklist_service.get_review(study_id)
-        package = reporting.build_submission_package(
-            self.home,
-            study_id,
-            target,
-            checklist=checklist,
-            checklist_review=(
-                review.model_dump(mode="json") if review is not None else None
-            ),
-            actor=actor,
-        )
-        manifest = target / "submission_manifest.json"
-        record = SubmissionPackageRecord(
-            package_id=package_id,
-            study_id=study_id,
-            path=str(target),
-            created_at=package.generated_at or datetime.now(UTC).isoformat(),
-            created_by=actor,
-            label=label,
-            manifest_sha256=_sha256(manifest),
-            n_files=len(package.files),
-            blockers=list(package.blockers),
-        )
-        with ResearchObjectStore(self.home) as store:
-            return store.create_package(record)
+        target = study_root / package_id
+        try:
+            with research_transaction(self.home) as conn:
+                validate_study_export_allowed(self.home, study_id, conn=conn)
+                checklist_service = ChecklistService(self.home, conn=conn)
+                checklist = checklist_service.merged(study_id)
+                review = checklist_service.get_review(study_id)
+                package = reporting.build_submission_package(
+                    self.home,
+                    study_id,
+                    target,
+                    checklist=checklist,
+                    checklist_review=(
+                        review.model_dump(mode="json") if review is not None else None
+                    ),
+                    actor=actor,
+                    conn=conn,
+                    _export_validated=True,
+                )
+                manifest = target / "submission_manifest.json"
+                record = SubmissionPackageRecord(
+                    package_id=package_id,
+                    study_id=study_id,
+                    path=str(target),
+                    created_at=package.generated_at or datetime.now(UTC).isoformat(),
+                    created_by=actor,
+                    label=label,
+                    manifest_sha256=_sha256(manifest),
+                    n_files=len(package.files),
+                    blockers=list(package.blockers),
+                )
+                with ResearchObjectStore(self.home, conn=conn) as store:
+                    return store.create_package(record)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
 
     def list_packages(
         self, study_id: str, limit: int = 50
@@ -80,15 +102,24 @@ class ResearchPackageService:
                 raise ValueError(f"no such submission package: {package_id}") from exc
 
     def _package_dir(self, record: SubmissionPackageRecord) -> Path:
-        root = (self.home / "research" / "packages" / record.study_id).resolve()
         try:
-            target = Path(record.path).expanduser().resolve()
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise ValueError(f"invalid package path: {record.path}") from exc
-        if target != root and root not in target.parents:
-            raise ValueError(
-                f"package path {record.path} is outside the packages root"
+            study_root = safe_entity_root(
+                self.home / "research" / "packages",
+                record.study_id,
+                "package study",
+                anchor=self.home,
             )
+            unres_root = self.home / "research" / "packages" / record.study_id
+            target = safe_confined_path(
+                study_root,
+                record.path,
+                unres_root=unres_root,
+                label="package path",
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"package path {record.path} is outside the packages root ({exc})"
+            ) from exc
         if not target.is_dir():
             raise ValueError(f"package directory missing: {target}")
         return target
@@ -126,7 +157,14 @@ class ResearchPackageService:
                 f"manifest {expected} actual {digest}"
             )
 
-    def load_manifest(self, record: SubmissionPackageRecord) -> dict[str, Any]:
+    def load_manifest(
+        self,
+        record: SubmissionPackageRecord,
+        *,
+        _export_validated: bool = False,
+    ) -> dict[str, Any]:
+        if not _export_validated:
+            validate_study_export_allowed(self.home, record.study_id)
         target = self._package_dir(record)
         target_resolved = target.resolve()
         path = target / "submission_manifest.json"
@@ -167,7 +205,7 @@ class ResearchPackageService:
     def zip_path(self, record: SubmissionPackageRecord) -> Path:
         # 历史投稿包下载时也复核数据级别与全量 Claim 证据；D3/D4 不得导出。
         validate_study_export_allowed(self.home, record.study_id)
-        manifest = self.load_manifest(record)
+        manifest = self.load_manifest(record, _export_validated=True)
         target = self._package_dir(record)
         target_resolved = target.resolve()
         archive = target.with_suffix(".zip")

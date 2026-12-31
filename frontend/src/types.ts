@@ -351,12 +351,51 @@ export interface Overview {
   task_counts: Record<string, number>
 }
 
+export type GenomeQcStatus = 'green' | 'yellow' | 'red' | 'unchecked'
+
+export type SpeciesConflictLevel = 'none' | 'complex' | 'hard_conflict'
+
+export interface SpeciesTierResult {
+  tier: string
+  species: string | null
+  ncbi_species?: string | null
+  confidence: string | null
+  status: 'ok' | 'unknown' | 'error'
+  database: string | null
+  metric: string | null
+  error: string | null
+}
+
+export interface SpeciesAttemptRow {
+  mode?: string
+  species?: string | null
+  confidence?: string | null
+  error?: string | null
+}
+
 export interface SampleRow {
   sample_id: string
   verdict: string
+  species_mode?: string | null
+  species_basis?: string[]
+  species_supporting?: string[]
+  species_agreement?: string | null
+  species_scope?: string | null
+  species_conflict_level?: SpeciesConflictLevel
+  species_conflict_summary?: string | null
+  species_ambiguity_reason?: string | null
+  species_dbs?: string[]
+  species_escalated?: boolean
+  species_attempts?: SpeciesAttemptRow[]
+  species_tier_results?: SpeciesTierResult[]
   genome_size: number | null
   contigs: number | null
   gc_pct: number | null
+  qc_status?: GenomeQcStatus | null
+  checkm2_completeness?: number | null
+  checkm2_contamination?: number | null
+  qc_reasons?: string[]
+  qc_blocked?: boolean
   st: string
   serovar: string
   n_card: number
@@ -1255,10 +1294,21 @@ export interface ResearchReadiness {
   [key: string]: unknown
 }
 
+export interface GsideDatabaseOption {
+  mode: string
+  name: string
+  selector: string
+  database: string
+  default: boolean
+  ready: boolean
+  description: string
+}
+
 export interface GsideDatabaseRow {
   mode: string
   name: string
   database: string
+  selector?: string
   default: boolean
   ready: boolean
   path: string

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store.import_jobs import ImportJobService
 
@@ -27,7 +27,7 @@ def run_list(args: argparse.Namespace) -> None:
             kind=(args.kind or "").strip(),
         )
     if args.json:
-        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print_json(items, indent=2)
         return
     if not items:
         safe_print(T("no proposals", "暂无提案"))
@@ -51,13 +51,32 @@ def _safe_job_dir(imports_base: Path, job_id: str) -> Path | None:
     return allowed_root
 
 
+def _sum_confined_dir_bytes(directory: Path, allowed_root: Path) -> int:
+    freed = 0
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [d for d in dirnames if not (current / d).is_symlink()]
+        for fname in filenames:
+            fpath = current / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                if fpath.is_file() and fpath.resolve().is_relative_to(allowed_root):
+                    freed += fpath.stat().st_size
+            except OSError:
+                continue
+    return freed
+
+
 def _prune_job_files(
     svc: ImportJobService,
-    imports_base: Path,
+    imports_base: Path | None,
     job: dict[str, Any],
     *,
     dry_run: bool,
 ) -> int:
+    if imports_base is None:
+        return 0
     job_id = str(job["job_id"])
     allowed_root = _safe_job_dir(imports_base, job_id)
     if allowed_root is None:
@@ -68,8 +87,11 @@ def _prune_job_files(
         raw = str(stored_path) if stored_path is not None else ""
     if not raw:
         return 0
+    raw_path = Path(raw).expanduser()
+    if raw_path.is_symlink():
+        return 0
     try:
-        resolved_path = Path(raw).expanduser().resolve()
+        resolved_path = raw_path.resolve()
     except OSError:
         return 0
     if resolved_path.is_file() and resolved_path.is_relative_to(allowed_root):
@@ -78,7 +100,7 @@ def _prune_job_files(
             shutil.rmtree(allowed_root, ignore_errors=True)
         return freed
     if resolved_path.is_dir() and resolved_path == allowed_root:
-        freed = sum(f.stat().st_size for f in resolved_path.rglob("*") if f.is_file())
+        freed = _sum_confined_dir_bytes(resolved_path, allowed_root)
         if not dry_run:
             shutil.rmtree(resolved_path, ignore_errors=True)
         return freed
@@ -86,6 +108,13 @@ def _prune_job_files(
 
 
 def run_prune(args: argparse.Namespace) -> None:
+    if isinstance(args.days, bool):
+        raise SystemExit(
+            T(
+                f"--days must be an integer >= 0 (got {args.days!r})",
+                f"--days 必须为 >= 0 的整数（收到 {args.days!r}）",
+            )
+        )
     days = int(args.days)
     if days < 0:
         raise SystemExit(
@@ -94,8 +123,23 @@ def run_prune(args: argparse.Namespace) -> None:
                 f"--days 不能小于 0（收到 {days}）",
             )
         )
-    cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    try:
+        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    except OverflowError as exc:
+        raise SystemExit(
+            T(
+                f"--days is out of range (got {days})",
+                f"--days 超出有效范围（收到 {days}）",
+            )
+        ) from exc
     dry_run = bool(args.dry_run)
+    home_root = Path(args.home).expanduser().resolve()
+    raw_imports = home_root / "imports"
+    imports_base: Path | None = None
+    if not raw_imports.is_symlink():
+        candidate = raw_imports.resolve()
+        if candidate.is_relative_to(home_root) and candidate != home_root:
+            imports_base = candidate
     with _service(args.home) as svc:
         jobs = svc.terminal_before(cutoff)
         expired = (
@@ -103,7 +147,6 @@ def run_prune(args: argparse.Namespace) -> None:
         )
         removed = 0
         freed = 0
-        imports_base = (Path(args.home).expanduser().resolve() / "imports").resolve()
         for job in jobs:
             job_id = str(job["job_id"])
             freed += _prune_job_files(svc, imports_base, job, dry_run=dry_run)
@@ -117,8 +160,6 @@ def run_prune(args: argparse.Namespace) -> None:
         "freed_bytes": freed,
     }
     if args.json:
-        from bacmap.interfaces.cli.terminal import safe_print_json
-
         safe_print_json(payload)
         return
     if dry_run:

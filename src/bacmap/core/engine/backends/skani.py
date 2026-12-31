@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,24 +46,38 @@ class SkaniBackend:
         if not lines:
             return []
 
-        header = lines[0].split("\t")
-        try:
-            ref_i = header.index("ref_filename")
-            qaf_i = header.index("Estimated_query_aligned_fraction")
-            ani_i = header.index("ANI")
-        except ValueError:
-            ref_i, qaf_i, ani_i = 0, 3, 5
+        header = [col.strip() for col in lines[0].split("\t")]
+        header_index = {name: idx for idx, name in enumerate(header)}
+
+        def _col_idx(candidates: tuple[str, ...], fallback: int) -> int:
+            for name in candidates:
+                if name in header_index:
+                    return header_index[name]
+            return fallback
+
+        ref_i = _col_idx(("Ref_file", "ref_filename"), 0)
+        qaf_i = _col_idx(
+            ("Align_fraction_query", "Estimated_query_aligned_fraction"), 4
+        )
+        ani_i = _col_idx(("ANI",), 2)
 
         hits: list[AniHit] = []
         for ln in lines[1:]:
             cols = ln.split("\t")
             if len(cols) <= max(ref_i, qaf_i, ani_i):
                 continue
+            try:
+                ani = float(cols[ani_i])
+                aligned_fraction = float(cols[qaf_i])
+            except ValueError:
+                continue
+            if not (math.isfinite(ani) and math.isfinite(aligned_fraction)):
+                continue
             hits.append(
                 AniHit(
                     ref=cols[ref_i].strip(),
-                    ani=float(cols[ani_i]),
-                    aligned_fraction=float(cols[qaf_i]),
+                    ani=ani,
+                    aligned_fraction=aligned_fraction,
                 )
             )
         return hits

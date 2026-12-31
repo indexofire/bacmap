@@ -46,6 +46,7 @@ pathogens:
     display_name: 邦戈尔沙门菌
     gside_labels: [Salmonella_bongori]
     amrfinder_organism: Salmonella
+    gspec_screens: [sen_sero]
   SHI:
     display_name: 志贺菌
     gside_labels: [Shigella, Shigella_EIEC]
@@ -141,13 +142,17 @@ pathogens:
     gside_labels: [Klebsiella_pneumoniae]
     snp_group: kpn
     plan: {snp: true}
-    gspec_screens: [kpsc_k, kpsc_o]
+    gspec_screens: [kpn_ok]
+  KOX:
+    display_name: 产酸克雷伯菌
+    gside_labels: [Klebsiella_oxytoca]
+    gspec_screens: [kox_ok]
   ABA:
     display_name: 鲍曼不动杆菌
     gside_labels: [Acinetobacter_baumannii]
     snp_group: aba
     plan: {snp: true}
-    gspec_screens: [ab_k, ab_o]
+    gspec_screens: [aba_ok]
   PAE:
     display_name: 铜绿假单胞菌
     gside_labels: [Pseudomonas_aeruginosa]
@@ -278,6 +283,7 @@ pathogens:
   CCO:
     display_name: 结肠弯曲菌
     gside_labels: [Campylobacter_coli]
+    gspec_screens: [cam_vf]
 
 snp_groups:
   # CPE 只用于 cgMLST cohort 分组（plan.snp=false，ref 不参与计算）。

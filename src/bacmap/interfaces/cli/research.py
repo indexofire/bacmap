@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.research import phylo, recipes, regression, reporting
 from bacmap.research.analyses import ResearchAnalysisService
@@ -39,7 +39,7 @@ def _service(args: argparse.Namespace) -> ResearchService:
 
 
 def _emit(data: Any, as_json: bool) -> None:
-    safe_print(json.dumps(data, ensure_ascii=False, indent=2))
+    safe_print_json(data, indent=2)
 
 
 def run_ls(args: argparse.Namespace) -> None:
@@ -149,7 +149,7 @@ def _runtime_status(recipe: recipes.FigureRecipe) -> dict[str, object]:
 def run_figure_runtimes(args: argparse.Namespace) -> None:
     items = [_runtime_status(recipe) for recipe in recipes.list_recipes()]
     if args.json:
-        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print_json(items, indent=2)
         return
     for item in items:
         runtime = item["runtime"]
@@ -166,13 +166,7 @@ def run_figure_runtimes(args: argparse.Namespace) -> None:
 def run_figure_recipes(args: argparse.Namespace) -> None:
     items = recipes.list_recipes(executable_only=args.executable_only)
     if args.json:
-        safe_print(
-            json.dumps(
-                [recipe.model_dump(mode="json") for recipe in items],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json([recipe.model_dump(mode="json") for recipe in items], indent=2)
         return
     for recipe in items:
         safe_print(
@@ -186,11 +180,7 @@ def run_figure_spec(args: argparse.Namespace) -> None:
         spec = _service(args).figure_spec(args.session_id)
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    safe_print(
-        json.dumps(
-            spec.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
-        )
-    )
+    safe_print_json(spec.model_dump(mode="json", by_alias=True), indent=2)
 
 
 def run_figure_draft(args: argparse.Namespace) -> None:
@@ -201,7 +191,7 @@ def run_figure_draft(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(draft, ensure_ascii=False, indent=2))
+        safe_print_json(draft, indent=2)
         return
     safe_print(f"draft: {draft['path']}")
     safe_print(f"  sha256: {draft['sha256']}")
@@ -210,13 +200,7 @@ def run_figure_draft(args: argparse.Namespace) -> None:
 def run_figure_drafts(args: argparse.Namespace) -> None:
     items = _service(args).list_drafts(args.session_id)
     if args.json:
-        safe_print(
-            json.dumps(
-                [item.model_dump(mode="json") for item in items],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json([item.model_dump(mode="json") for item in items], indent=2)
         return
     for item in items:
         safe_print(
@@ -233,7 +217,7 @@ def run_figure_feedback(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(draft.model_dump(mode="json"), indent=2)
         return
     safe_print(f"{draft.draft_id}  feedback saved")
 
@@ -249,13 +233,7 @@ def run_figure_finalize(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                artifact.model_dump(mode="json", by_alias=True),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json(artifact.model_dump(mode="json", by_alias=True), indent=2)
         return
     safe_print(f"finalized {artifact.output}  recipe={artifact.recipe_id}")
 
@@ -268,7 +246,7 @@ def run_figure_reject(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(draft.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(draft.model_dump(mode="json"), indent=2)
         return
     safe_print(f"{draft.draft_id}  {draft.status.value}")
 
@@ -287,13 +265,7 @@ def run_figure_attach(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                artifact.model_dump(mode="json", by_alias=True),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json(artifact.model_dump(mode="json", by_alias=True), indent=2)
         return
     safe_print(
         T(
@@ -369,13 +341,7 @@ def run_phylo_profile(args: argparse.Namespace) -> None:
     except phylo.PhyloError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                profile.model_dump(mode="json", by_alias=True),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json(profile.model_dump(mode="json", by_alias=True), indent=2)
         return
     safe_print(
         f"{profile.n_taxa} taxa × {profile.n_sites} sites; "
@@ -393,13 +359,7 @@ def run_phylo_plan(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                plan.model_dump(mode="json", by_alias=True),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json(plan.model_dump(mode="json", by_alias=True), indent=2)
         return
     safe_print(f"{plan.plan_id}  {plan.analysis}  {plan.tool}")
     safe_print(
@@ -419,7 +379,7 @@ def run_phylo_validate(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
     payload = {"ok": not issues, "issues": issues}
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
     else:
         safe_print("ok" if not issues else "INVALID")
         for issue in issues:
@@ -444,7 +404,7 @@ def run_phylo_xml(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
     else:
         safe_print(f"wrote {result['xml']}  sha256={result['xml_sha256']}")
         validation = result.get("validation", {})
@@ -466,7 +426,7 @@ def run_phylo_iqtree(args: argparse.Namespace) -> None:
     except (OSError, ValueError, phylo.PhyloError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps({"command": cmd}, ensure_ascii=False, indent=2))
+        safe_print_json({"command": cmd}, indent=2)
         return
     safe_print(" ".join(cmd))
 
@@ -511,7 +471,7 @@ def run_analysis_save(args: argparse.Namespace) -> None:
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(record.model_dump(mode="json"), indent=2)
         return
     safe_print(f"{record.analysis_id}  {record.analysis_type}  {record.result_sha256[:16]}…")
 
@@ -521,13 +481,7 @@ def run_analysis_list(args: argparse.Namespace) -> None:
         args.study_id, args.type or None, args.limit
     )
     if args.json:
-        safe_print(
-            json.dumps(
-                [item.model_dump(mode="json") for item in items],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json([item.model_dump(mode="json") for item in items], indent=2)
         return
     for item in items:
         safe_print(f"{item.analysis_id}  {item.analysis_type:<14} {item.title}")
@@ -540,7 +494,7 @@ def run_analysis_show(args: argparse.Namespace) -> None:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    safe_print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    safe_print_json(record.model_dump(mode="json"), indent=2)
 
 
 def run_stats_logistic(args: argparse.Namespace) -> None:
@@ -573,7 +527,7 @@ def run_stats_logistic(args: argparse.Namespace) -> None:
     if saved is not None:
         payload["analysis"] = saved
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     safe_print(f"n={result.n} events={result.events} dropped={dropped}")
     for name, beta, odds, low, high, p in zip(
@@ -612,7 +566,7 @@ def run_stats_power(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     if "achieved power" in payload["method"]:
         safe_print(
@@ -649,7 +603,7 @@ def run_stats_validate(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     verdict = "consistent" if payload["consistent"] else "HETEROGENEOUS"
     q, p = payload["q_statistic"], payload["p_value"]
@@ -687,12 +641,12 @@ def run_advstats_render(args: argparse.Namespace) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(script, encoding="utf-8")
         if args.json:
-            safe_print(json.dumps({"path": str(target)}, ensure_ascii=False))
+            safe_print_json({"path": str(target)}, indent=None)
         else:
             safe_print(f"wrote {target}")
     else:
         if args.json:
-            safe_print(json.dumps({"script": script}, ensure_ascii=False))
+            safe_print_json({"script": script}, indent=None)
         else:
             safe_print(script, end="")
 
@@ -705,13 +659,7 @@ def run_package(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                package.model_dump(mode="json", by_alias=True),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json(package.model_dump(mode="json", by_alias=True), indent=2)
         return
     safe_print(f"package: {package.output_dir}")
     safe_print(f"  checklist: {package.checklist.met} met, {package.checklist.partial} partial, "
@@ -743,7 +691,7 @@ def run_request_create(args: argparse.Namespace) -> None:
     except (ValueError, ResearchError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(request.model_dump(mode="json"), indent=2)
         return
     safe_print(f"{request.request_id}  {request.status.value}  {request.question}")
 
@@ -751,13 +699,7 @@ def run_request_create(args: argparse.Namespace) -> None:
 def run_request_list(args: argparse.Namespace) -> None:
     items = _request_service(args).list_requests(status=args.status or None, limit=args.limit)
     if args.json:
-        safe_print(
-            json.dumps(
-                [item.model_dump(mode="json") for item in items],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json([item.model_dump(mode="json") for item in items], indent=2)
         return
     for item in items:
         safe_print(
@@ -771,7 +713,7 @@ def run_request_show(args: argparse.Namespace) -> None:
         request = _request_service(args).get_request(args.request_id)
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
-    safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    safe_print_json(request.model_dump(mode="json"), indent=2)
 
 
 def run_request_approve(args: argparse.Namespace) -> None:
@@ -786,7 +728,7 @@ def run_request_approve(args: argparse.Namespace) -> None:
     except (ValueError, ResearchError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(request.model_dump(mode="json"), indent=2)
         return
     safe_print(
         f"{request.request_id}  {request.status.value}  study={request.study_id} "
@@ -802,7 +744,7 @@ def run_request_reject(args: argparse.Namespace) -> None:
     except ResearchError as exc:
         raise SystemExit(f"[{exc.code}] {exc.message}") from exc
     if args.json:
-        safe_print(json.dumps(request.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        safe_print_json(request.model_dump(mode="json"), indent=2)
         return
     safe_print(f"{request.request_id}  {request.status.value}")
 
@@ -813,13 +755,7 @@ def run_evidence(args: argparse.Namespace) -> None:
     with ResearchObjectStore(Path(args.home)) as store:
         edges = store.list_edges_for_id(args.identifier)
     if args.json:
-        safe_print(
-            json.dumps(
-                [edge.model_dump(mode="json") for edge in edges],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        safe_print_json([edge.model_dump(mode="json") for edge in edges], indent=2)
         return
     for edge in edges:
         safe_print(
@@ -1179,15 +1115,35 @@ def run_outbreak(args: argparse.Namespace) -> None:
     _emit(summarize_outbreak(events, args.min_count), True)
 
 
+def _strict_nonneg_int(raw: Any, label: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be an integer, not bool")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        val = int(raw.strip())
+    else:
+        raise ValueError(f"{label} must be an integer")
+    if val < 0:
+        raise ValueError(f"{label} must be non-negative")
+    return val
+
+
 def run_sensitivity(args: argparse.Namespace) -> None:
     from bacmap.research.stats import sensitivity_summary
 
+    parts = args.table.split(",")
+    if len(parts) != 4:
+        raise SystemExit("--table must be four non-negative integers: a,b,c,d")
     try:
-        table = tuple(int(x.strip()) for x in args.table.split(","))
+        table = (
+            _strict_nonneg_int(parts[0], "table[0]"),
+            _strict_nonneg_int(parts[1], "table[1]"),
+            _strict_nonneg_int(parts[2], "table[2]"),
+            _strict_nonneg_int(parts[3], "table[3]"),
+        )
     except ValueError as exc:
-        raise SystemExit("--table must be four integers: a,b,c,d") from exc
-    if len(table) != 4:
-        raise SystemExit("--table must be four integers: a,b,c,d")
+        raise SystemExit(f"--table must be four non-negative integers: a,b,c,d ({exc})") from exc
     strata: list[tuple[str, int, int, int, int]] | None = None
     if args.strata:
         raw = _load_json_arg(args.strata, "strata")
@@ -1196,10 +1152,26 @@ def run_sensitivity(args: argparse.Namespace) -> None:
         try:
             strata = []
             for row in raw:
-                strata.append((str(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4])))
+                if not isinstance(row, list) or len(row) != 5:
+                    raise ValueError("stratum must have 5 elements")
+                strata.append(
+                    (
+                        str(row[0]),
+                        _strict_nonneg_int(row[1], "a"),
+                        _strict_nonneg_int(row[2], "b"),
+                        _strict_nonneg_int(row[3], "c"),
+                        _strict_nonneg_int(row[4], "d"),
+                    )
+                )
         except (TypeError, ValueError, IndexError) as exc:
-            raise SystemExit("each stratum must be [label,a,b,c,d]") from exc
-    _emit(sensitivity_summary(table, strata), True)
+            raise SystemExit(
+                f"each stratum must be [label,a,b,c,d] with non-negative integers ({exc})"
+            ) from exc
+    try:
+        result = sensitivity_summary(table, strata)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    _emit(result, True)
 
 
 def run_explore(args: argparse.Namespace) -> None:

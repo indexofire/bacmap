@@ -75,6 +75,16 @@ def _to_float(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _to_nonneg_int(value: Any) -> int | None:
+    val = _to_int(value)
+    return val if val is not None and val >= 0 else None
+
+
+def _to_gc_percent(value: Any) -> float | None:
+    val = _to_float(value)
+    return val if val is not None and 0.0 <= val <= 100.0 else None
+
+
 def _extract_sample_id(payload: Mapping[str, Any], inner: Mapping[str, Any]) -> str:
     for source in (inner, payload):
         for key in ("sample", "sample_id", "strain_id"):
@@ -94,6 +104,16 @@ def _extract_species(
     sp = steps.get("species")
     if isinstance(sp, Mapping):
         raw_name = _clean_text(sp.get("species")) or _clean_text(sp.get("verdict"))
+        if not raw_name:
+            raw_verdict = sp.get("verdict")
+            if isinstance(raw_verdict, Mapping):
+                raw_name = _clean_text(raw_verdict.get("species"))
+        if not raw_name:
+            gside_raw = sp.get("gside_raw")
+            if isinstance(gside_raw, Mapping):
+                nested_verdict = gside_raw.get("verdict")
+                if isinstance(nested_verdict, Mapping):
+                    raw_name = _clean_text(nested_verdict.get("species"))
         explicit_code = _clean_text(sp.get("species_code")) or _clean_text(sp.get("code"))
     elif isinstance(sp, str):
         raw_name = _clean_text(sp)
@@ -209,17 +229,17 @@ def _extract_assembly_metrics(
 ) -> tuple[int | None, int | None, float | None, int | None]:
     steps_dict = dict(steps)
     metrics = summary_metrics(steps_dict)
-    contig_count = _to_int(metrics.get("contigs"))
-    genome_size = _to_int(metrics.get("genome_size"))
-    gc_percent = _to_float(metrics.get("gc_pct"))
+    contig_count = _to_nonneg_int(metrics.get("contigs"))
+    genome_size = _to_nonneg_int(metrics.get("genome_size"))
+    gc_percent = _to_gc_percent(metrics.get("gc_pct"))
 
     n50: int | None = None
     contig_stats = steps.get("assembly_contig_stats")
     if isinstance(contig_stats, Mapping) and is_usable(dict(contig_stats)):
-        n50 = _to_int(contig_stats.get("n50"))
+        n50 = _to_nonneg_int(contig_stats.get("n50"))
     if n50 is None and steps.get("assembly_quast"):
         quast = quast_metrics(str(steps.get("assembly_quast") or ""))
-        n50 = _to_int(quast.get("N50"))
+        n50 = _to_nonneg_int(quast.get("N50"))
 
     # Structured assembly dict fallback (e.g. minimal/synthetic payloads).
     asm = steps.get("assembly")
@@ -230,24 +250,24 @@ def _extract_assembly_metrics(
                 if asm.get("contigs") is not None
                 else asm.get("contig_count")
             )
-            contig_count = _to_int(raw_c)
+            contig_count = _to_nonneg_int(raw_c)
         if genome_size is None:
             raw_g = (
                 asm.get("genome_size")
                 if asm.get("genome_size") is not None
                 else asm.get("total_length")
             )
-            genome_size = _to_int(raw_g)
+            genome_size = _to_nonneg_int(raw_g)
         if gc_percent is None:
             raw_gc = (
                 asm.get("gc_percent")
                 if asm.get("gc_percent") is not None
                 else asm.get("gc_pct")
             )
-            gc_percent = _to_float(raw_gc)
+            gc_percent = _to_gc_percent(raw_gc)
         if n50 is None:
             raw_n50 = asm.get("n50") if asm.get("n50") is not None else asm.get("N50")
-            n50 = _to_int(raw_n50)
+            n50 = _to_nonneg_int(raw_n50)
 
     return contig_count, genome_size, gc_percent, n50
 

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 _EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+_MAX_FASTA_BYTES = 256 * 1024 * 1024  # 256 MiB per accession response cap
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -53,14 +54,22 @@ def _fetch_fasta(accession: str, *, email: str | None = None, timeout: int = 120
     url = f"{_EFETCH}?{urllib.parse.urlencode(query)}"
     req = urllib.request.Request(url, headers={"User-Agent": "bacmap/ref-fetch"})  # noqa: S310
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        text = resp.read().decode("utf-8", errors="replace")
+        raw = resp.read(_MAX_FASTA_BYTES + 1)
+    if len(raw) > _MAX_FASTA_BYTES:
+        raise OSError(
+            f"NCBI FASTA response for {accession} exceeded {_MAX_FASTA_BYTES} bytes"
+        )
+    text = raw.decode("utf-8", errors="replace")
     if not text.lstrip().startswith(">"):
         raise OSError(f"NCBI returned no FASTA for {accession}")
     return text.strip() + "\n"
 
 
 def _compose(accessions: list[str], *, email: str | None, timeout: int) -> str:
-    return "".join(_fetch_fasta(acc, email=email, timeout=timeout) for acc in accessions)
+    cleaned = [str(acc).strip() for acc in accessions if str(acc or "").strip()]
+    if not cleaned:
+        raise ValueError("reference genome entry has no accessions")
+    return "".join(_fetch_fasta(acc, email=email, timeout=timeout) for acc in cleaned)
 
 
 def _sha256_file(path: Path) -> str:
@@ -83,7 +92,9 @@ def _register_manifest(refs_dir: Path, entries: list[dict[str, str]]) -> None:
         except (ValueError, OSError):
             pass
     names = {e["name"] for e in entries}
-    payload["databases"] = [d for d in payload["databases"] if d.get("name") not in names]
+    payload["databases"] = [
+        d for d in payload["databases"] if isinstance(d, dict) and d.get("name") not in names
+    ]
     payload["databases"].extend(entries)
     refs_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
@@ -102,8 +113,10 @@ def main() -> int:
     ap.add_argument("--email", default="", help="NCBI 建议的联络邮箱")
     args = ap.parse_args()
 
-    manifest = yaml.safe_load(Path(args.manifest).read_text(encoding="utf-8")) or {}
-    genomes = manifest.get("genomes") or {}
+    manifest_raw = yaml.safe_load(Path(args.manifest).read_text(encoding="utf-8"))
+    manifest = manifest_raw if isinstance(manifest_raw, dict) else {}
+    genomes_raw = manifest.get("genomes")
+    genomes = genomes_raw if isinstance(genomes_raw, dict) else {}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +125,16 @@ def main() -> int:
     registered: list[dict[str, str]] = []
     for group, spec in genomes.items():
         if only and group not in only:
+            continue
+        if not isinstance(spec, dict):
+            results.append(
+                {
+                    "group": group,
+                    "out": "",
+                    "status": "failed",
+                    "error": "malformed genome spec (expected mapping)",
+                }
+            )
             continue
         raw_out = str(spec.get("out") or "").strip()
         out = (out_dir / raw_out).resolve()
@@ -126,13 +149,24 @@ def main() -> int:
             )
             continue
         version = str(spec.get("version", ""))
-        if out.is_file() and not args.force:
+        if out.is_file() and out.stat().st_size > 0 and not args.force:
             results.append({"group": group, "out": str(out), "status": "present"})
             registered.append(
                 {"name": f"ref:{group}", "version": version, "checksum": _sha256_file(out)}
             )
             continue
-        accessions = [str(a) for a in spec.get("accessions", [])]
+        raw_accessions = spec.get("accessions")
+        if not isinstance(raw_accessions, list):
+            results.append(
+                {
+                    "group": group,
+                    "out": str(out),
+                    "status": "failed",
+                    "error": "reference genome entry missing accessions list",
+                }
+            )
+            continue
+        accessions = [str(a) for a in raw_accessions]
         try:
             fasta = _compose(accessions, email=(args.email or None), timeout=120)
         except (OSError, ValueError) as exc:

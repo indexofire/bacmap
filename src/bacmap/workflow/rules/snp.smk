@@ -85,8 +85,8 @@ rule bwa_index:
 # ──────────────────────────────────────────────────────────────
 rule snp_calling:
     input:
-        r1 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R1.fastq.gz",
-        r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz",
+        r1 = effective_r1,
+        r2 = effective_r2,
         bwt = lambda wc: _SPECIES_GROUPS[_SAMPLE_GROUP[wc.sample]]["ref"] + ".bwt"
     output:
         bam = str(WORKDIR) + "/{sample}/snp/snps.bam"
@@ -164,21 +164,23 @@ rule phylo_tree:
         prefix = "core_{group}",
         seed = int(config.get("iqtree_seed", 42)),
         python = sys.executable,
-        boot_flags = lambda wc: "-bb 1000 -alrt 1000" if len(_GROUP_SAMPLES.get(wc.group, [])) >= 4 else ""
     threads: _thread_cap(config["threads"])
     resources: mem_mb=_mem_mb("iqtree_mb")
     shell:
         'export PATH={params.pixi:q}:"$PATH" && '
         "cd {params.group_outdir:q} && "
         'ALN_META=$({params.python:q} -c "'
-        "import pathlib, sys; "
+        "import collections, pathlib, sys; "
         "seqs = []; "
         "[seqs.append([l[1:].strip().split()[0], []]) if l.startswith('>') else (seqs[-1][1].append(l.strip()) if seqs else None) for l in pathlib.Path(sys.argv[1]).read_text().splitlines()]; "
+        "joined = [''.join(s[1]).upper() for s in seqs]; "
         "n_taxa = len(seqs); "
-        "aln_len = max((len(''.join(s[1])) for s in seqs), default=0); "
-        "print(n_taxa, aln_len)\" {input.fasta:q}) && "
+        "aln_len = max((len(s) for s in joined), default=0); "
+        "n_kept = sum(min(c, 2) for c in collections.Counter(joined).values()); "
+        "print(n_taxa, aln_len, n_kept)\" {input.fasta:q}) && "
         'N_TAXA=$(printf "%s" "$ALN_META" | awk \'{{print $1}}\') && '
         'ALN_LEN=$(printf "%s" "$ALN_META" | awk \'{{print $2}}\') && '
+        'N_KEPT=$(printf "%s" "$ALN_META" | awk \'{{print $3}}\') && '
         'if [ "$ALN_LEN" -eq 0 ] && [ "$N_TAXA" -ge 2 ]; then '
         "{params.python:q} -c \""
         "import pathlib, sys; "
@@ -199,7 +201,9 @@ rule phylo_tree:
         "pathlib.Path(sys.argv[3]).write_text('Two-taxa pairwise tree (IQ-TREE requires >=3 taxa); p-distance=%.6f (compared=%d)\\n' % (d, len(pairs)), encoding='utf-8')\" "
         "{input.fasta:q} {output.tree:q} {output.report:q}; "
         "else "
-        "iqtree -s core_snps.fasta -m GTR -seed {params.seed:q} {params.boot_flags} "
+        "BOOT_ARGS=(); "
+        'if [ "$N_KEPT" -ge 4 ]; then BOOT_ARGS=(-bb 1000 -alrt 1000); fi; '
+        'iqtree -s core_snps.fasta -st DNA -m GTR -seed {params.seed:q} "${{BOOT_ARGS[@]}}" '
         "-nt {threads} -pre {params.prefix:q} -redo && "
         "cp {params.prefix:q}.treefile {output.tree:q} && "
         "cp {params.prefix:q}.iqtree {output.report:q}; "

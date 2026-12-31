@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ResearchProfile(StrEnum):
@@ -321,6 +321,13 @@ class StudyCreate(BaseModel):
     pathogen_scope: str = Field(default="", max_length=256)
     data_class: int = Field(default=2, ge=0, le=4)
 
+    @field_validator("data_class", mode="before")
+    @classmethod
+    def _reject_bool_data_class(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("data_class must be an integer 0-4, not bool")
+        return value
+
 
 class CohortCreate(BaseModel):
     study_id: str
@@ -378,6 +385,13 @@ class ResearchRequest(BaseModel):
     cohort_id: str = ""
     plan_id: str = ""
     session_id: str = ""
+
+    @field_validator("data_class", mode="before")
+    @classmethod
+    def _reject_bool_data_class(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("data_class must be an integer 0-4, not bool")
+        return value
 
 
 class FigureDraftStatus(StrEnum):

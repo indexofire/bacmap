@@ -15,7 +15,11 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from bacmap.core.analysis.species_modes import SPECIES_MODES
+from bacmap.core.analysis.species_modes import (
+    SPECIES_MODES,
+    parse_species_dbs,
+    parse_species_mode,
+)
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
@@ -48,8 +52,12 @@ def _int(path: str, value: Any, *, minimum: int | None = None, allow_str: bool =
         _fail(path, f"expected integer, got boolean {value!r}")
     if isinstance(value, int):
         out = value
-    elif allow_str and isinstance(value, str) and _INT_RE.match(value.strip()):
-        out = int(value.strip())
+    elif allow_str and isinstance(value, str):
+        _control_free(path, value)
+        raw = value.strip()
+        if not _INT_RE.match(raw):
+            _fail(path, f"expected integer, got {type(value).__name__} {value!r}")
+        out = int(raw)
     else:
         _fail(path, f"expected integer, got {type(value).__name__} {value!r}")
     if minimum is not None and out < minimum:
@@ -69,8 +77,11 @@ def _number(
         _fail(path, f"expected number, got boolean {value!r}")
     if isinstance(value, (int, float)):
         out: float | int = value
-    elif allow_str and isinstance(value, str) and _NUM_RE.match(value.strip()):
+    elif allow_str and isinstance(value, str):
+        _control_free(path, value)
         raw = value.strip()
+        if not _NUM_RE.match(raw):
+            _fail(path, f"expected number, got {type(value).__name__} {value!r}")
         out = int(raw) if _INT_RE.match(raw) else float(raw)
     else:
         _fail(path, f"expected number, got {type(value).__name__} {value!r}")
@@ -105,18 +116,20 @@ def _str(path: str, value: Any, *, allow_empty: bool = True) -> str:
 
 
 def _enum(path: str, value: Any, allowed: set[str]) -> str:
-    text = _str(path, value, allow_empty=False).strip()
-    if text not in allowed:
-        _fail(path, f"value {text!r} is not one of {sorted(allowed)}")
+    raw = _str(path, value, allow_empty=False)
+    text = raw.strip()
+    if raw != text or text not in allowed:
+        _fail(path, f"value {raw!r} is not one of {sorted(allowed)}")
     return text
 
 
 def _safe_name(path: str, value: Any, *, allow_empty: bool = True) -> str:
-    text = _str(path, value).strip()
+    raw = _str(path, value)
+    text = raw.strip()
     if not text and allow_empty:
         return text
-    if not _SAFE_NAME_RE.match(text):
-        _fail(path, f"unsafe name {text!r}")
+    if raw != text or not _SAFE_NAME_RE.match(text):
+        _fail(path, f"unsafe name {raw!r}")
     return text
 
 
@@ -148,14 +161,32 @@ def _validate_tools(tools: Mapping[str, Any]) -> None:  # noqa: C901
         _int("tools.shovill.depth", shovill["depth"], minimum=1)
 
     flye = section("flye")
-    if "minlen" in flye:
-        _int("tools.flye.minlen", flye["minlen"], minimum=0)
+    if "minlen" in flye and flye["minlen"] is not None:
+        ml = _int("tools.flye.minlen", flye["minlen"], minimum=0)
+        if 0 < ml < 1000 or ml > 10000:
+            _fail(
+                "tools.flye.minlen",
+                f"expected 0 (auto) or integer in [1000, 10000], got {ml}",
+            )
+    if "min_overlap" in flye and flye["min_overlap"] is not None:
+        ov = _int("tools.flye.min_overlap", flye["min_overlap"], minimum=0)
+        if 0 < ov < 1000 or ov > 10000:
+            _fail(
+                "tools.flye.min_overlap",
+                f"expected 0 (auto) or integer in [1000, 10000], got {ov}",
+            )
     if "ont_mode" in flye:
-        _enum("tools.flye.ont_mode", flye["ont_mode"], {"hq", "raw"})
-    if "genome_size" in flye:
+        _enum("tools.flye.ont_mode", flye["ont_mode"], {"hq", "corr", "raw"})
+    if "genome_size" in flye and flye["genome_size"] is not None:
         value = _str("tools.flye.genome_size", flye["genome_size"]).strip()
         if value and not _GENOME_SIZE_RE.match(value):
             _fail("tools.flye.genome_size", f"invalid genome size {value!r}")
+    if "iterations" in flye and flye["iterations"] is not None:
+        it = _int("tools.flye.iterations", flye["iterations"], minimum=0)
+        if it > 10:
+            _fail("tools.flye.iterations", f"must be <= 10, got {it}")
+    if "meta" in flye and flye["meta"] is not None:
+        _bool("tools.flye.meta", flye["meta"])
 
     unicycler = section("unicycler")
     if "mode" in unicycler:
@@ -274,13 +305,25 @@ def validate_workflow_config(config: Mapping[str, Any]) -> None:  # noqa: C901
     if "samples_file" in cfg:
         _str("samples_file", cfg["samples_file"], allow_empty=False)
     if "species_mode" in cfg:
-        _enum("species_mode", cfg["species_mode"], _SPECIES_MODES)
+        try:
+            parse_species_mode(cfg["species_mode"])
+        except ValueError as exc:
+            _fail("species_mode", str(exc))
     if "species_mode_max" in cfg:
         _enum("species_mode_max", cfg["species_mode_max"], _SPECIES_MODES)
     if "species_escalation" in cfg:
         _bool("species_escalation", cfg["species_escalation"])
-    if "species_db" in cfg:
-        _str("species_db", cfg["species_db"])
+    if "species_db" in cfg and cfg["species_db"] is not None:
+        raw_sdb = cfg["species_db"]
+        if not isinstance(raw_sdb, (str, list)):
+            _fail(
+                "species_db",
+                f"expected string or list of strings, got {type(raw_sdb).__name__}",
+            )
+        try:
+            parse_species_dbs(raw_sdb)
+        except ValueError as exc:
+            _fail("species_db", str(exc))
     if "species_ncbi_metadata" in cfg:
         _str("species_ncbi_metadata", cfg["species_ncbi_metadata"])
     if "species_threads" in cfg:
@@ -335,8 +378,77 @@ def validate_workflow_config(config: Mapping[str, Any]) -> None:  # noqa: C901
             if "top_n" in projection:
                 _int("cgmlst.projection.top_n", projection["top_n"], minimum=1)
 
+    if "genome_qc" in cfg:
+        _validate_genome_qc(cfg["genome_qc"])
+
     if "snv" in cfg:
         _validate_snv(cfg["snv"])
+
+
+def _validate_genome_qc(raw: Any) -> None:
+    gqc = _mapping("genome_qc", raw)
+    if "enabled" in gqc and gqc["enabled"] is not None:
+        _bool("genome_qc.enabled", gqc["enabled"])
+    if "block_red_downstream" in gqc:
+        _bool("genome_qc.block_red_downstream", gqc["block_red_downstream"])
+    green_comp = (
+        float(
+            _number(
+                "genome_qc.green_min_completeness",
+                gqc["green_min_completeness"],
+                minimum=0.0,
+                maximum=100.0,
+            )
+        )
+        if "green_min_completeness" in gqc
+        else 95.0
+    )
+    green_cont = (
+        float(
+            _number(
+                "genome_qc.green_max_contamination",
+                gqc["green_max_contamination"],
+                minimum=0.0,
+                maximum=100.0,
+            )
+        )
+        if "green_max_contamination" in gqc
+        else 10.0
+    )
+    yellow_comp = (
+        float(
+            _number(
+                "genome_qc.yellow_min_completeness",
+                gqc["yellow_min_completeness"],
+                minimum=0.0,
+                maximum=100.0,
+            )
+        )
+        if "yellow_min_completeness" in gqc
+        else 90.0
+    )
+    yellow_cont = (
+        float(
+            _number(
+                "genome_qc.yellow_max_contamination",
+                gqc["yellow_max_contamination"],
+                minimum=0.0,
+                maximum=100.0,
+            )
+        )
+        if "yellow_max_contamination" in gqc
+        else 20.0
+    )
+    if yellow_comp > green_comp:
+        _fail(
+            "genome_qc.yellow_min_completeness",
+            f"must be <= green_min_completeness ({green_comp}), got {yellow_comp}",
+        )
+    if green_cont > yellow_cont:
+        _fail(
+            "genome_qc.green_max_contamination",
+            f"must be <= yellow_max_contamination ({yellow_cont}), got {green_cont}",
+        )
 
 
 def _validate_snv(raw: Any) -> None:

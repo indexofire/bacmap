@@ -25,6 +25,7 @@ const error = ref('')
 const requestGuard = useLatestRequest()
 const query = ref(firstQuery(route.query.q))
 const species = ref(firstQuery(route.query.species))
+const qcStatus = ref(firstQuery(route.query.qc_status))
 const serotype = ref(firstQuery(route.query.serotype))
 const st = ref(firstQuery(route.query.mlst_st))
 const gene = ref(firstQuery(route.query.amr_gene))
@@ -33,7 +34,7 @@ const limit = ref(normalizeLimit(intQuery(route.query.limit, 50, 1)))
 const total = ref(0)
 // 结果集只有一个物种时不再逐行重复物种名（数据全量在浏览器内，可安全判定）
 const activeFilterCount = computed(
-  () => [species.value, st.value, serotype.value, gene.value].filter((v) => v.trim()).length,
+  () => [species.value, qcStatus.value, st.value, serotype.value, gene.value].filter((v) => v.trim()).length,
 )
 
 const singleSpecies = computed(() => {
@@ -45,6 +46,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 
 type SortKey =
   | 'sample_id'
+  | 'qc_status'
   | 'species'
   | 'genome_size'
   | 'contigs'
@@ -57,6 +59,7 @@ type SortKey =
   | 'analysis_date'
 const SORT_KEYS: SortKey[] = [
   'sample_id',
+  'qc_status',
   'species',
   'genome_size',
   'contigs',
@@ -91,17 +94,22 @@ const initialOrderFromRoute = parseOrder(route.query.order)
 if (initialOrderFromRoute) order.value = initialOrderFromRoute
 else if (initialSortFromRoute) order.value = 'asc'
 
-const columns: { key: SortKey; label: string; hint?: string }[] = [
+const columns: { key: SortKey; label: string; hint?: string; num?: boolean }[] = [
   { key: 'sample_id', label: '测序数据', hint: '一条测序数据（library）及其所属菌株' },
+  {
+    key: 'qc_status',
+    label: '质控',
+    hint: 'CheckM2 红/黄/绿三档质控：绿=通过，黄=风险警告，红=未通过且已阻断后续分析',
+  },
   { key: 'species', label: '物种', hint: 'gside 物种鉴定结论' },
-  { key: 'genome_size', label: '基因组大小', hint: '组装总长（bp）' },
-  { key: 'contigs', label: 'Contigs', hint: '组装 contig 数量，越少越完整' },
-  { key: 'gc_pct', label: 'GC 含量', hint: '组装 GC 百分比' },
+  { key: 'genome_size', label: '基因组大小', hint: '组装总长（bp）', num: true },
+  { key: 'contigs', label: 'Contigs', hint: '组装 contig 数量，越少越完整', num: true },
+  { key: 'gc_pct', label: 'GC 含量', hint: '组装 GC 百分比', num: true },
   { key: 'st', label: 'MLST', hint: 'MLST 序列型（ST）；同一物种方案内可比' },
   { key: 'serovar', label: '血清型', hint: 'gside/gspec 血清型判定结果' },
-  { key: 'n_card', label: '耐药', hint: '所选耐药面板（CARD/ARG-ANNOT/NCBI/…）命中数' },
-  { key: 'n_vfdb', label: '毒力', hint: 'VFDB 毒力基因命中数' },
-  { key: 'n_plasmid', label: '质粒', hint: 'PlasmidFinder 复制子命中数' },
+  { key: 'n_card', label: '耐药', hint: '所选耐药面板（CARD/ARG-ANNOT/NCBI/…）命中数', num: true },
+  { key: 'n_vfdb', label: '毒力', hint: 'VFDB 毒力基因命中数', num: true },
+  { key: 'n_plasmid', label: '质粒', hint: 'PlasmidFinder 复制子命中数', num: true },
   { key: 'analysis_date', label: '分析时间', hint: '最近一次分析完成时间' },
 ]
 
@@ -194,6 +202,7 @@ function showCol(key: string): boolean {
 interface SamplesQueryState {
   query: string
   species: string
+  qcStatus: string
   serotype: string
   st: string
   gene: string
@@ -210,6 +219,7 @@ function buildQueryFromState(): Record<string, string> {
   }
   if (query.value.trim()) next.q = query.value.trim()
   if (species.value) next.species = species.value
+  if (qcStatus.value) next.qc_status = qcStatus.value
   if (serotype.value.trim()) next.serotype = serotype.value.trim()
   if (st.value.trim()) next.mlst_st = st.value.trim()
   if (gene.value.trim()) next.amr_gene = gene.value.trim()
@@ -223,6 +233,7 @@ function stateFromRoute(): SamplesQueryState {
   return {
     query: firstQuery(route.query.q),
     species: firstQuery(route.query.species),
+    qcStatus: firstQuery(route.query.qc_status),
     serotype: firstQuery(route.query.serotype),
     st: firstQuery(route.query.mlst_st),
     gene: firstQuery(route.query.amr_gene),
@@ -236,6 +247,7 @@ function stateFromRoute(): SamplesQueryState {
 const ROUTE_KEYS = [
   'q',
   'species',
+  'qc_status',
   'serotype',
   'mlst_st',
   'amr_gene',
@@ -260,6 +272,7 @@ async function load() {
     order: order.value,
     q: query.value.trim(),
     species: species.value,
+    qc_status: qcStatus.value,
     serotype: serotype.value.trim(),
     mlst_st: st.value.trim(),
     amr_gene: gene.value.trim(),
@@ -295,6 +308,7 @@ function stateMatchesRoute(): boolean {
   return (
     current.query === query.value &&
     current.species === species.value &&
+    current.qcStatus === qcStatus.value &&
     current.serotype === serotype.value &&
     current.st === st.value &&
     current.gene === gene.value &&
@@ -318,6 +332,7 @@ function applyRoute() {
   applyingRoute = true
   query.value = current.query
   species.value = current.species
+  qcStatus.value = current.qcStatus
   serotype.value = current.serotype
   st.value = current.st
   gene.value = current.gene
@@ -339,7 +354,7 @@ function scheduleLoad() {
 }
 
 watch(
-  [query, species, serotype, st, gene],
+  [query, species, qcStatus, serotype, st, gene],
   () => {
     if (applyingRoute) return
     scheduleLoad()
@@ -416,6 +431,7 @@ function resetFilters() {
   applyingRoute = true
   query.value = ''
   species.value = ''
+  qcStatus.value = ''
   serotype.value = ''
   st.value = ''
   gene.value = ''
@@ -423,6 +439,26 @@ function resetFilters() {
   applyingRoute = false
   writeRoute()
   void load()
+}
+
+function qcLabel(status?: string | null): string {
+  if (status === 'green') return '通过'
+  if (status === 'yellow') return '风险'
+  if (status === 'red') return '未通过'
+  return '未检'
+}
+
+function qcTitle(row: SampleRow): string {
+  const parts: string[] = []
+  if (row.checkm2_completeness != null) {
+    parts.push(`完整度 ${row.checkm2_completeness.toFixed(1)}%`)
+  }
+  if (row.checkm2_contamination != null) {
+    parts.push(`污染度 ${row.checkm2_contamination.toFixed(1)}%`)
+  }
+  if (row.qc_reasons?.length) parts.push(row.qc_reasons.join('；'))
+  if (row.qc_status === 'red') parts.push('已阻止纳入后续分析')
+  return parts.join(' · ') || 'CheckM2 未检测'
 }
 
 function formatBases(value: number | null): string {
@@ -448,6 +484,7 @@ onMounted(() => {
   void load()
 })
 onBeforeUnmount(() => {
+  requestGuard.invalidate()
   if (timer) clearTimeout(timer)
 })
 </script>
@@ -456,7 +493,7 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="activity" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="activity" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">测序数据（基因组）</h1>
         <p class="pagehead__sub">
           已完成分析的测序数据；按物种、型别、耐药基因检索，点击编号查看结果与报告。
@@ -474,7 +511,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="!loading && !indexed" class="card card--pad" style="margin-bottom: 16px">
+    <div v-if="!loading && !indexed" class="card card--pad info-callout" style="margin-bottom: 16px">
       <p class="card__hint">
         结果索引尚未回填，当前为兼容扫描模式。请在本机执行
         <code>bacmap results reindex</code> 以启用 SQL 分页与检索。
@@ -482,7 +519,7 @@ onBeforeUnmount(() => {
     </div>
 
     <section class="card">
-      <div class="filters filters--wide">
+      <div class="filters filters--toolbar filters--wide">
         <label class="search-mini">
           <Icon name="search" />
           <input
@@ -502,15 +539,22 @@ onBeforeUnmount(() => {
           <span v-if="activeFilterCount" class="chip__count">{{ activeFilterCount }}</span>
         </button>
         <div class="filters__group" :class="{ 'is-open': filtersOpen }">
-          <select v-model="species" class="input" aria-label="物种筛选" style="max-width: 220px">
+          <select v-model="species" class="select input toolbar-select" aria-label="物种筛选">
             <option value="">全部物种</option>
             <option v-for="item in speciesOptions" :key="item.species" :value="item.species">
               {{ displaySpecies(item.species) }}（{{ item.n_samples }}）
             </option>
           </select>
-          <input v-model="st" class="input" style="max-width: 120px" placeholder="ST" />
-          <input v-model="serotype" class="input" style="max-width: 150px" placeholder="血清型" />
-          <input v-model="gene" class="input" style="max-width: 170px" placeholder="耐药基因" />
+          <select v-model="qcStatus" class="select input toolbar-select toolbar-select--qc" aria-label="质控状态筛选">
+            <option value="">全部质控</option>
+            <option value="green">通过（绿）</option>
+            <option value="yellow">存在风险（黄）</option>
+            <option value="red">未通过（红）</option>
+            <option value="unchecked">未检测</option>
+          </select>
+          <input v-model="st" class="input toolbar-input toolbar-input--sm" placeholder="ST" />
+          <input v-model="serotype" class="input toolbar-input toolbar-input--md" placeholder="血清型" />
+          <input v-model="gene" class="input toolbar-input toolbar-input--lg" placeholder="耐药基因" />
           <button
             v-if="activeFilterCount > 0 || query.trim()"
             class="btn btn--ghost btn--sm"
@@ -521,28 +565,30 @@ onBeforeUnmount(() => {
             清除
           </button>
         </div>
+        <span class="filters__spacer" />
         <ColumnMenu
           :columns="columns"
           :model-value="visibleColumns.map((c) => c.key)"
           :storage-key="COLUMN_STORAGE"
           @update:model-value="onColumnsUpdate"
         />
-        <span class="filter-spacer" />
         <span class="card__hint">{{ total }} 条</span>
       </div>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
       <template v-else-if="rows.length">
-        <p v-if="autoHiddenKeys.length" class="card__hint" style="padding: 8px 16px 0; margin: 0">
-          本页 {{ autoHiddenKeys.length }} 列全部为空，已自动隐藏：{{ autoHiddenLabels.join('、') }}
-          ·
-          <button class="link-btn" type="button" @click="showAllColumns"><Icon name="eye" :size="14" />显示</button>
-        </p>
-        <p v-if="autoHiddenKeys.length && assemblyHidden" class="card__hint" style="padding: 2px 16px 0; margin: 0">
-          组装指标尚未回填，可在本机执行
-          <code>bacmap results reindex --backfill-metadata</code>
-        </p>
+        <div v-if="autoHiddenKeys.length" class="table-notice">
+          <p class="card__hint">
+            本页 {{ autoHiddenKeys.length }} 列全部为空，已自动隐藏：{{ autoHiddenLabels.join('、') }}
+            ·
+            <button class="link-btn" type="button" @click="showAllColumns"><Icon name="eye" :size="14" />显示</button>
+          </p>
+          <p v-if="assemblyHidden" class="card__hint">
+            组装指标尚未回填，可在本机执行
+            <code>bacmap results reindex --backfill-metadata</code>
+          </p>
+        </div>
         <div class="table-wrap">
         <table class="table">
           <thead>
@@ -551,6 +597,7 @@ onBeforeUnmount(() => {
                 v-for="col in visibleColumns"
                 :key="col.key"
                 scope="col"
+                :class="{ num: col.num }"
                 :aria-sort="ariaSort(col.key)"
               >
                 <button
@@ -570,6 +617,7 @@ onBeforeUnmount(() => {
               v-for="row in rows"
               :key="row.sample_id"
               class="row-click"
+              :class="{ 'row-qc-red': row.qc_status === 'red' }"
               tabindex="0"
               @click="goRow($event, `/samples/${row.sample_id}`)"
               @keydown.enter="goRow($event, `/samples/${row.sample_id}`)"
@@ -580,18 +628,30 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-if="row.prelim" class="muted"> · 初步</span>
               </td>
+              <td v-if="showCol('qc_status')" data-label="质控">
+                <span
+                  v-if="row.qc_status && row.qc_status !== 'unchecked'"
+                  class="badge"
+                  :class="`badge--qc-${row.qc_status}`"
+                  :title="qcTitle(row)"
+                >
+                  <span class="badge__dot" />
+                  {{ qcLabel(row.qc_status) }}
+                </span>
+                <span v-else class="muted" :title="qcTitle(row)">—</span>
+              </td>
               <td v-if="showCol('species')" data-label="物种">
                 <SpeciesName :value="row.verdict" />
               </td>
-              <td v-if="showCol('genome_size')" data-label="基因组大小">
-                <span class="mono" :title="row.genome_size ? `${row.genome_size} bp` : ''">
+              <td v-if="showCol('genome_size')" data-label="基因组大小" class="num">
+                <span :title="row.genome_size ? `${row.genome_size} bp` : ''">
                   {{ formatBases(row.genome_size) }}
                 </span>
               </td>
-              <td v-if="showCol('contigs')" data-label="Contigs">
-                <span class="mono">{{ row.contigs ?? '—' }}</span>
+              <td v-if="showCol('contigs')" data-label="Contigs" class="num">
+                {{ row.contigs ?? '—' }}
               </td>
-              <td v-if="showCol('gc_pct')" data-label="GC 含量"><span class="mono">{{ formatGc(row.gc_pct) }}</span></td>
+              <td v-if="showCol('gc_pct')" data-label="GC 含量" class="num">{{ formatGc(row.gc_pct) }}</td>
               <td v-if="showCol('st')" data-label="MLST">
                 <RouterLink
                   v-if="row.st"
@@ -614,10 +674,10 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-else class="muted">—</span>
               </td>
-              <td v-if="showCol('n_card')" data-label="耐药"><span class="mono">{{ row.n_amr || row.n_card }}</span></td>
-              <td v-if="showCol('n_vfdb')" data-label="毒力"><span class="mono">{{ row.n_vfdb }}</span></td>
-              <td v-if="showCol('n_plasmid')" data-label="质粒"><span class="mono">{{ row.n_plasmid }}</span></td>
-              <td v-if="showCol('analysis_date')" data-label="分析时间">{{ formatDate(row.analysis_date) }}</td>
+              <td v-if="showCol('n_card')" data-label="耐药" class="num">{{ row.n_amr || row.n_card }}</td>
+              <td v-if="showCol('n_vfdb')" data-label="毒力" class="num">{{ row.n_vfdb }}</td>
+              <td v-if="showCol('n_plasmid')" data-label="质粒" class="num">{{ row.n_plasmid }}</td>
+              <td v-if="showCol('analysis_date')" data-label="分析时间" class="mono muted">{{ formatDate(row.analysis_date) }}</td>
             </tr>
           </tbody>
         </table>
@@ -641,3 +701,57 @@ onBeforeUnmount(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.toolbar-select {
+  max-width: 210px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 28px 0 10px;
+  font-size: var(--fs-xs);
+}
+
+.toolbar-input {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: var(--fs-xs);
+}
+
+.toolbar-input--sm {
+  max-width: 112px;
+}
+
+.toolbar-input--md {
+  max-width: 144px;
+}
+
+.toolbar-input--lg {
+  max-width: 164px;
+}
+
+.table-notice {
+  display: grid;
+  gap: 4px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-soft);
+}
+
+.table-notice .card__hint {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .filters--toolbar :deep(.colmenu) {
+    order: 2;
+  }
+
+  .toolbar-select,
+  .toolbar-input--sm,
+  .toolbar-input--md,
+  .toolbar-input--lg {
+    max-width: none;
+  }
+}
+</style>

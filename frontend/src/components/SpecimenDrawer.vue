@@ -33,6 +33,18 @@ const assignForm = ref({ specimen_id: '', datasets: '' })
 const isolateQuery = ref('')
 const selected = ref<string[]>([])
 let previousFocus: HTMLElement | null = null
+let unmounted = false
+let openEpoch = 0
+
+function isStale(epoch: number): boolean {
+  return unmounted || epoch !== openEpoch
+}
+
+const hasAssignTargets = computed(
+  () =>
+    selected.value.length > 0 ||
+    assignForm.value.datasets.split(/[,\s]+/).some((value) => value.trim().length > 0),
+)
 
 const unassigned = computed(() =>
   props.isolates.filter((row) => !row.specimen_id),
@@ -73,26 +85,40 @@ function reset() {
 watch(
   () => props.open,
   async (open) => {
+    openEpoch += 1
+    const epoch = openEpoch
     if (open) {
-      previousFocus = document.activeElement as HTMLElement | null
+      previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
       reset()
       await nextTick()
-      firstField.value?.focus()
+      if (!isStale(epoch) && props.open) firstField.value?.focus()
     } else {
-      previousFocus?.focus()
+      const target = previousFocus
+      previousFocus = null
+      target?.focus?.({ preventScroll: true })
     }
   },
 )
 
 function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && props.open && !busy.value) emit('close')
+  if (event.defaultPrevented || event.key !== 'Escape' || !props.open || busy.value) return
+  event.stopPropagation()
+  emit('close')
 }
 onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  unmounted = true
+  openEpoch += 1
+  previousFocus = null
+  window.removeEventListener('keydown', onKey)
+})
 
 async function create() {
   const specimenId = createForm.value.specimen_id.trim()
   if (!specimenId || busy.value || pendingTaskId.value || createdSpecimenId.value) return
+  const epoch = openEpoch
+  const sampleType = createForm.value.sample_type.trim()
   busy.value = true
   error.value = ''
   message.value = ''
@@ -104,7 +130,11 @@ async function create() {
     }
     if (props.canWrite) {
       const result = await api.createSpecimen(payload)
-      const created = await waitForTask(result.task_id)
+      if (isStale(epoch)) return
+      const created = await waitForTask(result.task_id, {
+        shouldCancel: () => isStale(epoch),
+      })
+      if (isStale(epoch)) return
       if (created.outcome === 'pending') {
         pendingTaskId.value = created.taskId
         message.value = `样本 ${specimenId} 的创建任务尚未结束：${created.reason}`
@@ -114,7 +144,6 @@ async function create() {
       if (created.outcome !== 'succeeded') throw new Error(created.reason)
       createdSpecimenId.value = specimenId
       // 类型是样本元数据（自由字段），创建后再写入，避免扩展 record 契约。
-      const sampleType = createForm.value.sample_type.trim()
       if (sampleType) {
         try {
           const meta = await api.saveSpecimenMetadata(
@@ -122,7 +151,11 @@ async function create() {
             { sample_type: sampleType },
             false,
           )
-          const metaWait = await waitForTask(meta.task_id)
+          if (isStale(epoch)) return
+          const metaWait = await waitForTask(meta.task_id, {
+            shouldCancel: () => isStale(epoch),
+          })
+          if (isStale(epoch)) return
           if (metaWait.outcome === 'pending') {
             pendingTaskId.value = metaWait.taskId
             message.value = `样本 ${specimenId} 已创建；样本类型写入任务尚未结束：${metaWait.reason}`
@@ -131,6 +164,7 @@ async function create() {
           }
           if (metaWait.outcome !== 'succeeded') throw new Error(metaWait.reason)
         } catch (metaErr) {
+          if (isStale(epoch)) return
           const reason = metaErr instanceof Error ? metaErr.message : '未知错误'
           error.value =
             `样本 ${specimenId} 已创建，但样本类型写入失败：${reason}。` +
@@ -150,6 +184,7 @@ async function create() {
         origin: payload.origin,
         note: payload.note,
       })
+      if (isStale(epoch)) return
       message.value = `已提交新建样本提案：${specimenId}，等待审核`
     } else {
       throw new Error('当前角色无提交权限')
@@ -157,19 +192,22 @@ async function create() {
     createForm.value = { specimen_id: '', origin: '', note: '', sample_type: '' }
     emit('done')
   } catch (err) {
+    if (isStale(epoch)) return
     error.value = err instanceof Error ? err.message : '创建样本失败'
   } finally {
-    busy.value = false
+    if (!isStale(epoch)) busy.value = false
   }
 }
 
 async function assign() {
+  if (busy.value) return
   const specimenId = assignForm.value.specimen_id.trim()
   const datasets = assignForm.value.datasets
     .split(/[,\s]+/)
     .map((value) => value.trim())
     .filter(Boolean)
   if (!specimenId || (!selected.value.length && !datasets.length)) return
+  const epoch = openEpoch
   busy.value = true
   error.value = ''
   message.value = ''
@@ -180,6 +218,7 @@ async function assign() {
         isolates: selected.value,
         datasets,
       })
+      if (isStale(epoch)) return
       message.value =
         `已关联 ${result.updated} 行` +
         (result.missing.length ? `；未找到：${result.missing.join(', ')}` : '')
@@ -190,6 +229,7 @@ async function assign() {
         isolates: selected.value,
         datasets,
       })
+      if (isStale(epoch)) return
       message.value = '已提交关联提案，等待审核'
     } else {
       throw new Error('当前角色无提交权限')
@@ -198,9 +238,10 @@ async function assign() {
     assignForm.value = { specimen_id: '', datasets: '' }
     emit('done')
   } catch (err) {
+    if (isStale(epoch)) return
     error.value = err instanceof Error ? err.message : '关联失败'
   } finally {
-    busy.value = false
+    if (!isStale(epoch)) busy.value = false
   }
 }
 </script>
@@ -209,13 +250,17 @@ async function assign() {
   <Teleport to="body">
     <template v-if="open">
       <div class="overlay" @click="!busy && emit('close')" />
-      <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="specimen-drawer-title">
+      <aside class="drawer specimen-drawer" role="dialog" aria-modal="true" aria-labelledby="specimen-drawer-title">
         <div class="drawer__head">
           <div>
+            <div class="overline overline--accent specimen-drawer__overline">
+              <Icon name="test-tube" :size="12" />
+              样本登记
+            </div>
             <h2 id="specimen-drawer-title" class="drawer__title">
               {{ tab === 'create' ? '新建样本' : '关联数据到样本' }}
             </h2>
-            <p class="card__hint" style="margin-top: 2px">
+            <p class="specimen-drawer__sub">
               {{
                 tab === 'create'
                   ? '样本编号由实验室提供；创建后可在详情页补充湿实验信息。'
@@ -228,29 +273,31 @@ async function assign() {
           </button>
         </div>
 
-        <div class="drawer__tabs" role="tablist" aria-label="样本写入方式">
-          <button
-            type="button"
-            role="tab"
-            class="chip"
-            :class="{ 'is-active': tab === 'create' }"
-            :aria-selected="tab === 'create'"
-            :disabled="busy"
-            @click="tab = 'create'"
-          >
-            新建样本
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="chip"
-            :class="{ 'is-active': tab === 'assign' }"
-            :aria-selected="tab === 'assign'"
-            :disabled="busy"
-            @click="tab = 'assign'"
-          >
-            关联数据
-          </button>
+        <div class="drawer__tabs specimen-drawer__tabs" role="tablist" aria-label="样本写入方式">
+          <div class="segmented">
+            <button
+              type="button"
+              role="tab"
+              class="segmented__item"
+              :class="{ 'is-active': tab === 'create' }"
+              :aria-selected="tab === 'create'"
+              :disabled="busy"
+              @click="tab = 'create'"
+            >
+              新建样本
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="segmented__item"
+              :class="{ 'is-active': tab === 'assign' }"
+              :aria-selected="tab === 'assign'"
+              :disabled="busy"
+              @click="tab = 'assign'"
+            >
+              关联数据
+            </button>
+          </div>
         </div>
 
         <div class="drawer__body form">
@@ -338,8 +385,8 @@ async function assign() {
                 </label>
                 <span class="field__hint">已选 {{ selected.length }}</span>
               </div>
-              <div class="inline-actions" style="gap: 8px; margin-bottom: 8px">
-                <label class="search-mini" style="flex: 1">
+              <div class="inline-actions specimen-drawer__filter">
+                <label class="search-mini specimen-drawer__search">
                   <Icon name="search" />
                   <input
                     id="isolate-filter"
@@ -358,7 +405,7 @@ async function assign() {
                   {{ allFilteredSelected ? '取消全选' : '全选' }}
                 </button>
               </div>
-              <div v-if="filteredIsolates.length" class="chip-select">
+              <div v-if="filteredIsolates.length" class="chip-select specimen-drawer__chips">
                 <label
                   v-for="row in filteredIsolates"
                   :key="row.isolate_id"
@@ -375,8 +422,17 @@ async function assign() {
             </div>
           </template>
 
-          <div v-if="error" class="form-error" role="alert">{{ error }}</div>
-          <p v-if="message" class="card__hint" role="status">
+          <div v-if="error" class="form-error specimen-drawer__status" role="alert">
+            <span>{{ error }}</span>
+            <RouterLink
+              v-if="createdSpecimenId && !message"
+              class="link-cell"
+              :to="`/specimens/${encodeURIComponent(createdSpecimenId)}`"
+            >
+              打开样本详情
+            </RouterLink>
+          </div>
+          <p v-if="message" class="form-success specimen-drawer__status" role="status">
             {{ message }}
             <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
               查看任务
@@ -392,7 +448,8 @@ async function assign() {
         </div>
 
         <div class="drawer__foot">
-          <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')"><Icon name="x" />
+          <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')">
+            <Icon name="x" />
             关闭
           </button>
           <button
@@ -410,7 +467,7 @@ async function assign() {
             v-else
             class="btn btn--primary"
             type="button"
-            :disabled="busy || !assignForm.specimen_id.trim()"
+            :disabled="busy || !assignForm.specimen_id.trim() || !hasAssignTargets"
             @click="assign"
           >
             <span v-if="busy" class="spinner" />
@@ -422,3 +479,43 @@ async function assign() {
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.specimen-drawer__overline {
+  margin-bottom: 4px;
+}
+
+.specimen-drawer__sub {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.specimen-drawer__tabs {
+  padding: 12px 22px;
+  background: var(--surface-soft);
+}
+
+.specimen-drawer__filter {
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.specimen-drawer__search {
+  flex: 1;
+}
+
+.specimen-drawer__chips input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.specimen-drawer__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+</style>

@@ -4,7 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useBreadcrumbs, type Crumb } from '../composables/useBreadcrumbs'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
-import CopyButton from '../components/CopyButton.vue'
+import LongId from '../components/LongId.vue'
 import KeyValueEditor from '../components/KeyValueEditor.vue'
 import LabResultEditor from '../components/LabResultEditor.vue'
 import { api } from '../api'
@@ -12,6 +12,7 @@ import { waitForTask } from '../lib/tasks'
 import { displaySpecies } from '../lib/format'
 import { METADATA_FIELDS, metadataLabel } from '../lib/metadata'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import type {
   IsolateDetail,
   LabResultRow,
@@ -43,9 +44,11 @@ const libraryDraft = ref<Record<string, unknown>>({})
 const savingLibrary = ref(false)
 const notice = ref('')
 const pendingTaskId = ref('')
+const loadGuard = useLatestRequest()
 let unmounted = false
 onBeforeUnmount(() => {
   unmounted = true
+  loadGuard.invalidate()
 })
 const confirmState = ref<{ title: string; message: string; confirmLabel: string; run: () => Promise<void> } | null>(null)
 const confirmBusy = ref(false)
@@ -101,21 +104,25 @@ function labExtra(lab: LabResultRow): string {
 }
 
 async function load() {
+  if (unmounted) return
+  const token = loadGuard.next()
   loading.value = true
   error.value = ''
   try {
     if (pendingTaskId.value) {
       try {
         const t = await api.getTask(pendingTaskId.value)
+        if (unmounted || !loadGuard.isCurrent(token)) return
         if (['succeeded', 'failed', 'cancelled'].includes(t.state)) {
           pendingTaskId.value = ''
         }
       } catch {
+        if (unmounted || !loadGuard.isCurrent(token)) return
         pendingTaskId.value = ''
       }
     }
     const detail = await api.getIsolate(id)
-    if (unmounted) return
+    if (unmounted || !loadGuard.isCurrent(token)) return
     data.value = detail
     const crumbs: Crumb[] = [{ label: '菌株', to: '/isolates' }]
     if (species.value) {
@@ -127,14 +134,16 @@ async function load() {
     crumbs.push({ label: id })
     breadcrumbs.set(crumbs)
   } catch (err) {
-    if (!unmounted) error.value = err instanceof Error ? err.message : '加载菌株详情失败'
+    if (!unmounted && loadGuard.isCurrent(token)) {
+      error.value = err instanceof Error ? err.message : '加载菌株详情失败'
+    }
   } finally {
-    if (!unmounted) loading.value = false
+    if (!unmounted && loadGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function afterTask(result: WetlabWriteResult): Promise<boolean> {
-  const waited = await waitForTask(result.task_id)
+  const waited = await waitForTask(result.task_id, { shouldCancel: () => unmounted })
   if (unmounted) return false
   if (waited.outcome === 'succeeded') {
     pendingTaskId.value = ''
@@ -340,11 +349,12 @@ function remove() {
       error.value = ''
       try {
         await api.deleteIsolate(id)
+        if (unmounted) return
         await router.push(backTo.value)
       } catch (err) {
-        error.value = err instanceof Error ? err.message : '删除菌株失败'
+        if (!unmounted) error.value = err instanceof Error ? err.message : '删除菌株失败'
       } finally {
-        deleting.value = false
+        if (!unmounted) deleting.value = false
       }
     },
   )
@@ -359,17 +369,25 @@ onMounted(async () => {
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
+        <div class="masthead-back">
           <RouterLink :to="backTo" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
             {{ backLabel }}
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
-        <h1 class="pagehead__title inline-actions">
-          <span>{{ id }}</span>
-          <CopyButton :value="id" label="菌株 ID" />
-        </h1>
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="circle-dot" :size="14" /></span>
+          证据链
+        </div>
+        <h1 class="pagehead__title">{{ id }}</h1>
+        <div class="masthead-meta">
+          <LongId :value="id" :head="16" :tail="8" label="菌株 ID" />
+          <span v-if="isolate" class="badge" :class="libraries.length ? 'badge--confirmed' : 'badge--pending'">
+            <span class="badge__dot" />
+            {{ libraries.length }} 份测序
+          </span>
+          <span v-if="species" class="masthead-meta__species">{{ displaySpecies(species) }}</span>
+        </div>
         <p class="pagehead__sub">菌株实体、所属样本与其测序数据。</p>
       </div>
       <div class="pagehead__actions">
@@ -393,8 +411,8 @@ onMounted(async () => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="notice" class="card__hint" style="margin-bottom: 16px" role="status">
-      {{ notice }}
+    <div v-if="notice" class="card card--pad info-callout notice-banner" role="status">
+      <span>{{ notice }}</span>
       <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
         查看任务
       </RouterLink>
@@ -402,92 +420,73 @@ onMounted(async () => {
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="isolate">
-      <div class="detail-grid">
+      <div class="article-grid">
         <div class="stack">
           <section class="card">
-            <div class="card__head"><h2 class="card__title"><Icon name="circle-dot" /> 菌株信息</h2></div>
-            <div class="card__body">
-              <dl class="statuslist">
-                <div class="statuslist__row"><dt>菌株</dt><dd class="mono">{{ isolate.isolate_id }}</dd></div>
-                <div class="statuslist__row">
-                  <dt>样本</dt>
-                  <dd>
-                    <RouterLink v-if="specimen" class="link-cell" :to="`/specimens/${specimen.specimen_id}`">
-                      {{ specimen.specimen_id }}
-                    </RouterLink>
-                    <span v-else class="muted">未关联</span>
-                  </dd>
-                </div>
-                <div class="statuslist__row"><dt>谱系</dt><dd>{{ isolate.lineage_id || '—' }}</dd></div>
-                <div class="statuslist__row"><dt>传代</dt><dd class="mono">{{ isolate.passage ?? '—' }}</dd></div>
-              </dl>
-            </div>
-          </section>
-
-          <section class="card">
             <div class="card__head">
-              <h2 class="card__title"><Icon name="clipboard-list" /> 湿实验元数据</h2>
-              <div class="inline-actions">
-                <span class="card__hint">菌株级背景信息</span>
-                <button
-                  v-if="canEdit && !editingMeta"
-                  class="btn btn--ghost btn--sm"
-                  type="button"
-                  @click="startMetadataEdit"
-                >
-                  <Icon name="plus" />
-                  编辑
-                </button>
-              </div>
+              <h2 class="card__title"><Icon name="activity" /> 测序数据</h2>
+              <span class="card__hint">{{ libraries.length }} 份</span>
             </div>
-            <div v-if="editingMeta && canEdit" class="card__body">
-              <form class="form" @submit.prevent="saveMetadata">
-                <KeyValueEditor v-model="metadataDraft" :disabled="savingMeta" />
-                <p class="card__hint">保存会全量替换该菌株的湿实验字段；删除字段即清空。</p>
+            <div v-if="libraries.length" class="card__body">
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr><th scope="col">测序数据</th><th scope="col">平台</th><th scope="col">元数据</th><th scope="col">操作</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="lib in libraries" :key="lib.library_id">
+                      <td data-label="测序数据"><code>{{ lib.library_id }}</code></td>
+                      <td data-label="平台">{{ lib.platform || '—' }}</td>
+                      <td data-label="元数据" class="muted">{{ libraryMeta(lib) }}</td>
+                      <td data-label="操作">
+                        <div class="inline-actions">
+                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`"><Icon name="chart" :size="14" />
+                            查看结果
+                          </RouterLink>
+                          <button
+                            v-if="canEdit"
+                            class="btn btn--ghost btn--sm"
+                            type="button"
+                            @click="editLibrary(lib)"
+                          ><Icon name="edit" :size="13" />
+                            编辑元数据
+                          </button>
+                          <button
+                            v-if="canEdit"
+                            class="btn btn--danger btn--sm"
+                            type="button"
+                            @click="deleteLibrary(lib)"
+                          ><Icon name="trash" :size="13" />
+                            删除元数据
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <form
+                v-if="canEdit && libraryEditing"
+                class="form subform"
+                @submit.prevent="saveLibrary"
+              >
+                <div class="subform__head">
+                  <h3 class="card__title"><Icon name="edit" /> 编辑 {{ libraryEditing }} 的测序元数据</h3>
+                  <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''"><Icon name="x" :size="13" />
+                    关闭
+                  </button>
+                </div>
+                <KeyValueEditor :key="libraryEditing" v-model="libraryDraft" :disabled="savingLibrary" />
                 <div class="form__actions">
-                  <button class="btn btn--primary" type="submit" :disabled="savingMeta || !!pendingTaskId">
-                    <span v-if="savingMeta" class="spinner" />
+                  <button class="btn btn--primary" type="submit" :disabled="savingLibrary || !!pendingTaskId">
+                    <span v-if="savingLibrary" class="spinner" />
                     <Icon v-else name="check" />
-                    保存
-                  </button>
-                  <button
-                    class="btn btn--ghost"
-                    type="button"
-                    :disabled="savingMeta"
-                    @click="editingMeta = false"
-                  ><Icon name="x" />
-                    取消
-                  </button>
-                  <button
-                    class="btn btn--danger"
-                    type="button"
-                    :disabled="savingMeta"
-                    @click="deleteMetadata"
-                  ><Icon name="trash" />
-                    删除全部
+                    保存测序元数据
                   </button>
                 </div>
               </form>
             </div>
-            <div v-else-if="data?.metadata" class="card__body">
-              <dl class="statuslist">
-                <div
-                  v-for="(value, key) in data.metadata"
-                  :key="key"
-                  class="statuslist__row"
-                >
-                  <dt>{{ metadataLabel(String(key)) }}</dt>
-                  <dd class="mono">{{ typeof value === 'object' ? JSON.stringify(value) : value }}</dd>
-                </div>
-              </dl>
-            </div>
-            <div v-else class="card__body">
-              <p class="muted">尚未录入该菌株的湿实验元数据。</p>
-              <p class="card__hint">
-                可在此页直接编辑，或从 XLSX/CSV/TSV 批量导入：
-                <code>bacmap record import &lt;文件&gt;</code>。
-              </p>
-            </div>
+            <div v-else class="card__body"><p class="muted">该菌株还没有登记测序数据。</p></div>
           </section>
 
           <section class="card">
@@ -559,86 +558,150 @@ onMounted(async () => {
                 可在此页新增，或使用同一导入命令的 <code>lab</code>/<code>化验</code> 工作表。
               </p>
             </div>
-            <LabResultEditor
-              v-if="labOpen && canEdit"
-              :key="labEditing?.id ?? 'new'"
-              subject-type="isolate"
-              :subject-id="id"
-              :initial="labEditing"
-              :proposal="!canWrite"
-              @saved="labSaved"
-              @cancel="labOpen = false; labEditing = null"
-            />
+            <div v-if="labOpen && canEdit" class="card__body editor-pane">
+              <LabResultEditor
+                :key="labEditing?.id ?? 'new'"
+                subject-type="isolate"
+                :subject-id="id"
+                :initial="labEditing"
+                :proposal="!canWrite"
+                @saved="labSaved"
+                @cancel="labOpen = false; labEditing = null"
+              />
+            </div>
           </section>
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title"><Icon name="activity" /> 测序数据</h2>
-              <span class="card__hint">{{ libraries.length }} 份</span>
-            </div>
-            <div v-if="libraries.length" class="card__body">
-              <div class="table-wrap">
-                <table class="table">
-                  <thead>
-                    <tr><th scope="col">测序数据</th><th scope="col">平台</th><th scope="col">元数据</th><th scope="col">操作</th></tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="lib in libraries" :key="lib.library_id">
-                      <td data-label="测序数据"><code>{{ lib.library_id }}</code></td>
-                      <td data-label="平台">{{ lib.platform || '—' }}</td>
-                      <td data-label="元数据" class="muted">{{ libraryMeta(lib) }}</td>
-                      <td data-label="操作">
-                        <div class="inline-actions">
-                          <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${lib.library_id}`"><Icon name="chart" :size="14" />
-                            查看结果
-                          </RouterLink>
-                          <button
-                            v-if="canEdit"
-                            class="btn btn--ghost btn--sm"
-                            type="button"
-                            @click="editLibrary(lib)"
-                          ><Icon name="edit" :size="13" />
-                            编辑元数据
-                          </button>
-                          <button
-                            v-if="canEdit"
-                            class="btn btn--danger btn--sm"
-                            type="button"
-                            @click="deleteLibrary(lib)"
-                          ><Icon name="trash" :size="13" />
-                            删除元数据
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+              <h2 class="card__title"><Icon name="clipboard-list" /> 湿实验元数据</h2>
+              <div class="inline-actions">
+                <span class="card__hint">菌株级背景信息</span>
+                <button
+                  v-if="canEdit && !editingMeta"
+                  class="btn btn--ghost btn--sm"
+                  type="button"
+                  @click="startMetadataEdit"
+                >
+                  <Icon name="plus" />
+                  编辑
+                </button>
               </div>
-              <form
-                v-if="canEdit && libraryEditing"
-                class="form"
-                style="margin-top: 16px"
-                @submit.prevent="saveLibrary"
-              >
-                <div class="card__head">
-                  <h3 class="card__title"><Icon name="edit" /> 编辑 {{ libraryEditing }} 的测序元数据</h3>
-                  <button class="btn btn--ghost btn--sm" type="button" @click="libraryEditing = ''"><Icon name="x" :size="13" />
-                    关闭
-                  </button>
-                </div>
-                <KeyValueEditor :key="libraryEditing" v-model="libraryDraft" :disabled="savingLibrary" />
+            </div>
+            <div v-if="editingMeta && canEdit" class="card__body">
+              <form class="form" @submit.prevent="saveMetadata">
+                <KeyValueEditor v-model="metadataDraft" :disabled="savingMeta" />
+                <p class="card__hint">保存会全量替换该菌株的湿实验字段；删除字段即清空。</p>
                 <div class="form__actions">
-                  <button class="btn btn--primary" type="submit" :disabled="savingLibrary || !!pendingTaskId">
-                    <span v-if="savingLibrary" class="spinner" />
+                  <button class="btn btn--primary" type="submit" :disabled="savingMeta || !!pendingTaskId">
+                    <span v-if="savingMeta" class="spinner" />
                     <Icon v-else name="check" />
-                    保存测序元数据
+                    保存
+                  </button>
+                  <button
+                    class="btn btn--ghost"
+                    type="button"
+                    :disabled="savingMeta"
+                    @click="editingMeta = false"
+                  ><Icon name="x" />
+                    取消
+                  </button>
+                  <button
+                    class="btn btn--danger"
+                    type="button"
+                    :disabled="savingMeta"
+                    @click="deleteMetadata"
+                  ><Icon name="trash" />
+                    删除全部
                   </button>
                 </div>
               </form>
             </div>
-            <div v-else class="card__body"><p class="muted">该菌株还没有登记测序数据。</p></div>
+            <div v-else-if="data?.metadata" class="card__body">
+              <dl class="statuslist">
+                <div
+                  v-for="(value, key) in data.metadata"
+                  :key="key"
+                  class="statuslist__row"
+                >
+                  <dt>{{ metadataLabel(String(key)) }}</dt>
+                  <dd class="mono">{{ typeof value === 'object' ? JSON.stringify(value) : value }}</dd>
+                </div>
+              </dl>
+            </div>
+            <div v-else class="card__body">
+              <p class="muted">尚未录入该菌株的湿实验元数据。</p>
+              <p class="card__hint">
+                可在此页直接编辑，或从 XLSX/CSV/TSV 批量导入：
+                <code>bacmap record import &lt;文件&gt;</code>。
+              </p>
+            </div>
           </section>
         </div>
+
+        <aside class="article-aside" aria-label="菌株元数据与关联">
+          <section class="card">
+            <div class="card__head"><h2 class="card__title"><Icon name="circle-dot" /> 菌株信息</h2></div>
+            <div class="card__body">
+              <dl class="statuslist">
+                <div class="statuslist__row"><dt>菌株</dt><dd class="mono">{{ isolate.isolate_id }}</dd></div>
+                <div v-if="species" class="statuslist__row">
+                  <dt>物种</dt>
+                  <dd class="species-italic">{{ displaySpecies(species) }}</dd>
+                </div>
+                <div class="statuslist__row">
+                  <dt>样本</dt>
+                  <dd>
+                    <RouterLink v-if="specimen" class="link-cell" :to="`/specimens/${specimen.specimen_id}`">
+                      {{ specimen.specimen_id }}
+                    </RouterLink>
+                    <span v-else class="muted">未关联</span>
+                  </dd>
+                </div>
+                <div class="statuslist__row"><dt>谱系</dt><dd>{{ isolate.lineage_id || '—' }}</dd></div>
+                <div class="statuslist__row"><dt>传代</dt><dd class="mono">{{ isolate.passage ?? '—' }}</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section v-if="specimen || species || libraries.length" class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="link" /> 证据链索引</h2>
+            </div>
+            <div class="card__body">
+              <dl class="statuslist">
+                <div v-if="specimen" class="statuslist__row">
+                  <dt>所属样本</dt>
+                  <dd>
+                    <RouterLink class="link-cell" :to="`/specimens/${specimen.specimen_id}`">
+                      {{ specimen.specimen_id }}
+                    </RouterLink>
+                  </dd>
+                </div>
+                <div v-if="species" class="statuslist__row">
+                  <dt>同物种列表</dt>
+                  <dd>
+                    <RouterLink class="link-cell" :to="backTo">
+                      {{ displaySpecies(species) }}
+                    </RouterLink>
+                  </dd>
+                </div>
+                <div v-if="libraries.length" class="statuslist__row">
+                  <dt>分析结果</dt>
+                  <dd class="aside-links">
+                    <RouterLink
+                      v-for="lib in libraries"
+                      :key="lib.library_id"
+                      class="link-cell"
+                      :to="`/samples/${lib.library_id}`"
+                    >
+                      {{ lib.library_id }}
+                    </RouterLink>
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+        </aside>
       </div>
     </template>
 
@@ -654,3 +717,62 @@ onMounted(async () => {
     />
   </div>
 </template>
+
+<style scoped>
+.masthead-back {
+  margin-bottom: 12px;
+}
+
+.masthead-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+}
+
+.masthead-meta__species {
+  color: var(--text-2);
+  font-family: var(--font-display);
+  font-size: var(--fs-md);
+  font-style: italic;
+}
+
+.species-italic {
+  font-family: var(--font-display);
+  font-style: italic;
+}
+
+.notice-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+}
+
+.subform {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.subform__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.editor-pane {
+  padding-top: 0;
+}
+
+.aside-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+</style>

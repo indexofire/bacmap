@@ -16,6 +16,7 @@ warning/dead-letter 后跳过，不阻塞后续事件。游标持久化在
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from bacmap.research.hotspots import HotspotService, HotspotStore
+from bacmap.store._sqlite import sqlite_session
 from bacmap.store.runs import read_run_by_task
 from bacmap.tasks.events import EventLog, EventType
 
@@ -45,7 +47,9 @@ _AFFECTING_RECORD_KINDS = {
     "specimen_metadata_delete",
     "library_metadata_delete",
     "specimen_create",
+    "specimen_delete",
     "isolate_create",
+    "isolate_delete",
     "batch",
     "specimen_assign",
 }
@@ -71,7 +75,14 @@ class HotspotWatcher(threading.Thread):
         self._service = HotspotService(self.home)
         self._events_db = self.home / "tasks.sqlite"
         self._runs_db = self.home / "runs.sqlite"
+        self._event_log: EventLog | None = None
+        self._scan_tasks_conn: sqlite3.Connection | None = None
         self.warnings: list[dict[str, Any]] = []
+
+    def _get_event_log(self) -> EventLog:
+        if self._event_log is None or self._event_log._db != self._events_db:
+            self._event_log = EventLog(self._events_db)
+        return self._event_log
 
     def is_stopping(self) -> bool:
         return self._stop_event.is_set()
@@ -95,26 +106,50 @@ class HotspotWatcher(threading.Thread):
     def scan_once(self, cursor: int = 0) -> int:
         if not self._events_db.is_file():
             return cursor
-        events = EventLog(self._events_db).list(after=cursor, limit=200)
+        event_log = self._get_event_log()
+        events = event_log.list(after=cursor, limit=200)
         next_cursor = cursor
         matched_total = 0
-        for event in events:
+        has_task_state = any(
+            event.type is EventType.TASK_STATE
+            and event.task_id
+            and str(event.payload.get("state", "")) == "succeeded"
+            for event in events
+        )
+        tasks_ctx = (
+            sqlite_session(
+                self._events_db,
+                timeout=10.0,
+                wal=False,
+                foreign_keys=False,
+                row_factory=True,
+                read_only=True,
+            )
+            if has_task_state
+            else contextlib.nullcontext(None)
+        )
+        with tasks_ctx as tasks_conn:
+            self._scan_tasks_conn = tasks_conn
             try:
-                result = self._process_event(event)
-            except sqlite3.Error as exc:
-                # 瞬态读取/锁失败：不推进游标（已成功处理的前序事件可保留其游标）。
-                self._record_warning(event, exc, transient=True)
-                break
-            except Exception as exc:
-                # 确定性坏事件（解析失败/任务行缺失）：进死信并继续后续事件。
-                self._record_warning(event, exc, transient=False)
-                next_cursor = max(next_cursor, event.seq)
-                continue
-            if result:
-                matched_total += int(result.get("new_matches", 0) or 0)
-            next_cursor = max(next_cursor, event.seq)
+                for event in events:
+                    try:
+                        result = self._process_event(event)
+                    except sqlite3.Error as exc:
+                        # 瞬态读取/锁失败：不推进游标（已成功处理的前序事件可保留其游标）。
+                        self._record_warning(event, exc, transient=True)
+                        break
+                    except Exception as exc:
+                        # 确定性坏事件（解析失败/任务行缺失）：进死信并继续后续事件。
+                        self._record_warning(event, exc, transient=False)
+                        next_cursor = max(next_cursor, event.seq)
+                        continue
+                    if result:
+                        matched_total += int(result.get("new_matches", 0) or 0)
+                    next_cursor = max(next_cursor, event.seq)
+            finally:
+                self._scan_tasks_conn = None
         if matched_total:
-            EventLog(self._events_db).append(
+            event_log.append(
                 EventType.HOTSPOT_MATCH,
                 actor="watcher",
                 payload={"new_matches": matched_total},
@@ -167,12 +202,16 @@ class HotspotWatcher(threading.Thread):
     def _latest_seq(self) -> int:
         if not self._events_db.is_file():
             return 0
-        conn = sqlite3.connect(str(self._events_db), timeout=10)
-        try:
+        with sqlite_session(
+            self._events_db,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        ) as conn:
             row = conn.execute("SELECT MAX(seq) FROM events").fetchone()
             return int(row[0] or 0) if row else 0
-        finally:
-            conn.close()
 
     # ---- 任务读取 ----------------------------------------------------------
     def _process_event(self, event: Any) -> dict[str, Any] | None:
@@ -190,7 +229,8 @@ class HotspotWatcher(threading.Thread):
             run = read_run_by_task(task_id, self._runs_db)
             strain_ids = list(run.strain_ids) if run is not None else []
             if explicit:
-                strain_ids = [*strain_ids, *sorted(explicit)]
+                resolved_explicit = self._resolve_strains(explicit)
+                strain_ids = [*strain_ids, *sorted(explicit | set(resolved_explicit))]
             if not strain_ids:
                 params = self._parse_task_params(row)
                 samples = params.get("samples")
@@ -208,46 +248,58 @@ class HotspotWatcher(threading.Thread):
             )
         if task_type == "record":
             if explicit:
-                strain_ids = sorted(explicit)
-                needs_full = False
+                # 历史或 specimen 级 record 事件的 affected_strain_ids 可能携带
+                # specimen_id/isolate_id；通过 strain_genotype_index 解析出子菌株，
+                # 同时保留原 ID 以便对账已删除或未入索引主体。
+                resolved_explicit = self._resolve_strains(explicit)
+                merged = sorted(explicit | set(resolved_explicit))
+                if not resolved_explicit and (self.home / "gom.sqlite").is_file():
+                    fallback_ids, needs_full = self._record_affected_from_row(row)
+                    strain_ids = sorted(set(merged) | set(fallback_ids))
+                else:
+                    strain_ids = merged
+                    needs_full = False
             else:
                 strain_ids, needs_full = self._record_affected_from_row(row)
-            results: list[dict[str, Any]] = []
-            if strain_ids:
-                results.append(
-                    self._service.scan_subjects(
-                        strain_ids, task_id=task_id, actor="watcher"
-                    )
-                )
             if needs_full:
-                results.append(
-                    self._service.scan_all(task_id=task_id, actor="watcher")
-                )
-            if not results:
+                # 全量扫描已覆盖全部菌株，无需先跑一遍 scan_subjects 重复求值。
+                result = self._service.scan_all(task_id=task_id, actor="watcher")
+                return {
+                    "new_matches": int(result.get("new_matches", 0) or 0),
+                    "removed_matches": int(result.get("removed_matches", 0) or 0),
+                }
+            if not strain_ids:
                 return None
+            result = self._service.scan_subjects(
+                strain_ids, task_id=task_id, actor="watcher"
+            )
             return {
-                "new_matches": sum(
-                    int(item.get("new_matches", 0) or 0) for item in results
-                ),
-                "removed_matches": sum(
-                    int(item.get("removed_matches", 0) or 0) for item in results
-                ),
+                "new_matches": int(result.get("new_matches", 0) or 0),
+                "removed_matches": int(result.get("removed_matches", 0) or 0),
             }
         return None
 
     def _task_row(self, task_id: str) -> sqlite3.Row | None:
+        if self._scan_tasks_conn is not None:
+            return self._scan_tasks_conn.execute(
+                "SELECT task_type, params_json FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
         db = self.home / "tasks.sqlite"
         if not db.is_file():
             return None
-        conn = sqlite3.connect(str(db), timeout=10)
-        conn.row_factory = sqlite3.Row
-        try:
+        with sqlite_session(
+            db,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=True,
+            read_only=True,
+        ) as conn:
             return conn.execute(
                 "SELECT task_type, params_json FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-        finally:
-            conn.close()
 
     def _task_type(self, task_id: str) -> str:
         row = self._task_row(task_id)
@@ -334,15 +386,14 @@ class HotspotWatcher(threading.Thread):
         if libraries:
             from bacmap.store.catalog import library_links
 
+            direct.update(libraries)
             for library_id in sorted(libraries):
                 links = library_links(self.home, library_id)
                 if links.get("specimen_id"):
                     specimens.add(str(links["specimen_id"]))
                 if links.get("isolate_id"):
                     isolates.add(str(links["isolate_id"]))
-        resolved = set(self._resolve_strains(direct))
-        resolved.update(self._resolve_strains(isolates))
-        resolved.update(self._resolve_strains(specimens))
+        resolved = set(self._resolve_strains(direct | isolates | specimens))
         if not resolved and saw_affecting:
             # 事件可能删除了菌株/样本关联，或参数含未知主体；全量扫描一次最安全。
             needs_full = True
@@ -352,10 +403,14 @@ class HotspotWatcher(threading.Thread):
         db = self.home / "data" / "bacmap.sqlite"
         if not db.is_file():
             return None
-        conn = sqlite3.connect(
-            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
-        )
-        try:
+        with sqlite_session(
+            db,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        ) as conn:
             try:
                 row = conn.execute(
                     "SELECT strain_id, subject_type, subject_id"
@@ -366,8 +421,6 @@ class HotspotWatcher(threading.Thread):
                 if "no such table" in str(exc).lower():
                     return None
                 raise
-        finally:
-            conn.close()
         if row is None:
             return None
         return {
@@ -377,13 +430,27 @@ class HotspotWatcher(threading.Thread):
         }
 
     def _resolve_strains(self, values: set[str]) -> list[str]:
-        if not values:
+        db = self.home / "gom.sqlite"
+        if not values or not db.is_file():
             return []
-        return sorted(
-            set(self._strains_for_strain_ids(values))
-            | set(self._strains_for_isolates(values))
-            | set(self._strains_for_specimens(values))
+        ordered = sorted(values)
+        found: set[str] = set()
+        columns: tuple[Literal["strain_id", "isolate_id", "specimen_id"], ...] = (
+            "strain_id",
+            "isolate_id",
+            "specimen_id",
         )
+        with sqlite_session(
+            db,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        ) as conn:
+            for column in columns:
+                found.update(self._query_strains_for_column(conn, column, ordered))
+        return sorted(found)
 
     def _strains_for_strain_ids(self, strain_ids: set[str]) -> list[str]:
         return self._strains_for_column("strain_id", strain_ids)
@@ -394,6 +461,23 @@ class HotspotWatcher(threading.Thread):
     def _strains_for_specimens(self, specimen_ids: set[str]) -> list[str]:
         return self._strains_for_column("specimen_id", specimen_ids)
 
+    @staticmethod
+    def _query_strains_for_column(
+        conn: sqlite3.Connection,
+        column: Literal["strain_id", "isolate_id", "specimen_id"],
+        ordered: list[str],
+    ) -> list[str]:
+        found: list[str] = []
+        for chunk in _chunks(ordered):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT strain_id FROM strain_genotype_index"  # noqa: S608
+                f" WHERE {column} IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            found.extend(str(row[0]) for row in rows)
+        return found
+
     def _strains_for_column(
         self,
         column: Literal["strain_id", "isolate_id", "specimen_id"],
@@ -403,22 +487,15 @@ class HotspotWatcher(threading.Thread):
         if not db.is_file() or not values:
             return []
         ordered = sorted(values)
-        found: list[str] = []
-        conn = sqlite3.connect(
-            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
-        )
-        try:
-            for chunk in _chunks(ordered):
-                placeholders = ",".join("?" for _ in chunk)
-                rows = conn.execute(
-                    f"SELECT strain_id FROM strain_genotype_index"  # noqa: S608
-                    f" WHERE {column} IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                found.extend(str(row[0]) for row in rows)
-        finally:
-            conn.close()
-        return found
+        with sqlite_session(
+            db,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        ) as conn:
+            return self._query_strains_for_column(conn, column, ordered)
 
 
 def _record_entries(params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -505,7 +582,7 @@ def _walk_subjects(  # noqa: C901 — 递归解析自由结构记录参数
                     stripped = member.strip()
                     if key == "isolates":
                         isolates.add(stripped)
-                    elif key in {"libraries", "library_ids"}:
+                    elif key in {"datasets", "libraries", "library_ids"}:
                         if libraries is not None:
                             libraries.add(stripped)
                         else:

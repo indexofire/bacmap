@@ -1241,3 +1241,18 @@ closure for isolate and specimen deletion.
 
 - Added `tests/unit/test_custom_pipelines.py` (7 tests covering presets/YAML roundtrip, cycle/port/missing-input validation, custom `.smk` scanning & traversal rejection, real Snakemake dry-run pruning & custom rule scheduling, CLI/Web API, and built frontend assets); baseline 3740 → 3747.
 - `ruff check`, `mypy src/bacmap` (266 files), `lint-imports` (8/8 contracts), `mkdocs build`, and `vue-tsc && vite build` all green.
+
+---
+
+## §10.112 FOLIO Editorial Research Journal Web console redesign (v1.10.112, 2026-12-26)
+
+### Background & Design Decisions
+
+1. **FOLIO visual language & two-theme convergence**: Confirmed via `ask_question` to replace the layered legacy themes with a unified academic-monograph editorial aesthetic (**FOLIO**). Built-in themes converge to two curated options: `light` = **FOLIO** (default: warm archival paper `#f6f3ec`, deep ink `#16150f`, single vermilion accent `#b4371f`, defined on `:root` in `tokens.css` with `themes/light.css`) and `dark` = **FOLIO NIGHT** (warm charcoal `#121110`, accent `#f0704f`, strictly scoped to `:root[data-theme="dark"]` in `themes/night.css`). Legacy `ink.css`/`gray.css`/`mist.css` are removed while `gray` and `mist` remain reserved aliases in `BUILTIN_THEME_IDS` (`dark`, `light`, `gray`, `mist`, `system`) mapping transparently to `light` with automatic migration of saved preferences; third-party theme removal/load failure falls back to `light` (FOLIO); standalone HTML reports continue accepting `?theme=gray` with one unified FOLIO light report palette.
+2. **Self-hosted OFL-1.1 Latin/mono fonts & zero remote requests (ADR-16)**: Bundles 6 Latin-subset WOFF2 files locally via `@fontsource-variable/newsreader`, `@fontsource-variable/instrument-sans`, and `@fontsource/ibm-plex-mono` (~361 KB total; OFL-1.1 license text in `frontend/licenses/FONTS.md`; `font/woff2` registered in `src/bacmap/interfaces/web/app.py`), keeping local system stacks for CJK and zero network font fetches. Adds only `@floating-ui/dom` (used by `Popover.vue`) while keeping all UI components self-authored.
+3. **Full 38-view & 34-component migration**: Migrated `DESIGN.md`, `tokens.css`, `app.css`, `AppShell`, Front Page `DashboardView`, split editorial `LoginView`, `.filters--toolbar` list pages, 8/4 `.article-grid`/`.article-aside` evidence details, editorial AG-UI chat suite, `.canvas-paper` drafting-paper `AdminPipelinesView`/`DagView` canvases, `.settings-layout` admin views, italic binomial `SpeciesName`, and monumental serif 404 colophon, including mobile collapsible filter and zero-overflow responsive fixes.
+
+### Verification
+
+- Rewrote and expanded `tests/unit/test_theme_contracts.py` from 8 → 10 tests (replacing INK/MIST contracts with FOLIO/NIGHT contracts plus `font/woff2` MIME and 6-file Latin WOFF2 asset checks — a rewrite, not a deletion); bumped the report template marker `13` → `14` (cached reports auto re-render with the FOLIO palette), advanced the governance revision pin to `v1.10.112`, and updated the report palette assertion from `#08090a` to the FOLIO/NIGHT `--bg` values; full pytest baseline 4212 → 4214 (4218 collected, 4 env-skipped, 0 failed).
+- `vue-tsc --noEmit && vite build` (0 errors, 6 Latin `.woff2` assets), frontend Node tests (16/16), `ruff check src tests`, `mypy src/bacmap`, `lint-imports` (8/8 contracts), and `mkdocs build --strict` all green, verified by headless Chromium desktop (1440px) and mobile (390px) screenshots across both themes (0 overflows, 0 failed resources, all `.woff2` HTTP 200 `font/woff2`).

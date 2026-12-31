@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import functools
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -28,6 +30,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from urllib.parse import unquote, urlsplit
 
 from pydantic_ai import (
     Agent,
@@ -81,6 +84,7 @@ from bacmap.agent.llm.concurrency import endpoint_limiter
 from bacmap.agent.llm.endpoints import (
     LlmConfig,
     LlmEndpoint,
+    _debug_allow_cloud_d4_for,
     resolve_effective_ceiling,
 )
 from bacmap.agent.llm.gateway import (
@@ -101,6 +105,7 @@ logger = logging.getLogger(__name__)
 
 _TOOL_RESULT_WIRE_LIMIT = 16_000
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_SAFE_SPECIES_DB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WEB_RBAC_ROLES = frozenset({"admin", "analyst", "researcher", "user"})
 _D1_SAFE_FILTER_KEYS = frozenset(
     {
@@ -254,13 +259,14 @@ def _attachment_content_class(
     highest = DataClass.D0
     first_chunk = True
     carry = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
         with path.open("rb") as fh:
             while True:
                 raw = fh.read(chunk_size)
                 if not raw:
                     break
-                text = carry + raw.decode("utf-8", errors="replace")
+                text = carry + decoder.decode(raw, final=False)
                 if first_chunk:
                     first_chunk = False
                     first_line = (text.splitlines()[0] if text else "").lstrip("\ufeff")
@@ -290,8 +296,9 @@ def _attachment_content_class(
                     stop_above is not None and highest > stop_above
                 ):
                     return highest
-            if carry:
-                highest = max(highest, classify_text_data_class(carry))
+            tail = carry + decoder.decode(b"", final=True)
+            if tail:
+                highest = max(highest, classify_text_data_class(tail))
     except OSError as exc:
         logger.debug("chat: failed reading attachment %s: %s", raw_path, exc)
         return DataClass.D4
@@ -347,31 +354,87 @@ def _parse_data_class(raw: Any) -> DataClass:
 
 
 def _scrub_route_for_ceiling(
-    route: str, entity_id: str, ceiling: DataClass
+    route: str,
+    entity_id: str,
+    ceiling: DataClass,
+    *,
+    strict: bool = False,
 ) -> tuple[str, bool]:
     cleaned = _sanitize_prompt_field(route, 200)
     if not cleaned:
         return "", False
-    if ceiling >= DataClass.D2:
-        if classify_text_data_class(cleaned) > ceiling:
+    if not strict and ceiling >= DataClass.D2:
+        decoded_full = unquote(cleaned)
+        if (
+            classify_text_data_class(cleaned) > ceiling
+            or classify_text_data_class(decoded_full) > ceiling
+        ):
             return "", True
         return cleaned, False
-    # Below D2: strip entity_id or any D2+ path segment while keeping the safe route prefix.
+    # Below D2 or strict mode (declared >= D3 above ceiling): drop query/fragment
+    # and strip entity_id (raw or URL-encoded) or any D2+ segment while keeping
+    # the safe route prefix.
+    parsed = urlsplit(cleaned)
+    path_only = parsed.path
+    modified = bool(parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned)
     raw_eid = entity_id.strip()
-    leading = "/" if cleaned.startswith("/") else ""
-    parts = [seg for seg in cleaned.split("/") if seg]
+    decoded_eid = unquote(raw_eid) if raw_eid else ""
+    leading = "/" if path_only.startswith("/") else ""
+    parts = [seg for seg in path_only.split("/") if seg]
     kept: list[str] = []
-    modified = False
     for seg in parts:
-        if (raw_eid and seg == raw_eid) or classify_text_data_class(seg) > ceiling:
+        decoded_seg = unquote(seg)
+        matches_eid = bool(
+            raw_eid
+            and (
+                seg == raw_eid
+                or decoded_seg == raw_eid
+                or (decoded_eid and decoded_seg == decoded_eid)
+            )
+        )
+        if (
+            matches_eid
+            or classify_text_data_class(seg) > ceiling
+            or classify_text_data_class(decoded_seg) > ceiling
+        ):
             modified = True
             break
         kept.append(seg)
     fallback_root = leading if leading and not modified else ""
     candidate = f"{leading}{'/'.join(kept)}" if kept else fallback_root
-    if candidate and classify_text_data_class(candidate) > ceiling:
+    if candidate and (
+        classify_text_data_class(candidate) > ceiling
+        or classify_text_data_class(unquote(candidate)) > ceiling
+    ):
         return "", True
     return candidate, modified
+
+
+def _debug_mode_for(home: Path | None = None) -> bool:
+    """Check ``debug_mode`` scoped to ``home`` with 0-arg test-stub fallback."""
+    from bacmap.config import debug_mode
+
+    if home is None:
+        return debug_mode()
+    try:
+        return debug_mode(home)
+    except TypeError:
+        return debug_mode()
+
+
+def _sanitize_context_value(value: Any, limit: int = 120) -> tuple[Any, bool]:
+    """Sanitize a context value; return ``(value, ok)`` rejecting non-finite floats."""
+    if isinstance(value, bool):
+        return value, True
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None, False
+        return value, True
+    if isinstance(value, int):
+        return value, True
+    if isinstance(value, str):
+        return _sanitize_prompt_field(value, limit), True
+    return _sanitize_prompt_field(_dump(value), limit), True
 
 
 def _filter_page_filters(
@@ -393,6 +456,13 @@ def _filter_page_filters(
                 and isinstance(v, (bool, int, float, str))
                 and classify_text_data_class(key) <= ceiling
             ):
+                if isinstance(v, bool):
+                    kept[key] = v
+                    continue
+                if isinstance(v, float) and not math.isfinite(v):
+                    redacted = True
+                    max_red = max(max_red, DataClass.D2)
+                    continue
                 if isinstance(v, str):
                     val = _sanitize_prompt_field(v, 64)
                     v_cls = classify_text_data_class(val)
@@ -402,18 +472,32 @@ def _filter_page_filters(
                         continue
                     redacted = True
                     max_red = max(max_red, v_cls)
-                else:
+                    continue
+                v_cls = classify_text_data_class(str(v))
+                if v_cls <= ceiling:
                     kept[key] = v
+                    included = max(included, v_cls)
+                    continue
+                redacted = True
+                max_red = max(max_red, DataClass.D2, v_cls)
                 continue
             redacted = True
             max_red = max(max_red, DataClass.D2, classify_text_data_class(f"{key}={v}"))
         else:
-            f_cls = classify_text_data_class(f"{key}={v}")
+            sanitized, finite_ok = _sanitize_context_value(v, 120)
+            if not finite_ok:
+                redacted = True
+                max_red = max(max_red, DataClass.D2)
+                continue
+            f_cls = max(
+                classify_text_data_class(f"{key}={v}"),
+                classify_text_data_class(f"{key}={sanitized}"),
+            )
             if f_cls > ceiling:
                 redacted = True
                 max_red = max(max_red, f_cls)
             else:
-                kept[key] = _sanitize_prompt_field(v, 120) if isinstance(v, str) else v
+                kept[key] = sanitized
                 included = max(included, f_cls)
     return kept, redacted, included, max_red
 
@@ -433,19 +517,40 @@ def _filter_page_summary(
             continue
         if strict_d1:
             k_cls = classify_text_data_class(key)
-            if isinstance(v, (int, float, bool)) and k_cls <= ceiling:
+            if isinstance(v, bool) and k_cls <= ceiling:
                 kept[key] = v
                 included = max(included, k_cls)
-            else:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and k_cls <= ceiling:
+                if isinstance(v, float) and not math.isfinite(v):
+                    redacted = True
+                    max_red = max(max_red, DataClass.D2)
+                    continue
+                v_cls = classify_text_data_class(str(v))
+                if v_cls <= ceiling:
+                    kept[key] = v
+                    included = max(included, k_cls, v_cls)
+                    continue
                 redacted = True
-                max_red = max(max_red, DataClass.D2, classify_text_data_class(f"{key}={v}"))
+                max_red = max(max_red, DataClass.D2, v_cls)
+                continue
+            redacted = True
+            max_red = max(max_red, DataClass.D2, classify_text_data_class(f"{key}={v}"))
         else:
-            s_cls = classify_text_data_class(f"{key}={v}")
+            sanitized, finite_ok = _sanitize_context_value(v, 120)
+            if not finite_ok:
+                redacted = True
+                max_red = max(max_red, DataClass.D2)
+                continue
+            s_cls = max(
+                classify_text_data_class(f"{key}={v}"),
+                classify_text_data_class(f"{key}={sanitized}"),
+            )
             if s_cls > ceiling:
                 redacted = True
                 max_red = max(max_red, s_cls)
             else:
-                kept[key] = _sanitize_prompt_field(v, 120) if isinstance(v, str) else v
+                kept[key] = sanitized
                 included = max(included, s_cls)
     return kept, redacted, included, max_red
 
@@ -464,10 +569,17 @@ def _filter_page_context(
     max_red = DataClass.D0
 
     raw_route = str(getattr(page, "route", "") or "")
-    safe_route, route_red = _scrub_route_for_ceiling(raw_route, raw_eid, ceiling)
+    safe_route, route_red = _scrub_route_for_ceiling(
+        raw_route, raw_eid, ceiling, strict=strict_d1
+    )
     if route_red:
         redacted = True
-        max_red = max(max_red, DataClass.D2, classify_text_data_class(raw_route))
+        max_red = max(
+            max_red,
+            DataClass.D2 if not strict_d1 else max(DataClass.D2, declared),
+            classify_text_data_class(raw_route),
+            classify_text_data_class(unquote(raw_route)),
+        )
     if safe_route:
         safe["route"] = safe_route
         included = max(included, classify_text_data_class(safe_route))
@@ -695,21 +807,56 @@ class _TaskTooling:
         self._purpose = purpose
         self._role = role
 
+    _TASK_OPAQUE_KEYS = frozenset(
+        {"task_id", "task_type", "state", "created_at", "updated_at", "finished_at"}
+    )
+
     def _redact(self, data: dict[str, Any]) -> dict[str, Any]:
         out = dict(data)
+        if self._ceiling >= DataClass.D4:
+            return out
+        for key in ("params", "params_json", "workspace_path"):
+            out.pop(key, None)
         if self._ceiling < DataClass.D2:
+            out.pop("submitted_by", None)
             if out.get("message"):
                 out["message"] = ""
                 out["message_withheld"] = True
-            for key in ("params", "params_json", "workspace_path"):
-                out.pop(key, None)
-            return _scrub_host_paths(out)
-        if self._ceiling < DataClass.D4:
-            out = _scrub_host_paths(out)
-            msg = str(out.get("message") or "")
-            if msg and classify_text_data_class(msg) > self._ceiling:
-                out["message"] = ""
-                out["message_withheld"] = True
+        out = _scrub_host_paths(out)
+        for key, value in list(out.items()):
+            if key in self._TASK_OPAQUE_KEYS or key.endswith("_withheld"):
+                continue
+            if isinstance(value, str):
+                if not value:
+                    continue
+                classified = classify_text_data_class(value)
+            elif isinstance(value, (dict, list)):
+                if not value:
+                    continue
+                classified = classify_text_data_class(_dump(value))
+            else:
+                continue
+            if classified > self._ceiling:
+                audit_llm_event(
+                    "llm.tool_redact",
+                    purpose=self._purpose,
+                    endpoint=(
+                        self._endpoint.name if self._endpoint is not None else "unknown"
+                    ),
+                    location=(
+                        self._endpoint.location
+                        if self._endpoint is not None
+                        else "unknown"
+                    ),
+                    tool="bacmap_task",
+                    field=key,
+                    data_class=classified,
+                    ceiling=self._ceiling,
+                    role=self._role,
+                    reason="task_field_exceeds_effective_ceiling",
+                )
+                out[key] = "" if isinstance(value, str) else None
+                out[f"{key}_withheld"] = True
         return out
 
     @_guard_tool_result
@@ -807,23 +954,37 @@ class _TaskTooling:
                 dag_dc = DataClass.D0
                 dag_spec = params.get("dag")
                 if isinstance(dag_spec, dict) and dag_spec.get("data_class") is not None:
+                    raw_dc = dag_spec["data_class"]
+                    if isinstance(raw_dc, bool):
+                        return DataClass.D4
                     try:
-                        dag_dc = DataClass(int(dag_spec["data_class"]))
+                        dag_dc = DataClass(int(raw_dc))
                     except (TypeError, ValueError):
                         return DataClass.D4
                 home = getattr(self._engine, "home", None)
                 if home:
-                    try:
-                        from bacmap.research.dagstore import DagStore
+                    home_path = Path(home)
+                    if (home_path / "research.sqlite").is_file():
+                        try:
+                            from bacmap.research.dagstore import DagStore
 
-                        with DagStore(Path(home)) as dstore:
-                            run_row = dstore.get_run(task_id)
+                            with DagStore(home_path) as dstore:
+                                run_row = dstore.get_run(task_id)
+                        except Exception:
+                            logger.warning(
+                                "dag run lookup failed for %s; failing closed to D4",
+                                task_id,
+                                exc_info=True,
+                            )
+                            return DataClass.D4
                         if run_row is not None and run_row.get("data_class") is not None:
-                            dag_dc = max(dag_dc, DataClass(int(run_row["data_class"])))
-                    except Exception:
-                        logger.debug(
-                            "dag run lookup failed for %s", task_id, exc_info=True
-                        )
+                            row_dc = run_row["data_class"]
+                            if isinstance(row_dc, bool):
+                                return DataClass.D4
+                            try:
+                                dag_dc = max(dag_dc, DataClass(int(row_dc)))
+                            except (TypeError, ValueError):
+                                return DataClass.D4
                 return max(DataClass.D2, declared, dag_dc)
             return max(DataClass.D2, declared)
         # Fallback for synthetic stubs without get_task() after status() succeeded:
@@ -1103,11 +1264,37 @@ class _PlanTooling:
             )
         return rec
 
+    @staticmethod
+    def _species_db_host_path(selector: str) -> str | None:
+        """Return the host path component of a species_db selector, or None if named DB."""
+        from bacmap.core.analysis.species_modes import SINGLE_SPECIES_MODES
+
+        token = str(selector or "").strip()
+        prefix, sep, rest = token.partition(":")
+        target = rest.strip() if (sep and prefix in SINGLE_SPECIES_MODES) else token
+        if _SAFE_SPECIES_DB_NAME_RE.fullmatch(target) and ".." not in target:
+            return None
+        return target
+
+    def _safe_error_reply(
+        self, payload: dict[str, Any], *, tool_name: str = "bacmap_plan"
+    ) -> str:
+        if self._ceiling >= DataClass.D4:
+            return _dump(payload)
+        scrubbed = _scrub_host_paths(payload)
+        return _guard_tool_output_for_ceiling(
+            _dump(scrubbed),
+            self._ceiling,
+            tool_name=tool_name,
+            endpoint=self._endpoint,
+            purpose=self._purpose,
+            role=self._role,
+        )
+
     def _check_user_tasks(self, tasks: list[Any]) -> str | None:  # noqa: C901 — 计划任务权限与宿主路径集中校验
         from bacmap.agent.sandbox.access import (
-            PROTECTED_HOME_DIRS,
-            PROTECTED_HOME_FILES,
             InputPathError,
+            reject_protected_home_path,
             validate_input_path,
         )
         from bacmap.core.pipeline.definitions import SAFE_PIPELINE_NAME_RE
@@ -1119,8 +1306,6 @@ class _PlanTooling:
         )
 
         home_root = Path(self._engine.home).resolve()
-        protected_dirs = PROTECTED_HOME_DIRS
-        protected_files = PROTECTED_HOME_FILES
         for t in tasks:
             if (
                 isinstance(t, AnalyzeParams)
@@ -1136,6 +1321,16 @@ class _PlanTooling:
             host_paths: list[str] = []
             if isinstance(t, AnalyzeParams):
                 host_paths.extend(p for p in (t.fasta_dir, t.fastq_dir) if p)
+                for db_sel in t.species_db or ():
+                    db_path = self._species_db_host_path(db_sel)
+                    if db_path is not None:
+                        if not self._actor.can_read_all:
+                            return _dump(
+                                {
+                                    "error": "普通用户角色不能在 species_db 中传入宿主文件路径"
+                                }
+                            )
+                        host_paths.append(db_path)
             elif isinstance(t, MineParams):
                 host_paths.extend(p for p in t.input_paths if p)
             elif isinstance(t, ResearchParams):
@@ -1146,19 +1341,11 @@ class _PlanTooling:
             for raw_path in host_paths:
                 try:
                     resolved = validate_input_path(raw_path)
+                    reject_protected_home_path(resolved, home_root)
                 except InputPathError as exc:
-                    return _dump({"error": f"rejected plan input path: {exc}"})
-                if resolved == home_root or resolved.is_relative_to(home_root):
-                    rel = resolved.relative_to(home_root)
-                    if (
-                        not rel.parts
-                        or rel.parts[0] in protected_dirs
-                        or rel.name in protected_files
-                        or ".sqlite" in rel.name.lower()
-                    ):
-                        return _dump(
-                            {"error": "rejected plan input path inside protected bacmap home area"}
-                        )
+                    return self._safe_error_reply(
+                        {"error": f"rejected plan input path: {exc}"}
+                    )
         role_def = _actor_role_def(self._actor)
         if role_def is not None:
             for t in tasks:
@@ -1166,7 +1353,7 @@ class _PlanTooling:
                 try:
                     role_def.ensure_task_type_allowed(task_type)
                 except PermissionError as exc:
-                    return _dump({"error": str(exc)})
+                    return self._safe_error_reply({"error": str(exc)})
         if not self._actor.can_read_all:
             from bacmap.store.catalog import sample_owner
 
@@ -1187,7 +1374,11 @@ class _PlanTooling:
                         if sample_owner(home, str(s)) != self._actor.username
                     ]
                     if denied:
-                        return _dump(
+                        if self._ceiling < DataClass.D2:
+                            return _dump(
+                                {"error": "存在不属于你的样本，不能纳入计划"}
+                            )
+                        return self._safe_error_reply(
                             {
                                 "error": "以下样本不属于你，不能纳入计划："
                                 + ", ".join(denied[:5])
@@ -1211,7 +1402,7 @@ class _PlanTooling:
         try:
             rec = fn()
         except ApplicationError as exc:
-            return _dump(exc.to_dict())
+            return self._safe_error_reply(exc.to_dict())
         except Exception as exc:
             return _tool_error(exc, "plan_tool_error")
         self._emit(rec)
@@ -1219,8 +1410,11 @@ class _PlanTooling:
 
     @_guard_tool_result
     def create_plan(self, tasks: list[PlannableTask], rationale: str = "") -> str:
-        """创建分析计划。计划创建后必须由用户在控制台确认才会执行；
-        你不能自行确认。"""
+        """创建分析计划。计划创建后必须由用户在控制台确认才会执行；你不能自行确认。
+        对于 analyze 任务，可根据用户提出的数据前提灵活配置 skip_steps（如输入已是
+        clean data 时传 ['qc'] 跳过 fastp）、tool_params（白名单 fastp/shovill/flye/
+        unicycler 参数，如 flye.min_overlap=0 使用默认 auto、flye.ont_mode='raw'）
+        与 input_assumptions（留痕说明），让用户在计划卡片上核对后确认。"""
         rejected = self._check_user_tasks(tasks)
         if rejected is not None:
             return rejected
@@ -1242,7 +1436,7 @@ class _PlanTooling:
         try:
             existing = self._service.get(plan_id)
         except ApplicationError as exc:
-            return _dump(exc.to_dict())
+            return self._safe_error_reply(exc.to_dict(), tool_name="bacmap_revise_plan")
         if not self._actor.can_confirm_plans and existing.created_by != self._actor.username:
             return _dump({"error": "只能修订自己创建的计划"})
 
@@ -1260,7 +1454,7 @@ class _PlanTooling:
         try:
             rec = self._service.get(plan_id, version)
         except ApplicationError as exc:
-            return _dump(exc.to_dict())
+            return self._safe_error_reply(exc.to_dict(), tool_name="bacmap_get_plan")
         if not self._actor.can_read_all and rec.created_by != self._actor.username:
             return _dump({"error": "plan not found"})
         self._emit(rec)
@@ -1320,63 +1514,42 @@ class _GaxisChatTooling:
             max_data_class=self._ceiling,
             actor=self._actor.username,
         )
-        self._upstream = build_upstream(profile)
+        self._upstream = build_upstream(profile, home=self._home)
         return self._upstream
 
-    _HOME_PROTECTED_DIRS = frozenset(
-        {
-            "data",
-            "config",
-            "imports",
-            "uploads",
-            "research",
-            "backups",
-            "workflows",
-            "auth",
-            "chat",
-            "logs",
-            "workspaces",
-        }
-    )
-    _HOME_PROTECTED_FILES = frozenset(
-        {
-            "personal.json",
-            "config.toml",
-            "config.local.yaml",
-            "runs.sqlite",
-            "tasks.sqlite",
-            "gom.sqlite",
-            "dbos.sqlite",
-            "baseline.sqlite",
-        }
-    )
+    def _safe_error_reply(self, message: str, *, tool_name: str) -> str:
+        if self._ceiling >= DataClass.D4:
+            return _dump({"error": message})
+        scrubbed = _scrub_host_paths({"error": message})
+        return _guard_tool_output_for_ceiling(
+            _dump(scrubbed),
+            self._ceiling,
+            tool_name=tool_name,
+            endpoint=self._endpoint,
+            purpose=self._purpose,
+            role=self._role,
+        )
 
     def _validate_arbitrary_path(self, key: str, raw: str) -> str:
         import stat
         from types import SimpleNamespace
 
-        from bacmap.agent.sandbox.access import InputPathError, _reject_sensitive
+        from bacmap.agent.sandbox.access import (
+            InputPathError,
+            _reject_sensitive,
+            reject_protected_home_path,
+        )
 
         path = Path(raw).expanduser()
         if not path.is_absolute():
             raise ValueError(f"{key} must be an absolute path")
         resolved = path.resolve(strict=False)
+        home_root = self._home.resolve(strict=False)
         try:
             _reject_sensitive(resolved)
+            reject_protected_home_path(resolved, home_root)
         except InputPathError as exc:
             raise ValueError(str(exc)) from exc
-        home_root = self._home.resolve(strict=False)
-        if resolved == home_root or resolved.is_relative_to(home_root):
-            rel = resolved.relative_to(home_root)
-            if (
-                not rel.parts
-                or rel.parts[0] in self._HOME_PROTECTED_DIRS
-                or rel.name in self._HOME_PROTECTED_FILES
-                or ".sqlite" in rel.name.lower()
-            ):
-                raise ValueError(
-                    f"{key} targets a protected bacmap home file or directory"
-                )
         if resolved.exists():
             try:
                 st = resolved.stat()
@@ -1535,7 +1708,9 @@ class _GaxisChatTooling:
                     tree_edges_path, out_dir
                 )
             except ValueError as exc:
-                return _dump({"error": str(exc)})
+                return self._safe_error_reply(
+                    str(exc), tool_name="bacmap_chart_amr_summary"
+                )
             try:
                 text = await _render(
                     {
@@ -1637,7 +1812,7 @@ class _GaxisChatTooling:
                 try:
                     resolved = self._resolve_paths(kwargs)
                 except ValueError as exc:
-                    return _dump({"error": str(exc)})
+                    return self._safe_error_reply(str(exc), tool_name=_name)
                 try:
                     text = await upstream.call(_name, resolved)
                 except Exception as exc:
@@ -2207,7 +2382,9 @@ class BuiltinChatBackend:
             )
         if role:
             validate_endpoint_for_role(endpoint, role)
-        ceiling = resolve_effective_ceiling(endpoint, self._llm_config.policy, role)
+        ceiling = resolve_effective_ceiling(
+            endpoint, self._llm_config.policy, role, home=self._home
+        )
         return endpoint, ceiling
 
     # ---- 说明书 -----------------------------------------------------------------
@@ -2256,6 +2433,10 @@ class BuiltinChatBackend:
             "你运行在 bacmap Web 控制台的对话面板中，而不是外部 MCP 客户端。"
             "计划确认由用户在控制台里点击计划卡片的确认按钮完成（或 CLI）；"
             "你**绝不能**声称自己已确认计划，也不能要求用户跳过确认。"
+            "当用户说明输入数据预处理状态或工具参数偏好（如“已是 clean data 不跑 fastp”、"
+            "“Nanopore 已过滤 1kb 以下片段、--min-overlap 用默认”、“跳过注释”等）时，"
+            "在 bacmap_create_plan 的 analyze 任务中准确填入 skip_steps、tool_params 与 "
+            "input_assumptions，并在 rationale 中明确列出省略步骤与参数调整，方便用户确认。"
             "提交 mine 计划后：用 bacmap_get_plan 查看是否已确认，确认后用 "
             "bacmap_task_status 轮询到终态（succeeded/failed/awaiting_approval/"
             "cancelled）；失败时读取 message 中的错误，分析原因并给出修正后的脚本"
@@ -2409,11 +2590,9 @@ class BuiltinChatBackend:
     def _allow_arbitrary_paths(self, ctx: ChatRunContext, location: str) -> bool:
         if not self._chat_config.allow_arbitrary_paths or not ctx.actor.can_read_all:
             return False
-        from bacmap.config import debug_allow_cloud_d4, debug_mode
-
         if location == "cloud":
-            return debug_allow_cloud_d4()
-        if debug_mode():
+            return _debug_allow_cloud_d4_for(self._home)
+        if _debug_mode_for(self._home):
             return True
         if self._web_auth_enabled is not None:
             return not self._web_auth_enabled
@@ -2705,6 +2884,7 @@ class BuiltinChatBackend:
             payload_class,
             self._llm_config.policy,
             role=role,
+            home=self._home,
         )
         return filtered.redacted
 

@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
 import shutil
 import sqlite3 as _sqlite3
@@ -82,7 +84,10 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
     sp = steps.get("species", {}) or {}
     # 真实 summary 存 steps.species.species（gside）；旧 fixtures 用 verdict。
     if isinstance(sp, dict):
-        verdict = str(sp.get("verdict") or sp.get("species") or "N/A")
+        raw_verdict = sp.get("verdict")
+        if isinstance(raw_verdict, dict):
+            raw_verdict = raw_verdict.get("species")
+        verdict = str(raw_verdict or sp.get("species") or "N/A")
     else:
         verdict = str(sp) if sp else "N/A"
     mlst_raw = steps.get("mlst", "")
@@ -128,10 +133,39 @@ def sample_digest(summary: dict[str, Any]) -> dict[str, Any]:
     )
     # v1.10.41：列表展示基因组大小 / contigs / GC（与报告同一数据源）。
     metrics = summary_metrics(steps if isinstance(steps, dict) else {})
+    from bacmap.core.analysis.genome_qc import (
+        extract_genome_qc_from_summary,
+        is_red_genome_summary,
+    )
+    from bacmap.core.analysis.species_modes import extract_species_diagnostics
+
+    gqc = extract_genome_qc_from_summary(summary)
+    qc_blocked = is_red_genome_summary(summary)
+    qc_status = "red" if qc_blocked else (gqc.status if gqc is not None else None)
+    sp_diag = extract_species_diagnostics(sp if isinstance(sp, dict) else None)
     return {
         "sample_id": summary.get("_sample_id", summary.get("sample", "")),
         "verdict": verdict,
+        "species_mode": sp_diag.mode,
+        "species_basis": sp_diag.basis,
+        "species_supporting": sp_diag.supporting,
+        "species_agreement": sp_diag.agreement,
+        "species_scope": sp_diag.scope,
+        "species_conflict_level": sp_diag.conflict_level,
+        "species_conflict_summary": sp_diag.conflict_summary,
+        "species_ambiguity_reason": sp_diag.ambiguity_reason,
+        "species_dbs": sp_diag.species_dbs,
+        "species_escalated": sp_diag.escalated,
+        "species_attempts": sp_diag.attempts,
+        "species_tier_results": [
+            tr.model_dump(mode="json") for tr in sp_diag.tier_results
+        ],
         **metrics,
+        "qc_status": qc_status,
+        "checkm2_completeness": gqc.completeness if gqc is not None else None,
+        "checkm2_contamination": gqc.contamination if gqc is not None else None,
+        "qc_reasons": list(gqc.reasons) if gqc is not None else [],
+        "qc_blocked": qc_blocked,
         "st": st,
         "serovar": serovar,
         "n_card": len(card) if isinstance(card, list) else 0,
@@ -225,21 +259,21 @@ def _task_states(home: Path | str, task_ids: list[str]) -> dict[str, str]:
     db = Path(home) / "tasks.sqlite"
     if not ids or not db.is_file():
         return {}
-    import sqlite3
-
+    out: dict[str, str] = {}
     try:
-        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            placeholders = ",".join("?" for _ in ids)
-            rows = conn.execute(
-                f"SELECT task_id, state FROM tasks WHERE task_id IN ({placeholders})",  # noqa: S608
-                ids,
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
+        with contextlib.closing(_open_sqlite_ro(db)) as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT task_id, state FROM tasks WHERE task_id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out[str(row[0])] = str(row[1])
+    except _sqlite3.Error:
         return {}
-    return {str(row[0]): str(row[1]) for row in rows}
+    return out
 
 
 def count_runs(home: Path | str) -> int:
@@ -298,10 +332,6 @@ def list_gom_objects(
     order: str = "desc",
 ) -> list[dict[str, Any]]:
     """GOM 最新版本对象（只读摘要：类型/版本/菌株/时间 + 载荷键名）。"""
-    import contextlib
-    import sqlite3
-
-    from bacmap.store._sqlite import sqlite_ro_uri
     from bacmap.store.genome_object_service import ObjectType
 
     db = Path(home) / "gom.sqlite"
@@ -348,9 +378,9 @@ def list_gom_objects(
         "LIMIT ? OFFSET ?"
     )
     try:
-        with contextlib.closing(sqlite3.connect(sqlite_ro_uri(db), uri=True)) as conn:
+        with contextlib.closing(_open_sqlite_ro(db)) as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
-    except sqlite3.Error:
+    except _sqlite3.Error:
         return []
 
     out: list[dict[str, Any]] = []
@@ -388,45 +418,73 @@ def list_gom_objects(
     return out
 
 
+def _open_sqlite_ro(db: Path, *, timeout: float = 5.0) -> _sqlite3.Connection:
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    uri = sqlite_ro_uri(db)
+    if not os.access(db.parent, os.W_OK) and not Path(f"{db}-wal").exists():
+        uri = f"{uri}&immutable=1"
+    return _sqlite3.connect(uri, uri=True, timeout=timeout)
+
+
 def count_gom_objects(home: Path | str, object_type: str | None = None) -> int:
-    """GOM 最新版本对象总数（分页 total）。"""
-    from bacmap.store.genome_object_service import GenomeObjectService, ObjectType
+    """GOM 最新版本对象总数（分页 total，只读单查询）。"""
+    from bacmap.store.genome_object_service import ObjectType
 
     db = Path(home) / "gom.sqlite"
     if not db.is_file():
         return 0
+    type_value: str | None = None
     if object_type:
         try:
-            types = [ObjectType(object_type)]
+            type_value = ObjectType(object_type).value
         except ValueError:
             return 0
-    else:
-        types = list(ObjectType)
-    svc = GenomeObjectService(db)
     try:
-        return sum(svc.count_by_type(t) for t in types)
-    finally:
-        svc.close()
+        with contextlib.closing(_open_sqlite_ro(db)) as conn:
+            if type_value is not None:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT object_id) FROM genome_objects"
+                    " WHERE object_type = ?",
+                    (type_value,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT object_id) FROM genome_objects"
+                ).fetchone()
+    except _sqlite3.Error:
+        return 0
+    return int(row[0]) if row else 0
 
 
 def gom_object(
     home: Path | str, object_id: str, version: int | None = None
 ) -> dict[str, Any] | None:
-    """GOM 对象全文（指定版本或最新版本）。"""
+    """GOM 对象全文（指定版本或最新版本，纯只读查询兼容只读目录 WAL 库）。"""
     from bacmap.store.genome_object_service import GenomeObjectService
 
     db = Path(home) / "gom.sqlite"
     if not db.is_file():
         return None
-    svc = GenomeObjectService(db)
     try:
-        try:
-            latest = svc.get_latest_version(object_id)
-            go = svc.read(object_id, version if version is not None else latest)
-        except Exception:  # 对象/版本不存在 → 统一 None（接口层映射 404）
-            return None
-    finally:
-        svc.close()
+        with contextlib.closing(_open_sqlite_ro(db)) as conn:
+            conn.row_factory = _sqlite3.Row
+            if version is None:
+                row = conn.execute(
+                    "SELECT * FROM genome_objects WHERE object_id = ?"
+                    " ORDER BY version DESC LIMIT 1",
+                    (object_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM genome_objects WHERE object_id = ? AND version = ?",
+                    (object_id, version),
+                ).fetchone()
+            if row is None:
+                return None
+            go = GenomeObjectService._row_to_go(row)
+    except (_sqlite3.Error, KeyError, TypeError, ValueError):
+        return None
     return {
         "object_id": go.object_id,
         "object_type": str(getattr(go.object_type, "value", go.object_type)),
@@ -440,6 +498,17 @@ def gom_object(
         "payload_keys": sorted(str(k) for k in go.payload),
         "payload": go.payload,
     }
+
+
+def _confined_file(root: Path, candidate: Path) -> Path | None:
+    """Return ``candidate`` iff its resolved target is a regular file inside ``root``."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        return None
+    return candidate
 
 
 def _read_summary(path: Path) -> dict[str, Any] | None:
@@ -462,23 +531,13 @@ def load_summaries(engine: DbosTaskEngine) -> list[dict[str, Any]]:
     """
     results = Path(engine.home) / "results"
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for sj in sorted(results.glob("*/report/*_summary.json")):
-        # 只认与样本目录同名的 summary（与 sample_page/report_path 口径一致）：
-        # 报告目录里遗留的旧名 summary 不得变成第二行/读成错误样本。
-        if sj.name != f"{sj.parent.parent.name}_summary.json":
-            continue
-        data = _read_summary(sj)
+    for _sid, final_path, prelim_path in _summary_candidates(results):
+        data = _read_summary(final_path) if final_path is not None else None
+        if data is None and prelim_path is not None:
+            data = _read_summary(prelim_path)
+            if data is not None:
+                data.setdefault("_prelim", True)
         if data is not None:
-            out.append(data)
-            seen.add(sj.parent.parent.name)
-    for pj in sorted(results.glob("*/report/*_summary.prelim.json")):
-        sid = pj.parent.parent.name
-        if sid in seen or pj.name != f"{sid}_summary.prelim.json":
-            continue  # 已有最终版或名字不对
-        data = _read_summary(pj)
-        if data is not None:
-            data.setdefault("_prelim", True)
             out.append(data)
     return out
 
@@ -486,19 +545,36 @@ def load_summaries(engine: DbosTaskEngine) -> list[dict[str, Any]]:
 def _summary_candidates(results: Path) -> list[tuple[str, Path | None, Path | None]]:
     """样本目录 → (sample, final summary, prelim summary)，按 sample 排序。
 
-    只认同名 summary；final 优先、prelim 仅作流式回退（与 load_summaries 一致）。
+    单次 scandir 精确检查同名 summary（不 glob 扫描整个 report/ 子目录），
+    并拒绝逃逸出 results/ 边界的符号链接；final 优先、prelim 仅作流式回退。
     """
-    finals: dict[str, Path] = {}
-    prelims: dict[str, Path] = {}
-    for p in results.glob("*/report/*_summary.json"):
-        sid = p.parent.parent.name
-        if p.name == f"{sid}_summary.json":
-            finals[sid] = p
-    for p in results.glob("*/report/*_summary.prelim.json"):
-        sid = p.parent.parent.name
-        if p.name == f"{sid}_summary.prelim.json":
-            prelims[sid] = p
-    return [(sid, finals.get(sid), prelims.get(sid)) for sid in sorted(set(finals) | set(prelims))]
+    if not results.is_dir():
+        return []
+    try:
+        results_root = results.resolve(strict=True)
+    except OSError:
+        return []
+    found: list[tuple[str, Path | None, Path | None]] = []
+    try:
+        with os.scandir(results) as entries:
+            for entry in entries:
+                sid = entry.name
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                report_dir = Path(entry.path) / "report"
+                final_p = _confined_file(results_root, report_dir / f"{sid}_summary.json")
+                prelim_p = _confined_file(
+                    results_root, report_dir / f"{sid}_summary.prelim.json"
+                )
+                if final_p is not None or prelim_p is not None:
+                    found.append((sid, final_p, prelim_p))
+    except OSError:
+        return []
+    found.sort(key=lambda item: item[0])
+    return found
 
 
 def sample_page(
@@ -508,6 +584,8 @@ def sample_page(
 
     v1.10.24 流式兼容：没有最终 summary 时回退 prelim（与 load_summaries 一致）。
     """
+    if limit <= 0:
+        return [], None
     results = Path(home) / "results"
     candidates = _summary_candidates(results)
     if cursor:
@@ -539,6 +617,9 @@ SAMPLE_SORT_FIELDS = (
     "sample_id",
     "st",
     "serovar",
+    "qc_status",
+    "checkm2_completeness",
+    "checkm2_contamination",
     "genome_size",
     "contigs",
     "gc_pct",
@@ -546,7 +627,23 @@ SAMPLE_SORT_FIELDS = (
     "n_vfdb",
     "n_plasmid",
 )
-_STRING_SORT_FIELDS = frozenset({"sample_id", "st", "serovar"})
+_STRING_SORT_FIELDS = frozenset({"sample_id", "st", "serovar", "qc_status"})
+
+
+def _numeric_sort_value(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    text = str(value).strip()
+    if not text or text.upper() == "N/A":
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _is_missing_sort_value(sort: str, value: Any) -> bool:
@@ -555,7 +652,7 @@ def _is_missing_sort_value(sort: str, value: Any) -> bool:
     if sort in _STRING_SORT_FIELDS:
         text = str(value).strip()
         return not text or text.upper() == "N/A"
-    return False
+    return _numeric_sort_value(value) is None
 
 
 def sort_samples(
@@ -566,10 +663,23 @@ def sort_samples(
         raise ValueError(f"unknown sort field {sort!r}; allowed: {', '.join(SAMPLE_SORT_FIELDS)}")
     present = [row for row in rows if not _is_missing_sort_value(sort, row.get(sort))]
     missing = [row for row in rows if _is_missing_sort_value(sort, row.get(sort))]
-    if sort in _STRING_SORT_FIELDS:
+    present.sort(key=lambda row: str(row.get("sample_id") or ""))
+    missing.sort(key=lambda row: str(row.get("sample_id") or ""))
+    if sort == "qc_status":
+        from bacmap.core.analysis.genome_qc import QC_STATUS_ORDER
+
+        present.sort(
+            key=lambda row: QC_STATUS_ORDER.get(str(row[sort]).strip().lower(), 99),
+            reverse=descending,
+        )
+    elif sort in _STRING_SORT_FIELDS:
         present.sort(key=lambda row: str(row[sort]), reverse=descending)
     else:
-        present.sort(key=lambda row: float(row[sort]), reverse=descending)
+        def _num_key(row: dict[str, Any]) -> float:
+            parsed = _numeric_sort_value(row[sort])
+            return parsed if parsed is not None else 0.0
+
+        present.sort(key=_num_key, reverse=descending)
     return present + missing
 
 
@@ -596,12 +706,14 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
         return None
     if not resolved_base.is_relative_to(results_dir):
         return None
-    summary_file = base / "report" / f"{sample_id}_summary.json"
+    summary_file = _confined_file(results_dir, base / "report" / f"{sample_id}_summary.json")
     prelim = False
-    data = _read_summary(summary_file)
+    data = _read_summary(summary_file) if summary_file is not None else None
     if data is None:
-        prelim_file = base / "report" / f"{sample_id}_summary.prelim.json"
-        data = _read_summary(prelim_file)
+        prelim_file = _confined_file(
+            results_dir, base / "report" / f"{sample_id}_summary.prelim.json"
+        )
+        data = _read_summary(prelim_file) if prelim_file is not None else None
         prelim = data is not None
     if data is None:
         return None
@@ -622,8 +734,13 @@ def sample_detail(home: Path | str, sample_id: str) -> dict[str, Any] | None:
                 steps["assembly_contig_stats"] = contig_stats
     digest = sample_digest(data)
     digest["prelim"] = prelim
-    digest["has_report"] = (base / "report" / f"{sample_id}_report.html").is_file()
-    digest["has_prelim_report"] = (base / "report" / f"{sample_id}_report.prelim.html").is_file()
+    digest["has_report"] = (
+        _confined_file(results_dir, base / "report" / f"{sample_id}_report.html") is not None
+    )
+    digest["has_prelim_report"] = (
+        _confined_file(results_dir, base / "report" / f"{sample_id}_report.prelim.html")
+        is not None
+    )
     return {
         "digest": digest,
         "steps": steps,
@@ -772,7 +889,8 @@ def specimen_rows(
     from bacmap.store.specimens import SpecimenService
 
     key = sort if sort in SPECIMEN_SORT_FIELDS else "specimen_id"
-    descending = order == "desc"
+    descending = str(order).strip().lower() == "desc"
+    order_norm = "desc" if descending else "asc"
     limit_n = max(1, limit)
     start = max(0, offset)
     with SpecimenService(db) as svc:
@@ -785,7 +903,7 @@ def specimen_rows(
     if needs_enrich:
         _enrich_specimens(home, rows)
     ordered = sort_dicts(
-        rows, SPECIMEN_SORT_FIELDS, key, order, tiebreak="specimen_id", default="specimen_id"
+        rows, SPECIMEN_SORT_FIELDS, key, order_norm, tiebreak="specimen_id", default="specimen_id"
     )
     page = ordered[start : start + limit_n]
     if not needs_enrich:
@@ -804,18 +922,17 @@ def _enrich_specimens(home: Path | str, rows: list[dict[str, Any]]) -> None:
         row.setdefault("sample_type", "")
     if db.is_file():
         try:
-            con = _sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-            try:
-                marks = ",".join("?" for _ in ids)
-                found = dict(
-                    con.execute(
+            found: dict[str, str] = {}
+            with contextlib.closing(_open_sqlite_ro(db, timeout=2.0)) as con:
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for spec_id, data_raw in con.execute(
                         "SELECT specimen_id, data_json FROM specimen_metadata"  # noqa: S608
                         f" WHERE specimen_id IN ({marks})",
-                        ids,
-                    ).fetchall()
-                )
-            finally:
-                con.close()
+                        chunk,
+                    ).fetchall():
+                        found[str(spec_id)] = str(data_raw or "")
             for row in rows:
                 raw = found.get(str(row.get("specimen_id")))
                 try:
@@ -898,7 +1015,8 @@ def isolate_rows(
     if not db.is_file():
         return []
     key = sort if sort in ISOLATE_SORT_FIELDS else "isolate_id"
-    descending = order == "desc"
+    descending = str(order).strip().lower() == "desc"
+    order_norm = "desc" if descending else "asc"
     limit_n = max(1, limit)
     start = max(0, offset)
     wanted_species = species.strip().lower()
@@ -917,7 +1035,7 @@ def isolate_rows(
         if key == "n_libraries":
             _attach_library_counts(home, rows)
         ordered = sort_dicts(
-            rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+            rows, ISOLATE_SORT_FIELDS, key, order_norm, tiebreak="isolate_id", default="isolate_id"
         )
         page = ordered[start : start + limit_n]
         if key != "n_libraries":
@@ -926,11 +1044,13 @@ def isolate_rows(
     if key == "n_libraries":
         _attach_library_counts(home, rows)
         ordered = sort_dicts(
-            rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+            rows, ISOLATE_SORT_FIELDS, key, order_norm, tiebreak="isolate_id", default="isolate_id"
         )
-        return ordered[start : start + limit_n]
+        page = ordered[start : start + limit_n]
+        _enrich_isolates(home, page)
+        return page
     ordered = sort_dicts(
-        rows, ISOLATE_SORT_FIELDS, key, order, tiebreak="isolate_id", default="isolate_id"
+        rows, ISOLATE_SORT_FIELDS, key, order_norm, tiebreak="isolate_id", default="isolate_id"
     )
     page = ordered[start : start + limit_n]
     _attach_library_counts(home, page)
@@ -978,17 +1098,78 @@ def count_isolates(
     owner_user_id: str | None = None,
     species: str = "",
 ) -> int:
-    if species.strip():
-        return len(
-            _enriched_isolates(home, query=query, owner_user_id=owner_user_id, species=species)
-        )
     from bacmap.store.isolates import IsolateService
 
     db = _identity_db(home)
     if not db.is_file():
         return 0
+    wanted = species.strip().lower()
+    if wanted:
+        with IsolateService(db) as svc:
+            rows = svc.list(
+                limit=SORT_FETCH_CAP, offset=0, query=query, owner_user_id=owner_user_id
+            )
+        _enrich_isolates(home, rows)
+        return sum(1 for row in rows if str(row.get("species", "")).lower() == wanted)
     with IsolateService(db) as svc:
         return svc.count(query=query, owner_user_id=owner_user_id)
+
+
+def _library_metadata_batch(
+    db: Path,
+    library_ids: list[str],
+    catalog_rows: list[dict[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """批量只读查询 library_metadata，并用已加载的 samples.tsv 快照对齐陈旧链接。"""
+    unique_ids = list(dict.fromkeys(lid for lid in library_ids if lid))
+    if not unique_ids or not db.is_file():
+        return {}
+
+    links_by_id: dict[str, tuple[str, str]] = {}
+    for row in catalog_rows:
+        sample = str(row.get("sample") or "")
+        if not sample:
+            continue
+        iso = str(row.get("isolate") or "")
+        spec = str(row.get("specimen") or "")
+        if not iso and not spec:
+            iso = sample
+        links_by_id[sample] = (spec, iso)
+
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with contextlib.closing(_open_sqlite_ro(db, timeout=2.0)) as con:
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    "SELECT library_id, specimen_id, isolate_id, data_json"  # noqa: S608
+                    f" FROM library_metadata WHERE library_id IN ({marks})",
+                    chunk,
+                ).fetchall()
+                for lib_id_raw, spec_raw, iso_raw, data_raw in rows:
+                    lib_id = str(lib_id_raw)
+                    try:
+                        parsed = json.loads(str(data_raw or "{}"))
+                    except ValueError:
+                        parsed = {}
+                    specimen_id = str(spec_raw or "")
+                    isolate_id = str(iso_raw or "")
+                    if (specimen_id or isolate_id) and lib_id in links_by_id:
+                        cur_spec, cur_iso = links_by_id[lib_id]
+                        if specimen_id and specimen_id != cur_spec:
+                            specimen_id = cur_spec
+                        if isolate_id and isolate_id != cur_iso:
+                            isolate_id = cur_iso
+                    out[lib_id] = {
+                        "library_id": lib_id,
+                        "specimen_id": specimen_id,
+                        "isolate_id": isolate_id,
+                        "data": parsed if isinstance(parsed, dict) else {},
+                    }
+    except _sqlite3.Error:
+        return {}
+    return out
 
 
 def specimen_detail(home: Path | str, specimen_id: str) -> dict[str, Any] | None:
@@ -996,6 +1177,7 @@ def specimen_detail(home: Path | str, specimen_id: str) -> dict[str, Any] | None
     db = _identity_db(home)
     if not db.is_file():
         return None
+    from bacmap.store.catalog import cached_libraries
     from bacmap.store.lab_results import LabResultService
     from bacmap.store.specimen_metadata import SpecimenMetadataService
     from bacmap.store.specimens import SpecimenService
@@ -1005,23 +1187,30 @@ def specimen_detail(home: Path | str, specimen_id: str) -> dict[str, Any] | None
         if specimen is None:
             return None
         isolates = svc.isolates(specimen_id)
-    libraries = _libraries_by_isolate(home)
+    all_libraries = cached_libraries(Path(home))
+    by_isolate: dict[str, list[dict[str, str]]] = {}
+    direct_libraries: list[dict[str, Any]] = []
+    for row in all_libraries:
+        aside = dict(row)
+        aside["library_id"] = aside.get("sample", "")
+        iso = str(aside.get("isolate") or "")
+        if iso:
+            by_isolate.setdefault(iso, []).append(aside)
+        elif row.get("specimen") == specimen_id:
+            direct_libraries.append(dict(row))
     for isolate in isolates:
-        isolate["libraries"] = libraries.get(str(isolate.get("isolate_id")), [])
-    from bacmap.store.catalog import cached_libraries
-    from bacmap.store.library_metadata import LibraryMetadataService
-
-    direct_libraries = [
-        dict(row)
-        for row in cached_libraries(home)
-        if row.get("specimen") == specimen_id and not row.get("isolate")
-    ]
-    with LibraryMetadataService(db) as library_meta:
-        for library in direct_libraries:
-            extra = library_meta.get(str(library.get("sample") or ""))
-            if extra is not None:
-                library["library_id"] = str(library.get("sample") or "")
-                library["metadata"] = extra["data"]
+        isolate["libraries"] = by_isolate.get(str(isolate.get("isolate_id")), [])
+    lib_meta = _library_metadata_batch(
+        db,
+        [str(library.get("sample") or "") for library in direct_libraries],
+        all_libraries,
+    )
+    for library in direct_libraries:
+        lib_id = str(library.get("sample") or "")
+        library["library_id"] = lib_id
+        extra = lib_meta.get(lib_id)
+        if extra is not None:
+            library["metadata"] = extra["data"]
     _enrich_specimens(home, [specimen])
     _enrich_isolates(home, isolates)
     with SpecimenMetadataService(db) as specimen_meta:
@@ -1046,6 +1235,7 @@ def isolate_detail(home: Path | str, isolate_id: str) -> dict[str, Any] | None:
     db = _identity_db(home)
     if not db.is_file():
         return None
+    from bacmap.store.catalog import cached_libraries
     from bacmap.store.isolates import IsolateService
     from bacmap.store.lab_results import LabResultService
     from bacmap.store.specimens import SpecimenService
@@ -1075,16 +1265,24 @@ def isolate_detail(home: Path | str, isolate_id: str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         # 元数据/化验表可缺（旧数据根）：详情仍可用，只是没有湿实验段。
         metadata, lab_results = None, []
-    libraries = _libraries_by_isolate(home).get(isolate_id, [])
-    from bacmap.store.library_metadata import LibraryMetadataService
-
-    with LibraryMetadataService(db) as library_meta:
-        for library in libraries:
-            extra = library_meta.get(str(library.get("library_id") or ""))
-            if extra is not None:
-                library["metadata"] = extra["data"]
-                library["metadata_specimen_id"] = extra["specimen_id"]
-                library["metadata_isolate_id"] = extra["isolate_id"]
+    all_libraries = cached_libraries(Path(home))
+    libraries: list[dict[str, Any]] = []
+    for row in all_libraries:
+        if str(row.get("isolate") or "") == isolate_id:
+            aside: dict[str, Any] = dict(row)
+            aside["library_id"] = aside.get("sample", "")
+            libraries.append(aside)
+    lib_meta = _library_metadata_batch(
+        db,
+        [str(library.get("library_id") or "") for library in libraries],
+        all_libraries,
+    )
+    for library in libraries:
+        extra = lib_meta.get(str(library.get("library_id") or ""))
+        if extra is not None:
+            library["metadata"] = extra["data"]
+            library["metadata_specimen_id"] = extra["specimen_id"]
+            library["metadata_isolate_id"] = extra["isolate_id"]
     _enrich_isolates(home, [isolate])
     return {
         "isolate": isolate,

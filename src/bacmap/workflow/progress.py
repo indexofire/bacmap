@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,56 @@ def _read_json(path: Path) -> Any:
 
 
 def _num(value: Any) -> int | float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
         try:
-            return float(value) if "." in value else int(value)
+            if "." in raw or "e" in raw or "E" in raw:
+                parsed = float(raw)
+                return parsed if math.isfinite(parsed) else None
+            return int(raw)
         except ValueError:
             return None
+    return None
+
+
+def _nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            return text
+    return None
+
+
+def _extract_species_name(data: dict[str, Any]) -> str | None:
+    top = _nonempty_str(data.get("species"))
+    if top is not None:
+        return top
+    verdict = data.get("verdict")
+    verdict_name = (
+        _nonempty_str(verdict.get("species"))
+        if isinstance(verdict, dict)
+        else _nonempty_str(verdict)
+    )
+    if verdict_name is not None:
+        return verdict_name
+    methods = data.get("methods")
+    if isinstance(methods, dict):
+        for entry in methods.values():
+            if not isinstance(entry, dict):
+                continue
+            for container in (entry.get("result"), entry):
+                if isinstance(container, dict):
+                    cand = _nonempty_str(container.get("species"))
+                    if cand is not None:
+                        return cand
     return None
 
 
@@ -46,32 +90,26 @@ def parse_species(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     out: dict[str, Any] = {}
-    species = data.get("species") or data.get("verdict")
-    if isinstance(species, str) and species.strip():
-        out["species"] = species.strip()
-    # gside 多模式结果可能嵌在 methods.<mode>.result.species
-    methods = data.get("methods")
-    if "species" not in out and isinstance(methods, dict):
-        for entry in methods.values():
-            if isinstance(entry, dict):
-                result = entry.get("result")
-                if isinstance(result, dict) and isinstance(result.get("species"), str):
-                    out["species"] = str(result["species"]).strip()
-                    break
+    species = _extract_species_name(data)
+    if species is not None:
+        out["species"] = species
     for key in ("method", "mode"):
-        if isinstance(data.get(key), str):
-            out["method"] = str(data[key])
+        val = _nonempty_str(data.get(key))
+        if val is not None:
+            out["method"] = val
             break
     return out
 
 
 def parse_assembly_stats(path: Path) -> dict[str, Any]:
-    """seqkit stats -T：contig 数、总长、N50、GC。
+    """seqkit stats -a -T：contig 数、总长、N50、GC。
 
     表头形如 ``file format type num_seqs sum_len min_len avg_len max_len ... N50 ... GC(%)``，
     列随版本可能增减，按表头名定位。
     """
     try:
+        if path.stat().st_size > _MAX_BYTES:
+            return {}
         with path.open(encoding="utf-8", errors="replace", newline="") as fh:
             rows = list(csv.reader(fh, delimiter="\t"))
     except OSError:
@@ -195,6 +233,8 @@ def _count_hits(entry: Any) -> int | None:
 def parse_amrfinder(path: Path) -> dict[str, Any]:
     """AMRFinderPlus TSV：命中条数。"""
     try:
+        if path.stat().st_size > _MAX_BYTES:
+            return {}
         with path.open(encoding="utf-8", errors="replace") as fh:
             lines = sum(1 for line in fh if line.strip())
     except OSError:

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import json
+from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
 def _emit(data: Any, as_json: bool) -> None:
     if as_json:
-        safe_print(json.dumps(data, ensure_ascii=False, indent=2))
+        safe_print_json(data, indent=2)
         return
     from rich.console import Console
     from rich.table import Table
@@ -30,19 +30,50 @@ def _emit(data: Any, as_json: bool) -> None:
             table.add_row(*(escape_rich(row.get(col, "")) for col in cols))
         c.print(table)
         return
-    safe_print(json.dumps(data, ensure_ascii=False, indent=2))
+    safe_print_json(data, indent=2)
+
+
+def _confined_run_dir(home: str | Path, run_id: str) -> Path:
+    from bacmap.store.results_layout import RUNS_DIRNAME, results_root, run_results_dir
+
+    root = results_root(home)
+    runs_dir = root / RUNS_DIRNAME
+    if root.is_symlink() or runs_dir.is_symlink():
+        raise SystemExit(
+            T(
+                f"refusing to traverse symlinked results directory under {home}",
+                f"拒绝跨越符号链接结果目录：{home}",
+            )
+        )
+    try:
+        run_dir = run_results_dir(home, run_id)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if run_dir.is_symlink():
+        raise SystemExit(
+            T(
+                f"refusing to operate on symlinked run directory: {run_dir}",
+                f"拒绝操作符号链接运行目录：{run_dir}",
+            )
+        )
+    if not run_dir.is_dir():
+        raise SystemExit(f"run directory not found: {run_dir}")
+    runs_root = runs_dir.resolve()
+    if not run_dir.resolve().is_relative_to(runs_root):
+        raise SystemExit(
+            T(
+                f"run directory escapes results/runs/: {run_dir}",
+                f"运行目录越出 results/runs/：{run_dir}",
+            )
+        )
+    return run_dir
 
 
 def run_compact(args: argparse.Namespace) -> None:
     """v1.10.20：gzip run 冷产物（幂等；报告/summary/gspec 等热路径不动）。"""
-    from bacmap.store.results_layout import compact_run_artifacts, run_results_dir
+    from bacmap.store.results_layout import compact_run_artifacts
 
-    try:
-        run_dir = run_results_dir(args.home, args.run_id)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    if not run_dir.is_dir():
-        raise SystemExit(f"run directory not found: {run_dir}")
+    run_dir = _confined_run_dir(args.home, args.run_id)
     result = compact_run_artifacts(run_dir)
     mb = result["bytes_saved"] / 2**20
     safe_print(
@@ -104,14 +135,9 @@ def run_purge(args: argparse.Namespace) -> None:
 
 
 def run_expand(args: argparse.Namespace) -> None:
-    from bacmap.store.results_layout import expand_run_artifacts, run_results_dir
+    from bacmap.store.results_layout import expand_run_artifacts
 
-    try:
-        run_dir = run_results_dir(args.home, args.run_id)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    if not run_dir.is_dir():
-        raise SystemExit(f"run directory not found: {run_dir}")
+    run_dir = _confined_run_dir(args.home, args.run_id)
     count = expand_run_artifacts(run_dir)
     safe_print(T(f"restored {count} files", f"已恢复 {count} 个文件"))
 

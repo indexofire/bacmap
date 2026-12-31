@@ -33,6 +33,7 @@ const {
   total: eventTotal,
   hasMoreOlder,
   loadOlder,
+  reset: resetEvents,
   refresh: refreshEvents,
 } = useEventFeed({ taskId: id, displayLimit: 200 })
 const eventError = ref('')
@@ -51,6 +52,8 @@ const actionError = ref('')
 const pendingConfirm = ref<'' | 'approval-reject' | 'task-cancel'>('')
 
 const canApprove = computed(() => hasPermission('task.approve'))
+const canControl = computed(() => hasPermission('task.control'))
+const canReadRuns = computed(() => hasPermission('data.read_all'))
 const terminal = ['succeeded', 'failed', 'cancelled']
 const sampleGates = computed(() => parseSampleGates(task.value?.message))
 const singleGate = computed(
@@ -327,9 +330,16 @@ let baselineCandidateTaskId = ''
 let unmounted = false
 
 async function loadRun(taskId: string, token: number) {
+  if (!canReadRuns.value) {
+    run.value = null
+    return
+  }
   try {
     // 运行记录接口没有 task_id 过滤：逐页扫描至匹配（最新优先）而不是只看最近 100 条。
-    const found = await findRun((row) => row.task_id === taskId)
+    const found = await findRun(
+      (row) => row.task_id === taskId,
+      () => unmounted || !loadGuard.isCurrent(token),
+    )
     if (unmounted || !loadGuard.isCurrent(token)) return
     run.value = found
   } catch {
@@ -366,6 +376,7 @@ async function loadBaselineCandidate(taskData: TaskRow, token: number) {
 }
 
 async function load(silent = false) {
+  if (unmounted) return
   const token = loadGuard.next()
   if (!silent) loading.value = true
   try {
@@ -405,6 +416,7 @@ async function load(silent = false) {
 onBeforeUnmount(() => {
   unmounted = true
   loadGuard.invalidate()
+  resetEvents()
 })
 
 usePolling(() => load(true), 2000, () => active.value)
@@ -419,24 +431,27 @@ function validateApproval(): string {
 
 async function submitApproval() {
   const choice = decision.value
-  if (!task.value || !choice) return
+  if (!task.value || !choice || submitting.value || !canApprove.value) return
   submitting.value = true
   actionError.value = ''
   try {
-    task.value = await api.approveTask(id, {
+    const updated = await api.approveTask(id, {
       approver: approver.value.trim(),
       decision: choice,
       signature: signature.value,
       comment: comment.value.trim() || undefined,
     })
+    if (unmounted) return
+    task.value = updated
     toast.ok(choice === 'approve' ? '审批通过，任务继续执行' : '已拒绝该任务')
     pendingConfirm.value = ''
     await load(true)
   } catch (err) {
+    if (unmounted) return
     pendingConfirm.value = ''
     actionError.value = err instanceof Error ? err.message : '审批失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
@@ -455,54 +470,80 @@ function approve() {
 }
 
 function cancelTask() {
-  if (!task.value) return
+  if (!task.value || submitting.value) return
+  if (!canControl.value) {
+    actionError.value = '当前账号无权控制该任务'
+    return
+  }
   pendingConfirm.value = 'task-cancel'
 }
 
 async function confirmCancelTask() {
-  if (!task.value) return
+  if (!task.value || submitting.value) return
+  if (!canControl.value) {
+    pendingConfirm.value = ''
+    actionError.value = '当前账号无权控制该任务'
+    return
+  }
   submitting.value = true
   actionError.value = ''
   try {
-    task.value = await api.cancelTask(id)
+    const updated = await api.cancelTask(id)
+    if (unmounted) return
+    task.value = updated
     toast.ok('任务已取消')
     pendingConfirm.value = ''
     await load(true)
   } catch (err) {
+    if (unmounted) return
     pendingConfirm.value = ''
     actionError.value = err instanceof Error ? err.message : '取消失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
 async function pauseTask() {
-  if (!task.value) return
+  if (!task.value || submitting.value) return
+  if (!canControl.value) {
+    actionError.value = '当前账号无权控制该任务'
+    return
+  }
   submitting.value = true
   actionError.value = ''
   try {
-    task.value = await api.pauseTask(id)
+    const updated = await api.pauseTask(id)
+    if (unmounted) return
+    task.value = updated
     toast.ok('任务已暂停')
     await load(true)
   } catch (err) {
+    if (unmounted) return
     actionError.value = err instanceof Error ? err.message : '暂停失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
 async function resumeTask() {
-  if (!task.value) return
+  if (!task.value || submitting.value) return
+  if (!canControl.value) {
+    actionError.value = '当前账号无权控制该任务'
+    return
+  }
   submitting.value = true
   actionError.value = ''
   try {
-    task.value = await api.resumeTask(id)
+    const updated = await api.resumeTask(id)
+    if (unmounted) return
+    task.value = updated
     toast.ok('任务已恢复')
     await load(true)
   } catch (err) {
+    if (unmounted) return
     actionError.value = err instanceof Error ? err.message : '恢复失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 
@@ -519,14 +560,17 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
-          <RouterLink to="/tasks" class="btn btn--ghost btn--sm">
-            <Icon name="arrow-left" />
+        <div class="detail-back-row">
+          <RouterLink to="/tasks" class="detail-back">
+            <Icon name="arrow-left" :size="13" />
             返回任务
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="tasks" :size="25" /></span>
-        <h1 class="pagehead__title inline-actions" style="gap: 10px">
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="tasks" :size="14" /></span>
+          工作台
+        </div>
+        <h1 class="pagehead__title inline-actions" style="gap: 12px">
           {{ task ? `${taskTypeLabel(task.task_type)}任务` : '任务详情' }}
           <StatusBadge v-if="task" :state="task.state" />
         </h1>
@@ -569,7 +613,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="task">
-      <div class="detail-grid">
+      <div class="article-grid detail-grid">
         <div class="stack">
           <section
             v-if="showFailCallout"
@@ -812,10 +856,10 @@ onMounted(() => {
           </section>
         </div>
 
-        <div class="stack">
+        <aside class="article-aside">
           <section class="card card--pad">
             <h2 class="card__title"><Icon name="file-text" /> 概要</h2>
-            <dl class="statuslist" style="margin-top: 10px">
+            <dl class="statuslist task-aside-list">
               <div class="statuslist__row">
                 <dt>状态</dt>
                 <dd><StatusBadge :state="task.state" /></dd>
@@ -856,7 +900,7 @@ onMounted(() => {
             </dl>
           </section>
 
-          <section v-if="task.state === 'awaiting_approval'" class="card card--pad" style="border-top: 2px solid var(--st-await-dot)">
+          <section v-if="task.state === 'awaiting_approval'" class="card card--pad aside-card--await">
             <h2 class="card__title"><Icon name="tasks" /> {{ canApprove ? '审批签名' : '等待审批' }}</h2>
             <template v-if="canApprove">
               <p class="card__hint" style="margin: 4px 0 16px">
@@ -911,7 +955,7 @@ onMounted(() => {
             </p>
           </section>
 
-          <section v-else-if="active" class="card card--pad">
+          <section v-else-if="active && canControl" class="card card--pad">
             <h2 class="card__title"><Icon name="sliders" /> 运行操作</h2>
             <p class="card__hint" style="margin: 4px 0 16px">
               {{ task.state === 'paused' ? '任务已暂停，可恢复续跑或取消。' : '任务仍在执行，可暂停或取消。' }}
@@ -945,7 +989,7 @@ onMounted(() => {
             </div>
           </section>
 
-        </div>
+        </aside>
       </div>
     </template>
 
@@ -971,3 +1015,31 @@ onMounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.detail-back-row {
+  margin-bottom: 10px;
+}
+
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  transition: color var(--t-micro) var(--ease-out);
+}
+
+.detail-back:hover {
+  color: var(--accent);
+}
+
+.task-aside-list {
+  margin-top: 10px;
+}
+
+.aside-card--await {
+  border-top: 2px solid var(--st-await-dot);
+}
+</style>

@@ -9,6 +9,7 @@ debug 双开关例外）。
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import logging
 import os
@@ -19,7 +20,15 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from bacmap.tools.spec import DataClass
 
@@ -29,7 +38,20 @@ DEFAULT_STRATA_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_STRATA_MODEL = "qwen3.8-flash-next-iq3_xxs"
 MAX_REQUEST_TIMEOUT_S = 3600
 MAX_CONCURRENCY = 64
+MAX_KEY_FILE_BYTES = 64 * 1024
 Tier = Literal["T0", "T1", "T2"]
+
+
+def _debug_allow_cloud_d4_for(home: Path | None = None) -> bool:
+    """Check cloud D4 debug double-switch scoped to ``home`` when available."""
+    from bacmap.config import debug_allow_cloud_d4
+
+    if home is None:
+        return debug_allow_cloud_d4()
+    try:
+        return debug_allow_cloud_d4(home)
+    except TypeError:
+        return debug_allow_cloud_d4()
 
 
 def _normalize_host(host: str) -> str:
@@ -65,6 +87,50 @@ def _is_loopback_host(host: str) -> bool:
     return mapped is not None and mapped.is_loopback
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_SIIT_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")
+
+
+def _embedded_ipv4(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | None:
+    """Extract an IPv4 address embedded inside an IPv6 translation/mapping prefix."""
+    if not isinstance(address, ipaddress.IPv6Address):
+        return None
+    if address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    if address.sixtofour is not None:
+        return address.sixtofour
+    if address.teredo is not None:
+        return address.teredo[1]
+    if (
+        address in _NAT64_WELL_KNOWN
+        or address in _SIIT_TRANSLATED
+        or (
+            address in _IPV4_COMPATIBLE
+            and not address.is_unspecified
+            and not address.is_loopback
+        )
+    ):
+        return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return None
+
+
+def _is_forbidden_target_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+) -> bool:
+    """Reject link-local (incl. cloud IMDS), unspecified, and multicast targets."""
+    if address is None:
+        return False
+    if address.is_link_local or address.is_unspecified or address.is_multicast:
+        return True
+    embedded = _embedded_ipv4(address)
+    return embedded is not None and (
+        embedded.is_link_local or embedded.is_unspecified or embedded.is_multicast
+    )
+
+
 def _is_private_network_host(host: str) -> bool:
     norm = _normalize_host(host)
     address = _parse_host(norm)
@@ -74,22 +140,22 @@ def _is_private_network_host(host: str) -> bool:
             or norm == "localhost"
             or norm.endswith(".localhost")
         )
-    if address.is_loopback or address.is_private or address.is_link_local:
+    if _is_forbidden_target_ip(address):
+        return False
+    if address.is_loopback or address.is_private:
         return True
     mapped = getattr(address, "ipv4_mapped", None)
-    return mapped is not None and (
-        mapped.is_loopback or mapped.is_private or mapped.is_link_local
-    )
+    return mapped is not None and (mapped.is_loopback or mapped.is_private)
 
 
 def _is_non_global_ip(host: str) -> bool:
     address = _parse_host(host)
     if address is None:
         return False
-    if not address.is_global:
+    if _is_forbidden_target_ip(address) or not address.is_global:
         return True
-    mapped = getattr(address, "ipv4_mapped", None)
-    return mapped is not None and not mapped.is_global
+    embedded = _embedded_ipv4(address)
+    return embedded is not None and not embedded.is_global
 
 
 def _is_single_label_host(host: str) -> bool:
@@ -120,6 +186,10 @@ def _validate_boundary_url(
     if parts.username is not None or parts.password is not None:
         raise ValueError(f"{field_name} 不得内嵌凭据（用户名/密码）")
     host = _normalize_host(parts.hostname)
+    if _is_forbidden_target_ip(_parse_host(host)):
+        raise ValueError(
+            f"{field_name} 不得指向链路本地/未指定/组播地址 {host!r}（ADR-16）"
+        )
     if location == "cloud":
         if parts.scheme != "https":
             raise ValueError("cloud 端点必须使用 https://（ADR-16）")
@@ -194,6 +264,8 @@ class LlmResources(BaseModel):
 
 
 class DataPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     cloud_max_data_class: DataClass = DataClass.D1
     # 已废弃：为兼容旧 config.toml 保留字段，但不再能放行 D3。ADR-16 规定
     # cloud D3/D4 仅在 debug 双开关下允许（cloud_allow_d3 被忽略）。
@@ -202,16 +274,25 @@ class DataPolicy(BaseModel):
     # ``[llm.data_policy] ai_max_data_class = "D2"`` 收紧。实际生效级别
     # = min(本上限, 端点位置上限, 角色 max_data_class)。
     ai_max_data_class: DataClass = DataClass.D4
+    _home: Path | None = PrivateAttr(default=None)
+
+    @field_validator("cloud_max_data_class", "ai_max_data_class", mode="before")
+    @classmethod
+    def _reject_bool_data_class(cls, v: Any, info: ValidationInfo) -> DataClass:
+        if isinstance(v, DataClass):
+            return v
+        return _parse_data_class_setting(v, str(info.field_name or "data_class"))
 
     @model_validator(mode="after")
-    def _guard_cloud_limit(self) -> DataPolicy:
+    def _guard_cloud_limit(self, info: ValidationInfo) -> DataPolicy:
         """ADR-16：cloud 默认最多 D2；D3/D4 仅调试双开关（cloud_allow_d3 已废弃）。"""
+        ctx_home = info.context.get("home") if isinstance(info.context, dict) else None
+        if isinstance(ctx_home, (Path, str)):
+            self._home = Path(ctx_home)
         v = self.cloud_max_data_class
         if v <= DataClass.D2:
             return self
-        from bacmap.config import debug_allow_cloud_d4
-
-        if not debug_allow_cloud_d4():
+        if not _debug_allow_cloud_d4_for(self._home):
             raise ValueError(
                 f"cloud_max_data_class={v.name} 被拒绝：cloud D3/D4 仅允许在 "
                 "BACMAP_DEBUG=1（或 [debug].enabled=true）且 "
@@ -256,6 +337,8 @@ def resolve_effective_ceiling(
     endpoint: LlmEndpoint,
     policy: DataPolicy,
     role: str | None = None,
+    *,
+    home: Path | None = None,
 ) -> DataClass:
     """ADR-16/ADR-10 effective data-class ceiling for an endpoint.
 
@@ -265,11 +348,10 @@ def resolve_effective_ceiling(
     """
     ceiling = policy.ai_max_data_class
     if endpoint.location == "cloud":
-        from bacmap.config import debug_allow_cloud_d4
-
+        effective_home = home if home is not None else getattr(policy, "_home", None)
         cloud_cap = (
             policy.cloud_max_data_class
-            if debug_allow_cloud_d4()
+            if _debug_allow_cloud_d4_for(effective_home)
             else min(policy.cloud_max_data_class, DataClass.D2)
         )
         ceiling = min(ceiling, cloud_cap)
@@ -281,18 +363,9 @@ def resolve_effective_ceiling(
     return ceiling
 
 
-def _validate_key_file(endpoint: LlmEndpoint, path: Path) -> None:
-    try:
-        st = path.lstat()
-    except OSError as exc:
-        raise RuntimeError(
-            f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
-            f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
-        ) from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise RuntimeError(
-            f"端点 {endpoint.name!r} 的凭据文件不得是符号链接：{path}"
-        )
+def _validate_key_file_stat(
+    endpoint: LlmEndpoint, path: Path, st: os.stat_result
+) -> None:
     if not stat.S_ISREG(st.st_mode):
         raise RuntimeError(
             f"端点 {endpoint.name!r} 的凭据文件必须是普通文件：{path}"
@@ -305,6 +378,10 @@ def _validate_key_file(endpoint: LlmEndpoint, path: Path) -> None:
         raise RuntimeError(
             f"端点 {endpoint.name!r} 的凭据文件权限过宽（要求 0600）：{path}"
         )
+    if st.st_size > MAX_KEY_FILE_BYTES:
+        raise RuntimeError(
+            f"端点 {endpoint.name!r} 的凭据文件过大（上限 {MAX_KEY_FILE_BYTES} 字节）：{path}"
+        )
 
 
 def resolve_api_key(endpoint: LlmEndpoint) -> str:
@@ -315,21 +392,40 @@ def resolve_api_key(endpoint: LlmEndpoint) -> str:
     """
     if endpoint.api_key_file:
         path = Path(endpoint.api_key_file).expanduser()
-        _validate_key_file(endpoint, path)
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(
+                    f"端点 {endpoint.name!r} 的凭据文件不得是符号链接：{path}"
+                ) from exc
             raise RuntimeError(
                 f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
                 f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
             ) from exc
         try:
-            with os.fdopen(fd, encoding="utf-8") as handle:
-                key = handle.read().strip()
+            st = os.fstat(fd)
+            _validate_key_file_stat(endpoint, path, st)
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                raw_bytes = handle.read(MAX_KEY_FILE_BYTES + 1)
         except OSError as exc:
             raise RuntimeError(
                 f"端点 {endpoint.name!r} 的凭据文件读取失败：{path}"
                 f"（{exc.strerror or exc}）；请检查 api_key_file 路径与权限"
+            ) from exc
+        if len(raw_bytes) > MAX_KEY_FILE_BYTES:
+            raise RuntimeError(
+                f"端点 {endpoint.name!r} 的凭据文件过大（上限 {MAX_KEY_FILE_BYTES} 字节）：{path}"
+            )
+        try:
+            key = raw_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(
+                f"端点 {endpoint.name!r} 的凭据文件编码无效（须为 UTF-8）：{path}"
             ) from exc
         if not key:
             raise RuntimeError(f"端点 {endpoint.name!r} 的凭据文件为空：{path}")
@@ -411,15 +507,47 @@ def default_config() -> LlmConfig:
     )
 
 
-def _policy_from(raw: dict[str, Any]) -> DataPolicy:
-    raw_limit = raw.get("cloud_max_data_class", "D1")
-    limit = DataClass[raw_limit] if isinstance(raw_limit, str) else DataClass(raw_limit)
-    raw_ai = raw.get("ai_max_data_class", "D4")
-    ai_limit = DataClass[raw_ai] if isinstance(raw_ai, str) else DataClass(raw_ai)
-    return DataPolicy(
-        cloud_max_data_class=limit,
-        cloud_allow_d3=bool(raw.get("cloud_allow_d3", False)),
-        ai_max_data_class=ai_limit,
+_DATA_POLICY_KEYS = frozenset(
+    {"cloud_max_data_class", "cloud_allow_d3", "ai_max_data_class"}
+)
+
+
+def _parse_data_class_setting(raw: Any, field: str) -> DataClass:
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} 无效（{raw!r}），仅允许 D0–D4")
+    if isinstance(raw, str):
+        name = raw.strip().upper()
+        if name in DataClass.__members__:
+            return DataClass[name]
+        raise ValueError(f"{field} 无效（{raw!r}），仅允许 D0–D4")
+    if not isinstance(raw, int):
+        raise ValueError(f"{field} 无效（{raw!r}），仅允许 D0–D4")
+    try:
+        return DataClass(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{field} 无效（{raw!r}），仅允许 D0–D4") from exc
+
+
+def _policy_from(raw: dict[str, Any], *, home: Path | None = None) -> DataPolicy:
+    unknown = sorted(str(key) for key in raw if key not in _DATA_POLICY_KEYS)
+    if unknown:
+        raise ValueError(f"[llm.data_policy] 存在未知配置项：{', '.join(unknown)}")
+    limit = _parse_data_class_setting(
+        raw.get("cloud_max_data_class", "D1"), "cloud_max_data_class"
+    )
+    ai_limit = _parse_data_class_setting(
+        raw.get("ai_max_data_class", "D4"), "ai_max_data_class"
+    )
+    raw_allow_d3 = raw.get("cloud_allow_d3", False)
+    if not isinstance(raw_allow_d3, bool):
+        raise ValueError(f"cloud_allow_d3 必须为布尔值，收到 {raw_allow_d3!r}")
+    return DataPolicy.model_validate(
+        {
+            "cloud_max_data_class": limit,
+            "cloud_allow_d3": raw_allow_d3,
+            "ai_max_data_class": ai_limit,
+        },
+        context={"home": home} if home is not None else None,
     )
 
 
@@ -434,18 +562,25 @@ class _LlmFileSection(BaseModel):
     resources: dict[str, Any] = Field(default_factory=dict)
 
 
-def load_llm_config(config_path: Path) -> LlmConfig:
+def load_llm_config(config_path: Path, *, home: Path | None = None) -> LlmConfig:
     """从 config.toml 解析 [llm.*]；文件不存在或缺 [llm] 段时返回默认。"""
     if not config_path.is_file():
         return default_config()
     data: dict[str, Any] = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    llm_raw = data.get("llm")
-    if not isinstance(llm_raw, dict):
+    if "llm" not in data or data["llm"] is None:
         return default_config()
+    llm_raw = data["llm"]
+    if not isinstance(llm_raw, dict):
+        raise ValueError(f"[llm] 配置必须是 TOML 表，收到 {type(llm_raw).__name__}")
     llm = _LlmFileSection.model_validate(llm_raw)
 
+    effective_home = (
+        Path(home).expanduser().resolve()
+        if home is not None
+        else config_path.expanduser().resolve().parent
+    )
     resources = LlmResources.model_validate(llm.resources)
-    policy = _policy_from(llm.data_policy)
+    policy = _policy_from(llm.data_policy, home=effective_home)
 
     if not llm.endpoints:
         # 无端点段时端点/路由取默认，但 resources 与 data_policy 独立生效

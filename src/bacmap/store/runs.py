@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
+from collections.abc import Iterator
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -278,6 +280,25 @@ def _resolve_tool_selection(
     return None
 
 
+def _coerce_seed(value: Any, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            num = float(text)
+        except ValueError:
+            return default
+        return int(num) if math.isfinite(num) else default
+    return default
+
+
 def create_run(
     workflow: str,
     workflow_dir: Path,
@@ -311,12 +332,14 @@ def create_run(
             resolved["tool_selection_legacy"] = True
 
     # 随机种子（ADR-18）：iqtree 固定种子为基线，config.yaml 的 seeds 段可覆盖/扩展。
-    seeds: dict[str, int] = {"iqtree": int(resolved.get("iqtree_seed", 42))}
+    iqtree_seed = _coerce_seed(resolved.get("iqtree_seed"), 42)
+    seeds: dict[str, int] = {"iqtree": iqtree_seed if iqtree_seed is not None else 42}
     configured_seeds = resolved.get("seeds")
     if isinstance(configured_seeds, dict):
-        seeds.update(
-            {str(k): int(v) for k, v in configured_seeds.items() if isinstance(v, (int, float))}
-        )
+        for k, v in configured_seeds.items():
+            parsed_seed = _coerce_seed(v)
+            if parsed_seed is not None:
+                seeds[str(k)] = parsed_seed
 
     # 无法固定随机性的步骤由 config.yaml 显式声明（ADR-18），不猜测。
     nondeterministic = [
@@ -400,40 +423,56 @@ def finish_run(
 ) -> None:
     """补齐结束时间，但不绕过封存：已封存记录保持原 finished_at/manifest。
 
-    未封存（manifest_sha256 为空）只更新 finished_at；历史库中若已有哈希則走
-    ``finalize_run`` 同步重写 manifest，避免数据库与文件漂移。
+    在单个 ``BEGIN IMMEDIATE`` 事务内原子读取并更新未封存记录的 ``finished_at``，
+    防止与并发 ``finalize_run`` 竞态导致内存态与数据库漂移；历史库中若已有哈希
+    但无 ``finished_at``，则转交 ``finalize_run`` 同步封存。
     """
     from bacmap.config import BACMAP_HOME
 
     target = Path(db_path or (BACMAP_HOME / "runs.sqlite"))
-    with closing(_connect_rw(target)) as conn, conn:
-        row = conn.execute(
-            "SELECT finished_at, manifest_sha256 FROM analysis_runs WHERE run_id = ?",
-            (run.run_id,),
-        ).fetchone()
-    if row is None:
-        return
-    existing_finished = row[0]
-    existing_hash = str(row[1] or "")
-    if existing_finished:
-        run.finished_at = datetime.fromisoformat(str(existing_finished))
-        run.manifest_sha256 = existing_hash
-        return
-    if existing_hash:
+    migrate(target, RUNS_MIGRATIONS)
+    needs_finalize = False
+    with closing(_connect_rw(target, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT finished_at, manifest_sha256 FROM analysis_runs WHERE run_id = ?",
+                (run.run_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return
+            existing_finished = row[0]
+            existing_hash = str(row[1] or "")
+            if existing_finished:
+                conn.execute("COMMIT")
+                run.finished_at = datetime.fromisoformat(str(existing_finished))
+                run.manifest_sha256 = existing_hash
+                return
+            if existing_hash:
+                conn.execute("COMMIT")
+                needs_finalize = True
+            else:
+                finished_at = datetime.now(UTC)
+                conn.execute(
+                    "UPDATE analysis_runs SET finished_at = ?"
+                    " WHERE run_id = ? AND finished_at IS NULL AND manifest_sha256 = ''",
+                    (finished_at.isoformat(), run.run_id),
+                )
+                conn.execute("COMMIT")
+                run.finished_at = finished_at
+                return
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    if needs_finalize:
         sealed = finalize_run(
             run.run_id, target, Path(runs_root or target.parent / "runs")
         )
         if sealed is not None:
             run.finished_at = sealed.finished_at
             run.manifest_sha256 = sealed.manifest_sha256
-        return
-    run.finished_at = datetime.now(UTC)
-    with closing(_connect_rw(target)) as conn, conn:
-        conn.execute(
-            "UPDATE analysis_runs SET finished_at = ?"
-            " WHERE run_id = ? AND finished_at IS NULL AND manifest_sha256 = ''",
-            (run.finished_at.isoformat(), run.run_id),
-        )
 
 
 def mark_ingested(run_id: str, db_path: Path) -> None:
@@ -593,18 +632,16 @@ def _gom_run_dir_references(home: Path, run_dir: Path) -> list[str]:
     return refs
 
 
-def _walk_json_strings(value: Any) -> list[str]:
-    out: list[str] = []
+def _walk_json_strings(value: Any) -> Iterator[str]:
     if isinstance(value, str):
-        out.append(value)
+        yield value
     elif isinstance(value, dict):
         for k, v in value.items():
-            out.append(str(k))
-            out.extend(_walk_json_strings(v))
+            yield str(k)
+            yield from _walk_json_strings(v)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            out.extend(_walk_json_strings(item))
-    return out
+            yield from _walk_json_strings(item)
 
 
 def _path_matches_prefix(text: str, prefix: str) -> bool:
@@ -841,6 +878,32 @@ def _purge_quarantined(
         raise
 
 
+def _confined_run_dir(home: Path, task_id: str) -> Path:
+    from bacmap.store.results_layout import run_results_dir
+
+    home_resolved = home.resolve()
+    res_dir = home / "results"
+    runs_parent = res_dir / "runs"
+    if res_dir.is_symlink() or runs_parent.is_symlink():
+        raise ValueError(
+            f"refusing to purge artifacts through symlinked results directory: {runs_parent}"
+        )
+    run_dir = run_results_dir(home, task_id)
+    if run_dir.is_symlink():
+        raise ValueError(f"refusing to purge symlinked run directory: {run_dir}")
+    try:
+        resolved_run_dir = run_dir.resolve()
+        runs_parent_resolved = runs_parent.resolve()
+    except OSError as exc:
+        raise ValueError(f"cannot resolve run directory {run_dir}: {exc}") from exc
+    if (
+        resolved_run_dir.parent != runs_parent_resolved
+        or not resolved_run_dir.is_relative_to(home_resolved)
+    ):
+        raise ValueError(f"refusing to purge run directory outside home: {run_dir}")
+    return run_dir
+
+
 def purge_run_artifacts(
     home: Path,
     run_id: str,
@@ -861,8 +924,6 @@ def purge_run_artifacts(
 
     ``dry_run=True`` 只统计，不删除、不写审计。
     """
-    from bacmap.store.results_layout import run_results_dir
-
     home = Path(home)
     db_path = home / "runs.sqlite"
     run = read_run(run_id, db_path)
@@ -876,9 +937,7 @@ def purge_run_artifacts(
 
     _ensure_task_exclusive(db_path, run_id, task_id)
 
-    run_dir = run_results_dir(home, task_id)
-    if run_dir.is_symlink():
-        raise ValueError(f"refusing to purge symlinked run directory: {run_dir}")
+    run_dir = _confined_run_dir(home, task_id)
     latest_links = _latest_alias_names(home, run_dir)
     result: dict[str, Any] = {
         "run_id": run_id,
@@ -1029,7 +1088,12 @@ def finalize_run(run_id: str, db_path: Path, runs_root: Path) -> AnalysisRun | N
             run = _row_to_run(row)
             if run.manifest_sha256 and run.finished_at is not None:
                 conn.execute("COMMIT")
-                manifest_path = runs_root / run.run_id / "run_manifest.json"
+                run_dir_path = Path(runs_root) / run.run_id
+                manifest_path = run_dir_path / "run_manifest.json"
+                if run_dir_path.is_symlink() or manifest_path.is_symlink():
+                    raise ValueError(
+                        f"refusing to operate on symlinked run manifest path: {manifest_path}"
+                    )
                 if not manifest_path.is_file():
                     write_manifest(run, runs_root)
                 return run
@@ -1122,12 +1186,17 @@ def write_manifest(run: AnalysisRun, runs_root: Path) -> Path:
     """
     if not _is_safe_id(run.run_id):
         raise ValueError(f"invalid run_id: {run.run_id!r}")
-    root = Path(runs_root).resolve()
-    d = Path(runs_root) / run.run_id
-    if not d.resolve().is_relative_to(root):
+    runs_root_path = Path(runs_root)
+    root = runs_root_path.resolve()
+    d = runs_root_path / run.run_id
+    if d.is_symlink():
+        raise ValueError(f"refusing to write manifest into symlinked run directory: {d}")
+    if d.resolve().parent != root:
         raise ValueError(f"run_id escapes runs_root: {run.run_id!r}")
     d.mkdir(parents=True, exist_ok=True)
     path = d / "run_manifest.json"
+    if path.is_symlink():
+        raise ValueError(f"refusing to overwrite symlinked manifest: {path}")
     payload = manifest_payload(run)
     payload["manifest_sha256"] = run.manifest_sha256
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
@@ -1203,11 +1272,14 @@ def verify_run_manifest(
         return False
     runs_root = Path(runs_root)
     root_resolved = runs_root.resolve()
-    path = runs_root / run_id / "run_manifest.json"
+    run_dir_path = runs_root / run_id
+    if run_dir_path.is_symlink():
+        return False
+    path = run_dir_path / "run_manifest.json"
     if path.is_symlink() or not path.is_file():
         return False
     try:
-        if not path.resolve().is_relative_to(root_resolved):
+        if path.resolve().parent.parent != root_resolved:
             return False
     except OSError:
         return False

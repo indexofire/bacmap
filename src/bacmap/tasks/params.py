@@ -9,17 +9,213 @@ MCP/表单/CLI 只收 analyze/curate 的既有规则一致。
 
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bacmap.core.analysis.database_panels import PANEL_DATABASES
-from bacmap.core.analysis.species_modes import SpeciesMode
+from bacmap.core.analysis.species_modes import (
+    SpeciesMode,
+    normalize_species_mode,
+    parse_species_dbs,
+)
 from bacmap.tasks.spec import TaskType
 
 if TYPE_CHECKING:
     from bacmap.research.advstats import AnalysisSpec
+
+_GENOME_SIZE_RE = re.compile(r"^\d+(?:\.\d+)?[kKmMgG]?$")
+
+
+def _reject_bool_int(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("integer parameter must not be a boolean")
+    return v
+
+
+def _validate_safe_abs_path(v: str, label: str) -> str:
+    if any(ch in v for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"{label} must not contain control characters: {v!r}")
+    p = PurePosixPath(v)
+    if not p.is_absolute():
+        raise ValueError(f"{label} must be an absolute path: {v!r}")
+    if ".." in p.parts:
+        raise ValueError(f"{label} must not contain '..' traversal segments: {v!r}")
+    return v
+
+SkippableAnalyzeStep = Literal[
+    "qc",
+    "taxonomy_validate",
+    "checkm2_qc",
+    "snv_ska",
+    "mlst",
+    "amr",
+    "gspec_typing",
+    "panel_screens",
+    "dec_shigella",
+    "cgmlst",
+    "snp",
+    "recombination",
+    "annotation",
+]
+
+
+class FastpToolParams(BaseModel):
+    """短读 fastp 质控参数覆盖（仅白名单标量，缺省沿用模板/部署配置）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    qualified_quality_phred: int | None = Field(
+        default=None,
+        ge=0,
+        le=45,
+        description="碱基质量阈值（Phred，默认 20）",
+    )
+    length_required: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000,
+        description="过滤后最短 read 长度（bp，默认 50）",
+    )
+    detect_adapter_for_pe: bool | None = Field(
+        default=None,
+        description="是否启用双端自动接头识别（--detect_adapter_for_pe，默认 true）",
+    )
+    kraken2_prefilter: bool | None = Field(
+        default=None,
+        description="是否启用 Kraken2 reads 污染预筛（需本机安装 kraken2_custom 库）",
+    )
+
+    @field_validator("qualified_quality_phred", "length_required", mode="before")
+    @classmethod
+    def _no_bool_ints(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
+
+class ShovillToolParams(BaseModel):
+    """短读 Shovill 组装参数覆盖。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    minlen: int | None = Field(
+        default=None,
+        ge=0,
+        le=50_000,
+        description="保留最短 contig 长度（bp，默认 500）",
+    )
+    depth: int | None = Field(
+        default=None,
+        ge=1,
+        le=2_000,
+        description="下采样目标深度（默认 100）",
+    )
+    ram: int | None = Field(
+        default=None,
+        ge=1,
+        le=1024,
+        description="Shovill 内存上限（GB，仍受主机预算裁剪）",
+    )
+
+    @field_validator("minlen", "depth", "ram", mode="before")
+    @classmethod
+    def _no_bool_ints(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
+
+class FlyeToolParams(BaseModel):
+    """长读 Flye（Nanopore / PacBio HiFi）组装参数覆盖。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ont_mode: Literal["hq", "corr", "raw"] | None = Field(
+        default=None,
+        description=(
+            "Nanopore 模式：hq（--nano-hq，R10.4+/SUP，默认）、"
+            "corr（--nano-corr）或 raw（--nano-raw，旧 R9.4）"
+        ),
+    )
+    min_overlap: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000,
+        description=(
+            "Flye --min-overlap（bp）；省略或传 0 表示使用 Flye 默认自动选择 [auto]"
+            "（推荐，传 0 可覆盖模板/config.local 中的固定值）；显式正整数须在 1000–10000"
+        ),
+    )
+    genome_size: str | None = Field(
+        default=None,
+        max_length=32,
+        description="可选估计基因组大小（如 '5m'、'4.8m'）；省略或空串 '' 表示由 Flye 自动估计",
+    )
+    iterations: int | None = Field(
+        default=None,
+        ge=0,
+        le=10,
+        description="Flye polishing 迭代轮次（默认 1；0=跳过 polishing）",
+    )
+    meta: bool | None = Field(
+        default=None,
+        description="是否启用 Flye --meta（不均一覆盖度/质粒富集场景）",
+    )
+
+    @field_validator("min_overlap", "iterations", mode="before")
+    @classmethod
+    def _no_bool_ints(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
+    @field_validator("min_overlap")
+    @classmethod
+    def _min_overlap_ok(cls, v: int | None) -> int | None:
+        if v is None or v == 0:
+            return v
+        if v < 1000:
+            raise ValueError("flye min_overlap must be 0 (auto) or in [1000, 10000]")
+        return v
+
+    @field_validator("genome_size")
+    @classmethod
+    def _genome_size_ok(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        token = v.strip()
+        if not token:
+            return ""
+        if not _GENOME_SIZE_RE.match(token):
+            raise ValueError(
+                f"invalid flye genome_size {v!r}; expected e.g. '5m', '4.8m', '5000k'"
+            )
+        return token
+
+
+class UnicyclerToolParams(BaseModel):
+    """混合组装 Unicycler 参数覆盖。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal["normal", "bold", "conservative"] | None = Field(
+        default=None,
+        description="Unicycler 桥接模式：normal（默认）/ bold / conservative",
+    )
+
+
+class AnalyzeToolParams(BaseModel):
+    """analyze 流程允许逐任务覆盖的外部工具参数（严格白名单，绝不拼接任意 shell 参数）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fastp: FastpToolParams | None = None
+    shovill: ShovillToolParams | None = None
+    flye: FlyeToolParams | None = None
+    unicycler: UnicyclerToolParams | None = None
+
+    def is_empty(self) -> bool:
+        for sec in (self.fastp, self.shovill, self.flye, self.unicycler):
+            if sec is not None and sec.model_dump(exclude_none=True):
+                return False
+        return True
 
 
 def _check_sample_ids(values: list[str]) -> list[str]:
@@ -55,10 +251,11 @@ class AnalyzeParams(BaseModel):
     species: str | None = Field(
         default=None, description="目录直入时的物种（码或名称；省略则 FASTA 逐株自动识别）"
     )
-    species_mode: SpeciesMode | None = Field(
+    species_mode: str | None = Field(
         default=None,
         description=(
-            "物种鉴定模式：marker/ani/mash/sourmash/gtdbtk/all；"
+            "物种鉴定模式：支持单档 marker/ani/mash/sourmash/gtdbtk/all，"
+            "或 '+' 组合多档并发仲裁（如 marker+ani、marker+ani+sourmash）；"
             "省略使用部署配置 species_mode（默认 marker）"
         ),
     )
@@ -69,6 +266,13 @@ class AnalyzeParams(BaseModel):
     species_mode_max: SpeciesMode | None = Field(
         default=None,
         description="升档最高模式；省略使用部署配置 species_mode_max（默认 all）",
+    )
+    species_db: list[str] | None = Field(
+        default=None,
+        description=(
+            "显式指定 gside 数据库选择器列表（支持按层限定，如 ['marker:cpin', 'ani:default'] "
+            "或本地路径 ['sourmash:/data/gtdb.rocksdb']）；省略使用各档默认库"
+        ),
     )
     taxonomy_validation: bool | None = Field(
         default=None,
@@ -100,11 +304,74 @@ class AnalyzeParams(BaseModel):
             "或本地 YAML 路径；省略使用管理员设定的默认流程"
         ),
     )
+    skip_steps: list[SkippableAnalyzeStep] = Field(
+        default_factory=list,
+        description=(
+            "本次分析临时省略的可选步骤模块（基于所选流程模板做减法，不改动全局模板）。"
+            "例如输入短读已为 clean data 时传 ['qc']（跳过 fastp，原始 R1/R2 直进组装与 SNP）；"
+            "可省略：qc / taxonomy_validate / checkm2_qc / snv_ska / mlst / amr / "
+            "gspec_typing / panel_screens / dec_shigella / cgmlst / snp / recombination / "
+            "annotation（核心模块 input_samples/assembly/species/report 不可省略）"
+        ),
+    )
+    tool_params: AnalyzeToolParams | None = Field(
+        default=None,
+        description=(
+            "本次分析的外部工具类型化参数覆盖（严格白名单，覆盖模板与 config.yaml 默认值）："
+            "fastp / shovill / flye / unicycler。例如 Nanopore 数据使用默认 auto min-overlap "
+            "可省略 min_overlap 或传 0；指定 R9.4 可传 flye.ont_mode='raw'"
+        ),
+    )
+    input_assumptions: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description=(
+            "用户声明的输入数据前提或调参依据（写入计划与运行元数据留痕，供审阅确认，"
+            "如 '输入短读已为 clean data，跳过 fastp'、"
+            "'Nanopore 已过滤 <1kb，Flye 使用默认 min-overlap'）"
+        ),
+    )
 
     @field_validator("samples")
     @classmethod
     def _samples_ok(cls, v: list[str]) -> list[str]:
         return _check_sample_ids(v)
+
+    @field_validator("species_mode")
+    @classmethod
+    def _species_mode_ok(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return normalize_species_mode(v)
+
+    @field_validator("species_db", mode="before")
+    @classmethod
+    def _species_db_ok(cls, v: Any) -> list[str] | None:
+        if v is None:
+            return None
+        parsed = parse_species_dbs(v)
+        return parsed or None
+
+    @field_validator("skip_steps")
+    @classmethod
+    def _skip_steps_ok(cls, v: list[SkippableAnalyzeStep]) -> list[SkippableAnalyzeStep]:
+        return list(dict.fromkeys(v))
+
+    @field_validator("input_assumptions")
+    @classmethod
+    def _input_assumptions_ok(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            text = str(raw).strip()
+            if not text:
+                continue
+            if any(ch in text for ch in ("\x00", "\r", "\n")):
+                raise ValueError("input_assumptions entries must be single-line text")
+            if len(text) > 240:
+                raise ValueError("each input_assumptions entry must be <= 240 characters")
+            if text not in out:
+                out.append(text)
+        return out
 
     @field_validator("panel_databases")
     @classmethod
@@ -121,6 +388,8 @@ class AnalyzeParams(BaseModel):
     def _pipeline_ok(cls, v: str | None) -> str | None:
         if v is None:
             return None
+        if any(ch in v for ch in ("\x00", "\r", "\n")):
+            raise ValueError(f"pipeline must not contain control characters: {v!r}")
         token = v.strip()
         if not token:
             return None
@@ -139,9 +408,9 @@ class AnalyzeParams(BaseModel):
     @field_validator("fasta_dir", "fastq_dir")
     @classmethod
     def _absolute(cls, v: str | None) -> str | None:
-        if v is not None and not PurePosixPath(v).is_absolute():
-            raise ValueError(f"directory must be an absolute path: {v!r}")
-        return v
+        if v is None:
+            return None
+        return _validate_safe_abs_path(v, "directory")
 
     @model_validator(mode="after")
     def _one_input(self) -> AnalyzeParams:
@@ -155,6 +424,20 @@ class AnalyzeParams(BaseModel):
             )
         if self.species is not None and (self.samples or self.sample_sheet_id):
             raise ValueError("species only applies to fasta_dir / fastq_dir")
+        if self.taxonomy_validation is True and "taxonomy_validate" in self.skip_steps:
+            raise ValueError(
+                "cannot combine taxonomy_validation=True with skip_steps containing "
+                "'taxonomy_validate'"
+            )
+        if (
+            "qc" in self.skip_steps
+            and self.tool_params is not None
+            and self.tool_params.fastp is not None
+            and bool(self.tool_params.fastp.model_dump(exclude_none=True))
+        ):
+            raise ValueError(
+                "cannot combine skip_steps=['qc'] with tool_params.fastp overrides"
+            )
         return self
 
 
@@ -180,6 +463,13 @@ class ReanalyzeParams(BaseModel):
     @classmethod
     def _samples_ok(cls, v: list[str]) -> list[str]:
         return _check_sample_ids(v)
+
+    @field_validator("base_run_id")
+    @classmethod
+    def _base_run_id_ok(cls, v: str) -> str:
+        if any(ch in v for ch in ("\x00", "\r", "\n")):
+            raise ValueError(f"base_run_id must not contain control characters: {v!r}")
+        return v.strip()
 
     @field_validator("steps")
     @classmethod
@@ -252,13 +542,15 @@ class MineParams(BaseModel):
     # 工作区 repairs/；最终产物仍过 mining 门与人工签字。
     max_repairs: int = Field(default=0, ge=0, le=5)
 
+    @field_validator("max_repairs", mode="before")
+    @classmethod
+    def _no_bool_repairs(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
     @field_validator("input_paths")
     @classmethod
     def _absolute_paths(cls, v: list[str]) -> list[str]:
-        for p in v:
-            if not PurePosixPath(p).is_absolute():
-                raise ValueError(f"input path must be absolute: {p!r}")
-        return v
+        return [_validate_safe_abs_path(p, "input path") for p in v]
 
 
 class WriteParams(BaseModel):
@@ -325,9 +617,9 @@ class ResearchParams(BaseModel):
     @field_validator("data_path", "code_path")
     @classmethod
     def _absolute(cls, v: str) -> str:
-        if v and not PurePosixPath(v).is_absolute():
-            raise ValueError(f"path must be absolute: {v!r}")
-        return v
+        if not v:
+            return v
+        return _validate_safe_abs_path(v, "path")
 
     @model_validator(mode="after")
     def _analysis_requirements(self) -> ResearchParams:
@@ -418,6 +710,31 @@ ENGINE_INJECTED_KEYS = frozenset(
 )
 
 
+def _compact_analyze_dump(validated: BaseModel, data: dict[str, Any]) -> None:
+    if isinstance(validated, AnalyzeParams):
+        if not validated.samples:
+            data.pop("samples", None)
+        if not validated.skip_steps:
+            data.pop("skip_steps", None)
+        if not validated.input_assumptions:
+            data.pop("input_assumptions", None)
+        if not validated.species_db:
+            data.pop("species_db", None)
+        if validated.tool_params is not None:
+            if validated.tool_params.is_empty():
+                data.pop("tool_params", None)
+            elif isinstance(data.get("tool_params"), dict):
+                cleaned_tp = {
+                    k: v for k, v in data["tool_params"].items() if isinstance(v, dict) and v
+                }
+                if cleaned_tp:
+                    data["tool_params"] = cleaned_tp
+                else:
+                    data.pop("tool_params", None)
+    if data.get("resource_profile") == "auto":
+        data.pop("resource_profile", None)
+
+
 def parse_engine_params(task_type: TaskType, raw: dict[str, Any]) -> dict[str, Any]:
     """不可信 dict → 该任务类型的严格模型 → 规范化引擎参数字典。
 
@@ -442,15 +759,12 @@ def parse_engine_params(task_type: TaskType, raw: dict[str, Any]) -> dict[str, A
             msg = f"invalid {task_type.value} params"
         raise ValueError(msg) from exc
     data = validated.model_dump(mode="json", exclude={"task_type"}, exclude_none=True)
-    if isinstance(validated, AnalyzeParams) and not validated.samples:
-        data.pop("samples", None)
-    if data.get("resource_profile") == "auto":
-        data.pop("resource_profile", None)
+    _compact_analyze_dump(validated, data)
     if isinstance(raw.get("owner_user_id"), str) and raw["owner_user_id"].strip():
         data["owner_user_id"] = raw["owner_user_id"].strip()[:64]
     if raw.get("cores") is not None:
         raw_cores = raw["cores"]
-        if isinstance(raw_cores, bool):
+        if isinstance(raw_cores, (bool, float)):
             raise ValueError(f"invalid cores: {raw_cores!r}")
         try:
             cores = int(raw_cores)
@@ -483,8 +797,5 @@ def engine_params(
 ) -> dict[str, Any]:
     """转换为引擎参数字典（去掉判别字段与空值）。"""
     data = task.model_dump(mode="json", exclude={"task_type"}, exclude_none=True)
-    if isinstance(task, AnalyzeParams) and not task.samples:
-        data.pop("samples", None)
-    if data.get("resource_profile") == "auto":
-        data.pop("resource_profile", None)
+    _compact_analyze_dump(task, data)
     return data

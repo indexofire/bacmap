@@ -32,18 +32,37 @@ _HYPOTHETICAL = {
 }
 
 
+_CLEAN_PLACEHOLDERS = frozenset({"-", "none", "nan"})
+
+
 def _count(value: Any) -> int:
     if isinstance(value, dict):
         value = value.get("count", 0)
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
+        return max(0, int(value))
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
 def _clean(value: Any) -> str:
-    text = str(value or "").strip()
-    return "" if text in {"-", "None", "nan"} else text
+    if value is None or isinstance(value, (bool, dict, list)):
+        return ""
+    text = str(value).strip()
+    return "" if text.casefold() in _CLEAN_PLACEHOLDERS else text
+
+
+def _first_clean(*values: Any) -> str:
+    for value in values:
+        cleaned = _clean(value)
+        if cleaned:
+            return cleaned
+    return ""
 
 
 def _split_list(value: Any) -> list[str]:
@@ -73,7 +92,10 @@ def _coding_density_pct(stats: dict[str, Any]) -> float | None:
     value = float(raw)
     if not math.isfinite(value) or value < 0:
         return None
-    return round(value * 100 if value <= 1.0 else value, 2)
+    pct = value * 100 if value <= 1.0 else value
+    if pct > 100.0:
+        return None
+    return round(pct, 2)
 
 
 def _feature_identity(feat: dict[str, Any]) -> float | None:
@@ -133,11 +155,11 @@ def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
     annotated: list[dict[str, Any]] = []
     for feat in cds_features:
         product = _clean(feat.get("product"))
-        gene = _clean(
-            feat.get("gene")
-            or feat.get("locus")
-            or feat.get("locus_tag")
-            or feat.get("id")
+        gene = _first_clean(
+            feat.get("gene"),
+            feat.get("locus"),
+            feat.get("locus_tag"),
+            feat.get("id"),
         )
         hypothetical = (
             product.lower() in _HYPOTHETICAL
@@ -151,7 +173,7 @@ def parse_bakta(data: dict[str, Any]) -> dict[str, Any]:
             "identity": _feature_identity(feat),
             "source": "bakta",
             "type": str(feat.get("type", "cds")).lower(),
-            "locus_tag": _clean(feat.get("locus") or feat.get("locus_tag") or gene),
+            "locus_tag": _first_clean(feat.get("locus"), feat.get("locus_tag"), gene),
             "contig": _clean(feat.get("contig")),
             "start": feat.get("start"),
             "stop": feat.get("stop"),
@@ -194,7 +216,9 @@ def parse_eggnog(text: str) -> list[dict[str, Any]]:
         if not line or line.startswith("##"):
             continue
         if line.startswith("#"):
-            header = [part.lstrip("#").strip() for part in line.split("\t")]
+            candidate = [part.lstrip("#").strip() for part in line.split("\t")]
+            if header is None or (candidate and candidate[0] == "query"):
+                header = candidate
             continue
         if header is None:
             continue

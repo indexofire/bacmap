@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,89 @@ from typing import Literal
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_OUTPUT_LINES = 60
+_MAX_ERROR_RAW_CHARS = 8192
+_TLS_EOF_HINT = "（上游服务器提前断开 TLS 连接，属源站网络/协议波动，可稍后重试）"
+_ERROR_VALUE_MARKERS = ("error", "fail", "exception", "timeout", "missing", "invalid")
+
+_ERROR_CODE_LABELS: dict[str, str] = {
+    "DOWNLOAD_FAILED": "下载失败",
+    "NETWORK_ERROR": "网络异常",
+    "TIMEOUT": "请求超时",
+    "DATADIR_CREATE_FAILED": "目录创建失败",
+    "INVALID_DATABASE": "数据库校验失败",
+    "INDEX_FAILED": "索引构建失败",
+}
+
+
+def _append_tls_hint(text: str) -> str:
+    if "UNEXPECTED_EOF_WHILE_READING" in text and _TLS_EOF_HINT not in text:
+        return f"{text}{_TLS_EOF_HINT}"
+    return text
+
+
+def _extract_trailing_json(lines: list[str]) -> str:
+    """若末尾多行输出构成完整 JSON 对象（如 gside -f json 缩进输出），还原该对象文本。"""
+    if not lines:
+        return ""
+    last = lines[-1].strip()
+    if last.startswith("{") and last.endswith("}"):
+        return last
+    if not last.endswith("}"):
+        return ""
+    for start in range(len(lines) - 1, -1, -1):
+        if not lines[start].lstrip().startswith("{"):
+            continue
+        candidate = "\n".join(lines[start:]).strip()
+        if len(candidate) > _MAX_ERROR_RAW_CHARS:
+            return ""
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return candidate
+    return ""
+
+
+def humanize_job_message(raw: str) -> str:
+    """将工具输出的 JSON 错误（如 gspec.error/1、gside -f json）转为可读摘要；非 JSON 原样返回。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            code = str(payload.get("code") or "").strip()
+            raw_msg = payload.get("message") or payload.get("error")
+            if isinstance(raw_msg, dict):
+                code = code or str(raw_msg.get("code") or "").strip()
+                msg = str(
+                    raw_msg.get("message") or raw_msg.get("error") or ""
+                ).strip()
+            else:
+                msg = str(raw_msg or "").strip()
+            if msg:
+                prefix = _ERROR_CODE_LABELS.get(code, code)
+                out = f"{prefix}：{msg}" if prefix else msg
+                return _append_tls_hint(out)
+            entries = [
+                (str(k).strip(), str(v).strip())
+                for k, v in payload.items()
+                if isinstance(v, str) and str(v).strip()
+            ]
+            if entries:
+                failed = [
+                    (k, v)
+                    for k, v in entries
+                    if any(marker in v.lower() for marker in _ERROR_VALUE_MARKERS)
+                ]
+                chosen = failed or entries
+                summary = "; ".join(f"{k}: {v}" for k, v in chosen)
+                return _append_tls_hint(summary)
+    return _append_tls_hint(text)
 
 
 def _now() -> str:
@@ -97,6 +181,26 @@ class DatabaseInstallService:
             job = self._jobs.get(key)
             return job.as_dict() if job is not None else None
 
+    def dismiss_failed(
+        self, name: str | None = None, tool: ToolName | None = None
+    ) -> int:
+        """清除已失败的后台安装/更新提示记录（绝不影响排队/运行中任务）。"""
+        removed = 0
+        with self._lock:
+            keys_to_drop: list[str] = []
+            for key, job in self._jobs.items():
+                if job.state != "failed":
+                    continue
+                if tool is not None and job.tool != tool:
+                    continue
+                if name is not None and job.name != name:
+                    continue
+                keys_to_drop.append(key)
+            for key in keys_to_drop:
+                self._jobs.pop(key, None)
+                removed += 1
+        return removed
+
     @staticmethod
     def _key(name: str, tool: ToolName) -> str:
         return name if tool == "gspec" else f"{tool}:{name}"
@@ -142,6 +246,7 @@ class DatabaseInstallService:
 
     def _stream_output(self, job: InstallJob, proc: subprocess.Popen[str]) -> str:
         last_message = ""
+        raw_tail: list[str] = []
         if proc.stdout is None:
             return last_message
         for line in proc.stdout:
@@ -150,12 +255,20 @@ class DatabaseInstallService:
                 continue
             clipped = text[-1000:]
             last_message = clipped[-500:]
+            raw_line = (
+                text[:_MAX_ERROR_RAW_CHARS]
+                if text.lstrip().startswith("{") or len(text) <= _MAX_ERROR_RAW_CHARS
+                else text[-_MAX_ERROR_RAW_CHARS:]
+            )
+            raw_tail.append(raw_line)
+            if len(raw_tail) > _MAX_OUTPUT_LINES:
+                del raw_tail[:-_MAX_OUTPUT_LINES]
             with self._lock:
                 job.output.append(clipped)
                 if len(job.output) > _MAX_OUTPUT_LINES * 3:
                     del job.output[:-_MAX_OUTPUT_LINES * 2]
                 job.message = last_message
-        return last_message
+        return _extract_trailing_json(raw_tail) or last_message
 
     @staticmethod
     def _cleanup_proc(proc: subprocess.Popen[str]) -> None:
@@ -241,7 +354,8 @@ class DatabaseInstallService:
                 self._finish(
                     job,
                     "failed",
-                    last_message or f"{job.tool} {job.action} exited with {code}",
+                    humanize_job_message(last_message)
+                    or f"{job.tool} {job.action} exited with {code}",
                     code,
                 )
         except Exception as exc:  # 安装线程异常必须落盘到 job，不能静默

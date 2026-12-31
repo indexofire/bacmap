@@ -16,7 +16,7 @@ from typing import Any
 from bacmap.application.errors import ApplicationError
 from bacmap.application.plans import PlanRecord, PlanService
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -80,7 +80,7 @@ def _print(rec: PlanRecord) -> None:
 def run_ls(args: argparse.Namespace) -> None:
     plans = _run(lambda: _service(args).list_plans(args.limit))
     if args.json:
-        safe_print(json.dumps([_as_json(p) for p in plans], ensure_ascii=False, indent=2))
+        safe_print_json([_as_json(p) for p in plans], indent=2)
         return
     for p in plans:
         kinds = ",".join(t.task_type for t in p.tasks)
@@ -111,7 +111,7 @@ def run_show(args: argparse.Namespace) -> None:
         payload = _as_json(rec)
         if diagram_path:
             payload["diagram"] = diagram_path
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     _print(rec)
     if rec.state.value == "awaiting_confirmation":
@@ -142,19 +142,28 @@ def run_confirm(args: argparse.Namespace) -> None:
         from rich.prompt import Confirm
 
         _print(rec)
-        if not Confirm.ask(
-            T(
-                f"Confirm and submit plan {rec.plan_id} v{rec.version}?",
-                f"确认并提交 plan {rec.plan_id} v{rec.version}？",
-            ),
-            default=False,
-        ):
+        try:
+            confirmed = Confirm.ask(
+                T(
+                    f"Confirm and submit plan {rec.plan_id} v{rec.version}?",
+                    f"确认并提交 plan {rec.plan_id} v{rec.version}？",
+                ),
+                default=False,
+            )
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise SystemExit(
+                T(
+                    "non-interactive confirmation requires --hash",
+                    "非交互确认必须提供 --hash",
+                )
+            ) from exc
+        if not confirmed:
             raise SystemExit(T("Cancelled", "已取消"))
         expected = rec.plan_hash
     out = _run(lambda: service.confirm(plan_id, rec.version, expected, _actor()))
     failed = out.state.value == "failed"
     if args.json:
-        safe_print(json.dumps(_as_json(out), ensure_ascii=False, indent=2))
+        safe_print_json(_as_json(out), indent=2)
     else:
         _print(out)
     if failed:

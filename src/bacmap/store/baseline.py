@@ -124,9 +124,15 @@ _ALLOWED_FEATURE_KEYS = frozenset(
 )
 
 
+def _non_empty_meta_field(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    return bool(str(value).strip())
+
+
 def _find_nested_d4_keys(obj: Any, *, depth: int = 0) -> set[str]:
     found: set[str] = set()
-    if depth > 6:
+    if depth > 16:
         return found
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -134,7 +140,7 @@ def _find_nested_d4_keys(obj: Any, *, depth: int = 0) -> set[str]:
             if key_s.lower() in _D4_KEYS_FOLD:
                 found.add(key_s)
             found.update(_find_nested_d4_keys(v, depth=depth + 1))
-    elif isinstance(obj, list):
+    elif isinstance(obj, (list, tuple)):
         for item in obj:
             found.update(_find_nested_d4_keys(item, depth=depth + 1))
     return found
@@ -188,6 +194,10 @@ def _qc_ok(  # noqa: C901
     甚至两者皆空，因此不能以 ``bool(qc)`` 为真判定通过。
     """
     if not isinstance(summary, dict):
+        return False
+    from bacmap.core.analysis.genome_qc import is_red_genome_summary
+
+    if is_red_genome_summary(summary):
         return False
     explicit_assembly = assembly_only or _summary_assembly_only(summary)
     qc = _summary_steps(summary).get("qc")
@@ -285,19 +295,32 @@ def strain_checks(
     meta: dict[str, Any],
     *,
     assembly_only: bool | None = None,
+    species_name: str | None = None,
 ) -> dict[str, bool]:
     """纳入条件逐项检查（发布门消费同一结果，保证一致）。"""
-    species = _summary_species(summary)
-    dec = (_summary_steps(summary).get("dec", {})) or {}
+    from bacmap.core.analysis.species_modes import is_species_hard_conflict
+
+    species = _summary_species(summary) if species_name is None else species_name
+    steps = _summary_steps(summary)
+    dec = (steps.get("dec", {})) or {}
     ipah = str(dec.get("ipaH", "")) if isinstance(dec, dict) else ""
+    sp_step = steps.get("species")
+    hard_conflict = is_species_hard_conflict(sp_step if isinstance(sp_step, dict) else None)
     effective_assembly = _summary_assembly_only(summary) if assembly_only is None else assembly_only
     return {
-        "analysis_ok": bool(species) and canonical_from_verdict(species, ipah) != SPECIES_UNKNOWN,
+        "analysis_ok": (
+            bool(species)
+            and canonical_from_verdict(species, ipah) != SPECIES_UNKNOWN
+            and not hard_conflict
+        ),
         "qc_ok": _qc_ok(summary, assembly_only=effective_assembly),
         "metadata_ok": bool(
-            meta.get("isolation_date")
-            and (meta.get("province") or meta.get("city"))
-            and meta.get("sample_source")
+            _non_empty_meta_field(meta.get("isolation_date"))
+            and (
+                _non_empty_meta_field(meta.get("province"))
+                or _non_empty_meta_field(meta.get("city"))
+            )
+            and _non_empty_meta_field(meta.get("sample_source"))
         ),
     }
 
@@ -451,15 +474,31 @@ def _bind_result(  # noqa: C901
     run_records: dict[str, dict[str, Any]],
     gom_objects: list[dict[str, Any]],
     tracked: bool,
+    gom_by_strain: dict[str, list[dict[str, Any]]] | None = None,
+    runs_by_task: dict[str, list[dict[str, Any]]] | None = None,
+    summary_sha256: str | None = None,
+    summary_mtime: float | None = None,
+    resolved_summary: Path | None = None,
+    home_resolved: Path | None = None,
+    runs_root_resolved: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """把结果 summary 绑定到不可变运行/GOM 对象；无受管记录时明确标 legacy。"""
-    resolved_summary = sdir.resolve()
-    summary_sha = _result_summary_sha256(resolved_summary)
+    resolved_path = resolved_summary if resolved_summary is not None else sdir.resolve()
+    base_home = home_resolved if home_resolved is not None else home.resolve()
+    summary_sha = (
+        summary_sha256
+        if summary_sha256 is not None
+        else _result_summary_sha256(resolved_path)
+    )
     try:
-        summary_rel = str(resolved_summary.relative_to(home.resolve()))
+        summary_rel = str(resolved_path.relative_to(base_home))
     except (OSError, ValueError):
-        summary_rel = str(resolved_summary)
-    mtime = resolved_summary.stat().st_mtime
+        summary_rel = str(resolved_path)
+    mtime = (
+        summary_mtime
+        if summary_mtime is not None
+        else resolved_path.stat().st_mtime
+    )
 
     def legacy() -> dict[str, Any]:
         return {
@@ -482,13 +521,16 @@ def _bind_result(  # noqa: C901
     if not tracked:
         return legacy(), None
 
-    candidates = [
-        obj
-        for obj in gom_objects
-        if obj.get("strain_id") == strain_id
-        and isinstance(obj.get("payload"), dict)
-        and obj["payload"].get("analysis_type") in (None, "sample_analysis")
-    ]
+    if gom_by_strain is not None:
+        candidates = gom_by_strain.get(strain_id, [])
+    else:
+        candidates = [
+            obj
+            for obj in gom_objects
+            if obj.get("strain_id") == strain_id
+            and isinstance(obj.get("payload"), dict)
+            and obj["payload"].get("analysis_type") in (None, "sample_analysis")
+        ]
 
     def _object_run_id(obj: dict[str, Any]) -> str:
         raw_payload = obj.get("payload")
@@ -511,10 +553,14 @@ def _bind_result(  # noqa: C901
             int(obj.get("version") or 0),
         )
 
-    runs_root = (home / "results" / "runs").resolve()
+    runs_root = (
+        runs_root_resolved
+        if runs_root_resolved is not None
+        else (home / "results" / "runs").resolve()
+    )
     task_id = ""
     try:
-        rel = resolved_summary.relative_to(runs_root)
+        rel = resolved_path.relative_to(runs_root)
         if rel.parts:
             task_id = rel.parts[0]
     except (OSError, ValueError):
@@ -523,7 +569,12 @@ def _bind_result(  # noqa: C901
     run_rec: dict[str, Any] | None = None
     obj: dict[str, Any] | None = None
     if task_id:
-        matching_runs = [rec for rec in run_records.values() if rec.get("task_id") == task_id]
+        if runs_by_task is not None:
+            matching_runs = runs_by_task.get(task_id, [])
+        else:
+            matching_runs = [
+                rec for rec in run_records.values() if rec.get("task_id") == task_id
+            ]
         if matching_runs:
             preferred = [
                 rec
@@ -652,14 +703,53 @@ def metadata_db_path(home: Path) -> Path:
     return preferred if preferred.is_file() else data_dir / "metadata.sqlite"
 
 
+def _load_feature_metadata(meta_path: Path) -> dict[str, dict[str, Any]]:
+    """只读批量加载白名单流行病学特征字段（不建库、不读 D4 列、消除 N+1）。"""
+    path = Path(meta_path)
+    if not path.is_file():
+        return {}
+    try:
+        with _ro_conn(path) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'strain_metadata'"
+            ).fetchone()
+            if has_table is None:
+                return {}
+            table_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(strain_metadata)").fetchall()
+            }
+            if "strain_id" not in table_cols:
+                return {}
+            selected = [col for col in FEATURE_METADATA_FIELDS if col in table_cols]
+            if not selected:
+                return {}
+            cols_sql = ", ".join(selected)
+            rows = conn.execute(
+                f"SELECT strain_id, {cols_sql} FROM strain_metadata"  # noqa: S608 — 列名全部来自模块常量白名单 FEATURE_METADATA_FIELDS
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        sid = str(row["strain_id"] or "")
+        if not sid:
+            continue
+        rec: dict[str, Any] = {}
+        for col in selected:
+            val = row[col]
+            if val is not None and val != "":
+                rec[col] = val
+        out[sid] = rec
+    return out
+
+
 def build_candidate(  # noqa: C901
     home: Path,
     scope: dict[str, Any] | None = None,
     metadata_db: Path | None = None,
 ) -> dict[str, Any]:
     """从 results/ + strain_metadata 构建候选清单（含逐株纳入检查与排除记录）。"""
-    from bacmap.store.strain_metadata import StrainMetadataService
-
     home = Path(home)
     scope = scope or {}
     meta_path = metadata_db or metadata_db_path(home)
@@ -668,103 +758,136 @@ def build_candidate(  # noqa: C901
     tracked = (home / "gom.sqlite").is_file() or (home / "runs.sqlite").is_file()
     run_records = _load_run_records(home) if tracked else {}
     gom_objects = _load_analysis_objects(home) if tracked else []
+    gom_by_strain: dict[str, list[dict[str, Any]]] = {}
+    for obj in gom_objects:
+        payload = obj.get("payload")
+        if isinstance(payload, dict) and payload.get("analysis_type") in (
+            None,
+            "sample_analysis",
+        ):
+            sid_key = str(obj.get("strain_id") or "")
+            if sid_key:
+                gom_by_strain.setdefault(sid_key, []).append(obj)
+    runs_by_task: dict[str, list[dict[str, Any]]] = {}
+    for rec in run_records.values():
+        tid = str(rec.get("task_id") or "")
+        if tid:
+            runs_by_task.setdefault(tid, []).append(rec)
+    feature_meta = _load_feature_metadata(meta_path)
 
     groups: dict[str, list[dict[str, Any]]] = {}
     excluded: list[dict[str, str]] = []
     # 样本 ID 任意（samples.tsv 与 MCP 白名单 [A-Za-z0-9._-]+ 均不限于 SAM-*）；
     # 与 bio_list_samples / Web 的 results 扫描口径一致（*/report/*_summary.json）。
+    home_resolved = home.resolve()
     results_root = (home / "results").resolve()
-    with StrainMetadataService(meta_path) as meta_svc:
-        for sdir in sorted((home / "results").glob("*/report/*_summary.json")):
-            strain_id = sdir.parent.parent.name
-            if sdir.name != f"{strain_id}_summary.json":
-                continue  # 报告目录里遗留的旧名 summary 不得被当成另一份数据集
-            isolate = isolate_of.get(strain_id, strain_id)
-            if scope.get("strains") and not (
-                strain_id in scope["strains"] or isolate in scope["strains"]
-            ):
-                continue
-            try:
-                resolved_summary = sdir.resolve()
-                in_results = resolved_summary.is_relative_to(results_root)
-            except OSError:
-                in_results = False
-            if sdir.is_symlink() or not in_results:
-                excluded.append({"strain_id": strain_id, "reason": "unsafe_summary_path"})
-                continue
-            try:
-                summary = json.loads(sdir.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                excluded.append({"strain_id": strain_id, "reason": "malformed_summary"})
-                continue
-            if not isinstance(summary, dict):
-                excluded.append({"strain_id": strain_id, "reason": "malformed_summary"})
-                continue
-            meta_obj = meta_svc.get(isolate) or meta_svc.get(strain_id)
-            meta = meta_obj.to_dict() if meta_obj else {}
+    runs_root_resolved = (home / "results" / "runs").resolve()
+    for sdir in sorted((home / "results").glob("*/report/*_summary.json")):
+        strain_id = sdir.parent.parent.name
+        if sdir.name != f"{strain_id}_summary.json":
+            continue  # 报告目录里遗留的旧名 summary 不得被当成另一份数据集
+        isolate = isolate_of.get(strain_id, strain_id)
+        if scope.get("strains") and not (
+            strain_id in scope["strains"] or isolate in scope["strains"]
+        ):
+            continue
+        try:
+            resolved_summary = sdir.resolve()
+            in_results = resolved_summary.is_relative_to(results_root)
+        except OSError:
+            in_results = False
+        if sdir.is_symlink() or sdir.parent.is_symlink() or not in_results:
+            excluded.append({"strain_id": strain_id, "reason": "unsafe_summary_path"})
+            continue
+        try:
+            raw_bytes = resolved_summary.read_bytes()
+            summary_mtime = resolved_summary.stat().st_mtime
+            summary = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            excluded.append({"strain_id": strain_id, "reason": "malformed_summary"})
+            continue
+        if not isinstance(summary, dict):
+            excluded.append({"strain_id": strain_id, "reason": "malformed_summary"})
+            continue
+        summary_sha = hashlib.sha256(raw_bytes).hexdigest()
+        meta = feature_meta.get(isolate) or feature_meta.get(strain_id) or {}
 
-            species = _summary_species(summary)
-            raw_dec = _summary_steps(summary).get("dec")
-            ipah = str(raw_dec.get("ipaH", "")) if isinstance(raw_dec, dict) else ""
-            if (
-                scope.get("pathogen")
-                and species
-                and not pathogen_matches(str(scope["pathogen"]), species, ipah=ipah)
-            ):
-                continue
+        view = SummaryView.from_payload(summary)
+        species = view.species_name
+        raw_dec = _summary_steps(summary).get("dec")
+        ipah = str(raw_dec.get("ipaH", "")) if isinstance(raw_dec, dict) else ""
+        if (
+            scope.get("pathogen")
+            and species
+            and not pathogen_matches(str(scope["pathogen"]), species, ipah=ipah)
+        ):
+            continue
 
-            assembly_only = input_modes.get(strain_id) == "assembly_only"
-            checks = strain_checks(summary, meta, assembly_only=assembly_only)
-            if not all(checks.values()):
-                failed = [k for k, v in checks.items() if not v]
-                excl: dict[str, str] = {"strain_id": strain_id, "reason": ",".join(failed)}
-                if isolate != strain_id:
-                    excl["isolate_id"] = isolate
-                excluded.append(excl)
-                continue
+        assembly_only = input_modes.get(strain_id) == "assembly_only"
+        checks = strain_checks(
+            summary, meta, assembly_only=assembly_only, species_name=species
+        )
+        if not all(checks.values()):
+            from bacmap.core.analysis.species_modes import is_species_hard_conflict
 
-            binding, binding_reason = _bind_result(
-                home,
-                strain_id,
-                sdir,
-                run_records=run_records,
-                gom_objects=gom_objects if isinstance(gom_objects, list) else [],
-                tracked=tracked,
+            failed = [k for k, v in checks.items() if not v]
+            sp_step = _summary_steps(summary).get("species")
+            if is_species_hard_conflict(sp_step if isinstance(sp_step, dict) else None):
+                failed.append("species_hard_conflict")
+            excl: dict[str, str] = {"strain_id": strain_id, "reason": ",".join(failed)}
+            if isolate != strain_id:
+                excl["isolate_id"] = isolate
+            excluded.append(excl)
+            continue
+
+        binding, binding_reason = _bind_result(
+            home,
+            strain_id,
+            sdir,
+            run_records=run_records,
+            gom_objects=gom_objects,
+            tracked=tracked,
+            gom_by_strain=gom_by_strain,
+            runs_by_task=runs_by_task,
+            summary_sha256=summary_sha,
+            summary_mtime=summary_mtime,
+            resolved_summary=resolved_summary,
+            home_resolved=home_resolved,
+            runs_root_resolved=runs_root_resolved,
+        )
+        if binding is None:
+            excluded.append(
+                {
+                    "strain_id": strain_id,
+                    "isolate_id": isolate,
+                    "reason": binding_reason or "result_binding_missing",
+                }
             )
-            if binding is None:
-                excluded.append(
-                    {
-                        "strain_id": strain_id,
-                        "isolate_id": isolate,
-                        "reason": binding_reason or "result_binding_missing",
-                    }
-                )
-                continue
+            continue
 
-            view = SummaryView.from_payload(summary)
-            amr_genes, virulence_genes = _summary_gene_features(summary)
-            features: dict[str, Any] = {
-                "species": canonical_from_verdict(species, ipah),
-                "species_raw": species,
-                "serotype": view.serotype,
-                "mlst_st": view.mlst_st,
-                "amr_genes": amr_genes,
-                "virulence_genes": virulence_genes,
-                "plasmids": view.plasmid_types,
-            }
-            for f in FEATURE_METADATA_FIELDS:
-                if meta.get(f):
-                    features[f] = meta[f]
+        amr_genes, virulence_genes = _summary_gene_features(summary)
+        features: dict[str, Any] = {
+            "species": canonical_from_verdict(species, ipah),
+            "species_raw": species,
+            "serotype": view.serotype,
+            "mlst_st": view.mlst_st,
+            "amr_genes": amr_genes,
+            "virulence_genes": virulence_genes,
+            "plasmids": view.plasmid_types,
+        }
+        for f in FEATURE_METADATA_FIELDS:
+            if meta.get(f):
+                features[f] = meta[f]
 
-            entry: dict[str, Any] = {
-                "strain_id": strain_id,
-                "isolate_id": isolate,
-                "features": features,
-                "checks": checks,
-                "qc": _qc_evidence(summary, assembly_only=assembly_only),
-            }
-            entry.update(binding)
-            groups.setdefault(isolate, []).append(entry)
+        entry: dict[str, Any] = {
+            "strain_id": strain_id,
+            "isolate_id": isolate,
+            "features": features,
+            "checks": checks,
+            "qc": _qc_evidence(summary, assembly_only=assembly_only),
+        }
+        entry.update(binding)
+        groups.setdefault(isolate, []).append(entry)
 
     explicit = scope.get("representative_dataset") or {}
     strains: list[dict[str, Any]] = []
@@ -848,6 +971,11 @@ def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
     )
     if not strains:
         problems.append("empty_candidate")
+    top_leaked = sorted(
+        _find_nested_d4_keys({k: v for k, v in manifest.items() if k != "strains"})
+    )
+    if top_leaked:
+        problems.append(f"d4_leak:manifest:{top_leaked}")
     v2 = manifest.get("schema") == _CANDIDATE_SCHEMA
     seen: set[str] = set()
     for rec in strains:
@@ -870,18 +998,16 @@ def recheck_candidate(manifest: dict[str, Any]) -> list[str]:  # noqa: C901
             or canonical_from_verdict(species) == SPECIES_UNKNOWN
         ):
             problems.append(f"species:{sid}")
-        if not features.get("isolation_date"):
+        if not _non_empty_meta_field(features.get("isolation_date")):
             problems.append(f"isolation_date:{sid}")
-        if not features.get("sample_source"):
+        if not _non_empty_meta_field(features.get("sample_source")):
             problems.append(f"sample_source:{sid}")
-        if not (features.get("province") or features.get("city")):
+        if not (
+            _non_empty_meta_field(features.get("province"))
+            or _non_empty_meta_field(features.get("city"))
+        ):
             problems.append(f"region:{sid}")
-        leaked = sorted(
-            {
-                *(str(key) for key in features if str(key).strip().lower() in _D4_KEYS_FOLD),
-                *_find_nested_d4_keys(features),
-            }
-        )
+        leaked = sorted(_find_nested_d4_keys(rec))
         if leaked:
             problems.append(f"d4_leak:{sid}:{leaked}")
         unexpected = sorted(

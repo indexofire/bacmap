@@ -1,5 +1,7 @@
 import type { SortOrder } from '../composables/useTableSort'
 
+const ZH_NUMERIC_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true })
+
 /**
  * 内存排序（全量加载的列表用）：与服务端 `order_clause` /
  * `sort_dicts` 语义一致——数字按数值、文本按本地化比较，
@@ -26,14 +28,12 @@ export function sortRows<T extends object>(
   const compareValue = (left: unknown, right: unknown): number =>
     typeof left === 'number' && typeof right === 'number'
       ? left - right
-      : String(left).localeCompare(String(right), 'zh-Hans-CN', { numeric: true })
+      : ZH_NUMERIC_COLLATOR.compare(String(left), String(right))
 
   const direction = order === 'desc' ? -1 : 1
   const compareTiebreak = (a: T, b: T): number => {
     if (!tiebreak) return 0
-    return String(a[tiebreak] ?? '').localeCompare(String(b[tiebreak] ?? ''), 'zh-Hans-CN', {
-      numeric: true,
-    })
+    return ZH_NUMERIC_COLLATOR.compare(String(a[tiebreak] ?? ''), String(b[tiebreak] ?? ''))
   }
   // 与服务端 order_clause/sort_dicts 一致：同值按主键升序，缺失键行同样稳定排序。
   present.sort(

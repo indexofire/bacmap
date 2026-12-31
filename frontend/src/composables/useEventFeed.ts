@@ -58,6 +58,12 @@ export function useEventFeed(options: EventFeedOptions) {
     displayLimit.value += pageLimit
   }
 
+  function safeSeq(value: unknown, fallback = 0): number {
+    if (value === null || value === undefined || value === '') return fallback
+    const n = Number(value)
+    return Number.isFinite(n) && n >= 0 ? n : fallback
+  }
+
   /**
    * Fetch all missing events from the current cursor. Returns newly fetched
    * events (useful for feeding the shared step store) or `[]` when a newer
@@ -65,7 +71,8 @@ export function useEventFeed(options: EventFeedOptions) {
    */
   async function refresh(): Promise<TaskEvent[]> {
     const token = requestGuard.next()
-    let after = initialized.value ? cursor.value : 0
+    const wasInitialized = initialized.value
+    let after = wasInitialized ? safeSeq(cursor.value, 0) : 0
     let lastCursor = after
     const fetched: TaskEvent[] = []
     for (let page = 0; page < maxPages; page += 1) {
@@ -75,32 +82,40 @@ export function useEventFeed(options: EventFeedOptions) {
         limit: pageLimit,
       })
       if (!requestGuard.isCurrent(token)) return []
-      for (const event of body.events) {
-        bySeq.set(event.seq, event)
-        fetched.push(event)
+      const pageEvents = Array.isArray(body?.events) ? body.events : []
+      for (const event of pageEvents) {
+        if (event && typeof event === 'object') {
+          fetched.push(event)
+        }
       }
-      if (body.events.length) {
-        const lastSeq = Number(body.events[body.events.length - 1]?.seq ?? after)
-        lastCursor = Math.max(
-          lastCursor,
-          Number(body.last_seq ?? 0),
-          Number.isFinite(lastSeq) ? lastSeq : 0,
-        )
-        after = lastCursor
-        if (body.events.length < pageLimit) break
+      if (pageEvents.length) {
+        const lastSeq = safeSeq(pageEvents[pageEvents.length - 1]?.seq, 0)
+        const bodyLast = safeSeq(body?.last_seq, 0)
+        const nextCursor = Math.max(lastCursor, bodyLast, lastSeq)
+        const advanced = nextCursor > after
+        lastCursor = nextCursor
+        after = nextCursor
+        if (pageEvents.length < pageLimit || !advanced) break
       } else {
-        if (Number(body.last_seq ?? 0) > lastCursor) {
-          lastCursor = Number(body.last_seq)
+        const bodyLast = safeSeq(body?.last_seq, 0)
+        if (bodyLast > lastCursor) {
+          lastCursor = bodyLast
         }
         break
       }
     }
     if (!requestGuard.isCurrent(token)) return []
+    for (const event of fetched) {
+      const seq = safeSeq(event.seq, -1)
+      if (seq >= 0) bySeq.set(seq, event)
+    }
     cursor.value = lastCursor
     initialized.value = true
-    const sorted = Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq)
-    events.value = sorted
-    total.value = sorted.length
+    if (!wasInitialized || fetched.length > 0) {
+      const sorted = Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq)
+      events.value = sorted
+      total.value = sorted.length
+    }
     return fetched
   }
 

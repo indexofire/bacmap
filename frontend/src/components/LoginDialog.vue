@@ -113,9 +113,9 @@ async function submit() {
                 required
               />
             </div>
-            <p v-if="auth?.accounts_ready === false" class="settings-note">
+            <p v-if="auth?.accounts_ready === false" class="settings-note login-dialog__note">
               <Icon name="alert-circle" :size="14" />
-              尚未创建账号：先在本机执行 <code>bacmap user create --role admin</code>。
+              <span>尚未创建账号：先在本机执行 <code>bacmap user create --role admin</code>。</span>
             </p>
           </template>
 
@@ -136,16 +136,17 @@ async function submit() {
                 required
               />
             </div>
-            <p v-if="isPersonal && auth?.personal_ready === false" class="settings-note">
+            <p v-if="isPersonal && auth?.personal_ready === false" class="settings-note login-dialog__note">
               <Icon name="alert-circle" :size="14" />
-              尚未初始化个人模式：执行 <code>bacmap personal init</code> 生成密钥。
+              <span>尚未初始化个人模式：执行 <code>bacmap personal init</code> 生成密钥。</span>
             </p>
           </template>
 
           <div v-if="error" class="form-error" role="alert">{{ error }}</div>
 
-          <div class="form__actions">
-            <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')"><Icon name="x" :size="14" />
+          <div class="form__actions login-dialog__foot">
+            <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('close')">
+              <Icon name="x" :size="14" />
               取消
             </button>
             <button class="btn btn--primary" type="submit" :disabled="!canSubmit">
@@ -159,3 +160,24 @@ async function submit() {
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.login-dialog__note {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
+}
+
+.login-dialog__note .icon {
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.login-dialog__foot {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+</style>

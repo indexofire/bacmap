@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import json
 import sys
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store.users import Role, UserService
 
@@ -55,7 +54,7 @@ def run_list(args: argparse.Namespace) -> None:
     with _service(args.home) as users:
         items = [_payload(u) for u in users.list_users()]
     if args.json:
-        safe_print(json.dumps(items, ensure_ascii=False, indent=2))
+        safe_print_json(items, indent=2)
         return
     if not items:
         safe_print(T("no users; create one with: bacmap user create --role admin",
@@ -78,7 +77,7 @@ def run_create(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(json.dumps(_payload(user), ensure_ascii=False, indent=2))
+        safe_print_json(_payload(user), indent=2)
         return
     safe_print(T(f"created {user.username} ({user.role.value})",
             f"已创建 {user.username}（{user.role.value}）"))
@@ -141,8 +140,9 @@ def run_token(args: argparse.Namespace) -> None:
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
             if args.json:
-                safe_print(json.dumps({"username": target.username, "token": token},
-                                 ensure_ascii=False, indent=2))
+                safe_print_json(
+                    {"username": target.username, "token": token}, indent=2
+                )
             else:
                 safe_print(token)
                 safe_print(T("store it now; it is not shown again",
@@ -150,7 +150,7 @@ def run_token(args: argparse.Namespace) -> None:
         elif args.token_command == "list":  # noqa: S105
             items = users.list_api_tokens(target.user_id)
             if args.json:
-                safe_print(json.dumps(items, ensure_ascii=False, indent=2))
+                safe_print_json(items, indent=2)
             else:
                 for item in items:
                     state = "revoked" if item["revoked"] else "active"

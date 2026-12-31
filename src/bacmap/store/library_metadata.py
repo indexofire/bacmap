@@ -19,7 +19,7 @@ from typing import Any
 from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.schema import ensure_data_schema
 
-_LIBRARY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_LIBRARY_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 
 
 def validate_library_id(library_id: str) -> bool:
@@ -237,33 +237,43 @@ class LibraryMetadataService:
 
     def sync_links(self, library_id: str | None = None) -> int:
         """把已有元数据行的冗余链接刷新为当前 samples.tsv 身份（供关联/回填后修复）。"""
-        from bacmap.store.catalog import library_exists, library_links
+        from bacmap.store.catalog import identity_index
 
         home = self._home()
-        if library_id is None:
-            rows = self._conn.execute(
-                "SELECT library_id FROM library_metadata ORDER BY library_id"
-            ).fetchall()
-            ids = [str(row["library_id"]) for row in rows]
-        else:
-            ids = [library_id]
-        updated = 0
-        for item in ids:
-            if library_exists(home, item):
-                links = library_links(home, item)
-                new_specimen = links["specimen_id"] or None
-                new_isolate = links["isolate_id"] or None
+        index = identity_index(home)
+        now = datetime.now(UTC).isoformat()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if library_id is None:
+                rows = self._conn.execute(
+                    "SELECT library_id FROM library_metadata ORDER BY library_id"
+                ).fetchall()
+                ids = [str(row["library_id"]) for row in rows]
             else:
-                new_specimen = None
-                new_isolate = None
-            cur = self._conn.execute(
-                "UPDATE library_metadata SET specimen_id = ?, isolate_id = ?"
-                " WHERE library_id = ?"
-                " AND (specimen_id IS NOT ? OR isolate_id IS NOT ?)",
-                (new_specimen, new_isolate, item, new_specimen, new_isolate),
-            )
-            updated += int(cur.rowcount)
-        return updated
+                ids = [library_id]
+            updated = 0
+            for item in ids:
+                entry = index.get(item)
+                if entry is not None:
+                    new_specimen = entry["specimen_id"] or None
+                    new_isolate = entry["isolate_id"] or None
+                else:
+                    new_specimen = None
+                    new_isolate = None
+                cur = self._conn.execute(
+                    "UPDATE library_metadata"
+                    " SET specimen_id = ?, isolate_id = ?, updated_at = ?"
+                    " WHERE library_id = ?"
+                    " AND (specimen_id IS NOT ? OR isolate_id IS NOT ?)",
+                    (new_specimen, new_isolate, now, item, new_specimen, new_isolate),
+                )
+                updated += int(cur.rowcount)
+            self._conn.execute("COMMIT")
+            return updated
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def delete(self, library_id: str) -> bool:
         cur = self._conn.execute(

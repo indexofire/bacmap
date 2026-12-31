@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -184,8 +187,44 @@ def run_export(args: argparse.Namespace) -> None:
     text = pipeline_to_yaml(defn)
     if args.output:
         out = Path(args.output).expanduser()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8")
+        if out.is_symlink():
+            raise SystemExit(
+                T(
+                    f"refusing to write pipeline through a symlink: {out}",
+                    f"拒绝经符号链接导出流程：{out}",
+                )
+            )
+        if out.exists() and out.is_dir():
+            raise SystemExit(
+                T(
+                    f"export output is a directory: {out}",
+                    f"导出目标路径是目录：{out}",
+                )
+            )
+        tmp_path: Path | None = None
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent)
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, out)
+            tmp_path = None
+        except OSError as exc:
+            raise SystemExit(
+                T(
+                    f"cannot export pipeline to {out}: {exc}",
+                    f"无法导出流程至 {out}：{exc}",
+                )
+            ) from exc
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
         safe_print(
             T(
                 f"exported pipeline {defn.name!r} to {out}",

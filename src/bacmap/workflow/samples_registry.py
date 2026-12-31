@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -44,6 +45,10 @@ _logger = logging.getLogger(__name__)
 
 _READ_STEMS = (".fastq.gz", ".fq.gz", ".fastq.bz2", ".fq.bz2", ".fastq", ".fq")
 _MATE_PAT = re.compile(r"^(?P<prefix>.+?)[_.]?(?P<mate>R?[12])(_001)?$", re.IGNORECASE)
+_LONGREAD_SUFFIX_PAT = re.compile(
+    r"^(?P<base>.+?)(?:__|_|-)(?:ont|nanopore|long|longread|lr|hifi|pacbio|pb)$",
+    re.IGNORECASE,
+)
 
 
 def parse_dataset_name(stem: str) -> tuple[str, str, str]:
@@ -275,7 +280,7 @@ def _load_table(home: Path) -> tuple[Path, list[str], list[list[str]]]:
     v2（5 列）自动升级为 v3（8 列）：isolate 取原 sample、platform=unknown、checksum 空。
     """
     tsv = home / "workflows" / "bacmap" / "config" / "samples.tsv"
-    raw = tsv.read_text(encoding="utf-8").splitlines() if tsv.is_file() else []
+    raw = tsv.read_text(encoding="utf-8-sig").splitlines() if tsv.is_file() else []
     header = raw[0].split("\t") if raw and raw[0].split("\t")[0] == "sample" else []
     body = [ln.split("\t") for ln in raw[1:] if ln.strip()] if header else []
     if not header:
@@ -396,18 +401,61 @@ def _guard_collision(
 
 _MODALITY_FIELDS = ("R1", "R2", "longread", "assembly")
 
+_SAMPLES_LOCKS_GUARD = threading.Lock()
+_SAMPLES_LOCKS: dict[str, threading.Lock] = {}
+
+
+def ensure_samples_lock_link(config_dir: Path, workflows_dir: Path) -> None:
+    """Keep ``config/samples.tsv.lock`` linked to the outer lock inode.
+
+    The authoritative lock file lives in ``workflows_dir`` (outside the
+    ``bacmap/`` directory swapped by ``runner.deploy()``) so concurrent
+    deployments never unlink or split the lock inode.  Pointing the legacy
+    ``config/samples.tsv.lock`` path at it via relative symlink preserves
+    backward compatibility for external lock readers and tests.
+    """
+    auth_lock = Path(workflows_dir) / ".bacmap.samples.tsv.lock"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    link_path = config_dir / "samples.tsv.lock"
+    target = os.path.relpath(auth_lock, config_dir)
+    try:
+        if link_path.is_symlink() and os.readlink(link_path) == target:
+            return
+        tmp_link = config_dir / f".samples.tsv.lock.{os.getpid()}.{secrets.token_hex(4)}.lnk"
+        try:
+            os.symlink(target, tmp_link)
+            os.replace(tmp_link, link_path)
+        except BaseException:
+            tmp_link.unlink(missing_ok=True)
+            raise
+    except OSError:
+        _logger.debug("could not refresh legacy samples.tsv.lock symlink", exc_info=True)
+
 
 @contextmanager
-def _samples_table_lock(home: Path) -> Iterator[None]:
-    """Serialize read-modify-write updates to samples.tsv across processes/threads."""
-    lock_path = Path(home) / "workflows" / "bacmap" / "config" / "samples.tsv.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
+def samples_table_lock_for_workflows_dir(workflows_dir: Path) -> Iterator[None]:
+    """Serialize samples.tsv updates and workflow deploys across threads/processes."""
+    base = Path(workflows_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / ".bacmap.samples.tsv.lock"
+    key = str(lock_path.resolve())
+    with _SAMPLES_LOCKS_GUARD:
+        tlock = _SAMPLES_LOCKS.setdefault(key, threading.Lock())
+    with tlock, lock_path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _samples_table_lock(home: Path) -> Iterator[None]:
+    """Serialize read-modify-write updates to samples.tsv across processes/threads."""
+    workflows_dir = Path(home) / "workflows"
+    with samples_table_lock_for_workflows_dir(workflows_dir):
+        ensure_samples_lock_link(workflows_dir / "bacmap" / "config", workflows_dir)
+        yield
 
 
 def _resolve_input_path(raw: str, home: Path | None = None) -> Path:
@@ -443,7 +491,11 @@ def _same_path_or_content(
 
 
 def _legacy_checksum_matches(
-    record: dict[str, str], stored: str, *, home: Path | None = None
+    record: dict[str, str],
+    stored: str,
+    *,
+    home: Path | None = None,
+    full_checksum: str | None = None,
 ) -> bool:
     """Whether ``stored`` validates at least one legacy modality subset.
 
@@ -452,7 +504,7 @@ def _legacy_checksum_matches(
     upgraded to the composite checksum on the next merge, while genuinely
     inconsistent stored checksums still fail closed.
     """
-    full = _record_checksum(record, home=home)
+    full = _record_checksum(record, home=home) if full_checksum is None else full_checksum
     if not stored or stored == full:
         return True
     subsets: list[list[str]] = []
@@ -517,8 +569,12 @@ def _merge_registration(
         col: str(row[idx]) if idx < len(row) else ""
         for idx, col in enumerate(header)
     }
+    old = {field: str(record.get(field) or "").strip() for field in _MODALITY_FIELDS}
     old_sum = str(record.get("checksum") or "").strip()
-    if old_sum and not _legacy_checksum_matches(record, old_sum, home=home):
+    old_full = _record_checksum(old, home=home) if old_sum else ""
+    if old_sum and not _legacy_checksum_matches(
+        record, old_sum, home=home, full_checksum=old_full
+    ):
         old_paths = [record[field] for field in _MODALITY_FIELDS if record.get(field)]
         raise ValueError(
             f"dataset id collision: {dataset_id!r} existing input files no longer "
@@ -526,7 +582,6 @@ def _merge_registration(
             "Rename the file or use a distinct dataset id."
         )
 
-    old = {field: str(record.get(field) or "").strip() for field in _MODALITY_FIELDS}
     merged = dict(old)
     for field, raw_new in incoming.items():
         if field not in _MODALITY_FIELDS:
@@ -548,10 +603,11 @@ def _merge_registration(
 
     merged_sum = _record_checksum(merged, home=home)
     if old_sum and merged_sum != old_sum:
-        # A checksum change is only legal when a new modality was actually added;
-        # replacement of an existing modality was rejected above.
+        # A checksum change is legal when either (a) a new modality was added,
+        # or (b) a legacy subset checksum validated above is being upgraded to
+        # the full composite checksum of the unchanged existing modalities.
         added = any(merged[field] and not old[field] for field in _MODALITY_FIELDS)
-        if not added:
+        if not added and merged_sum != old_full:
             raise ValueError(
                 f"dataset id collision: {dataset_id!r} merged content differs from "
                 f"recorded checksum (existing paths unchanged)."
@@ -581,12 +637,13 @@ def _ensure_isolates(
     *,
     owner_user_id: str = "",
 ) -> None:
-    """把 samples.tsv 中的 isolate/specimen 同步进身份表（幂等；失败不阻断登记）。
+    """把本次登记触及的 samples.tsv 行同步进身份表（幂等；失败不阻断登记）。
 
     ``owner_user_id`` 只在新登记行上生效：已有样本/菌株的归属不会被后续
-    登记静默改写（换归属走管理员接口）。
+    登记静默改写（换归属走管理员接口）。调用方应只传入本轮新增/合并的行，
+    避免扫描全表或误认领他人/遗留行。
     """
-    if "isolate" not in header:
+    if not rows or "isolate" not in header:
         return
     from bacmap.store.isolates import IsolateService
     from bacmap.store.specimens import SpecimenService
@@ -602,15 +659,67 @@ def _ensure_isolates(
             for row in rows:
                 isolate = row[idx] if len(row) > idx else ""
                 specimen = row[sidx] if sidx is not None and len(row) > sidx else ""
-                if specimen:
-                    specimens.ensure(specimen, owner_user_id=owner)
-                if isolate:
-                    svc.ensure(isolate, specimen_id=specimen or None, owner_user_id=owner)
-                elif specimen:
-                    # 样本级测序（mNGS/tNGS 预留）：library 直接挂样本，无 isolate。
-                    specimens.ensure(specimen, owner_user_id=owner)
-    except (OSError, ValueError):  # 注册表不可写不应让数据登记失败（登记本身已完成）
-        pass
+                try:
+                    if specimen:
+                        specimens.ensure(specimen, owner_user_id=owner)
+                    if isolate:
+                        svc.ensure(isolate, specimen_id=specimen or None, owner_user_id=owner)
+                except ValueError as exc:
+                    _logger.warning(
+                        "skipping isolate/specimen sync for isolate=%r specimen=%r: %s",
+                        isolate,
+                        specimen,
+                        exc,
+                    )
+    except OSError as exc:  # 注册表不可写不应让数据登记失败（登记本身已完成）
+        _logger.warning("isolate/specimen registry unavailable during sync: %s", exc)
+
+
+def _count_gom_links(gom_db: Path, isolate_id: str) -> int:
+    import sqlite3
+
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    with closing(
+        sqlite3.connect(sqlite_ro_uri(gom_db), uri=True, timeout=30.0)
+    ) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        n_index = 0
+        if "strain_genotype_index" in tables:
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(strain_genotype_index)").fetchall()
+            }
+            if "isolate_id" in cols:
+                n_index = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM strain_genotype_index "
+                        "WHERE strain_id = ? OR isolate_id = ?",
+                        (isolate_id, isolate_id),
+                    ).fetchone()[0]
+                )
+            else:
+                n_index = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM strain_genotype_index WHERE strain_id = ?",
+                        (isolate_id,),
+                    ).fetchone()[0]
+                )
+        n_obj = 0
+        if "genome_objects" in tables:
+            n_obj = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM genome_objects WHERE strain_id = ?",
+                    (isolate_id,),
+                ).fetchone()[0]
+            )
+    return n_index + n_obj
 
 
 def isolate_links(home: Path, isolate_id: str) -> dict[str, int]:
@@ -636,28 +745,16 @@ def isolate_links(home: Path, isolate_id: str) -> dict[str, int]:
 
     gom_db = home / "gom.sqlite"
     if gom_db.is_file():
-        import sqlite3
-
-        with closing(
-            sqlite3.connect(f"file:{gom_db}?mode=ro", uri=True, timeout=30.0)
-        ) as conn:
-            conn.execute("PRAGMA busy_timeout = 30000")
-            n_index = conn.execute(
-                "SELECT COUNT(*) FROM strain_genotype_index WHERE strain_id = ?",
-                (isolate_id,),
-            ).fetchone()[0]
-            n_obj = conn.execute(
-                "SELECT COUNT(*) FROM genome_objects WHERE strain_id = ?",
-                (isolate_id,),
-            ).fetchone()[0]
-        counts["gom"] = int(n_index) + int(n_obj)
+        counts["gom"] = _count_gom_links(gom_db, isolate_id)
 
     runs_db = home / "runs.sqlite"
     if runs_db.is_file():
         import sqlite3
 
+        from bacmap.store._sqlite import sqlite_ro_uri
+
         with closing(
-            sqlite3.connect(f"file:{runs_db}?mode=ro", uri=True, timeout=30.0)
+            sqlite3.connect(sqlite_ro_uri(runs_db), uri=True, timeout=30.0)
         ) as conn:
             conn.execute("PRAGMA busy_timeout = 30000")
             rows = conn.execute("SELECT strain_ids FROM analysis_runs").fetchall()
@@ -676,7 +773,7 @@ def delete_isolate(home: Path, isolate_id: str) -> dict[str, Any]:
     from bacmap.store.isolates import IsolateService
 
     db = home / "data" / "bacmap.sqlite"
-    with IsolateService(db) as isolates:
+    with _samples_table_lock(home), IsolateService(db) as isolates:
         if isolates.get(isolate_id) is None:
             return {"deleted": False, "isolate_id": isolate_id}
         links = isolate_links(home, isolate_id)
@@ -849,12 +946,12 @@ def backfill_same_name_specimens(home: Path, *, dry_run: bool = False) -> dict[s
     from bacmap.store.specimens import SpecimenService, validate_specimen_id
 
     db = home / "data" / "bacmap.sqlite"
-    with IsolateService(db) as svc:
-        rows = svc.list(limit=1_000_000)
-    pending = [str(r["isolate_id"]) for r in rows if not r["specimen_id"]]
-    invalid = [i for i in pending if not validate_specimen_id(i)]
-    targets = [i for i in pending if validate_specimen_id(i)]
     if dry_run:
+        with IsolateService(db) as svc:
+            rows = svc.list(limit=1_000_000)
+        pending = [str(r["isolate_id"]) for r in rows if not r["specimen_id"]]
+        invalid = [i for i in pending if not validate_specimen_id(i)]
+        targets = [i for i in pending if validate_specimen_id(i)]
         return {
             "dry_run": True,
             "candidates": len(targets),
@@ -867,14 +964,19 @@ def backfill_same_name_specimens(home: Path, *, dry_run: bool = False) -> dict[s
     created = 0
     linked = 0
     updated_tsv_rows = 0
-    # tsv 的 specimen 列应镜像 isolates.specimen_id（含本次新建与既有链接）。
-    desired: dict[str, str] = {
-        str(r["isolate_id"]): str(r["specimen_id"])
-        for r in rows
-        if r["specimen_id"]
-    }
-    desired.update({i: i for i in targets})
     with _samples_table_lock(home):
+        with IsolateService(db) as svc:
+            rows = svc.list(limit=1_000_000)
+        pending = [str(r["isolate_id"]) for r in rows if not r["specimen_id"]]
+        invalid = [i for i in pending if not validate_specimen_id(i)]
+        targets = [i for i in pending if validate_specimen_id(i)]
+        # tsv 的 specimen 列应镜像 isolates.specimen_id（含本次新建与既有链接）。
+        desired: dict[str, str] = {
+            str(r["isolate_id"]): str(r["specimen_id"])
+            for r in rows
+            if r["specimen_id"]
+        }
+        desired.update({i: i for i in targets})
         if targets:
             with (
                 IsolateService(db) as svc,
@@ -1052,10 +1154,42 @@ def normalise_sample_sheet_row(home: Path, raw: dict[str, Any]) -> dict[str, str
     }
 
 
+def _specimen_owner(home: Path, specimen_id: str) -> str:
+    """只读查询 data/bacmap.sqlite::specimens 的 owner_user_id（无记录返回空串）。"""
+    if not specimen_id:
+        return ""
+    db = Path(home) / "data" / "bacmap.sqlite"
+    if not db.is_file():
+        return ""
+    import sqlite3
+
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    with closing(
+        sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10.0)
+    ) as conn:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'specimens'"
+        ).fetchone()
+        if has_table is None:
+            return ""
+        row = conn.execute(
+            "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
+            (specimen_id,),
+        ).fetchone()
+    return str(row[0] or "") if row is not None else ""
+
+
 def _assert_owner_allowed(
-    home: Path, dataset_id: str, isolate_id: str, owner_user_id: str
+    home: Path,
+    dataset_id: str,
+    isolate_id: str,
+    owner_user_id: str,
+    *,
+    specimen_id: str = "",
 ) -> None:
-    """写 samples.tsv 前校验样本与菌株归属，禁止覆盖他人名下测序模态。"""
+    """写 samples.tsv 前校验样本、菌株与送检样本归属，禁止覆盖或挂接他人名下实体。"""
     if not owner_user_id:
         return
     from bacmap.store.catalog import owner_for_isolate, sample_owner
@@ -1067,6 +1201,12 @@ def _assert_owner_allowed(
         current_iso_owner = owner_for_isolate(home, isolate_id)
         if current_iso_owner and current_iso_owner != owner_user_id:
             raise ValueError(f"samples are assigned to another user: {dataset_id}")
+    if specimen_id:
+        current_spec_owner = _specimen_owner(home, specimen_id)
+        if current_spec_owner and current_spec_owner != owner_user_id:
+            raise ValueError(
+                f"specimen {specimen_id!r} belongs to another user: {dataset_id}"
+            )
 
 
 def _merge_sheet_row(
@@ -1079,7 +1219,13 @@ def _merge_sheet_row(
 ) -> None:
     """既有 samples.tsv 行的登记表合并（冲突/幂等由 ``_merge_registration`` 判定）。"""
     sid = record["sample"]
-    _assert_owner_allowed(home, sid, record["isolate"], owner_user_id)
+    _assert_owner_allowed(
+        home,
+        sid,
+        record["isolate"],
+        owner_user_id,
+        specimen_id=record["specimen"],
+    )
     _merge_registration(
         existing,
         header,
@@ -1128,6 +1274,7 @@ def register_sample_sheet_rows(
         seen.add(sid)
         normalised.append(record)
 
+    touched_rows: list[list[str]] = []
     with _samples_table_lock(home):
         tsv, header, table_rows = _load_table(home)
         samples: list[str] = []
@@ -1136,17 +1283,26 @@ def register_sample_sheet_rows(
             sid = record["sample"]
             existing = _existing(table_rows, header, sid)
             if existing is None:
-                _assert_owner_allowed(home, sid, record["isolate"], owner_user_id)
+                _assert_owner_allowed(
+                    home,
+                    sid,
+                    record["isolate"],
+                    owner_user_id,
+                    specimen_id=record["specimen"],
+                )
                 record["checksum"] = _record_checksum(record, home=home)
-                table_rows.append([str(record.get(col, "")) for col in header])
+                new_row = [str(record.get(col, "")) for col in header]
+                table_rows.append(new_row)
+                touched_rows.append(new_row)
                 added += 1
             else:
                 _merge_sheet_row(
                     home, existing, header, record, owner_user_id=owner_user_id
                 )
+                touched_rows.append(existing)
             samples.append(sid)
         _save_table(tsv, header, table_rows)
-    _ensure_isolates(home, table_rows, header, owner_user_id=owner_user_id)
+    _ensure_isolates(home, touched_rows, header, owner_user_id=owner_user_id)
     return {
         "samples": samples,
         "added": added,
@@ -1197,7 +1353,7 @@ def register_fastas(
     # not hold the samples.tsv lock.
     _, snap_header, snap_rows = _load_table(home)
     snap_sp_idx = snap_header.index("species") if "species" in snap_header else -1
-    pre_calls: dict[str, SpeciesCall] = {}
+    pre_calls: dict[Path, SpeciesCall] = {}
     for fa in files:
         sid, _iso, _plat = parse_dataset_name(fa.stem)
         if not _validate_sample_id(sid):
@@ -1209,15 +1365,17 @@ def register_fastas(
             else ""
         )
         need_detect = snap_row is None or not existing_sp or existing_sp.upper() == _SPECIES_UNK
+        fa_key = fa.resolve()
         if species:
-            pre_calls[sid] = SpeciesCall(code=species, method="explicit")
+            pre_calls[fa_key] = SpeciesCall(code=species, method="explicit")
         elif need_detect:
-            pre_calls[sid] = detect_species_call(fa)
+            pre_calls[fa_key] = detect_species_call(fa)
 
     samples: list[str] = []
     detected: dict[str, str] = {}
     methods: dict[str, str] = {}
     skipped: list[dict[str, str]] = []
+    touched_rows: list[list[str]] = []
     added = 0
     with _samples_table_lock(home):
         tsv, header, rows = _load_table(home)
@@ -1233,7 +1391,7 @@ def register_fastas(
                 continue
             _assert_owner_allowed(home, sid, isolate, owner_user_id)
             row = _existing(rows, header, sid)
-            call = pre_calls.get(sid)
+            call = pre_calls.get(fa.resolve())
             if row is not None:
                 _merge_registration(
                     row,
@@ -1245,7 +1403,9 @@ def register_fastas(
                     species=call.code if call and call.code else "",
                     home=home,
                 )
-                samples.append(sid)
+                touched_rows.append(row)
+                if sid not in samples:
+                    samples.append(sid)
                 continue
             if call is None:
                 call = (
@@ -1276,12 +1436,15 @@ def register_fastas(
                 "checksum": "",
             }
             record["checksum"] = _record_checksum(record, home=home)
-            rows.append([record.get(col, "") for col in header])
-            samples.append(sid)
+            new_row = [record.get(col, "") for col in header]
+            rows.append(new_row)
+            touched_rows.append(new_row)
+            if sid not in samples:
+                samples.append(sid)
             added += 1
 
         _save_table(tsv, header, rows)
-    _ensure_isolates(home, rows, header, owner_user_id=owner_user_id)
+    _ensure_isolates(home, touched_rows, header, owner_user_id=owner_user_id)
     return {
         "samples": samples,
         "added": added,
@@ -1291,6 +1454,44 @@ def register_fastas(
         "detected_methods": methods,
         "samples_tsv": str(tsv),
     }
+
+
+def _match_hybrid_shortread_row(
+    rows: list[list[str]],
+    header: list[str],
+    stem: str,
+    sid: str,
+    isolate: str,
+) -> tuple[str, str, list[str] | None]:
+    """按精确 ID 或去除常见长读后缀（_ont/_nanopore/_lr/_long/__ont 等）匹配已有短读行。"""
+    row = _existing(rows, header, sid)
+    if row is not None:
+        return sid, isolate, row
+    m_lr = _LONGREAD_SUFFIX_PAT.match(stem)
+    if not m_lr:
+        return sid, isolate, None
+    base_sid = m_lr.group("base")
+    if not _validate_sample_id(base_sid):
+        return sid, isolate, None
+    cand = _existing(rows, header, base_sid)
+    r1_idx = header.index("R1") if "R1" in header else -1
+    r2_idx = header.index("R2") if "R2" in header else -1
+    if (
+        cand is None
+        or r1_idx < 0
+        or r2_idx < 0
+        or len(cand) <= max(r1_idx, r2_idx)
+        or not cand[r1_idx].strip()
+        or not cand[r2_idx].strip()
+    ):
+        return sid, isolate, None
+    iso_idx = header.index("isolate") if "isolate" in header else -1
+    eff_iso = (
+        cand[iso_idx].strip()
+        if iso_idx >= 0 and len(cand) > iso_idx and cand[iso_idx].strip()
+        else base_sid
+    )
+    return base_sid, eff_iso, cand
 
 
 def register_fastqs_dir(
@@ -1309,13 +1510,17 @@ def register_fastqs_dir(
         raise FileNotFoundError(
             f"目录内未识别到 FASTQ 配对（*_R1/_R2 或 *_1/_2）或长读文件：{fastq_dir}"
         )
+    longread_paths = {p.resolve() for p, _ in longreads}
     samples: list[str] = []
     skipped: list[dict[str, str]] = []
     detected_platforms: dict[str, str] = {}
+    touched_rows: list[list[str]] = []
     added = 0
     with _samples_table_lock(home):
         tsv, header, rows = _load_table(home)
         for r1, r2 in pairs:
+            if r2 is None and r1.resolve() in longread_paths:
+                continue
             m = _MATE_PAT.match(_strip_read_ext(r1.name))
             stem = m.group("prefix") if m else r1.stem
             sid, isolate, platform = parse_dataset_name(stem)
@@ -1343,6 +1548,7 @@ def register_fastqs_dir(
                     species=species,
                     home=home,
                 )
+                touched_rows.append(row)
                 if sid not in samples:
                     samples.append(sid)
                 continue
@@ -1358,7 +1564,9 @@ def register_fastqs_dir(
                 "checksum": "",
             }
             record["checksum"] = _record_checksum(record, home=home)
-            rows.append([record.get(col, "") for col in header])
+            new_row = [record.get(col, "") for col in header]
+            rows.append(new_row)
+            touched_rows.append(new_row)
             if sid not in samples:
                 samples.append(sid)
             added += 1
@@ -1370,9 +1578,11 @@ def register_fastqs_dir(
             if not _validate_sample_id(sid):
                 skipped.append({"file": str(lr_path), "reason": f"非法 dataset id {sid!r}"})
                 continue
+            sid, isolate, row = _match_hybrid_shortread_row(
+                rows, header, stem, sid, isolate
+            )
             detected_platforms[sid] = lr_platform
             _assert_owner_allowed(home, sid, isolate, owner_user_id)
-            row = _existing(rows, header, sid)
             if row is not None:
                 # 已有短读记录 → 合并 longread（混合组装 unicycler 路径），同步
                 # 复合 checksum 并校验内容冲突。
@@ -1386,6 +1596,7 @@ def register_fastqs_dir(
                     species=species,
                     home=home,
                 )
+                touched_rows.append(row)
                 if sid not in samples:
                     samples.append(sid)
                 continue
@@ -1402,13 +1613,15 @@ def register_fastqs_dir(
                 "checksum": "",
             }
             record["checksum"] = _record_checksum(record, home=home)
-            rows.append([record.get(col, "") for col in header])
+            new_row = [record.get(col, "") for col in header]
+            rows.append(new_row)
+            touched_rows.append(new_row)
             if sid not in samples:
                 samples.append(sid)
             added += 1
 
         _save_table(tsv, header, rows)
-    _ensure_isolates(home, rows, header, owner_user_id=owner_user_id)
+    _ensure_isolates(home, touched_rows, header, owner_user_id=owner_user_id)
     return {
         "samples": samples,
         "added": added,

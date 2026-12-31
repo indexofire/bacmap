@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from bacmap.research.models import (
     AnalysisPlan,
@@ -43,7 +44,41 @@ from bacmap.research.models import (
     StudyStatus,
     SubmissionPackageRecord,
 )
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.migrations import Migration, migrate
+from bacmap.tools.spec import DataClass
+
+SENSITIVE_METADATA_FIELDS = frozenset(
+    {
+        "isolation_date",
+        "city",
+        "district",
+        "facility",
+        "hospital",
+        "patient_gender",
+        "symptoms",
+        "diagnosis",
+        "outcome",
+        "submitting_lab",
+        "cluster_note",
+    }
+)
+
+
+def required_metadata_data_class(spec: object) -> int:
+    """Return the minimum ADR-16 DataClass required by metadata exposures in ``spec``."""
+    exposures = spec.get("exposures") if isinstance(spec, dict) else None
+    if not isinstance(exposures, list):
+        return 0
+    for item in exposures:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("kind") or "").strip().casefold() != "metadata":
+            continue
+        field = str(item.get("name") or item.get("test_name") or "").strip().casefold()
+        if field in SENSITIVE_METADATA_FIELDS:
+            return int(DataClass.D4)
+    return 0
 
 SESSIONS_DDL = """
 CREATE TABLE IF NOT EXISTS analysis_sessions (
@@ -694,6 +729,104 @@ RESEARCH_MIGRATIONS: tuple[Migration, ...] = (
 )
 
 
+def safe_entity_root(
+    base_dir: Path,
+    entity_id: str,
+    label: str = "directory",
+    *,
+    anchor: Path | None = None,
+) -> Path:
+    """Resolve ``base_dir`` and return ``base_dir / entity_id`` without following symlinks.
+
+    When ``anchor`` (typically ``$BACMAP_HOME``) is provided, every intermediate path
+    component strictly below ``anchor`` up to ``base_dir`` is checked for symlinks while
+    still permitting ``anchor`` itself to be a symlinked directory.
+    """
+    text = str(entity_id or "")
+    if not text or "/" in text or "\\" in text or text in {".", ".."}:
+        raise ValueError(f"invalid {label} identifier: {entity_id!r}")
+    anchor_resolved: Path | None = None
+    if anchor is not None:
+        try:
+            anchor_resolved = anchor.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"invalid {label} anchor: {anchor}") from exc
+        rel_parts: tuple[str, ...] | None = None
+        for root in (anchor, anchor_resolved):
+            try:
+                rel_parts = base_dir.relative_to(root).parts
+                break
+            except ValueError:
+                continue
+        if rel_parts is None:
+            raise ValueError(f"{label} base escapes {anchor_resolved}: {base_dir}")
+        cursor = anchor_resolved
+        for part in rel_parts:
+            if part == "..":
+                raise ValueError(f"{label} base escapes {anchor_resolved}: {base_dir}")
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError(f"{label} base traverses a symlink: {cursor}")
+    try:
+        base_resolved = base_dir.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"invalid {label} base: {base_dir}") from exc
+    if (
+        anchor_resolved is not None
+        and base_resolved != anchor_resolved
+        and not base_resolved.is_relative_to(anchor_resolved)
+    ):
+        raise ValueError(f"{label} base escapes {anchor_resolved}: {base_dir}")
+    candidate = base_resolved / text
+    if candidate.is_symlink():
+        raise ValueError(f"{label} root cannot be a symlink: {candidate}")
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"invalid {label} root: {candidate}") from exc
+    if resolved != candidate or resolved.parent != base_resolved:
+        raise ValueError(f"{label} root escapes {base_resolved}: {candidate}")
+    return candidate
+
+
+def safe_confined_path(
+    entity_root: Path,
+    raw_path: str | Path,
+    *,
+    unres_root: Path | None = None,
+    label: str = "path",
+) -> Path:
+    """Validate that ``raw_path`` lies strictly under ``entity_root`` with no symlinks."""
+    raw = Path(raw_path).expanduser()
+    if raw.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink: {raw_path}")
+    for anchor in (entity_root, unres_root):
+        if anchor is None:
+            continue
+        try:
+            raw_rel = raw.relative_to(anchor)
+        except ValueError:
+            continue
+        cursor = anchor
+        for part in raw_rel.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError(f"{label} traverses a symlink: {raw_path}")
+    try:
+        resolved = raw.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"invalid {label}: {raw_path}") from exc
+    if resolved == entity_root or not resolved.is_relative_to(entity_root):
+        raise ValueError(f"{label} is outside {entity_root}: {raw_path}")
+    rel = resolved.relative_to(entity_root)
+    cursor = entity_root
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"{label} traverses a symlink: {raw_path}")
+    return resolved
+
+
 def research_db_path(home: Path | str) -> Path:
     return Path(home) / "research.sqlite"
 
@@ -703,10 +836,15 @@ def research_transaction(home: Path | str) -> Iterator[sqlite3.Connection]:
     """One explicit SQLite transaction shared by research store services."""
     db = research_db_path(home)
     migrate(db, RESEARCH_MIGRATIONS)
-    conn = sqlite3.connect(str(db), isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    conn = connect_sqlite(
+        db,
+        timeout=30.0,
+        wal=True,
+        foreign_keys=False,
+        isolation_level=None,
+        row_factory=True,
+    )
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -733,9 +871,14 @@ class ResearchStore:
         self.db = research_db_path(home)
         if conn is None:
             migrate(self.db, RESEARCH_MIGRATIONS)
-            self._conn = sqlite3.connect(str(self.db), isolation_level=None)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn = connect_sqlite(
+                self.db,
+                timeout=30.0,
+                wal=True,
+                foreign_keys=False,
+                isolation_level=None,
+                row_factory=True,
+            )
             self._owns_conn = True
         else:
             self._conn = conn
@@ -955,6 +1098,9 @@ class ResearchStore:
 
 
     def create_draft(self, draft: FigureDraft) -> FigureDraft:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchStore(self.home, conn=conn).create_draft(draft)
         self._conn.execute(
             "INSERT INTO figure_drafts"
             " (draft_id, session_id, path, sha256, note, feedback, status,"
@@ -1113,20 +1259,104 @@ def compute_cohort_snapshot_hash(
     return _hash({"study_id": study_id, "rules": rules, "members": normalized})
 
 
-def _strain_in_member_ids(home: Path, strain_id: str, member_ids: set[str]) -> bool:
-    sid = str(strain_id or "").strip()
-    if not sid:
-        return False
-    if sid in member_ids:
-        return True
-    from bacmap.store.catalog import library_identity
+def _run_identifier_set(home: Path, strain_ids: Sequence[str]) -> set[str]:
+    """Batch-resolve every strain/isolate/specimen identifier present in a run."""
+    cleaned = [str(sid or "").strip() for sid in strain_ids if str(sid or "").strip()]
+    if not cleaned:
+        return set()
+    from bacmap.store.catalog import library_identities
 
-    identity = library_identity(home, sid)
-    for key in ("isolate_id", "specimen_id"):
-        value = str(identity.get(key) or "").strip()
-        if value and value in member_ids:
-            return True
-    return False
+    out: set[str] = set(cleaned)
+    identities = library_identities(home, cleaned)
+    for info in identities.values():
+        for key in ("isolate_id", "specimen_id"):
+            value = str(info.get(key) or "").strip()
+            if value:
+                out.add(value)
+    return out
+
+
+def _member_iso_ds(member: CohortMember | dict[str, Any]) -> tuple[str, str] | None:
+    if isinstance(member, CohortMember):
+        return str(member.isolate_id or "").strip(), str(member.dataset_id or "").strip()
+    if isinstance(member, dict):
+        return (
+            str(member.get("isolate_id") or "").strip(),
+            str(member.get("dataset_id") or "").strip(),
+        )
+    return None
+
+
+def _linked_libraries_by_isolate(
+    home: Path, isolate_ids: set[str]
+) -> dict[str, list[str]]:
+    if not isolate_ids:
+        return {}
+    from bacmap.store.catalog import identity_index
+
+    libs_by_isolate: dict[str, list[str]] = {}
+    for sample_id, info in identity_index(home).items():
+        linked_iso = str(info.get("isolate_id") or "").strip()
+        if linked_iso and linked_iso in isolate_ids:
+            libs_by_isolate.setdefault(linked_iso, []).append(sample_id)
+    return libs_by_isolate
+
+
+def red_cohort_member_ids(
+    home: Path | str,
+    members: Sequence[CohortMember | dict[str, Any]],
+) -> list[str]:
+    """Return sorted red-QC member identifiers for a cohort member list.
+
+    Checks direct ``dataset_id`` and ``isolate_id`` matches against
+    ``gom.sqlite::strain_genotype_index``, expands linked library IDs for
+    isolate-only members via ``samples.tsv``, and resolves library-keyed
+    members forward to their linked ``isolate_id`` so rows keyed by either
+    library or isolate cannot slip past.
+    """
+    from bacmap.store.catalog import identity_index
+    from bacmap.store.strain_index import red_strain_ids
+
+    home_path = Path(home)
+    parsed = [pair for m in members if (pair := _member_iso_ds(m)) is not None]
+    if not parsed:
+        return []
+    isolate_only = {iso for iso, ds in parsed if iso and not ds}
+    all_member_ids = {ident for iso, ds in parsed for ident in (iso, ds) if ident}
+    if not all_member_ids:
+        return []
+    catalog_map = identity_index(home_path)
+    libs_by_isolate: dict[str, list[str]] = {}
+    iso_by_library: dict[str, str] = {}
+    for sample_id, info in catalog_map.items():
+        linked_iso = str(info.get("isolate_id") or "").strip()
+        if not linked_iso:
+            continue
+        if sample_id in all_member_ids:
+            iso_by_library[sample_id] = linked_iso
+        if linked_iso in isolate_only:
+            libs_by_isolate.setdefault(linked_iso, []).append(sample_id)
+    candidates = (
+        set(all_member_ids)
+        | {lib for libs in libs_by_isolate.values() for lib in libs}
+        | set(iso_by_library.values())
+    )
+    red_ids = red_strain_ids(home_path, candidates)
+    if not red_ids:
+        return []
+    hits: set[str] = set()
+    for iso, ds in parsed:
+        ds_iso = iso_by_library.get(ds, "") if ds else ""
+        iso_from_lib = iso_by_library.get(iso, "") if iso else ""
+        if ds and (ds in red_ids or (ds_iso and ds_iso in red_ids)):
+            hits.add(ds)
+        if iso and (
+            iso in red_ids
+            or (iso_from_lib and iso_from_lib in red_ids)
+            or (not ds and any(lib in red_ids for lib in libs_by_isolate.get(iso, ())))
+        ):
+            hits.add(iso)
+    return sorted(hits)
 
 
 def cohort_member_ids(cohort: Cohort) -> set[str]:
@@ -1153,7 +1383,8 @@ def run_belongs_to_cohort(
     """Whether a run exists and lies within the frozen cohort member scope."""
     from bacmap.store import runs as runs_store
 
-    run = runs_store.read_run(run_id, Path(home) / "runs.sqlite")
+    home_path = Path(home)
+    run = runs_store.read_run(run_id, home_path / "runs.sqlite")
     if run is None:
         return False
     member_ids = cohort_member_ids(cohort)
@@ -1161,10 +1392,26 @@ def run_belongs_to_cohort(
         return True
     if not run.strain_ids:
         return False
-    return all(
-        _strain_in_member_ids(Path(home), sid, member_ids)
-        for sid in run.strain_ids
-    )
+    unresolved: list[str] = []
+    for raw_sid in run.strain_ids:
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            return False
+        if sid not in member_ids:
+            unresolved.append(sid)
+    if not unresolved:
+        return True
+    from bacmap.store.catalog import library_identities
+
+    identities = library_identities(home_path, unresolved)
+    for sid in unresolved:
+        info = identities.get(sid) or {}
+        if not any(
+            str(info.get(key) or "").strip() in member_ids
+            for key in ("isolate_id", "specimen_id")
+        ):
+            return False
+    return True
 
 
 class ResearchObjectStore:
@@ -1177,9 +1424,14 @@ class ResearchObjectStore:
         self.db = research_db_path(home)
         if conn is None:
             migrate(self.db, RESEARCH_MIGRATIONS)
-            self._conn = sqlite3.connect(str(self.db), isolation_level=None)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn = connect_sqlite(
+                self.db,
+                timeout=30.0,
+                wal=True,
+                foreign_keys=False,
+                isolation_level=None,
+                row_factory=True,
+            )
             self._owns_conn = True
         else:
             self._conn = conn
@@ -1242,7 +1494,7 @@ class ResearchObjectStore:
         duplicate_datasets: list[str] = []
         missing_runs: list[str] = []
         mismatched_members: list[str] = []
-        checked_runs: dict[str, object | None] = {}
+        checked_runs: dict[str, set[str] | None] = {}
         for member in members:
             isolate_id = member.isolate_id.strip()
             if not isolate_id:
@@ -1250,31 +1502,33 @@ class ResearchObjectStore:
             if isolate_id in seen_isolates:
                 duplicate_isolates.append(isolate_id)
             seen_isolates.add(isolate_id)
-            if member.dataset_id:
-                if member.dataset_id in seen_datasets:
-                    duplicate_datasets.append(member.dataset_id)
-                seen_datasets.add(member.dataset_id)
-            if member.run_id:
-                if member.run_id not in checked_runs:
-                    checked_runs[member.run_id] = runs_store.read_run(
-                        member.run_id, self.home / "runs.sqlite"
-                    )
-                run = checked_runs[member.run_id]
-                if run is None:
-                    missing_runs.append(member.run_id)
+            dataset_id = member.dataset_id.strip()
+            if dataset_id:
+                if dataset_id in seen_datasets:
+                    duplicate_datasets.append(dataset_id)
+                seen_datasets.add(dataset_id)
+            run_id = member.run_id.strip()
+            if run_id:
+                if run_id not in checked_runs:
+                    run = runs_store.read_run(run_id, self.home / "runs.sqlite")
+                    if run is None:
+                        checked_runs[run_id] = None
+                    else:
+                        run_strains = list(getattr(run, "strain_ids", []) or [])
+                        checked_runs[run_id] = _run_identifier_set(
+                            self.home, run_strains
+                        )
+                run_id_set = checked_runs[run_id]
+                if run_id_set is None:
+                    missing_runs.append(run_id)
                 else:
-                    run_strains = list(getattr(run, "strain_ids", []) or [])
                     member_ids = {
-                        value.strip()
-                        for value in (member.isolate_id, member.dataset_id)
-                        if value and value.strip()
+                        value for value in (isolate_id, dataset_id) if value
                     }
-                    if not any(
-                        _strain_in_member_ids(self.home, strain_id, member_ids)
-                        for strain_id in run_strains
-                    ):
-                        label = member.isolate_id or member.dataset_id
-                        mismatched_members.append(f"{label} not in run {member.run_id}")
+                    if not (member_ids & run_id_set):
+                        label = isolate_id or dataset_id
+                        mismatched_members.append(f"{label} not in run {run_id}")
+        red_hits = red_cohort_member_ids(self.home, members)
         problems: list[str] = []
         if duplicate_isolates:
             problems.append(
@@ -1292,6 +1546,11 @@ class ResearchObjectStore:
             problems.append(
                 "cohort member/run mismatch: "
                 + ", ".join(dict.fromkeys(mismatched_members))
+            )
+        if red_hits:
+            problems.append(
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                + ", ".join(red_hits)
             )
         if problems:
             raise ValueError("; ".join(problems))
@@ -1394,6 +1653,12 @@ class ResearchObjectStore:
             )
         if cohort.status is not CohortStatus.FROZEN:
             raise ValueError("cohort must be frozen before creating an analysis plan")
+        red_hits = red_cohort_member_ids(self.home, cohort.members)
+        if red_hits:
+            raise ValueError(
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                + ", ".join(red_hits)
+            )
         pid = f"plan-{uuid.uuid4().hex[:12]}"
         ph = compute_plan_hash(study_id, cohort_id, cohort.snapshot_hash, spec)
         now = _now()
@@ -1438,6 +1703,23 @@ class ResearchObjectStore:
         if plan.status is not PlanStatus.DRAFT:
             raise ValueError(f"only draft plans can be edited: {plan_id}")
         cohort = self.get_cohort(plan.cohort_id)
+        if cohort.status is not CohortStatus.FROZEN:
+            raise ValueError(f"cohort {cohort.cohort_id} is not frozen")
+        if (
+            compute_cohort_snapshot_hash(
+                cohort.study_id, cohort.rules, list(cohort.members)
+            )
+            != cohort.snapshot_hash
+        ):
+            raise ValueError(
+                f"cohort {cohort.cohort_id} snapshot hash does not match its members"
+            )
+        red_hits = red_cohort_member_ids(self.home, cohort.members)
+        if red_hits:
+            raise ValueError(
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                + ", ".join(red_hits)
+            )
         plan_hash = compute_plan_hash(
             plan.study_id, plan.cohort_id, cohort.snapshot_hash, spec
         )
@@ -1470,12 +1752,36 @@ class ResearchObjectStore:
         if p.status is PlanStatus.FROZEN:
             raise ValueError(f"plan {plan_id} is already frozen")
         cohort = self.get_cohort(p.cohort_id)
+        if cohort.status is not CohortStatus.FROZEN:
+            raise ValueError(f"cohort {cohort.cohort_id} is not frozen")
+        if (
+            compute_cohort_snapshot_hash(
+                cohort.study_id, cohort.rules, list(cohort.members)
+            )
+            != cohort.snapshot_hash
+        ):
+            raise ValueError(
+                f"cohort {cohort.cohort_id} snapshot hash does not match its members"
+            )
         expected_hash = compute_plan_hash(
             p.study_id, p.cohort_id, cohort.snapshot_hash, p.spec
         )
         if expected_hash != p.plan_hash:
             raise ValueError(
                 f"plan {plan_id} hash does not match the frozen cohort snapshot"
+            )
+        red_hits = red_cohort_member_ids(self.home, cohort.members)
+        if red_hits:
+            raise ValueError(
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                + ", ".join(red_hits)
+            )
+        study = self.get_study(p.study_id)
+        required_dc = required_metadata_data_class(p.spec)
+        if required_dc > int(study.data_class):
+            raise ValueError(
+                f"metadata exposure requires data_class=D{required_dc} but "
+                f"study {study.study_id} is D{study.data_class}"
             )
         cur = self._conn.execute(
             "UPDATE analysis_plans SET status = ?, updated_at = ?"
@@ -1762,6 +2068,35 @@ class ResearchObjectStore:
         ).fetchall()
         return [_row_to_claim_reference(row) for row in rows]
 
+    def list_claim_references_with_details(self, claim_id: str) -> list[dict[str, Any]]:
+        """Batch-fetch linked references for a claim via one LEFT JOIN (no N+1)."""
+        rows = self._conn.execute(
+            "SELECT rcr.reference_id AS link_ref_id, rcr.role, rcr.added_by, rcr.added_at,"
+            " r.reference_id, r.doi, r.pmid, r.title, r.authors, r.journal, r.year,"
+            " r.abstract, r.url, r.source, r.created_by, r.created_at, r.updated_at"
+            " FROM research_claim_references AS rcr"
+            " LEFT JOIN research_references AS r ON r.reference_id = rcr.reference_id"
+            " WHERE rcr.claim_id = ?"
+            " ORDER BY rcr.added_at",
+            (claim_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if row["reference_id"] is None:
+                raise KeyError(
+                    f"linked reference {row['link_ref_id']} is missing"
+                )
+            reference = _row_to_reference(row)
+            out.append(
+                {
+                    **reference.model_dump(mode="json"),
+                    "role": str(row["role"] or "supporting"),
+                    "added_by": str(row["added_by"] or ""),
+                    "added_at": str(row["added_at"]),
+                }
+            )
+        return out
+
     def create_claim(
         self,
         study_id: str,
@@ -1837,7 +2172,7 @@ class ResearchObjectStore:
             )
         from bacmap.research.claims import validate_claim
 
-        validate_claim(claim, decision, home=self.home)
+        validate_claim(claim, decision, home=self.home, conn=self._conn)
         now = _now()
         cur = self._conn.execute(
             "UPDATE claims SET status = ?, reviewed_by = ?, reviewed_at = ?, message = ?,"
@@ -2024,6 +2359,11 @@ class ResearchObjectStore:
         ]
 
     def create_request(self, request: ResearchRequest) -> ResearchRequest:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).create_request(
+                    request
+                )
         self._conn.execute(
             "INSERT INTO research_requests"
             " (request_id, question, pathogen_scope, data_class, run_ids_json, gene,"
@@ -2097,6 +2437,18 @@ class ResearchObjectStore:
         plan_id: str = "",
         session_id: str = "",
     ) -> ResearchRequest:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).review_request(
+                    request_id,
+                    status=status,
+                    actor=actor,
+                    note=note,
+                    study_id=study_id,
+                    cohort_id=cohort_id,
+                    plan_id=plan_id,
+                    session_id=session_id,
+                )
         cur = self._conn.execute(
             "UPDATE research_requests SET status=?, reviewed_by=?, reviewed_at=?,"
             " review_note=?, study_id=?, cohort_id=?, plan_id=?, session_id=?"
@@ -2145,6 +2497,9 @@ class ResearchObjectStore:
         return self.get_request(request_id)
 
     def create_package(self, record: SubmissionPackageRecord) -> SubmissionPackageRecord:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).create_package(record)
         self._conn.execute(
             "INSERT INTO submission_packages"
             " (package_id, study_id, path, created_at, created_by, label,"
@@ -2199,11 +2554,13 @@ class ResearchObjectStore:
         ).fetchone()
         return None if row is None else _row_to_checklist_review(row)
 
-    def save_checklist_review(self, review: ChecklistReview) -> ChecklistReview:
+    def save_checklist_review(
+        self, review: ChecklistReview, *, actor: str = ""
+    ) -> ChecklistReview:
         if self._owns_conn:
             with research_transaction(self.home) as conn:
                 return ResearchObjectStore(self.home, conn=conn).save_checklist_review(
-                    review
+                    review, actor=actor
                 )
         existing = self.get_checklist_review(review.study_id)
         if existing is not None and existing.status is ChecklistReviewStatus.SIGNED:
@@ -2232,7 +2589,7 @@ class ResearchObjectStore:
             "checklist",
             review.study_id,
             f"checklist.{review.status.value}",
-            review.reviewed_by,
+            actor or review.reviewed_by,
             {"n_overrides": len(review.overrides)},
         )
         updated = self.get_checklist_review(review.study_id)
@@ -2246,12 +2603,16 @@ class ResearchObjectStore:
                 return ResearchObjectStore(self.home, conn=conn).delete_checklist_review(
                     study_id, actor
                 )
+        self.get_study(study_id)
         self._conn.execute(
             "DELETE FROM checklist_reviews WHERE study_id = ?", (study_id,)
         )
         self._ledger("checklist", study_id, "checklist.reset", actor, {})
 
     def create_analysis(self, record: AnalysisRecord) -> AnalysisRecord:
+        if self._owns_conn:
+            with research_transaction(self.home) as conn:
+                return ResearchObjectStore(self.home, conn=conn).create_analysis(record)
         self._conn.execute(
             "INSERT INTO research_analyses"
             " (analysis_id, study_id, analysis_type, title, input_paths_json,"

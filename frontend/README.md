@@ -1,6 +1,6 @@
 # bacmap console（Vue 3 + Vite）
 
-`/console/` 的暗色控制台。构建产物提交在
+`/console/` 的 **FOLIO** 编辑出版风控制台（浅色默认 + 暗色 FOLIO NIGHT）。构建产物提交在
 `src/bacmap/interfaces/web/static/console/`，由 FastAPI 直接托管；**运行期不需要
 Node/Bun**（ADR-01）。Node 只用于开发与构建。
 
@@ -24,39 +24,44 @@ Node 版本固定为 26.x（`pixi.toml` 的 `nodejs = "26.*"` + `package.json` �
 ```text
 frontend/
 ├── index.html
+├── licenses/FONTS.md       # 本地自托管字体 OFL-1.1 完整许可文本
 ├── public/favicon.svg
 ├── src/
 │   ├── api.ts              # /api/v1 客户端（cookie + CSRF）
 │   ├── router.ts           # /console/ 下的客户端路由
 │   ├── types.ts
-│   ├── components/         # AppShell / 状态徽章 / 图标 / 提交抽屉 / curate 候选面板 / 物种下拉 / Toast
-│   ├── composables/        # 轮询、Toast、全局提交抽屉（useTaskDrawer）
-│   ├── lib/                # ECharts 按需加载、格式化
-│   ├── styles/             # tokens.css + app.css + themes/（内置主题）
-│   ├── themes.ts           # 内置主题注册表（名称/顺序/色板）
+│   ├── components/         # AppShell / Popover / 状态徽章 / 图标 / 提交抽屉 / curate 候选面板 / 物种下拉 / Toast
+│   ├── composables/        # 轮询、Toast、主题、全局提交抽屉（useTaskDrawer）
+│   ├── lib/                # ECharts 按需加载、主题色提取、格式化
+│   ├── styles/             # fonts.css + tokens.css + app.css + themes/（light.css / night.css）
+│   ├── themes.ts           # 内置主题注册表与旧主题别名（gray/mist → light）
 │   └── views/              # Dashboard/Tasks/TaskDetail/Plans/Samples/GOM/Baselines/Research/.../Search
 └── vite.config.ts          # base=/static/console/，outDir=../src/.../static/console
 ```
 
 ## 主题
 
-- 默认 **INK 2.0 生物发光观测台**：`tokens.css` 定义深海墨绿画布、荧光黄绿交互光与
-  水青/琥珀/珊瑚数据色；`styles/themes/ink.css` 提供暗色专属氛围、发光和轨道英雄区细节
-  （全部限定在 `:root[data-theme="dark"]`）。
-- 其余内置主题：`styles/themes/light.css`、`styles/themes/gray.css`（CONCRETE 保留海报首页）、
-  `styles/themes/mist.css`（水彩浅色）。
+- **FOLIO**（`light`，默认）：`tokens.css` 在 `:root` 定义暖档案纸（`#f6f3ec`）、深墨（`#16150f`）与
+  朱砂红强调（`#b4371f`）及分类图表调色板，配合 `styles/themes/light.css`。
+- **FOLIO NIGHT**（`dark`）：`styles/themes/night.css` 提供暖炭黑（`#121110`）与朱红亮色（`#f0704f`），
+  全部选择器严格限定在 `:root[data-theme="dark"]`。
+- 旧主题别名：`gray`、`mist` 保留在 `themes.ts` 别名表与后端保留 ID 中，透明映射至 `light` 并自动迁移既有
+  `localStorage` 偏好；旧 `ink.css`/`gray.css`/`mist.css` 已移除。
+- 自托管字体：`styles/fonts.css` 从本地 `@fontsource-variable/newsreader`、`@fontsource-variable/instrument-sans`
+  与 `@fontsource/ibm-plex-mono` 仅引入 6 个 Latin 子集 `.woff2`（约 361 KB，OFL-1.1），零外部网络请求。
 - 新增内置主题：在 `themes.ts` 注册元数据，并新增 `styles/themes/<id>.css`；
   `main.ts` 显式 import。图表从 CSS token 读取颜色，不需要按主题改组件。
 - 第三方主题：管理员在设置中上传 zip（`theme.json` + `theme.css`），服务端校验
-  CSS 作用域和外联资源；详见 `docs/guide/themes.md`。
+  CSS 作用域和外联资源（不允许 `@font-face`）；详见 `docs/guide/themes.md`。
 
 ## 设计约束
 
-- 继承根目录 `DESIGN.md`（v1.10.96 起）：生物发光观测台方向——深墨绿画布、荧光黄绿强调、
-  数据色与六态语义徽章、编辑体衬线点睛、等宽仪器读数、轨道式仪表盘英雄区与分屏登录页；
-  全站图标体系包括每页标题图标磁贴、卡片/分区图标、状态/计划/门禁图标徽章、任务类型图标
-  磁贴、侧栏分组图标、顶栏首页图标及全部操作按钮图标。
-- 零外联：系统字体栈、内联 SVG 图标/BrandMark/轨道图、本地 CSS/JS；无 CDN/webfont。
+- 继承根目录 `DESIGN.md`（v1.10.112 起）：**FOLIO 编辑出版风**——暖档案纸浅色优先 + 暖炭黑暗色、
+  深墨印刷衬线标题、单一朱砂红交互强调、去框化细线 KPI 数据带、8/4 非对称证据阅读页、点阵绘图纸
+  流程/DAG 画布、期刊头版仪表盘、宣言分屏登录页与出版级 404 版权页；仅引入无头定位库 `@floating-ui/dom`
+  （用于 `Popover.vue`），全部 UI 组件自研。
+- 零外联：本地打包 OFL 字体（仅 Latin 子集）+ 系统 CJK 字体栈、内联 SVG（图标/BrandMark/登录图版）；
+  无 CDN/远程 webfont（ADR-16）。
 - 状态不只靠颜色：徽章始终带中文标签；running 的呼吸点是增强信号。
 - 键盘可达：skip link、`:focus-visible`、表单 label、原生确认对话框；
   `prefers-reduced-motion` 下停用非必要动画（含英雄区轨道与登录页轨道）。

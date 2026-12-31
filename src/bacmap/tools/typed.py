@@ -25,7 +25,11 @@ def _evidence_for(tool_name: str, payload: dict[str, Any]) -> list[EvidenceRef]:
             EvidenceRef(
                 kind="gom_object",
                 object_id=str(payload["object_id"]),
-                version=int(version) if isinstance(version, int) else None,
+                version=(
+                    int(version)
+                    if isinstance(version, int) and not isinstance(version, bool)
+                    else None
+                ),
             )
         )
     if tool_name in {"bio_get_result", "bio_generate_report"}:

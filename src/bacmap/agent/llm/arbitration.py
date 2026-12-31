@@ -9,15 +9,19 @@ co_located=false 时直通（模型在独立主机）。
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import logging
+import threading
 import urllib.request
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from bacmap.agent.llm.endpoints import (
+    _is_forbidden_target_ip,
     _is_loopback_host,
     _is_private_network_host,
     _is_single_label_host,
@@ -26,6 +30,44 @@ from bacmap.agent.llm.endpoints import (
 )
 
 logger = logging.getLogger(__name__)
+_MAX_ADMIN_RESPONSE_BYTES = 64 * 1024
+
+
+@dataclass
+class _ArbiterState:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    unloaded: bool = False
+    active_steps: int = 0
+
+
+_ARBITER_STATES_LOCK = threading.Lock()
+_ARBITER_STATES: dict[tuple[str, str, int, str], _ArbiterState] = {}
+
+
+def _canonical_admin_key(admin_url: str) -> tuple[str, str, int, str]:
+    parts = urlsplit(admin_url)
+    scheme = parts.scheme.lower()
+    host = _normalize_host(parts.hostname or "")
+    port = parts.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port, parts.path.rstrip("/"))
+
+
+def _state_for(admin_url: str) -> _ArbiterState:
+    key = _canonical_admin_key(admin_url)
+    with _ARBITER_STATES_LOCK:
+        state = _ARBITER_STATES.get(key)
+        if state is None:
+            state = _ArbiterState()
+            _ARBITER_STATES[key] = state
+        return state
+
+
+def reset_arbiter_states() -> None:
+    """Clear process-wide arbitration lease state (tests/configuration reloads)."""
+    with _ARBITER_STATES_LOCK:
+        _ARBITER_STATES.clear()
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -54,8 +96,11 @@ def _validate_admin_url(url: str) -> str:
         raise ValueError("admin_url must not embed credentials")
     host = _normalize_host(parts.hostname)
     address = _parse_host(host)
-    if address is not None and address.is_link_local:
-        raise ValueError(f"admin_url must not target link-local address: {host!r}")
+    if _is_forbidden_target_ip(address):
+        raise ValueError(
+            "admin_url must not target link-local, unspecified, or multicast "
+            f"address: {host!r}"
+        )
     if not (
         _is_loopback_host(host)
         or _is_private_network_host(host)
@@ -91,7 +136,7 @@ class StrataArbiter:
         self._min_free_gb = min_free_gb
         self._load_timeout_s = load_timeout_s
 
-    def _post(self, path: str, timeout: int = 60) -> dict:
+    def _post(self, path: str, timeout: int = 60) -> dict[str, Any]:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirectHandler()
         )
@@ -99,30 +144,58 @@ class StrataArbiter:
             f"{self._admin_url}{path}", method="POST", data=b""
         )
         with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(_MAX_ADMIN_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_ADMIN_RESPONSE_BYTES:
+            raise ValueError(
+                f"admin_url response exceeds {_MAX_ADMIN_RESPONSE_BYTES} bytes"
+            )
+        if not raw.strip():
+            return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
 
     @contextlib.contextmanager
     def heavy_step(self) -> Iterator[None]:
-        """内存密集步骤包裹器：不足则卸载模型，完成后恢复。"""
-        if not self._enabled or available_memory_gb() >= self._min_free_gb:
+        """内存密集步骤包裹器：不足则卸载模型，所有并发重步骤结束后再恢复。"""
+        if not self._enabled:
             yield
             return
-        logger.info(
-            "arbitration: free %.1fG < %.1fG — unloading Strata",
-            available_memory_gb(),
-            self._min_free_gb,
-        )
-        try:
-            self._post("/unload")
-        except (OSError, ValueError) as exc:
-            logger.warning("arbitration: unload failed (%s) — proceeding", exc)
+        state = _state_for(self._admin_url)
+        held_lease = False
+        with state.lock:
+            if state.unloaded:
+                state.active_steps += 1
+                held_lease = True
+            else:
+                free_gb = available_memory_gb()
+                if free_gb < self._min_free_gb:
+                    logger.info(
+                        "arbitration: free %.1fG < %.1fG — unloading Strata",
+                        free_gb,
+                        self._min_free_gb,
+                    )
+                    try:
+                        self._post("/unload")
+                    except (OSError, ValueError, http.client.HTTPException) as exc:
+                        logger.warning("arbitration: unload failed (%s) — proceeding", exc)
+                    else:
+                        state.unloaded = True
+                        state.active_steps = 1
+                        held_lease = True
+        if not held_lease:
             yield
             return
         try:
             yield
         finally:
-            try:
-                self._post("/load", timeout=self._load_timeout_s)
-                logger.info("arbitration: Strata reloaded")
-            except (OSError, ValueError) as exc:
-                logger.warning("arbitration: reload failed (%s) — LLM 降级直至手动恢复", exc)
+            with state.lock:
+                state.active_steps = max(0, state.active_steps - 1)
+                if state.active_steps == 0 and state.unloaded:
+                    state.unloaded = False
+                    try:
+                        self._post("/load", timeout=self._load_timeout_s)
+                        logger.info("arbitration: Strata reloaded")
+                    except (OSError, ValueError, http.client.HTTPException) as exc:
+                        logger.warning(
+                            "arbitration: reload failed (%s) — LLM 降级直至手动恢复", exc
+                        )

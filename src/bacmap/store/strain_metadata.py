@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -82,6 +83,125 @@ METADATA_FIELDS = [
 
 # 保持单一定义源：核心写入列 = strain_id + METADATA_FIELDS（顺序不影响 SQL 绑定）。
 _CORE_COLUMNS = ["strain_id", *METADATA_FIELDS]
+
+
+def _normalize_patient_age(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"invalid patient_age (bool is not allowed): {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"invalid patient_age: {value!r}")
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError as exc:
+            raise ValueError(f"invalid patient_age: {value!r}") from exc
+    raise ValueError(f"invalid patient_age: {value!r}")
+
+
+def _has_non_finite_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, list):
+        return any(_has_non_finite_float(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_non_finite_float(item) for item in value.values())
+    return False
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(left[key], right[key]) for key in left
+        )
+    return bool(left == right)
+
+
+def _extra_search_clauses(
+    extra: dict[str, Any],
+) -> tuple[list[str], list[Any], list[tuple[str, Any]]] | None:
+    """Build SQL clauses/params and optional Python post-filters for ``extra`` search.
+
+    Returns ``None`` when any query value contains a non-finite float (cannot match
+    stored RFC 8259 JSON written with ``allow_nan=False``).
+    """
+    conditions: list[str] = []
+    params: list[Any] = []
+    post_filters: list[tuple[str, Any]] = []
+    for k, v in extra.items():
+        if not isinstance(k, str) or not k or "\x00" in k:
+            raise ValueError(f"invalid extra search key: {k!r}")
+        escaped = k.replace("\\", "\\\\").replace('"', '\\"')
+        path = f'$."{escaped}"'
+        # 历史/外部损坏的 extra 不是合法 JSON：短路保护避免整次查询
+        # 抛 sqlite3.OperationalError: malformed JSON；同时按 json_type
+        # 区分 JSON boolean / number / null / text / array / object。
+        if v is None:
+            conditions.append(
+                "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                " THEN json_type(extra, ?) ELSE NULL END = 'null'"
+            )
+            params.append(path)
+        elif isinstance(v, bool):
+            conditions.append(
+                "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                " THEN json_type(extra, ?) ELSE NULL END = ?"
+            )
+            params.extend((path, "true" if v else "false"))
+        elif isinstance(v, (int, float)):
+            if isinstance(v, float) and not math.isfinite(v):
+                return None
+            conditions.append(
+                "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                " AND json_type(extra, ?) IN ('integer', 'real')"
+                " THEN json_extract(extra, ?) ELSE NULL END = ?"
+            )
+            params.extend((path, path, v))
+        elif isinstance(v, str):
+            conditions.append(
+                "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                " AND json_type(extra, ?) = 'text'"
+                " THEN json_extract(extra, ?) ELSE NULL END = ?"
+            )
+            params.extend((path, path, v))
+        elif isinstance(v, (list, dict)):
+            if _has_non_finite_float(v):
+                return None
+            try:
+                json.dumps(v, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid extra search value for {k!r}: {exc}"
+                ) from exc
+            conditions.append(
+                "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
+                " THEN json_type(extra, ?) ELSE NULL END = ?"
+            )
+            params.extend((path, "array" if isinstance(v, list) else "object"))
+            post_filters.append((k, v))
+        else:
+            raise ValueError(
+                f"unsupported extra search value type for {k!r}: {type(v).__name__}"
+            )
+    return conditions, params, post_filters
 
 
 @dataclass
@@ -230,9 +350,16 @@ class StrainMetadataService:
                 merged_extra = {**explicit_extra, **extra}
             else:
                 core, extra = self._split_core_extra(data)
+                if "sample_id" in core and not core["sample_id"]:
+                    if existing is not None:
+                        core.pop("sample_id")
+                    else:
+                        core["sample_id"] = strain_id
                 merged_extra = {**existing_extra, **extra}
 
             now = datetime.now(UTC).isoformat()
+            if "patient_age" in core:
+                core["patient_age"] = _normalize_patient_age(core["patient_age"])
             core["strain_id"] = strain_id
             core["extra"] = (
                 json.dumps(merged_extra, ensure_ascii=False, allow_nan=False)
@@ -285,6 +412,8 @@ class StrainMetadataService:
         extra: dict[str, Any] | None = None,
         limit: int = 100,
     ) -> list[StrainMeta]:
+        if limit <= 0:
+            return []
         conditions = []
         params: list[Any] = []
 
@@ -304,21 +433,29 @@ class StrainMetadataService:
             conditions.append("isolation_date <= ?")
             params.append(isolation_date_to)
 
+        post_filters: list[tuple[str, Any]] = []
         if extra:
-            for k, v in extra.items():
-                if not isinstance(k, str) or not k or "\x00" in k:
-                    raise ValueError(f"invalid extra search key: {k!r}")
-                escaped = k.replace("\\", "\\\\").replace('"', '\\"')
-                # 历史/外部损坏的 extra 不是合法 JSON：短路保护避免整次查询
-                # 抛 sqlite3.OperationalError: malformed JSON。
-                conditions.append(
-                    "CASE WHEN extra IS NOT NULL AND json_valid(extra)"
-                    " THEN json_extract(extra, ?) ELSE NULL END = ?"
-                )
-                params.append(f'$."{escaped}"')
-                params.append(v)
+            built = _extra_search_clauses(extra)
+            if built is None:
+                return []
+            extra_conds, extra_params, post_filters = built
+            conditions.extend(extra_conds)
+            params.extend(extra_params)
 
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        if post_filters:
+            sql = f"SELECT * FROM strain_metadata{where} ORDER BY isolation_date DESC"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
+            matched: list[StrainMeta] = []
+            for row in self._conn.execute(sql, params):
+                meta = self._row_to_meta(row)
+                if all(
+                    fk in meta.extra and _json_equal(meta.extra[fk], fv)
+                    for fk, fv in post_filters
+                ):
+                    matched.append(meta)
+                    if len(matched) >= limit:
+                        break
+            return matched
         sql = f"SELECT * FROM strain_metadata{where} ORDER BY isolation_date DESC LIMIT ?"  # noqa: S608 — 片段为模块内常量/占位符拼装，值一律 ? 绑定
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
@@ -329,6 +466,8 @@ class StrainMetadataService:
         return cur.rowcount > 0
 
     def list_all(self, limit: int = 100) -> list[StrainMeta]:
+        if limit <= 0:
+            return []
         rows = self._conn.execute(
             "SELECT * FROM strain_metadata ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
@@ -342,7 +481,7 @@ class StrainMetadataService:
             self._conn.execute("BEGIN IMMEDIATE")
         count = 0
         try:
-            with open(tsv_path, newline="", encoding="utf-8") as f:
+            with open(tsv_path, newline="", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f, delimiter="\t")
                 for row in reader:
                     strain_id = row.get("strain_id") or row.get("sample") or ""

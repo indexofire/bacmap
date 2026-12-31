@@ -381,3 +381,90 @@ class TestAccountsModeChat:
         assert events[-1]["type"] == "RUN_FINISHED"
         detail = client.get(f"/api/v1/chat/sessions/{sid}").json()
         assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
+
+
+class TestChatInvalidLlmConfigHandling:
+    @pytest.mark.parametrize(
+        ("toml_extra", "expected_hint"),
+        [
+            ("[llm]\nunknown_key = 1\n", "unknown_key"),
+            (
+                '[llm.endpoints.c]\nlocation = "cloud"\n'
+                'base_url = "http://api.example.com/v1"\nmodel = "m"\n'
+                '[llm.routing]\nchat = "c"\n',
+                "https://",
+            ),
+            (
+                '[llm.data_policy]\ncloud_max_data_class = "D3"\n',
+                "cloud_max_data_class=D3",
+            ),
+            (
+                '[llm.data_policy]\ncloud_max_data_class = "BAD_LEVEL"\n',
+                "BAD_LEVEL",
+            ),
+            (
+                '[llm.endpoints.l]\nlocation = "local"\n'
+                'base_url = "http://192.168.1.10:8080/v1"\nmodel = "m"\n'
+                '[llm.routing]\nchat = "l"\n',
+                "回环",
+            ),
+        ],
+    )
+    def test_invalid_llm_config_returns_400_not_500_on_session_and_run(
+        self, chat_env, toml_extra: str, expected_hint: str
+    ):
+        from bacmap.store.chat import ChatStore
+
+        home, monkeypatch = chat_env
+        cfg_path = _write_config(home, "builtin", toml_extra)
+        monkeypatch.setenv("BACMAP_CONFIG", str(cfg_path))
+        with ChatStore(home / "data" / "bacmap.sqlite") as store:
+            existing = store.create_session("local", title="old", backend_id="builtin")
+
+        client = TestClient(
+            create_app(eng.DbosTaskEngine(home)),
+            base_url="http://127.0.0.1:8800",
+            raise_server_exceptions=False,
+        )
+
+        cfg_resp = client.get("/api/v1/chat/config")
+        assert cfg_resp.status_code == 200
+        builtin = cfg_resp.json()["backends"][0]
+        assert builtin["available"] is False
+        assert builtin["reason"].startswith("LLM 配置无效：")
+        assert expected_hint in builtin["reason"]
+        assert str(home) not in builtin["reason"]
+
+        created = client.post("/api/v1/chat/sessions", json={"backend_id": "builtin"})
+        assert created.status_code == 400, created.text
+        err = created.json()["error"]
+        assert err.startswith("LLM 配置无效：")
+        assert expected_hint in err
+        assert str(home) not in err
+
+        patched = client.patch(
+            f"/api/v1/chat/sessions/{existing.session_id}",
+            json={"backend_id": "builtin"},
+        )
+        assert patched.status_code == 400, patched.text
+        assert expected_hint in patched.json()["error"]
+
+        run = client.post(
+            f"/api/v1/chat/sessions/{existing.session_id}/run",
+            json={"message": "你好", "backend_id": "builtin"},
+        )
+        assert run.status_code == 400, run.text
+        assert expected_hint in run.json()["error"]
+
+    def test_lowercase_data_class_normalized_in_llm_config(self, tmp_path: Path):
+        from bacmap.agent.llm.endpoints import load_llm_config
+        from bacmap.tools.spec import DataClass
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            '[llm.data_policy]\ncloud_max_data_class = "d2"\nai_max_data_class = "d3"\n',
+            encoding="utf-8",
+        )
+        cfg = load_llm_config(cfg_file)
+        assert cfg.policy.cloud_max_data_class == DataClass.D2
+        assert cfg.policy.ai_max_data_class == DataClass.D3

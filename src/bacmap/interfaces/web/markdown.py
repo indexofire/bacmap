@@ -17,6 +17,7 @@ _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _CODE = re.compile(r"`([^`]+)`")
 _BOLD = re.compile(r"\*\*([^*]+)\*\*")
 _ITALIC = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
+_PLACEHOLDER = re.compile(r"\x00MDPH(\d+)\x00")
 
 
 def _is_table_sep(line: str) -> bool:
@@ -43,7 +44,9 @@ def _safe_url(raw: str) -> str | None:
 
 
 def _inline(text: str) -> str:
-    escaped = html.escape(text, quote=False)
+    # Replace U+0000 per CommonMark §2.3 so untrusted input can never collide
+    # with our internal \x00MDPH{idx}\x00 placeholder sentinel.
+    escaped = html.escape(text.replace("\x00", "\ufffd"), quote=False)
     placeholders: list[str] = []
 
     def _stash(html_fragment: str) -> str:
@@ -67,8 +70,15 @@ def _inline(text: str) -> str:
     escaped = _BOLD.sub(lambda m: f"<strong>{m.group(1)}</strong>", escaped)
     escaped = _ITALIC.sub(lambda m: f"<em>{m.group(1)}</em>", escaped)
 
-    for idx, fragment in reversed(list(enumerate(placeholders))):
-        escaped = escaped.replace(f"\x00MDPH{idx}\x00", fragment)
+    if placeholders:
+        def _restore(match: re.Match[str]) -> str:
+            return placeholders[int(match.group(1))]
+
+        # Linear-time unstash; at most 2 levels of nesting exist (link -> inline code).
+        for _ in range(2):
+            if "\x00MDPH" not in escaped:
+                break
+            escaped = _PLACEHOLDER.sub(_restore, escaped)
     return escaped
 
 
@@ -145,7 +155,12 @@ def _paragraph(lines: list[str], start: int) -> tuple[str, int]:
 
 def render_markdown(text: str) -> str:
     """Render a safe HTML subset; never emits raw input HTML."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = (
+        text.replace("\x00", "\ufffd")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .split("\n")
+    )
     out: list[str] = []
     index = 0
     while index < len(lines):

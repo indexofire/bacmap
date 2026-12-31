@@ -11,9 +11,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+MAX_HISTOGRAM_BINS = 1000
+
 
 class ToolInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class BioSeqStatsInput(ToolInput):
@@ -22,7 +24,10 @@ class BioSeqStatsInput(ToolInput):
         default=None, description="File format. 'auto' detects from extension (default)."
     )
     histogram_bins: int | None = Field(
-        default=None, ge=1, description="Number of bins for length/quality histograms."
+        default=None,
+        ge=1,
+        le=MAX_HISTOGRAM_BINS,
+        description="Number of bins for length/quality histograms (1..1000).",
     )
 
 

@@ -11,14 +11,18 @@ classes stay server-side (ADR-12/16/21).
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from bacmap import __version__
@@ -301,6 +305,7 @@ class DoctorResult(BaseModel):
 
 MAX_HASH_BYTES = 16 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _sha256_text(text: str) -> str:
@@ -309,16 +314,31 @@ def _sha256_text(text: str) -> str:
 
 def _sha256_file(path: Path, *, max_bytes: int = MAX_HASH_BYTES) -> str:
     """Hash a regular file with a hard size bound (no symlink following)."""
-    st = path.lstat()
-    if path.is_symlink():
-        raise OSError(f"refusing to hash symlink: {path}")
-    if not path.is_file():
-        raise OSError(f"not a regular file: {path}")
-    if st.st_size > max_bytes:
-        raise OSError(f"file exceeds hash size bound ({max_bytes} bytes): {path}")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(f"refusing to hash symlink: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise OSError(f"file exceeds hash size bound ({max_bytes} bytes): {path}")
+    except BaseException:
+        os.close(fd)
+        raise
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
+    total = 0
+    with os.fdopen(fd, "rb") as handle:
+        while True:
+            chunk = handle.read(min(1 << 20, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"file exceeds hash size bound ({max_bytes} bytes): {path}")
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -625,7 +645,9 @@ def _atomic_write_many(
     completed = False
     try:
         try:
-            existing = [t for t, _ in targets if t.exists()] + list(stale)
+            existing = [t for t, _ in targets if t.exists()] + [
+                s for s in stale if s.exists()
+            ]
             _backup_existing(existing, backups)
             removed_stale = _apply_writes(staged, stale, backups)
         except BaseException:
@@ -802,6 +824,52 @@ def _verify_installed_instructions(
         )
 
 
+def _check_stale_skill_candidate(
+    candidate: Path,
+    *,
+    base_r: Path,
+    root: Path,
+    portable_root: Path,
+    expected_files: set[Path],
+    current_roles: set[str],
+    errors: list[str],
+) -> None:
+    if candidate.is_symlink():
+        return
+    try:
+        resolved = candidate.resolve()
+        st = candidate.stat()
+    except (OSError, RuntimeError):
+        return
+    if resolved in expected_files or base_r not in resolved.parents:
+        return
+    if st.st_size > MAX_HASH_BYTES:
+        errors.append(f"stale skill file too large to verify: {candidate}")
+        return
+    role = candidate.parent.name
+    try:
+        text = candidate.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    if role in current_roles and text == roledef.skill_markdown(role):
+        errors.append(
+            f"stale generated skill file not owned by manifest: {candidate}"
+        )
+    elif role not in current_roles and root == portable_root:
+        # Portable copy is bacmap-owned; detect removed-role leftovers.
+        try:
+            meta, _body = roledef._split_skill_frontmatter(text)
+        except (ValueError, yaml.YAMLError) as exc:
+            errors.append(
+                f"corrupt stale skill file for unknown role {role!r} ({candidate}): {exc}"
+            )
+            return
+        if meta.get("name") == role and "version" in meta:
+            errors.append(
+                f"stale skill file for unknown role {role!r}: {candidate}"
+            )
+
+
 def _scan_stale_generated_skills(
     base: Path,
     spec: HarnessSpec,
@@ -810,7 +878,9 @@ def _scan_stale_generated_skills(
     errors: list[str],
 ) -> None:
     """Detect generated SKILL.md files under convention roots absent from manifest."""
-    roots: set[Path] = set()
+    base_r = base.resolve()
+    portable_root = (base / SKILLS_REL).resolve()
+    roots: set[Path] = {portable_root}
     try:
         if scope in spec.instructions:
             skills_rel = Path(spec.skills.get(scope) or SKILLS_REL)
@@ -818,7 +888,6 @@ def _scan_stale_generated_skills(
                 roots.add((base / skills_rel).resolve())
     except (KeyError, ValueError):
         pass
-    roots.add((base / SKILLS_REL).resolve())
     current_roles = set(roledef.list_roles())
     for root in roots:
         if not root.is_dir():
@@ -828,30 +897,15 @@ def _scan_stale_generated_skills(
         except OSError:
             continue
         for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-            except (OSError, RuntimeError):
-                continue
-            if resolved in expected_files:
-                continue
-            if base.resolve() not in resolved.parents:
-                continue
-            role = candidate.parent.name
-            try:
-                text = candidate.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if role in current_roles and text == roledef.skill_markdown(role):
-                errors.append(
-                    f"stale generated skill file not owned by manifest: {candidate}"
-                )
-            elif role not in current_roles and root == (base / SKILLS_REL).resolve():
-                # Portable copy is bacmap-owned; detect removed-role leftovers.
-                meta, _body = roledef._split_skill_frontmatter(text)
-                if meta.get("name") == role and "version" in meta:
-                    errors.append(
-                        f"stale skill file for unknown role {role!r}: {candidate}"
-                    )
+            _check_stale_skill_candidate(
+                candidate,
+                base_r=base_r,
+                root=root,
+                portable_root=portable_root,
+                expected_files=expected_files,
+                current_roles=current_roles,
+                errors=errors,
+            )
 
 
 def _verify_manifest_files(
@@ -863,8 +917,9 @@ def _verify_manifest_files(
         return expected_files
     for entry in entries:
         if not isinstance(entry, dict):
+            errors.append("manifest file entry must be an object")
             continue
-        expected = str(entry.get("sha256") or "")
+        expected = str(entry.get("sha256") or "").strip().lower()
         try:
             path = _resolve_manifest_entry(base, entry.get("path"))
         except InstallError as exc:
@@ -877,12 +932,15 @@ def _verify_manifest_files(
         if not path.is_file():
             errors.append(f"missing file: {path}")
             continue
+        if not _SHA256_HEX_RE.fullmatch(expected):
+            errors.append(f"manifest entry missing or invalid sha256: {path}")
+            continue
         try:
             actual = _sha256_file(path)
         except OSError as exc:
             errors.append(f"cannot verify file {path}: {exc}")
             continue
-        if expected and actual != expected:
+        if actual != expected:
             errors.append(f"modified file: {path}")
     return expected_files
 
@@ -909,13 +967,16 @@ def _verify_manifest_skills(
         if not skill_path.is_file() or skill_path.is_symlink():
             continue
         try:
-            if skill_path.stat().st_size <= MAX_HASH_BYTES:
-                actual_text = skill_path.read_text(encoding="utf-8")
-                if actual_text != roledef.skill_markdown(role):
-                    warnings.append(
-                        f"skill differs from current bacmap content: {skill_path}"
-                    )
-        except OSError:
+            if skill_path.stat().st_size > MAX_HASH_BYTES:
+                errors.append(f"skill file too large to verify: {skill_path}")
+                continue
+            actual_text = skill_path.read_text(encoding="utf-8")
+            if actual_text != roledef.skill_markdown(role):
+                warnings.append(
+                    f"skill differs from current bacmap content: {skill_path}"
+                )
+        except (OSError, ValueError) as exc:
+            errors.append(f"cannot verify skill file {skill_path}: {exc}")
             continue
 
 
@@ -957,7 +1018,9 @@ def doctor(target: str | Path | None = None) -> DoctorResult:
             f"installed by bacmap {installed_version or '?'}; current {__version__}; "
             "re-run `bacmap agent install`"
         )
-    if harness:
+    if not harness.strip():
+        errors.append("manifest missing harness name")
+    else:
         try:
             spec = get_harness(harness)
         except InstallError:

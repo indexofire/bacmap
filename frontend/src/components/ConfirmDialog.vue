@@ -101,15 +101,28 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
     <template v-if="open">
       <div class="overlay" @click="cancel" />
       <div
-        class="modal"
+        class="modal modal--confirm"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"
         @keydown.esc.stop="cancel"
       >
-        <h2 :id="titleId" class="modal__title">{{ title }}</h2>
-        <p v-if="message" class="card__hint" style="margin: 8px 0 12px; white-space: pre-wrap">{{ message }}</p>
-        <p v-if="detail" class="form-error" style="margin: 0 0 12px" role="alert">{{ detail }}</p>
+        <div class="modal__head">
+          <h2 :id="titleId" class="modal__title">{{ title }}</h2>
+          <button
+            class="icon-btn"
+            type="button"
+            aria-label="关闭"
+            :disabled="busy"
+            @click="cancel"
+          >
+            <Icon name="x" :size="15" />
+          </button>
+        </div>
+
+        <p v-if="message" class="confirm-dialog__message">{{ message }}</p>
+        <p v-if="detail" class="form-error confirm-dialog__detail" role="alert">{{ detail }}</p>
+
         <div v-if="showReason" class="field">
           <label class="field__label" :for="`${titleId}-reason`">
             {{ reasonLabel }}
@@ -139,7 +152,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
             @input="emit('update:reason', ($event.target as HTMLTextAreaElement).value)"
           />
         </div>
-        <div class="form__actions" style="margin-top: 16px; justify-content: flex-end">
+
+        <div class="form__actions confirm-dialog__foot">
           <button class="btn btn--ghost" type="button" :disabled="busy" @click="cancel">
             <Icon name="x" :size="13" />
             {{ cancelLabel }}
@@ -161,3 +175,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
     </template>
   </Teleport>
 </template>
+
+<style scoped>
+.confirm-dialog__message {
+  margin: 0 0 14px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.confirm-dialog__detail {
+  margin: 0 0 14px;
+}
+
+.confirm-dialog__foot {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  justify-content: flex-end;
+}
+</style>

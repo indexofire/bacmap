@@ -658,59 +658,59 @@ class TestWebExternalModes:
 
     def test_mode_both_admin_sees_and_runs_external(self, env):
         home, tmp_path, monkeypatch = env
-        client = self._app(home, tmp_path, monkeypatch, mode="both")
-        caps = client.get("/api/v1/capabilities").json()
-        ids = {b["id"]: b for b in caps["chat"]["backends"]}
-        assert "builtin" in ids and "dsh" in ids
-        assert ids["dsh"]["available"] is True
-        assert ids["dsh"]["protocol"] == "dsh"
+        with self._app(home, tmp_path, monkeypatch, mode="both") as client:
+            caps = client.get("/api/v1/capabilities").json()
+            ids = {b["id"]: b for b in caps["chat"]["backends"]}
+            assert "builtin" in ids and "dsh" in ids
+            assert ids["dsh"]["available"] is True
+            assert ids["dsh"]["protocol"] == "dsh"
 
-        sid = client.post("/api/v1/chat/sessions", json={}).json()["session_id"]
-        run = client.post(
-            f"/api/v1/chat/sessions/{sid}/run",
-            json={"message": "你好", "backend_id": "dsh"},
-        )
-        assert run.status_code == 200
-        assert "RUN_STARTED" in run.text
-        assert "bacmap.plan_card" in run.text
-        assert "RUN_FINISHED" in run.text
-        # 持久化的 assistant 消息带外部卡片
-        detail = client.get(f"/api/v1/chat/sessions/{sid}").json()
-        assistant = detail["messages"][-1]
-        assert assistant["backend_id"] == "dsh"
-        assert any(c.get("kind") == "bacmap.plan_card" for c in assistant["cards"])
+            sid = client.post("/api/v1/chat/sessions", json={}).json()["session_id"]
+            run = client.post(
+                f"/api/v1/chat/sessions/{sid}/run",
+                json={"message": "你好", "backend_id": "dsh"},
+            )
+            assert run.status_code == 200
+            assert "RUN_STARTED" in run.text
+            assert "bacmap.plan_card" in run.text
+            assert "RUN_FINISHED" in run.text
+            # 持久化的 assistant 消息带外部卡片
+            detail = client.get(f"/api/v1/chat/sessions/{sid}").json()
+            assistant = detail["messages"][-1]
+            assert assistant["backend_id"] == "dsh"
+            assert any(c.get("kind") == "bacmap.plan_card" for c in assistant["cards"])
 
     def test_mode_both_user_role_cannot_use_external(self, env):
         home, tmp_path, monkeypatch = env
-        client = self._app(home, tmp_path, monkeypatch, mode="both", auth="accounts")
-        db = home / "data" / "bacmap.sqlite"
-        with UserService(db) as users:
-            users.create("admin", "admin-pass", Role.ADMIN)
-            users.create("alice", "alice-pass", Role.USER)
+        with self._app(home, tmp_path, monkeypatch, mode="both", auth="accounts") as client:
+            db = home / "data" / "bacmap.sqlite"
+            with UserService(db) as users:
+                users.create("admin", "admin-pass", Role.ADMIN)
+                users.create("alice", "alice-pass", Role.USER)
 
-        resp = client.post(
-            "/api/v1/auth/login",
-            json={"username": "alice", "password": "alice-pass", "next": "/console/"},
-        )
-        assert resp.status_code == 200
-        caps = client.get("/api/v1/capabilities").json()
-        ids = [b["id"] for b in caps["chat"]["backends"]]
-        assert "dsh" not in ids
-        assert "builtin" in ids
+            resp = client.post(
+                "/api/v1/auth/login",
+                json={"username": "alice", "password": "alice-pass", "next": "/console/"},
+            )
+            assert resp.status_code == 200
+            caps = client.get("/api/v1/capabilities").json()
+            ids = [b["id"] for b in caps["chat"]["backends"]]
+            assert "dsh" not in ids
+            assert "builtin" in ids
 
-        sid = client.post(
-            "/api/v1/chat/sessions", json={}, headers=_csrf(client)
-        ).json()["session_id"]
-        run = client.post(
-            f"/api/v1/chat/sessions/{sid}/run",
-            json={"message": "hi", "backend_id": "dsh"},
-            headers=_csrf(client),
-        )
-        assert run.status_code in (400, 403, 404)
+            sid = client.post(
+                "/api/v1/chat/sessions", json={}, headers=_csrf(client)
+            ).json()["session_id"]
+            run = client.post(
+                f"/api/v1/chat/sessions/{sid}/run",
+                json={"message": "hi", "backend_id": "dsh"},
+                headers=_csrf(client),
+            )
+            assert run.status_code in (400, 403, 404)
 
     def test_mode_external_hides_builtin(self, env):
         home, tmp_path, monkeypatch = env
-        client = self._app(home, tmp_path, monkeypatch, mode="external")
-        caps = client.get("/api/v1/capabilities").json()
-        ids = [b["id"] for b in caps["chat"]["backends"]]
-        assert ids == ["dsh"]
+        with self._app(home, tmp_path, monkeypatch, mode="external") as client:
+            caps = client.get("/api/v1/capabilities").json()
+            ids = [b["id"] for b in caps["chat"]["backends"]]
+            assert ids == ["dsh"]

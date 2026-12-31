@@ -14,13 +14,20 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bacmap.store.users import Role, UserService, hash_password, verify_password
+from bacmap.store.users import (
+    Role,
+    UserService,
+    hash_password,
+    validate_username,
+    verify_password,
+)
 
 PERSONAL_FILE = "personal.json"
 PERSONAL_USERNAME = "owner"
@@ -42,10 +49,30 @@ def personal_path(home: Path | str) -> Path:
 
 def _read(home: Path | str) -> dict[str, Any] | None:
     path = personal_path(home)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    fh = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        raw = json.load(fh)
     except (OSError, ValueError):
         return None
+    finally:
+        if fh is not None:
+            fh.close()
+        elif fd >= 0:
+            os.close(fd)
     return raw if isinstance(raw, dict) else None
 
 
@@ -53,11 +80,14 @@ def load_personal(home: Path | str) -> PersonalAccess | None:
     raw = _read(home)
     if raw is None:
         return None
+    key_hash = raw.get("key_hash")
+    if not isinstance(key_hash, str) or not key_hash.strip():
+        return None
     try:
         return PersonalAccess(
             version=int(raw.get("version") or 1),
             username=str(raw.get("username") or PERSONAL_USERNAME),
-            key_hash=str(raw["key_hash"]),
+            key_hash=key_hash,
             created_at=str(raw.get("created_at") or ""),
             rotated_at=str(raw.get("rotated_at") or ""),
         )
@@ -70,25 +100,38 @@ def personal_ready(home: Path | str) -> bool:
     return bool(access and access.key_hash)
 
 
-def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write(
+    path: Path, payload: dict[str, Any], *, exclusive: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=".personal-",
-        suffix=".tmp",
-        delete=False,
-    ) as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        fh.flush()
-        os.fsync(fh.fileno())
-        temp_name = fh.name
+    temp_name: str | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".personal-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            temp_name = fh.name
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(temp_name, 0o600)
-        os.replace(temp_name, path)
+        if exclusive:
+            try:
+                os.link(temp_name, path)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    "personal access key already exists; use --rotate to replace it"
+                ) from exc
+        else:
+            os.replace(temp_name, path)
     finally:
-        if os.path.exists(temp_name):
+        if temp_name is not None and (
+            os.path.exists(temp_name) or os.path.islink(temp_name)
+        ):
             os.unlink(temp_name)
 
 
@@ -100,18 +143,25 @@ def ensure_personal_owner(
     已存在同名账号但不是 admin/已被停用时**拒绝**而不是静默提权——否则在
     组织部署上误跑 ``personal init`` 会把一个普通账号变成管理员。
     """
-    target_user = (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
+    target_user = validate_username(
+        (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
+    )
     db = Path(home) / "data" / "bacmap.sqlite"
     with UserService(db) as users:
         user = users.get_by_username(target_user)
         if user is None:
-            users.create(
-                target_user,
-                secrets.token_urlsafe(32),
-                Role.ADMIN,
-                "Personal owner",
-            )
-            return
+            try:
+                users.create(
+                    target_user,
+                    secrets.token_urlsafe(32),
+                    Role.ADMIN,
+                    "Personal owner",
+                )
+                return
+            except ValueError:
+                user = users.get_by_username(target_user)
+                if user is None:
+                    raise
         if user.role is not Role.ADMIN or user.disabled:
             raise ValueError(
                 f"account {target_user!r} already exists "
@@ -125,11 +175,13 @@ def create_personal(
 ) -> tuple[str, PersonalAccess]:
     """创建/轮换访问密钥；返回 (明文密钥, 记录)。明文不落盘。"""
     path = personal_path(home)
-    if path.exists() and not rotate:
+    if (path.exists() or path.is_symlink()) and not rotate:
         raise FileExistsError(
             "personal access key already exists; use --rotate to replace it"
         )
-    target_username = (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
+    target_username = validate_username(
+        (username or PERSONAL_USERNAME).strip() or PERSONAL_USERNAME
+    )
     previous = _read(home) or {}
     ensure_personal_owner(home, username=target_username)
     key = ACCESS_KEY_PREFIX + secrets.token_urlsafe(32)
@@ -142,7 +194,7 @@ def create_personal(
         "created_at": str(previous.get("created_at") or now),
         "rotated_at": now if previous else "",
     }
-    _atomic_write(path, payload)
+    _atomic_write(path, payload, exclusive=not rotate)
     if rotate:
         db = Path(home) / "data" / "bacmap.sqlite"
         if db.is_file():
@@ -154,8 +206,7 @@ def create_personal(
                 for uname in usernames:
                     account = users.get_by_username(uname)
                     if account is not None:
-                        users.revoke_user_sessions(account.user_id)
-                        users.revoke_user_tokens(account.user_id)
+                        users.revoke_user_credentials(account.user_id)
     access = PersonalAccess(
         version=1,
         username=str(payload["username"]),

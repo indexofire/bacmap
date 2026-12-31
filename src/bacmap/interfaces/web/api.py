@@ -17,6 +17,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
@@ -84,6 +85,7 @@ from bacmap.interfaces.web.curate import build_curate_routes
 from bacmap.interfaces.web.imports import build_import_routes
 from bacmap.interfaces.web.payloads import (
     approval_payload,
+    ensure_safe_species_db_selectors,
     fields_from_text,
     submit_task_payload,
 )
@@ -135,16 +137,32 @@ def _clear_login_failures(key: str) -> None:
     clear_login_failures(key)
 
 
+def _reject_bool_int(value: Any, *, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must not be a boolean")
+    return value
+
+
 class ConfirmBody(BaseModel):
     version: int
     plan_hash: str = Field(min_length=12, max_length=64)
     # 仅旧模式兼容；accounts 模式下服务端用登录主体覆盖。
     confirmer: str = Field(default="web", max_length=64)
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def _reject_bool_version(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="version")
+
 
 class RejectBody(BaseModel):
     version: int
     reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _reject_bool_version(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="version")
 
 
 class TaskSubmitBody(BaseModel):
@@ -155,8 +173,12 @@ class TaskSubmitBody(BaseModel):
     species_mode: str | None = None
     species_escalation: bool | None = None
     species_mode_max: str | None = None
+    species_db: list[str] | str | None = None
     taxonomy_validation: bool | None = None
     pipeline: str | None = None
+    skip_steps: list[str] | None = None
+    tool_params: dict[str, Any] | None = None
+    input_assumptions: list[str] | None = None
 
 
 class SelectionUpdateBody(BaseModel):
@@ -233,6 +255,11 @@ class UserPasswordBody(BaseModel):
 class TokenCreateBody(BaseModel):
     name: str = ""
     expires_days: int = Field(default=0, ge=0, le=3650)
+
+    @field_validator("expires_days", mode="before")
+    @classmethod
+    def _reject_bool_expires_days(cls, value: Any) -> Any:
+        return _reject_bool_int(value, field_name="expires_days")
 
 
 def _require_csrf(request: Request) -> None:
@@ -833,57 +860,114 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             ],
         }
 
-    @router.get("/samples")
-    def list_samples(
-        request: Request,
-        cursor: str | None = None,
-        limit: int = 50,
-        offset: int | None = None,
-        sort: str = "sample_id",
-        order: str = "asc",
-        q: str = "",
-        species: str = "",
-        serotype: str = "",
-        mlst_st: str = "",
-        amr_gene: str = "",
-    ) -> dict[str, Any]:
-        require_permission(request, Permission.DATA_READ)
-        owner = scoped_owner(request)
-        if order not in ("asc", "desc"):
-            raise HTTPException(400, f"unknown order: {order}")
-        # 有索引时走 SQL（10 万级仍毫秒级）；索引尚未回填的旧数据根回退文件扫描。
-        from bacmap.store.strain_index import StrainGenotypeIndex
+    def _indexed_cursor_page(
+        index: Any,
+        *,
+        cursor: str,
+        limit: int,
+        query: str,
+        species: str,
+        serotype: str,
+        mlst_st: str,
+        amr_gene: str,
+        qc_status: str,
+        owner_user_id: str | None,
+    ) -> tuple[list[dict[str, Any]], int, str | None]:
+        # Single owner-sync + indexed B-tree range scan (g.strain_id > cursor)
+        # instead of looping offset=0/500/1000... and attaching genes to discarded rows.
+        index.sync_owners_from_data_db()
+        where, params = index._sample_filters(
+            query=query,
+            species=species,
+            serotype=serotype,
+            mlst_st=mlst_st,
+            amr_gene=amr_gene,
+            qc_status=qc_status,
+            owner_user_id=owner_user_id,
+        )
+        total_row = index._conn.execute(
+            f"SELECT COUNT(*) FROM strain_genotype_index g{where}",  # noqa: S608 — fixed static clauses from _sample_filters
+            params,
+        ).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        cursor_where = f"{where} AND g.strain_id > ?" if where else " WHERE g.strain_id > ?"
+        rows = index._conn.execute(
+            "SELECT g.* FROM strain_genotype_index g"  # noqa: S608 — fixed static clauses from _sample_filters
+            f"{cursor_where} ORDER BY g.strain_id ASC LIMIT ?",
+            (*params, cursor, limit + 1),
+        ).fetchall()
+        has_more = len(rows) > limit
+        page = [index._sample_dict(row) for row in rows[:limit]]
+        index._attach_genes(page)
+        next_cursor = str(page[-1]["sample_id"]) if page and has_more else None
+        return page, total, next_cursor
 
-        gom_db = Path(engine.home) / "gom.sqlite"
-        if gom_db.is_file() and cursor is None:
-            try:
-                with StrainGenotypeIndex(gom_db) as index:
-                    indexed = index.count_indexed()
-                    if indexed:
-                        off = _offset(offset or 0)
-                        items, total = index.sample_page(
-                            query=q,
-                            species=species,
-                            serotype=serotype,
-                            mlst_st=mlst_st,
-                            amr_gene=amr_gene,
-                            owner_user_id=owner,
-                            offset=off,
-                            limit=_limit(limit, 500),
-                            sort=sort,
-                            order=order,
-                        )
-                        return {
-                            "items": items,
-                            "next_cursor": None,
-                            "total": total,
-                            "offset": off,
-                            "limit": _limit(limit, 500),
-                            "indexed": True,
-                        }
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
-        # ---- 旧数据根回退（无索引）：普通用户只看到 owner 过滤后的空集 ----
+    def _filter_unindexed_samples(
+        rows: list[dict[str, Any]],
+        *,
+        norm_qc: str,
+        q: str,
+        species: str,
+        serotype: str,
+        mlst_st: str,
+        amr_gene: str,
+    ) -> list[dict[str, Any]]:
+        if norm_qc:
+            rows = [
+                row
+                for row in rows
+                if (
+                    norm_qc == "unchecked"
+                    and (not row.get("qc_status") or row.get("qc_status") == "unchecked")
+                )
+                or row.get("qc_status") == norm_qc
+            ]
+        if species.strip():
+            from bacmap.core.species_codes import UNK as _UNK
+            from bacmap.core.species_codes import species_code
+
+            sp_target = species.strip().lower()
+            sp_code = species_code(species.strip())
+            rows = [
+                row
+                for row in rows
+                if str(row.get("verdict") or "").strip().lower() == sp_target
+                or (
+                    sp_code != _UNK
+                    and species_code(str(row.get("verdict") or "")) == sp_code
+                )
+            ]
+        if q.strip() or serotype.strip() or mlst_st.strip() or amr_gene.strip():
+            from bacmap.interfaces.views import search_rows
+
+            norm_st = mlst_st.strip().upper()
+            if norm_st and not norm_st.startswith("ST"):
+                norm_st = "ST" + norm_st
+            rows = search_rows(
+                rows,
+                query=q,
+                serotype=serotype,
+                mlst_st=norm_st,
+                amr_gene=amr_gene,
+            )
+        return rows
+
+    def _unindexed_samples_response(
+        *,
+        owner: str | None,
+        cursor: str | None,
+        limit: int,
+        lim: int,
+        offset: int | None,
+        sort: str,
+        order: str,
+        norm_qc: str,
+        q: str,
+        species: str,
+        serotype: str,
+        mlst_st: str,
+        amr_gene: str,
+    ) -> dict[str, Any]:
         from bacmap.interfaces.views import SAMPLE_SORT_FIELDS, sort_samples
 
         if sort in ("species", "analysis_date"):
@@ -897,11 +981,19 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 "items": [],
                 "next_cursor": None,
                 "total": 0,
-                "offset": max(0, offset or 0),
-                "limit": _limit(limit, 500),
+                "offset": _offset(offset or 0),
+                "limit": lim,
                 "indexed": False,
             }
-        if sort == "sample_id" and not descending and offset is None and not q:
+        has_filters = bool(
+            q.strip()
+            or norm_qc
+            or species.strip()
+            or serotype.strip()
+            or mlst_st.strip()
+            or amr_gene.strip()
+        )
+        if sort == "sample_id" and not descending and offset is None and not has_filters:
             total = count_samples(engine.home)
             items, next_cursor = sample_page(engine.home, cursor, _limit(limit))
             return {
@@ -912,24 +1004,137 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 "indexed": False,
             }
         rows = sort_samples(sample_rows(engine), sort, descending)
-        if q:
-            needle = q.strip().lower()
-            rows = [
-                row for row in rows
-                if needle in " ".join(
-                    str(row.get(key, ""))
-                    for key in ("sample_id", "verdict", "st", "serovar")
-                ).lower()
-            ]
-        start = max(0, offset or 0)
+        rows = _filter_unindexed_samples(
+            rows,
+            norm_qc=norm_qc,
+            q=q,
+            species=species,
+            serotype=serotype,
+            mlst_st=mlst_st,
+            amr_gene=amr_gene,
+        )
+        total = len(rows)
+        if cursor is not None and offset is None and sort == "sample_id" and not descending:
+            after_cursor = [r for r in rows if str(r.get("sample_id") or "") > cursor]
+            page_items = after_cursor[:lim]
+            next_cursor = (
+                str(page_items[-1]["sample_id"])
+                if page_items and len(after_cursor) > lim
+                else None
+            )
+            return {
+                "items": page_items,
+                "next_cursor": next_cursor,
+                "total": total,
+                "offset": 0,
+                "limit": lim,
+                "indexed": False,
+            }
+        start = _offset(offset or 0)
         return {
-            "items": rows[start : start + _limit(limit, 500)],
+            "items": rows[start : start + lim],
             "next_cursor": None,
-            "total": len(rows),
+            "total": total,
             "offset": start,
-            "limit": _limit(limit, 500),
+            "limit": lim,
             "indexed": False,
         }
+
+    @router.get("/samples")
+    def list_samples(
+        request: Request,
+        cursor: str | None = None,
+        limit: int = 50,
+        offset: int | None = None,
+        sort: str = "sample_id",
+        order: str = "asc",
+        q: str = "",
+        species: str = "",
+        serotype: str = "",
+        mlst_st: str = "",
+        amr_gene: str = "",
+        qc_status: str = "",
+    ) -> dict[str, Any]:
+        require_permission(request, Permission.DATA_READ)
+        owner = scoped_owner(request)
+        if order not in ("asc", "desc"):
+            raise HTTPException(400, f"unknown order: {order}")
+        norm_qc = qc_status.strip().lower()
+        if qc_status and norm_qc not in {"green", "yellow", "red", "unchecked"}:
+            raise HTTPException(400, f"unknown qc_status: {qc_status}")
+        lim = _limit(limit, 500)
+        # 有索引时走 SQL（10 万级仍毫秒级）；索引尚未回填的旧数据根回退文件扫描。
+        from bacmap.store.strain_index import StrainGenotypeIndex
+
+        gom_db = Path(engine.home) / "gom.sqlite"
+        if gom_db.is_file():
+            try:
+                with StrainGenotypeIndex(gom_db) as index:
+                    indexed = index.count_indexed()
+                    if indexed:
+                        if cursor is not None:
+                            if sort not in index._SORT_FIELDS:
+                                raise ValueError(f"unknown sort field: {sort}")
+                            items, total, next_cursor = _indexed_cursor_page(
+                                index,
+                                cursor=cursor,
+                                limit=lim,
+                                query=q,
+                                species=species,
+                                serotype=serotype,
+                                mlst_st=mlst_st,
+                                amr_gene=amr_gene,
+                                qc_status=qc_status,
+                                owner_user_id=owner,
+                            )
+                            return {
+                                "items": items,
+                                "next_cursor": next_cursor,
+                                "total": total,
+                                "offset": 0,
+                                "limit": lim,
+                                "indexed": True,
+                            }
+                        off = _offset(offset or 0)
+                        items, total = index.sample_page(
+                            query=q,
+                            species=species,
+                            serotype=serotype,
+                            mlst_st=mlst_st,
+                            amr_gene=amr_gene,
+                            qc_status=qc_status,
+                            owner_user_id=owner,
+                            offset=off,
+                            limit=lim,
+                            sort=sort,
+                            order=order,
+                        )
+                        return {
+                            "items": items,
+                            "next_cursor": None,
+                            "total": total,
+                            "offset": off,
+                            "limit": lim,
+                            "indexed": True,
+                        }
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        # ---- 旧数据根回退（无索引）：普通用户只看到 owner 过滤后的空集 ----
+        return _unindexed_samples_response(
+            owner=owner,
+            cursor=cursor,
+            limit=limit,
+            lim=lim,
+            offset=offset,
+            sort=sort,
+            order=order,
+            norm_qc=norm_qc,
+            q=q,
+            species=species,
+            serotype=serotype,
+            mlst_st=mlst_st,
+            amr_gene=amr_gene,
+        )
 
     @router.get("/species")
     def species_summary(request: Request) -> dict[str, Any]:
@@ -1014,6 +1219,13 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                         "offset": off,
                         "limit": _limit(limit, 500),
                     }
+        if owner is not None:
+            return {
+                "items": [],
+                "total": 0,
+                "offset": off,
+                "limit": _limit(limit, 500),
+            }
         items, total = search_page(
             sample_rows(engine),
             query=q,
@@ -1023,8 +1235,6 @@ def _meta_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             offset=off,
             limit=_limit(limit, 500),
         )
-        if owner is not None:
-            items, total = [], 0
         return {
             "items": items,
             "total": total,
@@ -1069,6 +1279,7 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
                         "mode": str(mode),
                         "name": name,
                         "database": str(mode) if is_default else f"{mode}:{name}",
+                        "selector": f"{mode}:{name}",
                         "default": is_default,
                         "ready": bool(entry.get("ready")),
                         "path": str(entry.get("path") or ""),
@@ -1281,6 +1492,29 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
         require_permission(request, Permission.SYSTEM_MANAGE)
         return {"installs": installs.jobs()}
 
+    @router.post("/selection/installs/dismiss-failed")
+    def dismiss_failed_installs(
+        request: Request,
+        name: str = "",
+        tool: str = "",
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        require_permission(request, Permission.SYSTEM_MANAGE)
+        tool_map: dict[str, Literal["gspec", "gside", "gmlst"]] = {
+            "gspec": "gspec",
+            "gside": "gside",
+            "gmlst": "gmlst",
+        }
+        clean_tool: Literal["gspec", "gside", "gmlst"] | None = None
+        if tool.strip():
+            mapped = tool_map.get(tool.strip().lower())
+            if mapped is None:
+                raise HTTPException(400, f"invalid database tool: {tool!r}")
+            clean_tool = mapped
+        clean_name = name.strip() or None
+        dismissed = installs.dismiss_failed(name=clean_name, tool=clean_tool)
+        return {"dismissed": dismissed, "installs": installs.jobs()}
+
     @router.post("/selection/databases/{name}/install", status_code=202)
     def install_database(request: Request, name: str) -> dict[str, Any]:
         _require_csrf(request)
@@ -1325,9 +1559,13 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
         require_permission(request, Permission.SYSTEM_MANAGE)
         from bacmap.tools.tool_catalog import fetch_gspec_catalog
 
-        catalog = fetch_gspec_catalog()
-        gside = _gside_payload()
-        gmlst = _gmlst_payload()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_catalog = pool.submit(fetch_gspec_catalog)
+            f_gside = pool.submit(_gside_payload)
+            f_gmlst = pool.submit(_gmlst_payload)
+            catalog = f_catalog.result()
+            gside = f_gside.result()
+            gmlst = f_gmlst.result()
         return {
             "catalog_available": bool(catalog),
             "databases": {
@@ -1458,13 +1696,30 @@ def _selection_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noq
 
     @router.get("/selection/panels")
     def selection_panels(request: Request) -> dict[str, Any]:
-        """提交分析时用的轻量选项：当前默认 + 可用面板库。"""
+        """提交分析时用的轻量选项：当前默认 + 可用面板库 + gside 可选库（不含宿主机路径）。"""
         require_permission(request, Permission.TASK_SUBMIT)
-        payload = _payload(include_admin=False)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_payload = pool.submit(_payload, include_admin=False)
+            f_gside = pool.submit(_gside_payload)
+            payload = f_payload.result()
+            gside = f_gside.result()
+        gside_options = [
+            {
+                "mode": row["mode"],
+                "name": row["name"],
+                "selector": row["selector"],
+                "database": row["database"],
+                "default": row["default"],
+                "ready": row["ready"],
+                "description": row["description"],
+            }
+            for row in gside["databases"]
+        ]
         return {
             "panels": payload["panels"],
             "panel_groups": payload["panel_groups"],
             "panel_options": payload["panel_options"],
+            "gside_databases": gside_options,
         }
 
 
@@ -1527,8 +1782,18 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
             species_mode=body.species_mode,
             species_escalation=body.species_escalation,
             species_mode_max=body.species_mode_max,
+            species_db=body.species_db,
             taxonomy_validation=body.taxonomy_validation,
             pipeline=body.pipeline,
+            skip_steps=body.skip_steps,
+            tool_params=body.tool_params,
+            input_assumptions=body.input_assumptions,
+        )
+        allow_species_db_paths = principal is None or has_permission(
+            principal, Permission.DATA_READ_ALL
+        )
+        ensure_safe_species_db_selectors(
+            params.get("species_db") or (), allow_paths=allow_species_db_paths
         )
         if params.get("pipeline"):
             from bacmap.store.pipelines import resolve_pipeline
@@ -1545,7 +1810,7 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                 )
             params["pipeline"] = _pdef.name
         if principal is not None:
-            from bacmap.store.catalog import sample_owner
+            from bacmap.store.catalog import sample_owners
             from bacmap.store.users import Role
 
             if principal.role is Role.USER and tt not in (
@@ -1564,9 +1829,10 @@ def _task_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa: C9
                         if isinstance(samples, list)
                         else [s for s in str(samples).replace(",", " ").split() if s]
                     )
+                owners = sample_owners(engine.home, requested) if requested else {}
                 denied = [
                     s for s in requested
-                    if sample_owner(engine.home, s) != principal.username
+                    if owners.get(s, "") != principal.username
                 ]
                 if denied:
                     raise HTTPException(
@@ -1729,9 +1995,14 @@ def _record_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
                     if isinstance(body.entry_id, int)
                     else str(body.entry_id).strip()
                 )
-                params = {"kind": "knowledge_approve", "entry_id": int(raw_eid)}
+                eid = int(raw_eid)
             except ValueError as exc:
                 raise HTTPException(400, "entry_id 必须是整数") from exc
+            if eid < 1 or eid > _SQLITE_INT64_MAX:
+                raise HTTPException(
+                    400, f"entry_id 必须是 1 至 {_SQLITE_INT64_MAX} 之间的整数"
+                )
+            params = {"kind": "knowledge_approve", "entry_id": eid}
         else:
             raise HTTPException(404, "未知的记录类型")
         try:
@@ -1913,6 +2184,16 @@ def _event_routes(  # noqa: C901 — 路由族内聚
             return _SQLITE_INT64_MAX
         return raw
 
+    def _parse_event_id(raw: str, fallback: int) -> int:
+        if not raw or not (raw.isascii() and raw.isdigit()):
+            return _clamp_seq(fallback)
+        digits = raw.lstrip("0")
+        if not digits:
+            return 0
+        if len(digits) > 19:
+            return _SQLITE_INT64_MAX
+        return _clamp_seq(int(digits))
+
     @router.get("/events")
     def list_events(
         request: Request,
@@ -1949,9 +2230,7 @@ def _event_routes(  # noqa: C901 — 路由族内聚
         scope_user, principal = _scope_user(request)
         revalidate = make_stream_revalidator(request, principal)
         header = request.headers.get("last-event-id", "").strip()
-        cursor = _clamp_seq(
-            int(header) if (header.isascii() and header.isdigit()) else after
-        )
+        cursor = _parse_event_id(header, after)
         deadline = time.monotonic() + max(0, min(timeout, _SSE_MAX_S))
 
         def _poll() -> tuple[int, list[dict[str, Any]], bool]:
@@ -2177,12 +2456,15 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 raise HTTPException(400, f"unknown account: {body.owner_user_id}")
             owner = account.username
 
+        specimen_id = body.specimen_id.strip()
+        if not specimen_id:
+            raise HTTPException(400, "specimen_id must not be empty")
         if not body.datasets and not body.isolates:
             raise HTTPException(400, "give at least one isolate or dataset")
 
         record_params: dict[str, Any] = {
             "kind": "specimen_assign",
-            "specimen_id": body.specimen_id,
+            "specimen_id": specimen_id,
             "isolates": list(body.isolates),
             "datasets": list(body.datasets),
             "owner_user_id": owner or "",
@@ -2201,14 +2483,14 @@ def _identity_routes(router: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             from bacmap.store.strain_index import StrainGenotypeIndex
 
             with SpecimenService(db) as specimens:
-                if not specimens.set_owner(body.specimen_id, owner):
-                    raise NotFound(f"no such specimen: {body.specimen_id}")
+                if not specimens.set_owner(specimen_id, owner):
+                    raise NotFound(f"no such specimen: {specimen_id}")
             gom_db = Path(engine.home) / "gom.sqlite"
             if gom_db.is_file():
                 with StrainGenotypeIndex(gom_db) as index:
-                    index.set_owner(owner, specimen_id=body.specimen_id)
+                    index.set_owner(owner, specimen_id=specimen_id)
         return {
-            "specimen_id": body.specimen_id,
+            "specimen_id": specimen_id,
             "updated": int(result.get("updated", 0)),
             "missing": sorted(str(m) for m in (result.get("missing") or [])),
             "task_id": str(tid),

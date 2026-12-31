@@ -45,10 +45,18 @@ def _write_payload(out: Path, payload: dict[str, Any]) -> None:
 
 
 def _gubbins_version(runner: str) -> str:
+    from bacmap.workflow.proc import run_process_group
+
     try:
-        proc = subprocess.run(
-            [runner, "--version"], capture_output=True, text=True, timeout=60
-        )
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            proc = subprocess.run(
+                [runner, "--version"], capture_output=True, text=True, timeout=60
+            )
+            timed_out = False
+        else:
+            proc, timed_out = run_process_group([runner, "--version"], timeout=60)
+        if timed_out:
+            return ""
         text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
         return text.splitlines()[0] if text else ""
     except (OSError, subprocess.TimeoutExpired):
@@ -56,13 +64,15 @@ def _gubbins_version(runner: str) -> str:
 
 
 def _count_predictions(gff: Path) -> int:
-    """GFF 中非注释行的数量 = 预测的重组区块数。"""
+    """GFF 中非注释行的数量 = 预测的重组区块数（流式读取）。"""
     if not gff.is_file():
         return 0
     n = 0
-    for line in gff.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.strip() and not line.startswith("#"):
-            n += 1
+    with gff.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                n += 1
     return n
 
 
@@ -107,8 +117,27 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
         )
         return 0
 
+    if workdir.is_symlink():
+        return _write_failure(
+            out,
+            stage="init",
+            error=f"refusing to wipe symlink workdir {workdir}",
+        )
     alignment = alignment.resolve()
+    out_resolved = out.resolve()
     workdir = workdir.resolve()
+    if alignment == workdir or alignment.is_relative_to(workdir):
+        return _write_failure(
+            out,
+            stage="init",
+            error=f"refusing to wipe workdir {workdir} containing alignment {alignment}",
+        )
+    if out_resolved == workdir or out_resolved.is_relative_to(workdir):
+        return _write_failure(
+            out,
+            stage="init",
+            error=f"refusing to wipe workdir {workdir} containing output {out_resolved}",
+        )
     _reset_workdir(workdir)
     prefix = workdir / "gubbins"
     cmd = [
@@ -167,7 +196,7 @@ def run(alignment: Path, out: Path, workdir: Path, *, threads: int, seed: int, t
         )
 
     if proc.returncode != 0:
-        detail = (proc.stderr or "").strip()
+        detail = (proc.stderr or proc.stdout or "").strip()
         if not detail:
             detail = f"gubbins exited with {proc.returncode}"
         return _write_failure(

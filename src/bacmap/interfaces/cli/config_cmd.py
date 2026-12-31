@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
+import contextlib
 import os
-import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -37,7 +37,10 @@ def _destination(args: argparse.Namespace) -> Path:
 
 
 def _emit(data: Any, as_json: bool) -> None:
-    safe_print(json.dumps(data, ensure_ascii=False, indent=2) if as_json else data)
+    if as_json:
+        safe_print_json(data, indent=2)
+    else:
+        safe_print(data)
 
 
 def config_init(args: argparse.Namespace) -> None:
@@ -45,6 +48,20 @@ def config_init(args: argparse.Namespace) -> None:
     template = _template_path()
     if not template.is_file():
         raise SystemExit(T(f"template missing: {template}", f"模板缺失：{template}"))
+    if dest.is_symlink():
+        raise SystemExit(
+            T(
+                f"refusing to write config through a symlink: {dest}",
+                f"拒绝经符号链接写入配置：{dest}",
+            )
+        )
+    if dest.exists() and dest.is_dir():
+        raise SystemExit(
+            T(
+                f"config destination is a directory: {dest}",
+                f"配置目标路径是目录：{dest}",
+            )
+        )
     if dest.exists() and not args.force:
         raise SystemExit(
             T(
@@ -53,7 +70,21 @@ def config_init(args: argparse.Namespace) -> None:
             )
         )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(template, dest)
+    content = template.read_bytes()
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     if args.json:
         _emit(
             {

@@ -20,7 +20,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import uuid
+import zipfile
+import zlib
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -41,6 +44,9 @@ from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 from bacmap.workflow.samples_registry import list_libraries, normalise_sample_sheet_row
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_ZIP_ENTRIES = 256
+MAX_ZIP_MEMBER_BYTES = 16 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ROWS = 1000
 TEMPLATE_FILENAME = "bacmap_samples_template.xlsx"
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -170,20 +176,38 @@ def _has_allowed_sequence_suffix(field: str, name: str) -> bool:
     return any(lower.endswith(ext) for ext in allowed)
 
 
-def _validate_confined_path(root: Path, raw_path: Path, target: Path, field: str) -> None:
-    if target != root and root not in target.parents:
-        raise ValueError(f"{field} 路径超出允许目录范围")
-    if raw_path.is_symlink():
-        raise ValueError(f"{field} 路径不允许使用符号链接")
+def _validate_confined_lexical(root: Path, raw_path: Path, field: str) -> None:
+    """Enforce root confinement & symlink absence before calling ``resolve()``.
+
+    Rejects out-of-root paths purely from lexical normalization so restricted
+    users cannot probe host paths/symlinks outside ``root``, and rejects in-root
+    symlinks before inspecting symlink targets.
+    """
     try:
         lexical = Path(os.path.abspath(raw_path)).relative_to(root)
     except ValueError as exc:
         raise ValueError(f"{field} 路径超出允许目录范围") from exc
+    if ".." in raw_path.parts:
+        raise ValueError(f"{field} 路径超出允许目录范围")
+    if lexical.parts and lexical.parts[0] in _PROTECTED_DIRS:
+        raise ValueError(f"{field} 路径位于受保护的 bacmap 目录内")
     probe = root
-    for part in lexical.parts:
+    for idx, part in enumerate(lexical.parts):
         probe = probe / part
-        if probe.is_symlink():
+        try:
+            is_link = probe.is_symlink()
+        except OSError as exc:
+            raise ValueError(f"{field} 路径无效") from exc
+        if is_link:
+            if idx == len(lexical.parts) - 1:
+                raise ValueError(f"{field} 路径不允许使用符号链接")
             raise ValueError(f"{field} 路径不允许穿越符号链接")
+
+
+def _validate_confined_path(root: Path, raw_path: Path, target: Path, field: str) -> None:
+    _validate_confined_lexical(root, raw_path, field)
+    if target != root and root not in target.parents:
+        raise ValueError(f"{field} 路径超出允许目录范围")
     relative = target.relative_to(root) if target != root else Path(".")
     if relative.parts and relative.parts[0] in _PROTECTED_DIRS:
         raise ValueError(f"{field} 路径位于受保护的 bacmap 目录内")
@@ -195,8 +219,8 @@ def _validate_row_paths(
     """在触盘判存在前校验文件后缀、敏感目录/文件及普通用户的根目录隔离。
 
     ``restrict_paths=True``（无 ``DATA_READ_ALL`` 权限的 ``Role.USER``）：
-    必须在 ``is_file()`` 之前拦截越界路径与符号链接，避免借错误消息探测宿主机
-    任意路径是否存在（existence oracle）或读取受保护文件。
+    必须在 ``resolve()`` / ``is_file()`` 之前拦截越界路径与符号链接，避免借错误消息
+    探测宿主机任意路径或符号链接目标（existence/target oracle）或读取受保护文件。
     """
     root = home.resolve()
     for field in _PATH_FIELDS:
@@ -205,28 +229,42 @@ def _validate_row_paths(
             continue
         if len(raw) > 4096:
             raise ValueError(f"{field} 路径过长（上限 4096 字符）")
+        if "\x00" in raw:
+            raise ValueError(f"{field} 路径无效")
         raw_path = Path(raw).expanduser()
         if not raw_path.is_absolute():
             raw_path = root / raw_path
+        if restrict_paths:
+            _validate_confined_lexical(root, raw_path, field)
         if not _has_allowed_sequence_suffix(field, raw_path.name):
             raise ValueError(f"{field} 文件格式不支持（需 FASTQ/FASTA 序列文件）")
         try:
             target = raw_path.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError(f"{field} 路径无效") from exc
+        if restrict_paths:
+            _validate_confined_path(root, raw_path, target, field)
         if target.name in _PROTECTED_FILES or target.suffix.lower() in _PROTECTED_SUFFIXES:
             raise ValueError(f"{field} 不能引用受保护的系统文件")
         if not _has_allowed_sequence_suffix(field, target.name):
             raise ValueError(f"{field} 文件格式不支持（需 FASTQ/FASTA 序列文件）")
-        if restrict_paths:
-            _validate_confined_path(root, raw_path, target, field)
+
+
+def _resolve_sheet_path(root: Path, raw: str) -> str | None:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = root / p
+    try:
+        return str(p.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def denied_owned_paths(
     home: Path, rows: list[dict[str, str]], username: str
 ) -> list[str]:
     """Role.USER 上传校验：禁止引用已登记在他人/无主样本上的测序文件路径。"""
-    from bacmap.store.wetlab_targets import target_owner
+    from bacmap.store.catalog import sample_owners
 
     registered: dict[str, set[str]] = {}
     root = home.resolve()
@@ -238,32 +276,150 @@ def denied_owned_paths(
             raw = (lib.get(field) or "").strip()
             if not raw:
                 continue
-            p = Path(raw).expanduser()
-            if not p.is_absolute():
-                p = root / p
-            try:
-                key = str(p.resolve())
-            except (OSError, RuntimeError, ValueError):
+            key = _resolve_sheet_path(root, raw)
+            if key is None:
                 continue
             registered.setdefault(key, set()).add(lib_id)
     if not registered:
         return []
 
-    denied: set[str] = set()
+    hits: list[tuple[str, str, set[str]]] = []
+    matched_libs: set[str] = set()
     for row in rows:
         for field in _PATH_FIELDS:
             raw = (row.get(field) or "").strip()
             if not raw:
                 continue
-            try:
-                key = str(Path(raw).resolve())
-            except (OSError, RuntimeError, ValueError):
+            key = _resolve_sheet_path(root, raw)
+            if key is None:
                 continue
-            for existing_lib in registered.get(key, ()):
-                if target_owner(home, "library", existing_lib) != username:
-                    denied.add(f"{field}:{Path(key).name}")
-                    break
+            libs = registered.get(key)
+            if not libs:
+                continue
+            hits.append((field, key, libs))
+            matched_libs.update(libs)
+    if not matched_libs:
+        return []
+
+    owners = sample_owners(home, sorted(matched_libs))
+    denied: set[str] = set()
+    for field, key, libs in hits:
+        if any(owners.get(existing_lib, "") != username for existing_lib in libs):
+            denied.add(f"{field}:{Path(key).name}")
     return sorted(denied)
+
+
+def _id_chunks(values: list[str], size: int = 500) -> list[list[str]]:
+    return [values[i : i + size] for i in range(0, len(values), size)]
+
+
+def _fetch_isolate_owners(
+    conn: Any, iso_ids: list[str]
+) -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {}
+    for chunk in _id_chunks(iso_ids):
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            "SELECT isolate_id, specimen_id, owner_user_id FROM isolates"  # noqa: S608 — IN placeholders match chunk length
+            f" WHERE isolate_id IN ({marks})",
+            tuple(chunk),
+        ).fetchall():
+            out[str(row["isolate_id"])] = (
+                str(row["specimen_id"] or ""),
+                str(row["owner_user_id"] or ""),
+            )
+    return out
+
+
+def _fetch_specimen_owners(conn: Any, spec_ids: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for chunk in _id_chunks(spec_ids):
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            "SELECT specimen_id, owner_user_id FROM specimens"  # noqa: S608 — IN placeholders match chunk length
+            f" WHERE specimen_id IN ({marks})",
+            tuple(chunk),
+        ).fetchall():
+            out[str(row["specimen_id"])] = str(row["owner_user_id"] or "")
+    return out
+
+
+def _denied_db_targets(
+    home: Path,
+    db: Path,
+    iso_ids: list[str],
+    spec_ids: list[str],
+    username: str,
+    *,
+    tsv_iso_ids: set[str] | frozenset[str] = frozenset(),
+    tsv_spec_ids: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    from bacmap.store._sqlite import connect_sqlite
+    from bacmap.store.catalog import IdentityConflictError, isolate_tsv_specimen
+
+    iso_rows: dict[str, tuple[str, str]] = {}
+    spec_rows: dict[str, str] = {}
+    iso_effective_spec: dict[str, str] = {}
+    needed_specs: set[str] = set(spec_ids)
+
+    if db.is_file():
+        with contextlib.closing(
+            connect_sqlite(
+                db,
+                timeout=10.0,
+                wal=False,
+                foreign_keys=False,
+                read_only=True,
+            )
+        ) as conn:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name IN ('isolates', 'specimens')"
+                ).fetchall()
+            }
+            if "isolates" in tables and iso_ids:
+                iso_rows = _fetch_isolate_owners(conn, iso_ids)
+            existing_isos = [
+                iso_id
+                for iso_id in iso_ids
+                if iso_id in iso_rows or iso_id in tsv_iso_ids
+            ]
+            for iso_id in existing_isos:
+                db_spec, _iso_owner = iso_rows.get(iso_id, ("", ""))
+                tsv_spec = isolate_tsv_specimen(home, iso_id)
+                if tsv_spec and db_spec and tsv_spec != db_spec:
+                    raise IdentityConflictError(
+                        f"conflicting specimen link for isolate {iso_id!r}: "
+                        f"samples.tsv={tsv_spec!r}, isolates={db_spec!r}"
+                    )
+                eff_spec = tsv_spec or db_spec
+                if eff_spec:
+                    iso_effective_spec[iso_id] = eff_spec
+                    needed_specs.add(eff_spec)
+            if "specimens" in tables and needed_specs:
+                spec_rows = _fetch_specimen_owners(conn, sorted(needed_specs))
+    else:
+        existing_isos = [iso_id for iso_id in iso_ids if iso_id in tsv_iso_ids]
+        for iso_id in existing_isos:
+            tsv_spec = isolate_tsv_specimen(home, iso_id)
+            if tsv_spec:
+                iso_effective_spec[iso_id] = tsv_spec
+
+    denied: set[str] = set()
+    for iso_id in existing_isos:
+        iso_owner = iso_rows[iso_id][1] if iso_id in iso_rows else ""
+        eff_spec = iso_effective_spec.get(iso_id, "")
+        spec_owner = spec_rows.get(eff_spec, "") if eff_spec else ""
+        if (spec_owner or iso_owner) != username:
+            denied.add(f"isolate:{iso_id}")
+    for spec_id in spec_ids:
+        if (spec_id in spec_rows or spec_id in tsv_spec_ids) and spec_rows.get(
+            spec_id, ""
+        ) != username:
+            denied.add(f"specimen:{spec_id}")
+    return denied
 
 
 def denied_owned_targets(
@@ -272,21 +428,45 @@ def denied_owned_targets(
     """Role.USER 上传校验：已存在的 library/isolate/specimen 必须归当前用户。
 
     对齐 ``/api/v1/tasks`` 的归属策略：无主（空 owner）历史数据对普通用户同样
-    不可认领/提交；尚不存在的 ID 视为新建，允许。
+    不可认领/提交；既包括 ``data/bacmap.sqlite`` 已有记录，也包括 ``samples.tsv``
+    中已登记但尚未落身份表的 isolate/specimen；尚不存在的 ID 视为新建，允许。
+    批量查库避免每行打开 SQLite。
     """
-    from bacmap.store.wetlab_targets import target_exists, target_owner
+    from bacmap.store.catalog import identity_index, sample_owners
+
+    lib_ids = sorted({v for row in rows if (v := row.get("sample", ""))})
+    iso_ids = sorted({v for row in rows if (v := row.get("isolate", ""))})
+    spec_ids = sorted({v for row in rows if (v := row.get("specimen", ""))})
+
+    tsv_index = identity_index(home)
+    tsv_iso_ids = {
+        info["isolate_id"] for info in tsv_index.values() if info.get("isolate_id")
+    }
+    tsv_spec_ids = {
+        info["specimen_id"] for info in tsv_index.values() if info.get("specimen_id")
+    }
 
     denied: set[str] = set()
-    for row in rows:
-        for kind, value in (
-            ("library", row.get("sample", "")),
-            ("isolate", row.get("isolate", "")),
-            ("specimen", row.get("specimen", "")),
-        ):
-            if not value or not target_exists(home, kind, value):
-                continue
-            if target_owner(home, kind, value) != username:
-                denied.add(f"{kind}:{value}")
+    existing_libs = [lib_id for lib_id in lib_ids if lib_id in tsv_index]
+    if existing_libs:
+        lib_owners = sample_owners(home, existing_libs)
+        for lib_id in existing_libs:
+            if lib_owners.get(lib_id, "") != username:
+                denied.add(f"library:{lib_id}")
+
+    db = Path(home) / "data" / "bacmap.sqlite"
+    if iso_ids or spec_ids:
+        denied.update(
+            _denied_db_targets(
+                home,
+                db,
+                iso_ids,
+                spec_ids,
+                username,
+                tsv_iso_ids=tsv_iso_ids,
+                tsv_spec_ids=tsv_spec_ids,
+            )
+        )
     return sorted(denied)
 
 
@@ -439,12 +619,69 @@ def _column_mapping(header_values: list[Any]) -> dict[str, int]:
     return mapping
 
 
+def _read_zip_member_bounded(
+    archive: zipfile.ZipFile, info: zipfile.ZipInfo, total_read: int
+) -> int:
+    member_read = 0
+    try:
+        with archive.open(info, "r") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                member_read += len(chunk)
+                total_read += len(chunk)
+                if member_read > MAX_ZIP_MEMBER_BYTES:
+                    raise ValueError("XLSX 解压后单文件内容过大")
+                if total_read > MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError("XLSX 解压后总大小超出限制")
+    except ValueError:
+        raise
+    except (RuntimeError, zipfile.BadZipFile, zlib.error, OSError) as exc:
+        raise ValueError(f"无法读取 XLSX 文件：{type(exc).__name__}") from exc
+    return total_read
+
+
+def _validate_xlsx_archive(data: bytes) -> None:
+    """Reject malformed, encrypted, traversal, or bomb XLSX archives pre-load."""
+    try:
+        archive = zipfile.ZipFile(BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("无法读取 XLSX 文件：无效的 ZIP 压缩包") from exc
+    total_read = 0
+    with archive:
+        infos = archive.infolist()
+        if not infos:
+            raise ValueError("无法读取 XLSX 文件：压缩包为空")
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError(
+                f"无法读取 XLSX 文件：压缩包条目过多（上限 {MAX_ZIP_ENTRIES}）"
+            )
+        for info in infos:
+            name = info.filename
+            if info.flag_bits & 0x1:
+                raise ValueError("不支持加密的 XLSX 文件")
+            if name.startswith("/") or "\\" in name or ".." in Path(name).parts:
+                raise ValueError("无法读取 XLSX 文件：包含非法归档路径")
+            if info.is_dir():
+                continue
+            file_type = stat.S_IFMT(info.external_attr >> 16)
+            if file_type not in (0, stat.S_IFREG):
+                raise ValueError("无法读取 XLSX 文件：包含非常规归档条目")
+            if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                raise ValueError("XLSX 解压后单文件内容过大")
+            if total_read + info.file_size > MAX_ZIP_TOTAL_BYTES:
+                raise ValueError("XLSX 解压后总大小超出限制")
+            total_read = _read_zip_member_bounded(archive, info, total_read)
+
+
 def parse_sample_sheet_bytes(
     data: bytes, home: Path, *, restrict_paths: bool = False
 ) -> list[dict[str, str]]:
     """解析并校验 XLSX 登记表 → 规范化行；任何字段错误抛 ValueError（带行号）。"""
     from openpyxl import load_workbook
 
+    _validate_xlsx_archive(data)
     try:
         wb = load_workbook(
             BytesIO(data), read_only=True, data_only=True, keep_links=False
@@ -578,10 +815,14 @@ def _create_sample_sheet_task(
     species_mode: str | None = None,
     species_escalation: bool | None = None,
     species_mode_max: str | None = None,
+    species_db: list[str] | str | None = None,
     taxonomy_validation: bool | None = None,
     pipeline: str | None = None,
 ) -> dict[str, Any]:
-    from bacmap.interfaces.web.payloads import submit_task_payload
+    from bacmap.interfaces.web.payloads import (
+        ensure_safe_species_db_selectors,
+        submit_task_payload,
+    )
 
     home = Path(engine.home)
     upload_id = uuid.uuid4().hex
@@ -594,8 +835,15 @@ def _create_sample_sheet_task(
         species_mode=species_mode,
         species_escalation=species_escalation,
         species_mode_max=species_mode_max,
+        species_db=species_db,
         taxonomy_validation=taxonomy_validation,
         pipeline=pipeline,
+    )
+    allow_species_db_paths = principal is None or has_permission(
+        principal, Permission.DATA_READ_ALL
+    )
+    ensure_safe_species_db_selectors(
+        params.get("species_db") or (), allow_paths=allow_species_db_paths
     )
     if params.get("pipeline"):
         from bacmap.store.pipelines import resolve_pipeline
@@ -613,12 +861,20 @@ def _create_sample_sheet_task(
         params["pipeline"] = _pdef.name
     owner = principal.username if principal is not None else ""
     if principal is not None and principal.role is Role.USER:
-        denied = denied_owned_targets(home, rows, principal.username)
+        from bacmap.store.catalog import IdentityConflictError
+
+        try:
+            denied = denied_owned_targets(home, rows, principal.username)
+        except IdentityConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         if denied:
             raise HTTPException(
                 403, "targets are not assigned to you: " + ", ".join(denied[:10])
             )
-        denied_paths = denied_owned_paths(home, rows, principal.username)
+        try:
+            denied_paths = denied_owned_paths(home, rows, principal.username)
+        except IdentityConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         if denied_paths:
             raise HTTPException(
                 403,
@@ -671,6 +927,7 @@ def build_sample_sheet_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
         species_mode: str | None = Form(None),
         species_escalation: str | None = Form(None),
         species_mode_max: str | None = Form(None),
+        species_db: str | None = Form(None),
         taxonomy_validation: str | None = Form(None),
     ) -> dict[str, Any]:
         require_csrf(request)
@@ -705,6 +962,7 @@ def build_sample_sheet_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
                 if species_mode_max and species_mode_max.strip()
                 else None
             ),
+            species_db=species_db.strip() if species_db and species_db.strip() else None,
             taxonomy_validation=_parse_opt_bool(taxonomy_validation, "taxonomy_validation"),
             pipeline=pipeline.strip() if pipeline and pipeline.strip() else None,
         )

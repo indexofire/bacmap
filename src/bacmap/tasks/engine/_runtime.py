@@ -93,8 +93,16 @@ def _launch(db_path: Path) -> None:
     cfg = DBOSConfig(
         name="bacmap", system_database_url=f"sqlite:///{db_path.resolve().as_posix()}"
     )
-    DBOS(config=cfg)
-    DBOS.launch()
+    try:
+        DBOS(config=cfg)
+        DBOS.launch()
+    except BaseException:
+        # DBOS.__new__ sets the global singleton and DBOS._launch sets _launched=True
+        # before opening/migrating the system DB; destroy on any launch failure so a
+        # subsequent init_dbos() does not reuse a broken singleton and falsely mark ready.
+        with contextlib.suppress(Exception):
+            DBOS.destroy()
+        raise
 
 
 def init_dbos(db_path: Path) -> None:
@@ -131,5 +139,7 @@ def shutdown_dbos() -> None:
     with _dbos_ready_lock:
         if not _dbos_ready:
             return
-        DBOS.destroy()
-        _dbos_ready = False
+        try:
+            DBOS.destroy()
+        finally:
+            _dbos_ready = False

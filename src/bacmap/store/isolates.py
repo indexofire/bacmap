@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,69 @@ class IsolateService:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _home(self) -> Path:
+        return (
+            self.db_path.parent.parent
+            if self.db_path.parent.name == "data"
+            else self.db_path.parent
+        )
+
+    def _tsv_isolate_specimens(self) -> dict[str, tuple[str, ...]]:
+        from bacmap.store.catalog import identity_index
+
+        index = identity_index(self._home())
+        if not index:
+            return {}
+        by_iso: dict[str, set[str]] = {}
+        for info in index.values():
+            iso = str(info.get("isolate_id") or "")
+            spec = str(info.get("specimen_id") or "")
+            if iso and spec:
+                by_iso.setdefault(iso, set()).add(spec)
+        return {iso: tuple(sorted(specs)) for iso, specs in by_iso.items()}
+
+    def _specimen_owners_map(self, specimen_ids: set[str]) -> dict[str, str]:
+        if not specimen_ids:
+            return {}
+        ordered = sorted(specimen_ids)
+        owners: dict[str, str] = {}
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT specimen_id, owner_user_id FROM specimens WHERE specimen_id IN ({marks})",  # noqa: S608 — IN 占位符数量由列表长度决定，值参数化
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                owner = str(row["owner_user_id"] or "")
+                if owner:
+                    owners[str(row["specimen_id"])] = owner
+        return owners
+
+    @staticmethod
+    def _effective_owner_matches(
+        row: sqlite3.Row,
+        owner_user_id: str,
+        tsv_specs_by_iso: dict[str, tuple[str, ...]],
+        tsv_spec_owners: dict[str, str],
+    ) -> bool:
+        if not owner_user_id:
+            return False
+        iso_id = str(row["isolate_id"])
+        db_spec = str(row["specimen_id"] or "")
+        tsv_specs = tsv_specs_by_iso.get(iso_id, ())
+        if len(tsv_specs) > 1:
+            return False
+        tsv_spec = tsv_specs[0] if tsv_specs else ""
+        if tsv_spec and db_spec and tsv_spec != db_spec:
+            return False
+        db_spec_owner = str(row["_db_spec_owner"] or "") if db_spec else ""
+        tsv_spec_owner = tsv_spec_owners.get(tsv_spec, "") if tsv_spec else ""
+        effective_owner = (
+            db_spec_owner or tsv_spec_owner or str(row["owner_user_id"] or "")
+        )
+        return bool(effective_owner) and effective_owner == owner_user_id
+
     def ensure(
         self,
         isolate_id: str,
@@ -86,6 +150,14 @@ class IsolateService:
             if existing is not None:
                 if specimen_id and owner_user_id:
                     existing_owner = str(existing.get("owner_user_id") or "")
+                    existing_specimen = str(existing.get("specimen_id") or "")
+                    if existing_specimen:
+                        parent_row = self._conn.execute(
+                            "SELECT owner_user_id FROM specimens WHERE specimen_id = ?",
+                            (existing_specimen,),
+                        ).fetchone()
+                        if parent_row is not None and str(parent_row[0] or ""):
+                            existing_owner = str(parent_row[0])
                     if existing_owner and existing_owner != str(owner_user_id):
                         raise ValueError(
                             f"isolate {isolate_id!r} belongs to another user; "
@@ -105,6 +177,17 @@ class IsolateService:
                 ):
                     raise ValueError(
                         f"specimen {specimen_id!r} belongs to another user; "
+                        "cannot create isolate under it"
+                    )
+                sibling = self._conn.execute(
+                    "SELECT 1 FROM isolates WHERE specimen_id = ?"
+                    " AND owner_user_id IS NOT NULL AND owner_user_id != ''"
+                    " AND owner_user_id != ? LIMIT 1",
+                    (specimen_id, str(owner_user_id)),
+                ).fetchone()
+                if sibling is not None:
+                    raise ValueError(
+                        f"specimen {specimen_id!r} has isolate(s) belonging to another user; "
                         "cannot create isolate under it"
                     )
             self._conn.execute(
@@ -190,11 +273,55 @@ class IsolateService:
         query: str = "",
         owner_user_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        capped = max(1, limit)
+        start = max(0, offset)
+        if owner_user_id is not None:
+            if not owner_user_id:
+                return []
+            tsv_specs_by_iso = self._tsv_isolate_specimens()
+            if tsv_specs_by_iso:
+                where, params = _isolate_filters(query, None)
+                started_tx = not self._conn.in_transaction
+                if started_tx:
+                    self._conn.execute("BEGIN")
+                try:
+                    spec_ids = {
+                        specs[0]
+                        for specs in tsv_specs_by_iso.values()
+                        if len(specs) == 1
+                    }
+                    tsv_spec_owners = self._specimen_owners_map(spec_ids)
+                    rows = self._conn.execute(
+                        "SELECT i.*, s.owner_user_id AS _db_spec_owner"  # noqa: S608 — where 片段仅由本模块常量拼装，值参数化
+                        " FROM isolates i LEFT JOIN specimens s"
+                        f" ON s.specimen_id = i.specimen_id{where}"
+                        " ORDER BY i.isolate_id",
+                        params,
+                    ).fetchall()
+                finally:
+                    if started_tx and self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                matched: list[dict[str, Any]] = []
+                skipped = 0
+                for r in rows:
+                    if not self._effective_owner_matches(
+                        r, owner_user_id, tsv_specs_by_iso, tsv_spec_owners
+                    ):
+                        continue
+                    if skipped < start:
+                        skipped += 1
+                        continue
+                    item = dict(r)
+                    item.pop("_db_spec_owner", None)
+                    matched.append(item)
+                    if len(matched) >= capped:
+                        break
+                return matched
         where, params = _isolate_filters(query, owner_user_id)
         rows = self._conn.execute(
             f"SELECT i.* FROM isolates i LEFT JOIN specimens s"  # noqa: S608 — where 片段仅由本模块常量拼装，值参数化
             f" ON s.specimen_id = i.specimen_id{where} ORDER BY i.isolate_id LIMIT ? OFFSET ?",
-            (*params, max(1, limit), max(0, offset)),
+            (*params, capped, start),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -257,6 +384,39 @@ class IsolateService:
     def count(
         self, *, query: str = "", owner_user_id: str | None = None
     ) -> int:
+        if owner_user_id is not None:
+            if not owner_user_id:
+                return 0
+            tsv_specs_by_iso = self._tsv_isolate_specimens()
+            if tsv_specs_by_iso:
+                where, params = _isolate_filters(query, None)
+                started_tx = not self._conn.in_transaction
+                if started_tx:
+                    self._conn.execute("BEGIN")
+                try:
+                    spec_ids = {
+                        specs[0]
+                        for specs in tsv_specs_by_iso.values()
+                        if len(specs) == 1
+                    }
+                    tsv_spec_owners = self._specimen_owners_map(spec_ids)
+                    rows = self._conn.execute(
+                        "SELECT i.isolate_id, i.specimen_id, i.owner_user_id,"  # noqa: S608 — 同上
+                        " s.owner_user_id AS _db_spec_owner"
+                        " FROM isolates i LEFT JOIN specimens s"
+                        f" ON s.specimen_id = i.specimen_id{where}",
+                        params,
+                    ).fetchall()
+                finally:
+                    if started_tx and self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                return sum(
+                    1
+                    for r in rows
+                    if self._effective_owner_matches(
+                        r, owner_user_id, tsv_specs_by_iso, tsv_spec_owners
+                    )
+                )
         where, params = _isolate_filters(query, owner_user_id)
         row = self._conn.execute(
             f"SELECT COUNT(*) FROM isolates i LEFT JOIN specimens s"  # noqa: S608 — 同上
@@ -265,20 +425,27 @@ class IsolateService:
         return int(row[0]) if row else 0
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _isolate_filters(
     query: str, owner_user_id: str | None
 ) -> tuple[str, tuple[Any, ...]]:
     clauses: list[str] = []
     params: list[Any] = []
     if owner_user_id is not None:
-        clauses.append("COALESCE(s.owner_user_id, i.owner_user_id) = ?")
+        clauses.append(
+            "COALESCE(NULLIF(s.owner_user_id, ''), NULLIF(i.owner_user_id, '')) = ?"
+        )
         params.append(owner_user_id)
     q = query.strip().lower()
     if q:
-        like = f"%{q}%"
+        like = f"%{_escape_like(q)}%"
         clauses.append(
-            "(LOWER(i.isolate_id) LIKE ? OR LOWER(COALESCE(i.lineage_id,'')) LIKE ?"
-            " OR LOWER(COALESCE(i.specimen_id,'')) LIKE ?)"
+            "(LOWER(i.isolate_id) LIKE ? ESCAPE '\\'"
+            " OR LOWER(COALESCE(i.lineage_id,'')) LIKE ? ESCAPE '\\'"
+            " OR LOWER(COALESCE(i.specimen_id,'')) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like])
     return (" WHERE " + " AND ".join(clauses)) if clauses else "", tuple(params)

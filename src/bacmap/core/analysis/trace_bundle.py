@@ -47,9 +47,23 @@ MAX_BUNDLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB 防 zip bomb
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_DECOMPRESSION_RATIO = 100
 MAX_TAG_VALUE_LEN = 128
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
+_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant is forbidden: {token!r}")
+
+
+def _loads_strict_json(raw_bytes: bytes, label: str) -> Any:
+    try:
+        return json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid {label}: {exc}") from exc
 
 
 class CgmlstModalityMeta(BaseModel):
@@ -58,11 +72,11 @@ class CgmlstModalityMeta(BaseModel):
     included: bool = False
     file: str = ""
     sha256: str = ""
-    size_bytes: int = 0
+    size_bytes: int = Field(default=0, ge=0)
     scheme: str = ""
     st_raw: str = ""
-    n_called: int = 0
-    n_total: int = 0
+    n_called: int = Field(default=0, ge=0)
+    n_total: int = Field(default=0, ge=0)
 
 
 class SkfModalityMeta(BaseModel):
@@ -71,9 +85,9 @@ class SkfModalityMeta(BaseModel):
     included: bool = False
     file: str = ""
     sha256: str = ""
-    size_bytes: int = 0
+    size_bytes: int = Field(default=0, ge=0)
     profile_key: str = ""
-    kmer_size: int = 0
+    kmer_size: int = Field(default=0, ge=0)
     gate_status: str = ""
 
 
@@ -92,7 +106,9 @@ class TraceBundleManifest(BaseModel):
     schema_version: Literal["bacmap.trace_bundle/1"] = Field(
         default="bacmap.trace_bundle/1", alias="schema"
     )
-    bundle_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]{1,128}$")
+    bundle_id: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    )
     exported_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     source_lab: str = Field(default="", max_length=128)
     sample_id: str = Field(min_length=1, max_length=128)
@@ -279,6 +295,11 @@ def _verify_modality_consistency(
     manifest: TraceBundleManifest, members: dict[str, zipfile.ZipInfo]
 ) -> None:
     cg_meta = manifest.modalities.cgmlst
+    skf_meta = manifest.modalities.skf
+    if not cg_meta.included and not skf_meta.included:
+        raise ValueError(
+            "trace bundle must include at least one modality (cgMLST or SKA2 .skf)"
+        )
     if cg_meta.included:
         if "cgmlst_profile.json" not in members:
             raise ValueError("manifest declares cgmlst but cgmlst_profile.json is missing")
@@ -289,7 +310,6 @@ def _verify_modality_consistency(
             "archive contains cgmlst_profile.json but manifest declares cgmlst.included=false"
         )
 
-    skf_meta = manifest.modalities.skf
     if skf_meta.included:
         if "sketch.skf" not in members:
             raise ValueError("manifest declares skf but sketch.skf is missing")
@@ -308,10 +328,7 @@ def _load_manifest_and_members(
     manifest_bytes = _read_bounded(
         zf, members["manifest.json"], max_bytes=MAX_MANIFEST_BYTES, budget=budget
     )
-    try:
-        manifest_raw = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ValueError(f"invalid trace bundle manifest.json: {exc}") from exc
+    manifest_raw = _loads_strict_json(manifest_bytes, "trace bundle manifest.json")
     manifest = TraceBundleManifest.model_validate(manifest_raw)
     _verify_modality_consistency(manifest, members)
     return manifest, members, manifest_bytes
@@ -334,19 +351,12 @@ def write_trace_bundle(
         alleles: dict[str, int | None] = {}
         if isinstance(alleles_raw, dict):
             for k, v in alleles_raw.items():
-                if v is None:
-                    alleles[str(k)] = None
-                else:
-                    try:
-                        alleles[str(k)] = int(v)
-                    except (TypeError, ValueError):
-                        alleles[str(k)] = None
+                alleles[str(k)] = _safe_allele_int(v)
         cg_scheme = str(cgmlst_payload.get("scheme") or "")
         cg_st_raw = str(cgmlst_payload.get("st_raw") or "-")
-        cg_n_called = int(
-            cgmlst_payload.get("n_called", sum(1 for v in alleles.values() if v is not None))
-        )
-        cg_n_total = int(cgmlst_payload.get("n_total", len(alleles)))
+        called_default = sum(1 for v in alleles.values() if v is not None)
+        cg_n_called = _safe_nonneg_int(cgmlst_payload.get("n_called"), called_default)
+        cg_n_total = _safe_nonneg_int(cgmlst_payload.get("n_total"), len(alleles))
         clean_cg: dict[str, Any] = {
             "sample_id": manifest.sample_id,
             "scheme": cg_scheme,
@@ -354,13 +364,15 @@ def write_trace_bundle(
             "alleles": alleles,
             "n_called": cg_n_called,
             "n_total": cg_n_total,
-            "missing_loci": list(cgmlst_payload.get("missing_loci") or []),
-            "novel_loci": list(cgmlst_payload.get("novel_loci") or []),
-            "ambiguous_loci": list(cgmlst_payload.get("ambiguous_loci") or []),
+            "missing_loci": _safe_str_list(cgmlst_payload.get("missing_loci")),
+            "novel_loci": _safe_str_list(cgmlst_payload.get("novel_loci")),
+            "ambiguous_loci": _safe_str_list(cgmlst_payload.get("ambiguous_loci")),
         }
         cg_bytes = (
             json.dumps(clean_cg, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
+        if len(cg_bytes) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            raise ValueError("cgmlst payload exceeds trace bundle size limit")
         cg_meta = CgmlstModalityMeta(
             included=True,
             file="cgmlst_profile.json",
@@ -376,7 +388,8 @@ def write_trace_bundle(
     if skf_path is not None and skf_path.is_file():
         if skf_path.stat().st_size > MAX_BUNDLE_UNCOMPRESSED_BYTES:
             raise ValueError("skf file exceeds trace bundle size limit")
-        skf_bytes = skf_path.read_bytes()
+        with skf_path.open("rb") as fh:
+            skf_bytes = fh.read(MAX_BUNDLE_UNCOMPRESSED_BYTES + 1)
         if len(skf_bytes) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
             raise ValueError("skf file exceeds trace bundle size limit")
         skf_meta = SkfModalityMeta(
@@ -403,6 +416,20 @@ def write_trace_bundle(
     manifest_bytes = (
         json.dumps(final_manifest.to_wire_dict(), ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"manifest.json exceeds max size ({MAX_MANIFEST_BYTES} bytes)"
+        )
+    total_uncompressed = (
+        len(manifest_bytes)
+        + (len(cg_bytes) if cg_bytes is not None else 0)
+        + (len(skf_bytes) if skf_bytes is not None else 0)
+    )
+    if total_uncompressed > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+        raise ValueError(
+            "trace bundle exceeds max uncompressed size "
+            f"({MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)"
+        )
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -417,7 +444,7 @@ def write_trace_bundle(
             if skf_bytes is not None:
                 zf.writestr("sketch.skf", skf_bytes)
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
@@ -427,15 +454,43 @@ def write_trace_bundle(
 def _safe_nonneg_int(value: Any, fallback: int) -> int:
     if value is None or isinstance(value, bool):
         return fallback
-    try:
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return fallback
         parsed = int(value)
-    except (TypeError, ValueError):
+    elif isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+        except ValueError:
+            return fallback
+    else:
         return fallback
     return parsed if parsed >= 0 else fallback
 
 
+def _safe_allele_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        parsed = int(value)
+    elif isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def _safe_str_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
+    if not isinstance(value, (list, tuple)):
         return []
     return [str(item) for item in value if item is not None]
 
@@ -466,10 +521,7 @@ def inspect_trace_bundle(
             expected_cg_sha = manifest.modalities.cgmlst.sha256
             if not hmac.compare_digest(actual_cg_sha, expected_cg_sha):
                 raise ValueError("cgmlst_profile.json sha256 mismatch")
-            try:
-                cg_data = json.loads(cg_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
+            cg_data = _loads_strict_json(cg_bytes, "cgmlst_profile.json")
             if not isinstance(cg_data, dict):
                 raise ValueError("invalid cgmlst_profile.json: root must be a JSON object")
             alleles_raw = cg_data.get("alleles")
@@ -575,10 +627,7 @@ def load_trace_bundle_for_compare(
             cg_bytes = _read_bounded(zf, members["cgmlst_profile.json"], budget=budget)
             if not hmac.compare_digest(sha256_bytes(cg_bytes), manifest.modalities.cgmlst.sha256):
                 raise ValueError("cgmlst_profile.json sha256 mismatch")
-            try:
-                raw = json.loads(cg_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise ValueError(f"invalid cgmlst_profile.json: {exc}") from exc
+            raw = _loads_strict_json(cg_bytes, "cgmlst_profile.json")
             if not isinstance(raw, dict):
                 raise ValueError("invalid cgmlst_profile.json: root must be a JSON object")
             raw_alleles_obj = raw.get("alleles")
@@ -587,13 +636,7 @@ def load_trace_bundle_for_compare(
             )
             alleles: dict[str, int | None] = {}
             for k, v in raw_alleles.items():
-                if v is None or isinstance(v, bool):
-                    alleles[str(k)] = None
-                else:
-                    try:
-                        alleles[str(k)] = int(v)
-                    except (TypeError, ValueError):
-                        alleles[str(k)] = None
+                alleles[str(k)] = _safe_allele_int(v)
             called_default = sum(1 for v in alleles.values() if v is not None)
             cg_profile = CgmlstProfile(
                 sample_id=str(raw.get("sample_id") or manifest.sample_id),
@@ -612,10 +655,12 @@ def load_trace_bundle_for_compare(
             skf_bytes = _read_bounded(zf, members["sketch.skf"], budget=budget)
             if not hmac.compare_digest(sha256_bytes(skf_bytes), manifest.modalities.skf.sha256):
                 raise ValueError("sketch.skf sha256 mismatch")
+            extract_root = Path(extract_dir)
+            extract_root.mkdir(parents=True, exist_ok=True)
             safe_name = (
-                manifest.sample_id if _SAFE_TOKEN_RE.match(manifest.sample_id) else "query"
+                manifest.sample_id if _SAFE_ID_RE.fullmatch(manifest.sample_id) else "query"
             )
-            skf_out = Path(extract_dir) / f"{safe_name}.skf"
+            skf_out = extract_root / f"{safe_name}.skf"
             skf_out.write_bytes(skf_bytes)
 
     return manifest, cg_profile, skf_out

@@ -22,6 +22,7 @@ v1.10.102 增加已发布版本的只读端点（「特征库」页 / CLI ``base
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import time
@@ -79,29 +80,123 @@ def _curate_scope(raw: dict[str, Any] | str | None) -> dict[str, Any]:
     return params.scope.model_dump(mode="json", exclude_none=True)
 
 
+_PREVIEW_META_COLUMNS = (
+    "isolation_date",
+    "province",
+    "city",
+    "sample_source",
+)
+
+
+def _row_to_preview_meta(row: sqlite3.Row) -> dict[str, Any]:
+    sid = str(row["strain_id"] or "")
+    entry: dict[str, Any] = {"strain_id": sid}
+    for col in _PREVIEW_META_COLUMNS:
+        val = row[col]
+        if val is not None and val != "":
+            entry[col] = val
+    return entry
+
+
+def _metadata_hint_ids(manifest: dict[str, Any]) -> list[str]:
+    """Collect unique isolate/strain IDs needing missing-metadata hints."""
+    raw_excluded = manifest.get("excluded")
+    if not isinstance(raw_excluded, list):
+        return []
+    needed: list[str] = []
+    seen: set[str] = set()
+    for row in raw_excluded:
+        if not isinstance(row, dict):
+            continue
+        reasons = {part for part in str(row.get("reason") or "").split(",") if part}
+        if "metadata_ok" not in reasons:
+            continue
+        for key in (
+            str(row.get("isolate_id") or "").strip(),
+            str(row.get("strain_id") or "").strip(),
+        ):
+            if key and key not in seen:
+                seen.add(key)
+                needed.append(key)
+    return needed
+
+
 @contextmanager
 def _metadata_lookup(
     engine: DbosTaskEngine,
+    manifest: dict[str, Any] | None = None,
 ) -> Iterator[Callable[[str], dict[str, Any] | None]]:
-    """预览用的元数据读取（只读已存在的库；退出上下文自动关闭连接）。"""
-    from bacmap.store.strain_metadata import StrainMetadataService
+    """预览用的元数据读取（只读已存在的库；按 manifest 批量预取避免 N+1 与写迁移）。"""
+    from bacmap.store._sqlite import connect_sqlite
 
     meta_path = baseline.metadata_db_path(Path(engine.home))
     if not meta_path.is_file():
         yield lambda _isolate: None
         return
-    with StrainMetadataService(meta_path) as service:
+
+    if manifest is not None:
+        needed = _metadata_hint_ids(manifest)
+        if not needed:
+            yield lambda _isolate: None
+            return
+        prefetched: dict[str, dict[str, Any]] = {}
+        try:
+            with contextlib.closing(
+                connect_sqlite(
+                    meta_path,
+                    timeout=10.0,
+                    wal=False,
+                    foreign_keys=False,
+                    read_only=True,
+                )
+            ) as conn:
+                for start in range(0, len(needed), 500):
+                    chunk = needed[start : start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        "SELECT strain_id, isolation_date, province, city, sample_source"  # noqa: S608 — IN placeholders match chunk length
+                        f" FROM strain_metadata WHERE strain_id IN ({marks})",
+                        tuple(chunk),
+                    ).fetchall()
+                    for row in rows:
+                        sid = str(row["strain_id"] or "")
+                        if sid:
+                            prefetched[sid] = _row_to_preview_meta(row)
+        except sqlite3.Error:
+            # 提示是尽力而为：元数据库读失败只影响 missing 提示，不影响候选本身。
+            logger.warning(
+                "curate preview: batched metadata lookup failed for %s",
+                meta_path,
+                exc_info=True,
+            )
+        yield prefetched.get
+        return
+
+    with contextlib.closing(
+        connect_sqlite(
+            meta_path,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            read_only=True,
+        )
+    ) as conn:
 
         def lookup(isolate: str) -> dict[str, Any] | None:
             try:
-                record = service.get(isolate)
+                row = conn.execute(
+                    "SELECT strain_id, isolation_date, province, city, sample_source"
+                    " FROM strain_metadata WHERE strain_id = ?",
+                    (isolate,),
+                ).fetchone()
             except sqlite3.Error:
-                # 提示是尽力而为：元数据库读失败只影响 missing 提示，不影响候选本身。
                 logger.warning(
-                    "curate preview: metadata lookup failed for %s", isolate, exc_info=True
+                    "curate preview: metadata lookup failed for %s",
+                    isolate,
+                    exc_info=True,
                 )
                 return None
-            return record.to_dict() if record is not None else None
+            return _row_to_preview_meta(row) if row is not None else None
 
         yield lookup
 
@@ -119,7 +214,7 @@ def build_curate_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
         manifest = baseline.build_candidate(Path(engine.home), scope)
         gate = gates.evaluate_baseline_release(manifest).model_dump(mode="json")
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        with _metadata_lookup(engine) as lookup:
+        with _metadata_lookup(engine, manifest) as lookup:
             return candidate_view(
                 manifest, gate, computed_in_ms=elapsed_ms, meta_lookup=lookup
             )
@@ -127,7 +222,7 @@ def build_curate_routes(app: APIRouter, engine: DbosTaskEngine) -> None:
     @app.get("/tasks/{task_id}/baseline-candidate")
     def task_baseline_candidate(request: Request, task_id: str) -> dict[str, Any]:
         """持久化的 curate 候选（审批页展示）；非 curate 任务或无候选 → 404。"""
-        require_permission(request, Permission.DATA_READ)
+        require_permission(request, Permission.DATA_READ_ALL)
         task = _task_or_404(engine, task_id)
         _ensure_task_access(request, task)
         if task.get("task_type") != TaskType.CURATE.value:

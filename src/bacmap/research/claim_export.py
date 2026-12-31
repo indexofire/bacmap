@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import uuid
 from datetime import UTC, datetime
@@ -28,7 +29,12 @@ from bacmap.research.hotspot_report import (
 from bacmap.research.models import ClaimExport
 from bacmap.research.reference_format import format_vancouver
 from bacmap.research.service import ResearchObjectService
-from bacmap.research.store import ResearchObjectStore, research_transaction
+from bacmap.research.store import (
+    ResearchObjectStore,
+    research_transaction,
+    safe_confined_path,
+    safe_entity_root,
+)
 
 
 def _inline(value: Any) -> str:
@@ -44,17 +50,39 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
 
 
 def _fmt(value: Any) -> str:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return "NA"
     try:
-        return format(float(value), ".3g")
+        num = float(value)
     except (TypeError, ValueError):
         return str(value)
+    if not math.isfinite(num):
+        return "NA"
+    return format(num, ".3g")
 
 
 def _ci_text(row: dict[str, Any]) -> str:
-    low, high = row.get("ci_low"), row.get("ci_high")
-    return f"{_fmt(low)}–{_fmt(high)}" if low is not None and high is not None else "NA"
+    low_text, high_text = _fmt(row.get("ci_low")), _fmt(row.get("ci_high"))
+    return (
+        f"{low_text}–{high_text}"
+        if low_text != "NA" and high_text != "NA"
+        else "NA"
+    )
+
+
+def _ledger_payload_text(row: dict[str, Any]) -> str:
+    raw = row.get("payload_json")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return "{}"
+        try:
+            return json.dumps(json.loads(stripped), ensure_ascii=False)
+        except json.JSONDecodeError:
+            return stripped
+    if raw is not None:
+        return json.dumps(raw, ensure_ascii=False)
+    return json.dumps(row.get("payload") or {}, ensure_ascii=False)
 
 
 def render_claim_evidence(
@@ -184,10 +212,10 @@ def render_claim_evidence(
                     [
                         row.get("exposure", ""),
                         row.get("outcome", ""),
-                        row.get("odds_ratio"),
+                        _fmt(row.get("odds_ratio")),
                         _ci_text(row),
-                        row.get("p_value"),
-                        row.get("q_value"),
+                        _fmt(row.get("p_value")),
+                        _fmt(row.get("q_value")),
                         row.get("n", 0),
                     ]
                     for row in assoc_rows
@@ -251,10 +279,7 @@ def render_claim_evidence(
                     row.get("event", ""),
                     row.get("actor", ""),
                     row.get("at", ""),
-                    json.dumps(
-                        row.get("payload_json") or row.get("payload") or {},
-                        ensure_ascii=False,
-                    ),
+                    _ledger_payload_text(row),
                 ]
                 for row in ledger
             ],
@@ -296,7 +321,18 @@ def render_claim_evidence(
 
 
 def _export_dir(home: Path, claim_id: str) -> Path:
-    return home / "research" / "claims" / claim_id / "exports"
+    research_dir = home / "research"
+    if research_dir.is_symlink():
+        raise ValueError("research root cannot be a symlink")
+    claims_dir = research_dir / "claims"
+    if claims_dir.is_symlink():
+        raise ValueError("claims root cannot be a symlink")
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    claim_root = safe_entity_root(claims_dir, claim_id, "claim", anchor=home)
+    claim_root.mkdir(parents=True, exist_ok=True)
+    exports_dir = safe_entity_root(claim_root, "exports", "claim exports", anchor=home)
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    return exports_dir
 
 
 def export_claim_evidence(
@@ -313,8 +349,8 @@ def export_claim_evidence(
         context, generated_at=generated_at, generated_by=actor
     )
     export_id = f"claim-export-{uuid.uuid4().hex[:12]}"
-    path = _export_dir(home, claim_id) / f"{export_id}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    exports_dir = _export_dir(home, claim_id)
+    path = exports_dir / f"{export_id}.md"
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     replaced = False
@@ -324,8 +360,6 @@ def export_claim_evidence(
             tmp_path.chmod(0o600)
         with research_transaction(home) as conn:  # noqa: SIM117
             with ResearchObjectStore(home, conn=conn) as store:
-                os.replace(tmp_path, path)
-                replaced = True
                 export = store.add_claim_export(
                     export_id, claim_id, sha256, str(path), actor
                 )
@@ -336,6 +370,8 @@ def export_claim_evidence(
                     actor,
                     {"export_id": export_id, "sha256": sha256},
                 )
+                os.replace(tmp_path, path)
+                replaced = True
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         if replaced:
@@ -346,7 +382,15 @@ def export_claim_evidence(
     if out_path:
         target = Path(out_path).expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        out_tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            out_tmp.write_text(text, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                out_tmp.chmod(0o600)
+            os.replace(out_tmp, target)
+        except BaseException:
+            out_tmp.unlink(missing_ok=True)
+            raise
         payload["out"] = str(target)
     return payload
 
@@ -359,11 +403,11 @@ def list_claim_exports(
     with ResearchObjectStore(home) as store:
         claim = store.get_claim(claim_id)
         items = store.list_claim_exports(claim_id, limit)
-    if claim_max_data_class(home, claim) > 2:
-        raise ValueError(
-            f"claim {claim_id} evidence exceeds D2; claim evidence export is "
-            "limited to D0-D2"
-        )
+        if claim_max_data_class(home, claim, conn=store._conn) > 2:
+            raise ValueError(
+                f"claim {claim_id} evidence exceeds D2; claim evidence export is "
+                "limited to D0-D2"
+            )
     return [item.model_dump(mode="json") for item in items]
 
 
@@ -392,14 +436,26 @@ def read_claim_export(
             if latest is None:
                 raise KeyError(f"no exports for claim: {claim_id}")
             found = latest
-    if claim_max_data_class(home, claim) > 2:
-        raise ValueError(
-            f"claim {claim_id} evidence exceeds D2; claim evidence export is "
-            "limited to D0-D2"
+        if claim_max_data_class(home, claim, conn=store._conn) > 2:
+            raise ValueError(
+                f"claim {claim_id} evidence exceeds D2; claim evidence export is "
+                "limited to D0-D2"
+            )
+    try:
+        claim_root = safe_entity_root(
+            home / "research" / "claims", claim_id, "claim", anchor=home
         )
-    path = _safe_path(home, found.path)
-    claim_root = (home / "research" / "claims" / claim_id).resolve()
-    if not path.resolve().is_relative_to(claim_root):
+        path = safe_confined_path(
+            claim_root,
+            found.path,
+            unres_root=home / "research" / "claims" / claim_id,
+            label="claim export",
+        )
+    except ValueError as exc:
+        raise KeyError(
+            "claim export file is missing or outside the claim export directory"
+        ) from exc
+    if not path.is_file():
         raise KeyError(
             "claim export file is missing or outside the claim export directory"
         )

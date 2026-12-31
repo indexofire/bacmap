@@ -65,13 +65,20 @@ function formatLen(n: number): string {
   <div v-if="entries.length" class="step-progress">
     <div v-for="[subject, steps] in grouped" :key="subject" class="step-group">
       <div v-if="multiSubject" class="step-subject">{{ subject }}</div>
-      <ul class="step-list">
-        <li v-for="entry in steps" :key="`${entry.subject}:${entry.step}`" class="step-row">
-          <span class="step-dot" aria-hidden="true"></span>
+      <ol class="step-list">
+        <li
+          v-for="(entry, index) in steps"
+          :key="`${entry.subject}:${entry.step}`"
+          class="step-row"
+          :class="{ 'step-row--active': index === steps.length - 1 }"
+        >
+          <span class="step-rail" aria-hidden="true">
+            <span class="step-dot" />
+          </span>
           <span class="step-label">{{ label(entry.step) }}</span>
           <span v-if="headline(entry)" class="step-result">{{ headline(entry) }}</span>
         </li>
-      </ul>
+      </ol>
     </div>
   </div>
 </template>
@@ -79,44 +86,110 @@ function formatLen(n: number): string {
 <style scoped>
 .step-progress {
   margin: 4px 0 2px;
-  padding: 6px 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
-  border-radius: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--panel);
   font-size: var(--fs-xs);
-  line-height: 1.6;
+  line-height: 1.55;
 }
+
+.step-group + .step-group {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .step-subject {
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   font-weight: 600;
-  margin: 2px 0;
-  opacity: 0.85;
+  letter-spacing: 0.06em;
 }
+
 .step-list {
   list-style: none;
   margin: 0;
   padding: 0;
 }
+
 .step-row {
+  position: relative;
   display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 1px 0;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border-subtle);
 }
-.step-dot {
+
+.step-row:last-child {
+  border-bottom: 0;
+}
+
+.step-rail {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 14px;
   flex: none;
-  width: 6px;
-  height: 6px;
+}
+
+.step-row:not(:last-child) .step-rail::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: calc(100% + 10px);
+  transform: translateX(-50%);
+  background: var(--border-strong);
+  content: '';
+}
+
+.step-dot {
+  position: relative;
+  z-index: 1;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--panel);
   border-radius: 50%;
   background: var(--st-ok-dot);
-  align-self: center;
 }
+
+.step-row--active .step-dot {
+  width: 9px;
+  height: 9px;
+  border-color: var(--panel);
+  background: var(--accent);
+}
+
 .step-label {
   flex: none;
-  opacity: 0.75;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
   white-space: nowrap;
 }
+
+.step-row--active .step-label {
+  color: var(--text-1);
+}
+
 .step-result {
+  min-width: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums lining-nums;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.step-row--active .step-result {
+  color: var(--text-1);
 }
 </style>

@@ -5,7 +5,10 @@
 语句 → SyntaxError，v1.10.14 起潜伏、首次启用注释时引爆）。
 """
 
+import contextlib
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from bacmap.core.annotation_parse import merge_annotation, parse_eggnog
@@ -19,4 +22,12 @@ annotation = merge_annotation(
 )
 out = Path(snakemake.output.annotation)
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text(json.dumps(annotation, ensure_ascii=False, indent=2), encoding="utf-8")
+_fd, _tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+try:
+    with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+        _fh.write(json.dumps(annotation, ensure_ascii=False, indent=2))
+    os.replace(_tmp_name, out)
+except BaseException:
+    with contextlib.suppress(OSError):
+        os.unlink(_tmp_name)
+    raise

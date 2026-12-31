@@ -53,7 +53,9 @@ def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float
 
     # Sort by coordinates so overlapping HSPs are clipped deterministically:
     # only bases not already covered by an earlier interval contribute to the
-    # identity average (overlap must not be double-weighted).
+    # identity average (overlap must not be double-weighted). Because
+    # `interval_hits` is sorted ascending by start and `merged` stays disjoint,
+    # only `merged[-1]` can overlap `(s, e)` — O(1) per hit instead of O(N).
     interval_hits.sort(key=lambda item: (item[0][0], item[0][1]))
     merged: list[tuple[int, int]] = []
     total_aln = 0.0
@@ -65,12 +67,8 @@ def merge_intervals(hits: Sequence[Hit], subject_length: int = 0) -> tuple[float
         aln = float(h.alignment_length)
         if aln <= 0:
             continue
-        uncovered = e - s
-        for covered_start, covered_end in merged:
-            overlap = min(e, covered_end) - max(s, covered_start)
-            if overlap > 0:
-                uncovered -= overlap
-        uncovered = max(0, uncovered)
+        overlap = max(0, min(e, merged[-1][1]) - s) if merged else 0
+        uncovered = max(0, span - overlap)
         fraction = uncovered / span
         weight = aln * fraction
         total_aln += weight

@@ -172,13 +172,27 @@ class PiRpcEventTranslator:
             return self._toolcall_event(kind, sub)
         return []
 
+    def _ensure_tool_started(self, tool_id: str, name: str) -> list[AgUiEvent]:
+        if tool_id in self._tool_started:
+            if name and self._tool_names.get(tool_id) in ("", "tool"):
+                self._tool_names[tool_id] = name
+            return []
+        self._tool_started.add(tool_id)
+        tool_name = name or "tool"
+        self._tool_names[tool_id] = tool_name
+        return [
+            *self._close_thinking(),
+            *self._close_text(),
+            ToolCallStartEvent(toolCallId=tool_id, toolCallName=tool_name),
+        ]
+
     def _toolcall_event(self, kind: str, sub: dict[str, Any]) -> list[AgUiEvent]:
         tool_id = str(sub.get("toolCallId") or sub.get("id") or "")
         name = str(sub.get("toolName") or sub.get("name") or "")
         if not tool_id:
             partial = sub.get("partial")
             idx = sub.get("contentIndex")
-            if isinstance(partial, dict) and isinstance(idx, int):
+            if isinstance(partial, dict) and isinstance(idx, int) and not isinstance(idx, bool):
                 content = partial.get("content")
                 if isinstance(content, list) and 0 <= idx < len(content):
                     block = content[idx]
@@ -189,17 +203,15 @@ class PiRpcEventTranslator:
         if not tool_id:
             return []
         if kind == "toolcall_start":
-            self._tool_started.add(tool_id)
-            tool_name = name or "tool"
-            self._tool_names[tool_id] = tool_name
-            return [
-                *self._close_thinking(),
-                *self._close_text(),
-                ToolCallStartEvent(toolCallId=tool_id, toolCallName=tool_name),
-            ]
+            return self._ensure_tool_started(tool_id, name)
         if kind == "toolcall_delta":
             delta = str(sub.get("delta") or "")
-            return [ToolCallArgsEvent(toolCallId=tool_id, delta=delta)] if delta else []
+            if not delta or tool_id in self._tool_ended:
+                return []
+            return [
+                *self._ensure_tool_started(tool_id, name),
+                ToolCallArgsEvent(toolCallId=tool_id, delta=delta),
+            ]
         if kind == "toolcall_end":
             if tool_id in self._tool_started and tool_id not in self._tool_ended:
                 self._tool_ended.add(tool_id)
@@ -250,8 +262,8 @@ class PiRpcEventTranslator:
             return []
         name = str(rec.get("toolName") or self._tool_names.get(tool_id, "tool"))
         text = _result_text(rec.get("result"))
-        out: list[AgUiEvent] = []
-        if tool_id in self._tool_started and tool_id not in self._tool_ended:
+        out: list[AgUiEvent] = [*self._ensure_tool_started(tool_id, name)]
+        if tool_id not in self._tool_ended:
             self._tool_ended.add(tool_id)
             out.append(ToolCallEndEvent(toolCallId=tool_id))
         out.append(
@@ -271,6 +283,8 @@ class PiRpcEventTranslator:
         pi 把错误放在 assistant 消息的 ``errorMessage`` 字段（docs/message-types.md），
         此处整轮结束时翻译为 RunErrorEvent；流仍由 agent_settled 正常收尾。
         """
+        if self.errored:
+            return []
         msg = rec.get("message")
         if not isinstance(msg, dict):
             return []
@@ -314,6 +328,8 @@ class _PiProcess:
         self.cwd = cwd
         self.env = env or {}
         self.proc: asyncio.subprocess.Process | None = None
+        self._pgid: int | None = None
+        self._pgid_killed = False
         self._next_id = 0
         self._records: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
             maxsize=_QUEUE_MAXSIZE
@@ -343,6 +359,8 @@ class _PiProcess:
             limit=_SUBPROCESS_STREAM_LIMIT,
         )
         self.proc = proc
+        self._pgid = proc.pid
+        self._pgid_killed = False
         self._reader_task = asyncio.create_task(self._pump_stdout(proc))
 
     def _enqueue_eof_nowait(self) -> None:
@@ -398,6 +416,30 @@ class _PiProcess:
     async def readline(self) -> dict[str, Any] | None:
         return await self._records.get()
 
+    def _signal_process_group(
+        self, proc: asyncio.subprocess.Process | None
+    ) -> None:
+        pgid = (
+            self._pgid
+            if self._pgid is not None
+            else (proc.pid if proc is not None else None)
+        )
+        if pgid is not None and not self._pgid_killed:
+            self._pgid_killed = True
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+            else:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+        elif proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
     async def kill(self) -> None:
         self.broken = True
         reader = self._reader_task
@@ -406,29 +448,30 @@ class _PiProcess:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        same_loop = self._loop is None or self._loop is running_loop
+        same_loop = (
+            running_loop is not None
+            and (self._loop is None or self._loop is running_loop)
+        )
         if reader is not None and same_loop:
             reader.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reader
         proc = self.proc
         self.proc = None
-        if proc is None or proc.returncode is not None:
+        if same_loop and proc is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                proc.stdin.close()
+        self._signal_process_group(proc)
+        if proc is None or not same_loop:
             return
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except OSError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-        else:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-        if not same_loop:
-            return
-        with contextlib.suppress(TimeoutError, ProcessLookupError):
-            await asyncio.wait_for(proc.wait(), timeout=_CLEANUP_TIMEOUT)
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError, ProcessLookupError):
+                await asyncio.wait_for(proc.wait(), timeout=_CLEANUP_TIMEOUT)
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                transport.close()
+        await asyncio.sleep(0)
 
 
 class _PiPoolEntry:
@@ -493,11 +536,18 @@ async def _evict_pi_pool(exclude_key: tuple[str, str, Any] | None = None) -> Non
 def _kill_pending_pools_sync() -> None:
     """Best-effort last-resort cleanup when the process exits without shutdown hook."""
     for entry in list(_PI_POOL.values()):
-        proc = entry.process.proc
-        if proc is None or proc.returncode is not None:
+        process = entry.process
+        proc = process.proc
+        pgid = (
+            process._pgid
+            if process._pgid is not None
+            else (proc.pid if proc is not None else None)
+        )
+        if pgid is None or process._pgid_killed:
             continue
+        process._pgid_killed = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except OSError:
             continue
 
@@ -541,6 +591,8 @@ async def reap_pi_pool() -> None:
     _PI_POOL_LOCKS.clear()
     for _key, entry in entries:
         await entry.process.kill()
+    if entries:
+        await asyncio.sleep(0)
 
 
 class PiRpcExternalBackend:
@@ -604,6 +656,13 @@ class PiRpcExternalBackend:
                 "role": ctx.actor.role,
             }
         )
+        try:
+            enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         retried = False
         while True:
             try:
@@ -766,6 +825,8 @@ class PiRpcExternalBackend:
                 process.broken = True
                 process.retryable_transport_failure = False
                 if not translator.errored:
+                    for ev in translator.close():
+                        yield ev
                     yield RunErrorEvent(message="Pi 响应超时", code="timeout")
                 return
             try:
@@ -843,14 +904,19 @@ class PiRpcExternalBackend:
                 break
             if rec is None:
                 process.broken = True
-                yield RunErrorEvent(message="Pi 进程意外退出")
+                if not translator.errored:
+                    for ev in translator.close():
+                        yield ev
+                    yield RunErrorEvent(message="Pi 进程意外退出")
                 return
             if str(rec.get("type") or "") == "agent_settled":
+                if not translator.errored:
+                    for event in translator.translate(rec):
+                        yield event
+                break
+            if not translator.errored:
                 for event in translator.translate(rec):
                     yield event
-                break
-            for event in translator.translate(rec):
-                yield event
         async for event in self._finish(translator, ctx):
             yield event
 

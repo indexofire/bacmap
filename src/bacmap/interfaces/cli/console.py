@@ -42,10 +42,72 @@ def _sample_table(rows: list[dict[str, Any]]) -> Table:
     return table
 
 
+def _handle_approval(engine: Any, console: Console) -> None:
+    from bacmap.interfaces.cli.approval import (
+        approval_summary_lines,
+        load_task_snapshot,
+        make_approval_signature,
+        task_object_hash,
+    )
+    from bacmap.tasks.spec import Approval, TaskId
+
+    pending = [t for t in engine.list_tasks(50) if t["state"] == "awaiting_approval"]
+    if not pending:
+        console.print(T("No tasks awaiting approval.", "没有待审批任务。"))
+        return
+    console.print(_task_table(pending))
+    tid = Prompt.ask(T("Task ID", "任务 ID"), console=console)
+    resolve_fn = getattr(engine, "resolve_task_id", None)
+    resolved_tid = resolve_fn(tid) if callable(resolve_fn) else TaskId(tid)
+
+    fallback = next(
+        (row for row in pending if str(row.get("task_id", "")) == str(resolved_tid)),
+        None,
+    )
+    snapshot = load_task_snapshot(engine, str(resolved_tid), fallback=fallback)
+    obj_hash = task_object_hash(snapshot)
+    for line in approval_summary_lines(snapshot):
+        console.print(_safe(line))
+    approver = Prompt.ask(T("Approver", "审批人"), console=console).strip()
+    if not approver:
+        raise ValueError(T("Approver cannot be empty.", "审批人不能为空。"))
+    decision = Prompt.ask(
+        T("Decision", "决定"), choices=["approve", "reject"], console=console
+    )
+    typed_decision: Literal["approve", "reject"] = (
+        "approve" if decision == "approve" else "reject"
+    )
+    fresh_snapshot = load_task_snapshot(engine, str(resolved_tid), fallback=fallback)
+    if task_object_hash(fresh_snapshot) != obj_hash:
+        raise ValueError(
+            T(
+                "approval object changed since it was displayed; please retry",
+                "审批对象已变更，请重新确认",
+            )
+        )
+    at = datetime.now(UTC)
+    signature = make_approval_signature(
+        task_id=str(resolved_tid),
+        object_hash=obj_hash,
+        approver=approver,
+        timestamp=at,
+    )
+    engine.approve(
+        TaskId(str(resolved_tid)),
+        Approval(
+            approver=approver,
+            decision=typed_decision,
+            signature=signature,
+            at=at,
+        ),
+    )
+    console.print(T("Done.", "已处理。"))
+
+
 def interactive_menu(engine: Any) -> None:
     """交互式主循环（Ctrl-C 或 0 退出）。"""
     from bacmap.interfaces.views import overview_data, sample_rows, search_rows
-    from bacmap.tasks.spec import Approval, TaskId, TaskType
+    from bacmap.tasks.spec import TaskType
 
     console = Console()
     choices = ["1", "2", "3", "4", "5", "6", "0"]
@@ -110,53 +172,7 @@ def interactive_menu(engine: Any) -> None:
                 tid = engine.submit(TaskType(ttype), params, "console")
                 console.print(T(f"Submitted: {_safe(tid)}", f"已提交：{_safe(tid)}"))
             elif choice == "4":
-                pending = [t for t in engine.list_tasks(50) if t["state"] == "awaiting_approval"]
-                if not pending:
-                    console.print(T("No tasks awaiting approval.", "没有待审批任务。"))
-                    continue
-                console.print(_task_table(pending))
-                tid = Prompt.ask(T("Task ID", "任务 ID"), console=console)
-                resolve_fn = getattr(engine, "resolve_task_id", None)
-                resolved_tid = (
-                    resolve_fn(tid) if callable(resolve_fn) else TaskId(tid)
-                )
-                from bacmap.interfaces.cli.approval import (
-                    approval_summary_lines,
-                    load_task_snapshot,
-                    make_approval_signature,
-                    task_object_hash,
-                )
-
-                fallback = next(
-                    (row for row in pending if str(row.get("task_id", "")) == str(resolved_tid)),
-                    None,
-                )
-                snapshot = load_task_snapshot(engine, str(resolved_tid), fallback=fallback)
-                obj_hash = task_object_hash(snapshot)
-                for line in approval_summary_lines(snapshot):
-                    console.print(_safe(line))
-                approver = Prompt.ask(T("Approver", "审批人"), console=console)
-                decision = Prompt.ask(
-                    T("Decision", "决定"), choices=["approve", "reject"], console=console
-                )
-                typed_decision: Literal["approve", "reject"] = (
-                    "approve" if decision == "approve" else "reject"
-                )
-                at = datetime.now(UTC)
-                signature = make_approval_signature(
-                    task_id=str(resolved_tid),
-                    object_hash=obj_hash,
-                    approver=approver,
-                    timestamp=at,
-                )
-                engine.approve(
-                    TaskId(str(resolved_tid)),
-                    Approval(
-                        approver=approver, decision=typed_decision,
-                        signature=signature, at=at,
-                    ),
-                )
-                console.print(T("Done.", "已处理。"))
+                _handle_approval(engine, console)
             elif choice == "5":
                 console.print(_sample_table(sample_rows(engine)))
             elif choice == "6":
@@ -169,6 +185,10 @@ def interactive_menu(engine: Any) -> None:
                     console=console,
                 )
                 console.print(_sample_table(search_rows(sample_rows(engine), query=query)))
+        except EOFError:
+            break
+        except KeyboardInterrupt:
+            console.print(T("Cancelled.", "已取消。"))
         except (KeyError, ValueError, NotImplementedError) as exc:
             console.print(
                 T(

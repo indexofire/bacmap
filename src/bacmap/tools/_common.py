@@ -75,12 +75,25 @@ def _scripts_dir() -> Path:
     return Path(__file__).resolve().parent / "_scripts"
 
 
-def _terminate_pgrp(proc: subprocess.Popen[str], grace: float = 2.0) -> None:
+def _pgrp_alive(pgid: int) -> bool:
+    """Return True if any process still exists in POSIX process group ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pgrp(proc: subprocess.Popen[str], grace: float = 3.0) -> None:
     with contextlib.suppress(ProcessLookupError, OSError):
         os.killpg(proc.pid, signal.SIGTERM)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not _pgrp_alive(proc.pid):
             return
         time.sleep(0.05)
     with contextlib.suppress(ProcessLookupError, OSError):
@@ -122,6 +135,11 @@ def _run_project_script(script_name: str, args: list[str], timeout: int = 7200) 
     except BaseException:
         _terminate_pgrp(proc)
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
     if proc.returncode != 0:
         return json.dumps({"error": f"{script_name} failed", "stderr": (stderr or "")[-500:]})
     return stdout or ""
@@ -155,7 +173,7 @@ def _resolve_path(p: str) -> str:
     return os.path.abspath(os.path.expanduser(p))
 
 
-def _detect_format(path: str, hint: str = "auto") -> str:
+def _detect_format(path: str, hint: str | None = "auto") -> str:
     p = Path(path)
     suffixes = [s.lower() for s in p.suffixes]
     if suffixes and suffixes[-1] == ".gz":
@@ -172,8 +190,9 @@ def _detect_format(path: str, hint: str = "auto") -> str:
         "gbk": "genbank",
     }
     fmt = aliases.get(ext, ext)
-    if hint != "auto":
-        return hint
+    clean_hint = str(hint).strip() if hint is not None else ""
+    if clean_hint and clean_hint != "auto":
+        return clean_hint
     return fmt if fmt else "fasta"
 
 
@@ -183,24 +202,56 @@ def _run_cmd(
     *,
     max_stdout: int | None = 8000,
 ) -> dict[str, Any]:
-    """Run a subprocess, return {returncode, stdout, stderr}."""
+    """Run a subprocess in an isolated session, returning {returncode, stdout, stderr}."""
     logger.info("Running: %s", " ".join(cmd))
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_PIXI_ENV,
-    )
+    if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+        proc_done = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_PIXI_ENV,
+        )
+        stdout_raw = proc_done.stdout or ""
+        stderr_raw = proc_done.stderr or ""
+        returncode = proc_done.returncode
+    else:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_PIXI_ENV,
+            start_new_session=True,
+        )
+        try:
+            stdout_raw, stderr_raw = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_pgrp(proc)
+            with contextlib.suppress(Exception):
+                proc.communicate(timeout=1.0)
+            raise
+        except BaseException:
+            _terminate_pgrp(proc)
+            raise
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        stdout_raw = stdout_raw or ""
+        stderr_raw = stderr_raw or ""
+        returncode = proc.returncode
+
     stdout = (
-        proc.stdout[-max_stdout:]
-        if max_stdout is not None and len(proc.stdout) > max_stdout
-        else proc.stdout
+        stdout_raw[-max_stdout:]
+        if max_stdout is not None and len(stdout_raw) > max_stdout
+        else stdout_raw
     )
     return {
-        "returncode": proc.returncode,
+        "returncode": returncode,
         "stdout": stdout,
-        "stderr": proc.stderr[-4000:] if len(proc.stderr) > 4000 else proc.stderr,
+        "stderr": stderr_raw[-4000:] if len(stderr_raw) > 4000 else stderr_raw,
     }
 
 
@@ -354,6 +405,14 @@ def _validate_output_file(
     if allowed and not any(resolved == root or root in resolved.parents for root in allowed):
         return None, f"Access denied: {label.lower()} path is outside allowed roots"
 
-    if resolved.exists() and resolved.is_dir():
+    try:
+        st = resolved.stat()
+    except FileNotFoundError:
+        return resolved, ""
+    except OSError as exc:
+        return None, f"Invalid {label.lower()} path ({type(exc).__name__}): {resolved}"
+    if stat.S_ISDIR(st.st_mode):
         return None, f"Invalid {label.lower()} path (is a directory): {resolved}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"Invalid {label.lower()} path (not a regular file): {resolved}"
     return resolved, ""

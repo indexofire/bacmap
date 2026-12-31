@@ -1202,3 +1202,18 @@ closure for isolate and specimen deletion.
 
 - 新增 `tests/unit/test_custom_pipelines.py`（7 项测试：预设/YAML 往返、DAG 环/端口/必选输入校验、本地自定义 `.smk` 扫描与路径穿越拒绝、真实 Snakemake dry-run 裁剪与自定义规则调度、CLI/Web API 与前端构建契约）；基线 3740 → 3747。
 - `ruff check`、`mypy src/bacmap`（266 文件）、`lint-imports`（8/8 契约）、`mkdocs build` 及 Vue `vue-tsc && vite build` 全绿。
+
+---
+
+## §10.112 FOLIO 编辑出版风 Web 控制台全面改版（v1.10.112，2026-12-26）
+
+### 背景与设计决策
+
+1. **FOLIO 视觉体系与双内置主题收敛**：通过 `ask_question` 确定以“学术专著 / 编辑出版期刊（FOLIO）”替代旧多套叠加主题。内置主题收敛为 2 套：`light` = **FOLIO**（默认：暖档案纸 `#f6f3ec`、深墨 `#16150f`、朱砂红强调 `#b4371f`，定义于 `tokens.css` 的 `:root` 与 `themes/light.css`）及 `dark` = **FOLIO NIGHT**（暖炭黑 `#121110`、强调 `#f0704f`，全部样式限定在 `themes/night.css` 的 `:root[data-theme="dark"]`）。删除 `ink.css`/`gray.css`/`mist.css`，保留 `gray`/`mist` 为保留别名自动映射至 `light`（`BUILTIN_THEME_IDS` 保留 `dark`/`light`/`gray`/`mist`/`system`）；第三方主题删除或加载失败回退至 `light`（FOLIO）；独立 HTML 报告继续接受 `?theme=gray` 并与 `light`/`mist` 共用 FOLIO 报告色板。
+2. **本地自托管 OFL-1.1 字体与零外联（ADR-16）**：引入 `@fontsource-variable/newsreader`、`@fontsource-variable/instrument-sans` 与 `@fontsource/ibm-plex-mono` 仅打包 6 个 Latin 子集 WOFF2 文件（约 361 KB，OFL-1.1 许可存 `frontend/licenses/FONTS.md`，`src/bacmap/interfaces/web/app.py` 注册 `font/woff2` MIME），中文沿用系统字体栈，保证离线零外网请求；仅新增无头定位库 `@floating-ui/dom`（用于 `Popover.vue`），其余全部组件保持自研。
+3. **全站 38 视图与 34 共享组件迁移**：分批完成 `DESIGN.md`、`tokens.css`、`app.css`、`AppShell`、期刊头版式 `DashboardView`、宣言分屏 `LoginView`、全站 `.filters--toolbar` 列表与 8/4 `.article-grid`/`.article-aside` 证据详情、编辑部风格 AI 对话组件、`.canvas-paper` 点阵绘图纸 `AdminPipelinesView`/`DagView` 画布、`.settings-layout` 系统管理页、斜体拉丁双名法 `SpeciesName` 与出版级 404 版权页，并补齐移动端筛选折叠与窄屏响应式零溢出修复。
+
+### 验证
+
+- `tests/unit/test_theme_contracts.py` 由 8 项重写并扩展至 10 项（将原 INK/MIST 契约重写为 FOLIO/NIGHT 契约，并新增 `font/woff2` MIME 与 6 文件 Latin WOFF2 产物契约；属契约重写而非删测）；报告模板版本标记由 `13` 升至 `14`（旧缓存报告下次打开自动按 FOLIO 色板重渲染），治理版本锚点推进至 `v1.10.112`，报告色板断言由 `#08090a` 更新为 FOLIO/NIGHT `--bg` 值；全量 pytest 基线 4212 → 4214（4218 collected，4 env-skipped，0 failed）。
+- `vue-tsc --noEmit && vite build`（0 错、6 个 Latin `.woff2`）、前端 Node 单测（16/16）、`ruff check src tests`、`mypy src/bacmap`、`lint-imports`（8/8 契约）与 `mkdocs build --strict` 全绿，并通过桌面（1440px）与移动端（390px）双主题无头浏览器实机截图验收（零溢出、零资源失败、全部 `.woff2` 返回 HTTP 200 `font/woff2`）。

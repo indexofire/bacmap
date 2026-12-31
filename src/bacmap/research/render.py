@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from html import escape
 from typing import Any, Literal, TypeGuard
@@ -30,21 +31,30 @@ class StatInterpretation:
 def interpret_stat(stat: StatResult) -> StatInterpretation:
     """Derive estimability, significance and OR direction from one place.
 
-    - missing OR or p => not estimable (never reported as "not significant");
+    - missing/non-finite/non-positive OR or missing/non-finite/out-of-range p
+      => not estimable (never reported as "not significant");
     - OR > 1 => higher odds of resistance; OR < 1 => lower odds (susceptibility);
     - significance is two-sided p < 0.05 (the report contract).
     """
     odds_ratio = stat.odds_ratio
     p_value = stat.p_value
-    if odds_ratio is None or p_value is None or stat.n <= 0:
+    if (
+        not _is_pos_finite(odds_ratio)
+        or not _is_finite_number(p_value)
+        or not (0.0 <= float(p_value) <= 1.0)
+        or not _is_finite_number(stat.n)
+        or stat.n <= 0
+    ):
         return StatInterpretation(estimable=False, significant=False, direction="unknown")
-    if odds_ratio > 1.0:
+    or_val = float(odds_ratio)
+    p_val = float(p_value)
+    if or_val > 1.0:
         direction: Literal["resistance", "susceptibility", "null", "unknown"] = "resistance"
-    elif odds_ratio < 1.0:
+    elif or_val < 1.0:
         direction = "susceptibility"
     else:
         direction = "null"
-    significant = p_value < 0.05 and direction in {"resistance", "susceptibility"}
+    significant = p_val < 0.05 and direction in {"resistance", "susceptibility"}
     return StatInterpretation(
         estimable=True, significant=significant, direction=direction
     )
@@ -85,6 +95,8 @@ def format_p_value(value: float | None, *, missing: str = "NA") -> str:
     if not _is_finite_number(value):
         return missing
     num = float(value)
+    if not (0.0 <= num <= 1.0):
+        return missing
     return "<0.001" if num < 0.001 else f"{num:.3f}"
 
 
@@ -259,21 +271,28 @@ def render_forest_svg(spec: FigureSpec) -> str:
             value = effect.get(key)
             if _is_pos_finite(value):
                 values.append(float(value))
+    pad = math.log(1.15)
     if values:
-        xmin = min(min(values), 1.0) / 1.15
-        xmax = max(max(values), 1.0) * 1.15
+        log_xmin = math.log(min(min(values), 1.0)) - pad
+        log_xmax = math.log(max(max(values), 1.0)) + pad
     else:  # no positive estimate; keep a readable axis around the no-effect line
-        xmin, xmax = 0.5, 2.0
-    span = math.log(xmax) - math.log(xmin)
+        log_xmin, log_xmax = math.log(0.5), math.log(2.0)
+    span = log_xmax - log_xmin
 
     def x_of(value: float) -> float:
         if span <= 0:
             return (plot_l + plot_r) / 2
-        return plot_l + (math.log(value) - math.log(xmin)) / span * (plot_r - plot_l)
+        return plot_l + (math.log(value) - log_xmin) / span * (plot_r - plot_l)
 
-    ticks = [t for t in _TICKS if xmin <= t <= xmax]
+    ticks = [t for t in _TICKS if log_xmin <= math.log(t) <= log_xmax]
     if len(ticks) < 2:
-        ticks = [t for t in (xmin, 1.0, xmax) if xmin <= t <= xmax]
+        xmin_tick = math.exp(log_xmin) if log_xmin > -700 else min(min(values), 1.0)
+        xmax_tick = math.exp(log_xmax) if log_xmax < 700 else max(max(values), 1.0)
+        ticks = [
+            t
+            for t in (xmin_tick, 1.0, xmax_tick)
+            if _is_pos_finite(t) and log_xmin <= math.log(t) <= log_xmax
+        ]
 
     parts = _svg_header(width, height)
     parts.append(
@@ -337,7 +356,7 @@ def render_forest_svg(spec: FigureSpec) -> str:
             f'font-size="12">{escape(_fmt_p(p_value))}</text>'
         )
 
-    if xmin <= 1.0 <= xmax:
+    if log_xmin <= 0.0 <= log_xmax:
         x1 = x_of(1.0)
         parts.append(
             f'<line x1="{x1:.1f}" y1="{top - 4}" x2="{x1:.1f}" y2="{axis_y:.1f}" '
@@ -484,6 +503,11 @@ def _stat_section(session: AnalysisSession, stat: StatResult) -> str:
         data_class=session.data_class,
         missing=MISSING_EN,
     )
+    diag_text = (
+        "; ".join(escape(str(item)) for item in stat.diagnostics)
+        if stat.diagnostics
+        else "none"
+    )
     return f"""## Statistical result
 
 | Group | Count |
@@ -496,7 +520,7 @@ def _stat_section(session: AnalysisSession, stat: StatResult) -> str:
 - n = {slots["n"]}
 - odds ratio = {slots["or"]} (95% CI {slots["ci_low"]}–{slots["ci_high"]})
 - Fisher exact p = {slots["p"]}
-- diagnostics: {"; ".join(stat.diagnostics) if stat.diagnostics else "none"}
+- diagnostics: {diag_text}
 """
 
 
@@ -548,6 +572,11 @@ def render_manuscript_markdown(session: AnalysisSession, stat: StatResult) -> st
     return str(rendered["markdown"])
 
 
+def _md_table_cell(value: str) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(value or "")).strip()
+    return escape(text).replace("\\", "\\\\").replace("|", "\\|")
+
+
 def _association_table(result: AssociationResult) -> str:
     lines = [
         "| exposure | outcome | OR (95% CI) | p | q (BH) | n |",
@@ -556,11 +585,11 @@ def _association_table(result: AssociationResult) -> str:
     for row in result.rows:
         ci = (
             f"{_fmt_num(row.ci_low)}–{_fmt_num(row.ci_high)}"
-            if row.ci_low is not None and row.ci_high is not None
+            if _is_finite_number(row.ci_low) and _is_finite_number(row.ci_high)
             else "NA"
         )
         lines.append(
-            f"| {escape(row.exposure)} | {escape(row.outcome)} | "
+            f"| {_md_table_cell(row.exposure)} | {_md_table_cell(row.outcome)} | "
             f"{_fmt_num(row.odds_ratio)} ({ci}) | {_fmt_p(row.p_value)} | "
             f"{_fmt_p(row.q_value)} | {row.n} |"
         )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import gzip
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import zlib
@@ -43,6 +45,25 @@ def _sniff_read_type(reads: list[str]) -> str:
     return "short"
 
 
+def _signal_process_tree(ap: Any, sig: int) -> None:
+    """Signal the aligner's process group (when isolated) and the Popen handle."""
+    pid = getattr(ap, "pid", None)
+    if (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+        and hasattr(os, "killpg")
+    ):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, sig)
+    with contextlib.suppress(ProcessLookupError):
+        if sig == signal.SIGKILL:
+            if hasattr(ap, "kill"):
+                ap.kill()
+        elif hasattr(ap, "terminate"):
+            ap.terminate()
+
+
 def _run_align_and_sort(
     aligner_cmd: list[str],
     out_bam: str,
@@ -59,8 +80,13 @@ def _run_align_and_sort(
     if not samtools:
         raise RuntimeError("samtools not found")
 
-    with tempfile.TemporaryFile(mode="w+t") as err:
-        with subprocess.Popen(aligner_cmd, stdout=subprocess.PIPE, stderr=err) as ap:
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as err:
+        with subprocess.Popen(
+            aligner_cmd,
+            stdout=subprocess.PIPE,
+            stderr=err,
+            start_new_session=True,
+        ) as ap:
             try:
                 proc = subprocess.run(
                     [samtools, "sort", "-@", str(threads), "-o", out_bam, "-"],
@@ -70,22 +96,34 @@ def _run_align_and_sort(
                     timeout=600,
                 )
             except subprocess.TimeoutExpired:
-                ap.kill()  # 不留遗留对齐进程
+                _signal_process_tree(ap, signal.SIGKILL)  # 不留遗留对齐进程组
                 raise RuntimeError("samtools sort timed out (600s)") from None
             except BaseException:
-                ap.kill()
+                _signal_process_tree(ap, signal.SIGKILL)
                 raise
             finally:
                 if ap.stdout is not None:
                     ap.stdout.close()
+            if proc.returncode != 0 and hasattr(ap, "poll") and ap.poll() is None:
+                _signal_process_tree(ap, signal.SIGTERM)
             try:
-                rc = ap.wait(timeout=600)
+                rc = ap.wait(timeout=600 if proc.returncode == 0 else 10)
             except subprocess.TimeoutExpired:
-                ap.kill()
-                raise RuntimeError(f"{aligner_name} timed out (600s)") from None
+                _signal_process_tree(ap, signal.SIGKILL)
+                if proc.returncode != 0:
+                    ap.wait()
+                    rc = -signal.SIGKILL
+                else:
+                    raise RuntimeError(f"{aligner_name} timed out (600s)") from None
+        err.seek(0)
+        aligner_err = err.read(500)
+        if proc.returncode != 0 and (
+            rc in (0, -signal.SIGPIPE, -signal.SIGTERM, -signal.SIGKILL)
+            or (not aligner_err.strip() and bool((proc.stderr or "").strip()))
+        ):
+            raise RuntimeError(f"samtools sort failed: {proc.stderr[:500]}")
         if rc != 0:
-            err.seek(0)
-            raise RuntimeError(f"{aligner_name} failed (exit {rc}): {err.read()[:500]}")
+            raise RuntimeError(f"{aligner_name} failed (exit {rc}): {aligner_err}")
 
     if proc.returncode != 0:
         raise RuntimeError(f"samtools sort failed: {proc.stderr[:500]}")
@@ -104,10 +142,14 @@ _DISALLOWED_MAPPER_FLAGS = frozenset(
         "-T",
         "-S",
         "-f",
+        "-j",
         "--split-prefix",
         "--junc-bed",
+        "--alt",
+        "--",
     }
 )
+_DISALLOWED_MAPPER_SHORT_LETTERS = frozenset("odHRTSfj")
 
 
 def _safe_extra_args(raw: str) -> list[str]:
@@ -116,8 +158,13 @@ def _safe_extra_args(raw: str) -> list[str]:
     tokens = shlex.split(raw)
     for tok in tokens:
         head = tok.split("=", 1)[0]
-        if head in _DISALLOWED_MAPPER_FLAGS or (
-            len(tok) > 2 and tok[:2] in {"-o", "-d", "-H", "-R", "-T", "-S", "-f"}
+        if head in _DISALLOWED_MAPPER_FLAGS:
+            raise ValueError(f"disallowed extra_args flag: {tok!r}")
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 1
+            and any(ch in _DISALLOWED_MAPPER_SHORT_LETTERS for ch in tok[1:])
         ):
             raise ValueError(f"disallowed extra_args flag: {tok!r}")
     return tokens

@@ -48,9 +48,10 @@ MCP 客户端）里，bacmap 通过 MCP 提供工具、计划与证据。也可�
 - **仅 MCP 的智能体接入** — 16 个读/算注册表工具 + 计划/任务/记录工具，按固定的 `cloud`（默认）或
   `local-trusted` 数据分级 Profile 裁剪；配置 gaxis 上游后可额外获得 `bacmap_chart_*` 图表工具。
   可选 `[web.chat]` 原生控制台对话默认关闭（ADR-21 有限放宽，v1.10.58）。
-- **多种界面** — `/console/` 的 Vue 3 控制台（默认 INK 生物发光观测台，带轨道式首页英雄区与
-  分屏登录页；另有 PAPER/CONCRETE/MIST 内置主题，管理员可安装第三方主题，图表、审批、Ctrl/⌘K
-  命令面板）、CLI、TUI、JSON API `/api/v1`、MCP（stdio / Streamable HTTP）。「任务」页可下载
+- **多种界面** — `/console/` 的 Vue 3 控制台（**FOLIO** 编辑出版风默认浅色与 **FOLIO NIGHT**
+  暗色双内置主题，本地自托管 OFL 拉丁/等宽字体，期刊头版式仪表盘、分屏登录页与点阵绘图纸流程/DAG
+  画布；管理员可安装第三方主题，支持图表、审批与 Ctrl/⌘K 命令面板）、CLI、TUI、JSON API `/api/v1`、
+  MCP（stdio / Streamable HTTP）。「任务」页可下载
   XLSX 测序数据登记表模板（`sample/species/R1/R2/longread/assembly/isolate/platform/specimen`）
   并上传填写后的工作簿创建 `analyze` 任务；登记仍在任务首个工作流步骤内完成。物种使用三字母码：
   属级 `SAL`（沙门菌属）/`SHI`（志贺菌属）；种级 `SEN`（肠道沙门菌）、`SBO`（邦戈尔沙门菌）、

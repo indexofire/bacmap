@@ -82,7 +82,33 @@ def _validate_logistic_inputs(
     X = np.column_stack([np.ones(len(rows)), features])
     if X.shape[0] <= X.shape[1]:
         raise ValueError("not enough rows for the number of parameters")
-    if int(np.linalg.matrix_rank(X)) < X.shape[1]:
+    # Evaluate rank after standardizing non-intercept columns so valid
+    # multi-scale predictors (e.g. genome size ~5e6 bp alongside mutation rate
+    # ~1e-8) are not falsely flagged as rank deficient due to scale disparity.
+    if X.shape[1] > 1:
+        col_means = np.mean(X[:, 1:], axis=0)
+        col_scales = np.std(X[:, 1:], axis=0)
+        if np.any(col_scales <= 0.0):
+            raise ValueError(
+                "design matrix is rank deficient (constant, duplicate, or collinear "
+                "predictors); coefficients are not identifiable"
+            )
+        X_check = X.copy()
+        X_check[:, 1:] = (X[:, 1:] - col_means) / col_scales
+    else:
+        X_check = X
+    singular_vals = np.linalg.svd(X_check, compute_uv=False)
+    # On standardized columns (norm sqrt(n)), singular-value ratio measures pure
+    # collinearity independent of predictor units; 1e-10 catches both exact and
+    # float-rounded affine collinearity while allowing strongly correlated predictors.
+    rank_tol = float(
+        max(1e-10, max(X_check.shape) * np.finfo(float).eps) * singular_vals[0]
+    )
+    if (
+        len(singular_vals) < X_check.shape[1]
+        or singular_vals[0] <= 0.0
+        or int(np.sum(singular_vals > rank_tol)) < X_check.shape[1]
+    ):
         raise ValueError(
             "design matrix is rank deficient (constant, duplicate, or collinear "
             "predictors); coefficients are not identifiable"
@@ -170,7 +196,11 @@ def fit_logistic(
     beta = jac @ beta_z
     covariance = jac @ cov_z @ jac.T
     variances = np.diag(covariance)
-    if not np.all(np.isfinite(variances)) or np.any(variances <= 0.0):
+    if (
+        not np.all(np.isfinite(beta))
+        or not np.all(np.isfinite(variances))
+        or np.any(variances <= 0.0)
+    ):
         raise ValueError(
             "information matrix produced non-positive variance; coefficients are not identifiable"
         )

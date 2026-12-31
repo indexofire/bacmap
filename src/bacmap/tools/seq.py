@@ -7,9 +7,15 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
+import hashlib
+import heapq
 import json
+import math
+import os
 import re
+import tempfile
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -23,6 +29,7 @@ from ._common import (
     logger,
     tool_handler,
 )
+from .models import MAX_HISTOGRAM_BINS
 
 _BIOPYTHON_ERROR = (
     "Biopython is required but not installed in this environment (run `pixi install`)."
@@ -40,15 +47,100 @@ def _open_seq_text(path: str) -> Iterator[IO[str]]:
             yield fh
 
 
+class _QualAccumulator:
+    """Streaming Phred quality summary (O(200) memory, independent of read count/length)."""
+
+    __slots__ = ("pos_cnt", "pos_sum", "q20_count", "q30_count", "q_count", "q_sum")
+
+    def __init__(self) -> None:
+        self.q_sum = 0.0
+        self.q_count = 0
+        self.q20_count = 0
+        self.q30_count = 0
+        self.pos_sum: list[float] = []
+        self.pos_cnt: list[int] = []
+
+    def add(self, quals: Sequence[int | float] | None) -> None:
+        if not quals:
+            return
+        self.q_count += len(quals)
+        self.q_sum += sum(quals)
+        self.q20_count += sum(1 for v in quals if v >= 20)
+        self.q30_count += sum(1 for v in quals if v >= 30)
+        for pos_i, v in enumerate(quals[:200]):
+            while len(self.pos_sum) <= pos_i:
+                self.pos_sum.append(0.0)
+                self.pos_cnt.append(0)
+            self.pos_sum[pos_i] += v
+            self.pos_cnt[pos_i] += 1
+
+    def per_position_mean(self) -> list[float]:
+        return [
+            round(ps / pc, 2)
+            for ps, pc in zip(self.pos_sum, self.pos_cnt, strict=True)
+            if pc
+        ]
+
+    def summary_dict(self) -> dict[str, Any]:
+        return {
+            "mean_q": round(self.q_sum / self.q_count, 2),
+            "q20_fraction": round(self.q20_count / self.q_count, 4),
+            "q30_fraction": round(self.q30_count / self.q_count, 4),
+            "per_position_mean_q": self.per_position_mean(),
+        }
+
+
+def _push_top_record(
+    top_heap: list[tuple[int, int, str]], rlen: int, idx: int, rid: str
+) -> None:
+    entry = (rlen, -idx, rid)
+    if len(top_heap) < 10:
+        heapq.heappush(top_heap, entry)
+    elif entry > top_heap[0]:
+        heapq.heapreplace(top_heap, entry)
+
+
+def _parse_int_param(
+    raw: Any,
+    *,
+    default: int,
+    name: str,
+    min_value: int,
+    max_value: int | None = None,
+) -> tuple[int | None, str]:
+    if raw is None:
+        return default, ""
+    if isinstance(raw, bool):
+        return None, f"Invalid '{name}': must be an integer >= {min_value}"
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        return None, f"Invalid '{name}': must be an integer >= {min_value}"
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, f"Invalid '{name}': must be an integer >= {min_value}"
+    if val < min_value:
+        return None, f"{name} must be >= {min_value}"
+    if max_value is not None and val > max_value:
+        return None, f"{name} must be <= {max_value}"
+    return val, ""
+
+
 @tool_handler
 def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
     resolved, err = _validate_input_file(str(args.get("file", "") or ""), not_found_label="File")
     if resolved is None:
         return json.dumps({"error": err})
     path = str(resolved)
-    fmt = args.get("format", "auto")
-    fmt = _detect_format(path, fmt)
-    bins = args.get("histogram_bins", 20)
+    fmt = _detect_format(path, args.get("format"))
+    bins, bins_err = _parse_int_param(
+        args.get("histogram_bins"),
+        default=20,
+        name="histogram_bins",
+        min_value=1,
+        max_value=MAX_HISTOGRAM_BINS,
+    )
+    if bins is None:
+        return json.dumps({"error": bins_err})
 
     if not _ensure_biopython():
         return json.dumps({"error": _BIOPYTHON_ERROR})
@@ -56,28 +148,39 @@ def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         from Bio import SeqIO
 
+        lengths: list[int] = []
+        gc_total = 0
+        total_bases = 0
+        top_heap: list[tuple[int, int, str]] = []
+        qual_acc = _QualAccumulator()
+        quality_error: str | None = None
+
         with _open_seq_text(path) as fh:
-            records = list(SeqIO.parse(fh, fmt))
+            for idx, r in enumerate(SeqIO.parse(fh, fmt)):
+                rlen = len(r)
+                lengths.append(rlen)
+                total_bases += rlen
+                s = str(r.seq).upper()
+                gc_total += s.count("G") + s.count("C")
+                _push_top_record(top_heap, rlen, idx, str(r.id))
+                if fmt == "fastq" and idx < 5000 and quality_error is None:
+                    try:
+                        qual_acc.add(r.letter_annotations.get("phred_quality"))
+                    except Exception as qe:
+                        quality_error = str(qe)
     except Exception as e:
         logger.exception("seq_stats failed to parse %s file", fmt)
         return json.dumps({"error": f"Failed to parse {fmt} file: {e}"})
 
-    if not records:
+    if not lengths:
         return json.dumps({"error": f"No records found in {fmt} file"})
-
-    lengths = [len(r) for r in records]
-    gc_total = 0
-    total_bases = sum(lengths)
-    for r in records:
-        s = str(r.seq).upper()
-        gc_total += s.count("G") + s.count("C")
 
     n50 = _calc_n50(lengths)
 
-    result = {
+    result: dict[str, Any] = {
         "file": path,
         "format": fmt,
-        "record_count": len(records),
+        "record_count": len(lengths),
         "total_bases": total_bases,
         "length": {
             "min": min(lengths),
@@ -92,34 +195,14 @@ def seq_stats(args: dict[str, Any], **kwargs: Any) -> str:
 
     # FASTQ-specific: quality
     if fmt == "fastq":
-        try:
-            phred_scores = []
-            quals_per_pos: list[list[float]] = []
-            for r in records[:5000]:  # sample for speed
-                if r.letter_annotations.get("phred_quality"):
-                    q = r.letter_annotations["phred_quality"]
-                    phred_scores.extend(q)
-                    for i, v in enumerate(q):
-                        while len(quals_per_pos) <= i:
-                            quals_per_pos.append([])
-                        quals_per_pos[i].append(v)
-            if phred_scores:
-                result["quality"] = {
-                    "mean_q": round(sum(phred_scores) / len(phred_scores), 2),
-                    "q20_fraction": round(
-                        sum(1 for q in phred_scores if q >= 20) / len(phred_scores), 4
-                    ),
-                    "q30_fraction": round(
-                        sum(1 for q in phred_scores if q >= 30) / len(phred_scores), 4
-                    ),
-                    "per_position_mean_q": [round(sum(p) / len(p), 2) for p in quals_per_pos[:200]],
-                }
-        except Exception as e:
-            result["quality_error"] = str(e)
+        if quality_error is not None:
+            result["quality_error"] = quality_error
+        elif qual_acc.q_count:
+            result["quality"] = qual_acc.summary_dict()
 
-    # Top 10 longest records
-    by_len = sorted([(r.id, len(r)) for r in records], key=lambda x: -x[1])[:10]
-    result["top_records_by_length"] = [{"id": rid, "length": rl} for rid, rl in by_len]
+    # Top 10 longest records (preserving original record order on ties)
+    by_len = sorted(top_heap, key=lambda x: (-x[0], -x[1]))
+    result["top_records_by_length"] = [{"id": rid, "length": rl} for rl, _neg_i, rid in by_len]
 
     return json.dumps(result, indent=2)
 
@@ -148,6 +231,7 @@ def _median(values: Sequence[int | float]) -> float:
 def _histogram(values: list[int], bins: int = 20) -> list[dict[str, Any]]:
     if not values:
         return []
+    bins = max(1, min(int(bins), MAX_HISTOGRAM_BINS))
     lo, hi = min(values), max(values)
     if lo == hi:
         return [{"bin": f"{lo}", "count": len(values)}]
@@ -227,7 +311,11 @@ def _seq_translate(args: dict[str, Any]) -> str:
         return json.dumps({"error": _BIOPYTHON_ERROR})
     from Bio.Seq import Seq
 
-    frame = args.get("frame", 0)
+    frame, frame_err = _parse_int_param(
+        args.get("frame"), default=0, name="frame", min_value=0, max_value=2
+    )
+    if frame is None:
+        return json.dumps({"error": frame_err})
     protein = str(Seq(seq[frame:]).translate())
     return json.dumps(
         {
@@ -257,7 +345,11 @@ def _seq_gc_skew(args: dict[str, Any]) -> str:
     seq, err = _get_sequence(args)
     if err:
         return json.dumps({"error": err})
-    window = args.get("window", 1000)
+    window, win_err = _parse_int_param(
+        args.get("window"), default=1000, name="window", min_value=1
+    )
+    if window is None:
+        return json.dumps({"error": win_err})
     skew_vals = []
     for i in range(0, len(seq), window):
         chunk = seq[i : i + window]
@@ -302,7 +394,11 @@ def _seq_find_orfs(args: dict[str, Any]) -> str:
     seq, err = _get_sequence(args)
     if err:
         return json.dumps({"error": err})
-    min_len = args.get("min_orf_len", 30)
+    min_len, min_err = _parse_int_param(
+        args.get("min_orf_len"), default=30, name="min_orf_len", min_value=1
+    )
+    if min_len is None:
+        return json.dumps({"error": min_err})
     orfs = _find_orfs(seq, min_len)
     return json.dumps(
         {
@@ -345,10 +441,12 @@ def _seq_kmer_count(args: dict[str, Any]) -> str:
     seq, err = _get_sequence(args)
     if err:
         return json.dumps({"error": err})
-    k = int(args.get("k", 3))
-    top = int(args.get("top", 20))
-    if k < 1:
-        return json.dumps({"error": "k must be >= 1"})
+    k, k_err = _parse_int_param(args.get("k"), default=3, name="k", min_value=1)
+    if k is None:
+        return json.dumps({"error": k_err})
+    top, top_err = _parse_int_param(args.get("top"), default=20, name="top", min_value=1)
+    if top is None:
+        return json.dumps({"error": top_err})
     total_kmers = max(0, len(seq) - k + 1)
     kmers = Counter(seq[i : i + k] for i in range(total_kmers))
     top_kmers = [
@@ -478,21 +576,21 @@ def _find_orfs(seq: str, min_codons: int = 30) -> list[dict[str, Any]]:
 
 def _analyze_single_fastq(
     path: str, sample_reads: int
-) -> tuple[dict[str, Any], list[int], list[float]]:
+) -> tuple[dict[str, Any], list[int], tuple[float, int, int, int]]:
     from Bio import SeqIO
 
     lengths: list[int] = []
-    quals_per_pos: dict[int, list[float]] = {}
-    seqs: list[str] = []
+    qual_acc = _QualAccumulator()
+    unique_hashes: set[bytes] = set()
     n = 0
     with _open_seq_text(path) as fh:
         for rec in SeqIO.parse(fh, "fastq"):
             if sample_reads and n >= sample_reads:
                 break
             lengths.append(len(rec))
-            seqs.append(str(rec.seq).upper())
-            for i, q in enumerate(rec.letter_annotations.get("phred_quality", [])):
-                quals_per_pos.setdefault(i, []).append(q)
+            seq_bytes = str(rec.seq).upper().encode("utf-8", errors="ignore")
+            unique_hashes.add(hashlib.blake2b(seq_bytes, digest_size=16).digest())
+            qual_acc.add(rec.letter_annotations.get("phred_quality"))
             n += 1
 
     file_report: dict[str, Any] = {
@@ -501,15 +599,42 @@ def _analyze_single_fastq(
         "length_min": min(lengths) if lengths else 0,
         "length_max": max(lengths) if lengths else 0,
         "length_mean": round(sum(lengths) / len(lengths), 2) if lengths else 0,
-        "per_position_mean_q": [
-            round(sum(v) / len(v), 2) for _, v in sorted(quals_per_pos.items())[:200]
-        ],
+        "per_position_mean_q": qual_acc.per_position_mean(),
     }
-    if seqs:
-        unique = len(set(seqs))
-        file_report["duplication_rate"] = round(1 - unique / len(seqs), 4)
-    quals = [q for v in quals_per_pos.values() for q in v]
-    return file_report, lengths, quals
+    if n:
+        file_report["duplication_rate"] = round(1 - len(unique_hashes) / n, 4)
+    return (
+        file_report,
+        lengths,
+        (qual_acc.q_sum, qual_acc.q_count, qual_acc.q20_count, qual_acc.q30_count),
+    )
+
+
+def _validate_fastq_qc_options(
+    args: dict[str, Any],
+) -> tuple[tuple[int, Any, Any] | None, str]:
+    sample_reads, sr_err = _parse_int_param(
+        args.get("sample_reads"), default=100000, name="sample_reads", min_value=0
+    )
+    if sample_reads is None:
+        return None, sr_err
+
+    md_arg = args.get("report_file")
+    md_path = None
+    if md_arg:
+        md_path, md_err = _validate_output_file(str(md_arg), label="report_file")
+        if md_path is None:
+            return None, md_err
+
+    adapter_arg = args.get("adapter_file")
+    adapter_path_obj = None
+    if adapter_arg:
+        adapter_path_obj, adapter_err = _validate_input_file(
+            str(adapter_arg), not_found_label="Adapter file"
+        )
+        if adapter_path_obj is None:
+            return None, adapter_err
+    return (sample_reads, md_path, adapter_path_obj), ""
 
 
 @tool_handler
@@ -520,27 +645,17 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
     if not _ensure_biopython():
         return json.dumps({"error": _BIOPYTHON_ERROR})
 
-    sample_reads = args.get("sample_reads", 100000)
+    opts, opt_err = _validate_fastq_qc_options(args)
+    if opts is None:
+        return json.dumps({"error": opt_err})
+    sample_reads, md_path, adapter_path_obj = opts
     report: dict[str, Any] = {"files": [], "summary": {}}
     all_lens: list[int] = []
-    all_q: list[float] = []
+    total_q_sum = 0.0
+    total_q_count = 0
+    total_q20 = 0
+    total_q30 = 0
     analyzed_paths: list[str] = []
-
-    md_arg = args.get("report_file")
-    md_path = None
-    if md_arg:
-        md_path, md_err = _validate_output_file(str(md_arg), label="report_file")
-        if md_path is None:
-            return json.dumps({"error": md_err})
-
-    adapter_arg = args.get("adapter_file")
-    adapter_path_obj = None
-    if adapter_arg:
-        adapter_path_obj, adapter_err = _validate_input_file(
-            str(adapter_arg), not_found_label="Adapter file"
-        )
-        if adapter_path_obj is None and "Access denied" in adapter_err:
-            return json.dumps({"error": adapter_err})
 
     for fp in files:
         resolved, fp_err = _validate_input_file(str(fp), not_found_label="FASTQ file")
@@ -550,9 +665,14 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
             continue
         path = str(resolved)
         try:
-            file_report, lengths, quals = _analyze_single_fastq(path, sample_reads)
+            file_report, lengths, (q_sum, q_count, q20, q30) = _analyze_single_fastq(
+                path, sample_reads
+            )
             all_lens.extend(lengths)
-            all_q.extend(quals)
+            total_q_sum += q_sum
+            total_q_count += q_count
+            total_q20 += q20
+            total_q30 += q30
             report["files"].append(file_report)
             analyzed_paths.append(path)
         except Exception as e:
@@ -567,10 +687,10 @@ def fastq_qc(args: dict[str, Any], **kwargs: Any) -> str:
         except Exception as e:
             report["adapter_error"] = str(e)
 
-    if all_q:
-        report["summary"]["overall_mean_q"] = round(sum(all_q) / len(all_q), 2)
-        report["summary"]["q30_fraction"] = round(sum(1 for q in all_q if q >= 30) / len(all_q), 4)
-        report["summary"]["q20_fraction"] = round(sum(1 for q in all_q if q >= 20) / len(all_q), 4)
+    if total_q_count:
+        report["summary"]["overall_mean_q"] = round(total_q_sum / total_q_count, 2)
+        report["summary"]["q30_fraction"] = round(total_q30 / total_q_count, 4)
+        report["summary"]["q20_fraction"] = round(total_q20 / total_q_count, 4)
     if all_lens:
         report["summary"]["total_reads_sampled"] = len(all_lens)
         report["summary"]["length_distribution"] = _histogram(all_lens, 20)
@@ -594,7 +714,10 @@ def _check_adapters(
             for r in SeqIO.parse(afh, "fasta")
             if (seq_str := str(r.seq).strip().upper())
         ]
-    counts = {a[:20]: 0 for a in adapters}
+    # Deduplicate 20-bp prefixes so indexed adapter libraries (e.g. Illumina
+    # TruSeq sharing a common 34-bp prefix) count each prefix at most once per read.
+    prefixes = list(dict.fromkeys(a[:20] for a in adapters))
+    counts = {p: 0 for p in prefixes}
     total = 0
     for fastq_path in paths:
         with _open_seq_text(fastq_path) as fh:
@@ -602,9 +725,9 @@ def _check_adapters(
                 if total >= 50000:
                     break
                 seq = str(rec.seq).upper()
-                for a in adapters:
-                    if a[:20] in seq:
-                        counts[a[:20]] += 1
+                for prefix in prefixes:
+                    if prefix in seq:
+                        counts[prefix] += 1
                 total += 1
         if total >= 50000:
             break
@@ -682,15 +805,48 @@ def seq_convert(args: dict[str, Any], **kwargs: Any) -> str:
         from Bio import SeqIO
 
         with _open_seq_text(inp) as fh:
-            records = list(SeqIO.parse(fh, in_fmt))
-        if not records:
-            return json.dumps({"error": f"No records in {inp} ({in_fmt})"})
-        # GenBank/EMBL require molecule_type annotation — add a default if missing
-        if bio_out in ("genbank", "embl"):
-            for rec in records:
-                if "molecule_type" not in rec.annotations:
-                    rec.annotations["molecule_type"] = "DNA"
-        count = SeqIO.write(records, outp, bio_out)
+            parsed = SeqIO.parse(fh, in_fmt)
+            first = next(parsed, None)
+            if first is None:
+                return json.dumps({"error": f"No records in {inp} ({in_fmt})"})
+
+            # GenBank/EMBL require molecule_type annotation — add a default lazily while streaming.
+            needs_mol = bio_out in ("genbank", "embl")
+
+            def _iter_records() -> Iterator[Any]:
+                if needs_mol and "molecule_type" not in first.annotations:
+                    first.annotations["molecule_type"] = "DNA"
+                yield first
+                for rec in parsed:
+                    if needs_mol and "molecule_type" not in rec.annotations:
+                        rec.annotations["molecule_type"] = "DNA"
+                    yield rec
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_out = tempfile.mkstemp(
+                prefix=f".{out_path.name}.", dir=str(out_path.parent)
+            )
+            fd_owned = True
+            try:
+                if outp.lower().endswith(".gz"):
+                    raw_fh = os.fdopen(fd, "wb")
+                    fd_owned = False
+                    with raw_fh, gzip.open(raw_fh, "wt", encoding="utf-8") as out_fh:
+                        count = SeqIO.write(_iter_records(), out_fh, bio_out)
+                else:
+                    text_fh = os.fdopen(fd, "w", encoding="utf-8")
+                    fd_owned = False
+                    with text_fh as out_fh:
+                        count = SeqIO.write(_iter_records(), out_fh, bio_out)
+                os.replace(tmp_out, outp)
+                tmp_out = ""
+            finally:
+                if fd_owned:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                if tmp_out:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_out)
         return json.dumps(
             {
                 "input_file": inp,

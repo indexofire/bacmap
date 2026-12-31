@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import BrandMark from '../components/BrandMark.vue'
 import { api } from '../api'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { consoleRootPath, safeNextPath } from '../lib/navigation'
 
 const route = useRoute()
 const { auth, refreshAuth } = useAuth()
+const refreshGuard = useLatestRequest()
+let unmounted = false
 const loading = ref(true)
 const submitting = ref(false)
 const token = ref('')
@@ -20,23 +23,31 @@ const error = ref('')
 const next = computed(() => safeNextPath(route.query.next, consoleRootPath()))
 
 onMounted(() => void refresh())
+onBeforeUnmount(() => {
+  unmounted = true
+  refreshGuard.invalidate()
+})
 
 async function refresh() {
+  const token = refreshGuard.next()
   loading.value = true
   error.value = ''
   try {
     const current = await refreshAuth()
+    if (unmounted || !refreshGuard.isCurrent(token)) return
     if (current?.enabled && current.authenticated) {
       window.location.assign(next.value)
     }
   } catch (err) {
+    if (unmounted || !refreshGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '无法获取登录状态'
   } finally {
-    loading.value = false
+    if (!unmounted && refreshGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function submit() {
+  if (submitting.value || unmounted) return
   const accounts = auth.value?.mode === 'accounts'
   if (accounts && (!username.value.trim() || !password.value)) return
   if (!accounts && !token.value.trim()) return
@@ -46,11 +57,12 @@ async function submit() {
     const result = accounts
       ? await api.loginAccount(username.value.trim(), password.value, next.value)
       : await api.login(token.value.trim(), next.value)
+    if (unmounted) return
     window.location.assign(safeNextPath(result.next, next.value))
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '登录失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '登录失败'
   } finally {
-    submitting.value = false
+    if (!unmounted) submitting.value = false
   }
 }
 </script>
@@ -59,146 +71,186 @@ async function submit() {
   <div class="login-screen">
     <aside class="login-showcase" aria-hidden="true">
       <div class="login-showcase__brand">
-        <span class="login-mark"><BrandMark :size="24" :scale="1.38" /></span>
+        <span class="brand-mark"><BrandMark :size="20" :scale="1.24" /></span>
         <div class="login-brandcopy">
           <span class="login-word">bacmap</span>
-          <span class="login-tag">LOCAL GENOMIC OBSERVATORY</span>
+          <span class="login-tag">PATHOGEN GENOMICS · LOCAL</span>
         </div>
       </div>
 
       <div class="login-showcase__copy">
-        <p class="login-overline">LOCAL-FIRST PATHOGEN GENOMICS</p>
-        <h2 class="login-headline">每一个碱基，<br /><em>皆有迹可循。</em></h2>
+        <p class="overline overline--accent login-overline">LOCAL-FIRST PATHOGEN GENOMICS</p>
+        <h2 class="login-headline">病原基因组，<br /><em>留在本地。</em></h2>
         <p class="login-sub">
-          从测序数据到不可变证据链，分析、审批与报告全程留在本机。
+          从测序读段、确定性生信管线到不可变证据链，分析、人工签批与报告全部留在本机工作站。
         </p>
+
+        <figure class="login-plate">
+          <!-- Single-play fine-line phylogenetic cladogram & colony plate -->
+          <svg class="login-phylo" viewBox="0 0 460 156" fill="none" focusable="false">
+            <line x1="16" y1="78" x2="86" y2="78" class="phylo-branch phylo-b1" />
+            <path d="M86 30 V126" class="phylo-branch phylo-b1" />
+            <line x1="86" y1="30" x2="184" y2="30" class="phylo-branch phylo-b2" />
+            <path d="M184 14 V48" class="phylo-branch phylo-b2" />
+            <line x1="184" y1="14" x2="310" y2="14" class="phylo-branch phylo-b3" />
+            <line x1="184" y1="48" x2="262" y2="48" class="phylo-branch phylo-b3" />
+            <path d="M262 36 V60" class="phylo-branch phylo-b4" />
+            <line x1="262" y1="36" x2="346" y2="36" class="phylo-branch phylo-b4" />
+            <line x1="262" y1="60" x2="328" y2="60" class="phylo-branch phylo-b4" />
+
+            <line x1="86" y1="126" x2="152" y2="126" class="phylo-branch phylo-b2" />
+            <path d="M152 96 V142" class="phylo-branch phylo-b2" />
+            <line x1="152" y1="96" x2="240" y2="96" class="phylo-branch phylo-b3" />
+            <path d="M240 82 V110" class="phylo-branch phylo-b3" />
+            <line x1="240" y1="82" x2="338" y2="82" class="phylo-branch phylo-b4" />
+            <line x1="240" y1="110" x2="300" y2="110" class="phylo-branch phylo-b4" />
+            <line x1="152" y1="142" x2="286" y2="142" class="phylo-branch phylo-b3" />
+
+            <circle cx="310" cy="14" r="3.5" class="phylo-leaf" />
+            <circle cx="346" cy="36" r="4.5" class="phylo-leaf phylo-leaf--accent" />
+            <circle cx="328" cy="60" r="4.5" class="phylo-leaf phylo-leaf--accent" />
+            <circle cx="338" cy="82" r="3.5" class="phylo-leaf" />
+            <circle cx="300" cy="110" r="3.5" class="phylo-leaf" />
+            <circle cx="286" cy="142" r="3.5" class="phylo-leaf" />
+
+            <text x="362" y="40" class="phylo-label phylo-label--accent">ST11 · Δ2 SNP</text>
+            <text x="344" y="64" class="phylo-label phylo-label--accent">ST11 · 聚集预警</text>
+            <text x="322" y="18" class="phylo-label">K. pneumoniae</text>
+            <text x="350" y="86" class="phylo-label">S. enterica</text>
+            <text x="312" y="114" class="phylo-label">E. coli O157</text>
+            <text x="298" y="146" class="phylo-label">V. parahaemolyticus</text>
+          </svg>
+          <figcaption class="login-plate__cap">
+            图版 · 本地 cgMLST 与核心 SNP 溯源图谱（零外网连接）
+          </figcaption>
+        </figure>
+
         <ol class="login-principles">
           <li>
-            <i>01</i>
-            <span>
+            <span class="mono">01</span>
+            <div>
               <strong>本地计算</strong>
-              <small>数据不出本地网络（ADR-16）</small>
-            </span>
+              <small>D3 / D4 敏感数据绝不出本地网络（ADR-16）</small>
+            </div>
           </li>
           <li>
-            <i>02</i>
-            <span>
+            <span class="mono">02</span>
+            <div>
               <strong>确定性管线</strong>
-              <small>任务、门与证据链可复现</small>
-            </span>
+              <small>任务、版本化 GOM 对象与运行证据链可复现</small>
+            </div>
           </li>
           <li>
-            <i>03</i>
-            <span>
+            <span class="mono">03</span>
+            <div>
               <strong>人工签批</strong>
-              <small>可信确认面留在 bacmap</small>
-            </span>
+              <small>基线发布与高风险写操作经可信界面签字确认</small>
+            </div>
           </li>
         </ol>
       </div>
 
-      <svg class="login-orbit" viewBox="0 0 560 560" focusable="false">
-        <circle class="lo-core" cx="280" cy="280" r="230" />
-        <circle class="lo-tick" cx="280" cy="280" r="262" />
-        <g class="login-orbit__slow">
-          <circle
-            class="lo-accent"
-            cx="280"
-            cy="280"
-            r="228"
-            stroke-dasharray="320 120 22 120"
-            transform="rotate(-28 280 280)"
-          />
-          <circle class="lo-dot" cx="280" cy="52" r="5" />
-        </g>
-        <g class="login-orbit__rev">
-          <circle
-            class="lo-aqua"
-            cx="280"
-            cy="280"
-            r="174"
-            stroke-dasharray="64 22 10 22"
-            transform="rotate(16 280 280)"
-          />
-          <circle class="lo-dot-aqua" cx="280" cy="106" r="3.5" />
-        </g>
-        <circle class="lo-base" cx="280" cy="280" r="124" />
-        <path
-          class="lo-pulse"
-          d="M 8 280 H 140 L 160 252 L 180 314 L 200 214 L 220 354 L 238 280 H 552"
-        />
-      </svg>
-
-      <div class="login-showcase__foot">
-        <span>LOCAL NODE</span>
-        <span>D1–D4 / LOCAL ONLY</span>
-      </div>
+      <footer class="login-showcase__foot mono">
+        <span>LOCAL WORKSTATION</span>
+        <span>D1–D4 · ADR-16 · ZERO REMOTE ASSETS</span>
+      </footer>
     </aside>
 
-    <section class="login-panel" aria-labelledby="login-title">
-      <div class="login-panel__top">
-        <span class="login-panel__kicker">CONSOLE ACCESS</span>
-        <span class="login-panel__badge">
-          <span class="login-panel__dot" aria-hidden="true" />
-          LOCAL
-        </span>
-      </div>
+    <main class="login-stage">
+      <section class="login-panel" aria-labelledby="login-title">
+        <div class="login-panel__top">
+          <span class="overline">CONSOLE ACCESS</span>
+          <span class="login-panel__badge mono">
+            <span class="login-panel__dot" aria-hidden="true" />
+            LOCAL
+          </span>
+        </div>
 
-      <h1 id="login-title" class="login-title">登录控制台</h1>
+        <h1 id="login-title" class="login-title">登录控制台</h1>
 
-      <p v-if="loading" class="login-hint">正在检查登录状态…</p>
+        <p v-if="loading" class="login-hint">正在检查登录状态…</p>
 
-      <template v-else-if="auth?.enabled && auth?.mode === 'accounts'">
-        <p v-if="auth?.accounts_ready === false" class="login-hint">
-          尚未创建账号。请在本机执行
-          <code>bacmap user create --role admin</code> 后刷新。
-        </p>
-        <template v-else>
-          <p class="login-hint">使用本地账号登录控制台。</p>
-          <form class="login-form" @submit.prevent="submit">
-            <label class="field__label" for="login-username">用户名</label>
-            <input
-              id="login-username"
-              v-model="username"
-              class="input"
-              type="text"
-              autocomplete="username"
-              autofocus
-              required
-            />
-            <label class="field__label" for="login-password">密码</label>
-            <input
-              id="login-password"
-              v-model="password"
-              class="input"
-              type="password"
-              autocomplete="current-password"
-              required
-            />
-            <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-            <button
-              class="btn btn--primary login-submit"
-              type="submit"
-              :disabled="submitting || !username.trim() || !password"
-            >
-              <span v-if="submitting" class="spinner" />
-              <Icon v-else name="shield" />
-              登录
-            </button>
-          </form>
-          <p class="login-foot">账号与密码只保存在本机数据库。</p>
+        <template v-else-if="auth?.enabled && auth?.mode === 'accounts'">
+          <p v-if="auth?.accounts_ready === false" class="login-hint">
+            尚未创建账号。请在本机执行
+            <code>bacmap user create --role admin</code> 后刷新。
+          </p>
+          <template v-else>
+            <p class="login-hint">使用本地账号进入控制台。</p>
+            <form class="login-form" @submit.prevent="submit">
+              <label class="field__label" for="login-username">用户名</label>
+              <input
+                id="login-username"
+                v-model="username"
+                class="input"
+                type="text"
+                autocomplete="username"
+                autofocus
+                required
+              />
+              <label class="field__label" for="login-password">密码</label>
+              <input
+                id="login-password"
+                v-model="password"
+                class="input"
+                type="password"
+                autocomplete="current-password"
+                required
+              />
+              <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+              <button
+                class="btn btn--primary login-submit"
+                type="submit"
+                :disabled="submitting || !username.trim() || !password"
+              >
+                <span v-if="submitting" class="spinner" />
+                <Icon v-else name="shield" />
+                登录
+              </button>
+            </form>
+            <p class="login-foot">账号与密码仅保存在本机数据库。</p>
+          </template>
         </template>
-      </template>
 
-      <template v-else-if="auth?.enabled && auth?.mode === 'personal'">
-        <p v-if="auth?.personal_ready === false" class="login-hint">
-          个人模式尚未初始化。请在本机执行
-          <code>bacmap personal init</code> 生成访问密钥后刷新。
-        </p>
-        <template v-else>
-          <p class="login-hint">输入个人访问密钥（<code>bk_…</code>）进入控制台。</p>
+        <template v-else-if="auth?.enabled && auth?.mode === 'personal'">
+          <p v-if="auth?.personal_ready === false" class="login-hint">
+            个人模式尚未初始化。请在本机执行
+            <code>bacmap personal init</code> 生成访问密钥后刷新。
+          </p>
+          <template v-else>
+            <p class="login-hint">输入个人访问密钥（<code>bk_…</code>）进入控制台。</p>
+            <form class="login-form" @submit.prevent="submit">
+              <label class="field__label" for="login-token">访问密钥</label>
+              <input
+                id="login-token"
+                v-model="token"
+                class="input"
+                type="password"
+                autocomplete="current-password"
+                autofocus
+                required
+              />
+              <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+              <button
+                class="btn btn--primary login-submit"
+                type="submit"
+                :disabled="submitting || !token.trim()"
+              >
+                <span v-if="submitting" class="spinner" />
+                <Icon v-else name="shield" />
+                登录
+              </button>
+            </form>
+            <p class="login-foot">个人模式拥有全部功能；密钥仅保存在本机。</p>
+          </template>
+        </template>
+
+        <template v-else-if="auth?.enabled && auth?.mode === 'cookie'">
+          <p class="login-hint">
+            输入部署令牌（环境变量 <code>BACMAP_WEB_TOKEN</code>）进入本机控制台。
+          </p>
           <form class="login-form" @submit.prevent="submit">
-            <label class="field__label" for="login-token">访问密钥</label>
+            <label class="field__label" for="login-token">访问令牌</label>
             <input
               id="login-token"
               v-model="token"
@@ -219,96 +271,56 @@ async function submit() {
               登录
             </button>
           </form>
-          <p class="login-foot">个人模式拥有全部功能；密钥只保存在本机。</p>
+          <p class="login-foot">令牌仅用于本机/局域网控制台登录，不会离开本机。</p>
         </template>
-      </template>
 
-      <template v-else-if="auth?.enabled && auth?.mode === 'cookie'">
-        <p class="login-hint">
-          输入部署令牌（环境变量 <code>BACMAP_WEB_TOKEN</code>）进入本机控制台。
-        </p>
-        <form class="login-form" @submit.prevent="submit">
-          <label class="field__label" for="login-token">访问令牌</label>
-          <input
-            id="login-token"
-            v-model="token"
-            class="input"
-            type="password"
-            autocomplete="current-password"
-            autofocus
-            required
-          />
-          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-          <button
-            class="btn btn--primary login-submit"
-            type="submit"
-            :disabled="submitting || !token.trim()"
-          >
-            <span v-if="submitting" class="spinner" />
-            <Icon v-else name="shield" />
-            登录
+        <template v-else-if="auth && !auth.enabled">
+          <p class="login-hint">
+            鉴权未启用（未设置 <code>BACMAP_WEB_TOKEN</code>），本机用户即全权操作员，可直接进入控制台。
+          </p>
+          <a class="btn btn--primary login-submit" :href="next">进入控制台</a>
+        </template>
+
+        <template v-else-if="auth?.mode === 'bearer'">
+          <p class="login-hint">
+            当前为 <strong>bearer</strong> 模式（仅供 API 客户端）。浏览器登录需设置
+            <code>BACMAP_WEB_AUTH=cookie</code> 后重启服务。
+          </p>
+          <a class="btn btn--ghost login-submit" :href="consoleRootPath()">返回控制台</a>
+        </template>
+
+        <template v-else>
+          <p class="login-hint">{{ error || '无法获取登录状态。' }}</p>
+          <button class="btn btn--ghost login-submit" type="button" @click="refresh">
+            <Icon name="refresh-cw" />
+            重试
           </button>
-        </form>
-        <p class="login-foot">令牌只用于本机/局域网控制台登录，不会离开本机。</p>
-      </template>
+        </template>
 
-      <template v-else-if="auth && !auth.enabled">
-        <p class="login-hint">
-          鉴权未启用（未设置 <code>BACMAP_WEB_TOKEN</code>），本机用户即全权操作员，可直接进入控制台。
-        </p>
-        <a class="btn btn--primary login-submit" :href="next">进入控制台</a>
-      </template>
-
-      <template v-else-if="auth?.mode === 'bearer'">
-        <p class="login-hint">
-          当前为 <strong>bearer</strong> 模式（仅供 API 客户端）。浏览器登录需设置
-          <code>BACMAP_WEB_AUTH=cookie</code> 后重启服务。
-        </p>
-        <a class="btn login-submit" :href="consoleRootPath()">返回控制台</a>
-      </template>
-
-      <template v-else>
-        <p class="login-hint">{{ error || '无法获取登录状态。' }}</p>
-        <button class="btn login-submit" type="button" @click="refresh">
-          <Icon name="refresh-cw" />
-          重试
-        </button>
-      </template>
-
-      <p class="login-panel__meta">BACMAP CONSOLE · 本地验证 · 无外部依赖</p>
-    </section>
+        <p class="login-panel__meta mono">BACMAP CONSOLE · 本地验证 · 无外部依赖</p>
+      </section>
+    </main>
   </div>
 </template>
 
 <style scoped>
 .login-screen {
   display: grid;
-  grid-template-columns: minmax(0, 1.14fr) minmax(430px, 0.86fr);
+  grid-template-columns: minmax(0, 1.18fr) minmax(420px, 0.82fr);
   min-height: 100dvh;
   background: var(--bg);
 }
 
-/* ---------- Showcase (left) ---------- */
+/* ---------- Editorial Showcase (left) ---------- */
 .login-showcase {
-  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 28px;
   min-height: 100dvh;
-  padding: 36px 44px 30px;
-  overflow: hidden;
-  border-right: 1px solid var(--border-subtle);
-  background:
-    radial-gradient(90% 70% at 8% 6%, var(--accent-soft), transparent 58%),
-    linear-gradient(155deg, var(--panel), var(--bg));
-}
-
-.login-showcase__brand,
-.login-showcase__copy,
-.login-showcase__foot {
-  position: relative;
-  z-index: 1;
+  padding: 36px 56px 32px;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
 }
 
 .login-showcase__brand {
@@ -317,38 +329,25 @@ async function submit() {
   gap: 11px;
 }
 
-.login-mark {
-  display: inline-grid;
-  width: 34px;
-  height: 34px;
-  flex: none;
-  border: 1px solid var(--accent-line);
-  border-radius: 11px;
-  place-items: center;
-  background: var(--accent);
-  color: var(--on-accent);
-  box-shadow: 0 10px 24px -14px rgba(0, 0, 0, 0.8);
-}
-
 .login-brandcopy {
   display: flex;
   flex-direction: column;
-  line-height: 1.05;
+  line-height: 1;
 }
 
 .login-word {
   color: var(--text-1);
   font-family: var(--font-display);
-  font-size: 19px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
 }
 
 .login-tag {
   margin-top: 3px;
   color: var(--text-4);
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 9px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
 }
@@ -359,187 +358,173 @@ async function submit() {
 }
 
 .login-overline {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding-left: 9px;
-  border-left: 2px solid var(--accent);
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.17em;
-  line-height: 1.2;
+  margin-bottom: 14px;
 }
 
 .login-headline {
-  margin-top: 18px;
   color: var(--text-1);
   font-family: var(--font-display);
-  font-size: clamp(42px, 5vw, 68px);
-  font-weight: 680;
+  font-size: clamp(44px, 5vw, var(--fs-hero));
+  font-weight: 480;
+  font-variation-settings: "opsz" 72;
   letter-spacing: -0.02em;
   line-height: 1.08;
 }
 
 .login-headline em {
   color: var(--accent);
-  font-family: var(--font-editorial);
   font-style: italic;
-  font-weight: 500;
-  letter-spacing: -0.02em;
+  font-weight: 450;
 }
 
 .login-sub {
-  max-width: 40ch;
+  max-width: 44ch;
   margin-top: 18px;
-  color: var(--text-2);
-  font-size: 14px;
-  line-height: 1.8;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1.75;
+}
+
+.login-plate {
+  margin: 28px 0 0;
+  padding: 18px 20px 14px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.login-phylo {
+  display: block;
+  width: 100%;
+  max-width: 460px;
+  height: auto;
+}
+
+.phylo-branch {
+  stroke: var(--text-2);
+  stroke-width: 1.2;
+  stroke-linecap: square;
+  stroke-dasharray: 240;
+  stroke-dashoffset: 240;
+  animation: draw-line 1.4s var(--ease-out) forwards;
+}
+
+.phylo-b2 {
+  animation-delay: 180ms;
+}
+.phylo-b3 {
+  animation-delay: 360ms;
+}
+.phylo-b4 {
+  animation-delay: 520ms;
+}
+
+.phylo-leaf {
+  fill: var(--surface);
+  stroke: var(--text-1);
+  stroke-width: 1.3;
+  opacity: 0;
+  animation: fade-dot 320ms var(--ease-out) 860ms forwards;
+}
+
+.phylo-leaf--accent {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.phylo-label {
+  fill: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0;
+  animation: fade-dot 360ms var(--ease-out) 960ms forwards;
+}
+
+.phylo-label--accent {
+  fill: var(--accent);
+  font-weight: 500;
+}
+
+@keyframes draw-line {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes fade-dot {
+  to {
+    opacity: 1;
+  }
+}
+
+.login-plate__cap {
+  margin-top: 10px;
+  color: var(--text-3);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-style: italic;
 }
 
 .login-principles {
   display: grid;
-  gap: 8px;
-  max-width: 390px;
-  margin: 28px 0 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 24px 0 0;
   padding: 0;
   list-style: none;
 }
 
 .login-principles li {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 12px;
-  background: var(--surface-soft);
-}
-
-.login-principles i {
-  color: var(--accent);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-style: normal;
-  letter-spacing: 0.08em;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .login-principles span {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.35;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .login-principles strong {
-  color: var(--text-2);
-  font-size: 12.5px;
+  display: block;
+  color: var(--text-1);
+  font-size: 13px;
   font-weight: 600;
 }
 
 .login-principles small {
-  color: var(--text-4);
-  font-size: 10.5px;
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .login-showcase__foot {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
   color: var(--text-4);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
 }
 
-.login-orbit {
-  position: absolute;
-  right: -150px;
-  bottom: -150px;
-  z-index: 0;
-  width: min(64vw, 640px);
-  height: auto;
-  overflow: visible;
-  opacity: 0.85;
-  pointer-events: none;
+/* ---------- Login stage & card (right) ---------- */
+.login-stage {
+  display: grid;
+  place-items: center;
+  padding: 32px 24px;
+  background: var(--bg);
 }
 
-.login-orbit .lo-core {
-  fill: var(--accent-soft);
-}
-
-.login-orbit .lo-tick {
-  fill: none;
-  stroke: var(--border);
-  stroke-width: 6;
-  stroke-dasharray: 1 14;
-  opacity: 0.75;
-}
-
-.login-orbit .lo-base {
-  fill: none;
-  stroke: var(--border-strong);
-  stroke-width: 1;
-}
-
-.login-orbit .lo-accent {
-  fill: none;
-  stroke: var(--accent);
-  stroke-linecap: round;
-  stroke-width: 1.4;
-  opacity: 0.75;
-}
-
-.login-orbit .lo-aqua {
-  fill: none;
-  stroke: var(--glow-aqua, #5eead4);
-  stroke-linecap: round;
-  stroke-width: 1;
-  opacity: 0.6;
-}
-
-.login-orbit .lo-dot {
-  fill: var(--accent);
-}
-
-.login-orbit .lo-dot-aqua {
-  fill: var(--glow-aqua, #5eead4);
-}
-
-.login-orbit .lo-pulse {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-dasharray: 16 12;
-  opacity: 0.8;
-  animation: hero-dash 14s linear infinite;
-}
-
-.login-orbit__slow {
-  transform-box: view-box;
-  transform-origin: 280px 280px;
-  animation: hero-orbit 110s linear infinite;
-}
-
-.login-orbit__rev {
-  transform-box: view-box;
-  transform-origin: 280px 280px;
-  animation: hero-orbit-rev 80s linear infinite;
-}
-
-/* ---------- Login panel (right) ---------- */
 .login-panel {
-  align-self: center;
-  justify-self: center;
-  width: min(430px, calc(100% - 48px));
-  margin: 32px auto;
-  padding: 34px;
+  width: min(420px, 100%);
+  padding: 34px 32px 28px;
   border: 1px solid var(--border);
-  border-radius: 24px;
-  background: var(--panel);
+  border-radius: var(--r-lg);
+  background: var(--surface);
   box-shadow: var(--shadow-pop);
 }
 
@@ -551,62 +536,41 @@ async function submit() {
   margin-bottom: 22px;
 }
 
-.login-panel__kicker {
-  color: var(--text-4);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-}
-
 .login-panel__badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--border-subtle);
+  padding: 0 9px;
+  border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
+  font-size: 10px;
+  letter-spacing: 0.1em;
 }
 
 .login-panel__dot {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--st-ok-dot);
-  box-shadow: 0 0 8px var(--st-ok-dot);
 }
 
 .login-title {
-  margin: 0 0 10px;
+  margin: 0 0 14px;
   color: var(--text-1);
   font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 660;
-  letter-spacing: -0.01em;
-  line-height: 1.2;
+  font-size: 30px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1.16;
 }
 
 .login-hint {
-  margin: 0 0 20px;
+  margin: 0 0 22px;
   color: var(--text-3);
   font-size: var(--fs-sm);
-  line-height: 1.7;
-}
-
-.login-hint code {
-  padding: 1px 5px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  background: var(--code-bg);
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  line-height: 1.65;
 }
 
 .login-form {
@@ -615,32 +579,24 @@ async function submit() {
 }
 
 .login-form .field__label {
-  margin-top: 2px;
+  margin-top: 4px;
   margin-bottom: 0;
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  font-weight: 550;
-  letter-spacing: 0.02em;
 }
 
 .login-form .input {
-  height: 42px;
-  padding: 0 13px;
-  border-radius: 11px;
+  height: 40px;
 }
 
 .login-submit {
-  justify-content: center;
   width: 100%;
-  height: 42px;
-  margin-top: 8px;
-  border-radius: 11px;
+  height: 40px;
+  margin-top: 10px;
 }
 
 .login-foot {
   margin: 18px 0 0;
   color: var(--text-4);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   line-height: 1.6;
 }
 
@@ -649,50 +605,57 @@ async function submit() {
   padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-4);
-  font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 10.5px;
   letter-spacing: 0.08em;
 }
 
 @media (max-width: 980px) {
   .login-screen {
     grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
   }
 
   .login-showcase {
     min-height: auto;
+    justify-content: flex-start;
     gap: 18px;
-    padding: 24px 24px 22px;
+    padding: 22px 24px 24px;
     border-right: 0;
-    border-bottom: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border);
   }
 
   .login-showcase__copy {
-    margin: 4px 0 0;
+    margin: 0;
   }
 
   .login-headline {
-    margin-top: 10px;
-    font-size: clamp(28px, 7vw, 40px);
+    font-size: clamp(28px, 7vw, 38px);
   }
 
   .login-sub,
+  .login-plate,
   .login-principles,
-  .login-showcase__foot,
-  .login-orbit {
+  .login-showcase__foot {
     display: none;
   }
 
+  .login-stage {
+    padding: 24px 16px 40px;
+  }
+
   .login-panel {
-    width: min(430px, calc(100% - 32px));
-    margin: 24px auto 36px;
-    padding: 28px 24px;
+    padding: 26px 22px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .login-orbit__slow,
-  .login-orbit__rev {
+  .phylo-branch {
+    stroke-dashoffset: 0;
+    animation: none;
+  }
+  .phylo-leaf,
+  .phylo-label {
+    opacity: 1;
     animation: none;
   }
 }

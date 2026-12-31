@@ -35,15 +35,18 @@ workdir: "results"
 project_root: "../.."
 
 # 物种鉴定方法（species-id 专项）：marker 靶基因（默认）；
-# 可选 marker/ani/mash/sourmash/gtdbtk/all（规范模式名）。数据库缺失时该档落空
-# （不崩溃），本地需 `gside db setup -d <tier>`。Kraken2 reads 级预筛独立开关。
+# 可选单档 marker/ani/mash/sourmash/gtdbtk/all，或 '+' 组合多档并发仲裁
+# （如 marker+ani、marker+ani+sourmash；all 不可与其他档位拼接）。数据库缺失时
+# 该档落空（不崩溃），本地需 `gside db setup -d <tier>`。Kraken2 reads 级预筛独立开关。
 species_mode: "marker"
 # 升级阶梯（v1.10.18）：起始档未定种时按 marker→ani→mash→sourmash→gtdbtk→all 升档。
 species_escalation: false
 species_mode_max: "all"
-# Optional gside database selector, forwarded verbatim as `gside -d`
-# (for example "sourmash:/data/gtdb-k31.rocksdb"). gside auto-detects zip vs
-# rocksdb; bacmap never converts or copies the database. Empty = gside default.
+# Optional gside database selector(s), forwarded as repeatable `gside -d`:
+# accepts a string (single or comma-separated, e.g. "marker:cpin,ani:default" or
+# "sourmash:/data/gtdb-k31.rocksdb") or a YAML list (["marker:cpin", "ani:default"]).
+# gside auto-detects zip vs rocksdb; bacmap never converts or copies the database.
+# Empty = gside default per tier.
 species_db: ""
 # 物种鉴定线程上限（仍受顶层 threads 与引擎主机预算裁剪；gside scan --threads）。
 species_threads: 4
@@ -60,6 +63,20 @@ species_ncbi_metadata: "refs/gside/bac120_metadata.tsv.gz"
 taxonomy_validation: false
 taxonomy_threads: 4
 kraken2_prefilter: false
+
+# 基因组 CheckM2 质控门（红/黄/绿三档；安装 checkm2 后对 FASTA 直入与组装产物自动执行）。
+# - green（绿色·通过）：完整度 >= 95% 且污染度 <= 10%，正常进入所有下游分析；
+# - yellow（黄色·风险）：完整度 90–95% 或污染度 10–20%，发出警告但允许继续分析（SKA2 溯源门仍要求污染度 <= 10%）；
+# - red（红色·未通过）：完整度 < 90% 或污染度 > 20%，发出告警并禁止进入后续任何分析。
+# 本机未安装 checkm2 / CHECKM2DB 时自动降级为 unchecked，不阻断主流程。
+genome_qc:
+  # null = 自动跟随 snv.enabled（默认开启）；可显式设为 true/false 独立开关
+  enabled: null
+  block_red_downstream: true
+  green_min_completeness: 95.0
+  green_max_contamination: 10.0
+  yellow_min_completeness: 90.0
+  yellow_max_contamination: 20.0
 
 # 增量 SNV 溯源预警（CheckM2 + gside 双门控 → SKA2；ADR-20 外部工具）。
 # 只有同时通过 gside 物种鉴定门与 CheckM2 组装质控门（默认完整度 ≥ 90%、
@@ -121,12 +138,16 @@ tools:
     ram: 8
     depth: 100
   flye:
-    minlen: 1000
-    # ONT 读类型：hq = R10.4.1 SUP（Q20+，默认）；raw = 旧 R9.4 低质量
+    # min_overlap：null 表示由 flye 按读长分布自动选择 [auto]（推荐）；
+    # 仅在特殊低重叠场景下显式指定 1000–10000（不再默认强传 --min-overlap 1000）
+    min_overlap: null
+    # ONT 读类型：hq = R10.4.1 SUP（Q20+，默认）；corr = 纠错长读；raw = 旧 R9.4 低质量
     ont_mode: "hq"
     # genome_size：留空则由 flye 2.9+ 自动估计（推荐，细菌基因组准确）；
     # 显式设置仅用于特殊场景（如极大基因组或估计偏差大时）
     # genome_size: "5m"
+    # iterations：polishing 迭代轮次（省略沿用 flye 默认 1）
+    # meta：不均一覆盖度/质粒富集模式（--meta，默认 false）
   unicycler:
     mode: "normal"
   trycycler:

@@ -1,10 +1,13 @@
+import contextlib
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,13 +42,32 @@ def _md5_file(path: Path) -> str:
 
 
 def _fetch(urls: list[str], dest: Path) -> None:
-    for url in urls:
-        result = subprocess.run(
-            ["wget", "-c", "--tries=5", "--timeout=60", "-O", str(dest), url],
-        )
+    if not urls:
+        raise DatabaseDownloadError("no mirror URLs provided")
+    for idx, raw_url in enumerate(urls):
+        url = str(raw_url or "").strip()
+        if not url or url.startswith("-") or any(ord(ch) < 32 for ch in url):
+            raise DatabaseDownloadError(f"invalid mirror url: {raw_url!r}")
+        if idx > 0:
+            dest.unlink(missing_ok=True)
+        try:
+            result = subprocess.run(
+                ["wget", "-c", "--tries=5", "--timeout=60", "-O", str(dest), "--", url],
+            )
+        except OSError as exc:
+            dest.unlink(missing_ok=True)
+            raise DatabaseDownloadError(f"wget failed for {url}: {exc}") from exc
         if result.returncode == 0:
             return
+        dest.unlink(missing_ok=True)
     raise DatabaseDownloadError(f"all mirrors failed: {urls}")
+
+
+def _disk_probe_path(dest_dir: Path) -> Path:
+    probe = dest_dir.expanduser().resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe if probe.exists() else Path.cwd()
 
 
 def download_database(
@@ -58,6 +80,13 @@ def download_database(
     min_ram_gb: float | None = None,
     manifests_dir: Path | None = None,
 ) -> Path:
+    try:
+        validate_sample_name(name)
+    except ValueError as exc:
+        raise DatabaseDownloadError(f"invalid database name {name!r}: {exc}") from exc
+    if not urls:
+        raise DatabaseDownloadError(f"{name}: no mirror URLs provided")
+
     dest_dir = Path(dest_dir)
     manifests = Path(manifests_dir) if manifests_dir else dest_dir.parent / "manifests"
     manifest_path = manifests / f"{name}.json"
@@ -75,7 +104,7 @@ def download_database(
         )
 
     need_gb = expected_size_gb * 2 + min_free_gb
-    probe = dest_dir if dest_dir.exists() else Path.cwd()
+    probe = _disk_probe_path(dest_dir)
     free_gb = shutil.disk_usage(probe).free / 1e9
     if free_gb < need_gb:
         raise DatabaseDownloadError(
@@ -101,7 +130,18 @@ def download_database(
         "size_bytes": payload.stat().st_size,
         "files": [payload.name],
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    fd, tmp_manifest = tempfile.mkstemp(
+        prefix=f".{manifest_path.name}.", dir=str(manifests)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2))
+        os.replace(tmp_manifest, manifest_path)
+        tmp_manifest = ""
+    finally:
+        if tmp_manifest:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_manifest)
     print(f"✓ {name}: installed + manifest → {manifest_path}")
     return dest_dir
 
@@ -132,7 +172,7 @@ def validate_all_sample_names() -> list[str]:
     if not SAMPLES_TSV.exists():
         print(f"❌ samples.tsv not found: {SAMPLES_TSV}")
         sys.exit(1)
-    with SAMPLES_TSV.open() as f:
+    with SAMPLES_TSV.open(encoding="utf-8-sig") as f:
         names = [r["sample"] for r in csv.DictReader(f, delimiter="\t")]
     for name in names:
         validate_sample_name(name)

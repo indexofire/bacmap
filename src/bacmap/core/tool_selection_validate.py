@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from bacmap.core.analysis.database_panels import (
     PANEL_GROUPS,
@@ -21,6 +21,7 @@ from bacmap.core.analysis.database_panels import (
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
 from bacmap.core.species_codes import UNK
 from bacmap.core.tool_selection import (
+    _SAFE_NAME_RE,
     GmlstMode,
     GmlstPlan,
     GmlstSelection,
@@ -196,8 +197,27 @@ class SelectionDiff(BaseModel):
     gmlst_samples: dict[str, GmlstPlanOption] = Field(default_factory=dict)
 
 
+def _coerce_bool(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off", ""}:
+            return False
+        return default
+    if isinstance(value, int):
+        return bool(value)
+    return default
+
+
 def parse_catalog(payload: Mapping[str, Any]) -> dict[str, DbCatalogEntry]:
     """Parse a ``gspec.dblist/1`` document into name → entry."""
+    if not isinstance(payload, Mapping):
+        raise SelectionError("gspec db list --json: payload must be an object")
     providers = payload.get("providers")
     if not isinstance(providers, list):
         raise SelectionError("gspec db list --json: missing 'providers' array")
@@ -205,15 +225,36 @@ def parse_catalog(payload: Mapping[str, Any]) -> dict[str, DbCatalogEntry]:
     for raw in providers:
         if not isinstance(raw, dict):
             raise SelectionError("gspec db list --json: provider row is not an object")
-        name = str(raw.get("name") or "").strip()
-        if not name:
+        raw_name = raw.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise SelectionError("gspec db list --json: provider row without a name")
-        out[name] = DbCatalogEntry.model_validate(raw)
+        name = raw_name.strip()
+        cleaned = dict(raw)
+        cleaned["name"] = name
+        for str_field in ("description", "vendor", "dbtype", "license", "source"):
+            if cleaned.get(str_field) is None:
+                cleaned[str_field] = ""
+        for bool_field in ("typing", "installed", "indexed"):
+            if cleaned.get(bool_field) is None:
+                cleaned[bool_field] = False
+        raw_records = cleaned.get("records")
+        if isinstance(raw_records, bool) or (
+            isinstance(raw_records, int) and raw_records < 0
+        ):
+            cleaned["records"] = None
+        try:
+            out[name] = DbCatalogEntry.model_validate(cleaned)
+        except ValidationError as exc:
+            raise SelectionError(
+                f"gspec db list --json: invalid provider {name!r}: {exc}"
+            ) from exc
     return out
 
 
 def parse_gmlst_schemes(payload: Mapping[str, Any]) -> dict[str, GmlstScheme]:
     """Parse ``gmlst scheme list/show -f json`` into name → scheme."""
+    if not isinstance(payload, Mapping):
+        raise SelectionError("gmlst scheme JSON: payload must be an object")
     data = payload.get("data")
     if isinstance(data, dict):
         rows: list[Any] = [data]
@@ -225,17 +266,26 @@ def parse_gmlst_schemes(payload: Mapping[str, Any]) -> dict[str, GmlstScheme]:
     for raw in rows:
         if not isinstance(raw, dict):
             raise SelectionError("gmlst scheme JSON: row is not an object")
-        name = str(raw.get("scheme_name") or raw.get("name") or "").strip()
-        if not name:
+        raw_name = raw.get("scheme_name")
+        if raw_name is None:
+            raw_name = raw.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise SelectionError("gmlst scheme JSON: row without a scheme name")
+        name = raw_name.strip()
+        raw_loci = raw.get("n_loci")
+        n_loci = (
+            raw_loci
+            if isinstance(raw_loci, int) and not isinstance(raw_loci, bool) and raw_loci >= 0
+            else None
+        )
         out[name] = GmlstScheme(
             name=name,
             organism=str(raw.get("organism") or ""),
             scheme_type=str(raw.get("scheme_type") or ""),
-            n_loci=raw.get("n_loci") if isinstance(raw.get("n_loci"), int) else None,
+            n_loci=n_loci,
             provider=str(raw.get("provider") or ""),
             display_name=str(raw.get("display_name") or ""),
-            downloaded=bool(raw.get("downloaded", False)),
+            downloaded=_coerce_bool(raw.get("downloaded"), default=False),
         )
     return out
 
@@ -329,6 +379,7 @@ def validate_selection(
                 report=report,
                 catalog=gmlst_catalog,
                 catalog_available=bool(gmlst_catalog),
+                explicit_schemes=spec.gmlst.schemes,
             )
 
     for sample, sample_spec in sorted(selection.samples.items()):
@@ -362,6 +413,7 @@ def validate_selection(
                 report=report,
                 catalog=gmlst_catalog,
                 catalog_available=bool(gmlst_catalog),
+                explicit_schemes=sample_spec.gmlst.schemes,
             )
 
     return report
@@ -380,7 +432,7 @@ def _check_database(
     if not database:
         report.error("EMPTY_DATABASE", "empty database name", species=species, sample=sample)
         return
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", database):
+    if not _SAFE_NAME_RE.fullmatch(database):
         report.error(
             "INVALID_DATABASE_NAME",
             f"database {database!r} is not a safe database name",
@@ -444,6 +496,7 @@ def _check_gmlst_plan(
     report: ValidationReport,
     catalog: Mapping[str, GmlstScheme] | None,
     catalog_available: bool,
+    explicit_schemes: Mapping[str, str] | None = None,
 ) -> None:
     _check_gmlst(
         GmlstSelection(modes=plan.modes, schemes=plan.schemes),
@@ -452,6 +505,7 @@ def _check_gmlst_plan(
         report=report,
         catalog=catalog,
         catalog_available=catalog_available,
+        explicit_schemes=explicit_schemes,
     )
 
 
@@ -463,6 +517,7 @@ def _check_gmlst(
     report: ValidationReport,
     catalog: Mapping[str, GmlstScheme] | None,
     catalog_available: bool,
+    explicit_schemes: Mapping[str, str] | None = None,
 ) -> None:
     _check_gmlst_modes(
         spec.modes, report=report, species=species, sample=sample
@@ -471,6 +526,7 @@ def _check_gmlst(
         spec.schemes, report=report, species=species, sample=sample
     )
     modes = spec.modes or []
+    active_modes = set(modes)
     for mode in modes:
         if mode == "tgmlst":
             continue
@@ -484,6 +540,18 @@ def _check_gmlst(
             catalog=catalog,
             catalog_available=catalog_available,
         )
+    if explicit_schemes:
+        for mode_key, raw_scheme in sorted(explicit_schemes.items()):
+            if mode_key in {"mlst", "cgmlst", "wgmlst"} and mode_key not in active_modes:
+                _check_gmlst_scheme(
+                    mode_key,
+                    str(raw_scheme).strip(),
+                    report=report,
+                    species=species,
+                    sample=sample,
+                    catalog=catalog,
+                    catalog_available=catalog_available,
+                )
 
 
 def _check_gmlst_modes(
@@ -556,7 +624,7 @@ def _check_gmlst_scheme(
             sample=sample,
         )
         return
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", scheme):
+    if not _SAFE_NAME_RE.fullmatch(scheme):
         report.error(
             "INVALID_GMLST_SCHEME_NAME",
             f"gmlst scheme {scheme!r} is not a safe scheme name",
@@ -649,7 +717,9 @@ def _gmlst_options(
     default_names = set(defaults.schemes.values())
     selected_names = set(effective.schemes.values())
     if catalog is None:
-        ordered = list(dict.fromkeys([*default_names, *selected_names]))
+        ordered = list(
+            dict.fromkeys([*defaults.schemes.values(), *effective.schemes.values()])
+        )
         return [
             GmlstSchemeOption(
                 name=name,
@@ -677,6 +747,10 @@ def _gmlst_options(
 
 
 _NEGATED_SPECIES = re.compile(r"\bnon\b", re.IGNORECASE)
+_LABEL_BINOMIAL_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "dec": ("Escherichia coli",),
+    "eco": ("Escherichia coli",),
+}
 
 
 def scheme_matches_species(entry: GmlstScheme, labels: list[str]) -> bool:
@@ -690,14 +764,26 @@ def scheme_matches_species(entry: GmlstScheme, labels: list[str]) -> bool:
     """
     if _NEGATED_SPECIES.search(f"{entry.organism} {entry.display_name}"):
         return False
-    organism = re.sub(r"[^a-z0-9]+", " ", entry.organism.lower())
+    organism_tokens = {
+        token
+        for token in re.split(r"[^a-z0-9]+", entry.organism.lower())
+        if token
+    }
+    if not organism_tokens:
+        return False
+    expanded: list[str] = []
     for label in labels:
+        expanded.append(label)
+        extra = _LABEL_BINOMIAL_EXPANSIONS.get(label.strip().lower())
+        if extra:
+            expanded.extend(extra)
+    for label in expanded:
         label_tokens = {
             token
             for token in re.split(r"[^a-z0-9]+", label.lower())
             if len(token) >= 4
         }
-        if label_tokens and all(token in organism for token in label_tokens):
+        if label_tokens and label_tokens <= organism_tokens:
             return True
     return False
 
@@ -723,13 +809,15 @@ def build_options(
     """The AI/CLI option document: species defaults + live tool catalogs."""
     reg = registry or load_registry()
     wanted: str | None = None
-    if species:
-        if species.upper() == UNK:
-            wanted = UNK
-        else:
-            wanted = reg.resolve(species)
-            if wanted is None:
-                raise SelectionError(f"unknown species: {species!r}")
+    if species is not None:
+        species_clean = species.strip()
+        if species_clean:
+            if species_clean.upper() == UNK:
+                wanted = UNK
+            else:
+                wanted = reg.resolve(species_clean)
+                if wanted is None:
+                    raise SelectionError(f"unknown species: {species!r}")
 
     species_rows: list[SpeciesOption] = []
     for code, spec in sorted(reg.pathogens.items()):
@@ -840,7 +928,10 @@ def diff_against_defaults(
     """Only the species/samples whose effective plan differs from the registry."""
     reg = registry or load_registry()
     rows: list[SpeciesDiff] = []
-    for code in sorted(reg.pathogens):
+    codes = sorted(reg.pathogens)
+    if UNK in selection.species and UNK not in reg.pathogens:
+        codes.append(UNK)
+    for code in codes:
         defaults = default_gspec_databases(code, registry=reg)
         effective = selection.effective_gspec_databases(code, registry=reg)
         gmlst_defaults = default_gmlst_plan(code, registry=reg)

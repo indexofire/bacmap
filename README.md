@@ -55,9 +55,11 @@ fallback and operations surface.
 - **MCP-only agent access** — 16 read/compute registry tools plus plan/task/record tools, filtered by a fixed
   `cloud` (default) or `local-trusted` data-class profile. Optional gaxis upstream exposes
   `bacmap_chart_*` figure tools when configured. No built-in chat (ADR-21).
-- **Interfaces** — Vue 3 console at `/console/` (default INK bioluminescent observatory with an
-  orbital dashboard hero and split login, plus PAPER/CONCRETE/MIST and admin-installed third-party
-  themes, charts, approvals, Ctrl/⌘K command palette), CLI, TUI, JSON API `/api/v1`, MCP (stdio /
+- **Interfaces** — Vue 3 console at `/console/` (**FOLIO** editorial research journal default
+  light theme and **FOLIO NIGHT** dark theme with self-hosted OFL Latin/mono typography, front-page
+  dashboard, split manifesto login, drafting-paper pipeline/DAG canvases, plus admin-installed
+  third-party themes, charts, approvals, Ctrl/⌘K command palette), CLI, TUI, JSON API `/api/v1`,
+  MCP (stdio /
   Streamable HTTP). The Tasks page can download an XLSX sequencing-data registration template
   (`sample/species/R1/R2/longread/assembly/isolate/platform/specimen`) and upload the filled
   workbook to create an `analyze` task; registration still runs inside the task's first workflow

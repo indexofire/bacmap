@@ -13,15 +13,16 @@ import generate_report as gr  # noqa: E402
 
 
 def test_report_template_is_dark_and_versioned(tmp_path):
-    """v0.2.0：报告使用暗色 token，并带版本标记供 Web 自动升级旧报告。"""
+    """v1.10.112：报告使用 FOLIO / FOLIO NIGHT token，并带版本标记供 Web 自动升级旧报告。"""
     from bacmap.core.verify.deterministic_verifier import DeterministicVerifier
 
     summary = {"steps": {}}
     out = tmp_path / "S1_report.html"
     gr.generate_html("S1", summary, DeterministicVerifier().verify_all(summary), out)
     text = out.read_text(encoding="utf-8")
-    assert 'name="bacmap-report" content="13"' in text
-    assert "--bg: #08090a" in text
+    assert 'name="bacmap-report" content="15"' in text
+    assert "--bg: #121110" in text
+    assert "--bg: #f6f3ec" in text
     assert "max-width: 900px" not in text  # 旧浅色模板已淘汰
 
 
@@ -171,3 +172,40 @@ def test_panel_and_typing_sections_render_new_databases():
     assert "分型与毒素" in typing
     assert "spa 分型" in typing and "t008" in typing
     assert "emm 分型" in typing and "emm1" in typing
+
+
+def test_merged_ok_cluster_loci_render_in_typing_section():
+    summary = {
+        "steps": {
+            "gspec_typing": {
+                "databases": {
+                    "kpn_ok": {
+                        "kind": "cluster",
+                        "status": "ran",
+                        "phenotype": "",
+                        "loci_count": 2,
+                        "loci": [
+                            {"locus": "KL2", "type": "K2"},
+                            {"locus": "O1v1", "type": "O1"},
+                        ],
+                    },
+                    "aba_ok": {
+                        "kind": "cluster",
+                        "status": "ran",
+                        "phenotype": "",
+                        "loci_count": 2,
+                        "loci": [
+                            {"locus": "KL3", "type": ""},
+                            {"locus": "OCL1", "type": ""},
+                        ],
+                    },
+                }
+            }
+        }
+    }
+    html_text = gr._render_typing_panels_section(summary["steps"])
+    assert "肺炎克雷伯菌 O/K 位点" in html_text
+    assert "K2, O1" in html_text
+    assert "2 位点" in html_text
+    assert "鲍曼不动杆菌 O/K 位点" in html_text
+    assert "KL3, OCL1" in html_text

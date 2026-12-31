@@ -5,6 +5,35 @@
 
 ## [Unreleased]
 
+### Wave 11–13 二十路第一性原理全栈审计与收尾加固（300+ 项缺陷含 7 项 P0，+478 后端 / +50 前端测试）
+
+- **7 项 P0 级高危安全与 ADR-16 红线闭环**：
+  - `tools/cli.py` 封堵 GNU `getopt_long` 缩写前缀、`--` 位置参数、`minimap2 -j`、`samtools --input-fmt-option`、`file://`/`http://` URI、`bcftools ID=@/etc/passwd` 与 FIFO 死锁；
+  - `agent/sandbox/access.py` 修复 `reject_protected_home_path` 祖先目录穿越；
+  - `tasks/engine/{dbos_engine,mine_repair,_outcomes}.py` 封堵 `mine` 沙箱符号链接覆写宿主机文件、敏感 JSON 注入 LLM 提示词与审批清单绕过，并为 `_step_gaxis_action` 补齐私网/回环 URL 与受保护 `$BACMAP_HOME` 路径拦截；
+  - `application/{theme_css,themes}.py` 封堵 WHATWG C0/Tab/LF 控制字符 `image-set(var(--u) 1x)` 外联绕过与 ZIP 符号链接逃逸；
+  - `tasks/gates.py` 将 `_find_d4_keys` 嵌套深度 >16 改为 fail-closed 并覆盖非 `strains` 嵌套 `Mapping`；
+  - `agent/llm/gateway.py` 修复 `classify_text_data_class` 在中英文无空格混排下的 `\b` 词边界绕过（确保含样本 ID、邮箱、医院标识等文本不会误判为 `D0` 发往云端 D1 端点）。
+- **核心性能与精度跃升**：`GenomeObjectService.search()` 消除 `CO-ROUTINE` 实现 **108.7× 提速**；`web/wetlab.py::assert_rows_owned` 由 641 次连接压缩至 1 次只读连接；科研投稿打包由 714 次 SQLite 打开压缩至 ≤40 次；SNP 距离升级位并行、MST 升级迭代算法、BibTeX/CommonMark/AG-UI SSE 解析升级 $O(N)$ 线性时间；Fisher 精确检验改用精确整数超几何众数与抗抵消 Stirling `_log_comb`（消除 `-0.068` 浮点误差）；`snv.sqlite` 迁移 2 补齐近邻与清理索引。
+- **全仓零告警、更新超时与 SQLite 会话收口**：`acp.py`/`pi_rpc.py` 在 `kill()` 与池收割时主动关闭子进程 `_transport` 消除 `BaseSubprocessTransport.__del__` 竞态告警；`pty_smoke.py` 改用 `pty.openpty()` + `subprocess.Popen(start_new_session=True)` 消除多线程 `os.forkpty()` 弃用风险；`update_cmd.py` 为重启、依赖同步与子进程迁移补齐显式超时与报错；`approval`/`ops`/`research_dag`/`wetlab`/`api_research` 缺超时直连统一迁移至 `store._sqlite.sqlite_session`。
+
+### CheckM2 三色红绿灯基因组质控门、灵活分析跳步与生信工具/物种库升级
+
+- **CheckM2 三色红绿灯质控门（`core/analysis/genome_qc.py`、GOM 迁移 4、`dbos_engine.py`、`SamplesView`/`SampleDetailView`/离线报告）**：按完整性与污染度实施绿（≥95% 且 ≤10%）、黄（90–95% 或 10–20%）、红（<90% 或 >20%）三档门控与 `unchecked` 回退；红灯基因组在 Stage 0 即被硬阻断，无法进入下游分型、`reanalyze`、`curate`、SNV 监测、跨实验室 `trace export` 与全部科研队列，Web 与离线 HTML 报告统一展示状态徽标与警示横幅。
+- **AI 规划灵活跳步与工具参数覆盖（`AnalyzeParams.skip_steps`/`tool_params`/`input_assumptions`）**：支持按输入声明跳过 `fastp` 等预处理步骤、自定义 Flye `--min-overlap`（默认 `[auto]`）与混合组装 `_ont`/`_nanopore`/`_lr` 配对，贯通 AI 计划、MCP、Web API、CLI 与 `ChatPlanCard`。
+- **物种鉴定升档治理与生信工具依赖更新**：升级 `gseek ==0.10.9`、`gspec ==0.12.0`、`gside ==0.2.7`；补齐 `gside` 多档位冲突仲裁、显式指定数据库、完整报告呈现与 GOM `create_new_version(..., organism=...)` 版本化物种更新；同步 `gspec 0.12.0` 库合并（`ab_o`/`ab_k` → `aba_ok`，以及 `kpn_ok`/`kox_ok`）、为 `SBO` 分配 `sen_sero`、`CCO` 分配 `cam_vf`，支持内置物种库一键离线初始化。
+- **对话配置容错与数据库管理 UX 加固**：非法 `[llm]` 配置返回脱敏 HTTP 400 可读诊断替代 500；`AdminDatabasesView.vue` 解包 `gspec.error/1` JSON 报错并新增失败横幅关闭接口 `POST /api/v1/selection/installs/dismiss-failed`。
+
+### FOLIO 编辑出版风控制台全面改版（冻结修订 v1.10.112）
+
+- **FOLIO 设计系统与 Token 重构（`DESIGN.md`、`tokens.css`、`app.css`）**：以“学术专著 / 编辑出版期刊”视觉语言全面替换旧多层覆盖样式，采用暖档案纸底色（`#f6f3ec`）、深墨正文（`#16150f`）、单一朱砂红编辑强调色（`#b4371f`）、微弱纸纹质感、细线分隔替代嵌套盒子及完整 `--ink`/`--on-ink`/`--chart-1..7` 语义 token。
+- **双内置主题收敛与兼容迁移（`themes.ts`、`useTheme.ts`、`themes/{light,night}.css`、`theme-init.js`、`theme-sync.js`、`generate_report.py`）**：内置主题收敛为 `light` = **FOLIO**（默认）与 `dark` = **FOLIO NIGHT**（暖炭黑 `#121110` + 朱红亮色 `#f0704f`，严格限定 `:root[data-theme="dark"]`）；移除 `ink.css`/`gray.css`/`mist.css`，保留 `gray`/`mist` 别名透明映射至 `light` 并自动迁移既有偏好，第三方主题卸载或加载失败回退至 `light`（FOLIO）；独立 HTML 报告保留 `?theme=gray` 兼容并统一渲染 FOLIO 色板。
+- **本地自托管 OFL-1.1 字体与最小无头依赖（`styles/fonts.css`、`frontend/licenses/FONTS.md`、`web/app.py`、`Popover.vue`）**：通过 npm 本地打包 6 个 Latin 子集 WOFF2 字体（`Newsreader`、`Instrument Sans`、`IBM Plex Mono`，约 361 KB，OFL-1.1），`app.py` 注册 `font/woff2` MIME，中文沿用本地系统字体栈，严格满足 ADR-16 零外联；仅引入轻量无头定位工具 `@floating-ui/dom` 驱动 `Popover.vue`，全部 UI 组件保持自研。
+- **全局壳层与核心组件焕新**：重做 `AppShell.vue`（220px 可折叠细线侧栏、56px 顶栏、命令面板入口、`Popover` 用户菜单）、`CommandPalette.vue`、`SettingsDialog.vue`（FOLIO/NIGHT 视觉预览卡与跟随系统）、`EmptyState.vue`（细线培养皿 SVG）、`StatusBadge.vue`、`Pager.vue`、学术斜体双名法 `SpeciesName.vue` 与其余 34 个共享组件。
+- **全站 38 个视图全面迁移**：期刊头版式 `DashboardView`（刊头衬线主标题、去框化细线 KPI 数据带、8/4 布局、编号 `<figure>` 图版与实时事件流）、分屏宣言 `LoginView`（精细系统发育树与菌落图版）、全站 `.filters--toolbar` 列表页与 8/4 `.article-grid`/`.article-aside` 证据详情页、编辑部风格 AI 对话组件、点阵绘图纸风格 `.canvas-paper` 流程编排与 DAG 画布、`.settings-layout` 系统管理后台及出版级 240px 衬线 `NotFoundView` 版权页。
+- **可访问性与响应式打磨**：修复移动端（390px）筛选栏折叠特异性、卡片标题窄屏折行、顶栏按钮高度对齐与中文断行孤字（`text-wrap: balance`），桌面（1440px）与移动端（390px）双主题实机截图零溢出、零资源失败。
+- **测试与质量门禁**：`tests/unit/test_theme_contracts.py` 由 8 项重写并扩展至 10 项（将原 INK/MIST 契约重写为 FOLIO/NIGHT 契约，并新增 `font/woff2` MIME 与 6 文件 Latin WOFF2 校验）；报告模板版本标记由 `13` 升至 `14`（旧缓存报告下次打开自动按 FOLIO 色板重渲染），治理版本锚点推进至 `v1.10.112`，报告色板断言由 `#08090a` 更新为 FOLIO/NIGHT `--bg` 值；测试基线 4212 → 4214（4218 collected，4 env-skipped，0 failed）；`vue-tsc && vite build`、前端 16 项 Node 单测、`ruff`、`mypy`、`import-linter`（8/8）与 `mkdocs build --strict` 全绿。
+
 ### 全仓多轮五子代理深度代码质量与安全专项加固（Wave 1–10，共修复 480+ 项实证缺陷）
 
 - **安全、RBAC 与 ADR-16 红线收口**：

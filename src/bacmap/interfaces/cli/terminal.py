@@ -12,6 +12,7 @@ literal ``[..]`` text is preserved there.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, TextIO
 
@@ -66,6 +67,18 @@ def safe_print(
     print(text, end=sanitize_terminal_text(end), file=file, flush=flush)
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_json_value(item) for item in value)
+    return value
+
+
 def safe_print_json(
     data: Any,
     *,
@@ -74,8 +87,14 @@ def safe_print_json(
     file: TextIO | None = None,
     flush: bool = False,
 ) -> None:
-    """Serialize JSON and escape DEL/C1 controls as RFC 8259 ``\\u00NN`` escapes."""
-    raw = json.dumps(data, ensure_ascii=False, indent=indent, default=default)
+    """Serialize RFC 8259 JSON, normalizing non-finite floats and DEL/C1 controls."""
+    raw = json.dumps(
+        _sanitize_json_value(data),
+        ensure_ascii=False,
+        indent=indent,
+        default=default,
+        allow_nan=False,
+    )
     safe = _JSON_CONTROL_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", raw)
     print(safe, file=file, flush=flush)
 

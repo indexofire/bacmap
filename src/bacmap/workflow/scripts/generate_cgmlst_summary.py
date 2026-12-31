@@ -25,9 +25,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import math
+import os
 import sys
+import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +40,84 @@ import yaml
 
 # Ensure the bacmap package is importable under the pixi env.
 from bacmap.core.utils import parse_cgmlst_profiles
+
+
+def _is_exact_allele_cell(value: str) -> bool:
+    """True iff a TSV allele cell is an exact integer call (``23`` or ``23*``)."""
+    v = value.strip()
+    if not v or v == "-" or v.startswith("~") or "," in v or v.endswith("?"):
+        return False
+    if v.endswith("*"):
+        v = v[:-1]
+    return bool(v) and v.isascii() and v.isdigit()
+
+
+def _profile_stats_from_tsv_lines(lines: Iterable[str]) -> tuple[float, int]:
+    """Stream TSV lines to compute ``(missing_rate, n_loci)`` in O(1) memory."""
+    header: list[str] | None = None
+    locus_indices: list[int] = []
+    n_loci = 0
+    total = 0
+    called = 0
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if header is None:
+            if not line.strip():
+                continue
+            header = line.split("\t")
+            file_idx, scheme_idx, st_idx = 0, 1, 2
+            for idx, col in enumerate(header):
+                col_lower = col.lower()
+                if col_lower == "file":
+                    file_idx = idx
+                elif col_lower == "scheme":
+                    scheme_idx = idx
+                elif col_lower == "st":
+                    st_idx = idx
+            reserved = {file_idx, scheme_idx, st_idx}
+            locus_indices = [idx for idx in range(len(header)) if idx not in reserved]
+            n_loci = len(locus_indices)
+            continue
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        n_parts = len(parts)
+        total += n_loci
+        for idx in locus_indices:
+            if idx < n_parts and _is_exact_allele_cell(parts[idx]):
+                called += 1
+    if total <= 0:
+        return 0.0, n_loci
+    return round((total - called) / total, 4), n_loci
+
+
+def _profile_stats_from_file(path: Path) -> tuple[float, int]:
+    """Compute ``(missing_rate, n_loci)`` from a profiles TSV or JSON file."""
+    with path.open("r", encoding="utf-8") as fh:
+        first_chunk = ""
+        for raw_line in fh:
+            if raw_line.strip():
+                first_chunk = raw_line
+                break
+        if not first_chunk:
+            return 0.0, 0
+        if first_chunk.lstrip().startswith("{"):
+            text = first_chunk + fh.read()
+            profiles = parse_cgmlst_profiles(text)
+            if not profiles:
+                return 0.0, 0
+            total = sum(p.n_total for p in profiles)
+            missing = sum(
+                len(p.missing_loci) + len(p.novel_loci) + len(p.ambiguous_loci)
+                for p in profiles
+            )
+            return (round(missing / total, 4) if total > 0 else 0.0), profiles[0].n_total
+
+        def _iter_all() -> Iterable[str]:
+            yield first_chunk
+            yield from fh
+
+        return _profile_stats_from_tsv_lines(_iter_all())
 
 
 def _missing_rate(profiles_tsv: str) -> float:
@@ -45,15 +128,36 @@ def _missing_rate(profiles_tsv: str) -> float:
     non-exact marker class. Loci with a clean integer call are excluded from
     the numerator. Mirrors the EnteroBase "missing" reporting convention.
     """
-    profiles = parse_cgmlst_profiles(profiles_tsv)
-    if not profiles:
+    stripped = profiles_tsv.lstrip()
+    if not stripped or stripped == "N/A":
         return 0.0
-    total = sum(p.n_total for p in profiles)
-    missing = sum(
-        len(p.missing_loci) + len(p.novel_loci) + len(p.ambiguous_loci)
-        for p in profiles
-    )
-    return round(missing / total, 4) if total > 0 else 0.0
+    if stripped.startswith("{"):
+        profiles = parse_cgmlst_profiles(profiles_tsv)
+        if not profiles:
+            return 0.0
+        total = sum(p.n_total for p in profiles)
+        missing = sum(
+            len(p.missing_loci) + len(p.novel_loci) + len(p.ambiguous_loci)
+            for p in profiles
+        )
+        return round(missing / total, 4) if total > 0 else 0.0
+    return _profile_stats_from_tsv_lines(profiles_tsv.splitlines())[0]
+
+
+def _finite_distance(val: Any) -> int | float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        return val if math.isfinite(val) and val >= 0.0 else None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return int(parsed) if parsed.is_integer() else parsed
 
 
 def _threshold_key(group: str) -> str:
@@ -250,8 +354,16 @@ def main() -> int:
             print(f"ERROR: input not found: {path}", file=sys.stderr)
             return 1
 
-    newick = tree_path.read_text().strip()
-    matrix_payload = json.loads(matrix_path.read_text())
+    try:
+        newick = tree_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR: cannot read treefile {tree_path}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        matrix_payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"ERROR: invalid matrix JSON {matrix_path}: {exc}", file=sys.stderr)
+        return 1
     if not isinstance(matrix_payload, dict):
         print(
             f"ERROR: matrix JSON must be an object, got {type(matrix_payload).__name__}",
@@ -267,8 +379,11 @@ def main() -> int:
         inner = matrix_payload.get("data")
         if isinstance(inner, dict):
             matrix_payload = inner
-    profiles_text = profiles_path.read_text()
-    missing_rate = _missing_rate(profiles_text)
+    try:
+        missing_rate, profiles_n_loci = _profile_stats_from_file(profiles_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR: cannot read profiles {profiles_path}: {exc}", file=sys.stderr)
+        return 1
     failed_samples: list[object] = []
     if args.profiles_meta:
         try:
@@ -296,42 +411,76 @@ def main() -> int:
         for idx, node in enumerate(nodes):
             raw_members = node.get("members")
             if isinstance(raw_members, list) and raw_members:
-                members = [str(m) for m in raw_members if str(m).strip()]
+                members = [
+                    str(m) for m in raw_members if m is not None and str(m).strip()
+                ]
             else:
-                fallback = str(node.get("label") or node.get("id") or "").strip()
+                raw_label = node.get("label")
+                raw_id = node.get("id")
+                if raw_label not in (None, ""):
+                    fallback = str(raw_label).strip()
+                elif raw_id is not None:
+                    fallback = str(raw_id).strip()
+                else:
+                    fallback = ""
                 members = [fallback] if fallback else []
             for member in members:
                 expanded_members.append((member, idx))
 
     if expanded_members:
-        samples = [name for name, _ in expanded_members]
+        samples: list[str] = [name for name, _ in expanded_members]
     else:
-        samples = matrix_payload.get("samples") or matrix_payload.get("labels") or []
+        raw_samples = matrix_payload.get("samples")
+        if raw_samples is None:
+            raw_samples = matrix_payload.get("labels")
+        if raw_samples is None:
+            samples = []
+        elif isinstance(raw_samples, list):
+            samples = [str(s) for s in raw_samples if s is not None]
+        else:
+            print(
+                f"ERROR: matrix samples/labels must be a list, got {type(raw_samples).__name__}",
+                file=sys.stderr,
+            )
+            return 1
     scheme = args.scheme or matrix_payload.get("scheme", "")
-    n_loci = matrix_payload.get("n_loci", 0)
+    raw_n_loci = matrix_payload.get("n_loci", 0)
+    n_loci = (
+        raw_n_loci
+        if isinstance(raw_n_loci, int) and not isinstance(raw_n_loci, bool) and raw_n_loci > 0
+        else 0
+    )
     if not n_loci:
         # gmlst visual matrix 的 JSON 不带 n_loci；从 profiles 表头回算
         # （列 = File/Scheme/ST + 各位点），v1.10.28。
-        header = profiles_text.splitlines()[0].split("\t") if profiles_text else []
-        n_loci = max(len(header) - 3, 0)
+        n_loci = profiles_n_loci
     # Prefer the flat allele_distances ("A|B" -> int); fall back to rebuilding
     # from the nested distances dict so the summary is populated regardless of
     # which matrix-generator version produced the JSON.
-    allele_distances = matrix_payload.get("allele_distances")
+    raw_allele_distances = matrix_payload.get("allele_distances")
+    allele_distances: dict[str, int | float] = {}
+    if isinstance(raw_allele_distances, dict) and raw_allele_distances:
+        for pair_key, raw_val in raw_allele_distances.items():
+            clean_val = _finite_distance(raw_val)
+            if clean_val is not None:
+                allele_distances[str(pair_key)] = clean_val
     if not allele_distances:
         distances = matrix_payload.get("distances", {})
-        allele_distances = {}
         if expanded_members and isinstance(flat, list):
             for i in range(len(expanded_members)):
                 a, idx_a = expanded_members[i]
+                row_a_flat = flat[idx_a] if idx_a < len(flat) else None
                 for j in range(i + 1, len(expanded_members)):
                     b, idx_b = expanded_members[j]
                     if idx_a == idx_b:
                         allele_distances[f"{a}|{b}"] = 0
-                    elif idx_a < len(flat) and idx_b < len(flat[idx_a]):
-                        allele_distances[f"{a}|{b}"] = flat[idx_a][idx_b]
+                    elif isinstance(row_a_flat, list) and idx_b < len(row_a_flat):
+                        clean_val = _finite_distance(row_a_flat[idx_b])
+                        if clean_val is not None:
+                            allele_distances[f"{a}|{b}"] = clean_val
         else:
             for i in range(len(samples)):
+                row_i_flat = flat[i] if isinstance(flat, list) and i < len(flat) else None
                 for j in range(i + 1, len(samples)):
                     a, b = samples[i], samples[j]
                     if isinstance(distances, dict) and distances:
@@ -343,12 +492,13 @@ def main() -> int:
                             row_b = distances.get(b)
                             if isinstance(row_b, dict) and a in row_b:
                                 dist_val = row_b[a]
-                        if dist_val is not None:
-                            allele_distances[f"{a}|{b}"] = dist_val
-                    elif isinstance(flat, list) and i < len(flat) and j < len(flat[i]):
-                        val = flat[i][j]
-                        if val is not None:
-                            allele_distances[f"{a}|{b}"] = val
+                        clean_val = _finite_distance(dist_val)
+                        if clean_val is not None:
+                            allele_distances[f"{a}|{b}"] = clean_val
+                    elif isinstance(row_i_flat, list) and j < len(row_i_flat):
+                        clean_val = _finite_distance(row_i_flat[j])
+                        if clean_val is not None:
+                            allele_distances[f"{a}|{b}"] = clean_val
 
     try:
         thresholds_applied, thresholds_source, thresholds_sha256 = (
@@ -378,16 +528,12 @@ def main() -> int:
     if args.organism:
         summary["organism"] = args.organism
 
-    import contextlib
-    import os
-    import tempfile
-
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", dir=str(out_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(summary, indent=2))
+            fh.write(json.dumps(summary, indent=2, allow_nan=False))
         os.replace(tmp_name, out_path)
     except BaseException:
         with contextlib.suppress(OSError):

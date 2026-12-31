@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
@@ -15,6 +15,7 @@ import { fmtTime, runDuration, shortId } from '../lib/format'
 
 const router = useRouter()
 const requestGuard = useLatestRequest()
+let unmounted = false
 const runs = ref<RunRow[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
@@ -58,14 +59,14 @@ async function load(initial = false) {
   error.value = ''
   try {
     const page = await api.runsPage(offset.value, limit.value, sort.value, order.value)
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     runs.value = page.items
     total.value = page.total
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载运行记录失败'
   } finally {
-    if (requestGuard.isCurrent(token)) {
+    if (!unmounted && requestGuard.isCurrent(token)) {
       loading.value = false
       refreshing.value = false
     }
@@ -73,20 +74,22 @@ async function load(initial = false) {
 }
 
 function purgeRun(run: RunRow) {
-  if (purging.value) return
+  if (purging.value || !isAdmin.value) return
   confirmRun.value = run
 }
 
 async function confirmPurgeRun() {
   const run = confirmRun.value
-  if (!run) return
+  if (!run || purging.value || !isAdmin.value || unmounted) return
   confirmRun.value = null
   purging.value = run.run_id
   error.value = ''
   notice.value = ''
   try {
     const result = await api.purgeRun(run.run_id)
-    const mb = (result.bytes / 1024 / 1024).toFixed(1)
+    if (unmounted) return
+    const bytes = Number.isFinite(result.bytes) ? result.bytes : 0
+    const mb = (bytes / 1024 / 1024).toFixed(1)
     notice.value = result.purged
       ? `已清理 ${result.files} 个文件（${mb} MiB）；运行记录保留。`
       : result.already_purged
@@ -94,9 +97,9 @@ async function confirmPurgeRun() {
         : '未找到可清理的产物目录。'
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '清理运行产物失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '清理运行产物失败'
   } finally {
-    purging.value = ''
+    if (!unmounted) purging.value = ''
   }
 }
 
@@ -117,13 +120,17 @@ watch([sort, order], () => {
 })
 
 onMounted(() => void load(true))
+onBeforeUnmount(() => {
+  unmounted = true
+  requestGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="history" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="history" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">运行记录</h1>
         <p class="pagehead__sub">
           每次分析的工具版本、参考库、配置、输入指纹与随机种子，用于复现与比对。
@@ -139,7 +146,7 @@ onMounted(() => void load(true))
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="notice" class="card card--pad" style="margin-bottom: 16px">{{ notice }}</div>
+    <div v-if="notice" class="card card--pad info-callout" style="margin-bottom: 16px">{{ notice }}</div>
 
     <section class="card">
       <div class="card__head">
@@ -168,11 +175,11 @@ onMounted(() => void load(true))
               :key="run.run_id"
               class="row-click"
               tabindex="0"
-              @click="goRow($event, `/runs/${run.run_id}`)"
-              @keydown.enter="goRow($event, `/runs/${run.run_id}`)"
+              @click="goRow($event, `/runs/${encodeURIComponent(run.run_id)}`)"
+              @keydown.enter="goRow($event, `/runs/${encodeURIComponent(run.run_id)}`)"
             >
               <td data-label="运行 ID">
-                <RouterLink class="link-cell" :to="`/runs/${run.run_id}`">
+                <RouterLink class="link-cell" :to="`/runs/${encodeURIComponent(run.run_id)}`">
                   {{ shortId(run.run_id) }}
                 </RouterLink>
               </td>
@@ -181,7 +188,7 @@ onMounted(() => void load(true))
                 <span class="mono" :title="strainTitle(run.strain_ids)">{{ strainText(run.strain_ids) }}</span>
               </td>
               <td data-label="任务">
-                <RouterLink v-if="run.task_id" class="link-cell" :to="`/tasks/${run.task_id}`">
+                <RouterLink v-if="run.task_id" class="link-cell" :to="`/tasks/${encodeURIComponent(run.task_id)}`">
                   {{ shortId(run.task_id) }}
                 </RouterLink>
                 <span v-else class="muted">—</span>

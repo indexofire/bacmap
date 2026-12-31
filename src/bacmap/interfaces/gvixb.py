@@ -7,10 +7,14 @@ latest scope，不会被历史运行接口复用。
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import math
+import os
 import re
+import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -196,7 +200,7 @@ class MstMember(GvixbModel):
 class MstNode(GvixbModel):
     id: str
     label: str
-    member_count: int = 1
+    member_count: int = Field(default=1, ge=1)
     members: list[MstMember] | None = None
     meta: dict[str, Any] = {}
     meta_breakdown: dict[str, Any] | None = None
@@ -286,6 +290,7 @@ class _Scope:
     root: Path
     run_id: str | None
     kind: Literal["run", "latest"]
+    results_root: Path | None = None
 
 
 def _run_scope(engine: Any, run_id: str) -> tuple[_Scope, dict[str, Any]]:
@@ -300,13 +305,15 @@ def _run_scope(engine: Any, run_id: str) -> tuple[_Scope, dict[str, Any]]:
         raise PermissionError("仅分析任务支持 gvixb")
     if task.get("state") != TaskState.SUCCEEDED.value:
         raise RuntimeError("分析尚未成功完成")
-    return _Scope(run_results_dir(engine.home, run["task_id"]), run_id, "run"), run
+    results_root = (Path(engine.home) / "results").resolve()
+    return _Scope(run_results_dir(engine.home, run["task_id"]), run_id, "run", results_root), run
 
 
 def _latest_scope(engine: Any, sample_id: str) -> _Scope:
     if not _validate_sample_id(sample_id):
         raise PermissionError("非法样本 ID")
-    return _Scope(Path(engine.home) / "results" / sample_id, None, "latest")
+    results_root = (Path(engine.home) / "results").resolve()
+    return _Scope(Path(engine.home) / "results" / sample_id, None, "latest", results_root)
 
 
 def _artifact(scope: _Scope, relative: Path, *, required: bool = False) -> Path | None:
@@ -319,6 +326,8 @@ def _artifact(scope: _Scope, relative: Path, *, required: bool = False) -> Path 
         if required:
             raise FileNotFoundError("结果目录不存在")
         return None
+    if scope.results_root is not None and not root.is_relative_to(scope.results_root):
+        raise PermissionError("结果目录越过 results 目录边界")
     candidate = (root / relative).resolve()
     try:
         candidate.relative_to(root)
@@ -417,16 +426,29 @@ def _track(sequence: str) -> Track:
     return Track(window=_TRACK_WINDOW, step=_TRACK_WINDOW, pos=pos, gc=gc, skew=skew)
 
 
+def _iter_bounded_lines(handle: Any, limit: int, err_msg: str) -> Iterator[str]:
+    total_bytes = 0
+    while True:
+        remaining = limit - total_bytes
+        raw = handle.readline(remaining + 1)
+        if not raw:
+            break
+        total_bytes += len(raw)
+        if total_bytes > limit:
+            raise ValueError(err_msg)
+        yield raw
+
+
 def _read_fasta(path: Path) -> list[Contig]:  # noqa: C901 — 流式校验大小/bp/contig 上限
     if not path.name.endswith(".gz") and path.stat().st_size > _MAX_FASTA_BYTES:
         raise ValueError("组装 FASTA 超过 gvixb 的 64 MiB 安全上限")
     contigs: list[Contig] = []
+    seen_ids: set[str] = set()
     current_id = ""
     current_name = ""
     chunks: list[str] = []
     total_bp = 0
     running_bp = 0
-    total_bytes = 0
 
     def finish() -> None:
         nonlocal total_bp
@@ -456,10 +478,9 @@ def _read_fasta(path: Path) -> list[Contig]:  # noqa: C901 — 流式校验大�
     try:
         opener = gzip.open if path.name.endswith(".gz") else open
         with opener(path, "rt", encoding="ascii") as handle:
-            for raw in handle:
-                total_bytes += len(raw)
-                if total_bytes > _MAX_FASTA_BYTES:
-                    raise ValueError("组装 FASTA 超过 gvixb 的 64 MiB 安全上限")
+            for raw in _iter_bounded_lines(
+                handle, _MAX_FASTA_BYTES, "组装 FASTA 超过 gvixb 的 64 MiB 安全上限"
+            ):
                 line = raw.strip()
                 if not line:
                     continue
@@ -472,8 +493,9 @@ def _read_fasta(path: Path) -> list[Contig]:  # noqa: C901 — 流式校验大�
                     current_id = parts[0]
                     current_name = header or current_id
                     chunks = []
-                    if any(contig.id == current_id for contig in contigs):
+                    if current_id in seen_ids:
                         raise ValueError("组装 FASTA 含重复 contig ID")
+                    seen_ids.add(current_id)
                     if len(contigs) >= _MAX_CONTIGS:
                         raise ValueError("contig 数量超过 gvixb 的 10000 条安全上限")
                 else:
@@ -493,11 +515,12 @@ def _read_fasta(path: Path) -> list[Contig]:  # noqa: C901 — 流式校验大�
 
 def _fasta_gc_by_id(path: Path) -> dict[str, float]:
     """Bakta FASTA（可 .gz）→ {contig_id: GC%}；流式只读描述性统计。"""
+    if not path.name.endswith(".gz") and path.stat().st_size > _MAX_FASTA_BYTES:
+        raise ValueError("注释 FASTA 超过 gvixb 的 64 MiB 安全上限")
     out: dict[str, float] = {}
     current = ""
     gc_bases = 0
     called = 0
-    total_bp = 0
 
     def finish() -> None:
         nonlocal current, gc_bases, called
@@ -508,7 +531,9 @@ def _fasta_gc_by_id(path: Path) -> dict[str, float]:
     try:
         opener = gzip.open if path.name.endswith(".gz") else open
         with opener(path, "rt", encoding="ascii") as handle:
-            for raw in handle:
+            for raw in _iter_bounded_lines(
+                handle, _MAX_FASTA_BYTES, "注释 FASTA 超过 gvixb 的 64 MiB 安全上限"
+            ):
                 line = raw.strip()
                 if not line:
                     continue
@@ -517,9 +542,6 @@ def _fasta_gc_by_id(path: Path) -> dict[str, float]:
                     parts = line[1:].split()
                     current = parts[0] if parts else ""
                     continue
-                total_bp += len(line)
-                if total_bp > _MAX_FASTA_BYTES:
-                    raise ValueError("注释 FASTA 超过 gvixb 的 64 MiB 安全上限")
                 upper = line.upper()
                 gc_bases += upper.count("G") + upper.count("C")
                 called += sum(upper.count(base) for base in "ACGT")
@@ -713,8 +735,57 @@ def _tree_date(value: Any) -> str:
     return text if _TREE_DATE_RE.fullmatch(text) else ""
 
 
+def _load_tree_strain_metadata(
+    db: Path, isolate_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    """批量只读查询 strain_metadata 白名单列（绝不读取 D4 患者列，也不触发迁移）。"""
+    unique_ids = list(dict.fromkeys(iid for iid in isolate_ids if iid))
+    if not unique_ids or not db.is_file():
+        return {}
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    uri = sqlite_ro_uri(db)
+    if not os.access(db.parent, os.W_OK) and not Path(f"{db}-wal").exists():
+        uri = f"{uri}&immutable=1"
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with contextlib.closing(
+            sqlite3.connect(uri, uri=True, timeout=5)
+        ) as conn:
+            table_cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(strain_metadata)").fetchall()
+            }
+            if "strain_id" not in table_cols:
+                return {}
+            # 仅白名单常量列名，无 SQL 注入面
+            selected_cols = sorted(col for col in _TREE_STRAIN_META_KEYS if col in table_cols)
+            if not selected_cols:
+                return {}
+            col_sql = ", ".join(["strain_id", *selected_cols])
+            for start in range(0, len(unique_ids), 500):
+                chunk = unique_ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT {col_sql} FROM strain_metadata WHERE strain_id IN ({marks})",  # noqa: S608
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    sid = str(row[0])
+                    out[sid] = {
+                        col: row[idx + 1]
+                        for idx, col in enumerate(selected_cols)
+                    }
+    except sqlite3.Error:
+        return {}
+    return out
+
+
 def _snp_sample_meta(
-    meta_svc: Any, library_isolate: dict[str, str], scope: _Scope, sample: str
+    meta_by_isolate: dict[str, dict[str, Any]],
+    library_isolate: dict[str, str],
+    scope: _Scope,
+    sample: str,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {}
     summary = _read_json(
@@ -730,14 +801,14 @@ def _snp_sample_meta(
     if _tree_meta_value(serotype_value):
         record["serotype"] = _tree_meta_value(serotype_value)
     isolate_id = library_isolate.get(sample) or sample
-    meta = meta_svc.get(isolate_id) if meta_svc is not None else None
+    meta = meta_by_isolate.get(isolate_id)
     if meta is not None:
         for key in ("isolation_date", "collection_date"):
-            date = _tree_date(getattr(meta, key, ""))
+            date = _tree_date(meta.get(key, ""))
             if date:
                 record[key] = date
         for key in _TREE_STRAIN_META_KEYS - {"isolation_date", "collection_date"}:
-            value = _tree_meta_value(getattr(meta, key, ""))
+            value = _tree_meta_value(meta.get(key, ""))
             if value:
                 record[key] = value
     return record
@@ -829,7 +900,17 @@ def _snp_tree_payload(scope: _Scope, home: Path, run_id: str, group: str) -> Tre
     newick = summary.get("tree_newick")
     if not isinstance(newick, str) or not newick.strip():
         raise ValueError("队列结果不含 Newick 树")
-    samples = [str(value) for value in summary.get("samples", []) if value is not None]
+    raw_samples = summary.get("samples", [])
+    if not isinstance(raw_samples, list):
+        raise ValueError("队列结果 samples 必须是列表")
+    samples: list[str] = []
+    for value in raw_samples:
+        if value is None:
+            continue
+        sample_id = str(value)
+        if not _validate_sample_id(sample_id):
+            raise ValueError("队列结果含非法样本 ID")
+        samples.append(sample_id)
 
     support = (
         TreeSupport(labels=["SH-aLRT", "UFBoot"], scale=100)
@@ -847,27 +928,20 @@ def _snp_tree_payload(scope: _Scope, home: Path, run_id: str, group: str) -> Tre
         if value is not None:
             summary_out[key] = value
 
-    # library → isolate → strain_metadata（白名单字段；DB 缺失时静默跳过）。
-    from bacmap.workflow.samples_registry import list_libraries
+    # library → isolate → strain_metadata（单次批量只读白名单字段；DB 缺失时静默跳过）。
+    from bacmap.store.catalog import cached_libraries
 
     library_isolate = {
         str(row.get("sample") or ""): str(row.get("isolate") or "")
-        for row in list_libraries(home)
+        for row in cached_libraries(home)
     }
     db = home / "data" / "bacmap.sqlite"
-    meta_svc = None
-    if db.is_file():
-        from bacmap.store.strain_metadata import StrainMetadataService
-
-        meta_svc = StrainMetadataService(db)
-    try:
-        metadata = {
-            sample: _snp_sample_meta(meta_svc, library_isolate, scope, sample)
-            for sample in samples
-        }
-    finally:
-        if meta_svc is not None:
-            meta_svc.close()
+    isolate_ids = [library_isolate.get(sample) or sample for sample in samples]
+    meta_by_isolate = _load_tree_strain_metadata(db, isolate_ids)
+    metadata = {
+        sample: _snp_sample_meta(meta_by_isolate, library_isolate, scope, sample)
+        for sample in samples
+    }
     metadata = {s: record for s, record in metadata.items() if record}
 
     pairwise = summary.get("pairwise_distances")
@@ -1027,7 +1101,10 @@ def _parse_eggNOG(scope: _Scope, sample_id: str) -> tuple[dict[str, dict[str, An
 
 
 def _gff_sequence_line(
-    line: str, seq_ids: list[str], seq_lengths: dict[str, int]
+    line: str,
+    seq_ids: list[str],
+    seen_seq_ids: set[str],
+    seq_lengths: dict[str, int],
 ) -> bool | None:
     """Consume directives/embedded FASTA; True=sequence body, False=handled directive."""
     if line.startswith("##FASTA"):
@@ -1037,7 +1114,8 @@ def _gff_sequence_line(
         if not parts:
             return True
         seq_id = parts[0]
-        if seq_id not in seq_ids:
+        if seq_id not in seen_seq_ids:
+            seen_seq_ids.add(seq_id)
             seq_ids.append(seq_id)
         return True
     if line.startswith("##sequence-region"):
@@ -1045,7 +1123,8 @@ def _gff_sequence_line(
         if len(cells) >= 3:
             seq_id, length = cells[0], int(cells[2])
             seq_lengths[seq_id] = length
-            if seq_id not in seq_ids:
+            if seq_id not in seen_seq_ids:
+                seen_seq_ids.add(seq_id)
                 seq_ids.append(seq_id)
         return False
     return None
@@ -1053,6 +1132,7 @@ def _gff_sequence_line(
 
 def _parse_gff_features(path: Path) -> tuple[list[str], dict[str, int], list[dict[str, Any]]]:
     seq_ids: list[str] = []
+    seen_seq_ids: set[str] = set()
     seq_lengths: dict[str, int] = {}
     features: list[dict[str, Any]] = []
     seen_features: set[tuple[str, str]] = set()
@@ -1066,9 +1146,9 @@ def _parse_gff_features(path: Path) -> tuple[list[str], dict[str, int], list[dic
                 continue
             if in_fasta:
                 if line.startswith(">"):
-                    _gff_sequence_line(line, seq_ids, seq_lengths)
+                    _gff_sequence_line(line, seq_ids, seen_seq_ids, seq_lengths)
                 continue
-            if _gff_sequence_line(line, seq_ids, seq_lengths) is not None:
+            if _gff_sequence_line(line, seq_ids, seen_seq_ids, seq_lengths) is not None:
                 continue
             if not line or line.startswith("#"):
                 continue
@@ -1083,14 +1163,19 @@ def _parse_gff_features(path: Path) -> tuple[list[str], dict[str, int], list[dic
             if (seq_id, feature_id) in seen_features:
                 continue
             seen_features.add((seq_id, feature_id))
-            if seq_id not in seq_ids:
+            if seq_id not in seen_seq_ids:
+                seen_seq_ids.add(seq_id)
                 seq_ids.append(seq_id)
+            start_pos = int(start) - 1
+            end_pos = int(end)
+            if start_pos < 0 or end_pos <= start_pos:
+                raise ValueError("Bakta GFF3 特征坐标无效")
             features.append({
                 "seqid": seq_id,
                 "gff_id": feature_id,
                 "kind": kind.lower(),
-                "start": int(start) - 1,
-                "end": int(end),
+                "start": start_pos,
+                "end": end_pos,
                 "strand": strand if strand in "+-" else "+",
                 "gene": attrs.get("gene") or attrs.get("Name") or "",
                 "locus": attrs.get("locus_tag") or "",
@@ -1179,10 +1264,19 @@ def _gff_annotation(
             assembly_to_replicon[source_id] = len(replicons)
         replicons.append(replicon)
 
-    known_replicons = {replicon.id for replicon in replicons}
+    replicons_by_id = {replicon.id: replicon for replicon in replicons}
     for feature in features:
-        if feature["seqid"] not in known_replicons:
+        rep = replicons_by_id.get(feature["seqid"])
+        if rep is None:
             raise ValueError("Bakta GFF3 特征引用未知复制子")
+        max_end = rep.length * 2 if rep.topology == "circular" else rep.length
+        if (
+            feature["start"] < 0
+            or feature["end"] <= feature["start"]
+            or feature["start"] >= rep.length
+            or feature["end"] > max_end
+        ):
+            raise ValueError("Bakta GFF3 特征坐标超出复制子边界")
     return assembly_to_replicon, replicons, features
 
 
@@ -1215,11 +1309,10 @@ def _annotate_features(
             feature["eggnog_ogs"] = _split_values(record.get("eggnog_ogs"))
 
     screens = _screen_features(scope, sample_id, contigs)
+    replicon_index_by_id = {replicon.id: i for i, replicon in enumerate(replicons)}
     replicon_features: dict[int, list[int]] = {}
     for index, feature in enumerate(raw_features):
-        replicon_index = next(
-            (i for i, replicon in enumerate(replicons) if replicon.id == feature["seqid"]), None
-        )
+        replicon_index = replicon_index_by_id.get(feature["seqid"])
         if replicon_index is not None:
             replicon_features.setdefault(replicon_index, []).append(index)
 
@@ -1328,9 +1421,9 @@ def _has_bakta_annotation(scope: _Scope, sample_id: str) -> bool:
 def latest_annotation_link(engine: Any, sample_id: str) -> GvixbLink | None:
     try:
         scope = _latest_scope(engine, sample_id)
+        if not _has_bakta_annotation(scope, sample_id):
+            return None
     except PermissionError:
-        return None
-    if not _has_bakta_annotation(scope, sample_id):
         return None
     return GvixbLink(
         id=f"circle:{sample_id}",
@@ -1393,8 +1486,28 @@ def _mst_member(entry: Any, sample_meta: dict[str, dict[str, str]]) -> MstMember
     return MstMember(id=mid, meta=_filter_mst_meta(raw))
 
 
+def _parse_mst_member_count(raw_mc: Any, members_raw: Any) -> int:
+    if isinstance(raw_mc, bool):
+        raise ValueError("gmlst MST 节点 member_count 格式无效")
+    if isinstance(raw_mc, float) and (not math.isfinite(raw_mc) or not raw_mc.is_integer()):
+        raise ValueError("gmlst MST 节点 member_count 格式无效")
+    if raw_mc is None or raw_mc == 0:
+        return len(members_raw) if isinstance(members_raw, list) else 1
+    try:
+        member_count = int(raw_mc)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("gmlst MST 节点 member_count 格式无效") from exc
+    if member_count < 0:
+        raise ValueError("gmlst MST 节点 member_count 必须为非负整数")
+    return member_count
+
+
 def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> MstNode:
-    label = str(node.get("label") or node["id"])
+    raw_id = node.get("id")
+    if raw_id is None or isinstance(raw_id, bool) or not str(raw_id).strip():
+        raise ValueError("gmlst MST 节点缺少有效 ID")
+    node_id = str(raw_id)
+    label = str(node.get("label") or node_id)
     raw_meta = node.get("meta")
     if raw_meta is not None and not isinstance(raw_meta, dict):
         raise ValueError("gmlst MST 节点 meta 必须是对象")
@@ -1428,16 +1541,7 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
             breakdown = counts
     profile = node.get("profile")
     profile_key = node.get("profile_key")
-    raw_mc = node.get("member_count")
-    if raw_mc is None or raw_mc == 0:
-        member_count = len(members_raw) if isinstance(members_raw, list) else 1
-    elif isinstance(raw_mc, bool):
-        raise ValueError("gmlst MST 节点 member_count 格式无效")
-    else:
-        try:
-            member_count = int(raw_mc)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("gmlst MST 节点 member_count 格式无效") from exc
+    member_count = _parse_mst_member_count(node.get("member_count"), members_raw)
     if isinstance(profile, list):
         alleles = [str(a) for a in profile]
     elif profile_key:
@@ -1445,7 +1549,7 @@ def _mst_node(node: dict[str, Any], sample_meta: dict[str, dict[str, str]]) -> M
     else:
         alleles = None
     return MstNode(
-        id=str(node["id"]),
+        id=node_id,
         label=label,
         member_count=member_count or 1,
         members=members,
@@ -1481,7 +1585,15 @@ def mst_payload(engine: Any, run_id: str, group: str) -> MstPayload:
     for edge in edges_raw:
         if not isinstance(edge, dict):
             raise ValueError("gmlst MST 边格式无效")
-        source, target = str(edge.get("source")), str(edge.get("target"))
+        raw_source, raw_target = edge.get("source"), edge.get("target")
+        if (
+            raw_source is None
+            or raw_target is None
+            or isinstance(raw_source, bool)
+            or isinstance(raw_target, bool)
+        ):
+            raise ValueError("gmlst MST 边缺少有效节点 ID")
+        source, target = str(raw_source), str(raw_target)
         if source not in known or target not in known:
             raise ValueError("gmlst MST 边引用未知节点")
         raw_weight = edge.get("weight")
@@ -1526,17 +1638,41 @@ def mst_payload(engine: Any, run_id: str, group: str) -> MstPayload:
     )
 
 
-def run_visualizations(engine: Any, run_id: str) -> list[GvixbLink]:
+def _confined_subdir(scope_root: Path, name: str) -> Path | None:
+    """Return ``scope_root / name`` iff it resolves inside ``scope_root`` as a dir."""
+    candidate = scope_root / name
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_dir() or not resolved.is_relative_to(scope_root):
+        return None
+    return resolved
+
+
+def run_visualizations(engine: Any, run_id: str) -> list[GvixbLink]:  # noqa: C901
     """Capabilities are derived from actual artifacts; no speculative buttons."""
     try:
         scope, run = _run_scope(engine, run_id)
     except (FileNotFoundError, PermissionError, RuntimeError):
         return []
+    try:
+        scope_root = scope.root.resolve(strict=True)
+    except OSError:
+        return []
+    if not scope_root.is_dir():
+        return []
+    if scope.results_root is not None and not scope_root.is_relative_to(scope.results_root):
+        return []
     views: list[GvixbLink] = []
     for sample in run["strain_ids"]:
         if not _validate_sample_id(sample):
             continue
-        if _assembly_artifact(scope, sample) is None:
+        try:
+            has_assembly = _assembly_artifact(scope, sample) is not None
+        except PermissionError:
+            continue
+        if not has_assembly:
             continue
         views.append(
             GvixbLink(
@@ -1548,7 +1684,11 @@ def run_visualizations(engine: Any, run_id: str) -> list[GvixbLink]:
                 data_url=f"/api/v1/gvixb/runs/{run_id}/genome/{sample}",
             )
         )
-        if _has_bakta_annotation(scope, sample):
+        try:
+            has_bakta = _has_bakta_annotation(scope, sample)
+        except PermissionError:
+            has_bakta = False
+        if has_bakta:
             views.append(
                 GvixbLink(
                     id=f"circle:{sample}",
@@ -1559,13 +1699,17 @@ def run_visualizations(engine: Any, run_id: str) -> list[GvixbLink]:
                     data_url=f"/api/v1/gvixb/runs/{run_id}/annotated-genome/{sample}",
                 )
             )
-    snp_base = scope.root / "snp"
-    if snp_base.is_dir():
+    snp_base = _confined_subdir(scope_root, "snp")
+    if snp_base is not None:
         for directory in sorted(snp_base.iterdir()):
             group = directory.name
             if not directory.is_dir() or not _GROUP_RE.fullmatch(group):
                 continue
-            if _artifact(scope, Path("snp") / group / "snp_summary.json") is not None:
+            try:
+                snp_ok = _artifact(scope, Path("snp") / group / "snp_summary.json") is not None
+            except PermissionError:
+                continue
+            if snp_ok:
                 views.append(
                     GvixbLink(
                         id=f"tree:snp:{group}",
@@ -1578,13 +1722,17 @@ def run_visualizations(engine: Any, run_id: str) -> list[GvixbLink]:
                 )
     # cgMLST 只暴露 MST 视图：其 Newick 是 MST 序列化结果（聚合标签、内部节点
     # 带样本），不是系统发育树。
-    cgmlst_base = scope.root / "cgmlst"
-    if cgmlst_base.is_dir():
+    cgmlst_base = _confined_subdir(scope_root, "cgmlst")
+    if cgmlst_base is not None:
         for directory in sorted(cgmlst_base.iterdir()):
             group = directory.name
             if not directory.is_dir() or not _GROUP_RE.fullmatch(group):
                 continue
-            if _artifact(scope, Path("cgmlst") / group / "mst_payload.json") is not None:
+            try:
+                mst_ok = _artifact(scope, Path("cgmlst") / group / "mst_payload.json") is not None
+            except PermissionError:
+                continue
+            if mst_ok:
                 views.append(
                     GvixbLink(
                         id=f"mst:{group}",
@@ -1606,9 +1754,9 @@ def run_manifest(engine: Any, run_id: str) -> GvixbManifest:
 def latest_genome_link(engine: Any, sample_id: str) -> GvixbLink | None:
     try:
         scope = _latest_scope(engine, sample_id)
+        if _assembly_artifact(scope, sample_id) is None:
+            return None
     except PermissionError:
-        return None
-    if _assembly_artifact(scope, sample_id) is None:
         return None
     return GvixbLink(
         id=f"genome:{sample_id}",

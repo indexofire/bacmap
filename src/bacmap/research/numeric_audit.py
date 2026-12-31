@@ -22,14 +22,21 @@ from collections.abc import Iterable
 # Markdown 标题前缀：仅屏蔽明确的章节编号（带“第…章/节”的中文编号、多级
 # 小数章节号 1.1、带标点的 1-2 位章节号 1. / 1)，或 1-9 后跟非量词标题），
 # 绝不吞掉 `# 5 samples` / `## 999 samples` / `## 100 株` 这类数据数字。
+_DATA_HEADING_WORD = (
+    r"(?!(?:samples|isolates|strains|patients|cases|reads|contigs|genes|loci"
+    r"|resistant|susceptible|positive|negative|carriers|fold|times|percent|pct"
+    r"|株|例|个|份|人|倍|%)(?![A-Za-z0-9_]))"
+)
 _HEADING_PREFIX = re.compile(
     r"(?m)^[ \t]{0,3}(?:"
     r"#{1,6}[ \t]+第[ \t]*\d{1,2}(?:\.\d{1,2})*[章节][ \t]*"
-    r"|#{2,6}[ \t]+\d{1,2}\.\d{1,2}(?:\.\d{1,2})*[.)、:：]?[ \t]+"
-    r"|#{2,6}[ \t]+[1-9][0-9]?[.)、:：][ \t]+"
-    r"|#{2,6}[ \t]+[1-9][ \t]+(?!(?:samples|isolates|strains|patients|cases"
-    r"|reads|contigs|genes|loci|株|例|个|份|人|%)(?![A-Za-z0-9_]))"
-    r")"
+    r"|#{2,6}[ \t]+(?:1[0-9]|[1-9])\.(?:1[0-9]|[1-9])(?:\.(?:1[0-9]|[1-9]))*[.)、:：]?[ \t]+"
+    + _DATA_HEADING_WORD
+    + r"|#{2,6}[ \t]+(?:1[0-9]|[1-9])[.)、:：][ \t]+"
+    + _DATA_HEADING_WORD
+    + r"|#{2,6}[ \t]+[1-9][ \t]+"
+    + _DATA_HEADING_WORD
+    + r")"
 )
 # 完整 ISO 时间戳（T 或空格 + HH:MM[:SS[.fff]][Z|±HH:MM]）与纯日期。
 # 均带数字边界，避免 `2026-12-16 999` 吞掉后面的数据数字。
@@ -42,29 +49,33 @@ _ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 _HEX = re.compile(
     r"(?<![0-9A-Za-z])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
-# 带括号数字的基因/分子标识符（如 aac(6')-Ib-cr、tet(A)），绝不吞掉 OR(999)/OR(999)-fold。
+# 带括号数字的基因/质粒标识符（如 aac(6')-Ib-cr、aph(3'')-Ib、tet(A)、IncFII(pHN7A8)），
+# 限定在真实分子/质粒家族前缀内，绝不吞掉 OR(999)/OR(500-fold)/CI(10-999)/p(1e-9)/n(5000bp)。
 _IDENTIFIER_WITH_PARENS = re.compile(
-    r"(?<![A-Za-z0-9_.])[A-Za-z][A-Za-z0-9_'.-]*"
-    r"(?:\([0-9A-Za-z'\-]*[A-Za-z'\-][0-9A-Za-z'\-]*\)[A-Za-z0-9_'.-]*"
-    r"|\([0-9]+\)(?!-fold\b)[A-Za-z_'-][A-Za-z0-9_'.-]*)"
+    r"(?<![A-Za-z0-9_.])"
+    r"(?:(?:aac|aad|ant|aph|tet|erm|mef|msr|mph|lnu|vat|vga|lsa|fos|cat|dfr|sul|qnr|van|mec|bla)"
+    r"|Inc[A-Za-z0-9]+|Col[A-Za-z0-9]*)"
+    r"\([A-Za-z0-9'\"-]+\)(?:-[A-Za-z0-9'.-]+)*"
     r"(?![A-Za-z0-9_.])"
 )
 # 常见耐药/毒力等位基因名（如 blaCTX-M-15、OXA-48、NDM-1、KPC-2、mcr-1、vanA-1），
 # 显式屏蔽，避免用宽泛 `(?<![A-Za-z]-)` 误放过 `OR-999` / `p-0.00001`。
 _GENE_ALLELE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(?:bla[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+    r"(?:bla[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*"
     r"|(?:CTX-M|OXA|NDM|KPC|VIM|IMP|TEM|SHV|GES|PER|VEB|CMY|DHA|FOX|ACC|ACT|MIR|ADC|PDC"
     r"|mcr|tet|erm|qnr|aac|aad|aph|ant|cat|cml|floR|sul|dfrA|fosA|arr|mph|lnu|van|mec)"
     r"-\d+(?:\.\d+)?)"
     r"(?![A-Za-z0-9_])"
 )
-# 支持千分位逗号、带符号、科学计数法、前导小数点及紧邻常见单位后缀（512mg/L、99x、999CFU、500mL）；
+# 支持千分位逗号、带符号（含 Unicode 负号 U+2212）、科学计数法、前导小数点、
+# 乘数/科学计数复合形式（5x10^3、999x2）、紧邻常见单位后缀（512mg/L、99x、999CFU、500mL）
+# 与下划线后缀（999_isolates）；
 # 使用 ASCII 边界而非 Unicode \w，避免紧邻中文文字的伪造数字（如“检出999株”）漏审。
 _NUM = re.compile(
-    r"(?<![A-Za-z0-9_.])"
-    r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
-    r"(?=(?:[A-Za-zμµ%]+(?:/[A-Za-z0-9]+)?)(?![A-Za-z0-9_])|(?![A-Za-z0-9_]|\.\d))"
+    r"(?:(?<![A-Za-z0-9_.])|(?<=\d[xX]))"
+    r"[+\-\u2212]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
+    r"(?=[xX](?=\d)|(?:[A-Za-zμµ%]+(?:/[A-Za-z0-9]+)?)(?![A-Za-z0-9])|(?![A-Za-z0-9]|\.\d))"
 )
 
 # 模板结构常量：章节号、表格/图号、95% CI、α、Haldane 校正、2×2
@@ -84,7 +95,10 @@ def mask_non_data(text: str) -> str:
 
 def numeric_tokens(text: str) -> list[str]:
     """抽取数据数字 token（已屏蔽时间戳/日期/哈希/标识符/章节号）。"""
-    return [m.group(0).replace(",", "") for m in _NUM.finditer(mask_non_data(text))]
+    return [
+        m.group(0).replace(",", "").replace("\u2212", "-")
+        for m in _NUM.finditer(mask_non_data(text))
+    ]
 
 
 def _collect_floats(values: Iterable[object], out: set[float]) -> None:

@@ -1,458 +1,317 @@
 # bacmap Web Console Design System (DESIGN.md)
 
 > Scope: `src/bacmap/interfaces/web/` static shell and `frontend/` Vue 3 console.
-> Hard constraint: local single-machine deployment, **zero external connections** (ADR-16) — no CDN,
-> no webfonts, no external icons or images. All CSS, JS, icons and the favicon are served locally;
-> Node is a build-time tool only (ADR-01).
-> This document is the single source for visual decisions: every colour, type size, spacing step
-> and component shape in the console must trace back to a token in §2–§4. Extend those tables
-> first, then use the token.
+> Hard constraint: local single-machine deployment, **zero remote network assets** (ADR-16) — no
+> CDN, no remote font requests, no external icons or images. Self-hosted OFL-1.1 Latin and
+> monospace WOFF2 fonts are bundled locally into `/console/assets/` at build time and served from
+> `'self'` (`font-src 'self'`); CJK text relies on local system serif/sans/mono stacks. Node is a
+> build-time tool only (ADR-01).
+> This document is the single source of truth for visual decisions: every colour, type size,
+> spacing step, and component pattern in the console must trace back to a token in §2–§4. Extend
+> those tables first, then use the token.
 
-## 1. Design Direction — “Bioluminescent Observatory” (v1.10.96 / INK 2.0)
+## 1. Design Direction — “FOLIO · Editorial Research Journal” (v1.10.112)
 
-The default console is a **local pathogen-genomics observatory** at `/console/`. Its visual
-language is a deep blue-green ink instrument panel lit by chartreuse bioluminescence, with aqua,
-amber and coral reserved for data and status. Editorial serif italics supply a scientific-journal
-voice; monospace microcopy supplies instrument readouts.
+The bacmap console is designed as a **local pathogen-genomics research journal** at `/console/`.
+Its visual language draws from Stripe Press and academic monograph typography: warm archival paper
+surfaces, deep ink typography, a single vermilion editorial-annotation accent, hairline rules
+instead of nested boxes, authoritative optical-sized serif display headings, and tabular monospace
+instrument readouts.
 
-The one thing a visitor remembers: the **orbital observatory hero** on the dashboard — concentric
-sequencing rings, a travelling signal pulse and a central task dial surrounded by live strain,
-genome-object and pending-approval telemetry. It is pure inline SVG/CSS: no images, no external
-fonts, and its motion stops under `prefers-reduced-motion`.
+The signature moment a visitor remembers: the **Front Page Dashboard** — a masthead dateline, a
+live serif headline composed from real task telemetry, an editorial lede, an unboxed rule-divided
+KPI data ribbon, an asymmetric 8/4 column grid (lead approvals/tasks beside a running wire of live
+events), and numbered figures (`图 1 · …`) styled with italic serif captions.
 
 Secondary signature moments:
 
-- a **LOCAL NODE** card anchored in the sidebar (connection light + live mode + version) and a
-  `LOCAL` beacon in the top bar reinforce the local-only promise;
-- a **split-screen login**: editorial statement and orbit on the left, a focused glass access
-  card on the right, collapsing to a compact banner above the form on narrow screens;
-- an **icon-led wayfinding system**: every page head opens with a 56px glowing icon tile; every
-  card/section title carries a contextual icon; status badges, plan badges, gate verdicts, task
-  types, navigation groups, database tabs, stat strips and worklist KPI tiles use purpose-picked
-  inline SVG icons rather than relying on colour alone;
-- **instrument typography**: mono uppercase overlines, tabular numerals, hairline data tables and
-  icon-titled sections with ink-specific light accents.
-
-Built-in themes share the structural component system and override semantic tokens only:
-**INK** (default, described here), **PAPER** (calm light document), **CONCRETE** (Swiss/brutalist
-paper-and-ink, square corners, hard offsets, its own poster hero) and **MIST** (pastel watercolour
-light). Theme IDs `dark`, `light`, `gray` and `mist` are stable contracts managed by
-`frontend/src/themes.ts` and `frontend/src/styles/`.
+- **Split-screen editorial login**: left column carries a 64px serif manifesto, a delicate
+  single-draw inline SVG phylogenetic tree/colony plate, and a colophon footer; right column holds
+  a calm archival access card.
+- **Unboxed data rhythms**: hairline dividers, sticky overline table headers, tabular figures,
+  and an article-with-margin-notes (`8/4` sticky `<aside>`) reading layout on every detail view.
+- **Tactile colophon chrome**: a quiet sidebar colophon (`LOCAL NODE` dot, mode, version) and a
+  frosted translucent top bar whose hairline border appears only once the reading column scrolls.
+- **Two curated built-in themes**: **FOLIO** (`light`, default archival paper) and **FOLIO NIGHT**
+  (`dark`, warm charcoal night-reading paper). Legacy theme IDs `gray` and `mist` remain reserved
+  aliases that transparently resolve to `light`. Third-party administrator-installed ZIP themes
+  continue to override semantic tokens through the validated CSS pipeline.
 
 ### 1.1 Source files
 
 | Layer | File |
-|---|---|
-| Base semantic tokens for the default INK theme | `frontend/src/styles/tokens.css` |
-| Shared layout, components, hero and responsive rules | `frontend/src/styles/app.css` |
-| INK atmosphere, light emissions and dark-specific detail | `frontend/src/styles/themes/ink.css` |
-| Light overrides | `frontend/src/styles/themes/light.css` |
-| CONCRETE overrides (brutalist) | `frontend/src/styles/themes/gray.css` |
-| MIST overrides (watercolour) | `frontend/src/styles/themes/mist.css` |
-| Theme registry / metadata | `frontend/src/themes.ts` |
-| Shared brand mark, split login, dashboard hero | `components/BrandMark.vue`, `views/LoginView.vue`, `views/DashboardView.vue` |
+| --- | --- |
+| Self-hosted WOFF2 `@font-face` declarations (Latin + mono, OFL-1.1) | `frontend/src/styles/fonts.css` |
+| Bundled font license notices (OFL-1.1 full text) | `frontend/licenses/FONTS.md` |
+| Base semantic tokens for the default FOLIO (`light`) theme | `frontend/src/styles/tokens.css` |
+| Shared layout, editorial components, and responsive rules | `frontend/src/styles/app.css` |
+| Explicit `light` theme hook & paper grain toggle | `frontend/src/styles/themes/light.css` |
+| FOLIO NIGHT (`dark`) semantic overrides & dark-specific detail | `frontend/src/styles/themes/night.css` |
+| Theme registry, metadata, and legacy alias map | `frontend/src/themes.ts` |
+| First-paint theme application (console + legacy pages) | `frontend/public/theme-init.js`, `src/bacmap/interfaces/web/static/js/theme-sync.js` |
+| Floating popover primitive (`@floating-ui/dom`) | `frontend/src/components/Popover.vue` |
+| Shell, brand wordmark, split login, front-page dashboard | `components/AppShell.vue`, `components/BrandMark.vue`, `views/LoginView.vue`, `views/DashboardView.vue` |
 
-`frontend/src/main.ts` imports `tokens.css`, `app.css` and the four theme sheets (INK last) so
-dark-specific rules win over shared ones. `public/theme-init.js` applies the saved theme before
-first paint.
+`frontend/src/main.ts` imports `fonts.css` first, followed by `tokens.css`, `app.css`,
+`themes/light.css`, and `themes/night.css`.
 
 ## 2. Color
 
-### 2.1 Base palette (INK, default)
+### 2.1 Base palette — FOLIO (`light`, default) & FOLIO NIGHT (`dark`)
 
-| Role | Token | Value | Usage |
-|---|---|---|---|
-| Canvas | `--bg` | `#060a09` | Deep blue-green ink page background |
-| Panel | `--panel` | `#090f0e` | Sidebar, top bar, modals and drawers |
-| Surface | `--surface` | `#0d1513` | Cards, tables, KPI tiles |
-| Raised surface | `--surface-raised` | `#13201c` | Toasts and elevated controls |
-| Hover overlay | `--surface-hover` | `rgba(190, 255, 220, 0.055)` | Row / nav hover |
-| Inset surface | `--surface-inset` | `rgba(1, 6, 5, 0.52)` | Inputs, search, code, chart wells |
-| Soft surface | `--surface-soft` | `rgba(190, 255, 220, 0.024)` | Ghost buttons, local node, quiet fills |
-| Faint surface | `--surface-faint` | `rgba(190, 255, 220, 0.065)` | Count chips, inline code |
-| Track | `--surface-track` | `rgba(190, 255, 220, 0.075)` | Progress and distribution tracks |
-| Text 1 | `--text-1` | `#f3f7ee` | Titles, primary values (**17.1:1** on surface) |
-| Text 2 | `--text-2` | `#c9d6cd` | Body and table content (**12.3:1** on surface) |
-| Text 3 | `--text-3` | `#90a399` | Secondary labels, hints, timestamps (**6.9:1** on surface) |
-| Text 4 | `--text-4` | `#73867c` | Micro labels / decorative overlines (**4.8:1** on surface) |
-| Accent (bioluminescence) | `--accent` | `#c6f36a` | Primary buttons, active nav, focus glow, hero dial |
-| Accent hover | `--accent-hover` | `#d8ff8e` | Primary hover |
-| Accent soft | `--accent-soft` | `rgba(198, 243, 106, 0.13)` | Active chips/tabs, icons, chart bar tops |
-| Accent line | `--accent-line` | `rgba(198, 243, 106, 0.38)` | Active borders, focus outlines |
-| On accent | `--on-accent` | `#0a1206` | Text/icons on accent fills (**14.9:1**) |
-| Link | `--link` | `#b8ee98` | Links, sort indicators, secondary focus |
-| Data aqua | `--glow-aqua` | `#5eead4` | Hero orbit, MLST distribution start |
-| Data blue | `--glow-blue` | `#6fb7ff` | Charts / decorative data detail |
-| Data amber | `--glow-amber` | `#ffc66d` | AMR distribution start |
-| Data coral | `--glow-coral` | `#ff8a73` | Virulence distribution start |
-| Data violet | `--glow-violet` | `#b8a7ff` | Serotype distribution accents |
-| Data rose | `--glow-rose` | `#f0a6d0` | Chart palette extension |
+All body and UI text combinations meet WCAG 2.1 AA (≥ 4.5:1). Primary buttons use the ink token
+pair (`--ink` / `--on-ink`), keeping `--accent` focused on editorial highlights, active indicator
+bars, links, focus outlines, and chart accents.
 
-Borders are tinted alpha lines rather than opaque grey:
-`--border: rgba(190, 255, 220, 0.11)`, `--border-subtle: rgba(190, 255, 220, 0.065)`,
-`--border-strong: rgba(190, 255, 220, 0.24)`, `--control-border-hover: rgba(198, 243, 106, 0.34)`.
+| Token | FOLIO (`light`, default) | FOLIO NIGHT (`dark`) | Role |
+| --- | --- | --- | --- |
+| `--bg` | `#f6f3ec` | `#121110` | Page canvas (warm archival paper / warm charcoal) |
+| `--panel` | `#fbf9f4` | `#171614` | Sidebar, drawers, modals, sticky table headers |
+| `--surface` | `#fffdf8` | `#1c1b18` | Primary cards, inputs, panels |
+| `--surface-raised` | `#ffffff` | `#23211d` | Popovers, toasts, elevated controls |
+| `--surface-hover` | `#efeadf` | `#2a2823` | Row and navigation hover wash |
+| `--surface-inset` | `#f1ece2` | `#151412` | Recessed fields, search wells, segmented tracks |
+| `--surface-soft` | `rgba(22, 21, 15, 0.02)` | `rgba(242, 237, 227, 0.03)` | Subtle surface tint |
+| `--surface-faint` | `#f0ebe1` | `#25231f` | Inline code chips, skeleton base |
+| `--surface-track` | `#e9e3d6` | `#2c2a25` | Progress bar tracks |
+| `--surface-sheen` | `rgba(180, 55, 31, 0.06)` | `rgba(240, 112, 79, 0.09)` | Skeleton shimmer highlight |
+| `--text-1` | `#16150f` | `#f2ede3` | Primary ink (titles, KPI values, key cells) |
+| `--text-2` | `#3b3a33` | `#cfc8ba` | Body copy and table cell text |
+| `--text-3` | `#5f5d54` | `#a59e90` | Subtitles, overlines, captions, secondary metadata |
+| `--text-4` | `#6f6c62` | `#8c8577` | Muted timestamps, placeholders, subtle labels |
+| `--ink` | `#16150f` | `#f2ede3` | Primary CTA button fill |
+| `--on-ink` | `#fbf9f4` | `#16150f` | Text/icon on `--ink` primary CTA |
+| `--accent` | `#b4371f` | `#f0704f` | Vermilion editorial highlight, active rule, focus |
+| `--accent-hover` | `#962a15` | `#ff8a6b` | Accent hover state |
+| `--accent-soft` | `rgba(180, 55, 31, 0.09)` | `rgba(240, 112, 79, 0.14)` | Tinted pills, active callouts, selections |
+| `--accent-line` | `rgba(180, 55, 31, 0.32)` | `rgba(240, 112, 79, 0.38)` | Accent hairline border |
+| `--on-accent` | `#fffaf3` | `#1a0d08` | Text on `--accent` fill |
+| `--link` | `#a3311b` | `#f58a6c` | Inline links and interactive text |
+| `--border` | `#e2dccf` | `rgba(242, 237, 227, 0.10)` | Card borders and major horizontal rules |
+| `--border-subtle` | `#ece6da` | `rgba(242, 237, 227, 0.06)` | Table row dividers and internal rules |
+| `--border-strong` | `#cbc3b1` | `rgba(242, 237, 227, 0.20)` | Emphasized rules and interactive borders |
+| `--control-border-hover` | `#b9b09c` | `rgba(242, 237, 227, 0.30)` | Control hover border |
+| `--focus-ring` | `rgba(180, 55, 31, 0.22)` | `rgba(240, 112, 79, 0.28)` | Focus halo on inputs/controls |
+| `--topbar-bg` | `rgba(246, 243, 236, 0.82)` | `rgba(18, 17, 16, 0.82)` | Frosted sticky top bar |
+| `--scrim` | `rgba(22, 21, 15, 0.38)` | `rgba(0, 0, 0, 0.62)` | Overlay backdrop |
+| `--code-bg` | `#f1ece2` | `#141311` | Code and JSON blocks |
 
-Focus uses `--focus-ring: rgba(198, 243, 106, 0.26)` rendered as `0 0 0 3px var(--focus-ring)`;
-inputs additionally shift their border to `--accent-line` with a soft outer glow.
+A subtle archival paper grain overlay (`body::before`, inline SVG `feTurbulence` data URI at
+`opacity: 0.035`, `pointer-events: none`) is enabled in FOLIO light mode and disabled in FOLIO
+NIGHT and `@media print`.
 
 ### 2.2 Categorical chart palette
 
-Charts read CSS tokens through `frontend/src/lib/themeColors.ts`; no JavaScript palette is
-hard-coded per theme.
+Read dynamically at runtime by `frontend/src/lib/themeColors.ts` whenever the active theme
+changes:
 
-| Token | Value | Meaning |
-|---|---|---|
-| `--chart-1` | `#c6f36a` | Chartreuse (primary series, MLST end) |
-| `--chart-2` | `#5eead4` | Aqua |
-| `--chart-3` | `#ffc66d` | Amber (AMR) |
-| `--chart-4` | `#ff8a73` | Coral (virulence) |
-| `--chart-5` | `#b8a7ff` | Violet (serotypes) |
-| `--chart-6` | `#6fb7ff` | Blue |
-| `--chart-7` | `#f0a6d0` | Rose |
-| `--chart-accent-soft` | `#e4ffb0` | Gradient top for bars |
+| Token | FOLIO (`light`) | FOLIO NIGHT (`dark`) | Editorial hue |
+| --- | --- | --- | --- |
+| `--chart-1` | `#1f3a5f` | `#8fb3e0` | Prussian ink blue |
+| `--chart-2` | `#b4371f` | `#f0704f` | Vermilion |
+| `--chart-3` | `#b7862b` | `#e0b25a` | Ochre gold |
+| `--chart-4` | `#5d7f5a` | `#93b58c` | Sage olive |
+| `--chart-5` | `#2f7f86` | `#6cc3c9` | Mineral teal |
+| `--chart-6` | `#7b4b8a` | `#c39ad1` | Aubergine |
+| `--chart-7` | `#a39171` | `#c9b994` | Warm stone |
+| `--chart-accent-soft` | `#e9c9bd` | `#4c2b22` | Soft highlight wash |
 
-Chart axes and tooltips draw from `--chart-axis`, `--chart-split`, `--chart-tooltip-bg` and
-`--chart-tooltip-border`.
+Legacy `--glow-*` tokens are preserved as aliases onto the editorial data hues so third-party
+themes and older view rules remain valid.
 
 ### 2.3 Status semantics (six task states)
 
-Badges always pair a coloured dot with a Chinese label — colour is never the only encoding.
-Text/dot contrast on the tinted surfaces is ≥7:1; dots and labels remain distinguishable for
-colour-blind users (running blue, awaiting amber, succeeded green, failed coral/red, pending and
-cancelled neutral).
+Every status carries a four-token tuple (`dot`, `text`, `bg`, `line`). In FOLIO light mode,
+`text` is deepened for ≥ 4.5:1 legibility on tinted backgrounds; `bg` sits at ~8–9% alpha and
+`line` at ~28–30% alpha.
 
-| State | Dot | Text | Background | Border |
-|---|---|---|---|---|
-| `pending` | `#8ca199` | `#b3c4bc` | `rgba(140,161,153,0.12)` | `rgba(140,161,153,0.28)` |
-| `running` | `#63b3ff` | `#93c9ff` | `rgba(99,179,255,0.13)` | `rgba(99,179,255,0.32)` |
-| `awaiting_approval` | `#f4bd5c` | `#ffd98f` | `rgba(244,189,92,0.13)` | `rgba(244,189,92,0.34)` |
-| `succeeded` | `#52d99a` | `#82f0b9` | `rgba(82,217,154,0.13)` | `rgba(82,217,154,0.32)` |
-| `failed` | `#ff6b75` | `#ffa0a6` | `rgba(255,107,117,0.13)` | `rgba(255,107,117,0.34)` |
-| `cancelled` | `#73877d` | `#9fb1a8` | `rgba(115,135,125,0.13)` | `rgba(115,135,125,0.28)` |
+| State | FOLIO `dot` / `text` | FOLIO NIGHT `dot` / `text` |
+| --- | --- | --- |
+| `ok` / `succeeded` / `confirmed` | `#2f7d4f` / `#1f5c39` | `#58b982` / `#8ce0ae` |
+| `fail` / `failed` / `rejected` | `#b42318` / `#8c1b12` | `#ef6a62` / `#f8a29c` |
+| `await` / `awaiting_approval` | `#b7791f` / `#7d500d` | `#e2ad54` / `#f5cf8b` |
+| `running` | `#2759a8` / `#1d4482` | `#6ea6ea` / `#a2c8f7` |
+| `pending` | `#8a877c` / `#54524a` | `#9e988c` / `#c4beb2` |
+| `cancel` / `cancelled` | `#6e6a60` / `#545149` | `#878176` / `#b2aca0` |
 
-The running dot pulses (`2s ease-in-out`) and gains a soft glow in INK; waiting approvals use the
-amber outline and a tinted gradient banner.
+### 2.4 Built-in themes & legacy alias mapping
 
-### 2.4 Other built-in themes
-
-PAPER, CONCRETE and MIST override the semantic tokens above in their theme sheets (`--bg`,
-`--panel`, `--surface*`, `--text-*`, `--accent*`, `--border*`, `--st-*`, shadows, radii). MIST also
-defines its own full chart palette. CONCRETE hides the observatory hero and keeps its own
-split-screen poster (`.gray-hero`), square corners and hard offset shadows. Third-party CSS themes
-are restricted to selectors scoped under `[data-theme="<id>"]` and may not load external assets;
-see `docs/guide/themes.md`.
+| Theme ID | Display Name | Description | Color Scheme | Behavior |
+| --- | --- | --- | --- | --- |
+| `light` (default) | **FOLIO** | 期刊纸本 | `light` | Base tokens in `tokens.css` + `themes/light.css` |
+| `dark` | **FOLIO NIGHT** | 夜读 | `dark` | Scoped overrides in `themes/night.css` |
+| `gray` (alias) | — | Mapped to `light` | `light` | Reserved ID in `LEGACY_THEME_ALIASES`; persisted preference auto-migrates to `light` |
+| `mist` (alias) | — | Mapped to `light` | `light` | Reserved ID in `LEGACY_THEME_ALIASES`; persisted preference auto-migrates to `light` |
+| `system` | 跟随系统 | OS preference | auto | Resolves to `dark` or `light` |
 
 ## 3. Typography
 
-All fonts are system stacks (offline, zero web fonts):
+Zero remote font requests (ADR-16). Latin and monospace WOFF2 files are self-hosted via Vite from
+`@fontsource-variable/newsreader`, `@fontsource-variable/instrument-sans`, and
+`@fontsource/ibm-plex-mono` (Latin subsets only, ~360 KB total, OFL-1.1 in
+`frontend/licenses/FONTS.md`). CJK glyphs fall through to local system serif/sans/mono stacks.
 
-```css
---font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-  "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC",
-  Roboto, sans-serif;
---font-display: "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI",
-  "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
-  "Source Han Sans SC", Roboto, sans-serif;
---font-editorial: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
-  "Songti SC", "Noto Serif CJK SC", serif;
---font-mono: "SFMono-Regular", "Cascadia Code", "JetBrains Mono", "IBM Plex Mono",
-  ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
-```
+- `--font-display`: `"Newsreader", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "STSong", Georgia, serif`
+- `--font-editorial`: `var(--font-display)` (kept for backward compatibility)
+- `--font-sans`: `"Instrument Sans", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif`
+- `--font-mono`: `"IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, "Noto Sans Mono CJK SC", monospace`
 
-- **Display / page titles** use `--font-display` at 680 weight, `clamp(26px, 3.4vw, 34px)`, tight
-  leading (1.15). Hero headline uses `clamp(34px, 4vw, 56px)`; its second line switches to
-  `--font-editorial` italic in accent colour.
-- **Editorial accents** (hero/login italic lines, Latin serif moments) use `--font-editorial`;
-  Chinese text falls back to the system serif stack when available.
-- **Micro overlines** use `--font-mono`, 8–10px, 600 weight, 0.12–0.17em tracking, uppercase:
-  `BACMAP // GENOMIC OBSERVATORY` above page titles (INK) and dashboard/login kickers.
-- **Body** is 14px/1.6 on `--font-sans`; secondary hints are 12–13.5px; table cells are 13px.
-- **Readouts** — IDs, timestamps, counts and chart labels use `--font-mono` with
-  `font-variant-numeric: tabular-nums`. KPI values use `--font-display`, 640 weight,
-  `clamp(26px, 2.6vw, 34px)`, `-0.04em` tracking.
-- CJK headings keep neutral letter-spacing; negative tracking is applied only to Latin display
-  faces (KPI numbers, brand wordmark).
-- Long IDs use `overflow-wrap: anywhere`; IDs and timestamps in tables stay on one line where
-  space allows (`white-space: nowrap`), with `.cell-trunc` ellipsis for long text cells.
+### Type scale & roles
+
+| Token | Size | Usage |
+| --- | --- | --- |
+| `--fs-2xs` | `11px` | Overlines (`font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase`), table headers, colophon |
+| `--fs-xs` | `12px` | Mono metadata, timestamps, chips, badges, compact hints |
+| `--fs-sm` | `13px` | Table cells, nav items, buttons, italic serif figure captions |
+| `--fs-body` | `14.5px` | Default UI & editorial body copy (`line-height: 1.65`) |
+| `--fs-md` | `16px` | Subheads, drawer titles |
+| `--fs-lg` | `20px` | Section headings, card serif titles (`18px–20px`) |
+| `--fs-xl` | `26px` | Secondary display titles, wordmark |
+| `--fs-2xl` | `34px` | Large numerals, compact display headings |
+| `--fs-display` | `44px` | Page masthead H1 (`font-variation-settings: "opsz" 60`, weight `480–520`, `-0.015em` tracking, `1.08` line-height; `30px` on mobile) |
+| `--fs-hero` | `64px` | Login editorial manifesto and front-page lead headlines |
+
+All numeric readouts, tables, and KPI values set `font-variant-numeric: tabular-nums lining-nums`.
 
 ## 4. Spacing, Radius, Elevation and Motion
 
 ### 4.1 Spacing (4px base)
 
-`--sp-1:4 · --sp-2:8 · --sp-3:12 · --sp-4:16 · --sp-5:20 · --sp-6:24 · --sp-8:32 · --sp-10:40 · --sp-12:48`
-
-Layout constants: `--sidebar-width: 252px`, `--sidebar-rail-width: 76px`, `--topbar-height: 68px`,
-content padding `28px 32px 60px` on desktop (16px gutters on tablet/mobile), card body padding
-22px, card header minimum height 58px, grid gaps 14–16px, page-head bottom rule with 22–24px
-breathing room.
+`--sp-1: 4px`, `--sp-2: 8px`, `--sp-3: 12px`, `--sp-4: 16px`, `--sp-5: 20px`, `--sp-6: 24px`,
+`--sp-8: 32px`, `--sp-10: 40px`, `--sp-12: 48px`. Content column max-width `--content-max: 1360px`
+with generous horizontal margins (`40px` desktop, `24px` tablet, `16px` mobile).
 
 ### 4.2 Radius
 
-`--r-sm: 6px` · `--r-ctl: 10px` · `--r-card: 18px` · `--r-lg: 24px`
-
-- Controls/buttons/inputs: 10px (small buttons 8px, chips/badges pill 999px).
-- Cards and panels: 18px; dashboard hero: `calc(var(--r-card) + 6px)` = 24px; modals: 24px;
-  drawers: 22px on the leading edge; **task submission drawer (`drawer--task`)**: 0 (square
-  right dock matching the AI assistant, including square controls inside it).
-- CONCRETE overrides these to sharp square corners; MIST raises cards to 20px.
+`--r-sm: 6px`, `--r-ctl: 8px`, `--r-card: 12px`, `--r-lg: 16px`. Task submission drawer
+(`drawer--task`) stays square (`border-radius: 0`, full height `100dvh`) per its dock contract.
 
 ### 4.3 Elevation
 
-- Cards rely on hairline borders plus a layered shadow:
-  `--card-shadow: 0 1px 0 rgba(255,255,255,0.035) inset, 0 24px 60px -38px rgba(0,0,0,0.95)`.
-- Popovers/modals: `--shadow-pop: 0 32px 80px -16px rgba(0,0,0,0.72), 0 0 0 1px rgba(190,255,220,0.06)`.
-- INK adds very soft chartreuse/aqua emission behind the hero, primary buttons and active nav;
-  emission is accent-only, never used for body text backgrounds.
-- Row hover uses a translucent overlay and a 2px inset accent bar on the first cell.
+Cards sit flat on the paper canvas with 1px hairline borders (`--card-shadow: none`). Floating
+layers (popovers, command palette, modals, drawers, toasts) use
+`--shadow-pop: 0 1px 0 rgba(22, 21, 15, 0.04), 0 18px 48px -18px rgba(22, 21, 15, 0.22)` (dark
+theme deepens the drop shadow).
 
 ### 4.4 Motion
 
-| Motion | Duration / easing | Use |
-|---|---|---|
-| Micro | `140ms ease-out` (`--t-micro`) | Hover, active, chip, focus transitions |
-| Panel / state | `240ms cubic-bezier(0.16, 1, 0.3, 1)` (`--t-panel`, `--ease-out`) | Drawers, modals, page swap, hover lifts |
-| Orbit | `90s` / `64s` linear infinite | Hero rings rotate very slowly around the dial |
-| Signal pulse | `12s` linear infinite | Dashed waveform travel on hero/login orbit |
-| Beacons | `3.2s` / `2s` ease-in-out | Eyebrow / running status breathing glow |
-
-Only `transform`, `opacity`, `box-shadow`, border and background colors are animated. Under
-`@media (prefers-reduced-motion: reduce)` all durations collapse to `0.001ms`, iteration count is
-1, orbit/pulse animations are explicitly `none`, and page/skeleton motion is stilled.
+- Standard easing: `--ease-out: cubic-bezier(0.2, 0.7, 0.2, 1)`.
+- Micro hover/focus transitions: `--t-micro: 140ms`.
+- Page enter: fade + `translateY(6px)` over `220ms`; masthead and KPI cells stagger by `40ms`.
+- Drawers & modals: `--t-panel: 260ms`.
+- Focus-visible outline: `2px solid var(--accent)` with `outline-offset: 2px`.
+- Global `@media (prefers-reduced-motion: reduce)` collapses all animations and transitions.
 
 ## 5. Shell and Navigation
 
-### 5.1 Sidebar
+### 5.1 Sidebar (`--sidebar-width: 248px`, collapsed rail `--sidebar-rail-width: 64px`)
 
-- Fixed 252px column (sticky viewport height), deep panel gradient with subtle top-left chartreuse
-  and bottom-right aqua washes, hairline right border and backdrop blur.
-- Brand lockup: 32px rounded-square mark with a chartreuse→aqua gradient and dark ring-nucleus
-  BrandMark; wordmark `bacmap` plus mono micro-label `GENOMIC OBSERVATORY`. Collapsing to the
-  76px rail hides text/labels and leaves centered icons; desktop choice persists in
-  `localStorage` (`bacmap-sidebar-rail`).
-- Navigation groups (`工作台 / 证据链 / 系统`) use mono uppercase micro-labels with a 12px group
-  icon (dashboard / dna / monitor; terminal for agent embeds); groups are separated by dashed
-  hairlines in INK. Links are 38px high (44px on touch), 10–11px radius; active links receive an
-  accent-tinted gradient, a 2px luminous left bar (`::before`) and an accent icon.
-- Footer: a **LOCAL NODE** card (status dot + `数据不出本机` / `本机全权模式` + version pill),
-  followed by Settings and Login/Logout actions. The rail keeps only the beacon dot.
-- Mobile ≤900px: sidebar becomes an off-canvas 280px drawer with a scrim.
+- `--panel` paper column bounded by a single `1px solid var(--border)` right rule.
+- Brand header: 26px serif `bacmap` wordmark + uppercase tracked sub-label
+  `PATHOGEN GENOMICS · LOCAL` + rail collapse toggle.
+- Navigation groups use overline section headers. Items are `36px` tall with `18px` stroke icons
+  (`stroke-width: 1.5`). Active links use `--text-1`, `--surface-hover` fill, and a `2px`
+  vermilion left rule.
+- Footer **colophon**: compact 11px monospace line showing the live local-node indicator dot,
+  storage mode, and console version, plus a subtle settings icon trigger. Account & theme actions
+  live in the top-bar operator popover.
 
-### 5.2 Top bar
+### 5.2 Top bar (`--topbar-height: 56px`)
 
-- 68px sticky bar, translucent ink glass (`--topbar-bg` + backdrop blur), hairline bottom border.
-- Left: mobile menu button, breadcrumb trail (`控制台 › …`, with a 13px home icon on the root
-  crumb) in mono 11px; current crumb in `--text-1`.
-- Right: command-palette trigger (`搜索或跳转…` + `Ctrl K`/`⌘K` keycap), a compact `LOCAL`
-  beacon with a glowing green dot (hidden below 1180px), and the optional AI assistant toggle.
-- The top bar intentionally carries **no** global “新建任务” shortcut: task creation stays
-  plan-first (AI assistant via MCP → `/plans` human confirmation); the Tasks page drawer remains
-  the explicit manual `analyze`/`curate` escape hatch.
-- Search trigger is a 36px input-like button with inset surface; hover/focus shifts to
-  accent-line border with a soft emission shadow.
+- Sticky translucent `--topbar-bg` with `backdrop-filter: blur(12px) saturate(1.2)`. Its bottom
+  hairline border appears only after `.main` scrolls past `4px` (`.topbar--scrolled`).
+- Left: editorial breadcrumbs separated by an italic serif `/` (`.crumbs__sep`).
+- Right: search-styled command palette trigger (`搜索或跳转…` + `⌘K` / `Ctrl K` keycap),
+  vermilion pending-approval pill when approvals > 0, ink primary `新建任务` CTA, AI assistant
+  drawer toggle, and operator avatar menu backed by `components/Popover.vue` (`@floating-ui/dom`:
+  quick FOLIO/NIGHT switch, Settings modal, Login/Logout).
 
-### 5.3 Page head
+### 5.3 Page masthead (`.pagehead`)
 
-- Flex row aligned to the bottom, title block on the left, actions on the right.
-- Every view's title block starts with a `.pagehead__icon` 56px rounded-16px tile: accent-tinted
-  gradient surface, hairline accent border, soft emission shadow and a 25px route-specific icon
-  (dashboard, tasks, plans, database, flask-conical, book-open, flame, etc.). The title block is
-  indented 74px so the icon sits flush-left while the overline/title/subtitle share one rail.
-- INK renders a mono overline `BACMAP // GENOMIC OBSERVATORY` with a 2px accent left rule above
-  the title; the whole head sits on a hairline bottom border with 22px bottom padding.
-- Title: display 26–34px / 680; subtitle: 13.5px secondary, max 76ch.
-- Mobile: stacked, left-aligned; the icon tile shrinks to 42px and the text rail to 54px; actions
-  wrap.
+- Editorial overline (section label in uppercase vermilion with inline 14px `.pagehead__icon`) →
+  serif H1 (`--fs-display`, `30px` on mobile) → subtitle (`15px`, `--text-3`, max `64ch`) →
+  right-aligned action cluster. Anchored by a bottom hairline rule with `32px` bottom margin.
 
-## 6. Components
+## 6. Components and Page Archetypes
 
-### 6.1 Cards and sections
+### 6.1 Cards, sections & figures
 
-- `.card`: surface fill, 1px border, 18px radius, layered shadow; header 58px minimum with a
-  1px subtle divider, title 16px/620 as a flex lockup with a 16px accent icon; body padded 22px.
-- `.section`: 24px vertical rhythm; section title 18px/640 as a flex lockup with a 17px accent
-  icon; INK shows a small gradient accent dash (`::before`) only when a section title has no icon.
-  Optional mono hint on the right.
-- Hover lift is reserved for interactive KPI links / species cards, not static cards.
+- `.card`: `--surface` fill, `1px solid var(--border)`, `12px` radius, flat (no shadow).
+  `.card__title` uses serif `18px` (`weight 520`), `.card__head` separated by a bottom rule.
+- `.figure` / `figcaption`: numbered chart plates using CSS counter `folio-figure` (`图 N · …`)
+  in 13px italic serif (`--text-3`).
 
-### 6.2 KPI tiles
+### 6.2 KPI data ribbon (`.kpi-grid` / `.kpi`)
 
-- `.kpi-grid`: 4 columns (database), 6 columns (task states), 14px gaps; collapses to 2 columns
-  under 1180px and at mobile.
-- `.kpi`: 18px/20px padding, 18px radius, ink surface with inset highlight; INK adds a soft
-  corner emission (`::after`) tinted by status tone and a mono uppercase label with a 24px icon
-  chip; database tiles also receive a 3px coloured rail and rotating data hues per position.
-- Value: display 640, tabular; foot: 11.5px secondary; interactive tiles reveal an accent arrow
-  and lift 2px on hover/focus.
+- Unboxed horizontal data band: cells separated by vertical hairlines rather than individual
+  card boxes (wrapping cleanly to a 2-column hairline grid below `900px`).
+- `.kpi__label`: overline; `.kpi__value`: 44px serif (`--fs-display`), tabular numerals;
+  `.kpi__foot`: 12px mono. Semantic alert classes color the numeral only. `.kpi--link` reveals a
+  vermilion bottom rule and gliding arrow on hover/focus.
 
-### 6.3 Buttons, chips and form controls
+### 6.3 Buttons, chips, controls & popovers
 
-- `.btn`: 36px, 10px radius, 600 weight, 14px horizontal padding; primary uses accent fill +
-  `--on-accent` text (INK adds a lime gradient and emission), ghost uses soft translucent fill
-  and hairline border, danger uses fail tokens. Small buttons are 30px, radius 8px.
-- `.icon-btn`: 36px square, 10px radius, soft surface; disabled states reduce opacity and block
-  pointer events. `.btn:active` translates 1px.
-- `.chip`: pill, 30px high, soft fill; active chip = accent-soft fill + accent-line border.
-  Segmented controls (table density) use an accent active thumb.
-- Inputs/selects/textareas: 9–11px padding, 10px radius, inset ink fill; focus uses accent-line
-  border + 3px `--focus-ring`; labels sit above fields with a 13px 550 label and 12px hints.
-- `.field__label`, `.form-error` and `.form-success` use the semantic status tokens.
+- `.btn`: `36px` tall, `8px` radius. `.btn--primary` = `--ink` fill + `--on-ink` text (lifts 1px
+  on hover); `.btn--ghost` = transparent + hairline border; `.btn--danger` = fail border, fills
+  on hover; `.link-btn` = vermilion text with hover underline; `.icon-btn` = `32px` square.
+- `.input`, `.select`, `.textarea`: `38px` min-height, `8px` radius, `--surface` fill, focus
+  border `--accent` + `3px` `--focus-ring`.
+- `.chip`: pill hairline; active state flips to `--ink` / `--on-ink`.
+- `.segmented`: paper recessed trough (`--surface-inset`) with raised `--surface-raised` active
+  thumb.
+- `Popover.vue`: floating menu positioned via `@floating-ui/dom` (`computePosition`, `autoUpdate`,
+  `offset`, `flip`, `shift`), closing on `Escape` and outside click, restoring trigger focus.
 
-### 6.4 Tables
+### 6.4 Tables, badges, empty states, overlays & toasts
 
-- Tables live inside cards or `.table-wrap`; header cells use mono 10.5px, 600 weight, 0.08em
-  tracking, `--text-4`, on a faint surface, 11px/16px padding.
-- Body cells are 13px `--text-2`, 13px/16px padding, hairline bottom rules; row hover overlays
-  `--surface-hover` and marks the first cell with an inset 2px accent bar.
-- Links/IDs use `.link-cell` (mono 12.5px, `--text-1`; hover shifts to accent). Numeric columns
-  are right-aligned mono `.num`.
-- Task tables render types as `.task-type-chip` icon tiles (24px tile + label; 21px in compact
-  tables/dashboard/worklist), mapped by `taskTypeIcon()` in `lib/format.ts` (analyze→dna,
-  reanalyze→refresh-cw, curate→database, mine→microscope, write→file-text, record→clipboard-list,
-  research→flask-conical).
-- Compact tables (`.table--compact`) reduce padding to 7–8px / 12px.
-- ≤640px: thead hides and each row becomes a key/value card with `data-label` pseudo-labels.
+- `.table`: sticky `--panel` overline headers, `44px` rows (`34px` in compact density), hairline
+  dividers, `--surface-hover` wash, right-aligned monospace `.num` columns, weight-560 lead cell.
+  Mobile (`≤640px`) collapses into stacked `data-label` cards.
+- `.badge`: pill with 6px status dot + state icon + Chinese label in `11.5px / 560`.
+- `.empty`: delicate hairline inline SVG petri-dish/colony motif + serif title + calm guidance.
+- `.drawer` slides in over `260ms`; `.modal` uses `16px` radius over `--scrim` + 6px blur;
+  `CommandPalette` is `640px` wide with 18px input and serif group headings; `ToastHost` stacks
+  bottom-right `--surface-raised` cards with a `3px` status left bar.
+- **Task submission drawer (`drawer--task`, v1.10.98–104)** preserves its square full-height
+  (`border-radius: 0; top: 0; height: 100dvh;`) dock contract, button-group/chip controls,
+  hover-only `title` tooltips (no `.field__hint`), `SpeciesCombobox` + `CurateCandidatePanel`
+  preview flow, installed-only screening databases, and species/validation selectors.
 
-### 6.5 Badges and empty states
+### 6.5 Page archetypes
 
-- `.badge`: 24px pill, 11.5px 560, 12px state icon + Chinese text; uses the status triple
-  (icon/text/bg/border) from §2.3. `StatusBadge` maps pending→clock, running→refresh-cw (with a
-  slow 2.4s spin), paused→pause-circle, awaiting_approval→alert-circle, succeeded→check-circle,
-  failed→x-circle, cancelled→ban; `PlanBadge` and gate verdict badges follow the same icon logic
-  (shield-check / clock / history / x-circle / alert-triangle). INK adds a soft icon glow and
-  inset highlight.
-- Empty state: centered stack with a 44px tinted icon tile (11px padding, 14px radius), 15px/
-  620 title and 13px secondary hint; avoids exclamation marks and always explains the next step.
-
-### 6.6 Dashboard observatory hero
-
-The dashboard (`views/DashboardView.vue`) opens with `.dash-hero` after the page head:
-
-- Two-column grid: editorial copy (eyebrow with blinking beacon, two-line headline with
-  `--font-editorial` italic accent, lede, three local-first chips, primary `提交分析任务` + ghost
-  `浏览测序数据` actions) and an instrument visual.
-- Visual: 440-unit inline SVG with an accent-core halo, two counter-rotating dashed orbit rings,
-  tick ring, travelling signal pulse (`orbit-pulse`) and orbital dots, centred by a 132px glass
-  dial (`TASK TRAJECTORY` / total tasks / `总任务`). Beneath it, three live telemetry pills read
-  `STRAINS`, `OBJECTS` and `PENDING` from the dashboard's API data; coordinates label
-  `A · C · G · T / LOCAL ONLY` sits top-right.
-- INK adds a radial glass panel, grid-masked texture and accent/aqua emission; PAPER and MIST
-  inherit the same composition through semantic tokens. CONCRETE hides `.dash-hero` and keeps
-  its own poster hero (`.gray-hero`).
-- ≤1120px the hero stacks copy above a 300px visual; ≤640px the visual is hidden and the copy
-  becomes a compact statement card with full-width actions.
-
-### 6.7 Login page
-
-- Desktop split: left `.login-showcase` (brand lockup, `LOCAL-FIRST PATHOGEN GENOMICS` overline,
-  editorial headline, local/deterministic/human-signed principles, large orbital SVG bleeding off
-  the bottom-right, `LOCAL NODE / D1–D4` footer); right `.login-panel` (32–34px padding, 24px
-  radius, `CONSOLE ACCESS` + `LOCAL` beacon, title, hints, form, footer meta).
-- Form fields are 42px high, 11px radius; submit is a full-width 42px primary button with
-  spinner state. Disabled buttons retain legible geometry at reduced opacity.
-- ≤980px: the showcase collapses into a compact banner (brand + small headline; orbit and
-  principle list hidden) above a centered access card.
-
-### 6.8 Overlays, command palette and settings
-
-- Overlay scrim is ink-tinted with 6–7px blur; drawers 22px leading radius, modals 24px radius;
-  headers 17px/650 titles. Toasts are 12px rounded raised panels with status-coloured borders.
-- **Task submission drawer (`drawer--task`, v1.10.98; full-height v1.10.99)**: follows the AI
-  assistant right-dock style instead of the rounded modal drawer — square corners (`border-radius:
-  0` across themes) and **full window height** (`top: 0; height: 100dvh`, covering the top bar
-  because task submission needs no visible toolbar), compact 44px bar with icon title and close
-  control. Controls are a button-group composition: task-type radio buttons,
-  data-source tabs (registered IDs / XLSX sheet), screening-database toggle chips filtered to
-  locally installed gspec panel databases (uninstalled ones are hidden; defaults are filtered
-  to installed too) with a reset-to-default action, and template/upload/remove buttons.
-  Explanatory copy lives only in hover `title` tooltips (info icons, labels, buttons, chips);
-  inline copy is reserved for errors and loading/file status.
-- Command palette keeps the centered 640px panel, now with 10px rounded active rows tinted
-  accent-soft and an accent search icon/keycap.
-- Settings theme rows are 12px rounded cards; each built-in shows its real swatch (INK displays
-  the ink→chartreuse→aqua gradient), active theme gets accent border/soft fill.
-
-### 6.9 Iconography and display coverage
-
-- Icons are inline 24-grid Lucide-style stroke paths rendered by `components/Icon.vue`; no icon
-  font, sprite request or external asset is used. New glyphs added for book-open, flame,
-  clipboard-list, home, arrow-up/arrow-down and list affordances.
-- **Wayfinding**: page-head icon tile on every view; sidebar group icons; top-bar home-icon
-  breadcrumb; card and section titles each carry a contextual icon.
-- **Data density**: status/plan/verdict badges use state icons; task tables use icon type chips;
-  admin database tabs and stat strips use icons; `.worklist-kpi` and `.research-kpi` tiles pair
-  a 28px tinted icon tile with a display numeral; hover shifts border/icon/arrow.
-- **Actions**: toolbar, form and row buttons are icon-led (`Icon` + label, 14px/15px glyphs)
-  across pages, drawers, pager controls, empty states and confirmation dialogs; icon-only
-  buttons always carry `aria-label`/`title`.
-
-### 6.10 Curate preview flow (v1.10.101)
-
-- The task drawer's `curate` branch is a two-step **scope → preview** flow with a compact step
-  indicator (`task-steps`, numbered mono chips, current step on `--accent-soft`). Scope uses a
-  hand-rolled searchable combobox (`SpeciesCombobox`, ARIA 1.2: `role=combobox`,
-  `aria-activedescendant`, listbox options with count subtitles) in the square drawer control
-  language; the advanced `scope` JSON textarea folds into a `task-advanced` disclosure.
-- `CurateCandidatePanel` is shared by the drawer preview step and the task detail approval page:
-  four flat KPI tiles (scanned / included / excluded / superseded; the excluded tile takes the
-  amber alert tone only when nothing is includable), a gate verdict badge with problem chips, a
-  `segmented` three-tab switch (included / excluded / representative runs), reason badges reusing
-  the six-state badge palette, and row actions as ghost buttons. Inline metadata editing is a
-  dashed-top grid form inside the excluded row (date input, text inputs, primary "save and
-  refresh"); the panel dims to 55% opacity while re-previewing. The drawer widens to
-  `min(760px, 100vw)` during preview (`drawer--task--wide`, `--t-panel` width transition) and
-  returns to 460px in the scope step. Empty-candidate state is an amber left-border callout,
-  never a blocking dialog.
-- **特征库 page** (`/console/baselines`, v1.10.102): standard page head with an `layers` icon tile
-  and an inline info glyph carrying the ADR-19 definition as its hover title; four KPI tiles
-  (current version / releases / included strains / pending candidates, the last taking the amber
-  alert tone only when something awaits signature); the pending-candidates card is marked by a
-  2px `--st-await-dot` top border like the approval card; release history is a `.table` with
-  `row-click` rows (Enter opens `?version=N`); the version detail card reuses `CurateCandidatePanel`
-  and folds the aggregate snapshot into a native `<details>`. “Build new version” opens the global
-  task drawer in place (the drawer now lives in `AppShell` via `useTaskDrawer`).
-
-### 6.11 Species and validation controls (v1.10.104)
-
-- The `analyze` branch of `TaskDrawer` adds a **鉴定与验证** section under the screening-database
-  chips: a two-column grid (`task-options`) of four native square selects (`select task-select`,
-  thin labels with hover `title` explanations only) for species mode, escalation, escalation
-  maximum and CheckM2 + GTDB-Tk validation. Each select starts at **部署默认**; untouched fields
-  are omitted from the submit payload so the deployed workflow config remains authoritative.
-  On narrow screens (<420px) the grid collapses to one column.
+- **Front Page Dashboard (`DashboardView.vue`)**: dateline overline (`仪表盘 · YYYY年M月D日 · 星期X · 本地节点 vX`) → editorial serif lead headline (`让每个碱基，皆有迹可循`) → live archive lede → KPI data ribbon → 12-column asymmetric layout (`8` cols approvals/recent tasks, `4` cols live event wire) → numbered `<figure>` ECharts plates.
+- **List Views**: masthead → sticky filter toolbar (search, filter chips, sort/column menu, mono total count) → editorial hairline table → redesigned `Pager.vue` (serif page numerals, arrow prev/next).
+- **Article + Margin-Notes Detail Views**: masthead with mono `LongId` + status badge → `8/4` `.article-grid` (main reading column with serif `h2` sections & numbered figures; sticky right `.article-aside` metadata `<dl>`, actions, and cross-links; collapses to single column below `1100px`).
+- **Editorial Chat (`ChatView` / `ChatWorkspace` / `ChatDrawer`)**: `720px` centered reading measure; assistant prose flows directly on the paper without bubbles (serif Markdown headings); user prompts appear as hairline paper cards; pinned `16px`-radius composer; AG-UI cards styled as overline editorial insets.
+- **Settings & Graph Canvas (`Admin*`, `DagView`)**: sectioned settings layout; pipeline & DAG canvases render on dot-grid drafting paper (`radial-gradient`), index-card nodes with mono port labels, `1.5px` ink Bézier edges, and vermilion selection highlights.
 
 ## 7. Responsive Behavior
 
-- **≥1280px**: 252px sidebar visible; hero two columns; KPI grids 4/6 columns; three-column
-  dashboard chart row; full-width page heads.
-- **≤1180px**: LOCAL top-bar beacon hides; DB KPI grid 2 columns; task KPI grid 3 columns.
-- **≤1120px**: hero stacks vertically with the orbit visual below the copy.
-- **≤980px**: login showcase becomes a top banner.
-- **≤900px**: sidebar becomes a drawer; top bar shows menu button; cards retain radii and gutters.
-- **≤640px**: single column; KPI grids 2 columns; page head stacked and left-aligned; hero
-  visual hidden; buttons/chips/icons grow to 36–42px touch targets; tables render as stacked
-  data rows.
+- **≥1280px**: `248px` sidebar (or `64px` collapsed rail), `40px` content gutters, 12-column
+  asymmetric dashboard/article grids, single-row KPI ribbon.
+- **≤1100px**: article detail views collapse margin notes below main content; dashboard grid
+  stacks cleanly.
+- **≤900px**: sidebar transitions to slide-over drawer; tablet gutters `24px`; KPI ribbon wraps
+  to 2 columns.
+- **≤640px**: `16px` gutters; `30px` masthead title; touch targets expand to `40–42px`; tables
+  render as stacked key-value cards; login showcase collapses to a top banner.
 
 ## 8. Accessibility and Locality Constraints
 
-- WCAG 2.1 AA: all body/UI text combinations meet ≥4.5:1 (INK text tokens verified at 4.8–17:1
-  against surfaces; `--on-accent` on accent is 14.9:1). Focus-visible styles are never removed;
-  buttons/inputs use a 3px accent ring, icon buttons a soft ring.
-- Colour is never the only signal: task badges always include Chinese labels; charts include
-  titles/aria labels; the hero telemetry is decorative (`aria-hidden`) because the same metrics
-  appear in accessible cards below.
-- Keyboard: skip link, native controls, ARIA labels on icon buttons, `Esc` closes overlays,
-  `Ctrl/⌘K` and `/` open the command palette.
-- Motion respects `prefers-reduced-motion`; no infinite motion is required to understand state.
-- Zero external assets: system fonts, inline SVG icons/BrandMark/orbits/favicon, local CSS/JS.
-  Theme CSS (including third-party packages) is validated to forbid external URLs, `@import`,
-  remote fonts and script vectors; CSP enforces this at runtime (ADR-16).
+- WCAG 2.1 AA contrast (≥ 4.5:1) verified across FOLIO and FOLIO NIGHT palettes.
+- Colour is never the sole indicator: badges pair dots, icons, and Chinese labels; charts carry
+  titles and accessible captions.
+- Full keyboard navigation: skip link, `⌘K` / `Ctrl K` and `/` command palette, `Esc` overlay
+  dismissal, focus restoration in popovers/dialogs, `2px` vermilion `:focus-visible` outlines.
+- `prefers-reduced-motion: reduce` disables all entrance staggers, hover lifts, and SVG draws.
+- Zero remote assets: bundled OFL-1.1 WOFF2 fonts served from `'self'`, inline SVG icons and
+  editorial illustrations, validated CSS-only third-party themes, enforced by CSP (`font-src 'self'`).
 
 ## 9. Accepted Debt
 
 | Item | Why accepted | Exit |
-|---|---|---|
-| No webfonts — editorial serif and display faces rely on system fonts | Offline/no external connections (ADR-16) | Revisit only with self-hosted local fonts and CSP review |
+| --- | --- | --- |
+| Legacy `/research` Jinja pages and standalone HTML reports use system serif/sans stacks | Standalone reports must remain self-contained single-file HTML without embedded binary font payloads; Jinja write pages are legacy | Keep single-file reports system-font; retire Jinja shell when research write flows move into SPA |
 | Third-party themes are validated CSS, not executable plugins | Keeps zero-network CSP and report sandbox intact | Separate plugin sandbox + security review |
-| No Lighthouse/bundle automation gate | Local intranet console; real-browser + test contracts cover QA | Add if the app grows beyond workstation scope |
-| Advanced research Jinja pages keep their legacy shell at `/research` | Research write flows own that page | Migrate into SPA once those flows are fully typed |
-| One-off inline layout styles remain in some views | CSP only relaxes `style-src 'unsafe-inline'`; scripts stay `'self'` | Unify utility classes in a later pass |
+| CJK glyphs rely on local OS fonts rather than bundled CJK WOFF2 subsets | Bundling CJK font subsets would add several MB to the repository | Revisit only if deployment targets lack CJK system fonts |
+| Some secondary views retain small scoped layout helpers | CSP allows `style-src 'unsafe-inline'`; scripts remain `'self'` | Continue consolidating recurring patterns into `app.css` |

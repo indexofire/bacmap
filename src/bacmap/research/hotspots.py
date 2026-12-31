@@ -717,6 +717,34 @@ def _is_missing_table_error(exc: sqlite3.Error) -> bool:
     return "no such table" in str(exc).lower()
 
 
+def _build_index_clauses(
+    *,
+    dsl: QueryDSL | None,
+    strain_ids: list[str] | None,
+    after_strain_id: str | None,
+    limit: int | None,
+) -> tuple[list[str], list[Any], str]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if dsl is not None:
+        where, where_params = _prefilter(dsl)
+        if where:
+            clauses.append(where)
+            params.extend(where_params)
+    if strain_ids is not None:
+        placeholders = ",".join("?" for _ in strain_ids)
+        clauses.append(f"g.strain_id IN ({placeholders})")
+        params.extend(strain_ids)
+    if after_strain_id is not None:
+        clauses.append("g.strain_id > ?")
+        params.append(after_strain_id)
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ?"
+        params.append(max(1, int(limit)))
+    return clauses, params, limit_sql
+
+
 def _read_index_rows(
     home: Path,
     *,
@@ -726,55 +754,53 @@ def _read_index_rows(
     limit: int | None = None,
     order_by_strain_id: bool = False,
 ) -> list[sqlite3.Row]:
-    if strain_ids is not None and len(strain_ids) > 800:
-        merged: list[sqlite3.Row] = []
-        for chunk in _chunks(strain_ids):
-            merged.extend(_read_index_rows(home, dsl=dsl, strain_ids=chunk))
-        merged.sort(key=lambda row: str(row["analysis_date"] or ""), reverse=True)
-        return merged
+    if strain_ids is not None:
+        strain_ids = list(dict.fromkeys(strain_ids))
+        if not strain_ids:
+            return []
+        if len(strain_ids) > 800:
+            merged: list[sqlite3.Row] = []
+            for chunk in _chunks(strain_ids):
+                merged.extend(_read_index_rows(home, dsl=dsl, strain_ids=chunk))
+            merged.sort(key=lambda row: str(row["analysis_date"] or ""), reverse=True)
+            return merged
     db = home / "gom.sqlite"
     if not db.is_file():
         return []
-    clauses: list[str] = []
-    params: list[Any] = []
-    if dsl is not None:
-        where, where_params = _prefilter(dsl)
-        if where:
-            clauses.append(where)
-            params.extend(where_params)
-    if strain_ids is not None:
-        if not strain_ids:
-            return []
-        placeholders = ",".join("?" for _ in strain_ids)
-        clauses.append(f"g.strain_id IN ({placeholders})")
-        params.extend(strain_ids)
-    if after_strain_id is not None:
-        clauses.append("g.strain_id > ?")
-        params.append(after_strain_id)
-    where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
+    clauses, params, limit_sql = _build_index_clauses(
+        dsl=dsl,
+        strain_ids=strain_ids,
+        after_strain_id=after_strain_id,
+        limit=limit,
+    )
     if order_by_strain_id or after_strain_id is not None:
         order_sql = " ORDER BY g.strain_id ASC"
     else:
         order_sql = " ORDER BY g.analysis_date DESC"
-    limit_sql = ""
-    if limit is not None:
-        limit_sql = " LIMIT ?"
-        params.append(max(1, int(limit)))
-    sql = (
-        "SELECT g.*,"  # noqa: S608 — where 片段只含常量与 ? 占位符
-        " (SELECT group_concat(ag.gene_name, '|') FROM strain_amr_genes ag"
-        "  WHERE ag.strain_id = g.strain_id) AS amr_gene_list"
-        " FROM strain_genotype_index g"
-        + where_sql
-        + order_sql
-        + limit_sql
-    )
     try:
         conn = sqlite3.connect(
             f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=10
         )
         conn.row_factory = sqlite3.Row
         try:
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(strain_genotype_index)").fetchall()
+            }
+            eff_clauses = list(clauses)
+            if "qc_status" in cols:
+                # 红色未通过 CheckM2 质控的基因组禁止纳入热点匹配与挖掘
+                eff_clauses.append("LOWER(TRIM(COALESCE(g.qc_status, ''))) != 'red'")
+            eff_where = " WHERE " + " AND ".join(eff_clauses) if eff_clauses else ""
+            sql = (
+                "SELECT g.*,"  # noqa: S608 — where 片段只含常量与 ? 占位符
+                " (SELECT group_concat(ag.gene_name, '|') FROM strain_amr_genes ag"
+                "  WHERE ag.strain_id = g.strain_id) AS amr_gene_list"
+                " FROM strain_genotype_index g"
+                + eff_where
+                + order_sql
+                + limit_sql
+            )
             return conn.execute(sql, params).fetchall()
         finally:
             conn.close()
@@ -826,6 +852,7 @@ def _load_strain_metadata_chunk(
             if not _is_missing_table_error(exc):
                 raise
             rows_s = []
+        chunk_set = set(chunk)
         for row_s in rows_s:
             try:
                 data = json.loads(str(row_s["data_json"] or "{}"))
@@ -835,6 +862,8 @@ def _load_strain_metadata_chunk(
                 continue
             specimen_id = str(row_s["specimen_id"])
             for strain_id in strains_by_specimen.get(specimen_id, []):
+                if strain_id not in chunk_set:
+                    continue
                 target = metadata.setdefault(strain_id, {})
                 target.update(
                     {k: v for k, v in data.items() if v not in (None, "")}
@@ -851,9 +880,17 @@ def _lab_target_strains(
     subject_id = str(row["subject_id"] or "")
     targets: set[str] = set()
     if subject_type == "specimen":
-        targets.update(strains_by_specimen.get(subject_id, []))
+        targets.update(
+            sid
+            for sid in strains_by_specimen.get(subject_id, [])
+            if sid in strain_set
+        )
     elif subject_type == "isolate":
-        targets.update(strains_by_isolate.get(subject_id, []))
+        targets.update(
+            sid
+            for sid in strains_by_isolate.get(subject_id, [])
+            if sid in strain_set
+        )
         if subject_id in strain_set:
             targets.add(subject_id)
     row_strain = str(row["strain_id"] or "")
@@ -951,7 +988,9 @@ def _read_metadata(
         )
         conn.row_factory = sqlite3.Row
         try:
-            for chunk in _chunks(strain_ids):
+            # 300 strains => at most 900 bind variables across strain/specimen/isolate
+            # clauses in _load_lab_chunk (< SQLITE_MAX_VARIABLE_NUMBER=999).
+            for chunk in _chunks(list(dict.fromkeys(strain_ids)), 300):
                 _load_strain_metadata_chunk(
                     conn, chunk, specimen_ids, strains_by_specimen, metadata
                 )
@@ -1009,13 +1048,25 @@ def _identity_ids(
 
 
 def _subjects_from_rows(
-    home: Path, rows: list[sqlite3.Row]
+    home: Path, rows: list[sqlite3.Row], *, include_metadata: bool = True
 ) -> list[QuerySubject]:
     if not rows:
         return []
     ids = [str(row["strain_id"]) for row in rows]
-    specimen_ids, isolate_ids = _identity_ids(home, ids)
-    metadata, labs = _read_metadata(home, ids, specimen_ids, isolate_ids)
+    sample_keys = set(rows[0].keys())
+    if "specimen_id" in sample_keys and "isolate_id" in sample_keys:
+        specimen_ids = {
+            str(row["strain_id"]): str(row["specimen_id"] or "") for row in rows
+        }
+        isolate_ids = {
+            str(row["strain_id"]): str(row["isolate_id"] or "") for row in rows
+        }
+    else:
+        specimen_ids, isolate_ids = _identity_ids(home, ids)
+    if include_metadata:
+        metadata, labs = _read_metadata(home, ids, specimen_ids, isolate_ids)
+    else:
+        metadata, labs = {}, {}
     subjects: list[QuerySubject] = []
     for row in rows:
         strain_id = str(row["strain_id"])
@@ -1074,12 +1125,13 @@ def load_subjects(
     dsl: QueryDSL | None = None,
     strain_ids: list[str] | None = None,
     limit: int | None = None,
+    include_metadata: bool = True,
 ) -> list[QuerySubject]:
     home = Path(home)
     rows = _read_index_rows(home, dsl=dsl, strain_ids=strain_ids)
     if limit is not None:
         rows = rows[: max(0, limit)]
-    return _subjects_from_rows(home, rows)
+    return _subjects_from_rows(home, rows, include_metadata=include_metadata)
 
 
 def _load_subject_page(
@@ -1343,23 +1395,24 @@ class HotspotStore:
     ) -> Hotspot:
         hotspot_id = f"hotspot-{uuid.uuid4().hex[:12]}"
         now = _now()
-        self._conn.execute(
-            "INSERT INTO research_hotspots (hotspot_id, title, question,"
-            " owner_user_id, status, tags_json, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (
-                hotspot_id,
-                title.strip(),
-                question.strip(),
-                owner,
-                HotspotStatus.ACTIVE.value,
-                json.dumps(tags, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
-        self.append_event(hotspot_id, "hotspot.created", owner, {"title": title})
-        return self.get_hotspot(hotspot_id)
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO research_hotspots (hotspot_id, title, question,"
+                " owner_user_id, status, tags_json, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    hotspot_id,
+                    title.strip(),
+                    question.strip(),
+                    owner,
+                    HotspotStatus.ACTIVE.value,
+                    json.dumps(tags, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self.append_event(hotspot_id, "hotspot.created", owner, {"title": title})
+            return self.get_hotspot(hotspot_id)
 
     def list_hotspots(
         self,
@@ -1420,51 +1473,53 @@ class HotspotStore:
         status: HotspotStatus | None = None,
         actor: str = "cli",
     ) -> Hotspot:
-        current = self.get_hotspot(hotspot_id)
         if title is not None and not title.strip():
             raise QueryValidationError("hotspot title must not be empty")
-        self._conn.execute(
-            "UPDATE research_hotspots SET title = ?, question = ?, tags_json = ?,"
-            " status = ?, updated_at = ? WHERE hotspot_id = ?",
-            (
-                title.strip() if title is not None else current.title,
-                question.strip() if question is not None else current.question,
-                json.dumps(
-                    tags if tags is not None else current.tags, ensure_ascii=False
+        with self._transaction():
+            current = self.get_hotspot(hotspot_id)
+            self._conn.execute(
+                "UPDATE research_hotspots SET title = ?, question = ?, tags_json = ?,"
+                " status = ?, updated_at = ? WHERE hotspot_id = ?",
+                (
+                    title.strip() if title is not None else current.title,
+                    question.strip() if question is not None else current.question,
+                    json.dumps(
+                        tags if tags is not None else current.tags, ensure_ascii=False
+                    ),
+                    (status or current.status).value,
+                    _now(),
+                    hotspot_id,
                 ),
-                (status or current.status).value,
-                _now(),
-                hotspot_id,
-            ),
-        )
-        self.append_event(hotspot_id, "hotspot.updated", actor, {})
-        return self.get_hotspot(hotspot_id)
+            )
+            self.append_event(hotspot_id, "hotspot.updated", actor, {})
+            return self.get_hotspot(hotspot_id)
 
     # ---- queryers ---------------------------------------------------------
     def create_queryer(
         self, hotspot_id: str, name: str, dsl: dict[str, Any], actor: str
     ) -> Queryer:
-        self.get_hotspot(hotspot_id)
         queryer_id = f"queryer-{uuid.uuid4().hex[:12]}"
         now = _now()
-        self._conn.execute(
-            "INSERT INTO research_queryers (queryer_id, hotspot_id, name,"
-            " dsl_json, dsl_version, active, created_by, created_at, updated_at)"
-            " VALUES (?,?,?,?,1,1,?,?,?)",
-            (
-                queryer_id,
-                hotspot_id,
-                name.strip(),
-                json.dumps(dsl, ensure_ascii=False),
-                actor,
-                now,
-                now,
-            ),
-        )
-        self.append_event(
-            hotspot_id, "queryer.created", actor, {"queryer_id": queryer_id}
-        )
-        return self.get_queryer(queryer_id)
+        with self._transaction():
+            self.get_hotspot(hotspot_id)
+            self._conn.execute(
+                "INSERT INTO research_queryers (queryer_id, hotspot_id, name,"
+                " dsl_json, dsl_version, active, created_by, created_at, updated_at)"
+                " VALUES (?,?,?,?,1,1,?,?,?)",
+                (
+                    queryer_id,
+                    hotspot_id,
+                    name.strip(),
+                    json.dumps(dsl, ensure_ascii=False),
+                    actor,
+                    now,
+                    now,
+                ),
+            )
+            self.append_event(
+                hotspot_id, "queryer.created", actor, {"queryer_id": queryer_id}
+            )
+            return self.get_queryer(queryer_id)
 
     def list_queryers(self, hotspot_id: str) -> list[Queryer]:
         rows = self._conn.execute(
@@ -1501,28 +1556,29 @@ class HotspotStore:
         bump_version: bool = False,
         actor: str = "cli",
     ) -> Queryer:
-        current = self.get_queryer(queryer_id)
-        version = current.dsl_version + (1 if bump_version else 0)
-        self._conn.execute(
-            "UPDATE research_queryers SET name = ?, dsl_json = ?, dsl_version = ?,"
-            " active = ?, updated_at = ? WHERE queryer_id = ?",
-            (
-                name.strip() if name is not None else current.name,
-                json.dumps(dsl if dsl is not None else current.dsl, ensure_ascii=False),
-                version,
-                1 if (active if active is not None else current.active) else 0,
-                _now(),
-                queryer_id,
-            ),
-        )
-        self.append_event(
-            current.hotspot_id, "queryer.updated", actor, {"queryer_id": queryer_id}
-        )
-        return self.get_queryer(queryer_id)
+        with self._transaction():
+            current = self.get_queryer(queryer_id)
+            version = current.dsl_version + (1 if bump_version else 0)
+            self._conn.execute(
+                "UPDATE research_queryers SET name = ?, dsl_json = ?, dsl_version = ?,"
+                " active = ?, updated_at = ? WHERE queryer_id = ?",
+                (
+                    name.strip() if name is not None else current.name,
+                    json.dumps(dsl if dsl is not None else current.dsl, ensure_ascii=False),
+                    version,
+                    1 if (active if active is not None else current.active) else 0,
+                    _now(),
+                    queryer_id,
+                ),
+            )
+            self.append_event(
+                current.hotspot_id, "queryer.updated", actor, {"queryer_id": queryer_id}
+            )
+            return self.get_queryer(queryer_id)
 
     def delete_queryer(self, queryer_id: str, actor: str = "cli") -> None:
-        queryer = self.get_queryer(queryer_id)
         with self._transaction():
+            queryer = self.get_queryer(queryer_id)
             match_ids = [
                 str(row["match_id"])
                 for row in self._conn.execute(
@@ -1543,12 +1599,12 @@ class HotspotStore:
             self._conn.execute(
                 "DELETE FROM research_queryers WHERE queryer_id = ?", (queryer_id,)
             )
-        self.append_event(
-            queryer.hotspot_id,
-            "queryer.deleted",
-            actor,
-            {"queryer_id": queryer_id},
-        )
+            self.append_event(
+                queryer.hotspot_id,
+                "queryer.deleted",
+                actor,
+                {"queryer_id": queryer_id},
+            )
 
     def active_queryers(self) -> list[Queryer]:
         rows = self._conn.execute(
@@ -1565,7 +1621,28 @@ class HotspotStore:
             return 0
         inserted = 0
         with self._transaction():
+            queryer_ids = list(dict.fromkeys(str(row["queryer_id"]) for row in rows))
+            live_queryers: dict[str, tuple[str, int]] = {}
+            for chunk in _chunks(queryer_ids, 500):
+                placeholders = ",".join("?" for _ in chunk)
+                for qrow in self._conn.execute(
+                    "SELECT queryer_id, hotspot_id, dsl_version"  # noqa: S608
+                    f" FROM research_queryers WHERE queryer_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    live_queryers[str(qrow["queryer_id"])] = (
+                        str(qrow["hotspot_id"]),
+                        int(qrow["dsl_version"]),
+                    )
             for row in rows:
+                qid = str(row["queryer_id"])
+                hid = str(row["hotspot_id"])
+                qver = int(row["queryer_version"])
+                # Ignore rows from a stale scan whose queryer was deleted, moved,
+                # or bumped to a newer DSL version before this transaction acquired
+                # the write lock.
+                if live_queryers.get(qid) != (hid, qver):
+                    continue
                 subject_type = str(row.get("subject_type", "strain"))
                 subject_id = str(row["subject_id"])
                 existing = self._conn.execute(
@@ -1574,8 +1651,8 @@ class HotspotStore:
                     " AND subject_type = ? AND subject_id = ?"
                     " ORDER BY matched_at DESC, match_id DESC LIMIT 1",
                     (
-                        row["queryer_id"],
-                        row["queryer_version"],
+                        qid,
+                        qver,
                         subject_type,
                         subject_id,
                     ),
@@ -1610,9 +1687,9 @@ class HotspotStore:
                     " VALUES (?,?,?,?,?,?,?,?,?,?,?,'','')",
                     (
                         row["match_id"],
-                        row["hotspot_id"],
-                        row["queryer_id"],
-                        row["queryer_version"],
+                        hid,
+                        qid,
+                        qver,
                         subject_type,
                         subject_id,
                         new_run_id,
@@ -1637,14 +1714,23 @@ class HotspotStore:
 
         ``evaluated_subject_ids`` limits reconciliation to the incrementally
         evaluated subjects; ``None`` means full reconciliation across all
-        existing matches of this queryer version. Returns removed
+        existing matches of this queryer version. Also purges any lingering
+        rows belonging to obsolete ``queryer_version`` values once the live
+        version is verified inside the transaction. Returns removed
         ``(match_id, subject_id)`` pairs and deletes their per-user read rows.
         """
         with self._transaction():
+            live_q = self._conn.execute(
+                "SELECT dsl_version FROM research_queryers WHERE queryer_id = ?",
+                (queryer_id,),
+            ).fetchone()
+            if live_q is None or int(live_q["dsl_version"]) != int(queryer_version):
+                return []
             if evaluated_subject_ids is not None:
                 if not evaluated_subject_ids:
                     return []
                 candidates: list[tuple[str, str]] = []
+                stale_removed: list[tuple[str, str]] = []
                 ids_list = sorted(evaluated_subject_ids)
                 for chunk in _chunks(ids_list, 500):
                     placeholders = ",".join("?" for _ in chunk)
@@ -1659,6 +1745,17 @@ class HotspotStore:
                         (str(row["match_id"]), str(row["subject_id"]))
                         for row in rows
                     )
+                    stale_rows = self._conn.execute(
+                        "SELECT match_id, subject_id FROM research_query_matches"  # noqa: S608
+                        " WHERE queryer_id = ? AND queryer_version != ?"
+                        " AND subject_type = 'strain'"
+                        f" AND subject_id IN ({placeholders})",
+                        [queryer_id, queryer_version, *chunk],
+                    ).fetchall()
+                    stale_removed.extend(
+                        (str(row["match_id"]), str(row["subject_id"]))
+                        for row in stale_rows
+                    )
             else:
                 rows = self._conn.execute(
                     "SELECT match_id, subject_id FROM research_query_matches"
@@ -1669,11 +1766,21 @@ class HotspotStore:
                 candidates = [
                     (str(row["match_id"]), str(row["subject_id"])) for row in rows
                 ]
+                stale_rows = self._conn.execute(
+                    "SELECT match_id, subject_id FROM research_query_matches"
+                    " WHERE queryer_id = ? AND queryer_version != ?",
+                    (queryer_id, queryer_version),
+                ).fetchall()
+                stale_removed = [
+                    (str(row["match_id"]), str(row["subject_id"]))
+                    for row in stale_rows
+                ]
             removed = [
                 (match_id, subject_id)
                 for match_id, subject_id in candidates
                 if subject_id not in keep_subject_ids
             ]
+            removed.extend(stale_removed)
             if not removed:
                 return []
             match_ids = [match_id for match_id, _ in removed]
@@ -1724,22 +1831,23 @@ class HotspotStore:
 
     def touch_queryer_run(self, queryer_id: str, *, matched: bool) -> None:
         now = _now()
-        if matched:
+        with self._transaction():
+            if matched:
+                self._conn.execute(
+                    "UPDATE research_queryers SET last_run_at = ?, last_match_at = ?"
+                    " WHERE queryer_id = ?",
+                    (now, now, queryer_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE research_queryers SET last_run_at = ? WHERE queryer_id = ?",
+                    (now, queryer_id),
+                )
             self._conn.execute(
-                "UPDATE research_queryers SET last_run_at = ?, last_match_at = ?"
-                " WHERE queryer_id = ?",
-                (now, now, queryer_id),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE research_queryers SET last_run_at = ? WHERE queryer_id = ?",
+                "UPDATE research_hotspots SET updated_at = ? WHERE hotspot_id ="
+                " (SELECT hotspot_id FROM research_queryers WHERE queryer_id = ?)",
                 (now, queryer_id),
             )
-        self._conn.execute(
-            "UPDATE research_hotspots SET updated_at = ? WHERE hotspot_id ="
-            " (SELECT hotspot_id FROM research_queryers WHERE queryer_id = ?)",
-            (now, queryer_id),
-        )
 
     def _match_where(
         self,
@@ -1868,50 +1976,52 @@ class HotspotStore:
             "NOT EXISTS (SELECT 1 FROM research_match_reads r"
             " WHERE r.match_id = m.match_id AND r.user_id = ?)",
         ]
-        found_ids: list[str] = []
-        if match_ids is None:
-            rows = self._conn.execute(
-                "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
-                + " AND ".join(base_clauses),
-                [hotspot_id, user_id],
-            ).fetchall()
-            found_ids = [str(row["match_id"]) for row in rows]
-        else:
-            unique_ids = list(dict.fromkeys(str(mid) for mid in match_ids))
-            for start in range(0, len(unique_ids), 500):
-                chunk = unique_ids[start : start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                clauses = [*base_clauses, f"m.match_id IN ({placeholders})"]
+        with self._transaction():
+            found_ids: list[str] = []
+            if match_ids is None:
                 rows = self._conn.execute(
                     "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
-                    + " AND ".join(clauses),
-                    [hotspot_id, user_id, *chunk],
+                    + " AND ".join(base_clauses),
+                    [hotspot_id, user_id],
                 ).fetchall()
-                found_ids.extend(str(row["match_id"]) for row in rows)
-        if not found_ids:
-            return 0
-        now = _now()
-        before = self._conn.total_changes
-        self._conn.executemany(
-            "INSERT OR IGNORE INTO research_match_reads (match_id, user_id, seen_at)"
-            " VALUES (?,?,?)",
-            [(mid, user_id, now) for mid in found_ids],
-        )
-        return self._conn.total_changes - before
+                found_ids = [str(row["match_id"]) for row in rows]
+            else:
+                unique_ids = list(dict.fromkeys(str(mid) for mid in match_ids))
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    clauses = [*base_clauses, f"m.match_id IN ({placeholders})"]
+                    rows = self._conn.execute(
+                        "SELECT m.match_id FROM research_query_matches m WHERE "  # noqa: S608
+                        + " AND ".join(clauses),
+                        [hotspot_id, user_id, *chunk],
+                    ).fetchall()
+                    found_ids.extend(str(row["match_id"]) for row in rows)
+            if not found_ids:
+                return 0
+            now = _now()
+            before = self._conn.total_changes
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO research_match_reads (match_id, user_id, seen_at)"
+                " VALUES (?,?,?)",
+                [(mid, user_id, now) for mid in found_ids],
+            )
+            return self._conn.total_changes - before
 
     def dismiss_match(self, match_id: str, *, user_id: str = "cli") -> bool:
         now = _now()
-        cur = self._conn.execute(
-            "UPDATE research_query_matches SET dismissed_at = ? WHERE match_id = ?",
-            (now, match_id),
-        )
-        if cur.rowcount:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO research_match_reads (match_id, user_id, seen_at)"
-                " VALUES (?,?,?)",
-                (match_id, user_id, now),
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE research_query_matches SET dismissed_at = ? WHERE match_id = ?",
+                (now, match_id),
             )
-        return bool(cur.rowcount)
+            if cur.rowcount:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO research_match_reads (match_id, user_id, seen_at)"
+                    " VALUES (?,?,?)",
+                    (match_id, user_id, now),
+                )
+            return bool(cur.rowcount)
 
     def get_match(self, match_id: str) -> HotspotMatch | None:
         row = self._conn.execute(
@@ -2218,21 +2328,22 @@ class HotspotService:
     ) -> Queryer:
         parsed = validate_dsl(dsl) if dsl is not None else None
         with self._store() as store:
-            current = store.get_queryer(queryer_id)
-            changed_dsl = parsed is not None and parsed.model_dump(
-                mode="json"
-            ) != current.dsl
-            queryer = store.update_queryer(
-                queryer_id,
-                name=name,
-                dsl=parsed.model_dump(mode="json") if parsed is not None else None,
-                active=active,
-                bump_version=changed_dsl,
-                actor=actor,
-            )
-            if changed_dsl:
-                # 条件变更后旧命中不再代表当前查询器；保留事件审计，清空命中后重扫。
-                store.delete_matches_for_queryer(queryer_id)
+            with store._transaction():
+                current = store.get_queryer(queryer_id)
+                changed_dsl = parsed is not None and parsed.model_dump(
+                    mode="json"
+                ) != current.dsl
+                queryer = store.update_queryer(
+                    queryer_id,
+                    name=name,
+                    dsl=parsed.model_dump(mode="json") if parsed is not None else None,
+                    active=active,
+                    bump_version=changed_dsl,
+                    actor=actor,
+                )
+                if changed_dsl:
+                    # 条件变更后旧命中不再代表当前查询器；保留事件审计，清空命中后重扫。
+                    store.delete_matches_for_queryer(queryer_id)
             if changed_dsl and queryer.active:
                 self._scan_queryer(
                     store, queryer, parsed or validate_dsl(queryer.dsl), actor=actor

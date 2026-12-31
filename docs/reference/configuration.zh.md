@@ -260,6 +260,11 @@ ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha2
 
 列语义、命名、冲突与注册见[数据与身份](../guide/data.zh.md)。
 `longread` 存放 ONT/PacBio FASTQ：单独存在走 flye，与 `R1`/`R2` 同时存在走 unicycler 混合组装。
+在 `--fastq-dir` 目录登记时，与短读同前缀的长读文件（如 `S1.fastq.gz`、`S1_ont.fastq.gz`、
+`S1_nanopore.fastq.gz`、`S1_lr.fastq.gz`）会自动合并到同一混合样本行；ONT 探测优先识别
+FASTQ 头特征（UUID / `runid=` / `ch=`），避免已过滤 `<1kb` 的 Nanopore 读长被误判为 PacBio HiFi。
+Flye 默认不传 `--min-overlap`（交由 Flye 自动选择 `[auto]`），可在 `config.local.yaml`
+的 `tools.flye.min_overlap` 或单任务 `tool_params.flye` 中覆盖。
 
 ## 7. 目录与数据库布局
 
@@ -295,14 +300,26 @@ $BACMAP_HOME/
 文件缺失或格式错误时得到空列表；bacmap 不会猜测版本。
 
 工作流级默认值在部署目录的 `workflows/bacmap/config/config.yaml`（可由
-`config.local.yaml` 覆盖）：`species_mode`、`species_escalation`、`species_mode_max`、
-`species_db`、`species_ncbi_metadata`、`species_threads`、`taxonomy_validation`、
+`config.local.yaml` 覆盖）：`species_mode`（单档或 `+` 多档组合，如 `marker+ani`）、`species_escalation`、`species_mode_max`、
+`species_db`（单个/逗号分隔字符串或 YAML 选择器列表，如 `["marker:cpin", "ani:default"]`）、`species_ncbi_metadata`、`species_threads`、`taxonomy_validation`、
 `taxonomy_threads`、`resources.checkm2_mb` 与 `resources.gtdbtk_mb`。逐任务 analyze 选项
-（CLI/API/计划/Web 抽屉）优先于这些默认值；详见
+（CLI/API/计划/Web 抽屉/流程编排 `species` 节点）优先于这些默认值；详见
 [物种鉴定与组装验证](../guide/tasks.zh.md#species-identification-and-assembly-validation)。
 
-同一 `config.yaml` 还包含 `snv` 配置段，用于控制 CheckM2 + gside 双门控的 SKA2 增量 SNV
-溯源预警阶段：
+同一 `config.yaml` 还包含 `genome_qc` 与 `snv` 配置段：
+
+#### `genome_qc`（CheckM2 红/黄/绿三档基因组质控门）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `genome_qc.enabled` | `null` | `null` 时自动跟随 `snv.enabled`（默认开启）；可显式设为 `true`/`false` 独立开关 |
+| `genome_qc.block_red_downstream` | `true` | 红色基因组是否硬阻断进入同次下游规则及 `reanalyze`/`curate`/SNV/trace/Research/热点 |
+| `genome_qc.green_min_completeness` | `95.0` | 绿灯（通过）最低完整度（%） |
+| `genome_qc.green_max_contamination` | `10.0` | 绿灯（通过）最高污染度（%） |
+| `genome_qc.yellow_min_completeness` | `90.0` | 黄灯（风险）下限完整度（%）；低于该值判为红灯（未通过） |
+| `genome_qc.yellow_max_contamination` | `20.0` | 黄灯（风险）上限污染度（%）；高于该值判为红灯（未通过） |
+
+#### `snv`（CheckM2 + gside 双门控 SKA2 增量 SNV 溯源预警）
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|

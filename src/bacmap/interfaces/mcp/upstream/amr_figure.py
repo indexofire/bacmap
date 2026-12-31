@@ -6,15 +6,20 @@ then ask gaxis for a recipe render. No AMR tool is re-run and no analysis is dup
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import socket
 import subprocess
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from gaxis.client import GaxisClient
 from gaxis.models.recipe import RenderFigureRecipeRequest
@@ -24,6 +29,39 @@ from bacmap.config import BACMAP_HOME
 logger = logging.getLogger(__name__)
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _is_local_or_private_url(url: str) -> bool:
+    """ADR-16: D2/D3 AMR figure rendering may only target loopback/private gaxis endpoints."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except OSError:
+        return False
+    addresses = {str(info[4][0]).split("%", 1)[0] for info in infos}
+    if not addresses:
+        return False
+    for raw in addresses:
+        try:
+            ip = ip_address(raw)
+        except ValueError:
+            return False
+        if ip.is_unspecified or not (ip.is_loopback or ip.is_private or ip.is_link_local):
+            return False
+    return True
+
+
+def _confined_in_run(run_dir: Path, path: Path) -> Path | None:
+    """Return resolved regular file iff it stays inside ``run_dir`` (no symlink escapes)."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(run_dir) or not resolved.is_file():
+        return None
+    return resolved
 
 
 def _resolve_run_dir(home: Path, run_id: str) -> Path:
@@ -52,7 +90,13 @@ def _resolve_out_dir(home: Path, raw: Any, *, run_id: str) -> Path:
             )
     resolved = candidate.resolve()
     if not resolved.is_relative_to(figures_root):
-        raise ValueError("out_dir must be inside BACMAP_HOME/results/figures")
+        raise ValueError(
+            "out_dir must be a subdirectory inside BACMAP_HOME/results/figures"
+        )
+    if resolved == figures_root:
+        if not RUN_ID_RE.fullmatch(run_id):
+            raise ValueError(f"invalid run_id: {run_id!r}")
+        resolved = (figures_root / run_id).resolve()
     if resolved.exists() and not resolved.is_dir():
         raise ValueError("out_dir must be a directory")
     return resolved
@@ -104,7 +148,7 @@ class _OutDirTracker:
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
     def cleanup(self) -> None:
-        if not self.existed:
+        if not self.existed and self.out_dir != self.stop_at:
             shutil.rmtree(self.out_dir, ignore_errors=True)
             for parent in self._created_parents:
                 try:
@@ -123,25 +167,37 @@ class _OutDirTracker:
 
 
 def _find_tree(run_dir: Path) -> Path | None:
+    root = run_dir.resolve()
     for pattern in ("cgmlst/*/core.treefile", "cgmlst/*/*.treefile", "**/*.treefile", "**/*.nwk"):
-        matches = sorted(run_dir.glob(pattern))
-        if matches:
-            return matches[0]
+        for match in sorted(root.glob(pattern)):
+            confined = _confined_in_run(root, match)
+            if confined is not None:
+                return confined
     return None
 
 
 def _export_metadata(run_dir: Path, out_dir: Path) -> Path | None:
     import json
 
+    root = run_dir.resolve()
     rows = [["sample", "species", "serotype", "st"]]
-    for summary in sorted(run_dir.glob("*/report/*_summary.json")):
+    for summary in sorted(root.glob("*/report/*_summary.json")):
+        confined = _confined_in_run(root, summary)
+        if confined is None:
+            continue
         try:
-            payload = json.loads(summary.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(confined.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         steps = payload.get("steps", {}) if isinstance(payload, dict) else {}
         species = steps.get("species", {})
-        species_name = species.get("species", "") if isinstance(species, dict) else str(species)
+        if isinstance(species, dict):
+            raw_verdict = species.get("verdict")
+            if isinstance(raw_verdict, dict):
+                raw_verdict = raw_verdict.get("species")
+            species_name = raw_verdict or species.get("species", "")
+        else:
+            species_name = str(species)
         serotype = steps.get("serotype", {})
         sero = serotype.get("value", "") if isinstance(serotype, dict) else ""
         mlst = steps.get("mlst", {})
@@ -244,8 +300,14 @@ def _export_run(run_id: str, out_dir: Path, *, home: Path | None = None) -> Path
     out_dir.mkdir(parents=True, exist_ok=True)
     rows: list[tuple[str, str, str]] = []
     for sample_dir in sorted(run_dir.iterdir()):
-        amr = sample_dir / "amr" / "amrfinderplus.tsv"
-        if not amr.is_file():
+        try:
+            resolved_sample = sample_dir.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved_sample.is_relative_to(run_dir) or not resolved_sample.is_dir():
+            continue
+        amr = _confined_in_run(run_dir, sample_dir / "amr" / "amrfinderplus.tsv")
+        if amr is None:
             continue
         seen: set[str] = set()
         with amr.open(newline="", encoding="utf-8", errors="replace") as handle:
@@ -266,55 +328,108 @@ def _export_run(run_id: str, out_dir: Path, *, home: Path | None = None) -> Path
     return path
 
 
+def _parse_render_params(args: dict[str, Any]) -> tuple[float, int]:
+    raw_prev = args.get("min_prevalence", 0.3)
+    raw_supp = args.get("min_support", 2)
+    if isinstance(raw_prev, bool):
+        raise ValueError("min_prevalence must be a finite number in [0, 1]")
+    try:
+        min_prevalence = float(raw_prev)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_prevalence must be a finite number in [0, 1]") from exc
+    if not math.isfinite(min_prevalence) or not (0.0 <= min_prevalence <= 1.0):
+        raise ValueError("min_prevalence must be a finite number in [0, 1]")
+    if isinstance(raw_supp, bool):
+        raise ValueError("min_support must be an integer >= 1")
+    if isinstance(raw_supp, float) and (not math.isfinite(raw_supp) or not raw_supp.is_integer()):
+        raise ValueError("min_support must be an integer >= 1")
+    try:
+        min_support = int(raw_supp)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("min_support must be an integer >= 1") from exc
+    if min_support < 1:
+        raise ValueError("min_support must be an integer >= 1")
+    return min_prevalence, min_support
+
+
 async def _render(args: dict[str, Any], home: Path | None = None) -> str:  # noqa: C901
     token = os.environ.get("BACMAP_GAXIS_TOKEN", "") or os.environ.get("GAXIS_MCP_TOKEN", "")
-    url = os.environ.get("BACMAP_GAXIS_URL", "")
+    url = (os.environ.get("BACMAP_GAXIS_URL") or "").strip()
     if not token or not url:
         return json.dumps({"error": "BACMAP_GAXIS_URL/TOKEN not configured"})
+    if not await asyncio.to_thread(_is_local_or_private_url, url):
+        return json.dumps(
+            {
+                "error": (
+                    "ADR-16: BACMAP_GAXIS_URL must be a loopback or private endpoint "
+                    "for AMR figure rendering"
+                )
+            }
+        )
     run_id = str(args.get("run_id") or "")
     root = Path(home).resolve() if home is not None else Path(BACMAP_HOME).resolve()
     tracker: _OutDirTracker | None = None
     completed = False
-    try:
-        run_dir = _resolve_run_dir(root, run_id)
-        out_dir = _resolve_out_dir(root, args.get("out_dir"), run_id=run_id)
+
+    def _prepare() -> tuple[Path, Path, str | None, _OutDirTracker, Path, float, int]:
+        min_prev, min_supp = _parse_render_params(args)
+        r_dir = _resolve_run_dir(root, run_id)
+        o_dir = _resolve_out_dir(root, args.get("out_dir"), run_id=run_id)
         raw_tree = args.get("tree_edges_path")
-        tree_edges: str | None = None
+        t_edges: str | None = None
         if raw_tree is not None:
-            tree_edges = str(
-                _resolve_input_file(root, str(raw_tree), label="tree_edges_path")
-            )
-        tracker = _OutDirTracker(out_dir, stop_at=root)
-        tracker.prepare()
-        data_path = _export_run(run_id, out_dir / "export", home=root)
+            t_edges = str(_resolve_input_file(root, str(raw_tree), label="tree_edges_path"))
+        out_tracker = _OutDirTracker(o_dir, stop_at=root)
+        out_tracker.prepare()
+        try:
+            exported = _export_run(run_id, o_dir / "export", home=root)
+        except Exception:
+            out_tracker.cleanup()
+            raise
+        return r_dir, o_dir, t_edges, out_tracker, exported, min_prev, min_supp
+
+    try:
+        (
+            run_dir,
+            out_dir,
+            tree_edges,
+            tracker,
+            data_path,
+            min_prevalence,
+            min_support,
+        ) = await asyncio.to_thread(_prepare)
     except (OSError, ValueError) as exc:
         if tracker is not None:
-            tracker.cleanup()
+            await asyncio.to_thread(tracker.cleanup)
         return json.dumps({"error": str(exc)})
     except subprocess.TimeoutExpired as exc:
         if tracker is not None:
-            tracker.cleanup()
+            await asyncio.to_thread(tracker.cleanup)
         return json.dumps({"error": f"AMR figure timed out after {exc.timeout}s"})
     except Exception as exc:
         if tracker is not None:
-            tracker.cleanup()
+            await asyncio.to_thread(tracker.cleanup)
         logger.exception("AMR figure preparation failed")
         return json.dumps({"error": f"AMR figure render failed: {exc}"})
     try:
         recipe_id = "amr-tree-summary" if tree_edges else "amr-summary"
         inputs = {"tree_edges": str(tree_edges)} if tree_edges else {}
         if tree_edges is None:
-            tree = _find_tree(run_dir)
+            tree = await asyncio.to_thread(_find_tree, run_dir)
             if tree is not None:
-                metadata = _export_metadata(run_dir, out_dir / "tree")
+                metadata = await asyncio.to_thread(_export_metadata, run_dir, out_dir / "tree")
                 try:
-                    converted = _convert_tree(tree, out_dir / "tree", metadata)
+                    converted = await asyncio.to_thread(
+                        _convert_tree, tree, out_dir / "tree", metadata
+                    )
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     return json.dumps({"error": f"tree conversion failed: {exc}"})
                 inputs["tree_edges"] = str(converted)
                 annotation = str(args.get("tree_annotation") or "auto")
                 try:
-                    recipe_id = _select_tree_recipe(metadata, annotation)
+                    recipe_id = await asyncio.to_thread(
+                        _select_tree_recipe, metadata, annotation
+                    )
                 except ValueError as exc:
                     return json.dumps({"error": str(exc)})
         try:
@@ -327,8 +442,8 @@ async def _render(args: dict[str, Any], home: Path | None = None) -> str:  # noq
                         run_analysis=True,
                         inputs=inputs,
                         analysis_params={
-                            "min_prevalence": float(args.get("min_prevalence", 0.3)),
-                            "min_support": int(args.get("min_support", 2)),
+                            "min_prevalence": min_prevalence,
+                            "min_support": min_support,
                         },
                     )
                 )
@@ -353,4 +468,4 @@ async def _render(args: dict[str, Any], home: Path | None = None) -> str:  # noq
         return json.dumps({"error": f"AMR figure render failed: {exc}"})
     finally:
         if not completed and tracker is not None:
-            tracker.cleanup()
+            await asyncio.to_thread(tracker.cleanup)

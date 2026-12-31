@@ -12,8 +12,10 @@ All handlers return JSON strings. Errors are {"error": "..."}.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
@@ -74,12 +76,16 @@ def _latest_analysis_payloads(
     *,
     strain_id: str | None = None,
     strain_like: str | None = None,
+    limit: int | None = None,
 ) -> list[tuple[str, int, dict[str, Any]]]:
     """Latest version per ANALYSIS object (newest first), filtered in SQL.
 
     Avoids loading/paginating every analysis object into Python for targeted
-    tool lookups (SNP cohort / cgMLST profile / run summary).
+    tool lookups (SNP cohort / cgMLST profile / run summary). Malformed JSON
+    rows are skipped with a warning so one corrupt record cannot poison
+    unrelated lookups.
     """
+    from bacmap.store._sqlite import connect_sqlite
     from bacmap.store.genome_object_service import ensure_gom_schema
 
     ensure_gom_schema(db_path)
@@ -98,17 +104,34 @@ def _latest_analysis_payloads(
         "WHERE g2.object_id = g.object_id) "
         "ORDER BY g.created_at DESC"
     )
-    with closing(sqlite3.connect(str(db_path))) as conn:
-        rows = conn.execute(sql, tuple(params)).fetchall()
     out: list[tuple[str, int, dict[str, Any]]] = []
-    for object_id, version, payload_json in rows:
-        payload = json.loads(payload_json)
-        if not isinstance(payload, dict):
-            continue
-        clean = {
-            str(k): v for k, v in payload.items() if not str(k).startswith("__gom_")
-        }
-        out.append((str(object_id), int(version), clean))
+    with closing(
+        connect_sqlite(
+            db_path,
+            timeout=30.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=False,
+            read_only=True,
+        )
+    ) as conn:
+        for object_id, version, payload_json in conn.execute(sql, tuple(params)):
+            try:
+                payload = json.loads(payload_json)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "skipping malformed analysis payload_json for object_id=%s",
+                    object_id,
+                )
+                continue
+            if not isinstance(payload, dict):
+                continue
+            clean = {
+                str(k): v for k, v in payload.items() if not str(k).startswith("__gom_")
+            }
+            out.append((str(object_id), int(version), clean))
+            if limit is not None and len(out) >= limit:
+                break
     return out
 
 
@@ -260,7 +283,9 @@ def snp_tree(args: dict[str, Any], **kwargs: Any) -> str:
     db_path = _GOM_DB
     if db_path.exists():
         try:
-            cohort_rows = _latest_analysis_payloads(db_path, strain_like="cohort:%-snp")
+            cohort_rows = _latest_analysis_payloads(
+                db_path, strain_like="cohort:%-snp", limit=1
+            )
             if cohort_rows:
                 # 已按 created_at DESC 排序：首个即最新（此前 max(version)
                 # 跨 object_id 比较无意义，只是碰巧与排序结果一致）。
@@ -310,6 +335,100 @@ def snp_tree(args: dict[str, Any], **kwargs: Any) -> str:
         return json.dumps({"error": f"Failed to read SNP summary: {e}"})
 
 
+_SEROTYPE_PLACEHOLDERS = frozenset({"", "n/a", "na", "-", "-:-", "none", "unknown"})
+
+
+def _clean_cgmlst_label(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return "" if text.lower() in _SEROTYPE_PLACEHOLDERS else text
+
+
+def _extract_species_serotype_from_steps(steps: dict[str, Any]) -> tuple[str, str]:
+    species = ""
+    sp = steps.get("species")
+    if isinstance(sp, dict):
+        species = _clean_cgmlst_label(sp.get("species") or sp.get("verdict"))
+    elif isinstance(sp, str):
+        species = _clean_cgmlst_label(sp)
+
+    serotype = ""
+    sero = steps.get("serotype")
+    if isinstance(sero, str):
+        serotype = _clean_cgmlst_label(sero)
+    elif isinstance(sero, dict):
+        for key in (
+            "value",
+            "serotype",
+            "predicted_serotype",
+            "sistr",
+            "antigen_formula",
+            "verdict",
+            "antigen",
+        ):
+            cleaned = _clean_cgmlst_label(sero.get(key))
+            if cleaned:
+                serotype = cleaned
+                break
+    if not serotype:
+        dec = steps.get("dec")
+        if isinstance(dec, dict):
+            for key in ("primary_serotype", "ecoh_serotype"):
+                cleaned = _clean_cgmlst_label(dec.get(key))
+                if cleaned:
+                    serotype = cleaned
+                    break
+    if not serotype:
+        vpa_sero = steps.get("vpa_serotype")
+        if isinstance(vpa_sero, dict):
+            serotype = _clean_cgmlst_label(vpa_sero.get("predicted_serotype"))
+    return species, serotype
+
+
+def _load_sample_species_serotype(sample_id: str) -> tuple[str, str]:
+    """Resolve sample species & serotype from GOM or disk summary for cgMLST projection."""
+    species = ""
+    serotype = ""
+    if _GOM_DB.is_file():
+        try:
+            for _object_id, _version, payload in _latest_analysis_payloads(
+                _GOM_DB, strain_id=sample_id
+            ):
+                if payload.get("analysis_type") == "cgmlst_profile":
+                    continue
+                summary = payload.get("summary")
+                if isinstance(summary, dict) and isinstance(summary.get("steps"), dict):
+                    sp_s, sero_s = _extract_species_serotype_from_steps(summary["steps"])
+                    species = species or sp_s
+                    serotype = serotype or sero_s
+                if not species:
+                    species = _clean_cgmlst_label(payload.get("species_verdict"))
+                if not serotype:
+                    sp_flat, sero_flat = _extract_species_serotype_from_steps(payload)
+                    species = species or sp_flat
+                    serotype = serotype or sero_flat
+                if species and serotype:
+                    return species, serotype
+        except Exception:
+            logger.debug(
+                "GOM species/serotype lookup failed for %s", sample_id, exc_info=True
+            )
+
+    summary_path = _RESULTS_DIR / sample_id / "report" / f"{sample_id}_summary.json"
+    if summary_path.is_file():
+        try:
+            raw_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.debug("disk summary read failed for %s", sample_id, exc_info=True)
+            raw_summary = None
+        if isinstance(raw_summary, dict) and isinstance(raw_summary.get("steps"), dict):
+            sp_d, sero_d = _extract_species_serotype_from_steps(raw_summary["steps"])
+            species = species or sp_d
+            serotype = serotype or sero_d
+    return species, serotype
+
+
 @tool_handler
 def cgmlst_traceback(args: dict[str, Any], **kwargs: Any) -> str:
     """Project a sample's cgMLST profile against the local reference library."""
@@ -338,13 +457,24 @@ def cgmlst_traceback(args: dict[str, Any], **kwargs: Any) -> str:
     if not reference:
         return json.dumps({"error": f"cgmlst reference library is empty for scheme {scheme!r}"})
 
-    thresholds_or_err = _load_species_thresholds(code)
+    sample_species, sample_serotype = _load_sample_species_serotype(str(sample_id))
+    thresholds_or_err: CgmlstThresholds | str | None = (
+        _load_species_thresholds(sample_species) if sample_species else None
+    )
+    if thresholds_or_err is None or isinstance(thresholds_or_err, str):
+        thresholds_or_err = _load_species_thresholds(code)
     if isinstance(thresholds_or_err, str):
         return json.dumps({"error": thresholds_or_err})
     thresholds = thresholds_or_err
 
     try:
-        result = project_sample(query_profile, reference, thresholds, species=code)
+        result = project_sample(
+            query_profile,
+            reference,
+            thresholds,
+            species=sample_species or code,
+            serotype=sample_serotype,
+        )
     except ValueError as e:
         return json.dumps({"error": f"projection failed: {e}"})
 
@@ -403,32 +533,52 @@ def _load_cgmlst_profile_payload(sample_id: str) -> dict[str, Any] | None:
     }
 
 
-def _payload_to_cgmlst_profile(payload: dict[str, Any], fallback_sample_id: str) -> CgmlstProfile:
-    raw_alleles = payload.get("alleles", {})
-    alleles: dict[str, int | None] = {}
-    for locus, allele in raw_alleles.items():
-        if allele is None:
-            alleles[locus] = None
-        elif isinstance(allele, int):
-            alleles[locus] = allele
-        else:
-            try:
-                alleles[locus] = int(allele)
-            except (TypeError, ValueError):
-                alleles[locus] = None
+def _safe_int_count(raw: Any, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
-    n_total = payload.get("n_total", len(alleles))
-    n_called = payload.get("n_called", sum(1 for v in alleles.values() if v is not None))
+
+def _payload_to_cgmlst_profile(payload: dict[str, Any], fallback_sample_id: str) -> CgmlstProfile:
+    raw_alleles = payload.get("alleles")
+    alleles: dict[str, int | None] = {}
+    if isinstance(raw_alleles, dict):
+        for locus, allele in raw_alleles.items():
+            if allele is None or isinstance(allele, bool):
+                alleles[locus] = None
+            elif isinstance(allele, int):
+                alleles[locus] = allele
+            elif isinstance(allele, float):
+                alleles[locus] = (
+                    int(allele) if math.isfinite(allele) and allele.is_integer() else None
+                )
+            else:
+                try:
+                    alleles[locus] = int(allele)
+                except (TypeError, ValueError, OverflowError):
+                    alleles[locus] = None
+
+    default_called = sum(1 for v in alleles.values() if v is not None)
+    n_total = _safe_int_count(payload.get("n_total"), len(alleles))
+    n_called = _safe_int_count(payload.get("n_called"), default_called)
+    raw_missing = payload.get("missing_loci")
+    raw_novel = payload.get("novel_loci")
+    raw_ambiguous = payload.get("ambiguous_loci")
     return CgmlstProfile(
-        sample_id=payload.get("sample_id", fallback_sample_id),
-        scheme=payload.get("scheme", ""),
-        st_raw=payload.get("st_raw", "-"),
+        sample_id=str(payload.get("sample_id") or fallback_sample_id),
+        scheme=str(payload.get("scheme") or ""),
+        st_raw=str(payload.get("st_raw") or "-"),
         alleles=alleles,
-        n_called=int(n_called),
-        n_total=int(n_total),
-        missing_loci=list(payload.get("missing_loci", [])),
-        novel_loci=list(payload.get("novel_loci", [])),
-        ambiguous_loci=list(payload.get("ambiguous_loci", [])),
+        n_called=n_called,
+        n_total=n_total,
+        missing_loci=list(raw_missing) if isinstance(raw_missing, (list, tuple)) else [],
+        novel_loci=list(raw_novel) if isinstance(raw_novel, (list, tuple)) else [],
+        ambiguous_loci=list(raw_ambiguous) if isinstance(raw_ambiguous, (list, tuple)) else [],
     )
 
 
@@ -575,9 +725,14 @@ def _search_fulltext(query: str, limit: int) -> str:
 
 def _parse_limit(args: dict[str, Any], default: int = 50) -> int:
     """``args["limit"]`` → 非负整数；非法值回退默认（两处调用共用口径）。"""
+    raw = args.get("limit", default)
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return default
     try:
-        return max(0, int(args.get("limit", default)))
-    except (TypeError, ValueError):
+        return max(0, int(raw))
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -610,11 +765,11 @@ def search_samples(args: dict[str, Any], **kwargs: Any) -> str:
     编排层：结构化字段走 ``_search_structured``，全文查询走 ``_search_fulltext``；
     未捕获异常由 ``@tool_handler`` 统一转 JSON 错误信封（不在本层重复兜底）。
     """
-    query = args.get("query", "").strip()
-    serotype = args.get("serotype", "").strip()
-    mlst_st = args.get("mlst_st", "").strip()
-    amr_gene = args.get("amr_gene", "").strip()
-    organism = args.get("organism", "").strip()
+    query = str(args.get("query") or "").strip()
+    serotype = str(args.get("serotype") or "").strip()
+    mlst_st = str(args.get("mlst_st") or "").strip()
+    amr_gene = str(args.get("amr_gene") or "").strip()
+    organism = str(args.get("organism") or "").strip()
     limit = _parse_limit(args)
 
     if not _GOM_DB.exists():
@@ -645,10 +800,20 @@ def review_flags(args: dict[str, Any], **kwargs: Any) -> str:
 
     limit = _parse_limit(args)
     try:
+        from bacmap.store._sqlite import connect_sqlite
         from bacmap.store.genome_object_service import ensure_gom_schema
 
         ensure_gom_schema(db_path)
-        with closing(sqlite3.connect(str(db_path))) as conn:
+        with closing(
+            connect_sqlite(
+                db_path,
+                timeout=30.0,
+                wal=False,
+                foreign_keys=False,
+                row_factory=False,
+                read_only=True,
+            )
+        ) as conn:
             rows = conn.execute(
                 "SELECT object_id, event_payload, timestamp FROM events "
                 "WHERE event_type = ? ORDER BY timestamp DESC LIMIT ?",
@@ -785,6 +950,60 @@ def _portable_path(path: Path, *, home: Path | None = None) -> str:
     return path.name
 
 
+def _load_registered_refs(refs_dir: Path) -> dict[str, dict[str, Any]]:
+    registered: dict[str, dict[str, Any]] = {}
+    refs_manifest = refs_dir / "manifest.json"
+    if refs_manifest.is_file():
+        try:
+            payload = json.loads(refs_manifest.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                for entry in payload.get("databases") or []:
+                    if isinstance(entry, dict) and str(entry.get("name", "")).startswith("ref:"):
+                        registered[str(entry["name"])] = entry
+        except (OSError, ValueError):
+            logger.debug("failed to parse refs manifest %s", refs_manifest, exc_info=True)
+    return registered
+
+
+def _build_reference_genome_rows(
+    genomes_map: dict[str, Any],
+    *,
+    wanted: str,
+    genomes_dir: Path,
+    effective_home: Path,
+    registered: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    genomes_root = genomes_dir.resolve()
+    genomes: list[dict[str, Any]] = []
+    for group, spec in genomes_map.items():
+        if wanted and group != wanted:
+            continue
+        if not isinstance(spec, dict):
+            continue
+        out_rel = str(spec.get("out", "")).strip()
+        confined = False
+        out_path = genomes_root
+        if out_rel:
+            candidate = (genomes_root / out_rel).resolve()
+            if candidate != genomes_root and candidate.is_relative_to(genomes_root):
+                out_path = candidate
+                confined = True
+        rec = registered.get(f"ref:{group}", {})
+        genomes.append(
+            {
+                "group": group,
+                "out": _portable_path(out_path, home=effective_home) if confined else "",
+                "organism": spec.get("organism", ""),
+                "accessions": [str(a) for a in (spec.get("accessions") or [])],
+                "version": spec.get("version", ""),
+                "present": out_path.is_file() if confined else False,
+                "registered": bool(rec),
+                "registered_checksum": rec.get("checksum", ""),
+            }
+        )
+    return genomes
+
+
 @tool_handler
 def list_reference_genomes(
     args: dict[str, Any], *, home: Path | str | None = None, **kwargs: Any
@@ -812,40 +1031,28 @@ def list_reference_genomes(
         )
     try:
         manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         return json.dumps(
             {"error": f"manifest parse failed: {type(exc).__name__}"}, ensure_ascii=False
         )
-
-    registered: dict[str, dict[str, Any]] = {}
-    refs_manifest = refs_dir / "manifest.json"
-    if refs_manifest.is_file():
-        try:
-            payload = json.loads(refs_manifest.read_text(encoding="utf-8"))
-            for entry in payload.get("databases") or []:
-                if isinstance(entry, dict) and str(entry.get("name", "")).startswith("ref:"):
-                    registered[str(entry["name"])] = entry
-        except (OSError, ValueError):
-            pass
-
-    genomes: list[dict[str, Any]] = []
-    for group, spec in (manifest.get("genomes") or {}).items():
-        if wanted and group != wanted:
-            continue
-        out_path = genomes_dir / str(spec.get("out", ""))
-        rec = registered.get(f"ref:{group}", {})
-        genomes.append(
-            {
-                "group": group,
-                "out": _portable_path(out_path, home=effective_home),
-                "organism": spec.get("organism", ""),
-                "accessions": [str(a) for a in (spec.get("accessions") or [])],
-                "version": spec.get("version", ""),
-                "present": out_path.is_file(),
-                "registered": bool(rec),
-                "registered_checksum": rec.get("checksum", ""),
-            }
+    if not isinstance(manifest, dict):
+        return json.dumps(
+            {"error": "manifest parse failed: root must be a mapping"}, ensure_ascii=False
         )
+
+    genomes_map = manifest.get("genomes") or {}
+    if not isinstance(genomes_map, dict):
+        return json.dumps(
+            {"error": "manifest parse failed: 'genomes' must be a mapping"}, ensure_ascii=False
+        )
+    registered = _load_registered_refs(refs_dir)
+    genomes = _build_reference_genome_rows(
+        genomes_map,
+        wanted=wanted,
+        genomes_dir=genomes_dir,
+        effective_home=effective_home,
+        registered=registered,
+    )
     genomes_display = _portable_path(genomes_dir, home=effective_home)
     refs_display = _portable_path(refs_dir, home=effective_home)
     fetch_command = (
@@ -871,32 +1078,68 @@ def list_reference_genomes(
 # ---------------------------------------------------------------------------
 
 
+def _values_equal(a: Any, b: Any) -> bool:
+    """Strict structural equality distinguishing bool vs int and treating NaN==NaN."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_values_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
 def _diff_mapping(a: Any, b: Any, prefix: str = "") -> list[dict[str, Any]]:
     """递归逐字段比较两个映射（summary 结构），返回差异列表。"""
     out: list[dict[str, Any]] = []
     if not isinstance(a, dict) or not isinstance(b, dict):
         return out
     for key in sorted(set(a) | set(b)):
-        va, vb = a.get(key), b.get(key)
+        in_a = key in a
+        in_b = key in b
         path = f"{prefix}.{key}" if prefix else str(key)
+        if not in_a:
+            out.append({"path": path, "a": None, "b": b[key], "missing_in": "a"})
+            continue
+        if not in_b:
+            out.append({"path": path, "a": a[key], "b": None, "missing_in": "b"})
+            continue
+        va, vb = a[key], b[key]
         if isinstance(va, dict) and isinstance(vb, dict):
             out.extend(_diff_mapping(va, vb, path))
-        elif va != vb:
+        elif not _values_equal(va, vb):
             out.append({"path": path, "a": va, "b": vb})
     return out
 
 
-def _gom_summary_for_run(sample_id: str, run_id: str) -> dict[str, Any] | None:
-    """从 GOM 取某样本某次运行的 summary（ANALYSIS 对象 payload:{summary,run_id}）。"""
-    if not _GOM_DB.is_file():
-        return None
+def _gom_summaries_for_runs(
+    sample_id: str, run_ids: Iterable[str]
+) -> dict[str, dict[str, Any] | None]:
+    """Fetch summaries for multiple run_ids of a sample in a single GOM query."""
+    wanted = {str(r) for r in run_ids}
+    found: dict[str, dict[str, Any] | None] = {r: None for r in wanted}
+    if not wanted or not _GOM_DB.is_file():
+        return found
+    remaining = set(wanted)
     for _object_id, _version, payload in _latest_analysis_payloads(
         _GOM_DB, strain_id=sample_id
     ):
-        if payload.get("run_id") == run_id:
+        rid = payload.get("run_id")
+        if isinstance(rid, str) and rid in remaining:
             summary = payload.get("summary")
-            return summary if isinstance(summary, dict) else None
-    return None
+            if isinstance(summary, dict):
+                found[rid] = summary
+                remaining.remove(rid)
+                if not remaining:
+                    break
+    return found
+
+
+def _gom_summary_for_run(sample_id: str, run_id: str) -> dict[str, Any] | None:
+    """从 GOM 取某样本某次运行的 summary（ANALYSIS 对象 payload:{summary,run_id}）。"""
+    return _gom_summaries_for_runs(sample_id, (run_id,)).get(run_id)
 
 
 @tool_handler
@@ -925,8 +1168,9 @@ def compare_runs(args: dict[str, Any], **kwargs: Any) -> str:
         raise RuntimeError("unreachable: both records checked above")
 
     provenance = runs_store.compare_runs(rec_a, rec_b)
-    summary_a = _gom_summary_for_run(sample_id, run_a)
-    summary_b = _gom_summary_for_run(sample_id, run_b)
+    summaries = _gom_summaries_for_runs(sample_id, (run_a, run_b))
+    summary_a = summaries.get(run_a)
+    summary_b = summaries.get(run_b)
     if summary_a is None or summary_b is None:
         # 任一侧结果摘要缺失都无法据此判定“结果一致”；两个空 dict 的零差异
         # 不能让缺结果的运行被误报为 IDENTICAL。

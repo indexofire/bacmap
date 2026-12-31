@@ -47,13 +47,23 @@ class AgentEmbed(BaseModel):
     @field_validator("url")
     @classmethod
     def _loopback_only(cls, v: str) -> str:
+        # urlsplit 会静默剥离首尾空白与 \r/\n/\t，需先显式拦截控制字符与空白，
+        # 避免脏 URL 进入响应或 CSP origin 改写。
+        if (
+            not v
+            or v != v.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+        ):
+            raise ValueError(
+                f"agent_embed URL 含非法控制字符或首尾空白（ADR-16），收到 {v!r}"
+            )
         # urlsplit 严格解析：手写 "/" / ":" 切分会被 http://127.0.0.1@evil/
         # 之类的 userinfo 绕过，也会把合法 IPv6 回环 [::1] 误拒。
         try:
             parts = urlsplit(v)
             # .port 对非法/越界端口惰性抛 ValueError——在校验期触达，
             # 避免坏端口拖到 CSP 拼装时才炸
-            _port = parts.port
+            port = parts.port
         except ValueError as exc:
             raise ValueError(
                 f"agent_embed URL 解析失败（ADR-16），收到 {v!r}"
@@ -63,6 +73,7 @@ class AgentEmbed(BaseModel):
             or parts.username is not None
             or parts.password is not None
             or parts.hostname not in _LOOPBACK_HOSTS
+            or port == 0
         ):
             raise ValueError(
                 f"agent_embed 仅允许回环 http(s) 地址且不得含凭据（ADR-16），"
@@ -77,7 +88,7 @@ def load_agent_embeds(config_path: Path) -> list[AgentEmbed]:
         return []
     try:
         data = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return []
     web = data.get("web")
     if not isinstance(web, dict):

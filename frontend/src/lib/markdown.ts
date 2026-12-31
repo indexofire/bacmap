@@ -16,8 +16,8 @@ function escapeHtml(text: string): string {
 function safeHref(href: string): string | null {
   const trimmed = href.trim()
   if (!trimmed) return null
-  // 反斜杠在浏览器 URL 规范化中会被当作 '/'（如 `/\evil.example` → `//evil.example`）。
-  if (trimmed.includes('\\')) return null
+  // 反斜杠在浏览器 URL 规范化中会被当作 '/'（如 `/\evil.example` → `//evil.example`）；同时拒绝控制字符。
+  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
   if (trimmed.startsWith('/')) {
     if (trimmed.startsWith('//')) return null
     try {
@@ -43,53 +43,143 @@ function safeHref(href: string): string | null {
   return null
 }
 
-/** 行内标记：链接/粗体/斜体/行内代码。输入是**未转义**文本，输出安全 HTML。 */
-function inline(text: string): string {
-  // 先按行内代码切分——代码段内不再解释其他标记。
-  const parts = text.split(/(`[^`\n]*`)/g)
-  return parts
-    .map((part) => {
-      if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) {
-        return `<code>${escapeHtml(part.slice(1, -1))}</code>`
-      }
-      return inlineNoCode(part)
-    })
-    .join('')
+function formatEmphasis(escapedHtml: string): string {
+  let html = escapedHtml.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+  return html
 }
 
-function inlineNoCode(text: string): string {
-  // 链接先提取占位，避免标签文本里的 * 被斜体规则吃掉。
+function restoreCodeSpans(html: string, codeSpans: string[]): string {
+  return html.replace(/\u0002CODE(\d+)\u0002/g, (_m, i: string) => codeSpans[Number(i)] ?? '')
+}
+
+function renderLinks(text: string, codeSpans: string[]): { working: string; links: string[] } {
   const links: string[] = []
-  // 剥离用户/LLM 文本中的 \u0001，防止伪造占位符。
-  const cleaned = text.replace(/\u0001/g, '')
-  let working = cleaned.replace(/\[([^\]\n]*)\]\(([^)\s]+)\)/g, (_m, label: string, href: string) => {
-    const safe = safeHref(href)
+  let working = ''
+  let pos = 0
+  while (pos < text.length) {
+    const openBracket = text.indexOf('[', pos)
+    if (openBracket < 0) {
+      working += text.slice(pos)
+      break
+    }
+    let closeBracket = -1
+    for (let j = openBracket + 1; j < text.length; j += 1) {
+      const ch = text[j]
+      if (ch === '\n' || ch === '[') break
+      if (ch === ']') {
+        closeBracket = j
+        break
+      }
+    }
+    if (closeBracket < 0 || text[closeBracket + 1] !== '(') {
+      working += text.slice(pos, openBracket + 1)
+      pos = openBracket + 1
+      continue
+    }
+    // 允许 URL 内成对括号（如 Wikipedia 物种条目），仍拒绝空白字符。
+    let depth = 1
+    let endParen = -1
+    let invalidHref = false
+    for (let j = closeBracket + 2; j < text.length; j += 1) {
+      const ch = text[j]
+      if (/\s/.test(ch)) {
+        invalidHref = true
+        break
+      }
+      if (ch === '(') {
+        depth += 1
+      } else if (ch === ')') {
+        depth -= 1
+        if (depth === 0) {
+          endParen = j
+          break
+        }
+      }
+    }
+    if (invalidHref || endParen < 0) {
+      working += text.slice(pos, openBracket + 1)
+      pos = openBracket + 1
+      continue
+    }
+    const rawLabel = text.slice(openBracket + 1, closeBracket)
+    const rawHref = text.slice(closeBracket + 2, endParen)
+    const safe = rawHref.includes('\u0002') ? null : safeHref(rawHref)
+    const renderedLabel = restoreCodeSpans(formatEmphasis(escapeHtml(rawLabel)), codeSpans)
     if (safe === null) {
-      links.push(escapeHtml(label))
+      links.push(renderedLabel)
     } else {
       const external = /^https?:\/\//i.test(safe)
         ? ' target="_blank" rel="noopener noreferrer"'
         : ''
-      links.push(`<a href="${escapeHtml(safe)}"${external}>${escapeHtml(label)}</a>`)
+      links.push(`<a href="${escapeHtml(safe)}"${external}>${renderedLabel}</a>`)
     }
-    return `\u0001LINK${links.length - 1}\u0001`
+    working += text.slice(pos, openBracket) + `\u0001LINK${links.length - 1}\u0001`
+    pos = endParen + 1
+  }
+  return { working, links }
+}
+
+/** 行内标记：链接/粗体/斜体/行内代码。输入是**未转义**文本，输出安全 HTML。 */
+function inline(text: string): string {
+  // 剥离用户/LLM 文本中的控制占位符，防止伪造 LINK / CODE 令牌。
+  const cleaned = text.replace(/[\u0001\u0002]/g, '')
+  // 先提取行内代码为占位符：代码段内不解释其他标记，同时支持链接包裹行内代码（如 [`SAM-001`](/samples/SAM-001)）。
+  const codeSpans: string[] = []
+  const withCodeTokens = cleaned.replace(/`([^`\n]*)`/g, (_m, body: string) => {
+    codeSpans.push(`<code>${escapeHtml(body)}</code>`)
+    return `\u0002CODE${codeSpans.length - 1}\u0002`
   })
-  let html = escapeHtml(working)
-  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-  html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+  const { working, links } = renderLinks(withCodeTokens, codeSpans)
+  let html = formatEmphasis(escapeHtml(working))
   html = html.replace(/\u0001LINK(\d+)\u0001/g, (_m, i: string) => links[Number(i)] ?? '')
-  return html
+  return restoreCodeSpans(html, codeSpans)
+}
+
+function stripOuterPipes(line: string): string {
+  let inner = line.trim()
+  if (inner.startsWith('|')) inner = inner.slice(1)
+  if (inner.endsWith('|')) {
+    let slashes = 0
+    for (let k = inner.length - 2; k >= 0 && inner[k] === '\\'; k -= 1) {
+      slashes += 1
+    }
+    if (slashes % 2 === 0) inner = inner.slice(0, -1)
+  }
+  return inner
+}
+
+function splitTableCells(line: string): string[] {
+  const inner = stripOuterPipes(line)
+  const cells: string[] = []
+  let buf = ''
+  let inCode = false
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]
+    if (ch === '\\' && !inCode && inner[i + 1] === '|') {
+      buf += '|'
+      i += 1
+      continue
+    }
+    if (ch === '`') {
+      inCode = !inCode
+      buf += ch
+      continue
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(buf.trim())
+      buf = ''
+      continue
+    }
+    buf += ch
+  }
+  cells.push(buf.trim())
+  return cells
 }
 
 function renderTable(rows: string[]): string {
-  const cells = (line: string) =>
-    line
-      .replace(/^\|/, '')
-      .replace(/\|$/, '')
-      .split('|')
-      .map((c) => c.trim())
-  const head = cells(rows[0])
-  const body = rows.slice(2).map(cells)
+  const head = splitTableCells(rows[0])
+  const body = rows.slice(2).map(splitTableCells)
   const th = head.map((c) => `<th>${inline(c)}</th>`).join('')
   const trs = body
     .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`)

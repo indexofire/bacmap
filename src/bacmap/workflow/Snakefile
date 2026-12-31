@@ -21,6 +21,25 @@ configfile: str(Path(workflow.basedir) / "config" / "config.yaml")
 # （占位 `{}`）；deploy() 拷贝模板时它会随之落到部署目录，之后重部署则保留部署副本。
 configfile: str(Path(workflow.basedir) / "config" / "config.local.yaml")
 
+def _merge_nested_config(base, override):
+    merged = dict(base) if isinstance(base, dict) else {}
+    for _k, _v in override.items():
+        if _v is None:
+            merged.pop(_k, None)
+        elif isinstance(_v, dict) and isinstance(merged.get(_k), dict):
+            merged[_k] = _merge_nested_config(merged[_k], _v)
+        else:
+            merged[_k] = _v
+    return merged
+
+
+_RAW_PROJECT_ROOT = config.get("project_root")
+_EARLY_PROJECT_ROOT = (
+    Path(_RAW_PROJECT_ROOT).resolve()
+    if isinstance(_RAW_PROJECT_ROOT, str) and _RAW_PROJECT_ROOT.strip()
+    else Path(workflow.basedir).resolve()
+)
+
 # 可选声明式分析流程清单（v1.10.111）：未设置时沿用完整流程，零行为变化。
 # 先于 validate_workflow_config 合并，使流程节点编译出的覆盖项同样受类型/枚举校验约束。
 PIPELINE_MANIFEST = None
@@ -30,46 +49,89 @@ _PIPELINE_CUSTOM_SMK = []
 _PIPELINE_PANEL_DATABASES = None
 _PIPELINE_MANIFEST_ENV = str(os.environ.get("BACMAP_PIPELINE_MANIFEST") or "").strip()
 if _PIPELINE_MANIFEST_ENV:
-    _pm_path = Path(_PIPELINE_MANIFEST_ENV)
-    if _pm_path.is_file():
-        PIPELINE_MANIFEST = json.loads(_pm_path.read_text(encoding="utf-8"))
-        _mods = PIPELINE_MANIFEST.get("enabled_modules")
-        if isinstance(_mods, list):
-            ACTIVE_MODULES = set(str(m) for m in _mods)
-        _cc = PIPELINE_MANIFEST.get("compiled_config")
-        if isinstance(_cc, dict):
-            if "kraken2_prefilter" in _cc:
-                config["kraken2_prefilter"] = bool(_cc["kraken2_prefilter"])
-            for _sp_key in ("species_mode", "species_mode_max"):
-                if _cc.get(_sp_key):
-                    config[_sp_key] = str(_cc[_sp_key])
-            if "species_escalation" in _cc:
-                config["species_escalation"] = bool(_cc["species_escalation"])
-            if "taxonomy_validation" in _cc:
-                config["taxonomy_validation"] = bool(_cc["taxonomy_validation"])
-            elif ACTIVE_MODULES is not None and "taxonomy_validate" in ACTIVE_MODULES:
-                config["taxonomy_validation"] = True
-            if isinstance(_cc.get("snv"), dict):
-                _snv_cfg = dict(config.get("snv") or {})
-                _snv_cfg.update(_cc["snv"])
-                config["snv"] = _snv_cfg
-            _p_dbs = _cc.get("panel_databases")
-            if isinstance(_p_dbs, list) and _p_dbs:
-                _PIPELINE_PANEL_DATABASES = [str(d).strip() for d in _p_dbs if str(d).strip()]
+    _pm_path = Path(_PIPELINE_MANIFEST_ENV).expanduser()
+    if not _pm_path.is_file() and not _pm_path.is_absolute():
+        _pm_candidate = _EARLY_PROJECT_ROOT / _pm_path
+        if _pm_candidate.is_file():
+            _pm_path = _pm_candidate
+    if not _pm_path.is_file():
+        raise FileNotFoundError(
+            f"BACMAP_PIPELINE_MANIFEST not found: {_PIPELINE_MANIFEST_ENV}"
+        )
+    _loaded_manifest = json.loads(_pm_path.read_text(encoding="utf-8"))
+    if not isinstance(_loaded_manifest, dict):
+        raise ValueError(
+            f"BACMAP_PIPELINE_MANIFEST must be a JSON object: {_pm_path}"
+        )
+    PIPELINE_MANIFEST = _loaded_manifest
+    _mods = PIPELINE_MANIFEST.get("enabled_modules")
+    if isinstance(_mods, list):
+        ACTIVE_MODULES = set(str(m) for m in _mods)
+    _cc = PIPELINE_MANIFEST.get("compiled_config")
+    if isinstance(_cc, dict):
+        if "kraken2_prefilter" in _cc:
+            config["kraken2_prefilter"] = _cc["kraken2_prefilter"]
+        for _sp_key in ("species_mode", "species_mode_max"):
+            if _cc.get(_sp_key):
+                config[_sp_key] = _cc[_sp_key]
+        if "species_escalation" in _cc:
+            config["species_escalation"] = _cc["species_escalation"]
+        if _cc.get("species_db"):
+            config["species_db"] = _cc["species_db"]
+        if "taxonomy_validation" in _cc:
+            config["taxonomy_validation"] = _cc["taxonomy_validation"]
         elif ACTIVE_MODULES is not None and "taxonomy_validate" in ACTIVE_MODULES:
             config["taxonomy_validation"] = True
-        if isinstance(PIPELINE_MANIFEST.get("custom_targets"), dict):
-            PIPELINE_CUSTOM_TARGETS = dict(PIPELINE_MANIFEST["custom_targets"])
-        _cr_root_raw = str(PIPELINE_MANIFEST.get("custom_rules_root") or "").strip()
-        if _cr_root_raw:
-            _cr_root = Path(_cr_root_raw)
-            for _rel in PIPELINE_MANIFEST.get("custom_smk_files") or []:
-                _fname = Path(str(_rel)).name
-                if not SAFE_CUSTOM_SMK_RE.match(_fname):
+        if "annotation" in _cc and isinstance(config.get("tools", {}), dict):
+            _tools_cfg = dict(config.get("tools") or {})
+            _ann_raw = _tools_cfg.get("annotation")
+            _ann_cfg = dict(_ann_raw) if isinstance(_ann_raw, dict) else {}
+            _ann_cfg["enabled"] = _cc["annotation"]
+            _tools_cfg["annotation"] = _ann_cfg
+            config["tools"] = _tools_cfg
+        if isinstance(_cc.get("genome_qc"), dict):
+            config["genome_qc"] = _merge_nested_config(
+                config.get("genome_qc"), _cc["genome_qc"]
+            )
+        if isinstance(_cc.get("snv"), dict):
+            config["snv"] = _merge_nested_config(config.get("snv"), _cc["snv"])
+        if isinstance(_cc.get("tools"), dict):
+            _tools_cfg = dict(config.get("tools") or {})
+            for _tool_name, _tool_over in _cc["tools"].items():
+                if not isinstance(_tool_over, dict):
                     continue
-                _cand = (_cr_root / _fname).resolve()
-                if _cr_root.is_dir() and _cand.parent == _cr_root.resolve() and _cand.is_file():
-                    _PIPELINE_CUSTOM_SMK.append(str(_cand))
+                _sec = _merge_nested_config(_tools_cfg.get(_tool_name), _tool_over)
+                # flye.min_overlap == 0 / None 显式回落 Flye [auto] 默认值，
+                # 同时清除旧版 config.local.yaml 中可能残留的 tools.flye.minlen。
+                _flye_mo = _tool_over.get("min_overlap")
+                if _tool_name == "flye" and (
+                    (not isinstance(_flye_mo, bool) and _flye_mo == 0)
+                    or (
+                        "min_overlap" in _tool_over
+                        and _flye_mo is None
+                    )
+                ):
+                    _sec["min_overlap"] = None
+                    _sec.pop("minlen", None)
+                _tools_cfg[_tool_name] = _sec
+            config["tools"] = _tools_cfg
+        _p_dbs = _cc.get("panel_databases")
+        if isinstance(_p_dbs, list) and _p_dbs:
+            _PIPELINE_PANEL_DATABASES = [str(d).strip() for d in _p_dbs if str(d).strip()]
+    elif ACTIVE_MODULES is not None and "taxonomy_validate" in ACTIVE_MODULES:
+        config["taxonomy_validation"] = True
+    if isinstance(PIPELINE_MANIFEST.get("custom_targets"), dict):
+        PIPELINE_CUSTOM_TARGETS = dict(PIPELINE_MANIFEST["custom_targets"])
+    _cr_root_raw = str(PIPELINE_MANIFEST.get("custom_rules_root") or "").strip()
+    if _cr_root_raw:
+        _cr_root = Path(_cr_root_raw)
+        for _rel in PIPELINE_MANIFEST.get("custom_smk_files") or []:
+            _fname = Path(str(_rel)).name
+            if not SAFE_CUSTOM_SMK_RE.match(_fname):
+                continue
+            _cand = (_cr_root / _fname).resolve()
+            if _cr_root.is_dir() and _cand.parent == _cr_root.resolve() and _cand.is_file():
+                _PIPELINE_CUSTOM_SMK.append(str(_cand))
 
 # 配置类型/范围校验必须在任何规则使用配置值之前失败（config.local / --config /
 # 声明式流程清单覆盖同样是用户可编辑输入）。
@@ -234,6 +296,18 @@ def r1_path(wc):
 
 def r2_path(wc):
     return _sample_input_path(wc, "R2")
+
+def effective_r1(wc):
+    """短读下游输入 R1：启用 qc 模块时消费 fastp 产物，跳过 qc（clean data）时直连原始 R1。"""
+    if _module_active("qc"):
+        return str(WORKDIR) + f"/{wc.sample}/qc/{wc.sample}_clean_R1.fastq.gz"
+    return r1_path(wc)
+
+def effective_r2(wc):
+    """短读下游输入 R2：启用 qc 模块时消费 fastp 产物，跳过 qc（clean data）时直连原始 R2。"""
+    if _module_active("qc"):
+        return str(WORKDIR) + f"/{wc.sample}/qc/{wc.sample}_clean_R2.fastq.gz"
+    return r2_path(wc)
 
 def assembly_path(wc):
     return str(PROJECT_ROOT / SAMPLES_DF.loc[wc.sample, "assembly"])

@@ -54,6 +54,13 @@ def deployed_stamp() -> Path:
     return _deployed_dir() / ".bacmap_workflow_sha"
 
 
+def _stamp_matches(stamp: Path, expected: str) -> bool:
+    try:
+        return stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == expected
+    except OSError:
+        return False
+
+
 def _deploy_state_ok(deployed: Path) -> bool:
     """部署自愈检查：config 指向当前 BACMAP_HOME 且 samples.tsv 存在
     （历史写穿/误删任一形态都触发重部署恢复，模板重新落位）。"""
@@ -61,7 +68,7 @@ def _deploy_state_ok(deployed: Path) -> bool:
     try:
         return (
             cfg.is_file()
-            and f'project_root: "{BACMAP_HOME}"' in cfg.read_text()
+            and f'project_root: "{BACMAP_HOME}"' in cfg.read_text(encoding="utf-8")
             and (deployed / "config" / "samples.tsv").is_file()
         )
     except OSError:
@@ -99,8 +106,7 @@ def deploy(force: bool = False) -> Path:
     stamp = deployed_stamp()
     if (
         not force
-        and stamp.is_file()
-        and stamp.read_text().strip() == pkg_hash
+        and _stamp_matches(stamp, pkg_hash)
         and _deploy_state_ok(deployed)
     ):
         return deployed
@@ -108,8 +114,7 @@ def deploy(force: bool = False) -> Path:
     with _deploy_lock(deployed):
         if (
             not force
-            and stamp.is_file()
-            and stamp.read_text().strip() == pkg_hash
+            and _stamp_matches(stamp, pkg_hash)
             and _deploy_state_ok(deployed)
         ):
             return deployed
@@ -123,51 +128,61 @@ def deploy(force: bool = False) -> Path:
                 WORKFLOW_PKG_DIR, staging, ignore=shutil.ignore_patterns("__pycache__")
             )
 
-            # config.local.yaml：部署侧覆盖（库路径/档位），重部署必须保留——
-            # 它在模板里不存在，若被 rmtree 掉，下一次注释就会退回默认库路径而失败。
-            for rel in ("config/samples.tsv", "config/config.local.yaml", ".snakemake"):
-                src = deployed / rel
-                if src.exists():
-                    dst = staging / rel
-                    if dst.exists():
-                        if dst.is_dir():
-                            shutil.rmtree(dst)
+            from bacmap.workflow.samples_registry import (
+                ensure_samples_lock_link,
+                samples_table_lock_for_workflows_dir,
+            )
+
+            with samples_table_lock_for_workflows_dir(deployed.parent):
+                # config.local.yaml：部署侧覆盖（库路径/档位），重部署必须保留——
+                # 它在模板里不存在，若被 rmtree 掉，下一次注释就会退回默认库路径而失败。
+                # 在 samples.tsv 同一外置锁内复制并原子替换部署目录，避免并发登记
+                # 落入被丢弃的 backup 目录或发生锁 inode 分裂。
+                for rel in ("config/samples.tsv", "config/config.local.yaml", ".snakemake"):
+                    src = deployed / rel
+                    if src.exists():
+                        dst = staging / rel
+                        if dst.exists():
+                            if dst.is_dir():
+                                shutil.rmtree(dst)
+                            else:
+                                dst.unlink()
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if src.is_dir():
+                            shutil.copytree(src, dst)
                         else:
-                            dst.unlink()
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if src.is_dir():
-                        shutil.copytree(src, dst)
-                    else:
-                        shutil.copy2(src, dst)
+                            shutil.copy2(src, dst)
 
-            cfg = staging / "config" / "config.yaml"
-            text = cfg.read_text()
-            marker = 'project_root: "../.."'
-            already = f'project_root: "{BACMAP_HOME}"'
-            if marker in text:
-                rewritten = text.replace(marker, already)
-            elif already in text:
-                rewritten = text  # 重部署：已指向 BACMAP_HOME
-            else:
-                # 模板缺少可重写的 project_root 标记 → 部署路径会错，快速失败而非静默。
-                raise RuntimeError(
-                    f"deploy: config.yaml 缺少 {marker!r} 标记，无法重写为 BACMAP_HOME"
-                )
-            cfg.write_text(rewritten)
-            (staging / ".bacmap_workflow_sha").write_text(pkg_hash)
+                cfg = staging / "config" / "config.yaml"
+                text = cfg.read_text(encoding="utf-8")
+                marker = 'project_root: "../.."'
+                already = f'project_root: "{BACMAP_HOME}"'
+                if marker in text:
+                    rewritten = text.replace(marker, already)
+                elif already in text:
+                    rewritten = text  # 重部署：已指向 BACMAP_HOME
+                else:
+                    # 模板缺少可重写的 project_root 标记 → 部署路径会错，快速失败而非静默。
+                    raise RuntimeError(
+                        f"deploy: config.yaml 缺少 {marker!r} 标记，无法重写为 BACMAP_HOME"
+                    )
+                cfg.write_text(rewritten, encoding="utf-8")
+                (staging / ".bacmap_workflow_sha").write_text(pkg_hash, encoding="utf-8")
+                ensure_samples_lock_link(staging / "config", deployed.parent)
 
-            if deployed.exists():
-                deployed.rename(backup)
-                try:
+                if deployed.exists():
+                    deployed.rename(backup)
+                    try:
+                        staging.rename(deployed)
+                    except BaseException:
+                        if backup.exists() and not deployed.exists():
+                            with contextlib.suppress(OSError):
+                                backup.rename(deployed)
+                        raise
+                else:
                     staging.rename(deployed)
-                except BaseException:
-                    if backup.exists() and not deployed.exists():
-                        with contextlib.suppress(OSError):
-                            backup.rename(deployed)
-                    raise
+            if backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
-            else:
-                staging.rename(deployed)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -246,20 +261,25 @@ class WorkflowRunner:
         # targets 必须放在 --config 之前：snakemake 的 --config 是 nargs="*"，
         # 会贪婪吞掉其后所有参数，把目标文件当 KEY=VALUE 解析（v1.9.3 巡检）。
         cmd += targets
-        mem_budget = (
-            (env_overrides or {}).get("BACMAP_SNAKEMAKE_MEM_MB")
-            or os.environ.get("BACMAP_SNAKEMAKE_MEM_MB", "")
+        env = _env_with_src()
+        if env_overrides:
+            env.update(env_overrides)
+        raw_cfg_mem = (
+            config_overrides.get("mem_budget_mb")
+            if config_overrides
+            else None
         )
-        if mem_budget:
+        if raw_cfg_mem not in (None, "") and str(raw_cfg_mem).strip() not in {"0", ""}:
+            mem_budget = str(raw_cfg_mem).strip()
+        else:
+            mem_budget = str(env.get("BACMAP_SNAKEMAKE_MEM_MB", "")).strip()
+        if mem_budget and mem_budget != "0":
             with contextlib.suppress(TypeError, ValueError):
                 mem_val = int(mem_budget)
                 if mem_val > 0:
                     cmd += ["--resources", f"mem_mb={mem_val}"]
         if config_overrides:
             cmd += ["--config"] + [f"{k}={v}" for k, v in config_overrides.items()]
-        env = _env_with_src()
-        if env_overrides:
-            env.update(env_overrides)
         return _run_group_checked(
             cmd,
             cwd=str(self.dir),

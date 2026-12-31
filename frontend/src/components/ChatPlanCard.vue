@@ -29,8 +29,48 @@ const isInterrupted = computed(() => props.card.interrupted === true)
 interface TaskRow {
   type: string
   summary: string[]
+  skipSteps: string[]
+  toolOverrides: string[]
+  assumptions: string[]
   detailKind: 'script' | 'draft' | ''
   detail: string
+}
+
+const STEP_LABELS: Record<string, string> = {
+  qc: 'fastp 质控',
+  taxonomy_validate: 'CheckM2+GTDB-Tk',
+  checkm2_qc: 'CheckM2 质控门',
+  snv_ska: 'SKA2 SNV',
+  mlst: 'MLST',
+  amr: 'AMRFinderPlus',
+  gspec_typing: 'gspec 分型',
+  panel_screens: '筛查面板',
+  dec_shigella: 'DEC 致病型',
+  cgmlst: 'cgMLST',
+  snp: 'SNP 进化树',
+  recombination: '同源重组',
+  annotation: '基因组注释',
+}
+
+function formatToolOverrides(raw: unknown): string[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const [tool, sec] of Object.entries(raw as Record<string, unknown>)) {
+    if (!sec || typeof sec !== 'object' || Array.isArray(sec)) continue
+    const pairs: string[] = []
+    for (const [k, v] of Object.entries(sec as Record<string, unknown>)) {
+      if (v === null || v === undefined) continue
+      if (tool === 'flye' && k === 'min_overlap' && v === 0) {
+        pairs.push('min_overlap=auto')
+      } else if (tool === 'flye' && k === 'genome_size' && v === '') {
+        pairs.push('genome_size=auto')
+      } else {
+        pairs.push(`${k}=${String(v)}`)
+      }
+    }
+    if (pairs.length) out.push(`${tool}: ${pairs.join(', ')}`)
+  }
+  return out
 }
 
 function taskRow(task: Record<string, unknown>): TaskRow {
@@ -42,6 +82,12 @@ function taskRow(task: Record<string, unknown>): TaskRow {
   }
   for (const key of ['fasta_dir', 'fastq_dir', 'data_path'] as const) {
     if (typeof task[key] === 'string' && task[key]) summary.push(String(task[key]))
+  }
+  if (typeof task.pipeline === 'string' && task.pipeline) {
+    summary.push(`流程 ${task.pipeline}`)
+  }
+  if (task.annotation === false) {
+    summary.push('关闭注释')
   }
   if (task.scope && typeof task.scope === 'object') {
     const keys = Object.keys(task.scope as Record<string, unknown>)
@@ -57,6 +103,16 @@ function taskRow(task: Record<string, unknown>): TaskRow {
         : `gaxis 导入 ${String(task.source ?? '')}`,
     )
   }
+  const skipSteps = Array.isArray(task.skip_steps)
+    ? task.skip_steps
+        .map((s) => String(s))
+        .filter(Boolean)
+        .map((s) => (STEP_LABELS[s] ? `${STEP_LABELS[s]} (${s})` : s))
+    : []
+  const toolOverrides = formatToolOverrides(task.tool_params)
+  const assumptions = Array.isArray(task.input_assumptions)
+    ? task.input_assumptions.map((s) => String(s).trim()).filter(Boolean)
+    : []
   let detailKind: TaskRow['detailKind'] = ''
   let detail = ''
   if (typeof task.script === 'string' && task.script) {
@@ -66,7 +122,7 @@ function taskRow(task: Record<string, unknown>): TaskRow {
     detailKind = 'draft'
     detail = task.draft
   }
-  return { type, summary, detailKind, detail }
+  return { type, summary, skipSteps, toolOverrides, assumptions, detailKind, detail }
 }
 
 const rows = computed(() => props.card.tasks.map(taskRow))
@@ -113,22 +169,31 @@ async function reject() {
 
 <template>
   <div class="plan-card">
+    <div class="plan-card__kicker">
+      <span class="overline overline--accent">
+        <Icon name="plans" :size="12" />
+        分析计划
+      </span>
+      <div class="plan-card__badges">
+        <PlanBadge :state="card.state" />
+        <span
+          v-if="isInterrupted && card.state === 'awaiting_confirmation'"
+          class="badge badge--awaiting_approval"
+          title="本轮对话因等待计划确认而暂停，确认后将自动继续"
+        >
+          待确认继续
+        </span>
+      </div>
+    </div>
+
     <div class="plan-card__head">
       <span class="plan-card__title">
-        计划 <span class="mono">{{ shortId(card.plan_id, 8) }}</span>
-        <span class="mono muted">v{{ card.version }}</span>
-      </span>
-      <PlanBadge :state="card.state" />
-      <span
-        v-if="isInterrupted && card.state === 'awaiting_confirmation'"
-        class="badge badge--awaiting_approval"
-        title="本轮对话因等待计划确认而暂停，确认后将自动继续"
-      >
-        待确认继续
+        计划 <span class="mono plan-card__id">{{ shortId(card.plan_id, 8) }}</span>
+        <span class="mono muted plan-card__ver">v{{ card.version }}</span>
       </span>
       <span class="plan-card__hash mono" :title="card.plan_hash">{{ card.short_hash }}</span>
-      <RouterLink class="plan-card__link" :to="`/plans/${card.plan_id}`">
-        <Icon name="external-link" :size="12" />
+      <RouterLink class="plan-card__link" :to="`/plans/${card.plan_id}`" title="查看计划详情" aria-label="查看计划详情">
+        <Icon name="external-link" :size="13" />
       </RouterLink>
     </div>
 
@@ -138,6 +203,25 @@ async function reject() {
       <li v-for="(row, i) in rows" :key="i" class="plan-card__task">
         <span class="plan-card__task-type mono">{{ row.type }}</span>
         <span v-for="(s, j) in row.summary" :key="j" class="plan-card__task-param">{{ s }}</span>
+        <div v-if="row.skipSteps.length || row.toolOverrides.length" class="plan-card__overrides">
+          <span
+            v-for="(step, k) in row.skipSteps"
+            :key="'skip-' + k"
+            class="plan-card__chip plan-card__chip--skip"
+          >
+            跳过：{{ step }}
+          </span>
+          <span
+            v-for="(ov, k) in row.toolOverrides"
+            :key="'ov-' + k"
+            class="plan-card__chip plan-card__chip--tool mono"
+          >
+            {{ ov }}
+          </span>
+        </div>
+        <ul v-if="row.assumptions.length" class="plan-card__assumptions">
+          <li v-for="(note, k) in row.assumptions" :key="k">{{ note }}</li>
+        </ul>
         <details v-if="row.detail" class="plan-card__detail">
           <summary>{{ row.detailKind === 'script' ? '审查脚本' : '审查草稿' }}（{{ row.detail.length }} 字符）</summary>
           <pre class="plan-card__pre">{{ row.detail }}</pre>
@@ -223,8 +307,9 @@ async function reject() {
 
 <style scoped>
 .plan-card {
-  border: 1px solid var(--accent-line);
-  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  background: var(--surface);
   border-radius: var(--r-card);
   padding: var(--sp-3) var(--sp-4);
   margin: var(--sp-2) 0;
@@ -232,31 +317,67 @@ async function reject() {
   flex-direction: column;
   gap: var(--sp-2);
 }
-.plan-card__head {
+.plan-card__kicker {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--sp-2);
   flex-wrap: wrap;
 }
+.plan-card__badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plan-card__head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
 .plan-card__title {
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 520;
+  letter-spacing: -0.01em;
   color: var(--text-1);
+  margin-right: auto;
+}
+.plan-card__id {
+  font-size: 14px;
+  font-weight: 500;
+}
+.plan-card__ver {
+  font-size: var(--fs-xs);
+  margin-left: 4px;
 }
 .plan-card__hash {
-  font-size: var(--fs-caption);
+  font-size: var(--fs-2xs);
   color: var(--text-3);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
-  padding: 0 var(--sp-1);
+  background: var(--panel);
+  padding: 1px 6px;
 }
 .plan-card__link {
   color: var(--link);
   display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  transition: background-color var(--t-micro) var(--ease-out);
+}
+.plan-card__link:hover {
+  background: var(--surface-hover);
 }
 .plan-card__rationale {
   margin: 0;
   color: var(--text-2);
-  font-size: var(--fs-label);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
 }
 .plan-card__tasks {
   margin: 0;
@@ -264,30 +385,76 @@ async function reject() {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
+  border-top: 1px solid var(--border-subtle);
 }
 .plan-card__task {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-  font-size: var(--fs-label);
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--fs-sm);
   color: var(--text-2);
 }
+.plan-card__task:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
 .plan-card__task-type {
-  background: var(--surface-faint);
+  background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
-  padding: 0 var(--sp-1);
+  padding: 1px 7px;
+  font-size: var(--fs-xs);
   color: var(--text-1);
+}
+.plan-card__task-param {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.plan-card__overrides {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.plan-card__chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+}
+.plan-card__chip--skip {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.plan-card__chip--tool {
+  color: var(--text-1);
+}
+.plan-card__assumptions {
+  width: 100%;
+  margin: 2px 0 0;
+  padding: 0 0 0 16px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  line-height: 1.5;
 }
 .plan-card__detail {
   width: 100%;
+  margin-top: 2px;
 }
 .plan-card__detail summary {
   cursor: pointer;
   color: var(--link);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
 }
 .plan-card__pre {
   max-height: 220px;
@@ -295,29 +462,41 @@ async function reject() {
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: var(--r-ctl);
-  padding: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  margin: 6px 0 0;
   font-family: var(--font-mono);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-all;
 }
 .plan-card__tasks-links {
   display: flex;
-  gap: var(--sp-2);
+  gap: 6px;
   flex-wrap: wrap;
 }
 .plan-card__task-link {
   color: var(--link);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
-  padding: 0 var(--sp-1);
-  font-size: var(--fs-caption);
+  background: var(--panel);
+  padding: 2px 8px;
+  font-size: var(--fs-xs);
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out);
+}
+.plan-card__task-link:hover {
+  border-color: var(--accent-line);
+  background: var(--surface-hover);
 }
 .plan-card__actions {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-subtle);
 }
 .plan-card__reject {
   display: flex;
@@ -327,9 +506,13 @@ async function reject() {
 }
 .plan-card__reject-input {
   flex: 1;
+  min-height: 30px;
+  padding: 4px 9px;
 }
 .plan-card__wait {
   margin: 0;
-  font-size: var(--fs-caption);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--fs-xs);
 }
 </style>

@@ -111,32 +111,31 @@ def _unwrap_json_text(text: str) -> str:
 def _extract_json_object(text: str) -> dict[str, Any] | None:
     """从工具输出中提取首个 JSON 对象（直接 JSON 或混杂文本中的块）。"""
     candidate = _unwrap_json_text(text.strip())
+    if not candidate:
+        return None
     try:
         data = json.loads(candidate)
         if isinstance(data, dict):
             return data
     except (ValueError, TypeError):
         pass
-    # 混杂输出：扫描 {...} 平衡括号块，取首个可解析对象。
-    depth = 0
-    start = -1
-    for i, ch in enumerate(candidate):
-        if ch == "{":
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0 and start >= 0:
-                chunk = candidate[start : i + 1]
-                try:
-                    data = json.loads(chunk)
-                except (ValueError, TypeError):
-                    start = -1
-                    continue
-                if isinstance(data, dict):
-                    return data
-                start = -1
+    # 混杂输出：用标准 JSONDecoder.raw_decode 扫描 `{` 起点，
+    # 正确处理前导多余 `}` 及字符串字面量内的花括号与转义引号。
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(candidate)
+    while pos < length:
+        idx = candidate.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(candidate, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = max(end, idx + 1)
     return None
 
 
@@ -233,9 +232,10 @@ def validate_figure_ref(value: Mapping[str, Any]) -> dict[str, Any] | None:
     except ValidationError:
         return None
     try:
-        import json
-
-        if len(json.dumps(data.panels, ensure_ascii=False)) > TOOL_RESULT_WIRE_LIMIT:
+        if (
+            len(json.dumps(data.panels, ensure_ascii=False, allow_nan=False))
+            > TOOL_RESULT_WIRE_LIMIT
+        ):
             return None
     except (TypeError, ValueError, RecursionError):
         return None
@@ -436,7 +436,7 @@ def _validate_bounded_scope(raw: Any) -> dict[str, Any] | None:
                 out[k] = inner
             else:
                 out[k] = _clean_scalar_value(v)
-        if len(json.dumps(out, ensure_ascii=False)) > 4000:
+        if len(json.dumps(out, ensure_ascii=False, allow_nan=False)) > 4000:
             return None
     except (ValueError, TypeError):
         return None
@@ -528,7 +528,7 @@ def _validate_table_card(title: str, value: Mapping[str, Any]) -> dict[str, Any]
         note = _clean_card_text(raw_note, 500)
         if note:
             out["note"] = note
-    if len(json.dumps(out, ensure_ascii=False)) > _DATA_CARD_MAX_BYTES:
+    if len(json.dumps(out, ensure_ascii=False, allow_nan=False)) > _DATA_CARD_MAX_BYTES:
         return None
     return out
 
@@ -777,6 +777,42 @@ def _effective_history_backends(history: list[Any]) -> list[str]:
     return effective
 
 
+def _fallback_external_ceiling(cfg_file: Path) -> Any:
+    """Fail-closed ceiling when load_llm_config fails: honor D0 caps & reject bad policy."""
+    from bacmap.tools.spec import DataClass
+
+    if not cfg_file.is_file():
+        return DataClass.D1
+    try:
+        import tomllib
+
+        raw_cfg = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+    except Exception:
+        return DataClass.D0
+    llm_tbl = raw_cfg.get("llm")
+    if llm_tbl is None:
+        return DataClass.D1
+    if not isinstance(llm_tbl, dict):
+        return DataClass.D0
+    dp = llm_tbl.get("data_policy")
+    if dp is None:
+        return DataClass.D1
+    if not isinstance(dp, dict):
+        return DataClass.D0
+    caps: list[DataClass] = [DataClass.D1]
+    for key in ("ai_max_data_class", "cloud_max_data_class"):
+        if key not in dp:
+            continue
+        raw_val = dp.get(key)
+        if not isinstance(raw_val, str):
+            return DataClass.D0
+        token = raw_val.strip().upper()
+        if token not in {"D0", "D1", "D2", "D3", "D4"}:
+            return DataClass.D0
+        caps.append(DataClass[token])
+    return min(caps)
+
+
 def enforce_external_policy(
     ctx: ChatRunContext,
     *,
@@ -810,29 +846,17 @@ def enforce_external_policy(
                 if isinstance(policy.ai_max_data_class, DataClass)
                 else DataClass[str(policy.ai_max_data_class)]
             )
+            try:
+                allow_d4 = debug_allow_cloud_d4(home)
+            except TypeError:
+                allow_d4 = debug_allow_cloud_d4()
             ceiling = (
                 min(cloud_max, ai_max)
-                if debug_allow_cloud_d4(home)
+                if allow_d4
                 else min(cloud_max, ai_max, DataClass.D2)
             )
         except Exception:
-            # Fail closed on malformed/conflicting config while still honoring ai_max=D0.
-            ceiling = DataClass.D0
-            if cfg_file.is_file():
-                try:
-                    import tomllib
-
-                    raw_cfg = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
-                    dp = (raw_cfg.get("llm") or {}).get("data_policy") or {}
-                    raw_ai = str(dp.get("ai_max_data_class") or "").strip().upper()
-                    if raw_ai in {"D0", "D1", "D2", "D3", "D4"}:
-                        ceiling = min(DataClass[raw_ai], DataClass.D1)
-                    else:
-                        ceiling = DataClass.D1
-                except Exception:
-                    ceiling = DataClass.D0
-            else:
-                ceiling = DataClass.D1
+            ceiling = _fallback_external_ceiling(cfg_file)
     elif debug_allow_cloud_d4():
         ceiling = DataClass.D1
 
@@ -912,7 +936,7 @@ def format_prompt_with_context(  # noqa: C901 — 历史回放与页面分级过
         page_level = (
             DataClass[page_dc]
             if page_dc in {"D0", "D1", "D2", "D3", "D4"}
-            else DataClass.D0
+            else DataClass.D2
         )
         if page.entity_id:
             page_level = max(page_level, DataClass.D2)
@@ -981,7 +1005,9 @@ async def shutdown_chat_runtime(interpreter: Any = None) -> None:
     lifespan / shutdown handler.
     """
     if interpreter is not None:
-        interpreter.stop()
+        import asyncio
+
+        await asyncio.to_thread(interpreter.stop)
     from bacmap.agent.chat.acp import reap_acp_pool
     from bacmap.agent.chat.pi_rpc import reap_pi_pool
 

@@ -14,6 +14,8 @@ import os
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -58,8 +60,12 @@ class DagStore:
         self.db = research_db_path(home)
         migrate(self.db, RESEARCH_MIGRATIONS)
         self.artifacts_dir = self.home / "artifacts"
-        self._conn = sqlite3.connect(str(self.db), timeout=30)
+        self._conn = sqlite3.connect(
+            str(self.db), isolation_level=None, timeout=30
+        )
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA busy_timeout = 30000")
 
     def close(self) -> None:
         self._conn.close()
@@ -70,11 +76,28 @@ class DagStore:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Serialize multi-statement/filesystem write operations via BEGIN IMMEDIATE."""
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
+
     # ---- run ----------------------------------------------------------
 
     def ensure_run(self, task_id: str, dag_hash: str, data_class: int) -> None:
         now = _now()
-        with self._conn:
+        with self._transaction():
             previous = self._conn.execute(
                 "SELECT dag_hash FROM dag_runs WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -101,7 +124,7 @@ class DagStore:
             )
 
     def set_run_state(self, task_id: str, state: str) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "UPDATE dag_runs SET state = ?, updated_at = ? WHERE task_id = ?",
                 (state, _now(), task_id),
@@ -147,7 +170,7 @@ class DagStore:
 
     def mark_running(self, task_id: str, node_id: str, op: str) -> None:
         now = _now()
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "INSERT INTO dag_nodes (task_id, node_id, op, state, started_at)"
                 " VALUES (?,?,?,'running',?)"
@@ -160,7 +183,7 @@ class DagStore:
     def mark_succeeded(
         self, task_id: str, node_id: str, outputs: dict[str, str], *, cache_hit: bool = False
     ) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "UPDATE dag_nodes SET state='succeeded', outputs_json=?, error='',"
                 " cache_hit=?, finished_at=? WHERE task_id=? AND node_id=?",
@@ -174,7 +197,7 @@ class DagStore:
             )
 
     def mark_failed(self, task_id: str, node_id: str, error: str) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "INSERT INTO dag_nodes (task_id, node_id, op, state, error, finished_at)"
                 " VALUES (?,?,?,'failed',?,?)"
@@ -198,7 +221,7 @@ class DagStore:
         ).fetchone()
         if row is None:
             return None
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "UPDATE dag_cache SET hits = hits + 1, last_hit_at = ? WHERE cache_key = ?",
                 (_now(), key),
@@ -207,7 +230,7 @@ class DagStore:
 
     def cache_put(self, key: str, op: str, outputs: dict[str, str]) -> None:
         now = _now()
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 "INSERT INTO dag_cache (cache_key, op, outputs_json, created_at, last_hit_at)"
                 " VALUES (?,?,?,?,?)"
@@ -216,7 +239,7 @@ class DagStore:
             )
 
     def cache_delete(self, key: str) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute("DELETE FROM dag_cache WHERE cache_key = ?", (key,))
 
     # ---- artifacts ----------------------------------------------------
@@ -240,19 +263,19 @@ class DagStore:
         artifact_id = f"sha256:{digest}"
         path = self.artifacts_dir / digest[:2] / f"{digest}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        existing: bytes | None = None
-        try:
-            file_stat = path.lstat()
-            if stat.S_ISREG(file_stat.st_mode):
-                existing = path.read_bytes()
-        except OSError:
-            # Missing/unreadable/corrupt cached file is rewritten atomically below.
-            existing = None
-        if existing != payload:
-            # Atomic replace also repairs a crash-truncated/corrupt cached file.
-            _atomic_write_bytes(path, payload)
         now = _now()
-        with self._conn:
+        with self._transaction():
+            existing: bytes | None = None
+            try:
+                file_stat = path.lstat()
+                if stat.S_ISREG(file_stat.st_mode):
+                    existing = path.read_bytes()
+            except OSError:
+                # Missing/unreadable/corrupt cached file is rewritten atomically below.
+                existing = None
+            if existing != payload:
+                # Atomic replace also repairs a crash-truncated/corrupt cached file.
+                _atomic_write_bytes(path, payload)
             self._conn.execute(
                 "INSERT INTO dag_artifacts (artifact_id, type, sha256, path,"
                 " producer_task, producer_node, data_class, size_bytes, created_at)"
@@ -387,44 +410,108 @@ class DagStore:
             )
         return dict(loaded)
 
+    def _extract_claim_evidence(self, artifact_id: str) -> set[str]:
+        try:
+            payload = self.load_artifact(artifact_id)
+        except (KeyError, OSError, ValueError):
+            return set()
+        value = payload.get("value")
+        if not isinstance(value, dict):
+            return set()
+        claims = value.get("claims")
+        if not isinstance(claims, list):
+            return set()
+        found: set[str] = set()
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            evidence = claim.get("evidence")
+            if isinstance(evidence, list):
+                found.update(str(item) for item in evidence if item is not None)
+        return found
+
+    def _direct_referenced_artifacts(self) -> set[str]:
+        referenced: set[str] = set()
+        for query in (
+            "SELECT outputs_json FROM dag_nodes",
+            "SELECT outputs_json FROM dag_cache",
+        ):
+            for row in self._conn.execute(query):
+                parsed = json.loads(row["outputs_json"] or "{}")
+                if isinstance(parsed, dict):
+                    referenced |= {str(v) for v in parsed.values()}
+        for row in self._conn.execute(
+            "SELECT a.artifact_id FROM dag_artifacts a "
+            "JOIN dag_nodes n "
+            "  ON n.task_id = a.producer_task AND n.node_id = a.producer_node "
+            "WHERE n.state = 'running'"
+        ):
+            referenced.add(str(row["artifact_id"]))
+        return referenced
+
+    def _collect_gc_targets(self, keep_days: int) -> list[dict[str, Any]]:
+        referenced = self._direct_referenced_artifacts()
+        cutoff_iso = (datetime.now(UTC) - timedelta(days=max(0, keep_days))).isoformat()
+        rows = [
+            dict(row)
+            for row in self._conn.execute("SELECT * FROM dag_artifacts").fetchall()
+        ]
+        # Only live Text artifacts (directly referenced or retained by keep_days)
+        # may pin their claims.evidence; dead expired Text rows are collected
+        # together with their otherwise-unreferenced evidence in a single pass.
+        text_ids = {
+            str(row["artifact_id"])
+            for row in rows
+            if str(row.get("type") or "") == "Text"
+        }
+        live_queue = [
+            str(row["artifact_id"])
+            for row in rows
+            if str(row["artifact_id"]) in text_ids
+            and (
+                str(row["artifact_id"]) in referenced
+                or str(row["created_at"]) >= cutoff_iso
+            )
+        ]
+        expanded: set[str] = set()
+        while live_queue:
+            tid = live_queue.pop()
+            if tid in expanded:
+                continue
+            expanded.add(tid)
+            for ev_id in self._extract_claim_evidence(tid):
+                if ev_id not in referenced:
+                    referenced.add(ev_id)
+                    if ev_id in text_ids and ev_id not in expanded:
+                        live_queue.append(ev_id)
+        return [
+            row
+            for row in rows
+            if str(row["artifact_id"]) not in referenced
+            and str(row["created_at"]) < cutoff_iso
+        ]
+
+    def _tombstone_target(self, row: dict[str, Any], idx: int) -> tuple[Path, Path] | None:
+        try:
+            verified = self._verified_artifact_path(str(row["path"]))
+        except ArtifactCorruptionError:
+            return None
+        # Move the file to a unique tombstone inside BEGIN IMMEDIATE so a
+        # concurrent put_artifact() after COMMIT writes a fresh file at the
+        # canonical path instead of having its live file unlinked by GC.
+        tombstone = verified.with_name(
+            f".{verified.name}.gc.{os.getpid()}.{id(self)}.{idx}.tmp"
+        )
+        try:
+            os.replace(verified, tombstone)
+        except FileNotFoundError:
+            return None
+        return verified, tombstone
+
     def gc(self, *, keep_days: int = 0, dry_run: bool = True) -> dict[str, Any]:
-        """删除无引用的产物（节点输出 + Text.claims 证据之外）。"""
-        def _collect_targets() -> list[dict[str, Any]]:
-            referenced: set[str] = set()
-            for row in self._conn.execute("SELECT outputs_json FROM dag_nodes"):
-                referenced |= {str(v) for v in json.loads(row["outputs_json"]).values()}
-            for row in self._conn.execute("SELECT outputs_json FROM dag_cache"):
-                referenced |= {
-                    str(v) for v in json.loads(row["outputs_json"] or "{}").values()
-                }
-            for row in self._conn.execute(
-                "SELECT a.artifact_id FROM dag_artifacts a "
-                "JOIN dag_nodes n "
-                "  ON n.task_id = a.producer_task AND n.node_id = a.producer_node "
-                "WHERE n.state = 'running'"
-            ):
-                referenced.add(str(row["artifact_id"]))
-            for row in self._conn.execute(
-                "SELECT artifact_id FROM dag_artifacts WHERE type = 'Text'"
-            ):
-                try:
-                    payload = self.load_artifact(str(row["artifact_id"]))
-                except (KeyError, OSError, ValueError):
-                    continue
-                for claim in (payload.get("value") or {}).get("claims", []):
-                    referenced |= {str(item) for item in claim.get("evidence", [])}
-
-            cutoff = datetime.now(UTC) - timedelta(days=max(0, keep_days))
-            rows = self._conn.execute("SELECT * FROM dag_artifacts").fetchall()
-            return [
-                dict(row)
-                for row in rows
-                if str(row["artifact_id"]) not in referenced
-                and str(row["created_at"]) < cutoff.isoformat()
-            ]
-
+        """删除无引用的产物（节点输出 + 存活 Text.claims 证据之外）。"""
         if dry_run:
-            targets = _collect_targets()
+            targets = self._collect_gc_targets(keep_days)
             return {
                 "dry_run": True,
                 "artifacts": len(targets),
@@ -432,27 +519,30 @@ class DagStore:
                 "ids": [row["artifact_id"] for row in targets],
             }
 
-        unlink_paths: list[Path] = []
+        tombstones: list[tuple[Path, Path]] = []
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            targets = _collect_targets()
-            for row in targets:
+            targets = self._collect_gc_targets(keep_days)
+            for idx, row in enumerate(targets):
                 self._conn.execute(
                     "DELETE FROM dag_artifacts WHERE artifact_id = ?",
                     (row["artifact_id"],),
                 )
-                try:
-                    unlink_paths.append(self._verified_artifact_path(str(row["path"])))
-                except ArtifactCorruptionError:
-                    continue
+                moved = self._tombstone_target(row, idx)
+                if moved is not None:
+                    tombstones.append(moved)
             self._conn.execute("COMMIT")
         except BaseException:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
+            for orig_path, tombstone in reversed(tombstones):
+                with contextlib.suppress(OSError):
+                    if not orig_path.exists() and tombstone.exists():
+                        os.replace(tombstone, orig_path)
             raise
-        for path in unlink_paths:
+        for _orig_path, tombstone in tombstones:
             with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
+                tombstone.unlink(missing_ok=True)
         return {
             "dry_run": False,
             "artifacts": len(targets),

@@ -2,9 +2,10 @@
 # v1.4.33 双入口：reads 样本 fastp→shovill 组装；assembly 直入样本（已组装
 # FASTA）经 contigs_finalize 直接汇入同一 contigs 通道，下游规则无差别消费。
 
-SHOVILL_MINLEN = config["tools"]["shovill"]["minlen"]
-SHOVILL_RAM = config["tools"]["shovill"]["ram"]
-SHOVILL_DEPTH = config["tools"]["shovill"]["depth"]
+_SHOVILL_CFG = (config.get("tools") or {}).get("shovill") or {}
+SHOVILL_MINLEN = _SHOVILL_CFG.get("minlen", 500)
+SHOVILL_RAM = _SHOVILL_CFG.get("ram", 8)
+SHOVILL_DEPTH = _SHOVILL_CFG.get("depth", 100)
 
 
 def _effective_shovill_ram() -> int:
@@ -38,8 +39,8 @@ def _contigs_src(wc):
 
 rule assembly_shovill:
     input:
-        r1 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R1.fastq.gz",
-        r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz"
+        r1 = effective_r1,
+        r2 = effective_r2
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/shovill/contigs.fa"
     threads: _thread_cap(config["threads"])
@@ -65,7 +66,10 @@ rule contigs_finalize:
         contigs = str(WORKDIR) + "/{sample}/assembly/{sample}.fasta"
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        'mkdir -p "$(dirname {output.contigs:q})" && cp {input.src:q} {output.contigs:q}'
+        'mkdir -p "$(dirname {output.contigs:q})" && '
+        "rm -f {output.contigs:q} && "
+        "cp {input.src:q} {output.contigs:q} && "
+        "chmod u+w {output.contigs:q}"
 
 
 rule assembly_stats:
@@ -75,4 +79,4 @@ rule assembly_stats:
         stats = str(WORKDIR) + "/{sample}/assembly/assembly_stats.tsv"
     resources: mem_mb=_mem_mb("default_mb")
     shell:
-        "seqkit stats -T {input.contigs:q} > {output.stats:q}"
+        "seqkit stats -a -T {input.contigs:q} > {output.stats:q}"

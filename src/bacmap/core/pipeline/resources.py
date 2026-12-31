@@ -155,7 +155,11 @@ def _resolve_path(raw: str | Path, home: Path) -> Path:
 
 
 def _annotation_enabled(annotation: bool, config: dict[str, Any], env: Mapping[str, str]) -> bool:
-    configured = bool((config.get("tools", {}).get("annotation", {}) or {}).get("enabled", True))
+    raw_tools = config.get("tools")
+    tools_map = raw_tools if isinstance(raw_tools, Mapping) else {}
+    raw_ann = tools_map.get("annotation")
+    ann_map = raw_ann if isinstance(raw_ann, Mapping) else {}
+    configured = bool(ann_map.get("enabled", True))
     environment = str(env.get("BACMAP_ANNOTATION_ENABLED", "1")).strip().lower()
     return annotation and configured and environment not in _TRUTHY_OFF
 
@@ -253,12 +257,34 @@ def _gmlst_cache_roots(env: Mapping[str, str]) -> list[Path]:
     return roots
 
 
+_SAFE_GMLST_SCHEME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
 def _gmlst_scheme_path(scheme: str, roots: list[Path]) -> Path | None:
+    token = str(scheme or "").strip() if isinstance(scheme, str) else ""
+    if not token or ".." in token or not _SAFE_GMLST_SCHEME_RE.fullmatch(token):
+        return None
     for root in roots:
-        for provider_dir in sorted(root.iterdir()) if root.is_dir() else []:
-            candidate = provider_dir / scheme / ".meta.json"
-            if candidate.is_file():
-                return candidate.parent
+        try:
+            if not root.is_dir():
+                continue
+            provider_dirs = sorted(root.iterdir())
+        except OSError:
+            continue
+        for provider_dir in provider_dirs:
+            try:
+                resolved_provider = provider_dir.resolve()
+                candidate = provider_dir / token / ".meta.json"
+                resolved_candidate = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved_candidate.is_relative_to(resolved_provider):
+                continue
+            try:
+                if resolved_candidate.is_file():
+                    return candidate.parent
+            except OSError:
+                continue
     return None
 
 
@@ -280,19 +306,27 @@ def resolve_amrfinder_db(base: Path) -> Path | None:
     ``base/AMR_CDS.fa`` is used; incomplete subdirectories are ignored.
     """
     base = Path(base)
-    if base.is_dir():
-        valid_versions = [
-            path
-            for path in base.iterdir()
-            if path.is_dir() and (path / "AMR_CDS.fa").is_file()
-        ]
-        if valid_versions:
-            return max(
-                valid_versions,
-                key=lambda path: (_natural_version_key(path.name), path.name),
-            )
-    if (base / "AMR_CDS.fa").is_file():
-        return base
+    try:
+        entries = list(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        return None
+    valid_versions: list[Path] = []
+    for path in entries:
+        try:
+            if path.is_dir() and (path / "AMR_CDS.fa").is_file():
+                valid_versions.append(path)
+        except OSError:
+            continue
+    if valid_versions:
+        return max(
+            valid_versions,
+            key=lambda path: (_natural_version_key(path.name), path.name),
+        )
+    try:
+        if (base / "AMR_CDS.fa").is_file():
+            return base
+    except OSError:
+        return None
     return None
 
 
@@ -429,6 +463,8 @@ def preflight_resources(  # noqa: C901
     home = Path(home)
     env = dict(os.environ) if env is None else dict(env)
     config = workflow_config(home) if config is None else dict(config or {})
+    explicit_tax_val = taxonomy_validation is True
+    explicit_species_ladder = bool(species_mode) or (species_escalation is True)
     if taxonomy_validation is None:
         taxonomy_validation = bool(config.get("taxonomy_validation", False))
     if not species_mode:
@@ -483,10 +519,12 @@ def preflight_resources(  # noqa: C901
     from bacmap.core.analysis.species_modes import ladder_involves_gtdbtk
     from bacmap.core.analysis.taxonomy_env import taxonomy_env, taxonomy_env_bin
 
-    needs_validation = bool(taxonomy_validation)
+    needs_validation = bool(taxonomy_validation) and (
+        wants("taxonomy_validate") or explicit_tax_val
+    )
     ladder_gtdbtk = ladder_involves_gtdbtk(
         species_mode, bool(species_escalation), species_mode_max
-    )
+    ) and (wants("species") or explicit_species_ladder)
     needs_gtdbtk = needs_validation or ladder_gtdbtk
     if needs_validation or needs_gtdbtk:
         env_tax = taxonomy_env(env)
@@ -586,14 +624,21 @@ def preflight_resources(  # noqa: C901
 
     # ---- 注释（可选阶段） ------------------------------------------------
     if wants("annotation") and _annotation_enabled(annotation, config, env):
-        tools = config.get("tools", {}).get("annotation", {}) or {}
+        raw_tools = config.get("tools")
+        tools_map = raw_tools if isinstance(raw_tools, Mapping) else {}
+        raw_ann = tools_map.get("annotation")
+        tools = raw_ann if isinstance(raw_ann, Mapping) else {}
+        raw_bakta = tools.get("bakta")
+        bakta_cfg: Mapping[str, Any] = raw_bakta if isinstance(raw_bakta, Mapping) else {}
+        raw_eggnog = tools.get("eggnog")
+        eggnog_cfg: Mapping[str, Any] = raw_eggnog if isinstance(raw_eggnog, Mapping) else {}
         refs_root_raw = str(env.get("BACMAP_REFS_DIR") or "").strip()
         refs_root = (
             _resolve_path(refs_root_raw, home) if refs_root_raw else home / "refs"
         )
         bakta = _resolve_path(
             env.get("BACMAP_BAKTA_DB")
-            or tools.get("bakta", {}).get("db")
+            or bakta_cfg.get("db")
             or refs_root / "bakta" / "db-light",
             home,
         )
@@ -606,7 +651,7 @@ def preflight_resources(  # noqa: C901
         ))
         eggnog = _resolve_path(
             env.get("BACMAP_EGGNOG_DATA_DIR")
-            or tools.get("eggnog", {}).get("data_dir")
+            or eggnog_cfg.get("data_dir")
             or refs_root / "eggnog",
             home,
         )
@@ -669,13 +714,21 @@ def preflight_resources(  # noqa: C901
         allowed_gmlst_modes.update({"cgmlst", "wgmlst"})
     typing_wanted = bool(allowed_gmlst_modes)
 
-    def note_undeclared(sample: str, code: str | None, labels: list[str]) -> None:
+    def note_undeclared(
+        sample: str,
+        code: str | None,
+        labels: list[str],
+        declared_schemes: set[str],
+    ) -> None:
         """记录"catalog 有、但本物种没声明"的分型方案（每 scheme 只记一次）。"""
         nonlocal catalog
         if catalog is None:
             loader = gmlst_catalog_loader or _gmlst_catalog_snapshot
             catalog = loader()
-        for entry in _typing_scheme_candidates(catalog, labels):
+        wanted_modes = tuple(sorted(allowed_gmlst_modes))
+        for entry in _typing_scheme_candidates(catalog, labels, modes=wanted_modes):
+            if entry.name in declared_schemes:
+                continue
             item = pending.get(entry.name)
             if item is None:
                 pending[entry.name] = {
@@ -709,12 +762,15 @@ def preflight_resources(  # noqa: C901
                 detail="expects <cache>/<provider>/<scheme>/.meta.json",
             ))
 
-        # 反向检查（v1.10.46）：本物种一个分型方案都没声明，但上游 catalog 里
-        # 明明有 → 不失败，但必须让人看见，否则该步会静默写成 NO_SCHEME。
+        # 反向检查（v1.10.46）：本物种在本次请求的阶段内未声明分型方案，但上游
+        # catalog 里明明有 → 不失败，但必须让人看见，否则该步会静默写成 NO_SCHEME。
         if typing_wanted and not modes:
             labels = _species_labels(registry, code)
             if labels:
-                note_undeclared(sample, code, labels)
+                declared_schemes = {
+                    s for s in plan.schemes.values() if isinstance(s, str) and s
+                }
+                note_undeclared(sample, code, labels, declared_schemes)
 
         if wants("gspec") or wants("gspec_typing"):
             databases = selection.effective_gspec_databases(
@@ -724,6 +780,12 @@ def preflight_resources(  # noqa: C901
                 if database in PANEL_DATABASES:
                     continue
                 require_gspec(database, (sample,))
+        elif wants("dec_shigella"):
+            databases = selection.effective_gspec_databases(
+                code, sample=sample, registry=registry
+            )
+            if "eco_dec" in databases:
+                require_gspec("eco_dec", (sample,))
 
     # ---- SNP cohort 参考基因组（reads 且 >=2 样本才参与联合分析） ---------
     reads_by_group: dict[str, list[str]] = {}

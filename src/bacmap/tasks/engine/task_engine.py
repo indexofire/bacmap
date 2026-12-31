@@ -85,21 +85,12 @@ def _is_workflow_not_found(exc: Exception) -> bool:
     )
 
 
-def _plan_task_kill(
-    ps_out: str, task_id: str, own_pid: int, own_pgid: int
-) -> tuple[set[int], set[int]]:
-    """解析 ``ps -eo pid,ppid,pgid,cmd`` 输出，返回 ``(进程组, 定点PID)``。
-
-    匹配命令行携带本任务专属标记 ``runs/<task_id>``（Snakemake 管线及其
-    子进程）或 ``workspaces/<task_id>``（mine/advstats/DAG 沙箱容器）的行。
-    独立进程组（WorkflowRunner ``start_new_session``）→ killpg 整组终止；与
-    调用方同组的老版本遗留进程 → 退化为该 PID + 进程后代的定点杀，绝不按
-    进程名全局匹配（并发 analyze 任务与终端手跑的同名生信进程不能误伤）。
-    """
-    markers = (f"runs/{task_id}", f"workspaces/{task_id}")
-    procs: dict[int, int] = {}          # pid -> ppid
-    pgids: dict[int, int] = {}          # pid -> pgid
-    targets: list[tuple[int, int]] = []  # (pid, pgid) of matching processes
+def _parse_ps_table(
+    ps_out: str, markers: tuple[str, ...]
+) -> tuple[dict[int, int], dict[int, int], list[int]]:
+    procs: dict[int, int] = {}
+    pgids: dict[int, int] = {}
+    matched: list[int] = []
     for line in ps_out.splitlines():
         parts = line.strip().split(None, 3)
         if len(parts) < 4:
@@ -111,13 +102,43 @@ def _plan_task_kill(
         procs[pid] = ppid
         pgids[pid] = pgid
         if any(marker in parts[3] for marker in markers):
-            targets.append((pid, pgid))
+            matched.append(pid)
+    return procs, pgids, matched
+
+
+def _plan_task_kill(
+    ps_out: str,
+    task_id: str,
+    own_pid: int,
+    own_pgid: int,
+    *,
+    extra_pids: set[int] | None = None,
+) -> tuple[set[int], set[int]]:
+    """解析 ``ps -eo pid,ppid,pgid,cmd`` 输出，返回 ``(进程组, 定点PID)``。
+
+    匹配命令行携带本任务专属标记 ``runs/<task_id>``（Snakemake 管线及其
+    子进程）或 ``workspaces/<task_id>``（mine/advstats/DAG 沙箱容器）的行，
+    并合并 ``extra_pids``（如 cwd 落在 run/workspace 目录的直通子进程）作为
+    同等待遇的种子。独立进程组（WorkflowRunner/Sandbox ``start_new_session``）
+    → killpg 整组终止（带 TERM 宽限，且不重复放进 kill_pids 避免抢先 SIGKILL）；
+    与调用方同组的老版本遗留进程 → 退化为该 PID + 进程后代的定点杀，绝不按
+    进程名全局匹配（并发 analyze 任务与终端手跑的同名生信进程不能误伤）。
+    """
+    markers = (f"runs/{task_id}", f"workspaces/{task_id}")
+    procs, pgids, matched = _parse_ps_table(ps_out, markers)
+    seeds = list(dict.fromkeys(matched))
+    if extra_pids:
+        seed_set = set(seeds)
+        for pid in extra_pids:
+            if pid != own_pid and pid in pgids and pid not in seed_set:
+                seeds.append(pid)
+                seed_set.add(pid)
     children_by_ppid: dict[int, list[int]] = {}
     for child, ppid in procs.items():
         children_by_ppid.setdefault(ppid, []).append(child)
     kill_pgids: set[int] = set()
     kill_pids: set[int] = set()
-    for pid, _pgid in targets:
+    for pid in seeds:
         if pid == own_pid:
             continue
         queue, seen = [pid], {pid}
@@ -134,6 +155,7 @@ def _plan_task_kill(
                 if child not in seen and child != own_pid:
                     seen.add(child)
                     queue.append(child)
+    kill_pids = {pid for pid in kill_pids if pgids.get(pid, own_pgid) not in kill_pgids}
     return kill_pgids, kill_pids
 
 
@@ -180,10 +202,29 @@ def _task_process_targets(task_id: str) -> tuple[set[int], set[int]]:
 
     if not task_id:
         return set(), set()
+    own_pid = os.getpid()
+    own_pgid = os.getpgid(0)
+    cwd_pids = _proc_cwd_task_pids(task_id)
+    ps_out = _ps_snapshot()
     kill_pgids, kill_pids = _plan_task_kill(
-        _ps_snapshot(), task_id, os.getpid(), os.getpgid(0)
+        ps_out, task_id, own_pid, own_pgid, extra_pids=cwd_pids
     )
-    kill_pids |= _proc_cwd_task_pids(task_id)
+    seen_in_ps: set[int] = set()
+    for line in ps_out.splitlines():
+        parts = line.strip().split(None, 1)
+        if parts and parts[0].isdigit():
+            seen_in_ps.add(int(parts[0]))
+    for pid in cwd_pids:
+        if pid == own_pid or pid in seen_in_ps:
+            continue
+        try:
+            pid_pgid = os.getpgid(pid)
+        except OSError:
+            continue
+        if pid_pgid != own_pgid:
+            kill_pgids.add(pid_pgid)
+        elif pid_pgid not in kill_pgids:
+            kill_pids.add(pid)
     return kill_pgids, kill_pids
 
 
@@ -428,6 +469,12 @@ class DbosTaskEngine:
                 )
             except ValueError:
                 logger.warning("ignoring invalid callback_url for %s", new_id)
+        with self._conn() as conn:
+            pre_row = conn.execute(
+                "SELECT state FROM tasks WHERE task_id = ?", (new_id,)
+            ).fetchone()
+        if pre_row is None or str(pre_row["state"]) != TaskState.RUNNING.value:
+            return TaskId(new_id)
         try:
             with SetWorkflowID(new_id):
                 DBOS.start_workflow(workflows[task_type], p)
@@ -439,6 +486,19 @@ class DbosTaskEngine:
                 from_states=(TaskState.RUNNING.value,),
             )
             raise
+        with self._conn() as conn:
+            post_row = conn.execute(
+                "SELECT state, message FROM tasks WHERE task_id = ?", (new_id,)
+            ).fetchone()
+        if post_row is not None:
+            post_state = str(post_row["state"])
+            post_msg = str(post_row["message"] or "")
+            if post_state == TaskState.CANCELLED.value or (
+                post_state == TaskState.PAUSED.value
+                and not post_msg.startswith("checkpoint:")
+            ):
+                with contextlib.suppress(Exception):
+                    DBOS.cancel_workflow(new_id)
         return TaskId(new_id)
 
     def _has_pending_finalization(self, task_id: TaskId) -> bool:
@@ -783,13 +843,27 @@ class DbosTaskEngine:
                 f"task {task_id} is already {current_state!r}; "
                 "only non-terminal tasks can be cancelled"
             )
-        if row["workflow_id"]:
+        with self._conn() as conn:
+            post_row = conn.execute(
+                "SELECT state, workflow_id FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        still_cancelled = (
+            post_row is not None
+            and str(post_row["state"]) == TaskState.CANCELLED.value
+        )
+        wf_id = (
+            str(post_row["workflow_id"] or row["workflow_id"] or "")
+            if still_cancelled and post_row is not None
+            else ""
+        )
+        if wf_id:
             try:
-                DBOS.cancel_workflow(row["workflow_id"])
+                DBOS.cancel_workflow(wf_id)
             except Exception:
                 logger.warning("cancel: cancel_workflow %s failed", task_id, exc_info=True)
-        # v1.10.24：杀掉该任务遗留的生信/沙箱进程树。
-        _kill_task_pipeline_processes(str(task_id))
+        # v1.10.24：杀掉该任务遗留的生信/沙箱进程树（若已被并发 resume 接管则不误杀）。
+        if post_row is None or still_cancelled:
+            _kill_task_pipeline_processes(str(task_id))
 
     def pause(self, task_id: TaskId) -> None:
         """用户暂停（v1.10.22）：条件落库 paused 后再尽力取消工作流。
@@ -832,9 +906,18 @@ class DbosTaskEngine:
             raise ValueError(
                 f"task {task_id} state changed to {current_state!r}; cannot pause"
             )
-        if row["workflow_id"]:
+        with self._conn() as conn:
+            post_row = conn.execute(
+                "SELECT state, workflow_id FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        wf_id = (
+            str(post_row["workflow_id"] or row["workflow_id"] or "")
+            if post_row is not None and str(post_row["state"]) == TaskState.PAUSED.value
+            else ""
+        )
+        if wf_id:
             try:
-                DBOS.cancel_workflow(row["workflow_id"])
+                DBOS.cancel_workflow(wf_id)
             except Exception:  # 工作流可能已终态：以任务行为准
                 logger.warning("pause: cancel_workflow %s failed", task_id, exc_info=True)
 
@@ -952,29 +1035,39 @@ class DbosTaskEngine:
                 )
                 raise
             logger.debug("restart: delete_workflow %s absent (%s)", task_id, exc)
-        with self._conn() as conn:
-            cur_row = conn.execute(
-                "SELECT state FROM tasks WHERE task_id = ?", (str(task_id),)
-            ).fetchone()
-        if cur_row is None or str(cur_row["state"]) != TaskState.RUNNING.value:
+        self._bind_and_start_restarted_workflow(
+            task_id, workflow, params, label="restart"
+        )
+
+    def _bind_and_start_restarted_workflow(
+        self,
+        task_id: TaskId,
+        workflow: Any,
+        params: dict[str, Any],
+        *,
+        label: str,
+    ) -> None:
+        """旧工作流删除成功后先绑定 workflow_id 再启动新工作流（与 submit 对齐）。
+
+        避免快任务在 start_workflow 返回前即落终态导致后置 ``WHERE state = 'running'``
+        绑定命中 0 行、永久丢失 ``workflow_id`` 并误调 ``DBOS.cancel_workflow``。
+        """
+        with self._tx() as conn:
+            bound = (
+                conn.execute(
+                    "UPDATE tasks SET workflow_id = ?"
+                    " WHERE task_id = ? AND workflow_id = '' AND state = 'running'",
+                    (str(task_id), str(task_id)),
+                ).rowcount
+                > 0
+            )
+        if not bound:
             return
         try:
             with SetWorkflowID(str(task_id)):
                 DBOS.start_workflow(workflow, params)
-            with self._tx() as conn:
-                bound = (
-                    conn.execute(
-                        "UPDATE tasks SET workflow_id = ?"
-                        " WHERE task_id = ? AND workflow_id = '' AND state = 'running'",
-                        (str(task_id), str(task_id)),
-                    ).rowcount
-                    > 0
-                )
-            if not bound:
-                with contextlib.suppress(Exception):
-                    DBOS.cancel_workflow(str(task_id))
         except Exception as exc:
-            logger.exception("restart: start_workflow %s failed", task_id)
+            logger.exception("%s: start_workflow %s failed", label, task_id)
             self._transition(
                 task_id,
                 TaskState.FAILED,
@@ -982,6 +1075,19 @@ class DbosTaskEngine:
                 from_states=(TaskState.RUNNING.value,),
             )
             raise
+        with self._conn() as conn:
+            post_row = conn.execute(
+                "SELECT state, message FROM tasks WHERE task_id = ?", (str(task_id),)
+            ).fetchone()
+        if post_row is not None:
+            post_state = str(post_row["state"])
+            post_msg = str(post_row["message"] or "")
+            if post_state == TaskState.CANCELLED.value or (
+                post_state == TaskState.PAUSED.value
+                and not post_msg.startswith("checkpoint:")
+            ):
+                with contextlib.suppress(Exception):
+                    DBOS.cancel_workflow(str(task_id))
 
     def restart_for_approval(self, task_id: TaskId) -> None:
         """代码审核通过后重启 DAG 工作流（AWAITING_APPROVAL → RUNNING）。"""
@@ -1201,35 +1307,9 @@ class DbosTaskEngine:
                     )
                     raise
                 logger.debug("approve: delete_workflow %s absent (%s)", task_id, exc)
-            with self._conn() as conn:
-                cur_row = conn.execute(
-                    "SELECT state FROM tasks WHERE task_id = ?", (str(task_id),)
-                ).fetchone()
-            if cur_row is not None and str(cur_row["state"]) == TaskState.RUNNING.value:
-                try:
-                    with SetWorkflowID(str(task_id)):
-                        DBOS.start_workflow(workflow, restart_params)
-                    with self._tx() as conn:
-                        bound = (
-                            conn.execute(
-                                "UPDATE tasks SET workflow_id = ?"
-                                " WHERE task_id = ? AND workflow_id = '' AND state = 'running'",
-                                (str(task_id), str(task_id)),
-                            ).rowcount
-                            > 0
-                        )
-                    if not bound:
-                        with contextlib.suppress(Exception):
-                            DBOS.cancel_workflow(str(task_id))
-                except Exception as exc:
-                    logger.exception("approve: start_workflow %s failed", task_id)
-                    self._transition(
-                        task_id,
-                        TaskState.FAILED,
-                        f"workflow start failed: {type(exc).__name__}: {exc}"[:500],
-                        from_states=(TaskState.RUNNING.value,),
-                    )
-                    raise
+            self._bind_and_start_restarted_workflow(
+                task_id, workflow, restart_params, label="approve"
+            )
         if finalizer_call is not None:
             finalizer, task_type = finalizer_call
             try:
@@ -1259,19 +1339,78 @@ class DbosTaskEngine:
 
         原来只有显式 ``status(task_id)`` 才迁移状态，于是 TUI/Web 的**列表视图**
         （走 ``list_tasks``/``count_states``）会永远显示 running——即便工作流早已
-        以 FAILED/AWAITING_APPROVAL/SUCCEEDED 结束。
+        以 FAILED/AWAITING_APPROVAL/SUCCEEDED 结束。这里单次读连接筛出非
+        finalization 窗口的 running 任务，仅在工作流已结束时写库，避免每轮对账
+        反复开关连接并运行被丢弃的全表 progress/ETA 扫描。
         """
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT task_id FROM tasks WHERE state = ?"
-                " AND workflow_id IS NOT NULL AND workflow_id != ''",
-                (TaskState.RUNNING.value,),
-            ).fetchall()
+            has_fin = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type='table' AND name='approval_finalizations'"
+                ).fetchone()
+            )
+            if has_fin:
+                rows = conn.execute(
+                    "SELECT task_id, workflow_id, message FROM tasks"
+                    " WHERE state = ? AND workflow_id IS NOT NULL AND workflow_id != ''"
+                    " AND NOT EXISTS (SELECT 1 FROM approval_finalizations"
+                    " WHERE task_id = tasks.task_id AND status = 'pending')",
+                    (TaskState.RUNNING.value,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT task_id, workflow_id, message FROM tasks"
+                    " WHERE state = ? AND workflow_id IS NOT NULL AND workflow_id != ''",
+                    (TaskState.RUNNING.value,),
+                ).fetchall()
+        if not rows:
+            return
+        from bacmap.config import debug_mode
+
+        auto_approve = debug_mode()
         for row in rows:
+            tid = TaskId(str(row["task_id"]))
+            wf_id = str(row["workflow_id"])
+            cur_msg: str | None = row["message"]
             try:
-                self.status(TaskId(str(row["task_id"])))
+                outcome: tuple[TaskState, str | None] | None = None
+                try:
+                    handle: Any = DBOS.retrieve_workflow(wf_id)
+                    if handle is not None:
+                        raw_status = handle.get_status()
+                        ws = str(getattr(raw_status, "status", raw_status)).upper()
+                        if ws == "SUCCESS":
+                            raw_result = handle.get_result()
+                            result = raw_result if isinstance(raw_result, dict) else {}
+                        else:
+                            result = {}
+                        outcome = _map_workflow_outcome(ws, result, cur_msg)
+                except Exception:
+                    logger.warning("retrieve_workflow failed for %s", wf_id, exc_info=True)
+                if outcome is None:
+                    continue
+                next_state, next_message = outcome
+                transitioned = self._transition_from_running(
+                    tid, next_state.value, next_message
+                )
+                if (
+                    transitioned
+                    and auto_approve
+                    and next_state == TaskState.AWAITING_APPROVAL
+                ):
+                    self.approve(
+                        tid,
+                        Approval(
+                            approver="debug:auto-approve",
+                            decision="approve",
+                            signature="DEBUG_MODE",
+                            comment="auto-approved by debug mode",
+                            at=datetime.now(UTC),
+                        ),
+                    )
             except Exception:  # 对账失败不得影响列表读取
-                logger.warning("reconcile failed for %s", row["task_id"], exc_info=True)
+                logger.warning("reconcile failed for %s", tid, exc_info=True)
 
     def list_tasks(
         self,

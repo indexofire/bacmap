@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -20,15 +21,15 @@ import stat
 import sys
 import tempfile
 import zipfile
-from contextlib import closing
-from datetime import UTC, datetime
+from contextlib import closing, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
 from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
-from bacmap.store._sqlite import sqlite_ro_uri
+from bacmap.store._sqlite import sqlite_session
 
 _DB_NAMES = (
     "tasks.sqlite",
@@ -67,9 +68,11 @@ def collect_checks(home: Path) -> list[dict[str, str]]:
     if not home.is_dir():
         return [_check("home", "fail", T(f"Directory not found: {home}", f"目录不存在：{home}"))]
     try:
-        probe = home / ".doctor-write-probe"
-        probe.write_text("ok")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(
+            dir=home, prefix=".doctor-write-probe-", delete=True
+        ) as probe:
+            probe.write(b"ok")
+            probe.flush()
         checks.append(_check("home", "ok", str(home)))
     except OSError as exc:
         checks.append(_check("home", "fail", T(f"not writable: {exc}", f"不可写：{exc}")))
@@ -275,14 +278,65 @@ _BACKUP_RECURSIVE_DIRS = (
 _SENSITIVE_MODE_PATHS = frozenset({"personal.json", "web.env"})
 
 
+def _has_symlink_ancestor(path: Path, base: Path) -> bool:
+    """Return True if ``path`` or any directory between ``base`` and ``path`` is a symlink."""
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return True
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _walk_confined_files(
+    root: Path, home: Path, home_root: Path, *, name_filter: str | None = None
+) -> list[Path]:
+    if root.is_symlink() or not root.is_dir() or _has_symlink_ancestor(root, home):
+        return []
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        if current.is_symlink() or _has_symlink_ancestor(current, home):
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(
+            d for d in dirnames if not (current / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            if name_filter is not None and fname != name_filter:
+                continue
+            cand = current / fname
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                if not cand.resolve().is_relative_to(home_root):
+                    continue
+            except OSError:
+                continue
+            found.append(cand)
+    return found
+
+
 def _iter_backup_files(home: Path) -> list[Path]:
     files: list[Path] = []
     seen: set[Path] = set()
+    home_root = home.resolve()
 
-    def _add(p: Path) -> None:
+    def _add(p: Path, *, allow_external: bool = False) -> None:
         if p.is_symlink() or not p.is_file():
             return
-        resolved = p.resolve()
+        if not allow_external and _has_symlink_ancestor(p, home):
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return
+        if not allow_external and not resolved.is_relative_to(home_root):
+            return
         if resolved not in seen:
             seen.add(resolved)
             files.append(p)
@@ -290,19 +344,17 @@ def _iter_backup_files(home: Path) -> list[Path]:
     from bacmap.config import config_path
 
     cfg = config_path(home)
-    _add(cfg)
+    _add(cfg, allow_external=not cfg.is_relative_to(home))
     for name in _DB_NAMES:
         _add(home / name)
     _add(home / "refs" / "manifest.json")
-    runs_dir = home / "runs"
-    if runs_dir.is_dir() and not runs_dir.is_symlink():
-        for p in sorted(runs_dir.rglob("run_manifest.json")):
-            _add(p)
+    for p in _walk_confined_files(
+        home / "runs", home, home_root, name_filter="run_manifest.json"
+    ):
+        _add(p)
     for rel_dir in _BACKUP_RECURSIVE_DIRS:
-        root = home / rel_dir
-        if root.is_dir() and not root.is_symlink():
-            for p in sorted(root.rglob("*")):
-                _add(p)
+        for p in _walk_confined_files(home / rel_dir, home, home_root):
+            _add(p)
     for rel_file in _BACKUP_EXTRA_FILES:
         _add(home / rel_file)
     return files
@@ -345,7 +397,10 @@ def _sha256_file(path: Path) -> str:
 
 
 def _snapshot(db: Path, target: Path) -> None:
-    with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(target)) as dst:
+    with (
+        closing(sqlite3.connect(db, timeout=30.0)) as src,
+        closing(sqlite3.connect(target, timeout=30.0)) as dst,
+    ):
         src.backup(dst)
         # 确保备份快照为自包含 DELETE 日志模式，不携带 WAL 模式头。
         dst.execute("PRAGMA journal_mode = DELETE")
@@ -353,11 +408,31 @@ def _snapshot(db: Path, target: Path) -> None:
 
 
 def backup(args: argparse.Namespace) -> None:
-    home = Path(args.home)
-    out = Path(args.out)
+    home = Path(args.home).expanduser()
+    out = Path(args.out).expanduser()
     if not home.is_dir():
         raise SystemExit(T(f"Directory not found: {home}", f"目录不存在：{home}"))
+    if out.is_symlink():
+        raise SystemExit(
+            T(
+                f"backup output must not be a symlink: {out}",
+                f"备份输出路径不能是符号链接：{out}",
+            )
+        )
+    if out.exists() and out.is_dir():
+        raise SystemExit(
+            T(
+                f"backup output is a directory: {out}",
+                f"备份输出路径是目录：{out}",
+            )
+        )
     out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".bacmap-backup-", suffix=".zip.tmp", dir=str(out.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    excluded = {tmp_path.resolve(), out.resolve()}
     entries: list[dict[str, Any]] = []
     result_links: list[dict[str, str]] = []
 
@@ -382,32 +457,47 @@ def backup(args: argparse.Namespace) -> None:
             }
         )
 
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        for path in _iter_backup_files(home):
-            # 活动配置可能位于 XDG 路径（不在 home 下，ADR-03 解析顺序）：
-            # home 内的保持相对路径；home 外的（仅 config.toml 会这样）按扁平名
-            # 写入，恢复时落到 home/config.toml，恰好接回解析优先级第 2 位。
-            rel = path.relative_to(home).as_posix() if path.is_relative_to(home) else path.name
-            add_file(z, path, rel)
-        if args.with_results:
-            results = home / "results"
-            if results.is_dir():
-                for p in sorted(results.rglob("*")):
-                    if p.is_file() and not p.is_symlink():
-                        add_file(z, p, p.relative_to(home).as_posix())
-                result_links = _collect_result_links(home)
-        manifest: dict[str, Any] = {
-            "schema": "bacmap.backup_manifest/1",
-            "created_at": datetime.now(UTC).isoformat(),
-            "source_home": str(home.expanduser().resolve()),
-            "files": entries,
-        }
-        if result_links:
-            manifest["result_links"] = result_links
-        z.writestr(
-            _BACKUP_MANIFEST,
-            json.dumps(manifest, ensure_ascii=False, indent=2),
-        )
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for path in _iter_backup_files(home):
+                if path.resolve() in excluded:
+                    continue
+                # 活动配置可能位于 XDG 路径（不在 home 下，ADR-03 解析顺序）：
+                # home 内的保持相对路径；home 外的（仅 config.toml 会这样）按扁平名
+                # 写入，恢复时落到 home/config.toml，恰好接回解析优先级第 2 位。
+                rel = (
+                    path.relative_to(home).as_posix()
+                    if path.is_relative_to(home)
+                    else path.name
+                )
+                add_file(z, path, rel)
+            if args.with_results:
+                results = home / "results"
+                home_root = home.resolve()
+                if results.is_dir() and not results.is_symlink():
+                    for p in _walk_confined_files(results, home, home_root):
+                        if p.resolve() not in excluded:
+                            add_file(z, p, p.relative_to(home).as_posix())
+                    result_links = _collect_result_links(home)
+            manifest: dict[str, Any] = {
+                "schema": "bacmap.backup_manifest/1",
+                "created_at": datetime.now(UTC).isoformat(),
+                "source_home": str(home.resolve()),
+                "files": entries,
+            }
+            if result_links:
+                manifest["result_links"] = result_links
+            z.writestr(
+                _BACKUP_MANIFEST,
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+            )
+        with tmp_path.open("r+b") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, out)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     count = len(entries)
     safe_print(T(f"Backed up {count} files → {out}", f"已备份 {count} 个文件 → {out}"))
 
@@ -470,7 +560,15 @@ def _safe_extract(z: zipfile.ZipFile, target: Path) -> set[str]:
                             f"备份包含非法路径：{info.filename!r}",
                         )
                     )
-                dest_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+                    raise SystemExit(
+                        T(
+                            f"backup contains conflicting file/directory path: {info.filename!r}",
+                            f"备份包含文件与目录同名冲突路径：{info.filename!r}",
+                        )
+                    ) from exc
             continue
         norm = _validate_archive_member_path(info.filename)
         if norm in extracted:
@@ -488,9 +586,17 @@ def _safe_extract(z: zipfile.ZipFile, target: Path) -> set[str]:
                     f"备份包含非法路径：{info.filename!r}",
                 )
             )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with z.open(info, "r") as src, dest.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info, "r") as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+            raise SystemExit(
+                T(
+                    f"backup contains conflicting file/directory path: {info.filename!r}",
+                    f"备份包含文件与目录同名冲突路径：{info.filename!r}",
+                )
+            ) from exc
         extracted.add(norm)
     return extracted
 
@@ -501,7 +607,9 @@ def _verify_dbs(target: Path) -> None:
         if not db.is_file():
             continue
         try:
-            with closing(sqlite3.connect(db)) as conn:
+            with sqlite_session(
+                db, timeout=30.0, wal=False, foreign_keys=False, row_factory=False
+            ) as conn:
                 row = conn.execute("PRAGMA integrity_check").fetchone()
         except sqlite3.Error as exc:
             raise SystemExit(
@@ -683,8 +791,9 @@ def _relocate_research_db(
     )
     prefix = old + "/"
     try:
-        conn = sqlite3.connect(db)
-        try:
+        with sqlite_session(
+            db, timeout=30.0, wal=False, foreign_keys=False, row_factory=False
+        ) as conn:
             present = {
                 str(row[0])
                 for row in conn.execute(
@@ -711,8 +820,6 @@ def _relocate_research_db(
                             f"UPDATE {table} SET {column} = ? WHERE rowid = ?",  # noqa: S608
                             (updated, rowid),
                         )
-        finally:
-            conn.close()
     except sqlite3.Error as exc:
         raise SystemExit(
             T(
@@ -767,8 +874,9 @@ def _verify_research_references(
     problems: list[str] = []
     checked = 0
     try:
-        conn = sqlite3.connect(sqlite_ro_uri(db), uri=True)
-        try:
+        with sqlite_session(
+            db, read_only=True, timeout=30.0, row_factory=False
+        ) as conn:
             present = {
                 str(row[0])
                 for row in conn.execute(
@@ -803,8 +911,6 @@ def _verify_research_references(
                         actual = _sha256_file(target_file)
                         if not hmac.compare_digest(actual, str(expected)):
                             problems.append(f"hash mismatch {table}: {raw_path}")
-        finally:
-            conn.close()
     except sqlite3.Error as exc:
         raise SystemExit(
             T(
@@ -925,10 +1031,18 @@ def restore(args: argparse.Namespace) -> None:
     source = getattr(args, "src", None) or getattr(args, "from_zip", None)
     if not source:
         raise SystemExit(T("restore requires --from", "restore 需要 --from"))
-    src = Path(source)
-    target = Path(args.home)
+    src = Path(source).expanduser()
+    target = Path(args.home).expanduser()
     if not src.is_file():
         raise SystemExit(T(f"backup file not found: {src}", f"备份文件不存在：{src}"))
+    _reject_symlink(target)
+    if target.exists() and not target.is_dir():
+        raise SystemExit(
+            T(
+                f"restore target is not a directory: {target}",
+                f"恢复目标不是目录：{target}",
+            )
+        )
     if target.exists() and any(target.iterdir()) and not args.force:
         raise SystemExit(
             T(
@@ -978,6 +1092,15 @@ def events_prune(args: argparse.Namespace) -> None:
                 f"--days 不能为负：{args.days!r}",
             )
         )
+    try:
+        datetime.now(UTC) - timedelta(days=args.days)
+    except OverflowError as exc:
+        raise SystemExit(
+            T(
+                f"--days is out of range, got {args.days!r}",
+                f"--days 超出有效范围：{args.days!r}",
+            )
+        ) from exc
     db = Path(args.home) / "tasks.sqlite"
     if not db.is_file():
         raise SystemExit(T(f"tasks.sqlite not found: {db}", f"tasks.sqlite 不存在：{db}"))
@@ -1017,6 +1140,56 @@ def results_migrate(args: argparse.Namespace) -> None:
     )
 
 
+def _existing_strain_ids_ro(gom_db: Path) -> set[str]:
+    if not gom_db.is_file():
+        return set()
+    try:
+        with sqlite_session(
+            gom_db, read_only=True, timeout=30.0, row_factory=False
+        ) as conn:
+            rows = conn.execute("SELECT strain_id FROM strain_genotype_index").fetchall()
+            return {str(row[0]) for row in rows if row and row[0]}
+    except sqlite3.Error:
+        return set()
+
+
+def _scan_reindex_candidates(home: Path) -> list[tuple[str, Path, dict[str, Any]]]:
+    results = home / "results"
+    if results.is_symlink() or not results.is_dir():
+        return []
+    results_root = results.resolve()
+    files = sorted(results.glob("*/report/*_summary.json"))
+    seen: set[str] = set()
+    candidates: list[tuple[str, Path, dict[str, Any]]] = []
+    for path in files:
+        sample_dir = path.parent.parent
+        sample = sample_dir.name
+        if sample == "runs" or path.name != f"{sample}_summary.json" or sample in seen:
+            continue
+        try:
+            resolved_sample = sample_dir.resolve()
+            resolved_report = path.parent.resolve()
+            resolved_path = path.resolve()
+        except OSError:
+            continue
+        if not (
+            resolved_sample.is_relative_to(results_root)
+            and resolved_report.is_relative_to(results_root)
+            and resolved_path.is_relative_to(results_root)
+        ):
+            continue
+        if not resolved_path.is_file():
+            continue
+        seen.add(sample)
+        try:
+            data = json.loads(resolved_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            candidates.append((sample, resolved_path, data))
+    return candidates
+
+
 def results_reindex(args: argparse.Namespace) -> None:
     """从现有 final summary 回填菌株特征索引（v1.10.32，历史结果兼容）。
 
@@ -1026,32 +1199,36 @@ def results_reindex(args: argparse.Namespace) -> None:
     GOM 对象、不改原始结果。已存在的菌株默认跳过，``--force`` 覆盖。
     """
     from bacmap.core.analysis.assembly_qc import summary_metrics
-    from bacmap.store.catalog import library_identity
+    from bacmap.store.catalog import library_identities, library_identity
     from bacmap.store.strain_index import StrainGenotypeIndex, _extract_genotype
 
     home = Path(args.home)
-    results = home / "results"
-    files = sorted(results.glob("*/report/*_summary.json"))
-    seen: set[str] = set()
-    candidates: list[tuple[str, Path, dict[str, Any]]] = []
-    for path in files:
-        sample = path.parent.parent.name
-        if path.name != f"{sample}_summary.json" or sample in seen:
-            continue
-        seen.add(sample)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(data, dict):
-            candidates.append((sample, path, data))
+    candidates = _scan_reindex_candidates(home)
 
-    idx = StrainGenotypeIndex(home / "gom.sqlite")
+    gom_db = home / "gom.sqlite"
+    idx: StrainGenotypeIndex | None = None
+    existing_ro: set[str] = set()
+    if args.dry_run:
+        existing_ro = _existing_strain_ids_ro(gom_db)
+    else:
+        idx = StrainGenotypeIndex(gom_db)
+
+    identities_map: dict[str, dict[str, str]] | None = None
+    if candidates:
+        try:
+            identities_map = library_identities(home, [s for s, _, _ in candidates])
+        except (OSError, ValueError, sqlite3.Error):
+            identities_map = None
+
     inserted = skipped = failed = backfilled = 0
     backfill_mode = bool(getattr(args, "backfill_metadata", False))
     try:
         for sample, path, summary in candidates:
-            existing = idx.get_profile(sample) is not None
+            existing = (
+                sample in existing_ro
+                if idx is None
+                else idx.get_profile(sample) is not None
+            )
             if existing and not args.force and not backfill_mode:
                 skipped += 1
                 continue
@@ -1072,14 +1249,32 @@ def results_reindex(args: argparse.Namespace) -> None:
                 genotype = _extract_genotype(payload)
                 steps = summary.get("steps") if isinstance(summary.get("steps"), dict) else {}
                 metrics = summary_metrics(steps or {})
-                identity = library_identity(home, sample)
+                identity = (
+                    identities_map[sample]
+                    if identities_map is not None and sample in identities_map
+                    else library_identity(home, sample)
+                )
                 genes = genotype["amr_genes"]
                 size_raw = metrics.get("genome_size")
                 contigs_raw = metrics.get("contigs")
                 gc_raw = metrics.get("gc_pct")
-                genome_size = size_raw if isinstance(size_raw, int) else None
-                contigs = contigs_raw if isinstance(contigs_raw, int) else None
-                gc_pct = float(gc_raw) if isinstance(gc_raw, (int, float)) else None
+                genome_size = (
+                    size_raw
+                    if isinstance(size_raw, int) and not isinstance(size_raw, bool)
+                    else None
+                )
+                contigs = (
+                    contigs_raw
+                    if isinstance(contigs_raw, int) and not isinstance(contigs_raw, bool)
+                    else None
+                )
+                gc_pct = (
+                    float(gc_raw)
+                    if isinstance(gc_raw, (int, float))
+                    and not isinstance(gc_raw, bool)
+                    and math.isfinite(float(gc_raw))
+                    else None
+                )
                 n_card = sum(
                     1
                     for g in genes
@@ -1103,7 +1298,7 @@ def results_reindex(args: argparse.Namespace) -> None:
                 specimen_id = identity["specimen_id"]
                 isolate_id = identity["isolate_id"]
                 owner_user_id = identity["owner_user_id"]
-                if args.dry_run:
+                if args.dry_run or idx is None:
                     if existing and backfill_mode and not args.force:
                         backfilled += 1
                     else:
@@ -1156,7 +1351,8 @@ def results_reindex(args: argparse.Namespace) -> None:
             except (OSError, ValueError, sqlite3.Error):
                 failed += 1
     finally:
-        idx.close()
+        if idx is not None:
+            idx.close()
 
     result = {
         "scanned": len(candidates),

@@ -26,16 +26,20 @@ const searchTruncated = ref(false)
 const scanProgress = ref('')
 let timer: ReturnType<typeof setTimeout> | undefined
 let requestSeq = 0
+let selectedFetchSeq = 0
+let unmounted = false
 
 const isSearching = computed(() => query.value.trim().length > 0)
 
+const visibleRuns = computed<RunRow[]>(() => normalizeRuns(runs.value))
+
 const selected = computed<RunRow | null>(() => {
   if (!props.modelValue) return null
-  return (
+  const cached =
     runs.value.find((run) => run.run_id === props.modelValue) ??
-    runCache.value[props.modelValue] ??
-    fetchedSelected.value
-  )
+    runCache.value[props.modelValue]
+  if (cached) return cached
+  return fetchedSelected.value?.run_id === props.modelValue ? fetchedSelected.value : null
 })
 
 function normalizeRuns(items: RunRow[]): RunRow[] {
@@ -49,12 +53,15 @@ function remember(items: RunRow[]) {
   runCache.value = next
 }
 
-async function fetchSelected(id: string) {
+async function fetchSelected(id: string, seq: number) {
   if (!id || runCache.value[id] || runs.value.some((run) => run.run_id === id)) return
   try {
     const run = await api.getRun(id)
+    if (unmounted) return
     remember([run])
-    if (props.modelValue === id) fetchedSelected.value = run
+    if (seq === selectedFetchSeq && props.modelValue === id) {
+      fetchedSelected.value = run
+    }
   } catch {
     // 已选 run 不在当前列表时仍允许清除选择。
   }
@@ -63,11 +70,25 @@ async function fetchSelected(id: string) {
 watch(
   () => props.modelValue,
   (id) => {
-    if (id) void fetchSelected(id)
+    selectedFetchSeq += 1
+    if (fetchedSelected.value && fetchedSelected.value.run_id !== id) {
+      fetchedSelected.value = null
+    }
+    if (id) void fetchSelected(id, selectedFetchSeq)
     else fetchedSelected.value = null
   },
   { immediate: true },
 )
+
+function cancelActiveRequest() {
+  if (timer) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+  requestSeq += 1
+  loading.value = false
+  scanProgress.value = ''
+}
 
 async function loadInitial() {
   const seq = ++requestSeq
@@ -77,20 +98,20 @@ async function loadInitial() {
   scanProgress.value = ''
   try {
     const page = await api.runsPage(0, RUN_PAGE_LIMIT, 'started_at', 'desc')
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     remember(page.items)
     const candidates = includeIncomplete.value
       ? page.items
       : page.items.filter((run) => run.usable !== false)
-    runs.value = normalizeRuns(candidates)
+    runs.value = candidates
     total.value = page.total
     loadedCount.value = page.items.length
     hadMore.value = page.items.length > 0 && page.items.length < page.total
   } catch (err) {
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     error.value = err instanceof Error ? err.message : '加载运行记录失败'
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (!unmounted && seq === requestSeq) loading.value = false
   }
 }
 
@@ -101,21 +122,21 @@ async function loadMore() {
   error.value = ''
   try {
     const page = await api.runsPage(loadedCount.value, RUN_PAGE_LIMIT, 'started_at', 'desc')
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     remember(page.items)
     const candidates = includeIncomplete.value
       ? page.items
       : page.items.filter((run) => run.usable !== false)
     const known = new Set(runs.value.map((run) => run.run_id))
-    runs.value = [...runs.value, ...normalizeRuns(candidates).filter((run) => !known.has(run.run_id))]
+    runs.value = [...runs.value, ...candidates.filter((run) => !known.has(run.run_id))]
     total.value = page.total
     loadedCount.value += page.items.length
     hadMore.value = page.items.length > 0 && loadedCount.value < page.total
   } catch (err) {
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     error.value = err instanceof Error ? err.message : '加载更多运行记录失败'
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (!unmounted && seq === requestSeq) loading.value = false
   }
 }
 
@@ -136,24 +157,26 @@ async function searchAll() {
       query: q,
       includeIncomplete: includeIncomplete.value,
       maxMatches: SEARCH_MATCH_LIMIT,
-      isCancelled: () => seq !== requestSeq,
+      isCancelled: () => unmounted || !open.value || seq !== requestSeq,
       onPage: (loaded, all) => {
-        if (seq === requestSeq) scanProgress.value = `正在搜索全部运行记录… ${loaded}/${all}`
+        if (!unmounted && seq === requestSeq) {
+          scanProgress.value = `正在搜索全部运行记录… ${loaded}/${all}`
+        }
       },
     })
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     remember(result.items)
-    runs.value = normalizeRuns(result.items)
+    runs.value = result.items
     total.value = result.total
     loadedCount.value = result.scanned
     searchTruncated.value = result.truncated
     scanProgress.value = ''
   } catch (err) {
-    if (seq !== requestSeq) return
+    if (unmounted || seq !== requestSeq) return
     error.value = err instanceof Error ? err.message : '搜索运行记录失败'
     scanProgress.value = ''
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (!unmounted && seq === requestSeq) loading.value = false
   }
 }
 
@@ -161,7 +184,7 @@ function scheduleReload() {
   if (timer) clearTimeout(timer)
   timer = setTimeout(() => {
     timer = undefined
-    if (!open.value) return
+    if (unmounted || !open.value) return
     if (isSearching.value) void searchAll()
     else void loadInitial()
   }, 250)
@@ -174,6 +197,7 @@ watch([query, includeIncomplete], () => {
 
 watch(open, (value) => {
   if (value) scheduleReload()
+  else cancelActiveRequest()
 })
 
 function label(run: RunRow): string {
@@ -189,6 +213,7 @@ function samplePreview(run: RunRow): string {
 }
 
 function pick(runId: string): void {
+  cancelActiveRequest()
   emit('update:modelValue', runId)
   open.value = false
   query.value = ''
@@ -200,8 +225,9 @@ function clear(): void {
 }
 
 onBeforeUnmount(() => {
-  if (timer) clearTimeout(timer)
-  requestSeq += 1
+  unmounted = true
+  selectedFetchSeq += 1
+  cancelActiveRequest()
 })
 </script>
 
@@ -256,11 +282,11 @@ onBeforeUnmount(() => {
         <input v-model="includeIncomplete" type="checkbox" />
         显示失败/未完成 run（仅供排查或重分析）
       </label>
-      <p v-if="loading || scanProgress" class="card__hint" style="padding: 0 10px 8px" role="status">
+      <p v-if="loading || scanProgress" class="card__hint run-picker__status" role="status">
         <span v-if="loading" class="spinner" />
         {{ scanProgress || (isSearching ? '正在搜索…' : '加载中…') }}
       </p>
-      <p v-if="error" class="form-error" style="margin: 0 10px 8px" role="alert">
+      <p v-if="error" class="form-error run-picker__error" role="alert">
         {{ error }}
         <button
           class="btn btn--ghost btn--sm"
@@ -270,7 +296,7 @@ onBeforeUnmount(() => {
       </p>
       <div class="run-picker__list">
         <button
-          v-for="run in runs"
+          v-for="run in visibleRuns"
           :key="run.run_id"
           type="button"
           class="run-picker__row"
@@ -289,24 +315,24 @@ onBeforeUnmount(() => {
             <span v-else-if="run.task_id" class="muted">task {{ shortId(run.task_id, 10) }}</span>
           </span>
         </button>
-        <p v-if="!loading && !error && !runs.length" class="card__hint" style="padding: 12px">
+        <p v-if="!loading && !error && !visibleRuns.length" class="card__hint run-picker__empty-msg">
           {{
             isSearching
               ? '全部运行记录中没有匹配项；换个样本编号或日期试试。'
               : '还没有可用的运行记录。'
           }}
         </p>
-        <div v-if="!isSearching && hadMore" class="card__hint" style="padding: 8px 10px">
+        <div v-if="!isSearching && hadMore" class="card__hint run-picker__foot">
           已显示最近 {{ loadedCount }} / 共 {{ total }} 条
           <button class="link-btn" type="button" :disabled="loading" @click="loadMore"><Icon name="chevron-down" :size="14" />加载更多</button>
         </div>
-        <p v-else-if="!isSearching && loadedCount < total" class="card__hint" style="padding: 8px 10px">
+        <p v-else-if="!isSearching && loadedCount < total" class="card__hint run-picker__foot">
           当前显示最近 {{ loadedCount }} / 共 {{ total }} 条；输入关键词可搜索全部运行记录。
         </p>
-        <p v-if="isSearching && searchTruncated" class="card__hint" style="padding: 8px 10px">
+        <p v-if="isSearching && searchTruncated" class="card__hint run-picker__foot">
           匹配超过 {{ SEARCH_MATCH_LIMIT }} 条，仅显示前 {{ SEARCH_MATCH_LIMIT }} 条；请细化关键词。
         </p>
-        <p v-else-if="isSearching && !searchTruncated && runs.length" class="card__hint" style="padding: 8px 10px">
+        <p v-else-if="isSearching && !searchTruncated && visibleRuns.length" class="card__hint run-picker__foot">
           已扫描全部 {{ total }} 条运行记录。
         </p>
       </div>
@@ -319,11 +345,13 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 8px;
 }
+
 .run-picker__selected {
   display: flex;
   align-items: stretch;
   gap: 6px;
 }
+
 .run-picker__current,
 .run-picker__empty {
   display: flex;
@@ -331,26 +359,53 @@ onBeforeUnmount(() => {
   gap: 8px;
   width: 100%;
   min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-control);
+  min-height: 38px;
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
   background: var(--surface);
   color: var(--text-2);
+  font-size: var(--fs-sm);
   text-align: left;
   cursor: pointer;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out),
+    box-shadow var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
+
 .run-picker__current:hover,
 .run-picker__empty:hover {
-  border-color: var(--accent-line);
+  border-color: var(--control-border-hover);
+  background: var(--surface-hover);
+  color: var(--text-1);
 }
+
+.run-picker__current:focus-visible,
+.run-picker__empty:focus-visible,
+.run-picker__clear:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 .run-picker__empty {
   color: var(--text-3);
 }
+
+.run-picker__empty .icon:last-child {
+  margin-left: auto;
+}
+
 .run-picker__date {
   color: var(--text-1);
   font-size: var(--fs-xs);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums lining-nums;
   white-space: nowrap;
 }
+
 .run-picker__samples {
   flex: 1;
   min-width: 0;
@@ -358,104 +413,209 @@ onBeforeUnmount(() => {
   color: var(--text-3);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums lining-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 .run-picker__id {
-  color: var(--text-4);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-faint);
+  color: var(--text-3);
+  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums lining-nums;
 }
+
 .run-picker__clear {
   display: inline-grid;
   place-items: center;
-  width: 32px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-control);
+  width: 34px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
   background: var(--surface);
-  color: var(--text-4);
+  color: var(--text-3);
   cursor: pointer;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
+
 .run-picker__clear:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
   color: var(--text-1);
 }
+
 .run-picker__warning {
   margin: 0;
-  color: var(--st-fail, #a33);
-  font-size: var(--fs-2xs);
+  padding: 8px 10px;
+  border: 1px solid var(--st-fail-line);
+  border-left: 3px solid var(--st-fail-dot);
+  border-radius: var(--r-ctl);
+  background: var(--st-fail-bg);
+  color: var(--st-fail-text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
 }
+
 .run-picker__state {
-  padding: 0 5px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
   border-radius: 999px;
+  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-weight: 500;
 }
+
 .run-picker__state.is-warn {
-  background: var(--st-fail-bg, #fff4f4);
-  color: var(--st-fail, #a33);
+  border-color: var(--st-fail-line);
+  background: var(--st-fail-bg);
+  color: var(--st-fail-text);
 }
+
+.run-picker__panel {
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-card);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-pop);
+}
+
+.run-picker__search {
+  display: block;
+  width: calc(100% - 16px);
+  margin: 8px 8px 6px;
+}
+
 .run-picker__toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 10px 8px;
+  gap: 7px;
+  padding: 2px 10px 8px;
   color: var(--text-3);
   font-size: var(--fs-2xs);
+  cursor: pointer;
 }
-.run-picker__panel {
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-control);
-  background: var(--surface);
+
+.run-picker__toggle input {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
-.run-picker__search {
-  margin: 8px;
-  width: calc(100% - 16px);
+
+.run-picker__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 8px;
 }
+
+.run-picker__error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px 8px;
+}
+
 .run-picker__list {
   max-height: 280px;
   overflow: auto;
   border-top: 1px solid var(--border-subtle);
+  background: var(--panel);
 }
+
 .run-picker__row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border: 0;
   border-bottom: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-2);
   text-align: left;
   cursor: pointer;
+  transition:
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
+
 .run-picker__row:last-child {
   border-bottom: 0;
 }
-.run-picker__row:hover,
-.run-picker__row.is-selected {
+
+.run-picker__row:hover {
   background: var(--surface-hover);
+  color: var(--text-1);
 }
+
+.run-picker__row.is-selected {
+  background: var(--accent-soft);
+  color: var(--text-1);
+}
+
+.run-picker__row.is-selected::before {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  content: "";
+}
+
 .run-picker__row-main {
   display: grid;
   gap: 2px;
   min-width: 0;
 }
+
 .run-picker__row-main strong {
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 600;
+  font-variant-numeric: tabular-nums lining-nums;
 }
+
 .run-picker__row-meta {
   display: grid;
   gap: 2px;
   justify-items: end;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums lining-nums;
   white-space: nowrap;
 }
+
 .run-picker__row-meta code {
+  padding: 1px 6px;
   font-size: var(--fs-2xs);
 }
+
 .run-picker__row-meta span {
   font-size: var(--fs-2xs);
+}
+
+.run-picker__empty-msg {
+  padding: 14px 12px;
+}
+
+.run-picker__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
 }
 </style>

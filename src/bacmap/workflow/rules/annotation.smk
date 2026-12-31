@@ -34,7 +34,8 @@ def _resolve_path(raw: str) -> str:
     return str(path)
 
 
-_REFS_RAW = Path(os.environ.get("BACMAP_REFS_DIR", str(PROJECT_ROOT / "refs"))).expanduser()
+_REFS_ENV = str(os.environ.get("BACMAP_REFS_DIR") or "").strip()
+_REFS_RAW = Path(_REFS_ENV).expanduser() if _REFS_ENV else (PROJECT_ROOT / "refs")
 _REFS_ROOT = _REFS_RAW if _REFS_RAW.is_absolute() else PROJECT_ROOT / _REFS_RAW
 
 BAKTA_DB = _resolve_path(

@@ -40,24 +40,27 @@ def serve(
     engine_factory: Callable[[Path], Any],
 ) -> None:
     """解析 Profile → 构建服务 → 按传输运行。Profile 非法时拒绝启动（fail-closed）。"""
-    from bacmap.config import debug_mode, debug_warning
+    from bacmap.config import debug_warning
     from bacmap.interfaces.mcp.http import validate_http_host
+    from bacmap.interfaces.mcp.profiles import _is_debug_mode
     from bacmap.interfaces.mcp.server import build_server
 
+    home_path = Path(home)
     if transport == "http":
         try:
             validate_http_host(host, uds=uds or None)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-    if debug_mode():
+    is_debug = _is_debug_mode(home_path)
+    if is_debug:
         print(debug_warning("bacmap start mcp"), file=sys.stderr)
     try:
-        profile = resolve_profile(profile_name, home, transport)
+        profile = resolve_profile(profile_name, home_path, transport)
     except ProfileNotAllowedError as exc:
         raise SystemExit(str(exc)) from exc
 
-    engine = None if read_only else engine_factory(home)
-    server = build_server(engine, profile, home=Path(home))
+    engine = None if read_only else engine_factory(home_path)
+    server = build_server(engine, profile, home=home_path)
 
     if transport == "stdio":
         server.run(transport="stdio")
@@ -66,10 +69,8 @@ def serve(
     from bacmap.interfaces.mcp.http import run_http
 
     token = os.environ.get(token_env, "")
-    from bacmap.config import debug_mode, debug_warning
-
     if not token:
-        if not debug_mode():
+        if not is_debug:
             raise SystemExit(
                 T(
                     f"HTTP transport requires a bearer token (ADR-12): "
@@ -77,5 +78,5 @@ def serve(
                     f"HTTP 传输需要 Bearer token（ADR-12）：请先设置环境变量 {token_env}",
                 )
             )
-        print(debug_warning("bacmap start mcp"))
-    run_http(server, token=token, host=host, port=port, uds=(uds or None))
+        print(debug_warning("bacmap start mcp"), file=sys.stderr)
+    run_http(server, token=token, host=host, port=port, uds=(uds or None), home=home_path)

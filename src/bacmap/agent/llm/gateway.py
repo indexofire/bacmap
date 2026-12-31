@@ -9,13 +9,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -25,6 +29,7 @@ from bacmap.agent.llm.endpoints import (
     DataPolicy,
     LlmConfig,
     LlmEndpoint,
+    _debug_allow_cloud_d4_for,
     resolve_effective_ceiling,
 )
 from bacmap.tools.spec import DataClass
@@ -42,12 +47,14 @@ _D4_KEYWORDS_RE = re.compile(
     r"|患者|病人|姓名|联系电话|手机号|手机号码|身份证|家庭住址|住址|邮箱"
     r"|住院号|门诊号|病历号|诊断|症状|发病|住院|医院|采样人|送检人|送检单位"
     r"|patient\s+name|phone\s+number|e-?mail"
-    r"|\b(?:diagnosis|symptoms?|onset_date|hospital|submitting_lab|mrn|dob)\b",
+    r"|(?<![A-Za-z0-9_])(?:diagnosis|symptoms?|onset_date|hospital|submitting_lab|mrn|dob)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _ID_CARD_RE = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
+)
 _CN_NAME_RE = re.compile(
     r"(?:患者|病人|姓名|名字|联系人|医生)\s*[:：]?\s*[\u4e00-\u9fff]{2,4}"
 )
@@ -62,18 +69,19 @@ _LABELED_SEQUENCE_RE = re.compile(
     r"(?:序列|sequence|seq)\s*[:：=]?\s*[ACGTNacgtn]{4,}", re.IGNORECASE
 )
 _SAMPLE_ID_RE = re.compile(
-    r"\b(?:(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
+    r"(?<![A-Za-z0-9_])(?:(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
     r"|OUTBREAK)[-_](?=[A-Za-z0-9]*\d)[A-Za-z0-9]{1,}"
     r"|(?:SAM|SAMPLE|STRAIN|ISO|ISOLATE|SP|SPECIMEN|LIB|LIBRARY|RUN|TASK|PLAN"
-    r"|OUTBREAK)\d{1,}|S\d{1,})\b",
+    r"|OUTBREAK)\d{1,}|S\d{1,})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])"
 )
 _ABS_PATH_RE = re.compile(
-    r"(?:^|[\s'\"(])(?:/(?:home|Users|tmp|var|opt|etc|data|mnt)/[^\s'\"()]+"
-    r"|[A-Za-z]:\\[^\s'\"()]+)"
+    r"(?:(?<![A-Za-z0-9._~\]/-])|(?<=file://))"
+    r"(?:/(?:home|Users|tmp|var|opt|etc|root|usr|data|mnt|srv|proc)/[^\s'\"()\[\]{},;:]+"
+    r"|[A-Za-z]:\\[^\s'\"()\[\]{},;:]+)"
 )
 
 
@@ -290,6 +298,7 @@ def _enforce_policy_ceiling(
     policy: DataPolicy,
     *,
     role: str | None = None,
+    home: Path | None = None,
 ) -> None:
     """Check AI global and cloud location ceilings with structured audit logging."""
     if data_class > policy.ai_max_data_class:
@@ -320,9 +329,8 @@ def _enforce_policy_ceiling(
     # D4，一旦开关关闭，cloud D3/D4 也必须立即失败关闭。
     debug_egress = False
     if data_class > DataClass.D2:
-        from bacmap.config import debug_allow_cloud_d4
-
-        if not debug_allow_cloud_d4():
+        effective_home = home if home is not None else getattr(policy, "_home", None)
+        if not _debug_allow_cloud_d4_for(effective_home):
             logger.warning(
                 "cloud D3/D4 blocked: purpose=%s endpoint=%s payload=%s",
                 purpose,
@@ -383,6 +391,100 @@ def _enforce_policy_ceiling(
         )
 
 
+_PENDING_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _close_agent_client(agent: Any) -> None:
+    """Best-effort close of AsyncOpenAI / httpx.AsyncClient owned by a cached Agent."""
+    model = getattr(agent, "model", None)
+    if model is None:
+        return
+    provider = getattr(model, "_provider", None) or getattr(model, "provider", None)
+    client = getattr(provider, "client", None) if provider is not None else None
+    http_client = getattr(client, "_client", None) if client is not None else None
+    close_fn = getattr(client, "close", None)
+    aclose_fn = getattr(http_client, "aclose", None)
+    if not callable(close_fn) and not callable(aclose_fn):
+        return
+
+    async def _aclose() -> None:
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("LLM provider client close failed", exc_info=True)
+        if callable(aclose_fn) and not getattr(http_client, "is_closed", False):
+            try:
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("LLM httpx client aclose failed", exc_info=True)
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is not None and not running.is_closed():
+        task = running.create_task(_aclose())
+        _PENDING_CLOSE_TASKS.add(task)
+        task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
+        return
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_aclose())
+    except Exception:
+        logger.debug("LLM client cleanup loop failed", exc_info=True)
+    finally:
+        try:
+            loop.close()
+        except Exception:
+            logger.debug("LLM cleanup event loop close failed", exc_info=True)
+
+
+def _close_agents_map(
+    agents: dict[tuple[str, ...], Any],
+    agent_threads: dict[tuple[str, ...], weakref.ref[threading.Thread]],
+    agent_finalizers: dict[tuple[str, ...], weakref.finalize[Any, Any]],
+    lock: threading.Lock,
+) -> None:
+    with lock:
+        to_close = list(agents.values())
+        finalizers = list(agent_finalizers.values())
+        agents.clear()
+        agent_threads.clear()
+        agent_finalizers.clear()
+    for fin in finalizers:
+        fin.detach()
+    for agent in to_close:
+        _close_agent_client(agent)
+
+
+def _evict_key_on_thread_exit(
+    gateway_ref: weakref.ref[LlmGateway], key: tuple[str, ...]
+) -> None:
+    gateway = gateway_ref()
+    if gateway is None:
+        return
+    with gateway._lock:
+        agent = gateway._agents.pop(key, None)
+        gateway._agent_threads.pop(key, None)
+        fin = gateway._agent_finalizers.pop(key, None)
+    if fin is not None:
+        fin.detach()
+    if agent is not None:
+        _close_agent_client(agent)
+
+
+def _current_thread_event_loop() -> asyncio.AbstractEventLoop | None:
+    policy = asyncio.get_event_loop_policy()
+    local = getattr(policy, "_local", None)
+    loop = getattr(local, "_loop", None)
+    return loop if isinstance(loop, asyncio.AbstractEventLoop) else None
+
+
 class LlmGateway:
     """结构化输出的统一入口（agent_factory 可注入，测试用）。
 
@@ -400,7 +502,42 @@ class LlmGateway:
         self._config = config
         self._factory = agent_factory or _default_agent_factory
         self._agents: dict[tuple[str, ...], Any] = {}
+        self._agent_threads: dict[tuple[str, ...], weakref.ref[threading.Thread]] = {}
+        self._agent_finalizers: dict[tuple[str, ...], weakref.finalize[Any, Any]] = {}
         self._lock = threading.Lock()
+        self._finalizer = weakref.finalize(
+            self,
+            _close_agents_map,
+            self._agents,
+            self._agent_threads,
+            self._agent_finalizers,
+            self._lock,
+        )
+
+    def close(self) -> None:
+        """Close and release all cached agents and underlying HTTP clients."""
+        _close_agents_map(
+            self._agents, self._agent_threads, self._agent_finalizers, self._lock
+        )
+
+    def __enter__(self) -> LlmGateway:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _evict_dead_locked(self) -> list[Any]:
+        evicted: list[Any] = []
+        for cached_key in list(self._agents):
+            ref = self._agent_threads.get(cached_key)
+            owner = ref() if ref is not None else None
+            if owner is None or not owner.is_alive():
+                evicted.append(self._agents.pop(cached_key))
+                self._agent_threads.pop(cached_key, None)
+                fin = self._agent_finalizers.pop(cached_key, None)
+                if fin is not None:
+                    fin.detach()
+        return evicted
 
     def _agent_for(
         self,
@@ -409,20 +546,39 @@ class LlmGateway:
         role: str | None = None,
         instructions: str | None = None,
     ) -> Any:
+        current = threading.current_thread()
         key = (
             endpoint.name,
             f"{output_type.__module__}.{output_type.__qualname__}",
             role or "",
             # 说明书纳入键：同一 (端点, 输出类型, 角色) 但 instructions 不同时不串用。
             hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()[:12],
-            # 线程隔离：httpx.AsyncClient 连接池绑定到各线程的事件循环，跨线程复用会抛
-            # "is bound to a different event loop"。
-            str(threading.get_ident()),
+            # 线程实例隔离：用 Thread 对象标识 + weakref 存活校验，既避免跨线程复用
+            # 绑定到不同事件循环的 httpx.AsyncClient，也防止 OS 复用已退出线程的
+            # pthread ID 时命中陈旧缓存。
+            str(id(current)),
         )
+        evicted: list[Any] = []
         with self._lock:
+            evicted = self._evict_dead_locked()
+            existing_ref = self._agent_threads.get(key)
+            if key in self._agents and (existing_ref is None or existing_ref() is not current):
+                evicted.append(self._agents.pop(key))
+                self._agent_threads.pop(key, None)
+                old_fin = self._agent_finalizers.pop(key, None)
+                if old_fin is not None:
+                    old_fin.detach()
             if key not in self._agents:
-                self._agents[key] = self._factory(endpoint, output_type, instructions)
-            return self._agents[key]
+                agent = self._factory(endpoint, output_type, instructions)
+                self._agents[key] = agent
+                self._agent_threads[key] = weakref.ref(current)
+                self._agent_finalizers[key] = weakref.finalize(
+                    current, _evict_key_on_thread_exit, weakref.ref(self), key
+                )
+            selected = self._agents[key]
+        for stale in evicted:
+            _close_agent_client(stale)
+        return selected
 
     def _resolve_checked(
         self, purpose: str, data_class: DataClass, role: str | None
@@ -512,6 +668,7 @@ class LlmGateway:
         limiter = endpoint_limiter(endpoint)
         last_exc: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
+            had_loop = _current_thread_event_loop() is not None
             try:
                 with limiter.slot(acquire_timeout=float(endpoint.request_timeout_s)):
                     result = agent.run_sync(prompt)
@@ -545,6 +702,19 @@ class LlmGateway:
                     exc,
                 )
                 time.sleep(RETRY_BACKOFF_S * (2 ** attempt))
+            finally:
+                if not had_loop:
+                    created_loop = _current_thread_event_loop()
+                    if (
+                        created_loop is not None
+                        and not created_loop.is_running()
+                        and not created_loop.is_closed()
+                    ):
+                        asyncio.set_event_loop(None)
+                        try:
+                            created_loop.close()
+                        except Exception:
+                            logger.debug("worker event loop close failed", exc_info=True)
         cause = f"{type(last_exc).__name__}: {last_exc}"[:300] if last_exc else "unknown"
         raise LlmUnavailableError(
             f"structured output failed after {MAX_RETRIES + 1} attempts on {endpoint.name}"

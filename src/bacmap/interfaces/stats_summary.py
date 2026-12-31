@@ -8,9 +8,19 @@ schema 版本，等价于 Web 首页信息汇总的 CLI 版。缺库如实标注
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
+
+from bacmap.core.analysis.database_panels import (
+    PLASMID_PANEL_DATABASES,
+    VIRULENCE_PANEL_DATABASES,
+)
+
+_logger = logging.getLogger(__name__)
 
 
 def _count(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> Any:
@@ -29,11 +39,46 @@ def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[tuple]
 
 
 def _file_info(path: Path) -> dict[str, Any]:
+    try:
+        st = path.stat()
+    except OSError:
+        return {"exists": False, "size_bytes": 0, "size_human": ""}
+    if not stat.S_ISREG(st.st_mode):
+        return {"exists": False, "size_bytes": 0, "size_human": ""}
     return {
-        "exists": path.is_file(),
-        "size_bytes": path.stat().st_size if path.is_file() else 0,
-        "size_human": _human(path.stat().st_size) if path.is_file() else "",
+        "exists": True,
+        "size_bytes": st.st_size,
+        "size_human": _human(st.st_size),
     }
+
+
+def _count_sample_reports(results_dir: Path) -> int:
+    if not results_dir.is_dir():
+        return 0
+    try:
+        results_root = results_dir.resolve(strict=True)
+    except OSError:
+        return 0
+    count = 0
+    try:
+        with os.scandir(results_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                sid = entry.name
+                candidate = Path(entry.path) / "report" / f"{sid}_summary.json"
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.is_relative_to(results_root) and resolved.is_file():
+                    count += 1
+    except OSError:
+        return 0
+    return count
 
 
 def _human(size: int) -> str:
@@ -45,14 +90,129 @@ def _human(size: int) -> str:
     return f"{n:.1f} GB"
 
 
+def _count_advstats_results(advstats_dir: Path) -> int:
+    if not advstats_dir.is_dir():
+        return 0
+    try:
+        advstats_root = advstats_dir.resolve(strict=True)
+    except OSError:
+        return 0
+    count = 0
+    try:
+        with os.scandir(advstats_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                candidate = Path(entry.path) / "result.json"
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.is_relative_to(advstats_root) and resolved.is_file():
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
 def _open_ro(path: Path) -> sqlite3.Connection:
     if not path.is_file():
         raise FileNotFoundError(path)
     from bacmap.store._sqlite import sqlite_ro_uri
 
-    conn = sqlite3.connect(sqlite_ro_uri(path), uri=True)
+    uri = sqlite_ro_uri(path)
+    if not os.access(path.parent, os.W_OK) and not Path(f"{path}-wal").exists():
+        uri = f"{uri}&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _try_open_ro(path: Path) -> sqlite3.Connection | None:
+    try:
+        return _open_ro(path)
+    except (sqlite3.Error, OSError) as exc:
+        _logger.warning("stats_summary failed to open %s read-only: %s", path.name, exc)
+        return None
+
+
+def _species_breakdown(
+    conn: sqlite3.Connection, species_entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """物种优先的分层统计（批量 3 次聚合查询，排除 victors 毒力与 plasmidfinder 质粒库）。"""
+    top_species = [str(entry["name"]) for entry in species_entries]
+    if not top_species:
+        return []
+    marks = ",".join("?" for _ in top_species)
+    sp_params = tuple(top_species)
+
+    mlst_by_sp: dict[str, list[dict[str, Any]]] = {s: [] for s in top_species}
+    for r in _rows(
+        conn,
+        "SELECT species, mlst_st, COUNT(*) AS n FROM strain_genotype_index"  # noqa: S608
+        f" WHERE species IN ({marks}) AND mlst_st != ''"
+        " GROUP BY species, mlst_st ORDER BY species, n DESC, mlst_st ASC",
+        sp_params,
+    ):
+        bucket = mlst_by_sp.get(str(r[0]))
+        if bucket is not None and len(bucket) < 8:
+            bucket.append({"name": r[1], "count": r[2]})
+
+    sero_by_sp: dict[str, list[dict[str, Any]]] = {s: [] for s in top_species}
+    for r in _rows(
+        conn,
+        "SELECT species, serotype, COUNT(*) AS n FROM strain_genotype_index"  # noqa: S608
+        f" WHERE species IN ({marks}) AND serotype != ''"
+        " GROUP BY species, serotype ORDER BY species, n DESC, serotype ASC",
+        sp_params,
+    ):
+        bucket = sero_by_sp.get(str(r[0]))
+        if bucket is not None and len(bucket) < 8:
+            bucket.append({"name": r[1], "count": r[2]})
+
+    vir_dbs = tuple(d.lower() for d in VIRULENCE_PANEL_DATABASES)
+    plasmid_dbs = tuple(d.lower() for d in PLASMID_PANEL_DATABASES)
+    vir_marks = ",".join("?" for _ in vir_dbs)
+    plasmid_marks = ",".join("?" for _ in plasmid_dbs)
+    amr_by_sp: dict[str, list[dict[str, Any]]] = {s: [] for s in top_species}
+    vir_by_sp: dict[str, list[dict[str, Any]]] = {s: [] for s in top_species}
+    for r in _rows(
+        conn,
+        "SELECT s.species,"  # noqa: S608
+        f" CASE WHEN LOWER(COALESCE(g.database, '')) IN ({vir_marks})"
+        "      THEN 'virulence'"
+        f"      WHEN LOWER(COALESCE(g.database, '')) IN ({plasmid_marks})"
+        "      THEN 'plasmid'"
+        "      ELSE 'amr' END AS cat,"
+        " g.gene_name, COUNT(*) AS n"
+        " FROM strain_amr_genes g"
+        " JOIN strain_genotype_index s ON s.strain_id = g.strain_id"
+        f" WHERE s.species IN ({marks})"
+        " GROUP BY s.species, cat, g.gene_name"
+        " ORDER BY s.species, cat, n DESC, g.gene_name ASC",
+        (*vir_dbs, *plasmid_dbs, *sp_params),
+    ):
+        sp_name, cat, gene_name, n_val = str(r[0]), str(r[1]), r[2], r[3]
+        target = amr_by_sp if cat == "amr" else (vir_by_sp if cat == "virulence" else None)
+        if target is not None:
+            bucket = target.get(sp_name)
+            if bucket is not None and len(bucket) < 10:
+                bucket.append({"name": gene_name, "count": n_val})
+
+    return [
+        {
+            "name": str(entry["name"]),
+            "count": int(entry["count"]),
+            "mlst": mlst_by_sp[str(entry["name"])],
+            "serotypes": sero_by_sp[str(entry["name"])],
+            "amr_top": amr_by_sp[str(entry["name"])],
+            "virulence_top": vir_by_sp[str(entry["name"])],
+        }
+        for entry in species_entries
+    ]
 
 
 def gather_stats(home: str | Path) -> dict[str, Any]:
@@ -62,8 +222,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     tasks_db = root / "tasks.sqlite"
     info = _file_info(tasks_db)
-    if info["exists"]:
-        conn = _open_ro(tasks_db)
+    conn = _try_open_ro(tasks_db) if info["exists"] else None
+    if conn is not None:
         try:
             states = dict(_rows(conn, "SELECT state, COUNT(*) FROM tasks GROUP BY state"))
             out["tasks"] = {
@@ -79,8 +239,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     runs_db = root / "runs.sqlite"
     info = _file_info(runs_db)
-    if info["exists"]:
-        conn = _open_ro(runs_db)
+    conn = _try_open_ro(runs_db) if info["exists"] else None
+    if conn is not None:
         try:
             out["runs"] = {
                 **info,
@@ -93,8 +253,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     gom_db = root / "gom.sqlite"
     info = _file_info(gom_db)
-    if info["exists"]:
-        conn = _open_ro(gom_db)
+    conn = _try_open_ro(gom_db) if info["exists"] else None
+    if conn is not None:
         try:
             out["gom"] = {
                 **info,
@@ -132,70 +292,27 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
                     {"name": r[0], "count": r[1]}
                     for r in _rows(
                         conn,
-                        "SELECT gene_name, COUNT(*) AS n FROM strain_amr_genes"
-                        " GROUP BY gene_name ORDER BY n DESC LIMIT 15",
+                        "SELECT gene_name, COUNT(*) AS n FROM strain_amr_genes"  # noqa: S608
+                        " WHERE LOWER(COALESCE(database, '')) NOT IN ("
+                        + ",".join(
+                            "?"
+                            for _ in (
+                                *VIRULENCE_PANEL_DATABASES,
+                                *PLASMID_PANEL_DATABASES,
+                            )
+                        )
+                        + ") GROUP BY gene_name ORDER BY n DESC, gene_name ASC LIMIT 15",
+                        tuple(
+                            d.lower()
+                            for d in (
+                                *VIRULENCE_PANEL_DATABASES,
+                                *PLASMID_PANEL_DATABASES,
+                            )
+                        ),
                     )
                 ],
             }
-            # v1.10.27：物种优先的分层统计——全库混合的 ST/血清型/耐药
-            # 无生物学意义；每个物种下再给 MLST / 血清型 / AMR Top。
-            by_species: list[dict[str, Any]] = []
-            for entry in out["strains"]["species"]:
-                species = str(entry["name"])
-                count = int(entry["count"])
-                by_species.append(
-                    {
-                        "name": species,
-                        "count": count,
-                        "mlst": [
-                            {"name": r[0], "count": r[1]}
-                            for r in _rows(
-                                conn,
-                                "SELECT mlst_st, COUNT(*) AS n FROM strain_genotype_index"
-                                " WHERE species = ? AND mlst_st != ''"
-                                " GROUP BY mlst_st ORDER BY n DESC LIMIT 8",
-                                (species,),
-                            )
-                        ],
-                        "serotypes": [
-                            {"name": r[0], "count": r[1]}
-                            for r in _rows(
-                                conn,
-                                "SELECT serotype, COUNT(*) AS n FROM strain_genotype_index"
-                                " WHERE species = ? AND serotype != ''"
-                                " GROUP BY serotype ORDER BY n DESC LIMIT 8",
-                                (species,),
-                            )
-                        ],
-                        "amr_top": [
-                            {"name": r[0], "count": r[1]}
-                            for r in _rows(
-                                conn,
-                                "SELECT g.gene_name, COUNT(*) AS n"
-                                " FROM strain_amr_genes g"
-                                " JOIN strain_genotype_index s"
-                                "   ON s.strain_id = g.strain_id"
-                                " WHERE s.species = ? AND g.database != 'vfdb'"
-                                " GROUP BY g.gene_name ORDER BY n DESC LIMIT 10",
-                                (species,),
-                            )
-                        ],
-                        "virulence_top": [
-                            {"name": r[0], "count": r[1]}
-                            for r in _rows(
-                                conn,
-                                "SELECT g.gene_name, COUNT(*) AS n"
-                                " FROM strain_amr_genes g"
-                                " JOIN strain_genotype_index s"
-                                "   ON s.strain_id = g.strain_id"
-                                " WHERE s.species = ? AND g.database IN ('vfdb', 'victors')"
-                                " GROUP BY g.gene_name ORDER BY n DESC LIMIT 10",
-                                (species,),
-                            )
-                        ],
-                    }
-                )
-            out["strains"]["by_species"] = by_species
+            out["strains"]["by_species"] = _species_breakdown(conn, out["strains"]["species"])
         finally:
             conn.close()
     else:
@@ -212,8 +329,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     data_db = root / "data" / "bacmap.sqlite"
     info = _file_info(data_db)
-    if info["exists"]:
-        conn = _open_ro(data_db)
+    conn = _try_open_ro(data_db) if info["exists"] else None
+    if conn is not None:
         try:
             out["lab_results"] = {
                 **info,
@@ -233,8 +350,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     knowledge_db = root / "data" / "knowledge.sqlite"
     info = _file_info(knowledge_db)
-    if info["exists"]:
-        conn = _open_ro(knowledge_db)
+    conn = _try_open_ro(knowledge_db) if info["exists"] else None
+    if conn is not None:
         try:
             tables = {
                 r[0]
@@ -259,8 +376,8 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
 
     research_db = root / "research.sqlite"
     info = _file_info(research_db)
-    if info["exists"]:
-        conn = _open_ro(research_db)
+    conn = _try_open_ro(research_db) if info["exists"] else None
+    if conn is not None:
         try:
             out["research"] = {
                 **info,
@@ -270,9 +387,7 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
                 "claims": _count(conn, "SELECT COUNT(*) FROM claims"),
                 "requests": _count(conn, "SELECT COUNT(*) FROM research_requests"),
                 "analyses": _count(conn, "SELECT COUNT(*) FROM research_analyses"),
-                "advstats_results": len(
-                    list((root / "research" / "advstats").glob("*/result.json"))
-                ),
+                "advstats_results": _count_advstats_results(root / "research" / "advstats"),
             }
         finally:
             conn.close()
@@ -283,11 +398,7 @@ def gather_stats(home: str | Path) -> dict[str, Any]:
         }
 
     results_dir = root / "results"
-    n_results = (
-        sum(1 for _ in results_dir.glob("*/report/*_summary.json"))
-        if results_dir.is_dir()
-        else 0
-    )
+    n_results = _count_sample_reports(results_dir)
     out["results"] = {"exists": results_dir.is_dir(), "sample_reports": n_results}
     return out
 

@@ -24,9 +24,9 @@ def _read_samples_file(path: Path) -> dict[str, str]:
     if not path.is_file():
         return {}
     try:
-        with path.open(encoding="utf-8", newline="") as fh:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
             rows = list(csv.DictReader(fh, delimiter="\t"))
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {}
     out: dict[str, str] = {}
     for row in rows:
@@ -34,6 +34,19 @@ def _read_samples_file(path: Path) -> dict[str, str]:
         if sid:
             out[sid] = str(row.get("species") or "").strip()
     return out
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _resolve_refs_dir(home: Path, env: dict[str, str]) -> Path | None:
@@ -85,19 +98,21 @@ def _staged_home(home: Path, samples_file: Path, workdir: Path) -> Path | None:
     when the run uses a custom/run-scoped samples file we stage symlinks to the
     same deployment/config/resources so validation checks that file's samples.
     """
-    default_tsv = home / "workflows" / "bacmap" / "config" / "samples.tsv"
+    home_abs = home.resolve()
+    samples_abs = samples_file.resolve()
+    default_tsv = home_abs / "workflows" / "bacmap" / "config" / "samples.tsv"
     try:
-        if default_tsv.is_file() and samples_file.resolve() == default_tsv.resolve():
+        if default_tsv.is_file() and samples_abs == default_tsv.resolve():
             return None
     except OSError:
         pass
     tmp_root = Path(tempfile.mkdtemp(prefix=".preflight-home-", dir=str(workdir)))
     try:
-        for child in home.iterdir():
+        for child in home_abs.iterdir():
             if child.name == "workflows":
                 continue
             (tmp_root / child.name).symlink_to(child, target_is_directory=child.is_dir())
-        real_cfg = home / "workflows" / "bacmap" / "config"
+        real_cfg = home_abs / "workflows" / "bacmap" / "config"
         staged_cfg = tmp_root / "workflows" / "bacmap" / "config"
         staged_cfg.mkdir(parents=True, exist_ok=True)
         if real_cfg.is_dir():
@@ -105,7 +120,7 @@ def _staged_home(home: Path, samples_file: Path, workdir: Path) -> Path | None:
                 if entry.name == "samples.tsv":
                     continue
                 (staged_cfg / entry.name).symlink_to(entry)
-        (staged_cfg / "samples.tsv").symlink_to(samples_file)
+        (staged_cfg / "samples.tsv").symlink_to(samples_abs)
     except OSError:
         shutil.rmtree(tmp_root, ignore_errors=True)
         raise
@@ -167,7 +182,8 @@ def main() -> None:
     manifest_panels: list[str] | None = None
     if request_path.is_file():
         try:
-            request = json.loads(request_path.read_text(encoding="utf-8"))
+            loaded_req = json.loads(request_path.read_text(encoding="utf-8"))
+            request = loaded_req if isinstance(loaded_req, dict) else {}
         except (OSError, ValueError):
             request = {}
         samples = [str(item) for item in request.get("samples") or []]
@@ -186,7 +202,8 @@ def main() -> None:
         m_path = Path(manifest_env)
         if m_path.is_file():
             try:
-                m_data = json.loads(m_path.read_text(encoding="utf-8"))
+                loaded_manifest = json.loads(m_path.read_text(encoding="utf-8"))
+                m_data = loaded_manifest if isinstance(loaded_manifest, dict) else {}
             except (OSError, ValueError):
                 m_data = {}
             if enabled_modules is None and isinstance(m_data.get("enabled_modules"), list):
@@ -234,6 +251,10 @@ def main() -> None:
             candidate = home / "workflows" / "bacmap" / candidate
         samples_file = candidate
 
+    target = Path(snakemake.output[0])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    failed_sidecar = target.parent / ".database_preflight.failed.json"
+
     # Fail fast on UNK/unresolved declared species: workflow species routing is
     # declaration-driven and must not silently emit NO_SCHEME stubs.
     if samples_file is not None:
@@ -243,11 +264,21 @@ def main() -> None:
             if sid in declared and resolve_species(declared[sid]) is None
         ]
         if unknown:
-            print(
+            err_msg = (
                 "数据库预检失败：samples.tsv 物种未识别/UNK，请在登记时提供明确的 "
-                "species（--species）后再分析: " + ", ".join(unknown),
-                file=sys.stderr,
+                "species（--species）后再分析: " + ", ".join(unknown)
             )
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            _atomic_write_json(
+                failed_sidecar,
+                {
+                    "ok": False,
+                    "error": err_msg,
+                    "unknown_samples": unknown,
+                },
+            )
+            print(err_msg, file=sys.stderr)
             raise SystemExit(1)
 
     env_eff, config_eff = _effective_env_and_config(home, config, dict(os.environ))
@@ -317,28 +348,15 @@ def main() -> None:
     if staged is not None:
         report = _remap_report(report, staged, home)
 
-    target = Path(snakemake.output[0])
-    target.parent.mkdir(parents=True, exist_ok=True)
-    failed_sidecar = target.parent / ".database_preflight.failed.json"
     if not report.ok:
         # Never leave a stale success marker behind after a failed check.
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)
-        tmp = failed_sidecar.with_name(failed_sidecar.name + f".tmp-{os.getpid()}")
-        tmp.write_text(
-            json.dumps(report.as_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, failed_sidecar)
+        _atomic_write_json(failed_sidecar, report.as_dict())
         print("数据库预检失败：\n" + report.failure_message(), file=sys.stderr)
         raise SystemExit(1)
 
-    tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
-    tmp.write_text(
-        json.dumps(report.as_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    os.replace(tmp, target)
+    _atomic_write_json(target, report.as_dict())
     with contextlib.suppress(OSError):
         failed_sidecar.unlink(missing_ok=True)
 

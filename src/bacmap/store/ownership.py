@@ -83,7 +83,8 @@ def _claim_in_tx(
             conn.execute("COMMIT")
             return result
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
     finally:
         conn.close()
@@ -204,11 +205,21 @@ def _specimen_children_conflict(
 def _claim_library_tx(
     root: Path, conn: sqlite3.Connection, library_id: str, owner: str
 ) -> _ClaimResult:
-    from bacmap.store.catalog import IdentityConflictError, library_links
+    from bacmap.store.catalog import (
+        IdentityConflictError,
+        isolate_tsv_specimen,
+        library_links,
+    )
 
     links = library_links(root, library_id)
     link_isolate = links["isolate_id"]
     link_specimen = links["specimen_id"]
+    tsv_specimen = isolate_tsv_specimen(root, link_isolate) if link_isolate else ""
+    if link_specimen and tsv_specimen and link_specimen != tsv_specimen:
+        raise IdentityConflictError(
+            f"conflicting specimen link for isolate {link_isolate!r}: "
+            f"library={link_specimen!r}, samples.tsv={tsv_specimen!r}"
+        )
     iso_row: sqlite3.Row | None = None
     if link_isolate:
         iso_row = conn.execute(
@@ -218,12 +229,13 @@ def _claim_library_tx(
     iso_specimen = (
         str(iso_row["specimen_id"] or "") if iso_row is not None else ""
     )
-    if link_specimen and iso_specimen and link_specimen != iso_specimen:
+    tsv_effective = link_specimen or tsv_specimen
+    if tsv_effective and iso_specimen and tsv_effective != iso_specimen:
         raise IdentityConflictError(
             f"conflicting specimen link for library {library_id!r}: "
-            f"samples.tsv={link_specimen!r}, isolates={iso_specimen!r}"
+            f"samples.tsv={tsv_effective!r}, isolates={iso_specimen!r}"
         )
-    effective_specimen = link_specimen or iso_specimen
+    effective_specimen = tsv_effective or iso_specimen
     spec_row: sqlite3.Row | None = None
     if effective_specimen:
         spec_row = conn.execute(

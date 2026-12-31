@@ -138,9 +138,10 @@ bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
                     [--species CODE] [--scope JSON] [--annotation|--no-annotation]
-                    [--species-mode {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-mode MODE]
                     [--species-escalation|--no-species-escalation]
                     [--species-mode-max {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-db [LAYER:]NAME_OR_PATH ...]
                     [--taxonomy-validation|--no-taxonomy-validation]
                     [--panel-databases DB1,DB2,...]
                     [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
@@ -161,6 +162,7 @@ bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder
 bacmap task submit --type analyze --samples SAM-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-001 --species-mode marker+ani --species-db marker:cpin --species-db ani:default
 bacmap task submit --type analyze --samples SAM-001 --species-mode all
 bacmap task submit --type analyze --samples SAM-001 --species-escalation --species-mode-max gtdbtk
 bacmap task submit --type analyze --samples SAM-001 --taxonomy-validation
@@ -173,8 +175,8 @@ bacmap task cancel 3f9c2a1b
 ```
 
 只有 `analyze`/`curate` 可以从 CLI 提交。`mine`/`write` 仅支持计划；`record` 有
-自己的命令。物种/验证选项（`--species-mode`、`--species-escalation`、`--species-mode-max`、
-`--taxonomy-validation`）仅适用于 `analyze`；省略时继承部署工作流配置。详见
+自己的命令。物种/验证选项（`--species-mode` 支持单档或 `+` 多档组合、`--species-escalation`、`--species-mode-max`、
+`--species-db`、`--taxonomy-validation`）仅适用于 `analyze`；省略时继承部署工作流配置。详见
 [物种鉴定与组装验证](../guide/tasks.zh.md#species-identification-and-assembly-validation)。
 
 ## `bacmap baseline`

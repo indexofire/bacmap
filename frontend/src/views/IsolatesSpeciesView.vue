@@ -55,7 +55,7 @@ onMounted(() => {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="circle-dot" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">菌株</h1>
         <p class="pagehead__sub">
           按物种分组的菌株视图；点击物种卡片进入该物种的菌株列表。
@@ -70,7 +70,7 @@ onMounted(() => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="!loading && !indexed" class="card card--pad" style="margin-bottom: 16px">
+    <div v-if="!loading && !indexed" class="card card--pad info-callout" style="margin-bottom: 16px">
       <p class="card__hint">
         结果索引尚未回填。请在本机执行
         <code>bacmap results reindex</code>，之后物种与菌株列表将走 SQL 索引。
@@ -78,12 +78,12 @@ onMounted(() => {
     </div>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--toolbar">
         <label class="search-mini">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索物种名…" />
         </label>
-        <span class="filter-spacer" />
+        <span class="filters__spacer" />
         <span class="card__hint">{{ filtered.length }} 个物种</span>
       </div>
 
@@ -102,15 +102,15 @@ onMounted(() => {
           </div>
           <div class="species-card__stats">
             <span class="species-card__stat">
-              <strong class="mono">{{ row.n_isolates }}</strong>
+              <strong>{{ row.n_isolates }}</strong>
               <span>菌株</span>
             </span>
             <span class="species-card__stat">
-              <strong class="mono">{{ row.n_specimens }}</strong>
+              <strong>{{ row.n_specimens }}</strong>
               <span>样本</span>
             </span>
             <span class="species-card__stat">
-              <strong class="mono">{{ row.n_samples }}</strong>
+              <strong>{{ row.n_samples }}</strong>
               <span>测序数据</span>
             </span>
           </div>
@@ -135,29 +135,27 @@ onMounted(() => {
 <style scoped>
 .species-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: var(--sp-3);
-  padding: var(--sp-4);
+  padding: var(--sp-5);
 }
 
 .species-card {
   display: grid;
-  gap: 10px;
-  padding: 14px 16px;
-  border: 1px solid var(--border-subtle);
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
   border-radius: var(--r-card);
   background: var(--surface);
   color: inherit;
   transition:
-    border-color var(--t-micro) ease-out,
-    box-shadow var(--t-micro) ease-out,
-    transform var(--t-micro) ease-out;
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out);
 }
 
 .species-card:hover {
   border-color: var(--accent-line);
-  box-shadow: var(--card-shadow);
-  transform: translateY(-1px);
+  background: var(--surface-hover);
 }
 
 .species-card__head {
@@ -171,39 +169,48 @@ onMounted(() => {
 .species-card__name {
   overflow: hidden;
   color: var(--text-1);
-  font-size: var(--fs-sm);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: var(--fs-md);
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .species-card__chevron {
   color: var(--text-4);
+  transition:
+    color var(--t-micro) var(--ease-out),
+    transform var(--t-micro) var(--ease-out);
 }
 
 .species-card:hover .species-card__chevron {
   color: var(--accent);
+  transform: translateX(2px);
 }
 
 .species-card__stats {
   display: flex;
-  gap: 16px;
+  gap: 20px;
 }
 
 .species-card__stat {
   display: grid;
-  gap: 1px;
+  gap: 2px;
 }
 
 .species-card__stat strong {
   color: var(--text-1);
-  font-size: var(--fs-md);
-  line-height: 1.1;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 480;
+  font-variant-numeric: tabular-nums lining-nums;
+  line-height: 1.05;
 }
 
 .species-card__stat span {
   color: var(--text-3);
   font-size: var(--fs-2xs);
+  letter-spacing: 0.04em;
 }
 
 .species-card__foot {
@@ -211,9 +218,10 @@ onMounted(() => {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 4px 10px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
   color: var(--text-4);
+  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
 }
 </style>

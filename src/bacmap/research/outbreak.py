@@ -98,19 +98,26 @@ def cluster_events(events: list[OutbreakEvent]) -> list[dict]:
     return clusters
 
 
+def _event_category(
+    event: OutbreakEvent, exposure: str, is_clustered: bool
+) -> str:
+    if exposure == "clustered":
+        return "clustered" if is_clustered else "sporadic"
+    if exposure == "source":
+        return (event.source or "unknown").strip() or "unknown"
+    if exposure == "lineage":
+        return (event.lineage or "unknown").strip() or "unknown"
+    raise ValueError(f"unknown exposure: {exposure}")
+
+
 def _categories(
     events: list[OutbreakEvent], exposure: str, clustered_ids: set[str]
 ) -> dict[str, str]:
     out: dict[str, str] = {}
     for event in events:
-        if exposure == "clustered":
-            out[event.case_id] = "clustered" if event.case_id in clustered_ids else "sporadic"
-        elif exposure == "source":
-            out[event.case_id] = (event.source or "unknown").strip() or "unknown"
-        elif exposure == "lineage":
-            out[event.case_id] = (event.lineage or "unknown").strip() or "unknown"
-        else:
-            raise ValueError(f"unknown exposure: {exposure}")
+        out[event.case_id] = _event_category(
+            event, exposure, event.case_id in clustered_ids
+        )
     return out
 
 
@@ -119,35 +126,56 @@ def mine_categorical(
     exposure: str = "source",
     min_count: int = 5,
     clustered_ids: set[str] | None = None,
+    *,
+    _clustered_indices: set[int] | None = None,
 ) -> dict:
     """For each exposure category, compare phenotype against the rest.
 
     This is exploratory data mining: BH-adjusted, but not lineage-adjusted. An
     association here is a candidate, never a transmission or causal claim.
     """
+    if exposure not in {"clustered", "source", "lineage"}:
+        raise ValueError(f"unknown exposure: {exposure}")
     clustered_ids = clustered_ids or set()
-    labels = _categories(events, exposure, clustered_ids)
-    usable = [
-        e for e in events
-        if _phenotype(e.phenotype) in {"resistant", "susceptible"}
-    ]
-    total_r = sum(1 for e in usable if _phenotype(e.phenotype) == "resistant")
-    total_s = len(usable) - total_r
+    groups: dict[str, list[int]] = {}
+    total_r = 0
+    n_usable = 0
+    for idx, event in enumerate(events):
+        pheno = _phenotype(event.phenotype)
+        if pheno not in {"resistant", "susceptible"}:
+            continue
+        n_usable += 1
+        is_resistant = pheno == "resistant"
+        if is_resistant:
+            total_r += 1
+        is_clustered = (
+            idx in _clustered_indices
+            if _clustered_indices is not None
+            else event.case_id in clustered_ids
+        )
+        category = _event_category(event, exposure, is_clustered)
+        bucket = groups.get(category)
+        if bucket is None:
+            groups[category] = [1, 1 if is_resistant else 0]
+        else:
+            bucket[0] += 1
+            if is_resistant:
+                bucket[1] += 1
+    total_s = n_usable - total_r
     rows: list[dict] = []
     p_values: list[float | None] = []
-    for category in sorted(set(labels[e.case_id] for e in usable)):
-        members = [e for e in usable if labels[e.case_id] == category]
-        if len(members) < min_count:
+    for category in sorted(groups):
+        n_category, a = groups[category]
+        if n_category < min_count:
             continue
-        a = sum(1 for e in members if _phenotype(e.phenotype) == "resistant")
-        b = len(members) - a
+        b = n_category - a
         c = total_r - a
         d = total_s - b
         stat = associate_counts(a, b, c, d)
         rows.append(
             {
                 "category": category,
-                "n": len(members),
+                "n": n_category,
                 "table": stat.table,
                 "odds_ratio": stat.odds_ratio,
                 "ci_low": stat.ci_low,
@@ -168,7 +196,7 @@ def mine_categorical(
     return {
         "exposure": exposure,
         "min_count": min_count,
-        "n_events": len(usable),
+        "n_events": n_usable,
         "n_tested": len(rows),
         "multiplicity": "Benjamini-Hochberg FDR across categories",
         "associations": rows,
@@ -189,6 +217,20 @@ def summarize_outbreak(events: list[OutbreakEvent], min_count: int = 5) -> dict:
             "limits": ["no events"],
         }
     clusters = cluster_events(events)
+    clustered_keys = {
+        (cluster["location"], cluster["period"])
+        for cluster in clusters
+        if not cluster["sporadic"]
+    }
+    clustered_indices = {
+        idx
+        for idx, event in enumerate(events)
+        if (
+            (event.location or "unknown").strip() or "unknown",
+            event_period(event.event_date) or "unknown-date",
+        )
+        in clustered_keys
+    }
     clustered_ids = {
         case_id
         for cluster in clusters
@@ -203,7 +245,13 @@ def summarize_outbreak(events: list[OutbreakEvent], min_count: int = 5) -> dict:
     if any(e.lineage.strip() for e in events):
         exposures.append("lineage")
     mining = [
-        mine_categorical(events, exposure, min_count, clustered_ids)
+        mine_categorical(
+            events,
+            exposure,
+            min_count,
+            clustered_ids,
+            _clustered_indices=clustered_indices,
+        )
         for exposure in exposures
     ]
     return {
@@ -213,8 +261,8 @@ def summarize_outbreak(events: list[OutbreakEvent], min_count: int = 5) -> dict:
         ),
         "phenotypes": dict(sorted(phenotype_counts.items())),
         "n_clusters": len(clusters),
-        "n_clustered_events": len(clustered_ids),
-        "n_sporadic_events": len(events) - len(clustered_ids),
+        "n_clustered_events": len(clustered_indices),
+        "n_sporadic_events": len(events) - len(clustered_indices),
         "date_range": [periods[0], periods[-1]] if periods else [],
         "locations": dict(sorted(locations.items())),
         "sources": dict(sorted(sources.items())),

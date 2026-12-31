@@ -180,6 +180,12 @@ const verdictLabel = computed(() => {
   }
 })
 
+const kickerLabel = computed(() => {
+  if (props.card.kind === 'curate_preview') return '特征库预览'
+  if (props.card.kind === 'entities') return '关联实体'
+  return '数据表'
+})
+
 function openCurateDrawer() {
   const scope =
     props.card.scope ??
@@ -192,15 +198,24 @@ function openCurateDrawer() {
 
 <template>
   <div class="data-card">
+    <div class="data-card__kicker">
+      <span class="overline overline--accent">
+        <Icon :name="card.kind === 'curate_preview' ? 'layers' : card.kind === 'entities' ? 'database' : 'grid'" :size="12" />
+        {{ kickerLabel }}
+      </span>
+      <span v-if="card.kind === 'table'" class="data-card__count mono muted">
+        {{ filteredRows.length }}<template v-if="filterText.trim()"> / {{ rawRows.length }}</template> 行
+      </span>
+      <span v-else-if="card.kind === 'curate_preview' && !fullCandidate" class="badge" :class="`badge--${verdictTone}`">
+        {{ verdictLabel }}
+      </span>
+    </div>
+
     <div class="data-card__head">
       <span class="data-card__title">
-        <Icon :name="card.kind === 'curate_preview' ? 'layers' : card.kind === 'entities' ? 'database' : 'grid'" :size="14" />
         <span>{{ card.title || '数据结果' }}</span>
       </span>
       <template v-if="card.kind === 'table'">
-        <span class="data-card__count mono muted">
-          {{ filteredRows.length }}<template v-if="filterText.trim()"> / {{ rawRows.length }}</template> 行
-        </span>
         <div class="data-card__tools">
           <label class="data-card__filter">
             <Icon name="search" :size="12" />
@@ -224,9 +239,6 @@ function openCurateDrawer() {
         </div>
       </template>
       <template v-else-if="card.kind === 'curate_preview'">
-        <span v-if="!fullCandidate" class="badge" :class="`badge--${verdictTone}`">
-          {{ verdictLabel }}
-        </span>
         <button class="btn btn--primary btn--sm" type="button" @click="openCurateDrawer">
           <Icon name="plus" :size="12" />
           在抽屉中构建 curate
@@ -340,32 +352,41 @@ function openCurateDrawer() {
 <style scoped>
 .data-card {
   border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
   border-radius: var(--r-card);
   background: var(--surface);
-  padding: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
   margin: var(--sp-2) 0;
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
   max-width: 100%;
 }
+.data-card__kicker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
 .data-card__head {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .data-card__title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: var(--fs-label);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 520;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
   color: var(--text-1);
   margin-right: auto;
-}
-.data-card__title svg {
-  color: var(--accent);
 }
 .data-card__count {
   font-size: var(--fs-2xs);
@@ -378,19 +399,27 @@ function openCurateDrawer() {
 .data-card__filter {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
   border: 1px solid var(--border);
-  border-radius: var(--r-ctl);
-  background: var(--surface-faint);
+  border-radius: var(--r-sm);
+  background: var(--surface-inset);
   color: var(--text-3);
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    box-shadow var(--t-micro) var(--ease-out);
+}
+.data-card__filter:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 .data-card__filter input {
-  width: 110px;
+  width: 112px;
   border: 0;
   background: transparent;
   color: var(--text-1);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
   outline: none;
 }
 .data-card__table-wrap {
@@ -399,23 +428,35 @@ function openCurateDrawer() {
   overflow: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-ctl);
+  background: var(--surface);
 }
 .data-card__table {
   width: 100%;
   border-collapse: collapse;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums lining-nums;
 }
 .data-card__table th,
 .data-card__table td {
-  padding: 5px 8px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: left;
   white-space: nowrap;
 }
+.data-card__table td {
+  color: var(--text-2);
+}
+.data-card__table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.data-card__table tbody tr:hover {
+  background: var(--surface-hover);
+}
 .data-card__table thead th {
   position: sticky;
   top: 0;
-  background: var(--surface-faint);
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
   z-index: 1;
 }
 .data-card__th-btn {
@@ -425,11 +466,15 @@ function openCurateDrawer() {
   border: 0;
   padding: 0;
   background: transparent;
-  color: var(--text-2);
-  font: inherit;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   cursor: pointer;
 }
+.data-card__th-btn:hover,
 .data-card__th-btn.is-active {
   color: var(--accent);
 }
@@ -446,17 +491,19 @@ function openCurateDrawer() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px;
+  padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface-faint);
+  background: var(--panel);
   color: var(--text-1);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
   cursor: pointer;
-  transition: border-color var(--t-micro) ease-out, background-color var(--t-micro) ease-out;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out);
 }
 .data-card__chip:hover {
-  border-color: var(--accent-line);
+  border-color: var(--border-strong);
   background: var(--surface-hover);
 }
 .data-card__chip--static {
@@ -470,7 +517,7 @@ function openCurateDrawer() {
   color: var(--link);
 }
 .data-card__chip-badge {
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--text-2);
@@ -484,26 +531,31 @@ function openCurateDrawer() {
 .data-card__kpis {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
-  gap: var(--sp-2);
+  gap: 1px;
+  background: var(--border);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 .data-card__kpi {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-ctl);
-  background: var(--surface-faint);
+  gap: 3px;
+  padding: 8px 10px;
+  background: var(--surface);
 }
-.data-card__kpi--ok {
-  border-color: var(--accent-line);
+.data-card__kpi--ok .data-card__kpi-val {
+  color: var(--st-ok-text);
 }
 .data-card__kpi-label {
   font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--text-3);
 }
 .data-card__kpi-val {
-  font-size: var(--fs-body);
+  font-size: var(--fs-md);
+  font-weight: 600;
   color: var(--text-1);
 }
 .data-card__problems {
@@ -514,6 +566,7 @@ function openCurateDrawer() {
 .data-card__note,
 .data-card__empty {
   margin: 0;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
 }
 </style>

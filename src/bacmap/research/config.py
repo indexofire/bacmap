@@ -56,6 +56,7 @@ def validate_http_url(value: str, label: str = "URL") -> str:
         raise ValueError(f"{label} contains unsafe characters")
     try:
         parsed = urlsplit(value)
+        _ = parsed.port
     except ValueError as exc:
         raise ValueError(f"{label} is not a valid URL: {exc}") from exc
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -82,6 +83,8 @@ def validate_image_base(value: str) -> str:
     candidate = value[len("docker://") :] if value.startswith("docker://") else value
     if not candidate or _has_control_or_space(candidate):
         raise ValueError("env base must not be empty or contain whitespace/control characters")
+    if ".." in candidate:
+        raise ValueError(f"env base must not contain '..': {value!r}")
     if not _IMAGE_BASE.fullmatch(candidate):
         raise ValueError(f"env base contains unsafe characters: {value!r}")
     return value

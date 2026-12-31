@@ -98,7 +98,7 @@ List endpoints accept `offset`/`limit` and return `{items, total, offset, limit}
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | sample search by keyword/serotype/ST/gene |
 | GET | `/api/v1/search/identity?q=` | unified search: specimens and isolates |
 | GET | `/api/v1/tasks?limit=` | recent tasks |
-| POST | `/api/v1/tasks` | submit analyze/curate (`task_type`, `samples`, `scope`; Web XLSX sheets use the sample-sheet upload route instead); `analyze` also accepts optional `species_mode` (`marker|ani|mash|sourmash|gtdbtk|all`), `species_escalation`, `species_mode_max` and `taxonomy_validation` (omitted = deployment config; rejected for other task types) |
+| POST | `/api/v1/tasks` | submit analyze/curate (`task_type`, `samples`, `scope`; Web XLSX sheets use the sample-sheet upload route instead); `analyze` also accepts optional `species_mode` (single tier `marker|ani|mash|sourmash|gtdbtk|all` or `+` combination such as `marker+ani`), `species_escalation`, `species_mode_max`, `species_db` (list of `[LAYER:]NAME_OR_PATH` selectors), and `taxonomy_validation` (omitted = deployment config; rejected for other task types) |
 | GET | `/api/v1/sample-sheet/template.xlsx` | download the sequencing-data registration XLSX template (`task.submit`; columns `sample/species/R1/R2/longread/assembly/isolate/platform/specimen` plus a `填写说明` sheet) |
 | POST | `/api/v1/sample-sheet/import` | upload a filled XLSX sheet (multipart `file`, optional `panel_databases`; `task.submit` + CSRF) → validates rows/paths/species, stores the upload under `uploads/sample_sheets/<id>/`, and creates a single `analyze` task carrying `sample_sheet_id`; registration merges into `samples.tsv` in the task's first step |
 | GET | `/api/v1/tasks/{id}` | task status and metadata |

@@ -149,9 +149,10 @@ bacmap task show <task_id> [--json]
 bacmap task submit --type {analyze,reanalyze,curate}
                     (--samples IDS | --fasta-dir DIR | --fastq-dir DIR)
                     [--species CODE] [--scope JSON] [--annotation|--no-annotation]
-                    [--species-mode {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-mode MODE]
                     [--species-escalation|--no-species-escalation]
                     [--species-mode-max {marker,ani,mash,sourmash,gtdbtk,all}]
+                    [--species-db [LAYER:]NAME_OR_PATH ...]
                     [--taxonomy-validation|--no-taxonomy-validation]
                     [--panel-databases DB1,DB2,...]
                     [--resource-profile auto|low|balanced|max] [--by ACTOR] [--json]
@@ -172,6 +173,7 @@ bacmap task submit --type analyze --samples SAM-001 --no-annotation
 bacmap task submit --type analyze --samples SAM-001 --resource-profile low
 bacmap task submit --type analyze --samples SAM-001 --panel-databases vfdb,victors,resfinder
 bacmap task submit --type analyze --samples SAM-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-001 --species-mode marker+ani --species-db marker:cpin --species-db ani:default
 bacmap task submit --type analyze --samples SAM-001 --species-mode all
 bacmap task submit --type analyze --samples SAM-001 --species-escalation --species-mode-max gtdbtk
 bacmap task submit --type analyze --samples SAM-001 --taxonomy-validation
@@ -185,8 +187,8 @@ bacmap task cancel 3f9c2a1b
 
 Only `analyze`/`curate` can be submitted from the CLI. `mine`/`write` are plan-only; `record` has
 `--no-annotation` skips Bakta/eggNOG for this task; the report records the annotation step as disabled.
-The species/validation flags (`--species-mode`, `--species-escalation`, `--species-mode-max`,
-`--taxonomy-validation`) apply only to `analyze`; omitted values inherit the deployed workflow config.
+The species/validation flags (`--species-mode` accepting single tiers or `+` combinations, `--species-escalation`, `--species-mode-max`,
+`--species-db`, `--taxonomy-validation`) apply only to `analyze`; omitted values inherit the deployed workflow config.
 See [Species identification and assembly validation](../guide/tasks.md#species-identification-and-assembly-validation).
 its own command.
 

@@ -257,7 +257,12 @@ ONT-ONLY-001	VPA			gs/ONT-ONLY-001/ONT-ONLY-001.fastq.gz		ONT-ONLY-001	ont	<sha2
 
 See [Data & identity](../guide/data.md) for column semantics, naming, collisions and registration.
 `longread` holds ONT/PacBio FASTQ: alone it selects flye, together with `R1`/`R2` it selects
-unicycler hybrid assembly.
+unicycler hybrid assembly. During `--fastq-dir` registration, long-read files sharing a base ID
+with paired short reads (such as `S1.fastq.gz`, `S1_ont.fastq.gz`, `S1_nanopore.fastq.gz`,
+`S1_lr.fastq.gz`) merge automatically into the hybrid sample row, and platform probing checks
+ONT/PacBio FASTQ header markers before length heuristics so `<1 kb`-filtered Nanopore reads are
+not misclassified as PacBio HiFi. Flye omits `--min-overlap` by default (`[auto]`), overridable
+via `tools.flye.min_overlap` in `config.local.yaml` or per-task `tool_params.flye`.
 
 ## 7. Directory and database layout
 
@@ -293,14 +298,26 @@ $BACMAP_HOME/
 Missing or malformed files yield an empty list; bacmap does not guess versions.
 
 Workflow-level defaults live in the deployed `workflows/bacmap/config/config.yaml`
-(overridable by `config.local.yaml`): `species_mode`, `species_escalation`,
-`species_mode_max`, `species_db`, `species_ncbi_metadata`, `species_threads`,
+(overridable by `config.local.yaml`): `species_mode` (single tier or `+` combination such as `marker+ani`), `species_escalation`,
+`species_mode_max`, `species_db` (string or YAML list of `[LAYER:]NAME_OR_PATH` selectors such as `["marker:cpin", "ani:default"]`), `species_ncbi_metadata`, `species_threads`,
 `taxonomy_validation`, `taxonomy_threads`, `resources.checkm2_mb` and `resources.gtdbtk_mb`.
-Per-task analyze options (CLI/API/plan/Web drawer) override them; see
+Per-task analyze options (CLI/API/plan/Web drawer/pipeline `species` node) override them; see
 [Species identification and assembly validation](../guide/tasks.md#species-identification-and-assembly-validation).
 
-The same `config.yaml` also defines the `snv` block for the CheckM2 + gside dual-gated SKA2
-incremental SNV surveillance stage:
+The same `config.yaml` also defines the `genome_qc` and `snv` blocks:
+
+#### `genome_qc` (CheckM2 green / yellow / red genome QC gate)
+
+| Key | Default | Notes |
+|---|---|---|
+| `genome_qc.enabled` | `null` | `null` follows `snv.enabled` (enabled by default); set `true`/`false` explicitly to toggle independently |
+| `genome_qc.block_red_downstream` | `true` | Hard-block red genomes from downstream workflow rules and from `reanalyze`, `curate`, SNV, trace export, Research, and hotspots |
+| `genome_qc.green_min_completeness` | `95.0` | Minimum completeness (%) for green (passed) |
+| `genome_qc.green_max_contamination` | `10.0` | Maximum contamination (%) for green (passed) |
+| `genome_qc.yellow_min_completeness` | `90.0` | Lower completeness (%) bound for yellow (at risk); below this is red (failed) |
+| `genome_qc.yellow_max_contamination` | `20.0` | Upper contamination (%) bound for yellow (at risk); above this is red (failed) |
+
+#### `snv` (CheckM2 + gside dual-gated SKA2 incremental SNV surveillance)
 
 | Key | Default | Notes |
 |---|---|---|

@@ -15,6 +15,18 @@ from __future__ import annotations
 from typing import Any
 
 _VPARA_VIRULENCE_MARKS = ("tdh", "trh", "tlh")
+_SEROTYPE_PLACEHOLDERS = frozenset(
+    {"", "-", "-:-", "n/a", "na", "none", "unknown", "unidentified", "undetermined"}
+)
+
+
+def _opt_str(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _clean_placeholder(value: Any) -> str:
+    text = _opt_str(value).strip()
+    return "" if text.casefold() in _SEROTYPE_PLACEHOLDERS else text
 
 
 def _db_entry(raw: Any) -> dict[str, Any]:
@@ -22,17 +34,17 @@ def _db_entry(raw: Any) -> dict[str, Any]:
         return {"status": "", "schemes": {}, "confidence": "", "genes": [], "error": ""}
     schemes_raw = raw.get("schemes")
     schemes = (
-        {str(k): str(v) for k, v in schemes_raw.items()}
+        {str(k): _opt_str(v) for k, v in schemes_raw.items()}
         if isinstance(schemes_raw, dict)
         else {}
     )
     genes = raw.get("genes")
     entry: dict[str, Any] = {
-        "status": str(raw.get("status", "")),
+        "status": _opt_str(raw.get("status")),
         "schemes": schemes,
-        "confidence": str(raw.get("confidence", "")),
-        "genes": [str(g) for g in genes] if isinstance(genes, list) else [],
-        "error": str(raw.get("error", "")) if raw.get("error") else "",
+        "confidence": _opt_str(raw.get("confidence")),
+        "genes": [str(g) for g in genes if g is not None] if isinstance(genes, list) else [],
+        "error": _opt_str(raw.get("error")) if raw.get("error") else "",
     }
     # cluster 库（gspec.cluster/1|2）：保留表型、最佳位点与**全部位点**
     # （PAI 等集合型库一个基因组可携带多个位点），供报告/API 消费。
@@ -41,12 +53,18 @@ def _db_entry(raw: Any) -> dict[str, Any]:
         "phenotype",
         "best_locus",
         "type",
-        "loci",
         "loci_count",
         "raw_schema",
     ):
         if key in raw:
             entry[key] = raw[key]
+    if "loci" in raw:
+        raw_loci = raw["loci"]
+        entry["loci"] = (
+            [dict(item) for item in raw_loci if isinstance(item, dict)]
+            if isinstance(raw_loci, list)
+            else []
+        )
     phenotypes = raw.get("phenotypes")
     if isinstance(phenotypes, dict):
         entry["phenotypes"] = {
@@ -69,10 +87,11 @@ def summarize(payload: Any) -> dict[str, Any]:
             entry = _db_entry(raw)
             databases[str(db)] = entry
             for scheme_name, phenotype in entry["schemes"].items():
-                if "serogroup" in scheme_name.lower() and phenotype:
-                    serogroup, serogroup_scheme = phenotype, scheme_name
+                cleaned = _clean_placeholder(phenotype)
+                if "serogroup" in scheme_name.lower() and cleaned:
+                    serogroup, serogroup_scheme = cleaned, scheme_name
     return {
-        "status": str(payload.get("status", "")),
+        "status": _opt_str(payload.get("status")),
         "databases": databases,
         "serogroup": serogroup,
         "serogroup_scheme": serogroup_scheme,
@@ -142,16 +161,11 @@ def ecoh_serotype_summary(entry: Any) -> dict[str, Any] | None:
         return None
     schemes_raw = entry.get("schemes")
     schemes = schemes_raw if isinstance(schemes_raw, dict) else {}
-    placeholders = {"", "-", "-:-", "n/a", "na", "none", "unknown"}
 
-    def _clean(raw: Any) -> str:
-        val = str(raw or "").strip()
-        return "" if val.lower() in placeholders else val
-
-    oh = _clean(schemes.get("oh_serotype", ""))
-    o_type = _clean(schemes.get("o_type", ""))
-    h_type = _clean(schemes.get("h_type", ""))
-    status = str(entry.get("status", ""))
+    oh = _clean_placeholder(schemes.get("oh_serotype", ""))
+    o_type = _clean_placeholder(schemes.get("o_type", ""))
+    h_type = _clean_placeholder(schemes.get("h_type", ""))
+    status = _opt_str(entry.get("status"))
     if oh or o_type or h_type:
         return {
             "serotype": oh or f"{o_type or '-'}:{h_type or '-'}",
@@ -160,7 +174,7 @@ def ecoh_serotype_summary(entry: Any) -> dict[str, Any] | None:
             "interpretation": "gspec ecoh typing",
             "status": status,
         }
-    reason = str(entry.get("error", "") or "")
+    reason = _opt_str(entry.get("error"))
     return {
         "serotype": "N/A",
         "o_type": "-",
@@ -184,18 +198,18 @@ def shigella_serotype_summary(entry: Any) -> dict[str, Any] | None:
         return None
     schemes_raw = entry.get("schemes")
     schemes = schemes_raw if isinstance(schemes_raw, dict) else {}
-    serotype = str(schemes.get("serotype", "") or "").strip()
-    status = str(entry.get("status", ""))
+    serotype = _clean_placeholder(schemes.get("serotype"))
+    status = _opt_str(entry.get("status"))
     genes_raw = entry.get("genes")
-    genes = [str(g) for g in genes_raw] if isinstance(genes_raw, list) else []
-    species = "Shigella" if serotype and serotype != "Not Shigella/EIEC" else ""
+    genes = [str(g) for g in genes_raw if g is not None] if isinstance(genes_raw, list) else []
+    species = "Shigella" if serotype and serotype.casefold() != "not shigella/eiec" else ""
     if serotype:
         return {
             "serotype": serotype,
             "species": species,
             "status": status or "ran",
             "method": "gspec shi_sero",
-            "confidence": str(entry.get("confidence", "") or ""),
+            "confidence": _opt_str(entry.get("confidence")),
             "genes": genes,
         }
     return {
@@ -205,5 +219,5 @@ def shigella_serotype_summary(entry: Any) -> dict[str, Any] | None:
         "method": "gspec shi_sero",
         "confidence": "",
         "genes": genes,
-        "reason": str(entry.get("error", "") or ""),
+        "reason": _opt_str(entry.get("error")),
     }

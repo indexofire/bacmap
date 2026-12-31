@@ -7,7 +7,16 @@ CSP 面向"自包含、零外联"（ADR-16）：只允许同源资源；脚本/�
 from __future__ import annotations
 
 import hmac
+import logging
+import posixpath
+import re
 from typing import Any
+from urllib.parse import urlsplit
+
+_logger = logging.getLogger(__name__)
+_SAFE_FRAME_ORIGIN_RE = re.compile(
+    r"^(?:https?://)?(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?$"
+)
 
 
 def consteq(a: str, b: str) -> bool:
@@ -46,11 +55,56 @@ _SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
 ]
 
 
+def _sanitize_frame_sources(sources: list[str]) -> list[str]:
+    """Keep only strict ASCII http(s) origins (prevent CSP/CRLF injection & encode crashes)."""
+    clean: list[str] = []
+    seen: set[str] = set()
+    for raw in sources:
+        if not isinstance(raw, str):
+            continue
+        token = raw.strip().rstrip("/")
+        if not token or not token.isascii():
+            _logger.warning("ignoring non-ASCII/empty CSP frame-src entry: %r", raw)
+            continue
+        if any(
+            ord(ch) < 32 or ord(ch) == 127 or ch in " \t;,'\"\\"
+            for ch in token
+        ):
+            _logger.warning("ignoring unsafe CSP frame-src entry: %r", raw)
+            continue
+        if not _SAFE_FRAME_ORIGIN_RE.fullmatch(token):
+            _logger.warning("ignoring invalid CSP frame-src origin: %r", raw)
+            continue
+        try:
+            parts = urlsplit(token if "://" in token else f"http://{token}")
+            port = parts.port
+        except ValueError:
+            _logger.warning("ignoring malformed CSP frame-src origin: %r", raw)
+            continue
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path not in {"", "/"}
+            or parts.query
+            or parts.fragment
+            or (port is not None and not (1 <= port <= 65535))
+        ):
+            _logger.warning("ignoring invalid CSP frame-src origin: %r", raw)
+            continue
+        if token not in seen:
+            seen.add(token)
+            clean.append(token)
+    return clean
+
+
 def _csp_with_frame_sources(sources: list[str]) -> str:
     """default-src 'self' 下跨源 iframe 会被拦——追加 frame-src 白名单。"""
-    if not sources:
+    safe_sources = _sanitize_frame_sources(sources)
+    if not safe_sources:
         return CSP
-    return CSP + f"; frame-src 'self' {' '.join(sources)}"
+    return CSP + f"; frame-src 'self' {' '.join(safe_sources)}"
 
 
 def _apply(headers: list[tuple[bytes, bytes]]) -> None:
@@ -59,6 +113,33 @@ def _apply(headers: list[tuple[bytes, bytes]]) -> None:
     for name, value in _SECURITY_HEADERS:
         if name not in present:
             headers.append((name, value))
+
+
+def _normalize_asgi_path(path: str) -> str:
+    if not path or not path.startswith("/") or "\\" in path or "\x00" in path:
+        return ""
+    norm = posixpath.normpath(path)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
+def _matches_sameorigin_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
+    """Match configured path prefixes on normalized ``/`` segment boundaries."""
+    norm_path = _normalize_asgi_path(path)
+    if not norm_path:
+        return False
+    for prefix in prefixes:
+        if not prefix:
+            continue
+        if prefix == "/":
+            return True
+        norm_prefix = _normalize_asgi_path(prefix)
+        if not norm_prefix:
+            continue
+        if norm_path == norm_prefix or norm_path.startswith(norm_prefix + "/"):
+            return True
+    return False
 
 
 class SecurityHeadersMiddleware:
@@ -111,17 +192,18 @@ class SecurityHeadersMiddleware:
         path = scope.get("path", "")
         active = (
             self._headers_sameorigin
-            if path.startswith(self._sameorigin_prefixes)
+            if _matches_sameorigin_prefix(path, self._sameorigin_prefixes)
             else self._headers
         )
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
-                headers = message.setdefault("headers", [])
+                headers = list(message.get("headers") or ())
                 present = {h[0].lower() for h in headers}
                 for name, value in active:
                     if name not in present:
                         headers.append((name, value))
+                message = {**message, "headers": headers}
             await send(message)
 
         await self._app(scope, receive, send_wrapper)

@@ -24,7 +24,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bacmap.agent.chat.types import ChatActor
 from bacmap.store.chat import ChatStore
@@ -136,6 +136,7 @@ def scan_pending(
     events = log_events.list(after=after, limit=200)
     cursor = after
     pending: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
     with ChatStore(db_path) as store:
         for event in events:
             cursor = max(cursor, event.seq)
@@ -143,12 +144,14 @@ def scan_pending(
                 continue
             if str(event.payload.get("state", "")) != MILESTONE_SUCCEEDED:
                 continue
-            task_type = (
-                str(event.payload.get("task_type", ""))
-                or (task_types(event.task_id) if task_types else "")
-                or _lookup_task_type(events_db, event.task_id)
-            )
-            for session in store.sessions_for_task(event.task_id):
+            sessions = store.sessions_for_task(event.task_id)
+            if not sessions:
+                continue
+            eligible: list[tuple[str, str]] = []
+            for session in sessions:
+                dedup_key = (session.session_id, event.task_id)
+                if dedup_key in seen:
+                    continue
                 backend = session.backend_id or default_backend
                 if backend != "builtin":
                     continue
@@ -156,8 +159,20 @@ def scan_pending(
                     session.session_id, event.task_id, MILESTONE_SUCCEEDED,
                 ):
                     continue
+                seen.add(dedup_key)
+                eligible.append((session.session_id, session.owner_user_id))
+            if not eligible:
+                continue
+            task_type = str(event.payload.get("task_type", ""))
+            if not task_type:
+                task_type = (
+                    task_types(event.task_id)
+                    if task_types is not None
+                    else _lookup_task_type(events_db, event.task_id)
+                )
+            for session_id, owner_user_id in eligible:
                 pending.append(
-                    (session.session_id, event.task_id, task_type, session.owner_user_id),
+                    (session_id, event.task_id, task_type, owner_user_id),
                 )
     return pending, cursor
 
@@ -177,6 +192,9 @@ class AutoInterpreter:
         self._poll = max(1.0, poll_seconds)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._run_lock = threading.Lock()
+        self._active_loop: asyncio.AbstractEventLoop | None = None
+        self._active_task: asyncio.Task[bool] | None = None
         self._db = self._home / "data" / "bacmap.sqlite"
         self._events_db = self._home / "tasks.sqlite"
 
@@ -192,6 +210,12 @@ class AutoInterpreter:
     def stop(self) -> None:
         self._stop.set()
         _ACTIVE_INTERPRETERS.discard(self)
+        with self._run_lock:
+            loop = self._active_loop
+            task = self._active_task
+        if loop is not None and task is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -241,6 +265,84 @@ class AutoInterpreter:
             self._interpret(session_id, task_id, task_type, owner)
         return cursor
 
+    @staticmethod
+    def _callable_accepts(fn: Callable[..., Any], name: str) -> bool:
+        params = inspect.signature(fn).parameters
+        return name in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _claim_session(
+        self, orchestrator: ChatOrchestrator, session_id: str
+    ) -> tuple[bool, Any]:
+        """Atomically claim active run before dedup recording when supported."""
+        claim_fn = getattr(orchestrator, "claim_active_run", None)
+        if callable(claim_fn) and self._callable_accepts(
+            orchestrator.stream_run, "_claimed_key"
+        ):
+            from bacmap.agent.chat.service import ChatRunConflictError
+
+            try:
+                return True, claim_fn(session_id)
+            except ChatRunConflictError:
+                return False, None
+        is_active = getattr(orchestrator, "is_session_active", None)
+        if callable(is_active) and is_active(session_id):
+            return False, None
+        return True, None
+
+    @staticmethod
+    def _release_session(orchestrator: ChatOrchestrator, claimed_key: Any) -> None:
+        if claimed_key is None:
+            return
+        release_fn = getattr(orchestrator, "release_active_run", None)
+        if callable(release_fn):
+            release_fn(claimed_key)
+
+    def _resolve_effective_backend(
+        self, orchestrator: ChatOrchestrator, session_backend_id: str, actor: ChatActor
+    ) -> str:
+        resolve_backend = getattr(orchestrator, "effective_backend_id", None)
+        if not callable(resolve_backend):
+            return session_backend_id or "builtin"
+        if self._callable_accepts(resolve_backend, "actor"):
+            return str(resolve_backend(None, session_backend_id, actor=actor))
+        return str(resolve_backend(None, session_backend_id))
+
+    def _record_if_eligible(
+        self,
+        orchestrator: ChatOrchestrator,
+        session_id: str,
+        task_id: str,
+        owner: str,
+        actor: ChatActor,
+    ) -> bool:
+        with ChatStore(self._db) as store:
+            session = store.get_session(session_id, owner)
+            if session is None:
+                log.info("auto-interpret: skip session %s (not found)", session_id)
+                return False
+            effective_backend = self._resolve_effective_backend(
+                orchestrator, session.backend_id, actor
+            )
+            if effective_backend != "builtin":
+                log.info(
+                    "auto-interpret: skip session %s (backend=%s is not builtin)",
+                    session_id,
+                    effective_backend,
+                )
+                return False
+            if store.has_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED):
+                log.info(
+                    "auto-interpret: skip session %s task %s (already recorded)",
+                    session_id,
+                    task_id,
+                )
+                return False
+            # 先记账：无论成败只尝试一次，避免无人值守的 token 重试循环。
+            store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
+        return True
+
     def _interpret(self, session_id: str, task_id: str, task_type: str, owner: str) -> None:
         actor = actor_for_owner(self._db, owner)
         if actor is None:
@@ -251,12 +353,6 @@ class AutoInterpreter:
         except Exception:
             log.exception("auto-interpret: orchestrator factory failed")
             return
-        is_active = getattr(orchestrator, "is_session_active", None)
-        if callable(is_active) and is_active(session_id):
-            log.info(
-                "auto-interpret: skip session %s (active run)", session_id
-            )
-            return
         chat_config = getattr(orchestrator, "_config", None)
         mode = getattr(chat_config, "mode", None)
         if mode is not None and mode not in ("builtin", "both"):
@@ -266,34 +362,72 @@ class AutoInterpreter:
                 mode,
             )
             return
-        with ChatStore(self._db) as store:
-            session = store.get_session(session_id, owner)
-            if session is None:
-                log.info("auto-interpret: skip session %s (not found)", session_id)
-                return
-            resolve_backend = getattr(orchestrator, "effective_backend_id", None)
-            effective_backend = (
-                str(resolve_backend(None, session.backend_id))
-                if callable(resolve_backend)
-                else (session.backend_id or "builtin")
-            )
-            if effective_backend != "builtin":
-                log.info(
-                    "auto-interpret: skip session %s (backend=%s is not builtin)",
-                    session_id,
-                    effective_backend,
-                )
-                return
-            # 先记账：无论成败只尝试一次，避免无人值守的 token 重试循环。
-            store.record_auto_interpretation(session_id, task_id, MILESTONE_SUCCEEDED)
-        prompt = PROMPT_TEMPLATE.format(task_id=task_id, task_type=task_type or "analyze")
-        try:
-            succeeded = asyncio.run(self._drain(orchestrator, session_id, prompt, actor))
-        except Exception:
-            log.exception("auto-interpret run failed for session %s", session_id)
+        claimed, claimed_key = self._claim_session(orchestrator, session_id)
+        if not claimed:
+            log.info("auto-interpret: skip session %s (active run)", session_id)
             return
-        if succeeded:
-            self._emit_chat_message_event(session_id, task_id, owner)
+        try:
+            if self._stop.is_set():
+                return
+            if not self._record_if_eligible(
+                orchestrator, session_id, task_id, owner, actor
+            ):
+                return
+            prompt = PROMPT_TEMPLATE.format(
+                task_id=task_id, task_type=task_type or "analyze"
+            )
+            try:
+                succeeded = asyncio.run(
+                    self._run_drain(
+                        orchestrator,
+                        session_id,
+                        prompt,
+                        actor,
+                        claimed_key=claimed_key,
+                    )
+                )
+            except asyncio.CancelledError:
+                log.info("auto-interpret cancelled for session %s", session_id)
+                return
+            except Exception:
+                log.exception("auto-interpret run failed for session %s", session_id)
+                return
+            if succeeded:
+                self._emit_chat_message_event(session_id, task_id, owner)
+        finally:
+            self._release_session(orchestrator, claimed_key)
+
+    async def _run_drain(
+        self,
+        orchestrator: ChatOrchestrator,
+        session_id: str,
+        prompt: str,
+        actor: ChatActor,
+        *,
+        claimed_key: Any = None,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(
+            self._drain(
+                orchestrator,
+                session_id,
+                prompt,
+                actor,
+                claimed_key=claimed_key,
+            )
+        )
+        with self._run_lock:
+            self._active_loop = loop
+            self._active_task = task
+            should_cancel = self._stop.is_set()
+        if should_cancel:
+            task.cancel()
+        try:
+            return await task
+        finally:
+            with self._run_lock:
+                self._active_loop = None
+                self._active_task = None
 
     def _emit_chat_message_event(
         self, session_id: str, task_id: str, owner_user_id: str
@@ -324,20 +458,27 @@ class AutoInterpreter:
         session_id: str,
         prompt: str,
         actor: ChatActor,
+        *,
+        claimed_key: Any = None,
     ) -> bool:
         errored = False
-        params = inspect.signature(orchestrator.stream_run).parameters
-        if "backend_id" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        kwargs: dict[str, Any] = {}
+        if AutoInterpreter._callable_accepts(orchestrator.stream_run, "backend_id"):
+            kwargs["backend_id"] = "builtin"
+        if claimed_key is not None and AutoInterpreter._callable_accepts(
+            orchestrator.stream_run, "_claimed_key"
         ):
-            stream = orchestrator.stream_run(
-                session_id, prompt, actor, backend_id="builtin"
-            )
-        else:
-            stream = orchestrator.stream_run(session_id, prompt, actor)
-        async for event in stream:
-            if getattr(event, "type", "") == "RUN_ERROR":
-                errored = True
+            kwargs["_claimed_key"] = claimed_key
+        stream = orchestrator.stream_run(session_id, prompt, actor, **kwargs)
+        try:
+            async for event in stream:
+                if getattr(event, "type", "") == "RUN_ERROR":
+                    errored = True
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    await aclose()
         return not errored
 
 

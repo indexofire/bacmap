@@ -29,10 +29,11 @@ def resolve_tool_selection_path(
     → default ``config/tool_selection.yaml``.  Relative config paths resolve
     against ``project_root`` (BACMAP_HOME), not the workflow directory.
     """
-    raw = str(config.get("tool_selection") or config.get("db_selection") or "").strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return path if path.is_absolute() else Path(project_root) / path
+    for cfg_key in ("tool_selection", "db_selection"):
+        raw = str(config.get(cfg_key) or "").strip()
+        if raw:
+            path = Path(raw).expanduser()
+            return path if path.is_absolute() else Path(project_root) / path
     environ = os.environ if env is None else env
     for env_name in ("BACMAP_TOOL_SELECTION", "BACMAP_DB_SELECTION"):
         env_value = str(environ.get(env_name, "") or "").strip()

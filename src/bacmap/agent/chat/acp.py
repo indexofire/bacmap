@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import time
 from collections.abc import AsyncGenerator
@@ -286,53 +287,187 @@ _PERM_PATH_KEYS = frozenset(
 )
 
 
-def _collect_perm_values(obj: Any, out: list[str], *, depth: int = 0) -> None:
+_PERM_PATH_KEYS_LOWER = frozenset(k.lower() for k in _PERM_PATH_KEYS) | frozenset(
+    {
+        "filepath",
+        "filepaths",
+        "file_paths",
+        "location",
+        "locations",
+        "resource",
+        "endpoint",
+        "folder",
+        "document",
+    }
+)
+_PERM_CMD_KEYS_LOWER = frozenset({"command", "cmd", "shell", "script"})
+_SENSITIVE_EXACT_DIRS = frozenset({"/etc", "/root", "/proc", "/sys"})
+_SENSITIVE_PREFIXES = ("/etc/", "/root/", "/proc/", "/sys/")
+_SENSITIVE_SUFFIXES = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db")
+_SENSITIVE_NAMES = frozenset({"personal.json", "config.toml", "config.local.yaml"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _looks_like_perm_path(token: str) -> bool:
+    low = token.lower()
+    if (
+        token.startswith(("/", "~", "\\"))
+        or "://" in token
+        or low.startswith("file:")
+        or ".." in token
+        or _WINDOWS_DRIVE_RE.match(token) is not None
+    ):
+        return True
+    basename = low.replace("\\", "/").rsplit("/", 1)[-1]
+    if low.endswith(_SENSITIVE_SUFFIXES) or basename in _SENSITIVE_NAMES:
+        return True
+    return "/.ssh" in low or low.endswith(".ssh")
+
+
+_PERM_INPUT_KEYS = ("rawInput", "input", "arguments", "args", "params")
+
+
+def _record_perm_token(raw_tok: str, out: list[str]) -> None:
+    tok = raw_tok.strip("\"'`()[]{}<>,;")
+    if not tok:
+        return
+    if _looks_like_perm_path(tok):
+        out.append(tok)
+    if "=" in tok:
+        for piece in tok.split("=")[1:]:
+            rhs = piece.strip("\"'`()[]{}<>,;")
+            if rhs and _looks_like_perm_path(rhs):
+                out.append(rhs)
+
+
+def _record_perm_string(text: str, out: list[str], *, force: bool = False) -> None:
+    cleaned = text.strip()
+    if not cleaned:
+        return
+    if force:
+        out.append(cleaned)
+        if "=" in cleaned:
+            _record_perm_token(cleaned, out)
+    else:
+        _record_perm_token(cleaned, out)
+    if any(ch.isspace() for ch in cleaned):
+        for raw_tok in cleaned.split():
+            _record_perm_token(raw_tok, out)
+
+
+def _collect_perm_values(
+    obj: Any, out: list[str], *, depth: int = 0, force_strings: bool = False
+) -> None:
     if depth > 6:
+        out.append("invalid://permission-depth-exceeded")
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in _PERM_PATH_KEYS:
-                if isinstance(v, str) and v.strip():
-                    out.append(v.strip())
-                elif isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, str) and item.strip():
-                            out.append(item.strip())
-                        elif isinstance(item, (dict, list)):
-                            _collect_perm_values(item, out, depth=depth + 1)
-                elif isinstance(v, dict):
-                    _collect_perm_values(v, out, depth=depth + 1)
+            key_lower = k.lower() if isinstance(k, str) else ""
+            if key_lower in _PERM_CMD_KEYS_LOWER:
+                if (isinstance(v, str) and v.strip()) or (
+                    isinstance(v, (list, dict)) and v
+                ):
+                    out.append("invalid://command-not-readonly")
+                continue
+            is_path_key = force_strings or key_lower in _PERM_PATH_KEYS_LOWER
+            if isinstance(v, str):
+                _record_perm_string(v, out, force=is_path_key)
             elif isinstance(v, (dict, list)):
-                _collect_perm_values(v, out, depth=depth + 1)
+                _collect_perm_values(
+                    v, out, depth=depth + 1, force_strings=is_path_key
+                )
     elif isinstance(obj, list):
         for item in obj:
-            if isinstance(item, (dict, list)):
-                _collect_perm_values(item, out, depth=depth + 1)
+            if isinstance(item, str):
+                _record_perm_string(item, out, force=force_strings)
+            elif isinstance(item, (dict, list)):
+                _collect_perm_values(
+                    item, out, depth=depth + 1, force_strings=force_strings
+                )
+
+
+def _extract_perm_content(
+    content: Any, paths: list[str], *, depth: int = 0
+) -> None:
+    """Inspect official ACP toolCall.content blocks (diff/terminal/text)."""
+    if depth > 6:
+        paths.append("invalid://permission-depth-exceeded")
+        return
+    if isinstance(content, str):
+        _record_perm_string(content, paths, force=False)
+        return
+    if isinstance(content, dict):
+        block_type = str(content.get("type") or "").strip().lower()
+        if block_type == "terminal" or content.get("terminalId"):
+            paths.append("invalid://terminal-not-readonly")
+        _collect_perm_values(content, paths, depth=depth)
+        return
+    if isinstance(content, list):
+        for item in content:
+            _extract_perm_content(item, paths, depth=depth + 1)
+        return
+    paths.append("invalid://unsupported-content")
+
+
+def _extract_source_perm_inputs(source: dict[str, Any], paths: list[str]) -> None:
+    title = source.get("title")
+    if isinstance(title, str) and title.strip():
+        _record_perm_string(title, paths, force=False)
+    content = source.get("content")
+    if content is not None:
+        _extract_perm_content(content, paths)
+    locs = source.get("locations")
+    if locs is not None:
+        if isinstance(locs, str):
+            _record_perm_string(locs, paths, force=True)
+        elif isinstance(locs, (list, dict)):
+            _collect_perm_values(locs, paths, force_strings=True)
+        else:
+            paths.append("invalid://unsupported-locations")
+    for input_key in _PERM_INPUT_KEYS:
+        raw_input = source.get(input_key)
+        if isinstance(raw_input, str) and raw_input.strip():
+            try:
+                raw_input = json.loads(raw_input)
+            except ValueError:
+                # Non-empty unparseable payload under kind=read must fail closed.
+                paths.append("invalid://unparseable-raw-input")
+                continue
+        if isinstance(raw_input, str):
+            _record_perm_string(raw_input, paths, force=True)
+        elif isinstance(raw_input, list):
+            _collect_perm_values(raw_input, paths, force_strings=True)
+        elif isinstance(raw_input, dict):
+            _collect_perm_values(raw_input, paths)
+
+
+def _extract_source_direct_keys(source: dict[str, Any], paths: list[str]) -> None:
+    for key, val in source.items():
+        if not isinstance(key, str):
+            continue
+        key_lower = key.lower()
+        if key_lower in _PERM_CMD_KEYS_LOWER:
+            if (isinstance(val, str) and val.strip()) or (
+                isinstance(val, (list, dict)) and val
+            ):
+                paths.append("invalid://command-not-readonly")
+            continue
+        if key_lower == "locations" or key_lower not in _PERM_PATH_KEYS_LOWER:
+            continue
+        if isinstance(val, str):
+            _record_perm_string(val, paths, force=True)
+        elif isinstance(val, (list, dict)):
+            _collect_perm_values(val, paths, force_strings=True)
+        elif val is not None:
+            paths.append("invalid://unsupported-path-value")
 
 
 def _extract_permission_paths(params: dict[str, Any], tool: dict[str, Any]) -> list[str]:
     paths: list[str] = []
     for source in (tool, params):
-        locs = source.get("locations")
-        if isinstance(locs, list):
-            for loc in locs:
-                if isinstance(loc, dict):
-                    raw = loc.get("path") or loc.get("uri")
-                    if isinstance(raw, str) and raw.strip():
-                        paths.append(raw.strip())
-                elif isinstance(loc, str) and loc.strip():
-                    paths.append(loc.strip())
-        for input_key in ("rawInput", "input"):
-            raw_input = source.get(input_key)
-            if isinstance(raw_input, str) and raw_input.strip():
-                try:
-                    raw_input = json.loads(raw_input)
-                except ValueError:
-                    # Non-empty unparseable payload under kind=read must fail closed.
-                    paths.append("invalid://unparseable-raw-input")
-                    continue
-            if isinstance(raw_input, (dict, list)):
-                _collect_perm_values(raw_input, paths)
+        _extract_source_perm_inputs(source, paths)
+        _extract_source_direct_keys(source, paths)
     return paths
 
 
@@ -358,9 +493,6 @@ def _read_paths_allowed(paths: list[str], workdir: Path | None) -> bool:
     if not paths:
         return True
     root = workdir.resolve() if workdir is not None else None
-    sensitive_prefixes = ("/etc/", "/root/", "/proc/", "/sys/")
-    sensitive_suffixes = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db")
-    sensitive_names = frozenset({"personal.json", "config.toml", "config.local.yaml"})
     for raw in paths:
         candidate = _normalize_permission_path(raw)
         if candidate is None:
@@ -374,10 +506,12 @@ def _read_paths_allowed(paths: list[str], workdir: Path | None) -> bool:
         s_path = str(resolved)
         lower_path = s_path.lower()
         if (
-            s_path.startswith(sensitive_prefixes)
+            s_path in _SENSITIVE_EXACT_DIRS
+            or s_path.startswith(_SENSITIVE_PREFIXES)
             or "/.ssh/" in s_path
-            or lower_path.endswith(sensitive_suffixes)
-            or resolved.name.lower() in sensitive_names
+            or s_path.endswith("/.ssh")
+            or lower_path.endswith(_SENSITIVE_SUFFIXES)
+            or resolved.name.lower() in _SENSITIVE_NAMES
         ):
             return False
         if root is not None and not resolved.is_relative_to(root):
@@ -452,6 +586,8 @@ class _AcpProcess:
         self.cwd = cwd
         self.env = env or {}
         self.proc: asyncio.subprocess.Process | None = None
+        self._pgid: int | None = None
+        self._pgid_killed = False
         self.acp_session_id = ""
         self.broken = False
         self.retryable_transport_failure = False
@@ -464,7 +600,7 @@ class _AcpProcess:
 
     async def start(self, auto_approve: bool) -> None:
         self._loop = asyncio.get_running_loop()
-        self.proc = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *self.cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -474,6 +610,9 @@ class _AcpProcess:
             start_new_session=True,
             limit=_SUBPROCESS_STREAM_LIMIT,
         )
+        self.proc = proc
+        self._pgid = proc.pid
+        self._pgid_killed = False
         try:
             await self._roundtrip(
                 "initialize",
@@ -570,30 +709,56 @@ class _AcpProcess:
                 result = msg.get("result")
                 return result if isinstance(result, dict) else {}
 
+    def _signal_process_group(
+        self, proc: asyncio.subprocess.Process | None
+    ) -> None:
+        pgid = (
+            self._pgid
+            if self._pgid is not None
+            else (proc.pid if proc is not None else None)
+        )
+        if pgid is not None and not self._pgid_killed:
+            self._pgid_killed = True
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+            else:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+        elif proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
     async def kill(self) -> None:
         self.broken = True
         proc = self.proc
         self.proc = None
-        if proc is None or proc.returncode is not None:
-            return
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except OSError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-        else:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
+            running_loop = None
+        same_loop = (
+            running_loop is not None
+            and (self._loop is None or self._loop is running_loop)
+        )
+        if same_loop and proc is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                proc.stdin.close()
+        self._signal_process_group(proc)
+        if proc is None or not same_loop:
             return
-        if self._loop is not None and self._loop is not running_loop:
-            return
-        with contextlib.suppress(TimeoutError, ProcessLookupError):
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError, ProcessLookupError):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                transport.close()
+        await asyncio.sleep(0)
 
 
 class _PoolEntry:
@@ -657,11 +822,18 @@ async def _evict_acp_pool(exclude_key: tuple[str, str, Any] | None = None) -> No
 def _kill_pending_pools_sync() -> None:
     """Best-effort last-resort cleanup when the process exits without shutdown hook."""
     for entry in list(_ACP_POOL.values()):
-        proc = entry.process.proc
-        if proc is None or proc.returncode is not None:
+        process = entry.process
+        proc = process.proc
+        pgid = (
+            process._pgid
+            if process._pgid is not None
+            else (proc.pid if proc is not None else None)
+        )
+        if pgid is None or process._pgid_killed:
             continue
+        process._pgid_killed = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except OSError:
             continue
 
@@ -702,6 +874,8 @@ async def reap_acp_pool() -> None:
     _ACP_POOL_LOCKS.clear()
     for _key, entry in entries:
         await entry.process.kill()
+    if entries:
+        await asyncio.sleep(0)
 
 
 class AcpStdioBackend:
@@ -769,6 +943,13 @@ class AcpStdioBackend:
                 "role": ctx.actor.role,
             }
         )
+        try:
+            enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
         retried = False
         while True:
             try:
@@ -999,11 +1180,20 @@ class AcpHttpBackend:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        from urllib.parse import urlsplit, urlunsplit
+
         self._cfg = cfg
         self._home = Path(home)
-        base = cfg.url.rstrip("/")
-        self._post_url = base if base.endswith("/acp") else f"{base}/acp"
-        self._stream_url = f"{self._post_url}/stream"
+        parts = urlsplit(cfg.url)
+        base_path = parts.path.rstrip("/")
+        post_path = base_path if base_path.endswith("/acp") else f"{base_path}/acp"
+        stream_path = f"{post_path}/stream"
+        self._post_url = urlunsplit(
+            (parts.scheme, parts.netloc, post_path, parts.query, "")
+        )
+        self._stream_url = urlunsplit(
+            (parts.scheme, parts.netloc, stream_path, parts.query, "")
+        )
         self._transport = transport
 
     def _headers(self) -> dict[str, str]:
@@ -1027,6 +1217,13 @@ class AcpHttpBackend:
             }
         )
         try:
+            enforce_external_policy(
+                ctx, home=self._home, backend_id=self._cfg.id
+            )
+        except DataClassViolationError as exc:
+            yield RunErrorEvent(message=str(exc), code="data_policy")
+            return
+        try:
             workdir = resolve_external_workdir(
                 self._home, self._cfg, session_id=ctx.session_id
             )
@@ -1044,7 +1241,7 @@ class AcpHttpBackend:
             try:
                 async for event in stream:
                     yield event
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 logger.warning("ACP HTTP error: %s", exc)
                 detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
                 yield RunErrorEvent(message=f"外部后端 HTTP 错误: {detail}")
@@ -1094,7 +1291,7 @@ class AcpHttpBackend:
                         message=f"ACP initialize 失败: {sanitize_error_message(note)}"
                     )
                     return
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             logger.warning("ACP initialize HTTP error: %s", exc)
             detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
             yield RunErrorEvent(message=f"ACP initialize 失败: {detail}")
@@ -1198,6 +1395,7 @@ class AcpHttpBackend:
                 data_lines.append(chunk)
             return True
 
+        eof_sent = False
         try:
             async with client.stream(
                 "GET", self._stream_url, headers=headers
@@ -1232,20 +1430,26 @@ class AcpHttpBackend:
                         return
                     line_buf.clear()
                 await self._flush_sse_frame(data_lines, queue)
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             logger.debug("ACP HTTP SSE stream failed: %s", exc)
             errors.append(
                 sanitize_error_message(str(exc), fallback=type(exc).__name__)
             )
+            await queue.put(None)
+            eof_sent = True
+        else:
+            await queue.put(None)
+            eof_sent = True
         finally:
             ready.set()
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
+            if not eof_sent:
+                try:
                     queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(None)
 
     async def _post_rpc(
         self,
@@ -1360,7 +1564,7 @@ class AcpHttpBackend:
                         await self._answer_http_server_request(
                             client, headers, msg, workdir=workdir
                         )
-                    except httpx.HTTPError:
+                    except (httpx.HTTPError, httpx.InvalidURL):
                         return None
                 continue
             if msg.get("id") == req_id:
@@ -1395,7 +1599,7 @@ class AcpHttpBackend:
                 client, headers, 2, "session/new",
                 {"cwd": str(workdir), "mcpServers": []},
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
             yield RunErrorEvent(message=f"ACP session/new 失败: {detail}")
             return
@@ -1435,7 +1639,7 @@ class AcpHttpBackend:
                     ],
                 },
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
             yield RunErrorEvent(message=f"ACP session/prompt 失败: {detail}")
             return
@@ -1505,7 +1709,7 @@ class AcpHttpBackend:
                     await self._answer_http_server_request(
                         client, headers, msg, workdir=workdir
                     )
-                except httpx.HTTPError as exc:
+                except (httpx.HTTPError, httpx.InvalidURL) as exc:
                     detail = sanitize_error_message(str(exc), fallback=type(exc).__name__)
                     for ev in translator.close():
                         yield ev

@@ -12,17 +12,70 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from bacmap.workflow.proc import run_process_group
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SAFE_DB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_db_name(db: str) -> str | None:
+    cleaned = str(db or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SAFE_DB_RE.fullmatch(cleaned)
+    ):
+        return f"invalid gspec database name: {db!r}"
+    return None
+
+
+def _run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess[str], bool]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc, False
+    return run_process_group(cmd, timeout=timeout)
+
+
+def _timeout_error(proc: subprocess.CompletedProcess[str], timeout: int) -> str:
+    captured = proc.stderr or proc.stdout or ""
+    tail = str(captured).strip()[-500:]
+    message = f"timeout after {timeout}s"
+    return f"{message}: {tail}" if tail else message
 
 
 def _write_payload(out: Path, payload: dict[str, Any]) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _write_failure(
@@ -82,6 +135,10 @@ def _nonready_status(code: str) -> str | None:
 
 
 def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> int:
+    db_err = _validate_db_name(db)
+    if db_err is not None:
+        return _write_failure(out, stage="screen", db=str(db or ""), error=db_err)
+
     gspec = shutil.which("gspec")
     if gspec is None:
         _write_payload(
@@ -91,24 +148,39 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
         return 0
 
     workdir.mkdir(parents=True, exist_ok=True)
-    screen = workdir / f"{db}_screen.tsv"
+    workdir_resolved = workdir.resolve()
+    screen = workdir_resolved / f"{db}_screen.tsv"
+    if screen.is_symlink() or screen.resolve().parent != workdir_resolved:
+        return _write_failure(
+            out,
+            stage="screen",
+            db=db,
+            error=f"unsafe screen output path outside workdir for database {db!r}",
+        )
+    with contextlib.suppress(OSError):
+        screen.unlink(missing_ok=True)
     try:
-        screen_proc = subprocess.run(
+        screen_proc, screen_timed_out = _run_cmd(
             [gspec, "screen", str(contigs), "--db", db, "-o", str(screen)],
-            capture_output=True,
-            text=True,
             timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
+        with contextlib.suppress(OSError):
+            screen.unlink(missing_ok=True)
         return _write_failure(
             out, stage="screen", db=db, error=_run_error(exc, timeout)
         )
-    if screen_proc.returncode != 0 or not screen.is_file():
-        code, message = (
-            _gspec_error(screen_proc.stdout)
-            or _gspec_error(screen_proc.stderr)
-            or ("", "")
+    if screen_timed_out:
+        with contextlib.suppress(OSError):
+            screen.unlink(missing_ok=True)
+        return _write_failure(
+            out, stage="screen", db=db, error=_timeout_error(screen_proc, timeout)
         )
+    screen_err = _gspec_error(screen_proc.stdout) or _gspec_error(screen_proc.stderr)
+    if screen_proc.returncode != 0 or screen_err is not None or not screen.is_file():
+        with contextlib.suppress(OSError):
+            screen.unlink(missing_ok=True)
+        code, message = screen_err or ("", "")
         nonready = _nonready_status(code)
         if nonready is not None:
             _write_payload(
@@ -122,7 +194,7 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
                 },
             )
             return 0
-        detail = (message or screen_proc.stderr or "").strip()
+        detail = (message or screen_proc.stderr or screen_proc.stdout or "").strip()
         if not detail:
             detail = f"gspec screen exited with {screen_proc.returncode}"
         return _write_failure(
@@ -134,15 +206,17 @@ def run(contigs: Path, out: Path, workdir: Path, *, db: str, timeout: int) -> in
         )
 
     try:
-        typing_proc = subprocess.run(
+        typing_proc, typing_timed_out = _run_cmd(
             [gspec, "typing", str(screen), "-f", "json"],
-            capture_output=True,
-            text=True,
             timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return _write_failure(
             out, stage="typing", db=db, error=_run_error(exc, timeout)
+        )
+    if typing_timed_out:
+        return _write_failure(
+            out, stage="typing", db=db, error=_timeout_error(typing_proc, timeout)
         )
     code, message = (
         _gspec_error(typing_proc.stdout)

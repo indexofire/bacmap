@@ -426,16 +426,31 @@ run_with_progress() {
         info "$C_DIM+\$ $*$C_RESET"
         return 0
     fi
-    local start now pid
+    local start now pid sleep_pid="" ticks=0 rc=0
     start=$(date +%s)
     "$@" &
     pid=$!
+    trap 'kill -TERM "$pid" 2>/dev/null || true; [ -n "$sleep_pid" ] && kill -TERM "$sleep_pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 130' INT
+    trap 'kill -TERM "$pid" 2>/dev/null || true; [ -n "$sleep_pid" ] && kill -TERM "$sleep_pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 143' TERM
     while kill -0 "$pid" 2>/dev/null; do
-        sleep 15
-        now=$(date +%s)
-        printf '  %s… %s (%ss)%s\n' "$C_DIM" "$label" "$((now - start))" "$C_RESET" >&2
+        sleep 1 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+        sleep_pid=""
+        ticks=$((ticks + 1))
+        if [ "$ticks" -ge 15 ] && kill -0 "$pid" 2>/dev/null; then
+            ticks=0
+            now=$(date +%s)
+            printf '  %s… %s (%ss)%s\n' "$C_DIM" "$label" "$((now - start))" "$C_RESET" >&2
+        fi
     done
-    wait "$pid"
+    if wait "$pid"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    trap - INT TERM
+    return "$rc"
 }
 
 # ── flags ───────────────────────────────────────────────────────────────────
@@ -473,11 +488,11 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --lang) UI_LANG="${2:-}"; shift 2;;
-        --mode) MODE="${2:-}"; shift 2;;
-        --dir) INSTALL_DIR="${2:-}"; shift 2;;
-        --port) PORT="${2:-}"; shift 2;;
-        --bind) BIND="${2:-}"; shift 2;;
+        --lang) [ $# -ge 2 ] || die "option $1 requires a value"; UI_LANG="$2"; shift 2;;
+        --mode) [ $# -ge 2 ] || die "option $1 requires a value"; MODE="$2"; shift 2;;
+        --dir) [ $# -ge 2 ] || die "option $1 requires a value"; INSTALL_DIR="$2"; shift 2;;
+        --port) [ $# -ge 2 ] || die "option $1 requires a value"; PORT="$2"; shift 2;;
+        --bind) [ $# -ge 2 ] || die "option $1 requires a value"; BIND="$2"; shift 2;;
         --yes|-y) ASSUME_YES=1; shift;;
         --dry-run) DRY_RUN=1; shift;;
         --skip-deps) SKIP_DEPS=1; shift;;
@@ -486,9 +501,9 @@ while [ $# -gt 0 ]; do
         --no-taxonomy|--skip-taxonomy) WANT_TAXONOMY=0; shift;;
         --with-db) SKIP_DB=0; DB_PROFILE="full"; DB_SET=1; shift;;
         --skip-db) SKIP_DB=1; DB_PROFILE="skip"; DB_SET=1; shift;;
-        --db-profile) DB_PROFILE="${2:-}"; DB_SET=1; shift 2;;
-        --typing-species) TYPING_SPECIES="${2:-}"; shift 2;;
-        --typing-mode) TYPING_MODE="${2:-}"; shift 2;;
+        --db-profile) [ $# -ge 2 ] || die "option $1 requires a value"; DB_PROFILE="$2"; DB_SET=1; shift 2;;
+        --typing-species) [ $# -ge 2 ] || die "option $1 requires a value"; TYPING_SPECIES="$2"; shift 2;;
+        --typing-mode) [ $# -ge 2 ] || die "option $1 requires a value"; TYPING_MODE="$2"; shift 2;;
         --with-systemd) WANT_SYSTEMD=1; shift;;
         --no-systemd) WANT_SYSTEMD=0; shift;;
         --no-start) NO_START=1; shift;;
@@ -498,6 +513,89 @@ while [ $# -gt 0 ]; do
         *) die "unknown option: $1 (see --help)";;
     esac
 done
+
+parse_valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1;;
+    esac
+    local trimmed="$1"
+    while [ "${#trimmed}" -gt 1 ] && [ "${trimmed#0}" != "$trimmed" ]; do
+        trimmed="${trimmed#0}"
+    done
+    if [ "${#trimmed}" -gt 5 ]; then
+        return 1
+    fi
+    local p=$((10#$trimmed))
+    if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+        return 1
+    fi
+    printf '%s' "$p"
+}
+
+validate_port() {
+    parse_valid_port "$1" >/dev/null || die "--port must be between 1 and 65535 (got '$1')"
+}
+
+reject_symlink() {
+    if [ -L "$1" ]; then
+        die "refusing to write through symlink: $1"
+    fi
+}
+
+validate_bind() {
+    case "$1" in
+        ''|*[!A-Za-z0-9.:_-]*)
+            die "--bind contains invalid characters (got '$1')";;
+    esac
+}
+
+expand_tilde() {
+    case "$1" in
+        "~") printf '%s' "$HOME";;
+        "~/"*) printf '%s/%s' "$HOME" "${1#\~/}";;
+        *) printf '%s' "$1";;
+    esac
+}
+
+resolve_abs_path() {
+    local p
+    p=$(expand_tilde "$1")
+    case "$p" in
+        /*) ;;
+        *) p="$(pwd -P)/$p";;
+    esac
+    while [ "${p#*/./}" != "$p" ]; do
+        p="${p%%/./*}/${p#*/./}"
+    done
+    case "$p" in
+        */.) p="${p%/.}";;
+    esac
+    while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+        p="${p%/}"
+    done
+    [ -n "$p" ] || p="/"
+    printf '%s' "$p"
+}
+
+shell_quote() {
+    local s="$1" out="" head="" sq="'"
+    while [ "${s#*"$sq"}" != "$s" ]; do
+        head="${s%%"$sq"*}"
+        out="${out}${head}'\\''"
+        s="${s#*"$sq"}"
+    done
+    printf "'%s'" "${out}${s}"
+}
+
+format_url_host() {
+    case "$1" in
+        *:*) printf '[%s]' "$1";;
+        *) printf '%s' "$1";;
+    esac
+}
+
+PORT=$(parse_valid_port "$PORT") || die "--port must be between 1 and 65535 (got '$PORT')"
+validate_bind "$BIND"
 
 case "$UI_LANG" in
     "") ;;
@@ -562,6 +660,7 @@ if [ -z "$INSTALL_DIR" ]; then
         INSTALL_DIR="$DEFAULT_DIR"
     fi
 fi
+INSTALL_DIR=$(resolve_abs_path "$INSTALL_DIR")
 
 if [ -z "$MODE" ] && [ "$ASSUME_YES" != "1" ] && have_tty && [ "$UNINSTALL" = "0" ]; then
     step "$(t mode_q)"
@@ -591,17 +690,19 @@ fi
 
 if [ "$UNINSTALL" = "0" ] && [ "$ASSUME_YES" != "1" ] && have_tty; then
     answer=$(ask "$(t where_q)" "$INSTALL_DIR")
-    [ -n "$answer" ] && INSTALL_DIR="$answer"
+    [ -n "$answer" ] && INSTALL_DIR=$(resolve_abs_path "$answer")
     answer=$(ask "$(t port_q)" "$PORT")
-    case "$answer" in
-        ''|*[!0-9]*) PORT="$DEFAULT_PORT";;
-        *) PORT="$answer";;
-    esac
+    if parsed_port=$(parse_valid_port "$answer"); then
+        PORT="$parsed_port"
+    else
+        PORT="$DEFAULT_PORT"
+    fi
     if [ "$MODE" = "lab" ]; then
         ADMIN_USER=$(ask "$(t admin_user_q)" "$ADMIN_USER")
     fi
     if [ "$MODE" != "mcp" ] && [ "$BIND" = "$DEFAULT_BIND" ]; then
         BIND=$(ask "$(t bind_q)" "$BIND")
+        validate_bind "$BIND"
     fi
     if [ "$DB_SET" = "0" ]; then
         step "$(t db_plan_step)"
@@ -695,10 +796,10 @@ fi
 detect_external_host() {
     local host=""
     if command -v hostname >/dev/null 2>&1; then
-        host=$(hostname -I 2>/dev/null | awk '{print $1}')
+        host=$( (hostname -I 2>/dev/null || true) | awk '{print $1}' )
     fi
     if [ -z "$host" ] && command -v ip >/dev/null 2>&1; then
-        host=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+        host=$( (ip route get 1.1.1.1 2>/dev/null || true) | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' )
     fi
     if [ -z "$host" ] && command -v ipconfig >/dev/null 2>&1; then
         host=$(ipconfig getifaddr en0 2>/dev/null || true)
@@ -707,18 +808,23 @@ detect_external_host() {
 }
 
 case "$BIND" in
-    0.0.0.0|::)
+    0.0.0.0)
         EXTERNAL_HOST=$(detect_external_host)
         URL_HOST="${EXTERNAL_HOST:-127.0.0.1}"
         HEALTH_URL="http://127.0.0.1:$PORT/"
         ;;
+    ::)
+        EXTERNAL_HOST=$(detect_external_host)
+        URL_HOST="${EXTERNAL_HOST:-::1}"
+        HEALTH_URL="http://[::1]:$PORT/"
+        ;;
     *)
         URL_HOST="$BIND"
         EXTERNAL_HOST="$BIND"
-        HEALTH_URL="http://$BIND:$PORT/"
+        HEALTH_URL="http://$(format_url_host "$BIND"):$PORT/"
         ;;
 esac
-URL="http://$URL_HOST:$PORT/"
+URL="http://$(format_url_host "$URL_HOST"):$PORT/"
 CONFIG_DIR="$HOME/.config/bacmap"
 CONFIG_FILE="$CONFIG_DIR/config.toml"
 ENV_FILE="$CONFIG_DIR/install.env"
@@ -817,9 +923,9 @@ fi
 # Dry-run does not touch the network; it shows the archive fallback.
 LATEST_TAG=""
 if [ "$HAVE_GIT" = "1" ] && [ "$DRY_RUN" = "0" ]; then
-    LATEST_TAG=$(git ls-remote --tags --refs --sort=-v:refname \
-        "$REPO_URL" 'refs/tags/v*' 2>/dev/null \
-        | sed -n '1s#.*refs/tags/##p')
+    LATEST_TAG=$( (git ls-remote --tags --refs --sort=-v:refname \
+        "$REPO_URL" 'refs/tags/v*' 2>/dev/null || true) \
+        | sed -n '1s#.*refs/tags/##p' )
 fi
 if [ -n "$LATEST_TAG" ]; then
     info "$(tf tag_latest "$LATEST_TAG")"
@@ -839,6 +945,7 @@ SECRET_FD=1
 if [ "$DRY_RUN" = "0" ]; then
     mkdir -p "$CONFIG_DIR"
     LOG_FILE="$CONFIG_DIR/install.log"
+    reject_symlink "$LOG_FILE"
     install -m 600 /dev/null "$LOG_FILE" 2>/dev/null || { touch "$LOG_FILE" && chmod 600 "$LOG_FILE"; }
     exec 4>&1
     SECRET_FD=4
@@ -848,7 +955,7 @@ fi
 # free space on the install parent (GB)
 parent=$(dirname "$INSTALL_DIR")
 mkdir -p "$parent" 2>/dev/null || true
-free_gb=$(df -Pk "$parent" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1024/1024}')
+free_gb=$( (df -Pk "$parent" 2>/dev/null || true) | awk 'NR==2 {printf "%d", $4/1024/1024}' )
 if [ -n "${free_gb:-}" ] && [ "$free_gb" -lt 20 ] 2>/dev/null; then
     warn "$(tf disk_low "$parent" "${free_gb}GB")"
 fi
@@ -1034,12 +1141,16 @@ bacmap_dry() {
 
 # ── configuration ───────────────────────────────────────────────────────────
 step "$(t cfg_step)"
+reject_symlink "$CONFIG_FILE"
 if [ -f "$CONFIG_FILE" ]; then
     warn "$(tf cfg_keep "$CONFIG_FILE")"
 else
     if [ "$DRY_RUN" = "0" ]; then
         mkdir -p "$CONFIG_DIR"
-        cat >"$CONFIG_FILE" <<EOF
+        (
+            tmp=$(mktemp "$CONFIG_DIR/.config.toml.XXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            cat >"$tmp" <<EOF
 # bacmap configuration — generated by install.sh on $(date -u '+%Y-%m-%d %H:%M UTC')
 # Full reference: https://bacmap.dev/reference/configuration/
 
@@ -1058,6 +1169,9 @@ enabled = false
 [plans.auto_confirm]
 enabled = false
 EOF
+            mv -f "$tmp" "$CONFIG_FILE"
+            trap - EXIT
+        )
     fi
     ok "$(tf cfg_new "$CONFIG_FILE")"
 fi
@@ -1065,18 +1179,25 @@ fi
 # ── access mode ─────────────────────────────────────────────────────────────
 if [ "$MODE" != "mcp" ]; then
     step "$(t auth_step)"
+    reject_symlink "$ENV_FILE"
     if [ -f "$ENV_FILE" ]; then
         # keep the secret/personal state, only refresh the auth mode
         if [ "$DRY_RUN" = "0" ]; then
-            tmp=$(mktemp)
-            grep -v '^export BACMAP_WEB_AUTH=' "$ENV_FILE" \
-                | grep -v '^export BACMAP_WEB_ALLOWED_HOSTS=' >"$tmp" || true
-            printf 'export BACMAP_WEB_AUTH=%s\n' "$( [ "$MODE" = "lab" ] && echo accounts || echo personal )" >>"$tmp"
-            if [ "$BIND_IS_LOOPBACK" = "0" ]; then
-                printf 'export BACMAP_WEB_ALLOWED_HOSTS="*"\n' >>"$tmp"
-            fi
-            mv "$tmp" "$ENV_FILE"
-            chmod 600 "$ENV_FILE"
+            mkdir -p "$CONFIG_DIR"
+            (
+                umask 077
+                tmp=$(mktemp "$CONFIG_DIR/.install.env.XXXXXX")
+                trap 'rm -f "$tmp"' EXIT
+                grep -v '^export BACMAP_WEB_AUTH=' "$ENV_FILE" \
+                    | grep -v '^export BACMAP_WEB_ALLOWED_HOSTS=' >"$tmp" || true
+                printf 'export BACMAP_WEB_AUTH=%s\n' "$( [ "$MODE" = "lab" ] && echo accounts || echo personal )" >>"$tmp"
+                if [ "$BIND_IS_LOOPBACK" = "0" ]; then
+                    printf 'export BACMAP_WEB_ALLOWED_HOSTS="*"\n' >>"$tmp"
+                fi
+                chmod 600 "$tmp"
+                mv -f "$tmp" "$ENV_FILE"
+                trap - EXIT
+            )
         fi
     else
         secret=$(rand_hex 32)
@@ -1084,6 +1205,8 @@ if [ "$MODE" != "mcp" ]; then
             mkdir -p "$CONFIG_DIR"
             (
                 umask 077
+                tmp=$(mktemp "$CONFIG_DIR/.install.env.XXXXXX")
+                trap 'rm -f "$tmp"' EXIT
                 {
                     echo "# bacmap runtime environment — sourced by the ~/.local/bin shims"
                     echo "export BACMAP_HOME=\"\${BACMAP_HOME:-$HOME/.local/share/bacmap}\""
@@ -1099,8 +1222,10 @@ if [ "$MODE" != "mcp" ]; then
                     if [ "$BIND_IS_LOOPBACK" = "0" ]; then
                         echo "export BACMAP_WEB_ALLOWED_HOSTS=\"*\""
                     fi
-                } >"$ENV_FILE"
-                chmod 600 "$ENV_FILE"
+                } >"$tmp"
+                chmod 600 "$tmp"
+                mv -f "$tmp" "$ENV_FILE"
+                trap - EXIT
             )
         fi
         if [ -n "$secret" ]; then
@@ -1123,58 +1248,66 @@ if [ "$MODE" != "mcp" ]; then
         elif [ "$DRY_RUN" = "1" ]; then
             info "$C_DIM+\$ bacmap personal init$C_RESET"
         else
-            out=$(bacmap_cli personal init --json 2>/dev/null || true)
-            key=$(printf '%s' "$out" | sed -n 's/.*"access_key": *"\([^"]*\)".*/\1/p')
-            if [ -n "$key" ]; then
-                info "$(t personal_new)"
-                printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$key" "$C_RESET" >&"$SECRET_FD"
+            if out=$(bacmap_cli personal init --json 2>/dev/null); then
+                key=$(printf '%s' "$out" | sed -n 's/.*"access_key": *"\([^"]*\)".*/\1/p')
+                if [ -n "$key" ]; then
+                    info "$(t personal_new)"
+                    printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$key" "$C_RESET" >&"$SECRET_FD"
+                else
+                    warn "$(t personal_keep)"
+                fi
             else
-                warn "$(t personal_keep)"
+                warn "personal mode initialization failed; run 'bacmap personal init' after install"
             fi
         fi
     else
         existing=""
         if [ "$DRY_RUN" = "0" ]; then
-            existing=$(bacmap_cli user list --json 2>/dev/null | grep -c "\"username\": *\"$ADMIN_USER\"" || true)
+            existing=$( (bacmap_cli user list --json 2>/dev/null || true) | grep -F -c "\"username\": \"$ADMIN_USER\"" || true )
         fi
-        case "${existing:-0}" in
-            1|2|3|4|5|6|7|8|9)
-                ok "$(t accounts_have)";;
-            0)
-                if [ "$DRY_RUN" = "1" ]; then
-                    info "$C_DIM+\$ bacmap user create $ADMIN_USER --role admin$C_RESET"
+        if [ "${existing:-0}" -gt 0 ] 2>/dev/null; then
+            ok "$(t accounts_have)"
+        else
+            if [ "$DRY_RUN" = "1" ]; then
+                info "$C_DIM+\$ bacmap user create $ADMIN_USER --role admin$C_RESET"
+            else
+                generated=0
+                if [ -n "${BACMAP_ADMIN_PASSWORD:-}" ]; then
+                    pass1="$BACMAP_ADMIN_PASSWORD"
+                elif have_tty; then
+                    pass1=$(ask_secret "$(t admin_pass_q)")
+                    pass2=$(ask_secret "$(t admin_pass2_q)")
+                    [ "$pass1" = "$pass2" ] || die "$(t pass_mismatch)"
                 else
-                    generated=0
-                    if [ -n "${BACMAP_ADMIN_PASSWORD:-}" ]; then
-                        pass1="$BACMAP_ADMIN_PASSWORD"
-                    elif have_tty; then
-                        pass1=$(ask_secret "$(t admin_pass_q)")
-                        pass2=$(ask_secret "$(t admin_pass2_q)")
-                        [ "$pass1" = "$pass2" ] || die "$(t pass_mismatch)"
-                    else
-                        pass1="$(rand_hex 8)"
-                        generated=1
-                    fi
-                    [ "${#pass1}" -ge 8 ] || die "$(t pass_short)"
-                    printf '%s\n' "$pass1" | bacmap_cli user create "$ADMIN_USER" --role admin --password-stdin >/dev/null
-                    ok "$(tf accounts_new "$ADMIN_USER")"
-                    if [ "$generated" = "1" ]; then
-                        info "generated admin password (change it after first login):"
-                        printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$pass1" "$C_RESET" >&"$SECRET_FD"
-                    fi
-                fi;;
-        esac
+                    pass1="$(rand_hex 8)"
+                    generated=1
+                fi
+                [ "${#pass1}" -ge 8 ] || die "$(t pass_short)"
+                printf '%s\n' "$pass1" | bacmap_cli user create "$ADMIN_USER" --role admin --password-stdin >/dev/null
+                ok "$(tf accounts_new "$ADMIN_USER")"
+                if [ "$generated" = "1" ]; then
+                    info "generated admin password (change it after first login):"
+                    printf '\n    %s%s%s\n\n' "$C_BOLD$C_OK" "$pass1" "$C_RESET" >&"$SECRET_FD"
+                fi
+            fi
+        fi
     fi
 fi
 
 # ── shims ───────────────────────────────────────────────────────────────────
 step "$(t shim_step)"
 mk_shim() {
-    local target="$1" content="$2"
+    local target="$1" content="$2" dir tmp
+    if [ -L "$target" ]; then
+        die "refusing to overwrite symlinked shim: $target"
+    fi
     if [ -e "$target" ]; then
         if [ "$DRY_RUN" = "0" ] && [ "$(cat "$target" 2>/dev/null)" != "$content" ]; then
-            printf '%s\n' "$content" >"$target"
-            chmod 755 "$target"
+            dir=$(dirname "$target")
+            tmp=$(mktemp "$dir/.bacmap-shim.XXXXXX")
+            printf '%s\n' "$content" >"$tmp"
+            chmod 755 "$tmp"
+            mv -f "$tmp" "$target"
             ok "$(tf shim_updated "$target")"
         else
             warn "$(tf shim_exists "$target")"
@@ -1185,26 +1318,46 @@ mk_shim() {
         info "$C_DIM+\$ write $target$C_RESET"
         return 0
     fi
-    mkdir -p "$(dirname "$target")"
-    printf '%s\n' "$content" >"$target"
-    chmod 755 "$target"
+    dir=$(dirname "$target")
+    mkdir -p "$dir"
+    tmp=$(mktemp "$dir/.bacmap-shim.XXXXXX")
+    printf '%s\n' "$content" >"$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$target"
     ok "$(tf shim_ok "$target")"
 }
 
+Q_ENV_FILE=$(shell_quote "$ENV_FILE")
+Q_INSTALL_DIR=$(shell_quote "$INSTALL_DIR")
+Q_BACMAP_BIN=$(shell_quote "$BACMAP_BIN")
+Q_PIXI=$(shell_quote "$PIXI")
+Q_PORT=$(shell_quote "$PORT")
+Q_BIND=$(shell_quote "$BIND")
+
 mk_shim "$CLI_SHIM" "#!/usr/bin/env bash
 set -euo pipefail
-[ -f \"$ENV_FILE\" ] && set -a && . \"$ENV_FILE\" && set +a
-export PATH=\"$INSTALL_DIR/.pixi/envs/default/bin:\$PATH\"
-if [ -x \"$BACMAP_BIN\" ]; then exec \"$BACMAP_BIN\" \"\$@\"; fi
-exec \"$PIXI\" run --manifest-path \"$INSTALL_DIR/pixi.toml\" bacmap \"\$@\""
+ENV_FILE=$Q_ENV_FILE
+INSTALL_DIR=$Q_INSTALL_DIR
+BACMAP_BIN=$Q_BACMAP_BIN
+PIXI=$Q_PIXI
+"'[ -f "$ENV_FILE" ] && set -a && . "$ENV_FILE" && set +a
+export PATH="$INSTALL_DIR/.pixi/envs/default/bin:$PATH"
+if [ -x "$BACMAP_BIN" ]; then exec "$BACMAP_BIN" "$@"; fi
+exec "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" bacmap "$@"'
 
 if [ "$MODE" != "mcp" ]; then
     mk_shim "$WEB_SHIM" "#!/usr/bin/env bash
 set -euo pipefail
-[ -f \"$ENV_FILE\" ] && set -a && . \"$ENV_FILE\" && set +a
-export PATH=\"$INSTALL_DIR/.pixi/envs/default/bin:\$PATH\"
-if [ -x \"$BACMAP_BIN\" ]; then exec \"$BACMAP_BIN\" start web --port \"$PORT\" --host \"$BIND\" \"\$@\"; fi
-exec \"$PIXI\" run --manifest-path \"$INSTALL_DIR/pixi.toml\" bacmap start web --port \"$PORT\" --host \"$BIND\" \"\$@\""
+ENV_FILE=$Q_ENV_FILE
+INSTALL_DIR=$Q_INSTALL_DIR
+BACMAP_BIN=$Q_BACMAP_BIN
+PIXI=$Q_PIXI
+PORT=$Q_PORT
+BIND=$Q_BIND
+"'[ -f "$ENV_FILE" ] && set -a && . "$ENV_FILE" && set +a
+export PATH="$INSTALL_DIR/.pixi/envs/default/bin:$PATH"
+if [ -x "$BACMAP_BIN" ]; then exec "$BACMAP_BIN" start web --port "$PORT" --host "$BIND" "$@"; fi
+exec "$PIXI" run --manifest-path "$INSTALL_DIR/pixi.toml" bacmap start web --port "$PORT" --host "$BIND" "$@"'
 fi
 
 case ":$PATH:" in
@@ -1224,9 +1377,13 @@ if [ "$MODE" != "mcp" ]; then
         fi
     fi
     if [ "$want_unit" = "1" ]; then
+        reject_symlink "$UNIT_FILE"
         if [ "$DRY_RUN" = "0" ]; then
             mkdir -p "$UNIT_DIR"
-            cat >"$UNIT_FILE" <<EOF
+            (
+                tmp=$(mktemp "$UNIT_DIR/.bacmap-web.service.XXXXXX")
+                trap 'rm -f "$tmp"' EXIT
+                cat >"$tmp" <<EOF
 [Unit]
 Description=bacmap web console
 After=network.target
@@ -1239,6 +1396,9 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 EOF
+                mv -f "$tmp" "$UNIT_FILE"
+                trap - EXIT
+            )
             systemctl --user daemon-reload
             systemctl --user enable bacmap-web.service >/dev/null 2>&1 || true
         fi
@@ -1262,8 +1422,8 @@ if [ "$MODE" != "mcp" ]; then
             info "$C_DIM+\$ bacmap-web -D$C_RESET"
         else
             # stop a previous daemon first so the new config takes effect
-            "$CLI_SHIM" stop >/dev/null 2>&1 || true
-            "$WEB_SHIM" -D >/dev/null 2>&1 || true
+            "$CLI_SHIM" stop >/dev/null 2>&1 3>&- 4>&- || true
+            "$WEB_SHIM" -D >/dev/null 2>&1 3>&- 4>&- || true
             info "$(tf start_wait "$URL")"
             up=0
             i=0
@@ -1297,9 +1457,9 @@ fi
 
 # ── install metadata（bacmap update 靠它定位 checkout） ─────────────────────
 json_escape() {
-    local s="$1"
-    s=${s//\\/\\\\}
-    s=${s//\"/\\\"}
+    local s="$1" bs='\' dq='"'
+    s=${s//"$bs"/"$bs$bs"}
+    s=${s//"$dq"/"$bs$dq"}
     s=${s//$'\n'/\\n}
     s=${s//$'\r'/\\r}
     s=${s//$'\t'/\\t}
@@ -1307,8 +1467,12 @@ json_escape() {
 }
 if [ "$DRY_RUN" = "0" ]; then
     INSTALL_META_HOME="${BACMAP_HOME:-$HOME/.local/share/bacmap}"
+    reject_symlink "$INSTALL_META_HOME/install.json"
     mkdir -p "$INSTALL_META_HOME"
-    cat >"$INSTALL_META_HOME/install.json" <<EOF
+    (
+        tmp=$(mktemp "$INSTALL_META_HOME/.install.json.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        cat >"$tmp" <<EOF
 {
   "repo_dir": "$(json_escape "$INSTALL_DIR")",
   "repo_url": "$(json_escape "$REPO_URL")",
@@ -1317,6 +1481,9 @@ if [ "$DRY_RUN" = "0" ]; then
   "installer": "$(json_escape "$INSTALLER_VERSION")"
 }
 EOF
+        mv -f "$tmp" "$INSTALL_META_HOME/install.json"
+        trap - EXIT
+    )
 fi
 
 # ── doctor ──────────────────────────────────────────────────────────────────

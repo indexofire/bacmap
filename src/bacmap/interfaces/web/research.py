@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +48,7 @@ from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 _TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 _EMPTY_MEMBER_FORM = Form(default=[])
 _STUDY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PHYLO_XML_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.xml$")
 _DRAFT_FILE_FORM = File(...)
 MAX_DRAFT_BYTES = 10 * 1024 * 1024
 _SVG_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
@@ -426,6 +428,31 @@ def build_research_routes(
     _draft_routes(app, engine, service)
 
 
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant is not allowed: {token}")
+
+
+def _ensure_confined_research_dir(
+    home: Path, *parts: str, label: str
+) -> Path:
+    """Ensure ``home / 'research' / *parts`` has no symlink segments inside ``home``."""
+    home_raw = Path(home)
+    home_resolved = home_raw.resolve()
+    cur = home_raw
+    for part in ("research", *parts):
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(409, f"{label} directory must not be a symlink")
+    if cur.exists():
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"invalid {label} directory") from exc
+        if not resolved.is_relative_to(home_resolved):
+            raise HTTPException(409, f"{label} directory escapes bacmap home")
+    return cur
+
+
 def _json_field(
     raw: str,
     what: str,
@@ -433,8 +460,8 @@ def _json_field(
     expected: type[dict[str, Any]] | type[list[Any]] | None = None,
 ) -> Any:
     try:
-        parsed = json.loads(raw or "{}")
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw or "{}", parse_constant=_reject_nonfinite_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(400, f"{what} must be valid JSON: {exc}") from exc
     if expected is not None and not isinstance(parsed, expected):
         kind = "array" if expected is list else "object"
@@ -773,6 +800,32 @@ def _validated_phylo_profile(
     return profile
 
 
+def _resolve_phylo_xml_path(
+    engine: DbosTaskEngine, output_dir: Path, name: str
+) -> Path:
+    """Confine phylo XML downloads to ``research/phylo`` and reject symlinks."""
+    if not _PHYLO_XML_NAME_RE.fullmatch(name) or ".." in name:
+        raise HTTPException(400, "invalid XML name")
+    research_dir = engine.home / "research"
+    if research_dir.is_symlink() or output_dir.is_symlink():
+        raise HTTPException(403, "phylo output directory must not be a symlink")
+    if not output_dir.is_dir():
+        raise HTTPException(404, "XML not found")
+    path = output_dir / name
+    if path.is_symlink():
+        raise HTTPException(403, "XML file must not be a symlink")
+    try:
+        root = output_dir.resolve()
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(404, "XML not found") from exc
+    if resolved.parent != root:
+        raise HTTPException(403, "XML path is outside phylo directory")
+    if not resolved.is_file():
+        raise HTTPException(404, "XML not found")
+    return resolved
+
+
 def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
     output_dir = engine.home / "research" / "phylo"
 
@@ -849,6 +902,9 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
                 context["issues"] = phylo.validate_plan(plan, profile)
 
             if action == "xml":
+                _ensure_confined_research_dir(
+                    Path(engine.home), "phylo", label="phylo output"
+                )
                 output_dir.mkdir(parents=True, exist_ok=True)
                 xml_path = output_dir / f"{uuid4().hex[:12]}.xml"
                 context["xml_result"] = phylo.render_beast2_xml(
@@ -890,12 +946,13 @@ def _phylo_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
 
     @app.get("/research/phylo/download/{name}", dependencies=[Depends(_research_read)])
     def phylo_download(name: str, request: Request) -> FileResponse:
-        if Path(name).name != name or not name.endswith(".xml"):
-            raise HTTPException(400, "invalid XML name")
-        path = output_dir / name
-        if not path.is_file():
-            raise HTTPException(404, "XML not found")
-        return FileResponse(path, media_type="application/xml", filename=name)
+        resolved = _resolve_phylo_xml_path(engine, output_dir, name)
+        return FileResponse(
+            resolved,
+            media_type="application/xml",
+            filename=name,
+            headers={"Content-Security-Policy": _SVG_SANDBOX_CSP},
+        )
 
 
 def _stats_routes(app: FastAPI, engine: DbosTaskEngine) -> None:
@@ -1010,6 +1067,9 @@ def _draft_upload_routes(
                 raise HTTPException(400, "draft is not a valid PNG file")
         elif suffix == ".pdf" and not data.startswith(b"%PDF"):
             raise HTTPException(400, "draft is not a valid PDF file")
+        _ensure_confined_research_dir(
+            Path(engine.home), "uploads", label="draft uploads"
+        )
         actor_name = actor(request)
 
         def _save_draft() -> None:
@@ -1028,23 +1088,70 @@ def _draft_upload_routes(
         return RedirectResponse(f"/research/{session_id}", status_code=303)
 
 
-def _resolve_draft_file_path(engine: DbosTaskEngine, draft: Any) -> Path:
-    research_root = (Path(engine.home) / "research").resolve()
+def _resolve_draft_file_path(engine: DbosTaskEngine, draft: Any) -> Path:  # noqa: C901 — 路径限域 + O_NOFOLLOW + 流式校验内聚
+    home_raw = Path(engine.home)
+    research_raw = home_raw / "research"
+    if research_raw.is_symlink():
+        raise HTTPException(403, "research directory must not be a symlink")
+    home_resolved = home_raw.resolve()
+    research_root = research_raw.resolve()
+    if not research_root.is_relative_to(home_resolved):
+        raise HTTPException(403, "research directory escapes bacmap home")
     raw_path = Path(draft.path)
+    if raw_path.is_symlink():
+        raise HTTPException(403, "draft file must not be a symlink")
     try:
         path = raw_path.resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(404, "draft file not found") from exc
-    if raw_path.is_symlink() or (
-        path != research_root and research_root not in path.parents
-    ):
+    if path == research_root or research_root not in path.parents:
         raise HTTPException(403, "draft file path is outside research directory")
-    if not path.is_file():
-        raise HTTPException(404, "draft file not found")
-    if draft.sha256:
-        actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        if not consteq(actual_sha, draft.sha256):
-            raise HTTPException(409, "draft file checksum mismatch")
+    abs_raw = Path(os.path.abspath(raw_path))
+    rel: Path | None = None
+    for base in (Path(os.path.abspath(research_raw)), research_root):
+        try:
+            rel = abs_raw.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None or not rel.parts:
+        raise HTTPException(403, "draft file path is outside research directory")
+    probe = research_raw
+    for part in rel.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise HTTPException(403, "draft file path must not traverse a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(404, "draft file not found")
+        if st.st_size > MAX_DRAFT_BYTES:
+            raise HTTPException(409, "draft file exceeds size limit")
+        if draft.sha256:
+            digest = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_DRAFT_BYTES:
+                        raise HTTPException(409, "draft file exceeds size limit")
+                    digest.update(chunk)
+            if not consteq(digest.hexdigest(), draft.sha256):
+                raise HTTPException(409, "draft file checksum mismatch")
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(404, "draft file not found") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return path
 
 

@@ -37,14 +37,14 @@ def _env_path(var: str, default: None) -> Path | None: ...
 
 
 def _env_path(var: str, default: Path | None) -> Path | None:
-    val = os.environ.get(var)
+    val = (os.environ.get(var) or "").strip()
     if val:
         return Path(val).expanduser().resolve()
     return default
 
 
 def _xdg_config_file() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME")
+    base = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
     root = Path(base).expanduser() if base else Path.home() / ".config"
     return root / "bacmap" / "config.toml"
 
@@ -59,7 +59,7 @@ def config_path(home: Path | str | None = None) -> Path:
 
     ``BACMAP_CONFIG=$PWD/config.toml bacmap ...``
     """
-    explicit = os.environ.get("BACMAP_CONFIG")
+    explicit = (os.environ.get("BACMAP_CONFIG") or "").strip()
     if explicit:
         return Path(explicit).expanduser().resolve()
     if home is not None:
@@ -67,7 +67,7 @@ def config_path(home: Path | str | None = None) -> Path:
     elif BACMAP_HOME != _INITIAL_BACMAP_HOME:
         root = Path(BACMAP_HOME).expanduser().resolve()
     else:
-        env_home = os.environ.get("BACMAP_HOME")
+        env_home = (os.environ.get("BACMAP_HOME") or "").strip()
         root = Path(env_home).expanduser().resolve() if env_home else BACMAP_HOME
     home_file = root / "config.toml"
     if home_file.is_file():
@@ -99,14 +99,21 @@ def _load_config_toml(home: Path) -> dict[str, Any]:
     return load_config(config_path(home))
 
 
-def _resolve_data_dir(home: Path, paths_cfg: dict[str, Any], env_value: str | None) -> Path:
+def _resolve_data_dir(home: Path, paths_cfg: Any, env_value: str | None) -> Path:
     """DATA_DIR 解析：环境变量优先（多实例/测试），其次 config.toml 的 paths.data_dir，
     最后 ``$BACMAP_HOME/data``。后两者展开 ``~`` 并 resolve（env 由 _env_path 处理）。"""
-    if env_value:
-        return Path(env_value).expanduser().resolve()
-    configured = paths_cfg.get("data_dir")
-    if isinstance(configured, str) and configured.strip():
-        return Path(configured).expanduser().resolve()
+    env_clean = (env_value or "").strip()
+    if env_clean:
+        return Path(env_clean).expanduser().resolve()
+    if isinstance(paths_cfg, dict):
+        configured = paths_cfg.get("data_dir")
+        if isinstance(configured, str) and configured.strip():
+            return Path(configured.strip()).expanduser().resolve()
+    elif paths_cfg is not None:
+        _logger.warning(
+            "Ignoring malformed [paths] section in config.toml (expected table, got %s)",
+            type(paths_cfg).__name__,
+        )
     return home / "data"
 
 
@@ -114,7 +121,13 @@ BACMAP_HOME: Path = _env_path("BACMAP_HOME", Path.home() / ".local" / "share" / 
 _INITIAL_BACMAP_HOME: Path = BACMAP_HOME
 
 _toml = _load_config_toml(BACMAP_HOME)
-_paths_cfg: dict[str, Any] = _toml.get("paths", {})
+_raw_paths = _toml.get("paths")
+if _raw_paths is not None and not isinstance(_raw_paths, dict):
+    _logger.warning(
+        "Ignoring malformed [paths] section in config.toml (expected table, got %s)",
+        type(_raw_paths).__name__,
+    )
+_paths_cfg: dict[str, Any] = _raw_paths if isinstance(_raw_paths, dict) else {}
 
 DATA_DIR: Path = _resolve_data_dir(BACMAP_HOME, _paths_cfg, os.environ.get("BACMAP_DATA_DIR"))
 
@@ -338,13 +351,13 @@ def env_lock_path() -> Path | None:
     3. ``$PIXI_PROJECT_ROOT/pixi.lock``（开发期由 pixi 任务注入）。
     都不可得时返回 ``None``（运行记录该项留空，而非猜测）。
     """
-    explicit = os.environ.get("BACMAP_ENV_LOCK")
+    explicit = (os.environ.get("BACMAP_ENV_LOCK") or "").strip()
     if explicit:
-        return Path(explicit).resolve()
+        return Path(explicit).expanduser().resolve()
     candidates = [BACMAP_HOME / "pixi.lock"]
-    project_root = os.environ.get("PIXI_PROJECT_ROOT")
+    project_root = (os.environ.get("PIXI_PROJECT_ROOT") or "").strip()
     if project_root:
-        candidates.append(Path(project_root) / "pixi.lock")
+        candidates.append(Path(project_root).expanduser() / "pixi.lock")
     for candidate in candidates:
         if candidate.is_file():
             return candidate

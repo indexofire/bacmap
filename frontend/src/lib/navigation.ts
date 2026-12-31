@@ -44,18 +44,33 @@ function hasUnsafeChars(value: string): boolean {
   return /[\u0000-\u001f\u007f\\]/.test(value)
 }
 
-function decodeRepeated(value: string): string | null {
+const PCT_RUN = /(?:%[0-9a-fA-F]{2})+/g
+const MAX_DECODE_PASSES = 12
+
+function decodePercentIteratively(value: string): string | null {
   let current = value
-  for (let i = 0; i < 3; i += 1) {
-    try {
-      const next = decodeURIComponent(current)
-      if (next === current) return current
-      current = next
-    } catch {
-      return null
-    }
+  for (let i = 0; i < MAX_DECODE_PASSES; i += 1) {
+    let invalidUtf8 = false
+    const next = current.replace(PCT_RUN, (run) => {
+      try {
+        return decodeURIComponent(run)
+      } catch {
+        invalidUtf8 = true
+        return run
+      }
+    })
+    if (invalidUtf8) return null
+    if (next === current) return current
+    current = next
   }
-  return current
+  // Reject pathologically deep (>12 layers) nested percent-encoding.
+  return null
+}
+
+export function isLoginPathname(pathname: string, loginPath = consoleLoginPath()): boolean {
+  const normalized = pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase()
+  const target = loginPath.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase()
+  return normalized === target || normalized.startsWith(`${target}/`)
 }
 
 /**
@@ -63,18 +78,25 @@ function decodeRepeated(value: string): string | null {
  * hardening and adds a mount-aware origin/path check:
  * - absolute URLs / protocol-relative targets are rejected;
  * - raw or percent-encoded backslashes and control characters are rejected;
- * - the resolved URL must stay on this origin and inside the console mount;
- * - redirecting back to the login page falls back to the console root.
+ * - encoded slash/dot-segment traversal (`%2f..%2f`, `%252e%252e`) cannot escape the console mount;
+ * - valid URLs containing encoded literal `%` (`%25`, e.g. `?q=95%25`) are preserved;
+ * - redirecting back to the login page (raw or percent-encoded) falls back to the console root.
  */
 export function safeNextPath(raw: unknown, fallback = consoleRootPath()): string {
   const value = typeof raw === 'string' ? raw : ''
   if (!value || value.length > 512) return fallback
   if (!value.startsWith('/') || value.startsWith('//')) return fallback
   if (hasUnsafeChars(value)) return fallback
-  // Reject encoded backslash/control encodings (including double-encoded forms).
-  const decodedRaw = decodeRepeated(value)
+  // Reject encoded backslash/control encodings across arbitrary nesting depths,
+  // while stopping cleanly when a decoded `%25` yields a literal `%`.
+  const decodedRaw = decodePercentIteratively(value)
   if (!decodedRaw || hasUnsafeChars(decodedRaw)) return fallback
-  if (/%5c/i.test(value) || /%0[0-9a-f]/i.test(value) || /%1[0-9a-f]/i.test(value)) {
+  if (
+    /%5c/i.test(value) ||
+    /%0[0-9a-f]/i.test(value) ||
+    /%1[0-9a-f]/i.test(value) ||
+    /%7f/i.test(value)
+  ) {
     return fallback
   }
 
@@ -91,12 +113,27 @@ export function safeNextPath(raw: unknown, fallback = consoleRootPath()): string
   const base = consoleBase()
   if (parsed.pathname !== base && !parsed.pathname.startsWith(root)) return fallback
   const loginPath = consoleLoginPath()
-  if (parsed.pathname === loginPath || parsed.pathname.startsWith(`${loginPath}/`)) {
+  if (isLoginPathname(parsed.pathname, loginPath)) {
     return fallback
   }
-  const decodedPath = decodeRepeated(parsed.pathname)
+  const decodedPath = decodePercentIteratively(parsed.pathname)
   if (!decodedPath || hasUnsafeChars(decodedPath)) return fallback
-  if (!decodedPath.startsWith(root) && decodedPath !== base) return fallback
+  if (!decodedPath.startsWith('/') || decodedPath.startsWith('//')) return fallback
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)) return fallback
+
+  let normalizedDecoded: URL
+  try {
+    normalizedDecoded = new URL(decodedPath, window.location.origin)
+  } catch {
+    return fallback
+  }
+  if (normalizedDecoded.origin !== window.location.origin) return fallback
+  if (normalizedDecoded.pathname !== base && !normalizedDecoded.pathname.startsWith(root)) {
+    return fallback
+  }
+  if (isLoginPathname(normalizedDecoded.pathname, loginPath)) {
+    return fallback
+  }
   return `${parsed.pathname}${parsed.search}${parsed.hash}`
 }
 

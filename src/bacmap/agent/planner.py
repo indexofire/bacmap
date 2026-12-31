@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from bacmap.agent.llm.gateway import (
     LlmGateway,
@@ -78,6 +78,30 @@ class PlannerConstraints(BaseModel):
     species: str = ""
     allow_checkpoints: bool = True
 
+    @staticmethod
+    def _coerce_limit_for_sync(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and (
+                stripped.isdigit()
+                or (stripped[0] in "+-" and stripped[1:].isdigit())
+            ):
+                return int(stripped)
+        return None
+
+    @field_validator(
+        "max_data_class", "max_dag_data_class", "max_operator_data_class", mode="before"
+    )
+    @classmethod
+    def _reject_bool_limit(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("data class limit must be an integer (0-4), not a boolean")
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def _sync_dag_limit_aliases(cls, data: Any) -> Any:
@@ -99,7 +123,10 @@ class PlannerConstraints(BaseModel):
             )
             merged.setdefault("max_dag_data_class", dag_limit)
             merged.setdefault("max_operator_data_class", op_limit)
-            merged["max_data_class"] = max(dag_limit, op_limit)
+            dag_int = cls._coerce_limit_for_sync(dag_limit)
+            op_int = cls._coerce_limit_for_sync(op_limit)
+            if dag_int is not None and op_int is not None:
+                merged["max_data_class"] = max(dag_int, op_int)
         return merged
 
 
@@ -135,33 +162,49 @@ def classify_text_data_class(text: str | None) -> int:
     return max(2, int(_gateway_classify_text(value)))
 
 
-def _contains_sensitive_keys(value: Any) -> bool:
+def _nested_data_class(value: Any) -> int:
+    """Return the highest ADR-16 data class (0..4) observed across nested structures."""
     if isinstance(value, dict):
+        highest = 0
         for key, item in value.items():
             if str(key).strip().lower() in _D4_KEYS:
-                return True
-            if _contains_sensitive_keys(item):
-                return True
-    elif isinstance(value, list):
-        return any(_contains_sensitive_keys(item) for item in value)
-    elif isinstance(value, str):
-        return classify_text_data_class(value) >= 4
-    return False
+                return 4
+            highest = max(highest, _nested_data_class(item))
+            if highest >= 4:
+                return 4
+        return highest
+    if isinstance(value, list):
+        highest = 0
+        for item in value:
+            highest = max(highest, _nested_data_class(item))
+            if highest >= 4:
+                return 4
+        return highest
+    if isinstance(value, str):
+        return int(_gateway_classify_text(value))
+    return 0
+
+
+def _contains_sensitive_keys(value: Any) -> bool:
+    return _nested_data_class(value) >= 4
 
 
 def planner_payload_data_class(
-    question: str, runs: list[dict[str, Any]] | None
+    question: str,
+    runs: list[dict[str, Any]] | None,
+    *,
+    species: str = "",
 ) -> int:
-    """Actual outbound payload level = max(free-text question, provided run summaries).
+    """Actual outbound payload level = max(free-text question, species, run summaries).
 
     Run summaries are D2 metadata; a caller's ``max_data_class`` (DAG cap) can
     never lower this level.
     """
     level = classify_text_data_class(question)
+    if species and species.strip():
+        level = max(level, int(_gateway_classify_text(species)))
     if runs:
-        level = max(level, 2)
-        if _contains_sensitive_keys(runs):
-            level = max(level, 4)
+        level = max(level, 2, _nested_data_class(runs))
     return level
 
 
@@ -335,7 +378,7 @@ def propose_dag(
 ) -> PlanProposal:
     """生成 DAG 草案；校验失败自动修复，仍失败则返回带 problems 的提案。"""
     limits = constraints or PlannerConstraints()
-    payload_level = planner_payload_data_class(question, runs)
+    payload_level = planner_payload_data_class(question, runs, species=limits.species)
     from bacmap.agent import roledef
 
     try:
@@ -348,11 +391,13 @@ def propose_dag(
     problems: list[str] = []
     while attempts < max(1, max_attempts):
         attempts += 1
+        attempt_level = max(payload_level, int(_gateway_classify_text(prompt)))
+        payload_level = max(payload_level, attempt_level)
         output = gateway.structured(
             purpose=purpose,
             prompt=prompt,
             output_type=PlannerOutput,
-            data_class=DataClass(payload_level),
+            data_class=DataClass(attempt_level),
             role=PLANNER_ROLE,
         )
         if not isinstance(output, PlannerOutput):  # pragma: no cover - 防御

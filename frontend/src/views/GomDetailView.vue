@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import CopyButton from '../components/CopyButton.vue'
+import LongId from '../components/LongId.vue'
 import { api } from '../api'
 import type { GomObject, GvixbLink } from '../types'
 import { appUrl, fmtTime, jsonText, shortId } from '../lib/format'
@@ -14,6 +14,7 @@ const route = useRoute()
 const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
 const requestGuard = useLatestRequest()
+let unmounted = false
 const version = computed(() => {
   const raw = Array.isArray(route.query.version) ? route.query.version[0] : route.query.version
   if (!raw) return undefined
@@ -48,16 +49,6 @@ const gvixbViews = computed<GvixbLink[]>(() => {
           !!item && typeof item === 'object' && typeof item.url === 'string' && typeof item.label === 'string',
       )
     : []
-})
-
-// ---- 对象 ID：只显示首尾，完整值在 title 与复制按钮里 ----
-const idHead = computed(() => {
-  const value = object.value?.object_id ?? ''
-  return value.length > 22 ? value.slice(0, 14) : value
-})
-const idTail = computed(() => {
-  const value = object.value?.object_id ?? ''
-  return value.length > 22 ? value.slice(-6) : ''
 })
 
 const objectTypeLabel = computed(() => {
@@ -173,10 +164,13 @@ const steps = computed<Record<string, unknown>>(() =>
 )
 function stepDigest(key: string, value: unknown): { text: string; tone: string } {
   if (key === 'assembly_contig_stats' && isRecord(value)) {
-    const count = Number(value.count ?? 0)
-    const total = Number(value.total_length ?? 0)
-    const n50 = Number(value.n50 ?? 0)
-    return { text: `${count} contigs · ${(total / 1e6).toFixed(1)} Mb · N50 ${n50}`, tone: 'ok' }
+    const count = Number(value.count)
+    const total = Number(value.total_length)
+    const n50 = Number(value.n50)
+    const countText = Number.isFinite(count) ? `${count} contigs` : '— contigs'
+    const totalText = Number.isFinite(total) ? `${(total / 1e6).toFixed(1)} Mb` : '— Mb'
+    const n50Text = Number.isFinite(n50) ? `N50 ${n50}` : 'N50 —'
+    return { text: `${countText} · ${totalText} · ${n50Text}`, tone: 'ok' }
   }
   if ((key === 'species' || key === 'serotype' || key === 'mlst') && isRecord(value)) {
     const text = str(value.species) || str(value.value) || str(value.st)
@@ -269,15 +263,17 @@ async function load() {
   const token = requestGuard.next()
   loading.value = true
   error.value = ''
+  object.value = null
   try {
     const result = await api.getGom(id, version.value)
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     object.value = result
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
+    object.value = null
     error.value = err instanceof Error ? err.message : '加载 GOM 对象失败'
   } finally {
-    if (requestGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
@@ -292,30 +288,38 @@ onMounted(() => {
   ])
   void load()
 })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  requestGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
+        <div class="masthead-back">
           <RouterLink to="/gom" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
             返回 GOM
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="server" :size="25" /></span>
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="server" :size="14" /></span>
+          证据链
+        </div>
         <h1 class="pagehead__title">
           {{ objectTypeLabel }}
           <span v-if="strainId" class="pagehead__subject">{{ strainId }}</span>
         </h1>
         <div v-if="object" class="obj-id-row">
-          <code class="obj-id" :title="object.object_id">
-            {{ idHead }}<template v-if="idTail"><span class="obj-id__gap">…</span>{{ idTail }}</template>
-          </code>
-          <CopyButton :value="object.object_id" label="对象 ID" />
-          <span class="obj-meta mono">v{{ object.version }}</span>
-          <span class="obj-meta">{{ fmtTime(object.created_at) }}</span>
+          <LongId :value="object.object_id" :head="14" :tail="6" label="对象 ID" />
+          <span class="badge badge--confirmed">
+            <span class="badge__dot" />
+            不可变 · v{{ object.version }}
+          </span>
+          <span class="obj-meta mono">{{ fmtTime(object.created_at) }}</span>
         </div>
         <p class="pagehead__sub">
           不可变对象的最新版本或指定版本；载荷按键分组展示，原始 JSON 保留在下方。
@@ -327,7 +331,7 @@ onMounted(() => {
     <div v-if="loading" class="card card--pad"><div class="skeleton" style="height: 220px" /></div>
 
     <template v-else-if="object">
-      <div class="detail-grid">
+      <div class="article-grid">
         <div class="stack">
           <section class="card">
             <div class="card__head">
@@ -338,7 +342,7 @@ onMounted(() => {
               <div class="stat-row">
                 <div class="stat">
                   <span class="stat__label">物种判定</span>
-                  <span class="stat__value">{{ speciesText || '—' }}</span>
+                  <span class="stat__value" :class="{ 'stat__value--italic': !!speciesText }">{{ speciesText || '—' }}</span>
                   <span class="stat__hint mono">species_verdict</span>
                 </div>
                 <div class="stat">
@@ -361,33 +365,35 @@ onMounted(() => {
               <span class="card__hint">CARD / VFDB / AMRFinderPlus / 质粒</span>
             </div>
             <div class="card__body">
-              <div class="gene-bars">
-                <div v-for="source in amrSources" :key="source.key" class="gene-bar">
-                  <span class="gene-bar__label">{{ source.label }}</span>
-                  <span class="gene-bar__track">
-                    <i
-                      class="gene-bar__fill"
-                      :class="`gene-bar__fill--${source.tone}`"
-                      :style="{ width: barWidth(source.count) }"
-                    />
-                  </span>
-                  <span class="gene-bar__count mono">{{ source.count }}</span>
+              <figure class="figure">
+                <div class="gene-bars">
+                  <div v-for="source in amrSources" :key="source.key" class="gene-bar">
+                    <span class="gene-bar__label">{{ source.label }}</span>
+                    <span class="gene-bar__track">
+                      <i
+                        class="gene-bar__fill"
+                        :class="`gene-bar__fill--${source.tone}`"
+                        :style="{ width: barWidth(source.count) }"
+                      />
+                    </span>
+                    <span class="gene-bar__count mono">{{ source.count }}</span>
+                  </div>
+                  <div class="gene-bar">
+                    <span class="gene-bar__label">质粒</span>
+                    <span class="gene-bar__track">
+                      <i
+                        class="gene-bar__fill gene-bar__fill--violet"
+                        :style="{ width: barWidth(plasmidCount) }"
+                      />
+                    </span>
+                    <span class="gene-bar__count mono">{{ plasmidCount }}</span>
+                  </div>
                 </div>
-                <div class="gene-bar">
-                  <span class="gene-bar__label">质粒</span>
-                  <span class="gene-bar__track">
-                    <i
-                      class="gene-bar__fill gene-bar__fill--violet"
-                      :style="{ width: barWidth(plasmidCount) }"
-                    />
-                  </span>
-                  <span class="gene-bar__count mono">{{ plasmidCount }}</span>
+                <div v-if="topGenes.length" class="gene-chips">
+                  <span v-for="gene in topGenes" :key="gene" class="gene-chip">{{ gene }}</span>
                 </div>
-              </div>
-              <div v-if="topGenes.length" class="gene-chips">
-                <span v-for="gene in topGenes" :key="gene" class="gene-chip">{{ gene }}</span>
-              </div>
-              <p class="gene-note">条长为各来源命中数（相对最大值）；标签为去重后的基因名。</p>
+                <figcaption>条长为各来源命中数（相对最大值）；标签为去重后的基因名。</figcaption>
+              </figure>
             </div>
           </section>
 
@@ -404,81 +410,6 @@ onMounted(() => {
                   <span class="steps__value" :title="row.text">{{ row.text }}</span>
                 </li>
               </ul>
-            </div>
-          </section>
-        </div>
-
-        <div class="stack">
-          <section class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="shield" /> 身份与来源</h2>
-              <span class="card__hint">不可变 · v{{ object.version }}</span>
-            </div>
-            <div class="card__body">
-              <dl class="statuslist gom-fields">
-                <div class="statuslist__row">
-                  <dt>类型</dt>
-                  <dd><code>{{ object.object_type }}</code></dd>
-                </div>
-                <div class="statuslist__row">
-                  <dt>测序数据</dt>
-                  <dd>
-                    <RouterLink v-if="strainId" class="link-cell" :to="`/samples/${encodeURIComponent(strainId)}`">
-                      {{ strainId }}
-                    </RouterLink>
-                    <span v-else class="muted">—</span>
-                  </dd>
-                </div>
-                <div v-if="runId" class="statuslist__row">
-                  <dt>运行</dt>
-                  <dd>
-                    <RouterLink class="link-cell" :to="`/runs/${encodeURIComponent(runId)}`">{{ runId }}</RouterLink>
-                  </dd>
-                </div>
-                <div v-if="taskId" class="statuslist__row">
-                  <dt>关联任务</dt>
-                  <dd>
-                    <RouterLink class="link-cell" :to="`/tasks/${encodeURIComponent(taskId)}`">{{ taskId }}</RouterLink>
-                  </dd>
-                </div>
-                <div class="statuslist__row">
-                  <dt>分析版本</dt>
-                  <dd class="mono">{{ pipelineVersion || '—' }}</dd>
-                </div>
-              </dl>
-            </div>
-          </section>
-
-          <section class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="terminal" /> 载荷键</h2>
-              <span class="card__hint">{{ payloadKeys.length }} 个键</span>
-            </div>
-            <div class="card__body">
-              <ul v-if="payloadKeys.length" class="keys">
-                <li v-for="key in payloadKeys" :key="key" class="keys__row">
-                  <span class="keys__dot" :class="`keys__dot--${payloadKeyMeta(key).category}`" />
-                  <span class="keys__name mono">{{ key }}</span>
-                  <span class="keys__label">{{ payloadKeyMeta(key).label }}</span>
-                  <span class="keys__size mono">{{ valueBadge(key) }}</span>
-                  <span class="keys__hint">{{ payloadKeyMeta(key).hint }}</span>
-                </li>
-              </ul>
-              <span v-else class="muted">无载荷键</span>
-            </div>
-          </section>
-
-          <section v-if="gvixbViews.length" class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
-              <span class="card__hint">指向对象载荷所在运行的实际产物</span>
-            </div>
-            <div class="card__body">
-              <div class="inline-actions">
-                <a v-for="view in gvixbViews" :key="view.id" class="btn btn--ghost btn--sm" :href="appUrl(view.url)">
-                  {{ view.label }}
-                </a>
-              </div>
             </div>
           </section>
 
@@ -522,6 +453,7 @@ onMounted(() => {
             </summary>
             <div class="card__body"><pre class="code-block">{{ jsonText(object.payload) }}</pre></div>
           </details>
+
           <details class="card gom-details">
             <summary class="gom-details__summary">
               <span class="gom-details__label">
@@ -533,12 +465,91 @@ onMounted(() => {
             <div class="card__body"><pre class="code-block">{{ jsonText(object) }}</pre></div>
           </details>
         </div>
+
+        <aside class="article-aside" aria-label="对象来源与载荷索引">
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="shield" /> 身份与来源</h2>
+              <span class="card__hint">不可变 · v{{ object.version }}</span>
+            </div>
+            <div class="card__body">
+              <dl class="statuslist gom-fields">
+                <div class="statuslist__row">
+                  <dt>类型</dt>
+                  <dd><code>{{ object.object_type }}</code></dd>
+                </div>
+                <div class="statuslist__row">
+                  <dt>测序数据</dt>
+                  <dd>
+                    <RouterLink v-if="strainId" class="link-cell" :to="`/samples/${encodeURIComponent(strainId)}`">
+                      {{ strainId }}
+                    </RouterLink>
+                    <span v-else class="muted">—</span>
+                  </dd>
+                </div>
+                <div v-if="runId" class="statuslist__row">
+                  <dt>运行</dt>
+                  <dd>
+                    <RouterLink class="link-cell" :to="`/runs/${encodeURIComponent(runId)}`">{{ runId }}</RouterLink>
+                  </dd>
+                </div>
+                <div v-if="taskId" class="statuslist__row">
+                  <dt>关联任务</dt>
+                  <dd>
+                    <RouterLink class="link-cell" :to="`/tasks/${encodeURIComponent(taskId)}`">{{ taskId }}</RouterLink>
+                  </dd>
+                </div>
+                <div class="statuslist__row">
+                  <dt>分析版本</dt>
+                  <dd class="mono">{{ pipelineVersion || '—' }}</dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+
+          <section v-if="gvixbViews.length" class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
+              <span class="card__hint">指向对象载荷所在运行的实际产物</span>
+            </div>
+            <div class="card__body">
+              <div class="inline-actions">
+                <a v-for="view in gvixbViews" :key="view.id" class="btn btn--ghost btn--sm" :href="appUrl(view.url)">
+                  {{ view.label }}
+                </a>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="terminal" /> 载荷键</h2>
+              <span class="card__hint">{{ payloadKeys.length }} 个键</span>
+            </div>
+            <div class="card__body">
+              <ul v-if="payloadKeys.length" class="keys">
+                <li v-for="key in payloadKeys" :key="key" class="keys__row">
+                  <span class="keys__dot" :class="`keys__dot--${payloadKeyMeta(key).category}`" />
+                  <span class="keys__name mono">{{ key }}</span>
+                  <span class="keys__label">{{ payloadKeyMeta(key).label }}</span>
+                  <span class="keys__size mono">{{ valueBadge(key) }}</span>
+                  <span class="keys__hint">{{ payloadKeyMeta(key).hint }}</span>
+                </li>
+              </ul>
+              <span v-else class="muted">无载荷键</span>
+            </div>
+          </section>
+        </aside>
       </div>
     </template>
   </div>
 </template>
 
 <style scoped>
+.masthead-back {
+  margin-bottom: 12px;
+}
+
 .pagehead__subject {
   margin-left: 10px;
   color: var(--text-3);
@@ -551,65 +562,55 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-}
-
-.obj-id {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface-soft);
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  letter-spacing: 0.02em;
-}
-
-.obj-id__gap {
-  padding: 0 3px;
-  color: var(--text-4);
+  gap: 8px 10px;
+  margin-top: 10px;
 }
 
 .obj-meta {
   color: var(--text-3);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 
-/* ---------- 核心结论 ---------- */
+/* ---------- 核心结论（FOLIO 细线三栏） ---------- */
 .stat-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-3);
+  gap: 1px;
+  background: var(--border-subtle);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .stat {
   display: grid;
-  gap: 3px;
+  gap: 5px;
   min-width: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-card);
-  background: var(--surface-soft);
+  padding: 14px 16px;
+  background: var(--surface);
 }
 
 .stat__label {
   color: var(--text-3);
   font-size: var(--fs-2xs);
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.11em;
   text-transform: uppercase;
 }
 
 .stat__value {
   overflow: hidden;
   color: var(--text-1);
-  font-size: var(--fs-md);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.stat__value--italic {
+  font-style: italic;
 }
 
 .stat__hint {
@@ -620,10 +621,10 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-/* ---------- 基因命中 ---------- */
+/* ---------- 基因命中（扁平期刊色板） ---------- */
 .gene-bars {
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
 
 .gene-bar {
@@ -643,9 +644,9 @@ onMounted(() => {
 
 .gene-bar__track {
   display: block;
-  height: 8px;
+  height: 7px;
   overflow: hidden;
-  border-radius: 999px;
+  border-radius: 3px;
   background: var(--surface-track);
 }
 
@@ -657,24 +658,24 @@ onMounted(() => {
 }
 
 .gene-bar__fill--amber {
-  background: linear-gradient(90deg, #f2d8ae, #d4a24e);
+  background: var(--chart-3);
 }
 
 .gene-bar__fill--rose {
-  background: linear-gradient(90deg, #f3c9c2, #cf7d6f);
+  background: var(--chart-2);
 }
 
 .gene-bar__fill--blue {
-  background: linear-gradient(90deg, #b5d2f5, #5b86b8);
+  background: var(--chart-1);
 }
 
 .gene-bar__fill--violet {
-  background: linear-gradient(90deg, #e4dffa, #9387c9);
+  background: var(--chart-6);
 }
 
 .gene-bar__count {
   color: var(--text-3);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   text-align: right;
 }
 
@@ -682,7 +683,7 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 14px;
+  margin-top: 6px;
 }
 
 .gene-chip {
@@ -692,12 +693,6 @@ onMounted(() => {
   background: var(--surface-faint);
   color: var(--text-2);
   font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-}
-
-.gene-note {
-  margin-top: 10px;
-  color: var(--text-4);
   font-size: var(--fs-2xs);
 }
 
@@ -715,7 +710,7 @@ onMounted(() => {
   grid-template-columns: 8px 96px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
-  min-height: 32px;
+  min-height: 34px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -751,7 +746,7 @@ onMounted(() => {
   overflow: hidden;
   color: var(--text-3);
   font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -855,16 +850,16 @@ onMounted(() => {
   color: var(--text-3);
   font-size: var(--fs-2xs);
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
 }
 
 .versions__grid {
   display: grid;
-  grid-template-columns: minmax(90px, auto) minmax(0, 1fr);
-  gap: 3px 12px;
+  grid-template-columns: minmax(110px, auto) minmax(0, 1fr);
+  gap: 4px 14px;
   margin: 0;
-  font-size: var(--fs-2xs);
+  font-size: var(--fs-xs);
 }
 
 .versions__grid dt {
@@ -884,7 +879,7 @@ onMounted(() => {
 
 /* ---------- 折叠卡片 ---------- */
 .gom-fields :deep(.statuslist__row) {
-  grid-template-columns: 108px minmax(0, 1fr);
+  grid-template-columns: 100px minmax(0, 1fr);
 }
 
 .gom-details__summary {
@@ -893,10 +888,15 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  padding: 16px var(--sp-5);
+  padding: 14px 22px;
   color: var(--text-2);
   font-size: var(--fs-sm);
   cursor: pointer;
+  list-style: none;
+}
+
+.gom-details__summary::-webkit-details-marker {
+  display: none;
 }
 
 .gom-details__label {

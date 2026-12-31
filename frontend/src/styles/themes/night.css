@@ -1,0 +1,115 @@
+/* FOLIO NIGHT (dark) — warm charcoal night-reading paper theme.
+   Every selector is strictly scoped to :root[data-theme="dark"] so switching
+   back to FOLIO light or third-party themes leaves zero residual overrides. */
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #121110;
+  --panel: #171614;
+  --surface: #1c1b18;
+  --surface-raised: #23211d;
+  --surface-hover: #2a2823;
+  --surface-inset: #151412;
+  --surface-soft: rgba(242, 237, 227, 0.03);
+  --surface-faint: #25231f;
+  --surface-track: #2c2a25;
+  --surface-sheen: rgba(240, 112, 79, 0.09);
+  --surface-2: var(--surface-inset);
+
+  --text-1: #f2ede3;
+  --text-2: #cfc8ba;
+  --text-3: #a59e90;
+  --text-4: #8c8577;
+
+  --ink: #f2ede3;
+  --on-ink: #16150f;
+
+  --accent: #f0704f;
+  --accent-hover: #ff8a6b;
+  --accent-soft: rgba(240, 112, 79, 0.14);
+  --accent-line: rgba(240, 112, 79, 0.38);
+  --on-accent: #1a0d08;
+  --link: #f58a6c;
+
+  --glow-aqua: #6cc3c9;
+  --glow-blue: #8fb3e0;
+  --glow-amber: #e0b25a;
+  --glow-coral: #f0704f;
+  --glow-violet: #c39ad1;
+  --glow-rose: #dca0b8;
+
+  --chart-1: #8fb3e0;
+  --chart-2: #f0704f;
+  --chart-3: #e0b25a;
+  --chart-4: #93b58c;
+  --chart-5: #6cc3c9;
+  --chart-6: #c39ad1;
+  --chart-7: #c9b994;
+  --chart-accent-soft: #4c2b22;
+
+  --border: rgba(242, 237, 227, 0.1);
+  --border-subtle: rgba(242, 237, 227, 0.06);
+  --border-strong: rgba(242, 237, 227, 0.2);
+  --control-border-hover: rgba(242, 237, 227, 0.3);
+  --focus-ring: rgba(240, 112, 79, 0.28);
+
+  --topbar-bg: rgba(18, 17, 16, 0.82);
+  --body-glow: transparent;
+  --code-bg: #141311;
+  --select-arrow: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2216%22%20height%3D%2216%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23a59e90%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  --scrim: rgba(0, 0, 0, 0.62);
+  --spinner-track: rgba(242, 237, 227, 0.16);
+
+  --st-pending-dot: #9e988c;
+  --st-pending-text: #c4beb2;
+  --st-pending-bg: rgba(158, 152, 140, 0.13);
+  --st-pending-line: rgba(158, 152, 140, 0.28);
+
+  --st-running-dot: #6ea6ea;
+  --st-running-text: #a2c8f7;
+  --st-running-bg: rgba(110, 166, 234, 0.13);
+  --st-running-line: rgba(110, 166, 234, 0.32);
+
+  --st-await-dot: #e2ad54;
+  --st-await-text: #f5cf8b;
+  --st-await-bg: rgba(226, 173, 84, 0.13);
+  --st-await-line: rgba(226, 173, 84, 0.34);
+
+  --st-ok-dot: #58b982;
+  --st-ok-text: #8ce0ae;
+  --st-ok-bg: rgba(88, 185, 130, 0.13);
+  --st-ok-line: rgba(88, 185, 130, 0.32);
+
+  --st-fail-dot: #ef6a62;
+  --st-fail-text: #f8a29c;
+  --st-fail-bg: rgba(239, 106, 98, 0.13);
+  --st-fail-line: rgba(239, 106, 98, 0.34);
+
+  --st-cancel-dot: #878176;
+  --st-cancel-text: #b2aca0;
+  --st-cancel-bg: rgba(135, 129, 118, 0.13);
+  --st-cancel-line: rgba(135, 129, 118, 0.28);
+
+  --shadow-pop: 0 1px 0 rgba(242, 237, 227, 0.05),
+    0 24px 64px -18px rgba(0, 0, 0, 0.72);
+  --chat-panel-shadow: -1px 0 0 var(--border),
+    -24px 0 60px -24px rgba(0, 0, 0, 0.65);
+
+  --paper-grain-opacity: 0;
+}
+
+:root[data-theme="dark"] body::before {
+  display: none;
+}
+
+:root[data-theme="dark"] .segmented__item.is-active {
+  background: var(--surface-raised);
+  color: var(--text-1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-theme="dark"] .btn--primary:hover {
+  background: #ffffff;
+  color: var(--on-ink);
+}

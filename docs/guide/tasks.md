@@ -86,6 +86,52 @@ layer (marker/ANI/mash are NCBI; sourmash and GTDB-Tk are GTDB→NCBI converted 
 the workflow's GTDB-Tk translation supplies the full `ncbi_classification` and
 `ncbi_species` fields, with `ncbi_species` preferred by bacmap.
 
+#### gside multi-tier arbitration, database selection, and conflict gates {#gside-multi-tier-arbitration}
+
+bacmap supports two multi-tier patterns when invoking `gside`, both compatible with explicit per-tier database selection (`species_db`):
+
+1. **Concurrent multi-tier arbitration (`+` combinations or `all`)**: beyond single tiers (`marker`/`ani`/`mash`/`sourmash`/`gtdbtk`), `species_mode` accepts any `+`-joined combination of single tiers (e.g. `marker+ani`, `marker+ani+sourmash`; `all` cannot be combined with `+`). `gside` selects a single winner using **layer-first, confidence-second** arbitration (not majority vote):
+   - **Layer rank**: `gtdbtk (3)` (phylogenetic) > `ani / mash / sourmash (2)` (whole-genome ANI /
+     k-mer) > `marker (1)` (targeted marker rules);
+   - **Within-layer tie-break**: `high (2) > medium (1) > low (0)`, keeping the earlier tier in
+     order (`ani → mash → sourmash`) on an exact tie;
+   - **Error / `Unknown` skipping**: tiers returning `error` or `Unknown` are ignored;
+   - **Evidence & provenance surfacing**: `basis`, `supporting`, `agreement` (e.g. `"2/3"`),
+     `scope`, `species_dbs`, and per-tier `tier_results` are lifted to top-level `species_id.json` /
+     `summary.json` and rendered as a comparison table and escalation trail in both the Web sample
+     detail page and offline full HTML reports (`#species-evidence`); the raw `gside` payload is
+     preserved in `gside_raw`;
+   - **Three-level conflict policy (`conflict_level`)**:
+     - **`none` (unanimous or genus-to-species refinement)**: single tier or compatible tiers (e.g.
+       `marker` = genus `Salmonella`, `ani` = `Salmonella_enterica`) pass cleanly;
+     - **`complex` (close-relative complex ambiguity)**: when all disagreeing labels belong to one
+       of `gside`'s 9 built-in taxonomic complexes (*E. coli* / *Shigella*, *Bacillus cereus* group,
+       *C. botulinum* complex, *E. faecium*/*E. lactis*, *B. pseudomallei*/*B. mallei*,
+       *V. cholerae*/*V. paracholerae*, *A. hydrophila*/*A. oralensis*, *L. pneumophila* group,
+       *H. influenzae* group), `scope` becomes `"complex"`; **downstream typing is allowed** (so
+       `gspec` `ipaH`/`eco_dec`/`shi_sero` can resolve the isolate), while Web and HTML reports
+       show an amber badge/callout plus `alternatives` and `ambiguity_reason`;
+     - **`hard_conflict` (cross-species / cross-genus disagreement)**: when valid tiers identify
+       incompatible species outside any built-in complex (strongly indicating contamination, mixed
+       culture, or poor assembly), bacmap emits a `species.conflict` (D2) LIVE WIRE alert, shows a
+       red conflict banner in Web and HTML reports, fails `DeterministicVerifier`'s `species` check
+       (`needs_human_review=true`), and **blocks the isolate from SKA2 SNV surveillance and baseline
+       curation (`curate`)**;
+   - **NCBI translation precedence**: whenever a run involves `gtdbtk`/`all` with
+     `--gtdbtk-ncbi-metadata`, `gside_species.py` prefers `methods.gtdbtk.result.ncbi_species`
+     over `verdict.species`.
+2. **Automatic escalation (`species_escalation: true`)**: starts at `species_mode` (single tier or
+   `+` combination) and walks `marker → ani → mash → sourmash → gtdbtk → all` up to
+   `species_mode_max`, **stopping on the first tier that returns an identified species (first-hit
+   stop)**. Subsequent heavier tiers run only when the previous tier returns `Unknown`, a
+   placeholder, or an error, with every step logged in `attempts` and displayed in Web and HTML
+   reports.
+3. **Explicit gside database selection (`species_db`)**: choose `[LAYER:]NAME_OR_PATH` selectors
+   (e.g. `marker:cpin`, `ani:default`, `sourmash:/data/gtdb-k31.rocksdb`) via the pipeline `species`
+   node, Web task drawer, CLI (`--species-db`, repeatable or comma-separated), or `config.yaml`
+   (string or YAML list). Each selector is forwarded as `-d` only to its matching active layer;
+   omitting `species_db` uses each tier's default database.
+
 `taxonomy_validation: true` adds the `taxonomy_validate` rule, which runs `gside validate`
 (CheckM2 completeness/contamination followed by GTDB-Tk classification) in the isolated
 `taxonomy` environment and writes `{sample}/taxonomy/validation.json`. The report summary embeds
@@ -100,6 +146,7 @@ Per-task examples (Web drawer **鉴定与验证**, CLI/API/plan, or direct `run_
 
 ```bash
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode ani
+bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode marker+ani --species-db marker:cpin --species-db ani:default
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-mode all
 bacmap task submit --type analyze --samples SAM-TYP-001 --species-escalation --species-mode-max gtdbtk
 bacmap task submit --type analyze --samples SAM-TYP-001 --taxonomy-validation
@@ -118,12 +165,35 @@ Threads and memory: `species_identify` uses `species_threads` capped by the depl
 `--threads` to gside. CheckM2 and GTDB-Tk run sequentially, so `taxonomy_validate` declares the
 larger of the two memory estimates (`max(checkm2_mb, gtdbtk_mb)` after host-budget clipping).
 `gside_species.py` allows 3600 s per gside scan tier; the validation wrapper allows 7200 s for the
-outer rule (gside 0.2.6 itself uses 600 s for CheckM2 and 3600 s for GTDB-Tk). The task engine
+outer rule (gside 0.2.7 itself uses 600 s for CheckM2 and 3600 s for GTDB-Tk). The task engine
 recomputes the host-aware resource plan at task start from live CPU load and free RAM
 (`resource_profile`); changing threads/memory while a Snakemake job is already running is not
 supported (Snakemake resource declarations are scheduling estimates rather than cgroup limits, and
 `gside validate` exposes no runtime tuning channel) — resubmit the task or adjust the deployment
 config before starting it.
+
+### CheckM2 genome QC gate (green / yellow / red) {#checkm2-genome-qc-gate}
+
+Whenever FASTA assemblies are submitted directly (`--fasta-dir` or registered assemblies) or reads
+are assembled into `{sample}/assembly/{sample}.fasta`, **if `checkm2` and `CHECKM2DB` (or
+`CHECKM2_DB`) are installed on this host**, the `analyze` engine automatically runs CheckM2
+completeness and contamination screening as a Stage 0 pre-gate before downstream typing. When
+`checkm2` is not installed, samples degrade gracefully to `unchecked` without blocking the run.
+
+Thresholds live under `genome_qc` in `workflows/bacmap/config/config.yaml` (overridable in
+`config.local.yaml`) and default to bacterial MIMAG standards:
+
+| Tier | Status | Default thresholds | Behaviour and downstream eligibility |
+|---|---|---|---|
+| Green (passed) | `green` | completeness ≥ 95.0% and contamination ≤ 10.0% | Proceeds through all downstream analyses and surveillance |
+| Yellow (at risk) | `yellow` | completeness 90.0–95.0% or contamination 10.0–20.0% | Emits a `genome_qc.alert` warning event and yellow warning banners/badges; proceeds with downstream analyses (SKA2 incremental SNV surveillance still enforces stricter contamination ≤ 10.0%) |
+| Red (failed) | `red` | completeness < 90.0% or contamination > 20.0% | Emits a red alert and **hard-blocks all downstream analyses**: the current run records lightweight assembly metrics and a QC-blocked report only (no species ID, MLST, AMR/VF/plasmid, cgMLST, SNP, recombination, annotation, or SKA2); `reanalyze`, `curate` baselines, SNV surveillance, cross-lab `trace export`, Research cohorts/generic sessions, and hotspots all reject or exclude red genomes |
+| Unchecked | `unchecked` | `checkm2` / `CHECKM2DB` not installed | Graceful fallback; existing workflow runs unchanged |
+
+The Web console Samples list supports filtering and sorting by `qc_status`
+(`GET /api/v1/samples?qc_status=red|yellow|green|unchecked&sort=qc_status`), Sample Detail and
+offline HTML reports render traffic-light badges, completeness/contamination metrics, and
+warning/blocking banners, and LIVE WIRE surfaces `genome_qc.alert` notifications.
 
 ### Screening databases
 
@@ -147,14 +217,15 @@ bacmap task submit --type analyze --samples SAM-TYP-001 \
 ```
 
 Species-specific molecular serotyping, toxin and typing databases are routed from the
-registry (for example Salmonella `sen_sero`, DEC `eco_dec/ecoh`, Shigella `shi_sero`,
+registry (for example Salmonella / S. bongori `sen_sero`, DEC `eco_dec/ecoh`, Shigella `shi_sero`,
 V. parahaemolyticus `vpa_ok/vpa_vf/vpa_pai`, V. cholerae `vch_oagc/vch_vf`,
-C. jejuni `cje_penner/cam_vf`, A. baumannii `ab_k/ab_o`, K. pneumoniae
-`kpsc_k/kpsc_o`, L. monocytogenes `lmo_sero`, S. pneumoniae `spn_sero`,
+C. jejuni `cje_penner/cam_vf`, C. coli `cam_vf`, A. baumannii `aba_ok`, K. pneumoniae
+`kpn_ok`, K. oxytoca `kox_ok`, L. monocytogenes `lmo_sero`, S. pneumoniae `spn_sero`,
 N. meningitidis `nme_sero`, P. aeruginosa `pau_sero`, S. agalactiae `sag_sero`,
 L. pneumophila `lpn_sero/lpn_vf`, S. pyogenes `spy_emm`, S. aureus
-`sau_ent/sau_spa`, C. difficile `cdi_vf`). Missing databases fail preflight with
-`gspec db fetch -d <db>` commands; nothing is downloaded implicitly.
+`sau_ent/sau_spa`, C. difficile `cdi_vf`). Bundled databases can be initialized offline in
+one command with `gspec db setup --all`; missing external databases fail preflight with
+`gspec db fetch -d <db>` commands and nothing is downloaded implicitly.
 
 > Administrators can install missing databases directly from **System → Database
 > management** in the console (a background `gspec db fetch`) and update an installed
@@ -167,6 +238,39 @@ L. pneumophila `lpn_sero/lpn_vf`, S. pyogenes `spy_emm`, S. aureus
 > Note: `spy_emm` is the emm typing database for S. pyogenes (group A, SPY); S. agalactiae
 > (group B, SAG) uses capsular serotyping `sag_sero`. A group-B emm assay would need a
 > dedicated upstream database; bacmap does not repurpose the SPY database for SAG.
+
+### Per-run step omission and tool parameter overrides {#flexible-step-omission-and-tool-params}
+
+A single `analyze` run can omit optional modules and override allowlisted external-tool parameters
+without modifying global pipeline templates or `config.yaml`. In Web Chat or MCP, the AI assistant
+translates natural-language statements (such as *"reads are already clean data"* or *"Nanopore
+reads are pre-filtered >1 kb; use Flye default min-overlap"*) into typed `AnalyzeParams` inside
+`bacmap_create_plan` so the human reviewer sees every omission, override, and assumption before
+confirming; CLI and Web API callers can pass the same fields directly:
+
+- **`skip_steps`**: optional modules to omit from the active pipeline template:
+  - `["qc"]`: bypasses `fastp` (and Kraken2 prefilter) and routes raw `R1`/`R2` directly into
+    `shovill`, `unicycler`, and `snp_calling`;
+  - `["annotation"]`, `["snp"]` (cascades to `recombination`), `["checkm2_qc"]` (cascades to
+    `snv_ska`), `["cgmlst"]`, etc.
+  - Core required modules (`input_samples`, `assembly`, `species`, `report`) cannot be skipped.
+- **`tool_params`**: strictly allowlisted typed overrides (never raw shell strings):
+  - `fastp`: `qualified_quality_phred`, `length_required`, `detect_adapter_for_pe`, `kraken2_prefilter`;
+  - `shovill`: `minlen`, `depth`, `ram`;
+  - `flye`: `ont_mode` (`hq` / `corr` / `raw`), `min_overlap` (defaults to Flye `[auto]` when omitted;
+    pass `0` to force auto over a fixed local setting, or an integer in `1000–10000`), `genome_size`
+    (e.g. `"5m"`, empty/omitted for auto), `iterations` (0–10), `meta`;
+  - `unicycler`: `mode` (`normal` / `bold` / `conservative`).
+- **`input_assumptions`**: human-readable provenance notes recorded on the plan confirmation card,
+  plan detail page, and run runtime manifests (`.bacmap_pipeline.json` / `.bacmap_request.json`).
+
+```bash
+bacmap task submit --type analyze --fastq-dir /data/hybrid_clean --species ECO \
+  --skip-steps qc,annotation \
+  --tool-params '{"flye":{"ont_mode":"hq","min_overlap":0},"unicycler":{"mode":"normal"}}' \
+  --assumption "Short reads are already clean data; skip fastp" \
+  --assumption "Nanopore reads pre-filtered >1kb; use Flye auto min-overlap"
+```
 
 ### Examples
 

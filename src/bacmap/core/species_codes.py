@@ -32,6 +32,13 @@ _PLACEHOLDER_TOKENS = frozenset(
         "unclassified",
         "pending_gside",
         "pending_gspec",
+        "qc_blocked",
+        "ambiguous",
+        "mixed",
+        "contaminated",
+        "failed",
+        "error",
+        "conflict",
     }
 )
 
@@ -58,6 +65,63 @@ INTENTIONAL_MERGES: dict[str, frozenset[str]] = {
 }
 
 _SPLIT_RE = re.compile(r"[._\s/]+")
+_GTDB_RANK_PREFIX_RE = re.compile(r"^(?P<rank>[dpcofgs])__(?P<name>.*)$")
+_GTDB_GENUS_SPLIT_RE = re.compile(r"^([A-Za-z]{2,})_(?:[A-Z]{1,2}|[a-z])(?=[\s_][A-Za-z])")
+_GTDB_GENUS_ONLY_SPLIT_RE = re.compile(r"^([A-Za-z]{2,})_[A-Z]{1,2}$")
+
+
+def strip_bom(text: str | None) -> str:
+    """Strip surrounding whitespace and any leading UTF-8 BOM (``\\ufeff``)."""
+    return str(text or "").strip().lstrip("\ufeff").strip()
+
+
+def unwrap_gtdb_taxon(raw: str | None) -> tuple[str | None, str | None, bool]:
+    """Unwrap GTDB rank-prefixed labels or ``;``-delimited lineages.
+
+    Returns ``(taxon_name, rank, was_gtdb)``:
+    - Lineages with ``s__`` return ``(species_name or None, "s", True)`` so an
+      empty ``s__`` stays unresolved instead of falling back to genus.
+    - Single rank-prefixed labels keep only ``s__`` and ``g__`` names; higher
+      ranks (``d__``..``f__``) return ``(None, rank, True)``.
+    - GTDB 1–2 letter genus splits (e.g. ``Bacillus_A``, ``Clostridium_AQ``)
+      are collapsed onto the base genus name.
+    """
+    cleaned = strip_bom(raw)
+    if not cleaned:
+        return None, None, False
+    if ";" in cleaned:
+        parts = [seg.strip() for seg in cleaned.split(";") if seg.strip()]
+        if any(_GTDB_RANK_PREFIX_RE.match(seg) for seg in parts):
+            genus_name: str | None = None
+            for seg in parts:
+                match = _GTDB_RANK_PREFIX_RE.match(seg)
+                if match is None:
+                    continue
+                rank = match.group("rank")
+                name = match.group("name").strip()
+                if rank == "s":
+                    if not name:
+                        return None, "s", True
+                    return _GTDB_GENUS_SPLIT_RE.sub(r"\1", name), "s", True
+                if rank == "g" and name:
+                    genus_name = name
+            if genus_name:
+                return _GTDB_GENUS_ONLY_SPLIT_RE.sub(r"\1", genus_name), "g", True
+            return None, None, True
+    match = _GTDB_RANK_PREFIX_RE.match(cleaned)
+    if match is not None:
+        rank = match.group("rank")
+        name = match.group("name").strip()
+        if rank == "s":
+            if not name:
+                return None, "s", True
+            return _GTDB_GENUS_SPLIT_RE.sub(r"\1", name), "s", True
+        if rank == "g":
+            if not name:
+                return None, "g", True
+            return _GTDB_GENUS_ONLY_SPLIT_RE.sub(r"\1", name), "g", True
+        return None, rank, True
+    return _GTDB_GENUS_SPLIT_RE.sub(r"\1", cleaned), None, False
 
 
 def _tokens(label: str) -> tuple[str, ...]:
@@ -66,24 +130,33 @@ def _tokens(label: str) -> tuple[str, ...]:
 
 def _first_alpha(text: str) -> str:
     for ch in text:
-        if ch.isalpha():
+        if ch.isascii() and ch.isalpha():
             return ch.upper()
     return ""
 
 
 def _letters(text: str, n: int) -> str:
-    out = "".join(ch for ch in text if ch.isalpha())[:n]
+    out = "".join(ch for ch in text if ch.isascii() and ch.isalpha())[:n]
     return out.upper()
 
 
 def species_code(label: str) -> str:
     """gside 标签 / 显示名 → 三字母码；占位、空、``not_*`` → ``UNK``。"""
-    text = (label or "").strip()
+    text = strip_bom(label)
+    if not text:
+        return UNK
+    extracted, _rank, was_gtdb = unwrap_gtdb_taxon(text)
+    if was_gtdb:
+        if not extracted:
+            return UNK
+        text = extracted
+    elif extracted:
+        text = extracted
     low = text.lower()
-    if low in _PLACEHOLDER_TOKENS or low.startswith("not_"):
+    if low in _PLACEHOLDER_TOKENS or low.startswith(("not_", "not ", "not-")):
         return UNK
     tokens = _tokens(text)
-    if not tokens:
+    if not tokens or tokens[0] == "not":
         return UNK
     override = _OVERRIDES.get(tokens)
     if override:

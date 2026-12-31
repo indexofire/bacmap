@@ -7,7 +7,7 @@ DAG 只读视图、工作清单与基准接口。
 
 from __future__ import annotations
 
-import contextlib
+import math
 import os
 import sqlite3
 from collections.abc import Callable
@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from bacmap.application.errors import Conflict, NotFound
 from bacmap.interfaces.web.auth import require_csrf
@@ -47,54 +47,108 @@ from bacmap.research.service import (
 )
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
 
+_MAX_JSON_DEPTH = 32
 
-class HotspotCreateBody(BaseModel):
+
+def _reject_bool_int(value: Any, name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not a boolean")
+    return value
+
+
+def _ensure_finite_json(
+    value: Any, *, field: str = "payload", depth: int = 0
+) -> None:
+    """Reject non-finite floats (NaN/Infinity) and excessive nesting in JSON dicts."""
+    if depth > _MAX_JSON_DEPTH:
+        raise HTTPException(400, f"{field} is nested too deeply")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HTTPException(
+                400, f"non-finite float value is not allowed in {field}"
+            )
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _ensure_finite_json(item, field=field, depth=depth + 1)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _ensure_finite_json(item, field=field, depth=depth + 1)
+
+
+def _ensure_confined_research_subdir(
+    home: Path, *parts: str, label: str
+) -> Path:
+    """Ensure ``home / 'research' / *parts`` has no symlink segments inside ``home``."""
+    home_raw = Path(home)
+    home_resolved = home_raw.resolve()
+    cur = home_raw
+    for part in ("research", *parts):
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(409, f"{label} directory must not be a symlink")
+    if cur.exists():
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"invalid {label} directory") from exc
+        if not resolved.is_relative_to(home_resolved):
+            raise HTTPException(409, f"{label} directory escapes bacmap home")
+    return cur
+
+
+class _ResearchBody(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+
+class HotspotCreateBody(_ResearchBody):
     title: str = Field(min_length=1, max_length=200)
     question: str = Field(default="", max_length=2000)
     tags: list[str] = Field(default_factory=list, max_length=20)
 
 
-class HotspotUpdateBody(BaseModel):
+class HotspotUpdateBody(_ResearchBody):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     question: str | None = Field(default=None, max_length=2000)
     tags: list[str] | None = Field(default=None, max_length=20)
     status: HotspotStatus | None = None
 
 
-class QueryerCreateBody(BaseModel):
+class QueryerCreateBody(_ResearchBody):
     name: str = Field(default="", max_length=200)
     dsl: dict[str, Any]
 
 
-class QueryerUpdateBody(BaseModel):
+class QueryerUpdateBody(_ResearchBody):
     name: str | None = Field(default=None, max_length=200)
     dsl: dict[str, Any] | None = None
     active: bool | None = None
 
 
-class QueryPreviewBody(BaseModel):
+class QueryPreviewBody(_ResearchBody):
     dsl: dict[str, Any]
 
 
-class QueryTranslateBody(BaseModel):
+class QueryTranslateBody(_ResearchBody):
     question: str = Field(min_length=1, max_length=2000)
 
 
-class HotspotSeenBody(BaseModel):
+class HotspotSeenBody(_ResearchBody):
     match_ids: list[str] | None = None
 
 
-class HotspotPromoteBody(BaseModel):
+class HotspotPromoteBody(_ResearchBody):
     match_ids: list[str] | None = None
     question: str = Field(default="", max_length=2000)
     create_plan: bool = True
 
 
-class PlanUpdateBody(BaseModel):
+class PlanUpdateBody(_ResearchBody):
     spec: dict[str, Any]
 
 
-class ReferenceCreateBody(BaseModel):
+class ReferenceCreateBody(_ResearchBody):
     title: str = Field(min_length=1, max_length=2000)
     doi: str = Field(default="", max_length=256)
     pmid: str = Field(default="", max_length=64)
@@ -105,35 +159,45 @@ class ReferenceCreateBody(BaseModel):
     url: str = Field(default="", max_length=1000)
     source: str = Field(default="manual", max_length=32)
 
+    @field_validator("year", mode="before")
+    @classmethod
+    def _reject_bool_year(cls, value: Any) -> Any:
+        return _reject_bool_int(value, "year")
 
-class ReferenceLookupBody(BaseModel):
+
+class ReferenceLookupBody(_ResearchBody):
     doi: str = Field(default="", max_length=256)
     pmid: str = Field(default="", max_length=32)
 
 
-class ReferenceImportBody(BaseModel):
+class ReferenceImportBody(_ResearchBody):
     text: str = Field(min_length=1, max_length=2 * 1024 * 1024)
     format: str = Field(default="auto", max_length=16)
 
 
-class ClaimReferenceLinkBody(BaseModel):
+class ClaimReferenceLinkBody(_ResearchBody):
     reference_id: str = Field(min_length=1, max_length=128)
     role: str = Field(default="supporting", max_length=32)
 
 
-class ClaimFromSessionBody(BaseModel):
+class ClaimFromSessionBody(_ResearchBody):
     session_id: str = Field(min_length=1, max_length=128)
     wording: str = Field(min_length=1, max_length=2000)
     evidence_level: str = "E2"
 
 
-class HotspotReportBody(BaseModel):
+class HotspotReportBody(_ResearchBody):
     queryer_id: str | None = None
     background: str = "all"
     min_matches: int = Field(default=2, ge=1, le=1000)
 
+    @field_validator("min_matches", mode="before")
+    @classmethod
+    def _reject_bool_min_matches(cls, value: Any) -> Any:
+        return _reject_bool_int(value, "min_matches")
 
-class HotspotClaimBody(BaseModel):
+
+class HotspotClaimBody(_ResearchBody):
     study_id: str = Field(min_length=1, max_length=128)
     claim_type: str = "observation"
     wording: str = Field(min_length=1, max_length=2000)
@@ -234,6 +298,7 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def research_create(request: Request, body: CreateSessionRequest) -> Any:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.spec, field="spec")
         try:
             view = ResearchService(engine.home).create_session(
                 body, actor=actor(request, "api")
@@ -263,6 +328,7 @@ def _research_session_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
 
 def _research_artifact_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def _artifact_response(session_id: str, kind: str) -> Path:
+        _ensure_confined_research_subdir(Path(engine.home), label="research")
         try:
             return ResearchService(engine.home).read_artifact(session_id, kind)
         except ResearchError as exc:
@@ -324,12 +390,9 @@ def _research_worklist(engine: DbosTaskEngine, actor_name: str) -> dict[str, Any
     tasks_db = Path(engine.home) / "tasks.sqlite"
     if tasks_db.is_file():
         try:
-            from bacmap.store._sqlite import sqlite_ro_uri
+            from bacmap.store._sqlite import sqlite_session
 
-            with contextlib.closing(
-                sqlite3.connect(sqlite_ro_uri(tasks_db), uri=True)
-            ) as conn:
-                conn.row_factory = sqlite3.Row
+            with sqlite_session(tasks_db, read_only=True, timeout=10.0) as conn:
                 task_rows = [
                     dict(row)
                     for row in conn.execute(
@@ -398,12 +461,15 @@ def _research_object_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def create_study(request: Request, body: StudyCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
-        s = _svc().create_study(
-            body.question,
-            body.pathogen_scope,
-            body.data_class,
-            actor(request, "api"),
-        )
+        try:
+            s = _svc().create_study(
+                body.question,
+                body.pathogen_scope,
+                body.data_class,
+                actor(request, "api"),
+            )
+        except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
+            raise _research_http_error(exc) from exc
         return s.model_dump(mode="json")
 
     @router.get("/research/studies/{study_id}")
@@ -503,6 +569,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
     ) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        _ensure_finite_json(body.dsl, field="dsl")
         try:
             return _svc().preview(QueryDSL.model_validate(body.dsl))
         except (QueryValidationError, ValueError) as exc:
@@ -572,7 +639,14 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         require_permission(request, Permission.RESEARCH_MINE)
         try:
             return _svc().scan_hotspot(hotspot_id, actor=actor(request))
-        except (KeyError, QueryValidationError, ValueError) as exc:
+        except (
+            KeyError,
+            QueryValidationError,
+            ResearchError,
+            ValueError,
+            NotFound,
+            Conflict,
+        ) as exc:
             raise _bad(exc) from exc
 
     @router.get("/research/hotspots/{hotspot_id}/matches")
@@ -622,7 +696,14 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
                 create_plan=body.create_plan,
                 actor=actor(request),
             )
-        except (KeyError, QueryValidationError) as exc:
+        except (
+            KeyError,
+            QueryValidationError,
+            ResearchError,
+            ValueError,
+            NotFound,
+            Conflict,
+        ) as exc:
             raise _bad(exc) from exc
 
     @router.post("/research/hotspots/{hotspot_id}/queryers")
@@ -631,6 +712,7 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
     ) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        _ensure_finite_json(body.dsl, field="dsl")
         try:
             queryer = _svc().create_queryer(
                 hotspot_id,
@@ -648,6 +730,8 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
     ) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_HOTSPOT_MANAGE)
+        if body.dsl is not None:
+            _ensure_finite_json(body.dsl, field="dsl")
         try:
             queryer = _svc().update_queryer(
                 queryer_id,
@@ -676,7 +760,14 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         require_permission(request, Permission.RESEARCH_MINE)
         try:
             return _svc().scan_queryer(queryer_id, actor=actor(request))
-        except (KeyError, QueryValidationError) as exc:
+        except (
+            KeyError,
+            QueryValidationError,
+            ResearchError,
+            ValueError,
+            NotFound,
+            Conflict,
+        ) as exc:
             raise _bad(exc) from exc
 
     @router.post("/research/matches/{match_id}/dismiss")
@@ -703,7 +794,14 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
                 report_id=body.report_id,
                 actor=actor(request),
             )
-        except (KeyError, QueryValidationError, ValueError) as exc:
+        except (
+            KeyError,
+            QueryValidationError,
+            ResearchError,
+            ValueError,
+            NotFound,
+            Conflict,
+        ) as exc:
             raise _bad(exc) from exc
         return claim.model_dump(mode="json")
 
@@ -713,6 +811,9 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
     ) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_MINE)
+        _ensure_confined_research_subdir(
+            Path(engine.home), "hotspots", label="hotspot reports"
+        )
         from bacmap.research.hotspot_report import generate_hotspot_report
 
         try:
@@ -754,6 +855,9 @@ def _research_hotspot_routes(  # noqa: C901 — 路由族内聚
         request: Request, hotspot_id: str, report_id: str | None = None
     ) -> PlainTextResponse:
         require_permission(request, Permission.RESEARCH_READ)
+        _ensure_confined_research_subdir(
+            Path(engine.home), "hotspots", label="hotspot reports"
+        )
         from bacmap.research.hotspot_report import read_hotspot_report
 
         try:
@@ -1018,6 +1122,7 @@ def _research_cohort_routes(router: APIRouter, svc: ResearchObjectFactory) -> No
     def preview_cohort(request: Request, body: CohortCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.rules, field="rules")
         try:
             return svc().preview_cohort(
                 body.study_id, [m.model_dump(mode="json") for m in body.members], body.rules
@@ -1029,6 +1134,7 @@ def _research_cohort_routes(router: APIRouter, svc: ResearchObjectFactory) -> No
     def create_cohort(request: Request, body: CohortCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.rules, field="rules")
         try:
             c = svc().create_cohort(
                 body.study_id, [m.model_dump(mode="json") for m in body.members],
@@ -1077,6 +1183,7 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
     def create_plan(request: Request, body: PlanCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.spec, field="spec")
         try:
             p = svc().create_plan(
                 body.study_id, body.cohort_id, body.spec, actor(request, "api")
@@ -1091,6 +1198,7 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
     ) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.spec, field="spec")
         try:
             plan = svc().update_plan(plan_id, body.spec, actor(request))
         except (KeyError, ValueError, ResearchError, NotFound, Conflict) as exc:
@@ -1133,6 +1241,7 @@ def _research_plan_routes(router: APIRouter, svc: ResearchObjectFactory) -> None
     def create_experiment(request: Request, body: ExperimentCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.outcome, field="outcome")
         try:
             exp = svc().record_experiment(
                 body.plan_id,
@@ -1184,6 +1293,9 @@ def _research_claim_routes(  # noqa: C901 — 路由族内聚
     def export_claim(request: Request, claim_id: str) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.DATA_EXPORT)
+        _ensure_confined_research_subdir(
+            Path(svc().home), "claims", label="claim exports"
+        )
         from bacmap.research.claim_export import export_claim_evidence
 
         try:
@@ -1216,6 +1328,9 @@ def _research_claim_routes(  # noqa: C901 — 路由族内聚
         request: Request, claim_id: str, export_id: str | None = None
     ) -> PlainTextResponse:
         require_permission(request, Permission.RESEARCH_READ)
+        _ensure_confined_research_subdir(
+            Path(svc().home), "claims", label="claim exports"
+        )
         from bacmap.research.claim_export import read_claim_export
 
         try:
@@ -1234,6 +1349,7 @@ def _research_claim_routes(  # noqa: C901 — 路由族内聚
     def create_claim(request: Request, body: ClaimCreate) -> dict[str, Any]:
         _require_csrf(request)
         require_permission(request, Permission.RESEARCH_WRITE)
+        _ensure_finite_json(body.evidence, field="evidence")
         try:
             c = svc().create_claim(
                 body.study_id, body.claim_type.value, body.wording,

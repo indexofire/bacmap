@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,7 @@ from dbos import DBOS
 from bacmap.research.dag import DagValidationError, ResearchDag, parallel_waves
 from bacmap.research.dagstore import DagStore
 from bacmap.research.operators import OperatorContext, OperatorError, get_operator
+from bacmap.store._sqlite import sqlite_ro_uri
 from bacmap.tasks.engine.dag_runner import run_sandbox
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,18 @@ def _parse_ts(value: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _delete_cache_keys(conn: sqlite3.Connection, keys: list[str]) -> int:
+    removed = 0
+    for start in range(0, len(keys), 500):
+        chunk = keys[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        removed += conn.execute(
+            f"DELETE FROM dag_cache WHERE cache_key IN ({placeholders})",  # noqa: S608
+            chunk,
+        ).rowcount
+    return removed
 
 
 def _prune_cache_rows(
@@ -68,23 +82,20 @@ def _prune_cache_rows(
             conn.execute("BEGIN IMMEDIATE")
             try:
                 removed = 0
-                rows = conn.execute(
-                    "SELECT cache_key, created_at, last_hit_at FROM dag_cache"
-                ).fetchall()
-                now = datetime.now(UTC)
-                expired_ids: list[str] = []
-                for row in rows:
-                    if ttl <= 0:
-                        continue
-                    last = _parse_ts(row["last_hit_at"]) or _parse_ts(
-                        row["created_at"]
-                    )
-                    if last is not None and last < now - timedelta(seconds=ttl):
-                        expired_ids.append(str(row["cache_key"]))
-                for key in expired_ids:
-                    removed += conn.execute(
-                        "DELETE FROM dag_cache WHERE cache_key = ?", (key,)
-                    ).rowcount
+                if ttl > 0:
+                    rows = conn.execute(
+                        "SELECT cache_key, created_at, last_hit_at FROM dag_cache"
+                    ).fetchall()
+                    now = datetime.now(UTC)
+                    expired_ids: list[str] = []
+                    for row in rows:
+                        last = _parse_ts(row["last_hit_at"]) or _parse_ts(
+                            row["created_at"]
+                        )
+                        if last is not None and last < now - timedelta(seconds=ttl):
+                            expired_ids.append(str(row["cache_key"]))
+                    if expired_ids:
+                        removed += _delete_cache_keys(conn, expired_ids)
                 if cap >= 0:
                     count = int(
                         conn.execute("SELECT COUNT(*) FROM dag_cache").fetchone()[0]
@@ -93,14 +104,13 @@ def _prune_cache_rows(
                         excess = count - cap
                         victims = conn.execute(
                             "SELECT cache_key FROM dag_cache ORDER BY"
-                            " COALESCE(last_hit_at, created_at) ASC, rowid ASC LIMIT ?",
+                            " COALESCE(NULLIF(last_hit_at, ''), created_at) ASC,"
+                            " rowid ASC LIMIT ?",
                             (excess,),
                         ).fetchall()
-                        for row in victims:
-                            removed += conn.execute(
-                                "DELETE FROM dag_cache WHERE cache_key = ?",
-                                (row["cache_key"],),
-                            ).rowcount
+                        victim_keys = [str(row["cache_key"]) for row in victims]
+                        if victim_keys:
+                            removed += _delete_cache_keys(conn, victim_keys)
                 conn.execute("COMMIT")
                 return removed
             except BaseException:
@@ -135,7 +145,7 @@ def _cache_lookup_ttl(home: Path, store: DagStore, key: str) -> dict[str, str] |
     if CACHE_TTL_SECONDS > 0 and db.is_file():
         try:
             with closing(
-                sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+                sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)
             ) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
@@ -188,7 +198,7 @@ def _now_state(home: Path, task_id: str) -> str:
     if not task_id or not db.is_file():
         return ""
     try:
-        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     except sqlite3.Error:  # pragma: no cover - 读取失败按运行中处理
         return ""
@@ -252,7 +262,7 @@ def _has_code_approval(home: Path, task_id: str) -> bool:
     if not task_id or not db.is_file():
         return False
     try:
-        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM approvals WHERE task_id = ? AND decision = 'approve' LIMIT 1",
                 (task_id,),
@@ -275,6 +285,26 @@ def _first_code_node(dag: ResearchDag) -> str | None:
         except OperatorError:  # pragma: no cover - 校验阶段已拦截未知算子
             continue
     return None
+
+
+def _task_produced_artifacts(
+    store: DagStore, task_id: str, data_class: int
+) -> set[str]:
+    """Artifacts output by succeeded nodes of ``task_id`` within ``data_class``."""
+    run = store.get_run(task_id)
+    if run is None or int(run["data_class"]) > data_class:
+        return set()
+    owned: set[str] = set()
+    for row in store.node_rows(task_id):
+        if str(row.get("state") or "") != "succeeded":
+            continue
+        try:
+            outputs = json.loads(str(row.get("outputs_json") or "{}"))
+        except ValueError:
+            continue
+        if isinstance(outputs, dict):
+            owned.update(str(v) for v in outputs.values() if v)
+    return owned
 
 
 def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
@@ -313,10 +343,18 @@ def execute_node(payload: dict[str, Any]) -> dict[str, Any]:  # noqa: C901
             return {"status": "failed", "error": message}
 
         input_artifact_classes: dict[str, int] = {}
+        own_artifacts: set[str] | None = None
         for artifact_id in sorted(set(input_artifacts.values())):
             artifact_class = store.artifact_data_class(artifact_id)
             if artifact_class is not None:
                 if artifact_class > data_class:
+                    if own_artifacts is None:
+                        own_artifacts = _task_produced_artifacts(
+                            store, task_id, data_class
+                        )
+                    if artifact_id in own_artifacts:
+                        input_artifact_classes[artifact_id] = data_class
+                        continue
                     message = (
                         f"data class violation: input artifact {artifact_id} carries"
                         f" D{artifact_class}, plan allows D{data_class}"
@@ -464,7 +502,12 @@ def _execute_parallel_wave(
 
     from bacmap.tasks.engine._progress import record_step
 
+    abort = threading.Event()
+
     def _run_node(payload: dict[str, Any]) -> dict[str, Any]:
+        if abort.is_set() or _stopped(home, task_id):
+            abort.set()
+            return {"status": "skipped"}
         record_step(home, task_id, f"dag:{payload['node_id']}")
         return execute_node(payload)
 
@@ -479,8 +522,17 @@ def _execute_parallel_wave(
                 continue
             except Exception as exc:
                 result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-            if result.get("status") != "succeeded" and failure is None:
+            status = result.get("status")
+            if status == "skipped":
+                continue
+            if status != "succeeded" and failure is None:
                 failure = (str(payload["node_id"]), str(result.get("error", "")))
+                abort.set()
+                for other in futures:
+                    if other is not future:
+                        other.cancel()
+            elif not abort.is_set() and _stopped(home, task_id):
+                abort.set()
                 for other in futures:
                     if other is not future:
                         other.cancel()
@@ -520,6 +572,10 @@ def _run_parallel(
             )
         failure = _execute_parallel_wave(home, task_id, payloads)
         if failure is not None:
+            if _now_state(home, task_id) in {"cancelled", "paused"}:
+                stopped = _stop_envelope(home, task_id, store)
+                if stopped is not None:
+                    return stopped
             failed_node, error_msg = failure
             store.set_run_state(task_id, "failed")
             return {
@@ -527,7 +583,7 @@ def _run_parallel(
                 "message": f"node {failed_node} failed: {error_msg}",
                 "nodes": store.node_rows(task_id),
             }
-        if _now_state(home, task_id) in {"cancelled", "failed"}:
+        if _now_state(home, task_id) in {"cancelled", "failed", "paused"}:
             stopped = _stop_envelope(home, task_id, store)
             if stopped is not None:
                 return stopped
@@ -561,7 +617,7 @@ def _task_recorded_dag_hash(home: Path, task_id: str) -> str | None:
     if not task_id or not db.is_file():
         return None
     try:
-        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=30)) as conn:
             has_tasks = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
             ).fetchone()
@@ -676,6 +732,10 @@ def run_dag(params: dict[str, Any]) -> dict[str, Any]:  # noqa: C901 — 线性 
                 }
             )
             if result.get("status") != "succeeded":
+                if _now_state(home, task_id) in {"cancelled", "paused"}:
+                    stopped = _stop_envelope(home, task_id, store)
+                    if stopped is not None:
+                        return stopped
                 store.set_run_state(task_id, "failed")
                 return {
                     "status": "FAILED",

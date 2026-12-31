@@ -284,7 +284,14 @@ def build_upstream(
     if not url:
         return None
     token = (os.environ.get("BACMAP_GAXIS_TOKEN") or "").strip() or None
-    host = urlparse(url).hostname or ""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme not in {"http", "https"} or not host:
+        _logger.warning(
+            "gaxis upstream disabled: %r must be an http(s) URL with a host",
+            url,
+        )
+        return None
     if not _local_or_private(host):
         if os.environ.get("BACMAP_GAXIS_ALLOW_REMOTE") != "1":
             _logger.warning(
@@ -315,7 +322,7 @@ def _local_or_private(host: str) -> bool:
         infos = socket.getaddrinfo(host, None)
     except OSError:
         return False
-    addresses = {str(info[4][0]) for info in infos}
+    addresses = {str(info[4][0]).split("%", 1)[0] for info in infos}
     if not addresses:
         return False
     for raw in addresses:
@@ -323,7 +330,7 @@ def _local_or_private(host: str) -> bool:
             ip = ip_address(raw)
         except ValueError:
             return False
-        if not (ip.is_loopback or ip.is_private or ip.is_link_local):
+        if ip.is_unspecified or not (ip.is_loopback or ip.is_private or ip.is_link_local):
             return False
     return True
 
@@ -382,11 +389,11 @@ class GaxisUpstream:
                     )
                 }
             )
-        path_err = self._validate_path_arguments(arguments)
+        path_err = await asyncio.to_thread(self._validate_path_arguments, arguments)
         if path_err is not None:
             return json.dumps({"error": path_err}, ensure_ascii=False)
         try:
-            self.preflight()
+            await asyncio.to_thread(self.preflight)
         except OSError as exc:
             return json.dumps({"error": f"gaxis unreachable at {self.url}: {exc}"})
         try:
@@ -432,7 +439,12 @@ class GaxisUpstream:
                 resolved = validate_input_path(text)
                 reject_protected_home_path(resolved, home_root)
             except InputPathError as exc:
-                return f"rejected {key}: {exc}"
+                detail = str(exc)
+                if RANK[self.max_data_class] < RANK["D4"]:
+                    from bacmap.interfaces.mcp.server import _scrub_mcp_host_paths
+
+                    detail = _scrub_mcp_host_paths(detail, home_root)
+                return f"rejected {key}: {detail}"
         return None
 
     def preflight(self, timeout_s: float = 2.0) -> None:
@@ -448,8 +460,8 @@ class GaxisUpstream:
         return asyncio.run(self.call(name, arguments))
 
     def _handler(self, spec: ToolSpec, tool_name: str) -> Any:
-        def handler(params: Any) -> str:
-            return self.call_sync(tool_name, params.model_dump(exclude_none=True))
+        async def handler(params: Any) -> str:
+            return await self.call(tool_name, params.model_dump(exclude_none=True))
 
         # The MCP SDK reads the runtime annotation to build the JSON Schema.
         handler.__annotations__["params"] = _input_model(spec)

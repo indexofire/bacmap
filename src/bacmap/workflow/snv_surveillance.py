@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +22,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -29,8 +32,34 @@ from bacmap.core.analysis.snv_gate import (
     species_alert_threshold,
 )
 from bacmap.store.snv_index import SnvIndexStore
+from bacmap.workflow.proc import run_process_group
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 logger = logging.getLogger(__name__)
+
+
+def _is_safe_sample_id(sample_id: str) -> bool:
+    sid = str(sample_id or "")
+    if not sid or sid in {".", ".."} or ".." in sid:
+        return False
+    return not any(ch in sid for ch in ("/", "\\", "\x00", "\r", "\n"))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
 
 
 def find_ska_binary() -> str | None:
@@ -103,16 +132,31 @@ def load_snv_config(
     return SnvGateConfig.from_workflow_config({"snv": merged})
 
 
-def resolve_live_skf_path(home: Path, sample_id: str, recorded_path: str) -> Path | None:
+def resolve_live_skf_path(
+    home: Path,
+    sample_id: str,
+    recorded_path: str,
+    *,
+    expected_sha256: str = "",
+) -> Path | None:
     """定位样本当前有效的 ``.skf`` 路径（原 run 路径已 purge 时回退扁平 results 别名）。"""
     if recorded_path:
         cand = Path(recorded_path)
         if cand.is_file():
             return cand
+    if not _is_safe_sample_id(sample_id):
+        return None
     fallback = Path(home) / "results" / sample_id / "snv" / f"{sample_id}.skf"
-    if fallback.is_file():
-        return fallback
-    return None
+    if not fallback.is_file():
+        return None
+    exp_sha = str(expected_sha256 or "").strip().lower()
+    if _SHA256_HEX_RE.fullmatch(exp_sha):
+        try:
+            if _sha256_file(fallback) != exp_sha:
+                return None
+        except OSError:
+            return None
+    return fallback
 
 
 @dataclass(frozen=True)
@@ -122,6 +166,23 @@ class CohortCompareResult:
     ok: bool
     pairs: list[dict[str, Any]]
     error: str = ""
+
+
+def _run_ska_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess[str], bool]:
+    bounded = max(1, int(timeout))
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=bounded,
+        )
+        return proc, False
+    return run_process_group(cmd, timeout=bounded)
 
 
 def _compare_skf_with_cohort_detailed(
@@ -135,13 +196,24 @@ def _compare_skf_with_cohort_detailed(
     """Run ``ska merge`` + ``ska distance`` and distinguish errors from empty cohorts."""
     if not new_skf.is_file():
         return CohortCompareResult(ok=False, pairs=[], error=f"missing skf: {new_skf}")
-    existing = [p for p in cohort_skfs if p.is_file() and p.resolve() != new_skf.resolve()]
+    new_resolved = new_skf.resolve()
+    existing: list[Path] = []
+    seen_paths: set[Path] = {new_resolved}
+    for p in cohort_skfs:
+        if not p.is_file():
+            continue
+        resolved = p.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        existing.append(p)
     if not existing:
         return CohortCompareResult(ok=True, pairs=[])
     binary = ska_bin or find_ska_binary()
     if binary is None:
         return CohortCompareResult(ok=False, pairs=[], error="ska binary not found")
 
+    bounded_timeout = max(1, int(timeout))
     with tempfile.TemporaryDirectory(prefix="bacmap-ska-cmp-") as tmpdir:
         tmp = Path(tmpdir)
         merged = tmp / "cohort.skf"
@@ -154,15 +226,14 @@ def _compare_skf_with_cohort_detailed(
             *[str(p) for p in existing],
         ]
         try:
-            m_proc = subprocess.run(
-                merge_cmd,
-                capture_output=True,
-                text=True,
-                timeout=max(1, int(timeout)),
-            )
+            m_proc, m_timed_out = _run_ska_cmd(merge_cmd, timeout=bounded_timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("ska merge failed: %s", exc)
             return CohortCompareResult(ok=False, pairs=[], error=f"ska merge failed: {exc}")
+        if m_timed_out:
+            msg = f"ska merge timed out after {bounded_timeout}s"
+            logger.warning("%s", msg)
+            return CohortCompareResult(ok=False, pairs=[], error=msg)
         if m_proc.returncode != 0 or not merged.is_file():
             detail = (m_proc.stderr or m_proc.stdout or "")[-400:]
             logger.warning("ska merge exited %s: %s", m_proc.returncode, detail)
@@ -180,15 +251,14 @@ def _compare_skf_with_cohort_detailed(
             str(merged),
         ]
         try:
-            d_proc = subprocess.run(
-                dist_cmd,
-                capture_output=True,
-                text=True,
-                timeout=max(1, int(timeout)),
-            )
+            d_proc, d_timed_out = _run_ska_cmd(dist_cmd, timeout=bounded_timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("ska distance failed: %s", exc)
             return CohortCompareResult(ok=False, pairs=[], error=f"ska distance failed: {exc}")
+        if d_timed_out:
+            msg = f"ska distance timed out after {bounded_timeout}s"
+            logger.warning("%s", msg)
+            return CohortCompareResult(ok=False, pairs=[], error=msg)
         if d_proc.returncode != 0:
             detail = (d_proc.stderr or d_proc.stdout or "")[-400:]
             logger.warning("ska distance exited %s: %s", d_proc.returncode, detail)
@@ -254,8 +324,82 @@ def ingest_sample_snv(  # noqa: C901
     steps = summary_payload.get("steps")
     if not isinstance(steps, Mapping):
         return {"indexed": False, "status": "absent", "alerts": []}
+    from bacmap.core.analysis.genome_qc import is_red_genome_summary
+    from bacmap.core.analysis.species_modes import is_species_hard_conflict
+
     snv_step = steps.get("snv")
+    is_red = is_red_genome_summary(summary_payload)
+    species_step = steps.get("species")
+    has_species_conflict = is_species_hard_conflict(
+        species_step if isinstance(species_step, Mapping) else None
+    )
     if not isinstance(snv_step, Mapping):
+        if is_red or has_species_conflict:
+            revoked_status = "blocked_genome_qc_red" if is_red else "skipped_gate"
+            snv_db = Path(home) / "data" / "snv.sqlite"
+            if snv_db.is_file():
+                rev_store = SnvIndexStore(snv_db)
+                rev_prev = rev_store.get_profile(sample_id)
+                if rev_prev is not None:
+                    rev_bucket: tuple[str, str] | None = None
+                    if (
+                        rev_prev.get("gate_status") == "ok"
+                        and rev_prev.get("species_code")
+                        and rev_prev.get("profile_key")
+                    ):
+                        rev_bucket = (
+                            str(rev_prev["species_code"]),
+                            str(rev_prev["profile_key"]),
+                        )
+                    rev_reasons = [
+                        (
+                            "CheckM2 基因组质控未通过（红色），禁止纳入 SNV 溯源比对"
+                            if is_red
+                            else "gside_species_conflict: 多档位物种鉴定存在跨种冲突，"
+                            "禁止纳入 SKA2 SNV 溯源比对"
+                        )
+                    ]
+                    raw_cm2 = steps.get("checkm2")
+                    cm2_map: Mapping[str, Any] = (
+                        raw_cm2 if isinstance(raw_cm2, Mapping) else {}
+                    )
+                    rev_store.upsert_profile(
+                        sample_id=sample_id,
+                        run_id=run_id,
+                        species_code=str(rev_prev.get("species_code") or ""),
+                        species_name=str(rev_prev.get("species_name") or ""),
+                        mlst_st=str(rev_prev.get("mlst_st") or ""),
+                        skf_path="",
+                        skf_sha256="",
+                        profile_key=str(rev_prev.get("profile_key") or ""),
+                        checkm2_completeness=_finite_float(cm2_map.get("completeness")),
+                        checkm2_contamination=_finite_float(cm2_map.get("contamination")),
+                        checkm2_source=str(cm2_map.get("source") or ""),
+                        gate_status=revoked_status,
+                        gate_reasons=rev_reasons,
+                        owner_user_id=owner_user_id,
+                    )
+                    rev_store.clear_sample_distances(sample_id)
+                    rev_store.supersede_stale_alerts(sample_id)
+                    if rev_bucket is not None:
+                        rev_store.recompute_snp_addresses(
+                            rev_bucket[0],
+                            rev_bucket[1],
+                            thresholds=conf.snp_address_thresholds,
+                            min_shared_fraction=conf.min_shared_fraction,
+                        )
+                    return {
+                        "indexed": True,
+                        "status": revoked_status,
+                        "snp_address": "",
+                        "compared": 0,
+                        "alerts": [],
+                    }
+            return {
+                "indexed": False,
+                "status": revoked_status,
+                "alerts": [],
+            }
         return {"indexed": False, "status": "absent", "alerts": []}
 
     gate_status = str(snv_step.get("status") or "").strip() or "unknown"
@@ -266,12 +410,42 @@ def ingest_sample_snv(  # noqa: C901
     profile_key = str(snv_step.get("profile_key") or "").strip()
     reasons_raw = snv_step.get("reasons")
     reasons = [str(r) for r in reasons_raw] if isinstance(reasons_raw, list) else []
+    if is_red:
+        gate_status = "blocked_genome_qc_red"
+        skf_path_s = ""
+        skf_sha256 = ""
+        red_reason = "CheckM2 基因组质控未通过（红色），禁止纳入 SNV 溯源比对"
+        if red_reason not in reasons:
+            reasons.append(red_reason)
+    elif has_species_conflict and gate_status == "ok":
+        gate_status = "skipped_gate"
+        skf_path_s = ""
+        skf_sha256 = ""
+        reasons.append(
+            "gside_species_conflict: 多档位物种鉴定存在跨种冲突，禁止纳入 SKA2 SNV 溯源比对"
+        )
 
     raw_checkm2 = snv_step.get("checkm2")
     checkm2: Mapping[str, Any] = raw_checkm2 if isinstance(raw_checkm2, Mapping) else {}
-    comp = checkm2.get("completeness")
-    cont = checkm2.get("contamination")
+    comp = _finite_float(checkm2.get("completeness"))
+    cont = _finite_float(checkm2.get("contamination"))
     c_src = str(checkm2.get("source") or "")
+    if comp is None or cont is None:
+        from bacmap.core.analysis.snv_gate import extract_checkm2_metrics
+
+        fallback_pairs: tuple[tuple[str, Literal["checkm2_qc", "taxonomy_validation"]], ...] = (
+            ("checkm2", "checkm2_qc"),
+            ("taxonomy_validation", "taxonomy_validation"),
+        )
+        for fallback_key, fb_source in fallback_pairs:
+            raw_fb = steps.get(fallback_key)
+            if isinstance(raw_fb, Mapping):
+                m_fb = extract_checkm2_metrics(raw_fb, source=fb_source)
+                if m_fb is not None:
+                    comp = m_fb.completeness
+                    cont = m_fb.contamination
+                    c_src = c_src or m_fb.source
+                    break
 
     mlst = steps.get("mlst")
     mlst_st = str(mlst.get("st") or "") if isinstance(mlst, Mapping) else str(mlst or "")
@@ -288,7 +462,9 @@ def ingest_sample_snv(  # noqa: C901
         prev_bucket = (str(prev["species_code"]), str(prev["profile_key"]))
 
     live_skf = (
-        resolve_live_skf_path(Path(home), sample_id, skf_path_s)
+        resolve_live_skf_path(
+            Path(home), sample_id, skf_path_s, expected_sha256=skf_sha256
+        )
         if gate_status == "ok"
         else None
     )
@@ -304,8 +480,8 @@ def ingest_sample_snv(  # noqa: C901
             skf_path=effective_skf_str,
             skf_sha256=skf_sha256,
             profile_key=profile_key,
-            checkm2_completeness=float(comp) if isinstance(comp, (int, float)) else None,
-            checkm2_contamination=float(cont) if isinstance(cont, (int, float)) else None,
+            checkm2_completeness=comp,
+            checkm2_contamination=cont,
             checkm2_source=c_src,
             gate_status=gate_status,
             gate_reasons=reasons,
@@ -345,7 +521,10 @@ def ingest_sample_snv(  # noqa: C901
     peer_skfs: list[Path] = []
     for p in peers:
         resolved_peer = resolve_live_skf_path(
-            Path(home), str(p["sample_id"]), str(p.get("skf_path") or "")
+            Path(home),
+            str(p["sample_id"]),
+            str(p.get("skf_path") or ""),
+            expected_sha256=str(p.get("skf_sha256") or ""),
         )
         if resolved_peer is not None:
             peer_skfs.append(resolved_peer)
@@ -378,8 +557,8 @@ def ingest_sample_snv(  # noqa: C901
         skf_path=effective_skf_str,
         skf_sha256=skf_sha256,
         profile_key=profile_key,
-        checkm2_completeness=float(comp) if isinstance(comp, (int, float)) else None,
-        checkm2_contamination=float(cont) if isinstance(cont, (int, float)) else None,
+        checkm2_completeness=comp,
+        checkm2_contamination=cont,
         checkm2_source=c_src,
         gate_status=gate_status,
         gate_reasons=reasons,
@@ -398,7 +577,8 @@ def ingest_sample_snv(  # noqa: C901
     relevant = [
         pair
         for pair in cmp_res.pairs
-        if pair["sample_a"] == sample_id or pair["sample_b"] == sample_id
+        if (pair["sample_a"] == sample_id or pair["sample_b"] == sample_id)
+        and pair["sample_a"] != pair["sample_b"]
     ]
     if relevant:
         store.record_distances(species_code, profile_key, relevant)
@@ -414,10 +594,19 @@ def ingest_sample_snv(  # noqa: C901
     threshold = species_alert_threshold(species_code, conf)
     triggered: list[dict[str, Any]] = []
     for pair in relevant:
-        snps = int(pair["snps"])
-        shared = pair.get("shared_fraction")
-        if shared is not None and float(shared) < conf.min_shared_fraction:
+        raw_snps = pair.get("snps")
+        if isinstance(raw_snps, bool) or not isinstance(raw_snps, (int, float)):
             continue
+        if isinstance(raw_snps, float) and not math.isfinite(raw_snps):
+            continue
+        snps = int(raw_snps)
+        if snps < 0:
+            continue
+        shared = pair.get("shared_fraction")
+        if shared is not None:
+            parsed_shared = _finite_float(shared)
+            if parsed_shared is None or parsed_shared < conf.min_shared_fraction:
+                continue
         if snps <= threshold:
             neighbor = (
                 pair["sample_b"] if pair["sample_a"] == sample_id else pair["sample_a"]

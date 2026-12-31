@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -41,7 +40,9 @@ def submit_record(args: argparse.Namespace, params: dict[str, Any]) -> None:
     except ValueError as exc:
         raise SystemExit(T(f"Submission failed: {exc}", f"提交失败：{exc}")) from exc
     if args.json:
-        safe_print(json.dumps({"task_id": tid, "state": "running", "kind": params["kind"]}))
+        safe_print_json(
+            {"task_id": tid, "state": "running", "kind": params["kind"]}, indent=None
+        )
         return
     safe_print(
         T(

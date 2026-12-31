@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,6 @@ class KmaBackend:
                 str(self.threads),
                 "-t_db",
                 str(index_prefix),
-                "-res",
                 "-1t1",
                 "-cge",
                 "-apm",
@@ -97,12 +97,21 @@ class KmaBackend:
         if not res_file.exists():
             return []
 
-        lines = res_file.read_text().strip().split("\n")
+        lines = res_file.read_text(encoding="utf-8", errors="replace").strip().split("\n")
         if len(lines) < 2:
             return []
 
         header = [h.strip().lstrip("#") for h in lines[0].split("\t")]
         hits: list[Hit] = []
+
+        def _parse_finite(raw: Any) -> float:
+            if isinstance(raw, bool) or raw is None:
+                return 0.0
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                return 0.0
+            return val if math.isfinite(val) else 0.0
 
         for line in lines[1:]:
             parts = line.split("\t")
@@ -114,22 +123,13 @@ class KmaBackend:
             if not template:
                 continue
 
-            try:
-                identity = float(row.get("Template_Identity", 0))
-            except (ValueError, TypeError):
-                identity = 0.0
-            try:
-                coverage = float(row.get("Template_Coverage", 0))
-            except (ValueError, TypeError):
-                coverage = 0.0
+            identity = _parse_finite(row.get("Template_Identity", 0))
+            coverage = _parse_finite(row.get("Template_Coverage", 0))
 
             if coverage < min_coverage or identity < min_identity:
                 continue
 
-            try:
-                depth = float(row.get("Depth", 0))
-            except (ValueError, TypeError):
-                depth = 0.0
+            depth = _parse_finite(row.get("Depth", 0))
 
             hits.append(
                 Hit(

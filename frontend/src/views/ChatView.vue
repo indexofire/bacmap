@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import CopyButton from '../components/CopyButton.vue'
@@ -14,15 +14,48 @@ const editingTitle = ref('')
 const savingRename = ref(false)
 const enableSnippet = '[web.chat]\nmode = "builtin"'
 
+// On narrow screens the session rail starts hidden (drawer overlay) so chat never stacks two scroll panes.
+const sideOpen = ref(typeof window === 'undefined' ? true : window.innerWidth > 960)
+const isNarrow = ref(typeof window === 'undefined' ? false : window.innerWidth <= 960)
+
+function onResize() {
+  const narrow = window.innerWidth <= 960
+  if (narrow !== isNarrow.value) {
+    isNarrow.value = narrow
+    sideOpen.value = !narrow
+  }
+}
+
+const activeSessionTitle = computed(() => {
+  if (!chat.activeSessionId.value) return 'AI 助手'
+  const found = chat.sessions.value.find((s) => s.session_id === chat.activeSessionId.value)
+  return found?.title || '未命名会话'
+})
+
+const showSide = computed(() => chat.config.value?.enabled !== false && sideOpen.value)
+
 onMounted(() => {
   chat.setChatPageActive(true)
+  window.addEventListener('resize', onResize)
   if (!chat.config.value) void chat.init()
   else void chat.refreshSessions()
 })
 
 onBeforeUnmount(() => {
   chat.setChatPageActive(false)
+  window.removeEventListener('resize', onResize)
 })
+
+function pickSession(id: string) {
+  if (editingSessionId.value === id) return
+  void chat.selectSession(id)
+  if (isNarrow.value) sideOpen.value = false
+}
+
+function startFresh() {
+  chat.newSession()
+  if (isNarrow.value) sideOpen.value = false
+}
 
 async function startRename(id: string, currentTitle: string) {
   editingSessionId.value = id
@@ -66,33 +99,48 @@ async function remove(id: string) {
 </script>
 
 <template>
-  <div>
-    <div class="pagehead">
-      <div>
-        <span class="pagehead__icon"><Icon name="message-square" :size="25" /></span>
-        <h1 class="pagehead__title">AI 助手</h1>
-        <p class="pagehead__sub">
-          与内置助手对话查数据、看任务、起草分析计划；写操作与计划确认仍回到控制台完成。
-        </p>
-      </div>
-    </div>
+  <div class="chat-page" :class="{ 'chat-page--side-open': showSide }">
+    <div
+      v-if="showSide && isNarrow"
+      class="chat-page__scrim"
+      aria-hidden="true"
+      @click="sideOpen = false"
+    />
 
-    <div class="chat-page">
-      <aside v-if="chat.config.value?.enabled !== false" class="chat-page__side">
-        <div class="chat-page__side-head">
-          <span class="chat-page__side-title">会话</span>
-          <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="chat.newSession()">
-            <Icon name="plus" />
-          </button>
-        </div>
+    <aside
+      v-if="chat.config.value?.enabled !== false"
+      class="chat-page__side"
+      :class="{ 'is-open': sideOpen, 'is-overlay': isNarrow }"
+      :aria-hidden="!sideOpen"
+      aria-label="历史会话"
+    >
+      <div class="chat-page__side-top">
         <button
-          class="chat-page__new"
-          :class="{ 'chat-page__session--active': !chat.activeSessionId.value }"
+          class="btn btn--primary btn--sm chat-page__new"
           type="button"
-          @click="chat.newSession()"
+          @click="startFresh"
         >
-          <Icon name="plus" :size="12" /> 新对话
+          <Icon name="plus" :size="13" />
+          <span>新对话</span>
         </button>
+        <button
+          v-if="isNarrow"
+          class="icon-btn chat-page__side-close"
+          type="button"
+          title="收起会话列表"
+          aria-label="收起会话列表"
+          @click="sideOpen = false"
+        >
+          <Icon name="x" :size="15" />
+        </button>
+      </div>
+
+      <div class="chat-page__side-label">
+        <span>历史会话</span>
+        <span v-if="chat.sessions.value.length" class="mono">{{ chat.sessions.value.length }}</span>
+      </div>
+
+      <div class="chat-page__list">
         <div
           v-for="s in chat.sessions.value"
           :key="s.session_id"
@@ -103,8 +151,8 @@ async function remove(id: string) {
           }"
           role="button"
           tabindex="0"
-          @click="editingSessionId !== s.session_id && chat.selectSession(s.session_id)"
-          @keydown.enter="editingSessionId !== s.session_id && chat.selectSession(s.session_id)"
+          @click="pickSession(s.session_id)"
+          @keydown.enter="pickSession(s.session_id)"
         >
           <div v-if="editingSessionId === s.session_id" class="chat-page__rename" @click.stop>
             <input
@@ -164,16 +212,18 @@ async function remove(id: string) {
               :class="{ 'chat-page__session-del--confirm': confirmDelete === s.session_id }"
               type="button"
               :title="confirmDelete === s.session_id ? '再次点击确认删除' : '删除会话'"
-              :aria-label="'删除会话'"
+              aria-label="删除会话"
               @click.stop="remove(s.session_id)"
             >
               <Icon name="trash" :size="13" />
             </button>
           </template>
         </div>
+
         <p v-if="!chat.sessions.value.length" class="chat-page__empty muted">
-          还没有会话。点「新对话」提问，例如「查看最近的分析任务状态」。
+          暂无历史会话，可在右侧直接提问。
         </p>
+
         <button
           v-if="chat.sessionsHasMore.value"
           class="btn btn--ghost btn--sm chat-page__more"
@@ -184,151 +234,259 @@ async function remove(id: string) {
           <Icon name="chevron-down" :size="12" />
           {{ chat.sessionsLoading.value ? '加载中…' : '加载更多会话' }}
         </button>
-      </aside>
-      <main class="chat-page__main">
-        <div v-if="!chat.config.value && chat.configError.value" class="chat-page__off">
-          <EmptyState
-            icon="alert-triangle"
-            title="AI 助手初始化失败"
-            :hint="chat.configError.value"
+      </div>
+    </aside>
+
+    <div class="chat-page__main">
+      <div v-if="!chat.config.value && chat.configError.value" class="chat-page__off">
+        <EmptyState
+          icon="alert-triangle"
+          title="AI 助手初始化失败"
+          :hint="chat.configError.value"
+        >
+          <div class="inline-actions" style="justify-content: center; margin-top: 12px">
+            <button class="btn btn--primary" type="button" @click="chat.init()">
+              <Icon name="refresh-cw" />
+              重试
+            </button>
+          </div>
+        </EmptyState>
+      </div>
+      <div v-else-if="!chat.config.value" class="chat-page__off">
+        <div class="skeleton" style="height: 180px; max-width: 560px; width: 100%; margin: 0 auto" />
+        <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
+      </div>
+      <div v-else-if="chat.config.value.enabled === false" class="chat-page__off">
+        <EmptyState
+          icon="message-square"
+          title="AI 助手未启用"
+          hint="在 $BACMAP_HOME/config.toml 中启用后重启 Web 进程。"
+        >
+          <div class="inline-actions" style="justify-content: center; margin-top: 12px">
+            <pre class="mono" style="margin: 0">{{ enableSnippet }}</pre>
+            <CopyButton :value="enableSnippet" label="配置片段" />
+          </div>
+        </EmptyState>
+      </div>
+      <ChatWorkspace v-else mode="page" :hide-new-button="sideOpen && !isNarrow">
+        <template #bar-left>
+          <button
+            class="icon-btn chat-page__rail-toggle"
+            type="button"
+            :title="sideOpen ? '收起历史会话' : '展开历史会话'"
+            :aria-label="sideOpen ? '收起历史会话' : '展开历史会话'"
+            :aria-expanded="sideOpen"
+            @click="sideOpen = !sideOpen"
           >
-            <div class="inline-actions" style="justify-content: center; margin-top: 12px">
-              <button class="btn btn--primary" type="button" @click="chat.init()">
-                <Icon name="refresh-cw" />
-                重试
-              </button>
-            </div>
-          </EmptyState>
-        </div>
-        <div v-else-if="!chat.config.value" class="chat-page__off">
-          <div class="skeleton" style="height: 220px; margin: 0 var(--sp-5)" />
-          <p class="muted" style="margin-top: 12px">正在初始化 AI 助手（加载会话库与端点配置）…</p>
-        </div>
-        <div v-else-if="chat.config.value.enabled === false" class="chat-page__off">
-          <EmptyState
-            icon="message-square"
-            title="AI 助手未启用"
-            hint="在 $BACMAP_HOME/config.toml 中启用后重启 Web 进程。"
-          >
-            <div class="inline-actions" style="justify-content: center; margin-top: 12px">
-              <pre class="mono" style="margin: 0">{{ enableSnippet }}</pre>
-              <CopyButton :value="enableSnippet" label="配置片段" />
-            </div>
-          </EmptyState>
-        </div>
-        <ChatWorkspace v-else mode="page" />
-      </main>
+            <Icon :name="sideOpen ? 'chevron-left' : 'history'" :size="15" />
+          </button>
+          <h1 class="chat-page__title" :title="activeSessionTitle">
+            {{ activeSessionTitle }}
+          </h1>
+        </template>
+      </ChatWorkspace>
     </div>
   </div>
 </template>
 
 <style scoped>
 .chat-page {
+  position: relative;
   display: flex;
-  height: calc(100vh - var(--topbar-height) - 2 * var(--sp-5) - 92px);
-  min-height: 420px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
-  background: var(--panel);
+  background: var(--bg);
 }
+
+.chat-page__scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  background: var(--scrim);
+}
+
 .chat-page__side {
-  width: 240px;
-  flex-shrink: 0;
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
-  padding: var(--sp-2);
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
-  background: var(--surface-faint);
+  width: 0;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-right: 0;
+  background: var(--panel);
+  transition: width var(--t-panel) var(--ease-out);
 }
-.chat-page__side-head {
+
+.chat-page__side.is-open {
+  width: 244px;
+  border-right: 1px solid var(--border);
+}
+
+.chat-page__side.is-overlay {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 25;
+  width: min(272px, 84vw);
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-pop);
+  transform: translateX(-102%);
+  transition: transform var(--t-panel) var(--ease-out);
+}
+
+.chat-page__side.is-overlay.is-open {
+  transform: translateX(0);
+}
+
+.chat-page__side-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 10px 12px;
+  min-height: 49px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.chat-page__new {
+  flex: 1;
+  justify-content: center;
+  height: 32px;
+}
+
+.chat-page__side-close {
+  width: 30px;
+  height: 30px;
+}
+
+.chat-page__side-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 var(--sp-1);
-}
-.chat-page__side-title {
+  flex-shrink: 0;
+  padding: 12px 14px 6px;
+  color: var(--text-4);
+  font-size: var(--fs-2xs);
   font-weight: 600;
-  font-size: var(--fs-label);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
-.chat-page__new {
+
+.chat-page__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 8px 16px;
   display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  border: 1px dashed var(--border);
-  background: none;
-  color: var(--text-2);
-  border-radius: var(--r-ctl);
-  padding: var(--sp-2);
-  cursor: pointer;
-  font-size: var(--fs-label);
-  text-align: left;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
-.chat-page__new:hover {
-  border-color: var(--control-border-hover);
+
+.chat-page__list::-webkit-scrollbar {
+  width: 6px;
 }
+.chat-page__list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.chat-page__list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border);
+}
+
 .chat-page__session {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--sp-1);
   border-radius: var(--r-ctl);
-  padding: var(--sp-2);
+  padding: 8px 10px;
   cursor: pointer;
   border: 1px solid transparent;
+  transition:
+    background-color var(--t-micro) var(--ease-out),
+    border-color var(--t-micro) var(--ease-out);
 }
+
 .chat-page__session:hover {
   background: var(--surface-hover);
 }
+
 .chat-page__session--active {
   background: var(--surface-hover);
-  border-color: var(--accent-line);
+  color: var(--text-1);
 }
+
+.chat-page__session--active::before {
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  content: '';
+}
+
 .chat-page__session-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
+
 .chat-page__session-title {
-  font-size: var(--fs-label);
+  font-size: var(--fs-sm);
   color: var(--text-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
 .chat-page__session-meta {
-  font-size: var(--fs-caption);
-  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-4);
 }
+
 .chat-page__unread-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
-  background: var(--st-await-dot);
+  background: var(--accent);
 }
+
 .chat-page__session--unread .chat-page__session-title {
   font-weight: 600;
 }
+
 .chat-page__rename {
   display: flex;
   align-items: center;
   gap: 4px;
   width: 100%;
 }
+
 .chat-page__rename-input {
   flex: 1;
   min-width: 0;
-  height: 26px;
-  padding: 0 6px;
-  font-size: var(--fs-caption);
+  min-height: 28px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--fs-xs);
 }
+
 .chat-page__session-act,
 .chat-page__session-del {
+  width: 26px;
+  height: 26px;
+  border-color: transparent;
   visibility: hidden;
 }
+
 .chat-page__session:hover .chat-page__session-act,
 .chat-page__session:focus-within .chat-page__session-act,
 .chat-page__session:hover .chat-page__session-del,
@@ -336,23 +494,60 @@ async function remove(id: string) {
 .chat-page__session-del--confirm {
   visibility: visible;
 }
+
 .chat-page__session-del--confirm {
   color: var(--st-fail-text);
+  border-color: var(--st-fail-line);
+  background: var(--st-fail-bg);
 }
+
 .chat-page__more {
-  margin: 8px 12px;
+  margin: 8px 4px 2px;
   justify-content: center;
 }
+
 .chat-page__empty {
-  padding: var(--sp-2);
-  font-size: var(--fs-caption);
+  padding: 10px 6px;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  text-wrap: balance;
 }
+
 .chat-page__main {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
 }
+
+.chat-page__rail-toggle {
+  width: 30px;
+  height: 30px;
+}
+
+.chat-page__title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
 .chat-page__off {
-  padding: var(--sp-5);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-6);
   text-align: center;
 }
 </style>

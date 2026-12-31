@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,9 +195,9 @@ class SourmashBackend:
             str(reference_sig),
             "--threshold",
             str(threshold),
+            "-q",
             "-o",
             "/dev/stdout",
-            "--csv",
         ]
 
         proc = subprocess.run(
@@ -209,25 +211,64 @@ class SourmashBackend:
                 f"sourmash search failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}"
             )
 
-        results: list[KmerDistance] = []
-        lines = proc.stdout.strip().splitlines()
+        rows = [
+            [cell.strip() for cell in row]
+            for row in csv.reader(proc.stdout.splitlines())
+            if any(cell.strip() for cell in row)
+        ]
+        if not rows:
+            return []
 
-        header_skipped = False
-        for line in lines:
-            if not line.strip():
-                continue
-            parts = line.split(",")
-            if not header_skipped:
-                if parts[0].strip() in ("query_name", "intersect_bp", "name"):
-                    header_skipped = True
-                    continue
-                header_skipped = True
-            if len(parts) < 5:
-                continue
+        first = rows[0]
+        known_headers = {
+            "similarity",
+            "containment",
+            "max_containment",
+            "query_name",
+            "intersect_bp",
+            "name",
+        }
+        score_cols = ("similarity", "containment", "max_containment", "query_containment")
+        ref_cols = ("name", "match_name", "filename")
+        col_index: dict[str, int] | None = None
+        data_rows = rows
+        if first and first[0] in known_headers:
+            header_map = {name: idx for idx, name in enumerate(first)}
+            if any(c in header_map for c in score_cols) and any(c in header_map for c in ref_cols):
+                col_index = header_map
+            data_rows = rows[1:]
+
+        results: list[KmerDistance] = []
+        for parts in data_rows:
             try:
-                q_name = parts[0].strip() if len(parts) > 6 else ""
-                ref_name = parts[3].strip() if len(parts) > 4 else parts[1].strip()
-                containment = float(parts[-2]) if len(parts) >= 2 else 0.0
+                if col_index is not None:
+                    score_idx = next(
+                        col_index[c]
+                        for c in score_cols
+                        if c in col_index
+                    )
+                    ref_idx = next(
+                        col_index[c]
+                        for c in ref_cols
+                        if c in col_index
+                    )
+                    q_idx = next(
+                        (col_index[c] for c in ("query_name", "query_filename") if c in col_index),
+                        None,
+                    )
+                    if len(parts) <= max(score_idx, ref_idx):
+                        continue
+                    containment = float(parts[score_idx])
+                    ref_name = parts[ref_idx]
+                    q_name = parts[q_idx] if q_idx is not None and q_idx < len(parts) else ""
+                else:
+                    if len(parts) < 5:
+                        continue
+                    q_name = parts[0] if len(parts) > 6 else ""
+                    ref_name = parts[3] if len(parts) > 4 else parts[1]
+                    containment = float(parts[-2])
+                if not math.isfinite(containment):
+                    continue
                 results.append(
                     KmerDistance(
                         query_id=q_name,

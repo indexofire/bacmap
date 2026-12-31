@@ -37,7 +37,25 @@ const title = computed(() =>
       :title="title"
       @click="emit('sort', field)"
     >
-      {{ label }} <span class="th-sort__arrow">{{ arrow }}</span>
+      {{ label }} <span class="th-sort__arrow" aria-hidden="true">{{ arrow }}</span>
     </button>
   </th>
 </template>
+
+<style scoped>
+.th-sort {
+  border-radius: 3px;
+  transition: color var(--t-micro) var(--ease-out);
+}
+
+.th-sort__arrow {
+  transition:
+    opacity var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
+}
+
+.th-sort:hover .th-sort__arrow,
+.th-sort:focus-visible .th-sort__arrow {
+  opacity: 0.85;
+}
+</style>

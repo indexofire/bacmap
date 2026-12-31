@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import SpeciesName from '../components/SpeciesName.vue'
@@ -301,6 +301,12 @@ onMounted(() => {
   if (hasFilters()) void loadCurrent(true)
 })
 
+onBeforeUnmount(() => {
+  resultsGuard.invalidate()
+  identityGuard.invalidate()
+  searchToken += 1
+})
+
 function displayOrDash(value: string): string {
   return !value || value === 'N/A' ? '—' : value
 }
@@ -336,7 +342,7 @@ function reset() {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="search" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="search" :size="14" /></span>系统</div>
         <h1 class="pagehead__title">检索</h1>
         <p class="pagehead__sub">
           统一检索样本（背景信息）、菌株（湿实验元数据）与测序数据（分析结果）。
@@ -344,7 +350,7 @@ function reset() {
       </div>
     </div>
 
-    <section class="card card--pad" style="margin-bottom: 16px">
+    <section class="card card--pad" style="margin-bottom: 20px">
       <form class="form" @submit.prevent="runSearch">
         <div class="field">
           <label class="field__label" for="q">关键词</label>
@@ -395,7 +401,7 @@ function reset() {
     </div>
 
     <template v-else-if="searched">
-      <section v-if="specimens.length" class="card" style="margin-bottom: 16px">
+      <section v-if="specimens.length" class="card" style="margin-bottom: 20px">
         <div class="card__head">
           <h2 class="card__title"><Icon name="test-tube" /> 样本</h2>
           <span class="card__hint">{{ specimenTotal }} 份</span>
@@ -405,7 +411,7 @@ function reset() {
             <thead>
               <tr>
                 <th scope="col">样本</th>
-                <th scope="col">菌株数</th>
+                <th scope="col" class="num">菌株数</th>
                 <th scope="col">来源</th>
                 <th scope="col"></th>
               </tr>
@@ -413,7 +419,7 @@ function reset() {
             <tbody>
               <tr v-for="row in specimens" :key="row.specimen_id">
                 <td data-label="样本"><code>{{ row.specimen_id }}</code></td>
-                <td data-label="菌株数" class="mono">{{ row.n_isolates ?? 0 }}</td>
+                <td data-label="菌株数" class="num">{{ row.n_isolates ?? 0 }}</td>
                 <td data-label="来源">{{ row.origin || '—' }}</td>
                 <td data-label="">
                   <RouterLink class="btn btn--ghost btn--sm" :to="`/specimens/${row.specimen_id}`">
@@ -435,7 +441,7 @@ function reset() {
         />
       </section>
 
-      <section v-if="isolates.length" class="card" style="margin-bottom: 16px">
+      <section v-if="isolates.length" class="card" style="margin-bottom: 20px">
         <div class="card__head">
           <h2 class="card__title"><Icon name="circle-dot" /> 菌株</h2>
           <span class="card__hint">{{ isolateTotal }} 株</span>
@@ -447,7 +453,7 @@ function reset() {
                 <th scope="col">菌株</th>
                 <th scope="col">样本</th>
                 <th scope="col">谱系</th>
-                <th scope="col">测序数据</th>
+                <th scope="col" class="num">测序数据</th>
                 <th scope="col"></th>
               </tr>
             </thead>
@@ -465,7 +471,7 @@ function reset() {
                   <span v-else class="muted">未关联</span>
                 </td>
                 <td data-label="谱系">{{ row.lineage_id || '—' }}</td>
-                <td data-label="测序数据" class="mono">{{ row.n_libraries ?? 0 }}</td>
+                <td data-label="测序数据" class="num">{{ row.n_libraries ?? 0 }}</td>
                 <td data-label="">
                   <RouterLink class="btn btn--ghost btn--sm" :to="`/isolates/${row.isolate_id}`">
                     <Icon name="eye" />
@@ -499,8 +505,8 @@ function reset() {
                 <th scope="col">物种</th>
                 <th scope="col">ST</th>
                 <th scope="col">血清型</th>
-                <th scope="col">CARD</th>
-                <th scope="col">VFDB</th>
+                <th scope="col" class="num">CARD</th>
+                <th scope="col" class="num">VFDB</th>
                 <th scope="col"></th>
               </tr>
             </thead>
@@ -510,8 +516,8 @@ function reset() {
                 <td data-label="物种"><SpeciesName :value="row.verdict" /></td>
                 <td data-label="ST" class="mono">{{ displayOrDash(row.st) }}</td>
                 <td data-label="血清型">{{ displayOrDash(row.serovar) }}</td>
-                <td data-label="CARD" class="mono">{{ row.n_card }}</td>
-                <td data-label="VFDB" class="mono">{{ row.n_vfdb }}</td>
+                <td data-label="CARD" class="num">{{ row.n_card }}</td>
+                <td data-label="VFDB" class="num">{{ row.n_vfdb }}</td>
                 <td data-label="">
                   <RouterLink class="btn btn--ghost btn--sm" :to="`/samples/${row.sample_id}`">
                     <Icon name="eye" />
@@ -552,17 +558,25 @@ function reset() {
 <style scoped>
 .search-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 240px));
-  gap: 16px 20px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-4) var(--sp-5);
   align-items: start;
   margin: 4px 0 8px;
 }
+
 .search-fields .field {
   min-width: 0;
   margin: 0;
 }
+
 .search-fields :deep(.input) {
   width: 100%;
   box-sizing: border-box;
+}
+
+@media (max-width: 720px) {
+  .search-fields {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

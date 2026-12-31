@@ -8,9 +8,14 @@ Profile 裁剪 ``output_data_class``（v1.5，ADR-16：默认 ``cloud``，D3/D4 
 传输：stdio（本机客户端，如 Hermes / Claude / Codex）。
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import os
+import re
+import sqlite3
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +28,134 @@ from bacmap.tools.spec import DataClass, Effect, ToolContext
 
 logger = logging.getLogger(__name__)
 
+_FILE_URI_RE = re.compile(r"file://[^\s,;\"'()]+", re.IGNORECASE)
+_HOST_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_.:/-])/(?:home|Users|tmp|var|opt|srv|data|mnt|root|etc|usr|proc|media|Volumes)/[^\s,;\"'()]+"
+    r"|(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9_.-]+/){2,}[^\s,;\"'()]+)"
+)
+_SKILL_MAX_BYTES = 2 * 1024 * 1024
+_SAFE_SPECIES_DB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_D3_ANALYSIS_TYPES = frozenset(
+    {
+        "phylo",
+        "logistic",
+        "advstats",
+        "mixed_logistic",
+        "iptw",
+        "matching",
+        "survival_km",
+        "cox",
+    }
+)
+
+
+def _scrub_mcp_host_paths(text: str, home: Path | None = None) -> str:
+    out = str(text or "")
+    out = _FILE_URI_RE.sub("<host_path>", out)
+    if home is not None:
+        for prefix in dict.fromkeys((str(home.resolve()), str(home))):
+            if prefix:
+                out = out.replace(prefix, "$BACMAP_HOME")
+    return _HOST_PATH_RE.sub("<host_path>", out)
+
+
+def _scrub_json_host_paths(value: Any, home: Path | None = None) -> Any:
+    if isinstance(value, str):
+        return _scrub_mcp_host_paths(value, home)
+    if isinstance(value, list):
+        return [_scrub_json_host_paths(item, home) for item in value]
+    if isinstance(value, dict):
+        return {
+            _scrub_mcp_host_paths(str(k), home): _scrub_json_host_paths(v, home)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _validate_species_db_selectors(
+    selectors: list[str],
+    home_root: Path,
+    profile: ProfileSpec,
+) -> str | None:
+    """Validate AnalyzeParams.species_db selectors in MCP plans.
+
+    Named catalog selectors ``[LAYER:]NAME`` matching ``^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$``
+    without ``..`` are allowed for all profiles. Path-like selectors require a
+    privileged ``local-trusted`` D3+ profile and must pass sandbox input path +
+    protected ``BACMAP_HOME`` confinement checks.
+    """
+    from bacmap.agent.sandbox.access import (
+        InputPathError,
+        reject_protected_home_path,
+        validate_input_path,
+    )
+    from bacmap.core.analysis.species_modes import SINGLE_SPECIES_MODES
+
+    for raw in selectors:
+        token = str(raw or "").strip()
+        if not token:
+            continue
+        prefix, sep, rest = token.partition(":")
+        target_spec = rest.strip() if (sep and prefix in SINGLE_SPECIES_MODES) else token
+        if _SAFE_SPECIES_DB_NAME_RE.fullmatch(target_spec) and ".." not in target_spec:
+            continue
+        if (
+            profile.profile is not McpProfile.LOCAL_TRUSTED
+            or not profile.allows(DataClass.D3)
+        ):
+            return (
+                f"rejected species_db host path {token!r}: "
+                "custom host paths require a local-trusted D3+ MCP profile"
+            )
+        if ".." in Path(target_spec).parts or ".." in target_spec:
+            return f"rejected species_db path traversal selector: {token!r}"
+        try:
+            resolved = validate_input_path(target_spec)
+            reject_protected_home_path(resolved, home_root)
+        except InputPathError as exc:
+            detail = (
+                str(exc)
+                if profile.allows(DataClass.D4)
+                else _scrub_mcp_host_paths(str(exc), home_root)
+            )
+            return f"rejected species_db path: {detail}"
+    return None
+
+
+def _sanitize_analysis_payload(
+    record: Any, profile: ProfileSpec, *, home: Path | None = None
+) -> dict[str, Any]:
+    data: dict[str, Any] = record.model_dump(mode="json")
+    if not profile.allows(DataClass.D3):
+        data["input_paths"] = []
+        raw_hashes = data.get("input_sha256")
+        if isinstance(raw_hashes, dict):
+            data["input_sha256"] = {
+                f"input_{idx}": val
+                for idx, val in enumerate(raw_hashes.values(), start=1)
+            }
+        for key in ("title", "note", "params", "result"):
+            if key in data:
+                data[key] = _scrub_json_host_paths(data[key], home)
+    return data
+
 
 def _default_profile(home: Path | None = None) -> ProfileSpec:
-    from bacmap.config import config_path, debug_allow_cloud_d4
-    from bacmap.interfaces.mcp.profiles import _ai_max_ceiling, _cloud_ceiling
+    from bacmap.config import config_path
+    from bacmap.interfaces.mcp.profiles import (
+        _ai_max_ceiling,
+        _cloud_ceiling,
+        _is_debug_allow_cloud_d4,
+    )
 
     cfg_file = config_path(home)
     if cfg_file.is_file():
-        ceiling = min(_cloud_ceiling(cfg_file), _ai_max_ceiling(cfg_file))
-    elif debug_allow_cloud_d4(home):
+        ai_ceiling = _ai_max_ceiling(cfg_file)
+        try:
+            ceiling = min(_cloud_ceiling(cfg_file), ai_ceiling)
+        except (ValueError, OSError, tomllib.TOMLDecodeError):
+            ceiling = min(DataClass.D1, ai_ceiling)
+    elif _is_debug_allow_cloud_d4(home):
         ceiling = DataClass.D4
     else:
         ceiling = DataClass.D1
@@ -289,10 +413,12 @@ def _register_task_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
                 },
                 ensure_ascii=False,
             )
-        return _serialize_task_status(st, profile)
+        return _serialize_task_status(st, profile, home=Path(engine.home))
 
 
-def _serialize_task_status(st: Any, profile: ProfileSpec) -> str:
+def _serialize_task_status(
+    st: Any, profile: ProfileSpec, *, home: Path | None = None
+) -> str:
     from bacmap.agent.llm.gateway import classify_text_data_class
 
     original_message = str(st.message or "")
@@ -309,13 +435,7 @@ def _serialize_task_status(st: Any, profile: ProfileSpec) -> str:
             data["message_withheld"] = True
             data["failure"] = _redacted_failure(original_message)
         else:
-            import re as _re
-
-            data["message"] = _re.sub(
-                r"(?:/(?:home|Users|tmp|var|opt|srv|data|mnt|root)/[^\s,;\"'()]+)",
-                "<host_path>",
-                original_message,
-            )
+            data["message"] = _scrub_mcp_host_paths(original_message, home)
     return json.dumps(data, ensure_ascii=False)
 
 
@@ -323,7 +443,11 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
     """计划工具（ADR-21）：Harness 创建/修订/查询；确认只在可信界面或服务端预授权策略。"""
     from pathlib import Path
 
-    from bacmap.agent.sandbox.access import InputPathError, validate_input_path
+    from bacmap.agent.sandbox.access import (
+        InputPathError,
+        reject_protected_home_path,
+        validate_input_path,
+    )
     from bacmap.application.errors import ApplicationError
     from bacmap.application.plans import PlanRecord, PlanService
     from bacmap.interfaces.mcp import confirm as confirm_helpers
@@ -337,11 +461,32 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
     actor = profile.actor
     service = PlanService(engine, Path(engine.db))
 
+    def _declared_task_paths(tasks: list[PlannableTask]) -> set[str]:
+        declared: set[str] = set()
+        for task in tasks:
+            for attr in ("fasta_dir", "fastq_dir", "data_path", "code_path", "source"):
+                val = getattr(task, attr, None)
+                if isinstance(val, str) and val.strip():
+                    declared.add(val.strip())
+            for item in getattr(task, "input_paths", ()) or ():
+                if isinstance(item, str) and item.strip():
+                    declared.add(item.strip())
+        return declared
+
     def _out(rec: PlanRecord) -> str:
         data = rec.model_dump(mode="json")
         if not profile.allows(DataClass.D2):
             if rec.inputs:
-                data["inputs"] = {key: "<withheld>" for key in rec.inputs}
+                declared = _declared_task_paths(rec.tasks)
+                redacted_inputs: dict[str, str] = {}
+                server_idx = 0
+                for key in rec.inputs:
+                    if key in declared:
+                        redacted_inputs[key] = "<withheld>"
+                    else:
+                        server_idx += 1
+                        redacted_inputs[f"server_input_{server_idx}"] = "<withheld>"
+                data["inputs"] = redacted_inputs
                 data["inputs_withheld"] = True
             else:
                 data["inputs_withheld"] = False
@@ -349,6 +494,31 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
             if rec.message:
                 data["message"] = ""
                 data["failure"] = _redacted_failure(rec.message)
+        else:
+            if not profile.allows(DataClass.D3):
+                if rec.inputs:
+                    declared = _declared_task_paths(rec.tasks)
+                    masked_inputs: dict[str, str] = {}
+                    server_idx = 0
+                    for key, fingerprint in rec.inputs.items():
+                        if key in declared:
+                            masked_inputs[key] = fingerprint
+                        else:
+                            server_idx += 1
+                            masked_inputs[f"server_input_{server_idx}"] = fingerprint
+                    data["inputs"] = masked_inputs
+                if rec.confirmed_by and not rec.confirmed_by.startswith(
+                    ("policy:", "local-dialog")
+                ):
+                    data["confirmed_by"] = ""
+            if rec.message and profile.max_data_class < DataClass.D4:
+                from bacmap.agent.llm.gateway import classify_text_data_class
+
+                if classify_text_data_class(rec.message) > profile.max_data_class:
+                    data["message"] = ""
+                    data["failure"] = _redacted_failure(rec.message)
+                else:
+                    data["message"] = _scrub_mcp_host_paths(rec.message, Path(engine.home))
         if rec.state.value == "awaiting_confirmation":
             data["confirm_url"] = confirm_helpers.confirm_url(rec.plan_id, rec.version)
             data["next_step"] = (
@@ -383,6 +553,12 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
                     "MCP analyze tasks must reference a registered pipeline template name "
                     f"(got {task.pipeline!r}); arbitrary host YAML paths are not allowed"
                 )
+            if isinstance(task, AnalyzeParams) and task.species_db:
+                bad_db = _validate_species_db_selectors(
+                    task.species_db, home_root, profile
+                )
+                if bad_db is not None:
+                    return bad_db
             host_paths: list[str] = []
             if isinstance(task, AnalyzeParams):
                 host_paths.extend(p for p in (task.fasta_dir, task.fastq_dir) if p)
@@ -396,19 +572,14 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
             for raw_path in host_paths:
                 try:
                     resolved = validate_input_path(raw_path)
+                    reject_protected_home_path(resolved, home_root)
                 except InputPathError as exc:
-                    return f"rejected plan input path: {exc}"
-                if resolved == home_root or resolved.is_relative_to(home_root):
-                    rel = resolved.relative_to(home_root)
-                    if (
-                        not rel.parts
-                        or rel.parts[0] in _RESEARCH_PROTECTED_DIRS
-                        or rel.name in _RESEARCH_PROTECTED_FILES
-                        or ".sqlite" in rel.name.lower()
-                    ):
-                        return (
-                            "rejected plan input path inside protected bacmap home area"
-                        )
+                    detail = (
+                        str(exc)
+                        if profile.allows(DataClass.D4)
+                        else _scrub_mcp_host_paths(str(exc), home_root)
+                    )
+                    return f"rejected plan input path: {detail}"
         return None
 
     @server.tool(
@@ -417,10 +588,14 @@ def _register_plan_tools(server: MCPServer, engine: Any, profile: ProfileSpec) -
             "Create an analysis plan with typed parameters. Nothing runs until the user confirms "
             "this exact version in the bacmap CLI or Web console, unless an administrator has "
             "enabled the server-side auto-confirm policy. analyze takes exactly one of "
-            "samples / fasta_dir / fastq_dir; curate takes scope; mine takes objective + script "
+            "samples / fasta_dir / fastq_dir and supports optional pipeline, skip_steps "
+            "(e.g. ['qc'] when reads are already clean data, ['annotation'], ['snp']), "
+            "typed tool_params (fastp / shovill / flye / unicycler; flye.min_overlap defaults "
+            "to auto, pass 0 to force auto), and input_assumptions (recorded for review); "
+            "curate takes scope; mine takes objective + script "
             "(runs in the sandbox, no network) + optional absolute input_paths; write takes "
-            "objective + draft. Returns plan_id, version and plan_hash; the user reviews the full "
-            "parameters (including the script/draft) before confirming."
+            "objective + draft. Returns plan_id, version and plan_hash; the user reviews full "
+            "parameters (skipped steps, tool overrides, script/draft) before confirming."
         ),
     )
     def create_plan(tasks: list[PlannableTask], rationale: str = "", callback_url: str = "") -> str:
@@ -691,9 +866,14 @@ def _register_record_tool(server: MCPServer, engine: Any, profile: ProfileSpec) 
         # 归属只能由审核/受控 Web 流程注入，MCP 客户端不得自报 owner。
         payload.pop("owner_user_id", None)
         if payload.get("kind") == "batch":
-            for row in payload.get("rows") or []:
-                if isinstance(row, dict):
-                    row.pop("owner_user_id", None)
+            raw_rows = payload.get("rows")
+            if isinstance(raw_rows, list):
+                payload["rows"] = [
+                    {k: v for k, v in row.items() if k != "owner_user_id"}
+                    if isinstance(row, dict)
+                    else row
+                    for row in raw_rows
+                ]
         payload.setdefault("kind", "")
         try:
             parse_record(payload)
@@ -707,6 +887,19 @@ def _register_record_tool(server: MCPServer, engine: Any, profile: ProfileSpec) 
             {"task_id": tid, "kind": payload["kind"], "state": "running"},
             ensure_ascii=False,
         )
+
+
+def _read_confined_skill_md(path: Path, skills_root: Path) -> str | None:
+    """Read a regular UTF-8 skill markdown file strictly confined under ``skills_root``."""
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(skills_root) or not resolved.is_file():
+            return None
+        if resolved.stat().st_size > _SKILL_MAX_BYTES:
+            return None
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def _register_skill_resources(server: MCPServer, home: Path | None = None) -> None:
@@ -747,25 +940,32 @@ def _register_skill_resources(server: MCPServer, home: Path | None = None) -> No
     skills_dir = home / "skills"
     if not skills_dir.is_dir():
         return
+    try:
+        skills_root = skills_dir.resolve(strict=True)
+    except OSError:
+        return
+
     for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
         skill = skill_md.parent.name
-        try:
-            text = skill_md.read_text(encoding="utf-8")
-        except OSError:
+        skill_text = _read_confined_skill_md(skill_md, skills_root)
+        if skill_text is None:
             continue
         _publish(
             f"skill://bacmap/{skill}/SKILL.md",
             name=f"bacmap-{skill}-skill",
             description=f"bacmap 领域技能 {skill}（SKILL.md 原文，用户安装）",
-            text=text,
+            text=skill_text,
         )
         refs = skill_md.parent / "references"
-        if not refs.is_dir():
+        try:
+            resolved_refs = refs.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved_refs.is_dir() or not resolved_refs.is_relative_to(skills_root):
             continue
         for ref in sorted(refs.glob("*.md")):
-            try:
-                ref_text = ref.read_text(encoding="utf-8")
-            except OSError:
+            ref_text = _read_confined_skill_md(ref, skills_root)
+            if ref_text is None:
                 continue
             _publish(
                 f"skill://bacmap/{skill}/references/{ref.name}",
@@ -913,7 +1113,9 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             engine.cancel(TaskId(task_id))
         except ValueError as exc:
             return _err("conflict", str(exc))
-        return _serialize_task_status(engine.status(TaskId(task_id)), profile)
+        return _serialize_task_status(
+            engine.status(TaskId(task_id)), profile, home=Path(engine.home)
+        )
 
     @server.tool(
         name="bacmap_task_result",
@@ -971,7 +1173,7 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
             "metadata only; use bacmap_task_status/result for details."
         ),
     )
-    def task_notifications(
+    async def task_notifications(
         after: int = 0,
         task_id: str = "",
         plan_id: str = "",
@@ -981,39 +1183,48 @@ def _register_task_control_tools(server: MCPServer, engine: Any, profile: Profil
 
         from bacmap.tasks import notifications
 
-        if task_id:
-            try:
-                task = engine.get_task(TaskId(task_id))
-            except KeyError:
-                return _err("not_found", f"no such task: {task_id}")
-            if not _owns_task(engine, task, profile.actor):
-                return _err("forbidden", "only tasks submitted by this client can be read")
-        if plan_id:
-            from pathlib import Path
+        def _check_access() -> str | None:
+            if task_id:
+                try:
+                    task = engine.get_task(TaskId(task_id))
+                except KeyError:
+                    return _err("not_found", f"no such task: {task_id}")
+                if not _owns_task(engine, task, profile.actor):
+                    return _err("forbidden", "only tasks submitted by this client can be read")
+            if plan_id:
+                from pathlib import Path
 
-            from bacmap.application.errors import NotFound
-            from bacmap.application.plans import PlanService
+                from bacmap.application.errors import NotFound
+                from bacmap.application.plans import PlanService
 
-            try:
-                plan = PlanService(engine, Path(engine.db)).get(plan_id)
-            except NotFound:
-                return _err("not_found", f"no such plan: {plan_id}")
-            if plan.created_by != profile.actor:
-                return _err("forbidden", "only plans created by this client can be read")
+                try:
+                    plan = PlanService(engine, Path(engine.db)).get(plan_id)
+                except NotFound:
+                    return _err("not_found", f"no such plan: {plan_id}")
+                if plan.created_by != profile.actor:
+                    return _err("forbidden", "only plans created by this client can be read")
+            return None
+
+        if task_id or plan_id:
+            denied = await asyncio.to_thread(_check_access)
+            if denied is not None:
+                return denied
         cursor = max(0, after)
         deadline = _time.monotonic() + max(0, min(wait_seconds, 30))
         items: list[dict[str, Any]] = []
         while True:
-            items = notifications.list_after(
+            items = await asyncio.to_thread(
+                notifications.list_after,
                 engine.home,
                 after=cursor,
                 task_id=task_id,
                 plan_id=plan_id,
                 owner_actor=profile.actor,
             )
-            if items or _time.monotonic() >= deadline:
+            remaining = deadline - _time.monotonic()
+            if items or remaining <= 0:
                 break
-            _time.sleep(1)
+            await asyncio.sleep(min(1.0, remaining))
         if items:
             cursor = int(items[-1]["seq"])
         return json.dumps({"notifications": items, "cursor": cursor}, ensure_ascii=False)
@@ -1087,13 +1298,16 @@ def _register_dag_tools(server: MCPServer, engine: Any, profile: ProfileSpec) ->
                 ensure_ascii=False,
             )
         except LlmUnavailableError as exc:
+            err_msg = str(exc)
+            hint = f"add `planner = <endpoint>` under [llm.routing] in {config_path(home)}"
+            if not profile.allows(DataClass.D4):
+                err_msg = _scrub_mcp_host_paths(err_msg, home)
+                hint = _scrub_mcp_host_paths(hint, home)
             return json.dumps(
                 {
                     "error": "planner_unavailable",
-                    "message": str(exc),
-                    "hint": (
-                        f"add `planner = <endpoint>` under [llm.routing] in {config_path(home)}"
-                    ),
+                    "message": err_msg,
+                    "hint": hint,
                 },
                 ensure_ascii=False,
             )
@@ -1245,8 +1459,21 @@ def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpe
         description="List recent Research Workbench sessions (P1 AMR association drafts).",
     )
     def research_sessions(limit: int = 20) -> str:
-        items = service.list_sessions(max(1, min(limit, 100)))
-        allowed = [s for s in items if _allows_level(_session_class(s))]
+        from bacmap.research.claims import session_effective_data_class
+        from bacmap.research.store import ResearchStore
+
+        home = _Path(engine.home)
+        want = max(1, min(limit, 100))
+        fetch_limit = want if profile.allows(DataClass.D4) else 200
+        allowed: list[Any] = []
+        with ResearchStore(home) as rstore:
+            items = rstore.list_sessions(fetch_limit)
+            for sess in items:
+                eff = int(session_effective_data_class(home, sess, conn=rstore._conn))
+                if _allows_level(eff):
+                    allowed.append(sess)
+                    if len(allowed) >= want:
+                        break
         return json.dumps(
             [s.model_dump(mode="json") for s in allowed], ensure_ascii=False
         )
@@ -1268,7 +1495,12 @@ def _register_research_tools(server: MCPServer, engine: Any, profile: ProfileSpe
             return _forbidden(
                 f"session {session_id} data class D{eff} exceeds MCP profile ceiling"
             )
-        return json.dumps(view.model_dump(mode="json"), ensure_ascii=False)
+        payload = view.model_dump(mode="json")
+        if not profile.allows(DataClass.D3):
+            for art in payload.get("artifacts") or []:
+                if isinstance(art, dict):
+                    art.pop("path", None)
+        return json.dumps(payload, ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_figure_spec",
@@ -1399,44 +1631,54 @@ def _evidence_item_class(
     obj_id: str,
     *,
     sessions: Any | None = None,
+    conn: Any | None = None,
+    cache: dict[tuple[str, str], int | None] | None = None,
 ) -> int | None:
     """Resolve effective DataClass of a research object referenced in evidence edges."""
     from bacmap.research.claims import claim_max_data_class, session_effective_data_class
     from bacmap.research.store import ResearchStore
 
     kind = str(obj_type or "").strip().lower()
+    cache_key = (kind, obj_id)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    result: int | None = None
     try:
         if kind == "study":
-            return int(store.get_study(obj_id).data_class)
-        if kind == "session":
+            result = int(store.get_study(obj_id).data_class)
+        elif kind == "session":
             if sessions is not None:
                 sess = sessions.get_session(obj_id)
             else:
-                with ResearchStore(home) as rstore:
+                with ResearchStore(home, conn=conn) as rstore:
                     sess = rstore.get_session(obj_id)
-            return int(session_effective_data_class(home, sess))
-        if kind == "claim":
-            return int(claim_max_data_class(home, store.get_claim(obj_id)))
-        if kind == "analysis":
+            result = int(session_effective_data_class(home, sess, conn=conn))
+        elif kind == "claim":
+            result = int(claim_max_data_class(home, store.get_claim(obj_id), conn=conn))
+        elif kind == "analysis":
             rec = store.get_analysis(obj_id)
             study_cls = int(store.get_study(rec.study_id).data_class)
-            base = 3 if rec.analysis_type in {"phylo", "logistic"} else 2
-            return max(study_cls, base)
-        if kind == "request":
-            return int(store.get_request(obj_id).data_class)
-        if kind == "cohort":
-            return int(store.get_study(store.get_cohort(obj_id).study_id).data_class)
-        if kind == "plan":
-            return int(store.get_study(store.get_plan(obj_id).study_id).data_class)
-        if kind == "experiment":
-            return int(store.get_study(store.get_experiment(obj_id).study_id).data_class)
-        if kind == "package":
-            return int(store.get_study(store.get_package(obj_id).study_id).data_class)
-        if kind in {"run", "report"}:
-            return 2
+            atype = str(rec.analysis_type or "").strip().lower()
+            base = 3 if atype in _D3_ANALYSIS_TYPES else 2
+            result = max(study_cls, base)
+        elif kind == "request":
+            result = int(store.get_request(obj_id).data_class)
+        elif kind == "cohort":
+            result = int(store.get_study(store.get_cohort(obj_id).study_id).data_class)
+        elif kind == "plan":
+            result = int(store.get_study(store.get_plan(obj_id).study_id).data_class)
+        elif kind == "experiment":
+            result = int(store.get_study(store.get_experiment(obj_id).study_id).data_class)
+        elif kind == "package":
+            result = int(store.get_study(store.get_package(obj_id).study_id).data_class)
+        elif kind in {"run", "report"}:
+            result = 2
     except KeyError:
-        return None
-    return None
+        result = None
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 def _register_evidence_tools(
@@ -1474,7 +1716,13 @@ def _register_evidence_tools(
             drafts = service.list_drafts(session_id)
         except ResearchError as exc:
             return json.dumps({"error": exc.message}, ensure_ascii=False)
-        return json.dumps([draft.model_dump(mode="json") for draft in drafts], ensure_ascii=False)
+        out_drafts: list[dict[str, Any]] = []
+        for draft in drafts:
+            item = draft.model_dump(mode="json")
+            if not profile.allows(DataClass.D3):
+                item.pop("path", None)
+            out_drafts.append(item)
+        return json.dumps(out_drafts, ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_evidence",
@@ -1487,7 +1735,11 @@ def _register_evidence_tools(
         from bacmap.research.store import ResearchObjectStore, ResearchStore
 
         home = _Path(engine.home)
-        with ResearchObjectStore(home) as store, ResearchStore(home) as rstore:
+        cls_cache: dict[tuple[str, str], int | None] = {}
+        with ResearchObjectStore(home) as store, ResearchStore(
+            home, conn=store._conn
+        ) as rstore:
+            shared_conn = store._conn
             for probe_kind in (
                 "study",
                 "session",
@@ -1500,7 +1752,13 @@ def _register_evidence_tools(
                 "package",
             ):
                 cls = _evidence_item_class(
-                    store, home, probe_kind, identifier, sessions=rstore
+                    store,
+                    home,
+                    probe_kind,
+                    identifier,
+                    sessions=rstore,
+                    conn=shared_conn,
+                    cache=cls_cache,
                 )
                 if cls is not None:
                     if not _mcp_allows_level(profile, cls):
@@ -1519,10 +1777,22 @@ def _register_evidence_tools(
             allowed_edges = []
             for edge in edges:
                 src_cls = _evidence_item_class(
-                    store, home, edge.src_type, edge.src_id, sessions=rstore
+                    store,
+                    home,
+                    edge.src_type,
+                    edge.src_id,
+                    sessions=rstore,
+                    conn=shared_conn,
+                    cache=cls_cache,
                 )
                 dst_cls = _evidence_item_class(
-                    store, home, edge.dst_type, edge.dst_id, sessions=rstore
+                    store,
+                    home,
+                    edge.dst_type,
+                    edge.dst_id,
+                    sessions=rstore,
+                    conn=shared_conn,
+                    cache=cls_cache,
                 )
                 # Fail closed: unknown/unmapped edge endpoint types are hidden unless D4.
                 eff_src = 4 if src_cls is None else src_cls
@@ -1612,15 +1882,17 @@ def _register_request_tools(server: MCPServer, engine: Any, profile: ProfileSpec
     def research_requests(status: str = "proposed", limit: int = 20) -> str:
         from bacmap.research.service import ResearchRequestService
 
+        want = max(1, min(limit, 100))
+        fetch_limit = want if profile.allows(DataClass.D4) else 500
         try:
             items = ResearchRequestService(_Path(engine.home)).list_requests(
-                status=status or None, limit=max(1, min(limit, 100))
+                status=status or None, limit=fetch_limit
             )
         except (ValueError, ResearchError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         allowed = [
             item for item in items if _mcp_allows_level(profile, item.data_class)
-        ]
+        ][:want]
         return json.dumps(
             [item.model_dump(mode="json") for item in allowed], ensure_ascii=False
         )
@@ -1630,16 +1902,18 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
     """D2 persisted analysis results; read-only."""
     from pathlib import Path as _Path
 
-    def _analysis_effective_class(home: Path, record: Any) -> int:
+    def _study_class(home: Path, study_id: str) -> int:
         from bacmap.research.store import ResearchObjectStore
 
-        study_cls = 2
         with ResearchObjectStore(home) as store:
             try:
-                study_cls = int(store.get_study(record.study_id).data_class)
+                return int(store.get_study(study_id).data_class)
             except KeyError:
-                study_cls = 4
-        min_cls = 3 if record.analysis_type in {"phylo", "logistic"} else 2
+                return 4
+
+    def _record_effective_class(study_cls: int, record: Any) -> int:
+        atype = str(record.analysis_type or "").strip().lower()
+        min_cls = 3 if atype in _D3_ANALYSIS_TYPES else 2
         return max(study_cls, min_cls)
 
     @server.tool(
@@ -1653,20 +1927,23 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
         from bacmap.research.analyses import ResearchAnalysisService
 
         home = _Path(engine.home)
+        want = max(1, min(limit, 100))
+        fetch_limit = want if profile.allows(DataClass.D4) else 500
         try:
             items = ResearchAnalysisService(home).list_analyses(
-                study_id, analysis_type or None, max(1, min(limit, 100))
+                study_id, analysis_type or None, fetch_limit
             )
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        if not items:
+            return json.dumps([], ensure_ascii=False)
+        study_cls = _study_class(home, study_id)
         allowed = [
-            item
+            _sanitize_analysis_payload(item, profile, home=home)
             for item in items
-            if _mcp_allows_level(profile, _analysis_effective_class(home, item))
-        ]
-        return json.dumps(
-            [item.model_dump(mode="json") for item in allowed], ensure_ascii=False
-        )
+            if _mcp_allows_level(profile, _record_effective_class(study_cls, item))
+        ][:want]
+        return json.dumps(allowed, ensure_ascii=False)
 
     @server.tool(
         name="bacmap_research_analysis",
@@ -1683,7 +1960,7 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
             record = ResearchAnalysisService(home).get_analysis(analysis_id)
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        eff = _analysis_effective_class(home, record)
+        eff = _record_effective_class(_study_class(home, record.study_id), record)
         if not _mcp_allows_level(profile, eff):
             return json.dumps(
                 {
@@ -1695,7 +1972,9 @@ def _register_analysis_tools(server: MCPServer, engine: Any, profile: ProfileSpe
                 },
                 ensure_ascii=False,
             )
-        return json.dumps(record.model_dump(mode="json"), ensure_ascii=False)
+        return json.dumps(
+            _sanitize_analysis_payload(record, profile, home=home), ensure_ascii=False
+        )
 
 
 _RESEARCH_MAX_INPUT_BYTES = 100 * 1024 * 1024
@@ -1728,6 +2007,38 @@ _RESEARCH_PROTECTED_FILES = frozenset(
 )
 
 
+def _reject_traversed_symlinks(
+    raw_path: Path,
+    root: Path,
+    home_abs: Path,
+    *,
+    is_relative: bool,
+    what: str,
+) -> None:
+    """Walk uncollapsed components step-by-step so `symlink/..` and symlinked homes fail closed."""
+    if is_relative:
+        probe = root
+        walk_parts = raw_path.parts
+    elif raw_path.parts[: len(root.parts)] == root.parts:
+        probe = root
+        walk_parts = raw_path.parts[len(root.parts) :]
+    elif raw_path.parts[: len(home_abs.parts)] == home_abs.parts:
+        probe = root
+        walk_parts = raw_path.parts[len(home_abs.parts) :]
+    else:
+        probe = Path(raw_path.anchor)
+        walk_parts = raw_path.parts[1:]
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            probe = probe.parent
+            continue
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(f"{what} path must not traverse a symlink")
+
+
 def _safe_research_input_path(home: Path, raw: str, what: str) -> Path:
     """Confine local-trusted MCP research inputs inside bacmap home (matches web research)."""
     import stat as _stat
@@ -1735,28 +2046,23 @@ def _safe_research_input_path(home: Path, raw: str, what: str) -> Path:
     text = (raw or "").strip()
     if not text:
         raise ValueError(f"{what} path is required")
-    root = Path(home).resolve()
+    home_expanded = Path(home).expanduser()
+    home_abs = Path(os.path.abspath(home_expanded))
+    root = home_expanded.resolve()
     raw_path = Path(text).expanduser()
-    if not raw_path.is_absolute():
-        raw_path = root / raw_path
+    is_relative_input = not raw_path.is_absolute()
+    check_path = root / raw_path if is_relative_input else raw_path
     try:
-        target = raw_path.resolve()
+        target = check_path.resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"invalid {what} path") from exc
     if target != root and root not in target.parents:
         raise ValueError(f"{what} path must be inside the bacmap home directory")
-    if raw_path.is_symlink():
+    if check_path.is_symlink():
         raise ValueError(f"{what} path must not be a symlink")
-    try:
-        lexical = Path(os.path.abspath(raw_path)).relative_to(root)
-    except ValueError:
-        lexical = None
-    if lexical is not None:
-        probe = root
-        for part in lexical.parts:
-            probe = probe / part
-            if probe.is_symlink():
-                raise ValueError(f"{what} path must not traverse a symlink")
+    _reject_traversed_symlinks(
+        raw_path, root, home_abs, is_relative=is_relative_input, what=what
+    )
     relative = target.relative_to(root) if target != root else Path(".")
     if relative.parts and relative.parts[0] in _RESEARCH_PROTECTED_DIRS:
         raise ValueError(f"{what} path is in a protected bacmap directory")
@@ -1899,7 +2205,7 @@ def _register_trace_tools(
         return None
 
     _register_trace_bundle_tools(server, _effective_home, _guard)
-    _register_trace_snv_tools(server, _effective_home, _guard)
+    _register_trace_snv_tools(server, _effective_home, _guard, profile)
 
 
 def _register_trace_bundle_tools(
@@ -2007,10 +2313,163 @@ def _register_trace_bundle_tools(
         return json.dumps(res, ensure_ascii=False)
 
 
+_SQLITE_MAX_INT64 = (1 << 63) - 1
+
+
+def _open_snv_ro(db: Path) -> sqlite3.Connection:
+    from bacmap.store._sqlite import sqlite_ro_uri
+
+    uri = sqlite_ro_uri(db)
+    if not os.access(db.parent, os.W_OK) and not Path(f"{db}-wal").exists():
+        uri = f"{uri}&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _snv_profile_dict(row: sqlite3.Row) -> dict[str, Any]:
+    out = dict(row)
+    raw_reasons = out.pop("gate_reasons_json", "[]")
+    try:
+        parsed = json.loads(str(raw_reasons or "[]"))
+    except ValueError:
+        parsed = []
+    out["gate_reasons"] = parsed if isinstance(parsed, list) else []
+    return out
+
+
+def _list_snv_alerts_ro(
+    db: Path,
+    *,
+    species_code: str | None = None,
+    sample_id: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    if species_code:
+        clauses.append("species_code = ?")
+        args.append(species_code.strip().upper())
+    if sample_id:
+        clauses.append("(sample_id = ? OR neighbor_id = ?)")
+        args.extend([sample_id, sample_id])
+    if status:
+        clauses.append("status = ?")
+        args.append(status.strip())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    args.append(max(1, min(int(limit), 500)))
+    try:
+        with contextlib.closing(_open_snv_ro(db)) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM snv_alerts {where} ORDER BY created_at DESC, snps ASC LIMIT ?",  # noqa: S608
+                args,
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(r) for r in rows]
+
+
+def _get_snv_profile_and_neighbors_ro(
+    db: Path,
+    sample_id: str,
+    *,
+    max_snps: int | None = None,
+    limit: int = 50,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    if max_snps is not None and isinstance(max_snps, bool):
+        raise ValueError("max_snps must be an integer, not bool")
+    bounded = max(1, min(int(limit), 500))
+    try:
+        with contextlib.closing(_open_snv_ro(db)) as conn:
+            row = conn.execute(
+                "SELECT * FROM snv_profiles WHERE sample_id = ?", (sample_id,)
+            ).fetchone()
+            if row is None:
+                return None, []
+            prof = _snv_profile_dict(row)
+            if prof.get("gate_status") != "ok" or not prof.get("profile_key"):
+                return prof, []
+            snp_clause = ""
+            snp_bound: int | None = None
+            if max_snps is not None:
+                capped_snps = int(max_snps)
+                if capped_snps < 0:
+                    return prof, []
+                snp_clause = "AND d.snps <= ?"
+                snp_bound = min(capped_snps, _SQLITE_MAX_INT64)
+            species_code = prof["species_code"]
+            profile_key = prof["profile_key"]
+            branch_a: list[Any] = [species_code, profile_key, sample_id]
+            branch_b: list[Any] = [species_code, profile_key, sample_id]
+            if snp_bound is not None:
+                branch_a.append(snp_bound)
+                branch_b.append(snp_bound)
+            rows = conn.execute(
+                f"""
+                WITH candidate_edges AS (
+                    SELECT
+                        d.species_code,
+                        d.profile_key,
+                        d.sample_b AS neighbor_id,
+                        d.snps,
+                        d.mismatches,
+                        d.shared_fraction,
+                        d.computed_at
+                    FROM snv_distances d
+                    WHERE d.species_code = ?
+                      AND d.profile_key = ?
+                      AND d.sample_a = ?
+                      {snp_clause}
+                    UNION ALL
+                    SELECT
+                        d.species_code,
+                        d.profile_key,
+                        d.sample_a AS neighbor_id,
+                        d.snps,
+                        d.mismatches,
+                        d.shared_fraction,
+                        d.computed_at
+                    FROM snv_distances d
+                    WHERE d.species_code = ?
+                      AND d.profile_key = ?
+                      AND d.sample_b = ?
+                      AND d.sample_a != d.sample_b
+                      {snp_clause}
+                )
+                SELECT
+                    e.neighbor_id,
+                    e.snps,
+                    e.mismatches,
+                    e.shared_fraction,
+                    e.computed_at,
+                    p.species_code,
+                    p.species_name,
+                    p.mlst_st,
+                    p.snp_address,
+                    p.checkm2_completeness,
+                    p.checkm2_contamination
+                FROM candidate_edges e
+                INNER JOIN snv_profiles p
+                  ON p.sample_id = e.neighbor_id
+                 AND p.gate_status = 'ok'
+                 AND p.species_code = e.species_code
+                 AND p.profile_key = e.profile_key
+                ORDER BY e.snps ASC, e.neighbor_id ASC
+                LIMIT ?
+                """,  # noqa: S608
+                (*branch_a, *branch_b, bounded),
+            ).fetchall()
+    except sqlite3.Error:
+        return None, []
+    return prof, [dict(r) for r in rows]
+
+
 def _register_trace_snv_tools(
     server: MCPServer,
     effective_home: Any,
     guard: Any,
+    profile: ProfileSpec,
 ) -> None:
     @server.tool(
         name="bacmap_trace_snv_alerts",
@@ -2028,12 +2487,12 @@ def _register_trace_snv_tools(
         denied = guard()
         if denied is not None:
             return denied
-        from bacmap.store.snv_index import SnvIndexStore
 
         db = effective_home() / "data" / "snv.sqlite"
         if not db.is_file():
             return json.dumps({"items": [], "total": 0}, ensure_ascii=False)
-        items = SnvIndexStore(db).list_alerts(
+        items = _list_snv_alerts_ro(
+            db,
             species_code=species_code.strip() or None,
             sample_id=sample_id.strip() or None,
             status=status.strip() or None,
@@ -2056,7 +2515,6 @@ def _register_trace_snv_tools(
         denied = guard()
         if denied is not None:
             return denied
-        from bacmap.store.snv_index import SnvIndexStore
 
         db = effective_home() / "data" / "snv.sqlite"
         not_found = json.dumps(
@@ -2064,13 +2522,28 @@ def _register_trace_snv_tools(
         )
         if not db.is_file():
             return not_found
-        store = SnvIndexStore(db)
-        prof = store.get_profile(sample_id)
+        try:
+            prof, nbs = _get_snv_profile_and_neighbors_ro(
+                db,
+                sample_id,
+                max_snps=max_snps,
+                limit=max(1, min(int(limit), 500)),
+            )
+        except ValueError as exc:
+            return json.dumps(
+                {"code": "validation_error", "error": str(exc)}, ensure_ascii=False
+            )
         if prof is None:
             return not_found
-        nbs = store.neighbors_of(
-            sample_id,
-            max_snps=max_snps,
-            limit=max(1, min(int(limit), 500)),
-        )
-        return json.dumps({"profile": prof, "neighbors": nbs}, ensure_ascii=False)
+        sanitized_prof = dict(prof)
+        sanitized_prof.pop("owner_user_id", None)
+        if not profile.allows(DataClass.D3):
+            sanitized_prof.pop("skf_path", None)
+            raw_reasons = sanitized_prof.get("gate_reasons")
+            if isinstance(raw_reasons, list):
+                home_dir = effective_home()
+                sanitized_prof["gate_reasons"] = [
+                    _scrub_mcp_host_paths(str(reason), home_dir)
+                    for reason in raw_reasons
+                ]
+        return json.dumps({"profile": sanitized_prof, "neighbors": nbs}, ensure_ascii=False)

@@ -10,6 +10,7 @@ import TaskProgressSteps from './TaskProgressSteps.vue'
 import { api } from '../api'
 import { renderSafeMarkdown } from '../lib/markdown'
 import { consoleBase, consoleRootPath } from '../lib/navigation'
+import { useAuth } from '../composables/useAuth'
 import { useChat } from '../composables/useChat'
 import { useTaskEvents } from '../composables/useTaskEvents'
 import type {
@@ -23,7 +24,7 @@ import type {
 } from '../types'
 import { shortId } from '../lib/format'
 
-const props = defineProps<{ mode: 'drawer' | 'page' }>()
+const props = defineProps<{ mode: 'drawer' | 'page'; hideNewButton?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
 const chat = useChat()
@@ -67,9 +68,8 @@ onMounted(async () => {
   // 抽屉关闭时本组件被卸载，重新打开会重新挂载：直接定位到最新消息，
   // 而不是停在会话最前面（会话没有变化时增量 watcher 不会触发）。
   await nextTick()
-  const el = feed.value
-  if (el) el.scrollTop = el.scrollHeight
   pinnedBottom.value = true
+  scrollFeedToBottom()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWorkspaceKeydown)
@@ -77,18 +77,67 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 const feed = ref<HTMLElement | null>(null)
+const inputEl = ref<HTMLTextAreaElement | null>(null)
 const pinnedBottom = ref(true)
+let programmaticScroll = false
 
-// 步级实时推送：订阅全局事件流，并回填对话中出现的任务引用卡。
-void taskEvents.ensureStream()
-watch(
+function scrollFeedToBottom() {
+  const el = feed.value
+  if (!el) return
+  programmaticScroll = true
+  try {
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'instant' })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+  } finally {
+    programmaticScroll = false
+  }
+}
+
+function syncTextareaHeight() {
+  const el = inputEl.value
+  if (!el) return
+  el.style.height = 'auto'
+  const max = props.mode === 'page' ? 160 : 120
+  const next = Math.min(el.scrollHeight, max)
+  el.style.height = `${Math.max(40, next)}px`
+  el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden'
+}
+
+watch(input, () => {
+  void nextTick(syncTextareaHeight)
+})
+
+const { auth, hasPermission } = useAuth()
+const canUseSse = computed(
   () =>
-    chat.messages.value
-      .flatMap((m) => m.cards)
-      .filter((c) => c.kind === 'bacmap.task_ref')
-      .map((c) => (c as ChatTaskRefCard).task_id)
-      .join(','),
-  (ids) => {
+    auth.value !== null &&
+    (!auth.value.enabled || auth.value.authenticated) &&
+    (hasPermission('data.read') || hasPermission('data.read_all')),
+)
+
+// 步级实时推送：仅在已通过鉴权且具备数据读权限时订阅全局事件流与回填任务卡（与 AppShell 一致）。
+watch(
+  canUseSse,
+  (ready) => {
+    if (ready) void taskEvents.ensureStream()
+  },
+  { immediate: true },
+)
+watch(
+  [
+    canUseSse,
+    () =>
+      chat.messages.value
+        .flatMap((m) => m.cards)
+        .filter((c) => c.kind === 'bacmap.task_ref')
+        .map((c) => (c as ChatTaskRefCard).task_id)
+        .join(','),
+  ],
+  ([ready, ids]) => {
+    if (!ready) return
     for (const id of ids.split(',').filter(Boolean)) void taskEvents.backfill(id)
   },
   { immediate: true },
@@ -161,6 +210,7 @@ const livePhaseLabel = computed(() => {
 
 const starters = [
   '查看最近的分析任务状态',
+  '汇总当前库内的物种与耐药分布',
   '列出已登记的参考基因组',
   '帮我规划一次基因组分析',
 ]
@@ -240,6 +290,7 @@ function onMarkdownClick(event: MouseEvent) {
 }
 
 function onScroll() {
+  if (programmaticScroll) return
   const el = feed.value
   if (!el) return
   pinnedBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 60
@@ -248,13 +299,19 @@ function onScroll() {
 watch(
   () =>
     chat.messages.value
-      .map((m) => `${m.content.length}:${m.thinking.length}:${m.tool_calls.length}:${m.cards.length}`)
+      .map((m) => {
+        const toolBytes = m.tool_calls.reduce(
+          (sum, c) => sum + c.args.length + c.result.length,
+          0,
+        )
+        return `${m.content.length}:${m.thinking.length}:${m.tool_calls.length}:${toolBytes}:${m.cards.length}`
+      })
       .join(','),
   async () => {
     if (!pinnedBottom.value) return
     await nextTick()
-    const el = feed.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (!pinnedBottom.value) return
+    scrollFeedToBottom()
   },
 )
 
@@ -279,9 +336,19 @@ watch(
   () => chat.activeSessionId.value,
   async () => {
     await nextTick()
-    const el = feed.value
-    if (el) el.scrollTop = el.scrollHeight
     pinnedBottom.value = true
+    scrollFeedToBottom()
+  },
+)
+
+watch(
+  () => chat.loadingSession.value,
+  async (loading, wasLoading) => {
+    if (wasLoading && !loading) {
+      await nextTick()
+      pinnedBottom.value = true
+      scrollFeedToBottom()
+    }
   },
 )
 
@@ -417,6 +484,7 @@ function backendLabel(id: string): string {
 <template>
   <div ref="root" class="ws" :class="`ws--${mode}`">
     <div class="ws__bar">
+      <slot name="bar-left" />
       <span v-if="mode === 'drawer'" class="ws__title">
         <Icon name="message-square" :size="14" />
         <span>AI 助手</span>
@@ -469,7 +537,7 @@ function backendLabel(id: string): string {
         {{ chat.runtimeMeta.value.endpoint }} · {{ chat.runtimeMeta.value.data_class_ceiling }}
       </span>
       <button
-        v-if="narrow"
+        v-if="narrow && (multiBackend || (mode === 'drawer' && chat.sessions.value.length) || chat.runtimeMeta.value?.endpoint)"
         class="icon-btn ws__more-btn"
         type="button"
         title="会话与后端"
@@ -532,7 +600,14 @@ function backendLabel(id: string): string {
       </div>
 
       <span class="ws__spacer" />
-      <button class="icon-btn" type="button" title="新对话" aria-label="新对话" @click="startNewSession()">
+      <button
+        v-if="!props.hideNewButton"
+        class="icon-btn"
+        type="button"
+        title="新对话"
+        aria-label="新对话"
+        @click="startNewSession()"
+      >
         <Icon name="plus" />
       </button>
       <button
@@ -565,184 +640,210 @@ function backendLabel(id: string): string {
       aria-label="对话记录"
       @scroll="onScroll"
     >
-      <div v-if="!chat.messages.value.length" class="ws__empty">
-        <Icon name="message-square" :size="28" />
-        <p class="ws__empty-title">bacmap 内置助手</p>
-        <p class="muted ws__empty-sub">问数据、查任务、规划分析——结果直接引用样本/任务/计划标识。</p>
-        <ul class="ws__limits">
-          <li>
-            <Icon name="shield" :size="12" />
-            <span>只读工具：写操作仍需你在控制台确认（计划不会自动执行）</span>
-          </li>
-          <li v-if="chat.runtimeMeta.value?.endpoint">
-            <Icon name="server" :size="12" />
-            <span class="mono">
-              端点 {{ chat.runtimeMeta.value.endpoint }} · 数据上限
-              {{ chat.runtimeMeta.value.data_class_ceiling || 'D1' }}
-            </span>
-          </li>
-        </ul>
-        <div class="ws__starters">
-          <button
-            v-for="s in starters"
-            :key="s"
-            class="ws__starter"
-            type="button"
-            @click="input = s"
-          >
-            {{ s }}
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-for="msg in chat.messages.value"
-        :key="msg.message_id"
-        class="ws__msg"
-        :class="`ws__msg--${msg.role}`"
-      >
-        <template v-if="msg.role === 'user'">
-          <div class="ws__bubble ws__bubble--user">{{ msg.content }}</div>
-        </template>
-        <template v-else>
-          <details v-if="msg.thinking" class="ws__thinking" :open="Boolean(msg.thinkingActive)">
-            <summary>思考过程（{{ msg.thinking.length }} 字符）</summary>
-            <div class="ws__thinking-body">{{ msg.thinking }}</div>
-          </details>
-
-          <div v-if="msg.tool_calls.length" class="ws__tools">
-            <details v-for="call in msg.tool_calls" :key="call.id" class="ws__tool">
-              <summary>
-                <span class="mono">{{ call.name }}</span>
-                <span v-if="!call.done" class="ws__tool-running">
-                  {{ call.phase === 'args' ? '准备参数…' : '执行中…' }}
-                </span>
-              </summary>
-              <pre v-if="call.args" class="ws__tool-pre">{{ call.args }}</pre>
-              <pre v-if="call.result" class="ws__tool-pre ws__tool-pre--result">{{ call.result.slice(0, 2000) }}</pre>
-            </details>
+      <div class="ws__feed-inner">
+        <div v-if="!chat.messages.value.length" class="ws__empty">
+          <span class="ws__empty-mark" aria-hidden="true">
+            <Icon name="message-square" :size="20" />
+          </span>
+          <p class="ws__empty-title">bacmap 内置助手</p>
+          <p class="muted ws__empty-sub">问数据、查任务、规划分析——结果直接引用样本/任务/计划标识。</p>
+          <ul class="ws__limits">
+            <li>
+              <Icon name="shield" :size="12" />
+              <span>只读工具：写操作仍需你在控制台确认（计划不会自动执行）</span>
+            </li>
+            <li v-if="chat.runtimeMeta.value?.endpoint">
+              <Icon name="server" :size="12" />
+              <span class="mono">
+                端点 {{ chat.runtimeMeta.value.endpoint }} · 数据上限
+                {{ chat.runtimeMeta.value.data_class_ceiling || 'D1' }}
+              </span>
+            </li>
+          </ul>
+          <div class="ws__starters">
+            <button
+              v-for="s in starters"
+              :key="s"
+              class="ws__starter"
+              type="button"
+              @click="input = s"
+            >
+              <span>{{ s }}</span>
+              <Icon name="arrow-right" :size="13" class="ws__starter-arrow" />
+            </button>
           </div>
+        </div>
 
-          <div
-            v-if="msg.content"
-            class="ws__bubble ws__bubble--assistant ws__md"
-            @click="onMarkdownClick"
-            v-html="md(msg.content)"
-          />
-          <div v-else-if="msg.streaming" class="ws__bubble ws__bubble--assistant muted">…</div>
-
-          <template v-for="(card, ci) in msg.cards" :key="cardKey(card, ci)">
-            <ChatPlanCard v-if="isPlanCard(card)" :card="card" :page-context="pageContext" />
-            <template v-else-if="isTaskRef(card)">
-              <RouterLink class="ws__taskref mono" :to="`/tasks/${card.task_id}`">
-                <Icon name="tasks" :size="12" />
-                任务 {{ shortId(card.task_id, 10) }}
-                <span v-if="taskState(card.task_id, card.state ?? '')" class="muted">
-                  {{ taskState(card.task_id, card.state ?? '') }}
-                </span>
-              </RouterLink>
-              <TaskProgressSteps :task-id="card.task_id" />
-            </template>
-            <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" :session-id="msg.session_id" />
-            <ChatUiActionCard v-else-if="isUiActionCard(card)" :card="card" />
-            <ChatDataCard v-else-if="isDataCard(card)" :card="card" />
+        <div
+          v-for="msg in chat.messages.value"
+          :key="msg.message_id"
+          class="ws__msg"
+          :class="`ws__msg--${msg.role}`"
+        >
+          <template v-if="msg.role === 'user'">
+            <div class="ws__bubble ws__bubble--user">{{ msg.content }}</div>
           </template>
-        </template>
-      </div>
+          <template v-else>
+            <div class="ws__asst-head" aria-hidden="true">
+              <span class="overline overline--accent ws__asst-kicker">助手</span>
+              <span class="ws__asst-rule" />
+            </div>
 
-      <div v-if="chat.loadingSession.value" class="muted ws__loading">加载会话…</div>
+            <details v-if="msg.thinking" class="ws__thinking" :open="Boolean(msg.thinkingActive)">
+              <summary>思考过程（{{ msg.thinking.length }} 字符）</summary>
+              <div class="ws__thinking-body">{{ msg.thinking }}</div>
+            </details>
+
+            <div v-if="msg.tool_calls.length" class="ws__tools">
+              <details v-for="call in msg.tool_calls" :key="call.id" class="ws__tool">
+                <summary>
+                  <span class="mono">{{ call.name }}</span>
+                  <span v-if="!call.done" class="ws__tool-running">
+                    {{ call.phase === 'args' ? '准备参数…' : '执行中…' }}
+                  </span>
+                </summary>
+                <pre v-if="call.args" class="ws__tool-pre">{{ call.args }}</pre>
+                <pre v-if="call.result" class="ws__tool-pre ws__tool-pre--result">{{ call.result.slice(0, 2000) }}</pre>
+              </details>
+            </div>
+
+            <div
+              v-if="msg.content"
+              class="ws__bubble ws__bubble--assistant ws__md"
+              @click="onMarkdownClick"
+              v-html="md(msg.content)"
+            />
+            <div v-else-if="msg.streaming" class="ws__bubble ws__bubble--assistant muted">…</div>
+
+            <template v-for="(card, ci) in msg.cards" :key="cardKey(card, ci)">
+              <ChatPlanCard v-if="isPlanCard(card)" :card="card" :page-context="pageContext" />
+              <template v-else-if="isTaskRef(card)">
+                <RouterLink class="ws__taskref mono" :to="`/tasks/${card.task_id}`">
+                  <Icon name="tasks" :size="12" />
+                  任务 {{ shortId(card.task_id, 10) }}
+                  <span v-if="taskState(card.task_id, card.state ?? '')" class="muted">
+                    {{ taskState(card.task_id, card.state ?? '') }}
+                  </span>
+                </RouterLink>
+                <TaskProgressSteps :task-id="card.task_id" />
+              </template>
+              <ChatFigureCard v-else-if="isFigureRef(card)" :card="card" :session-id="msg.session_id" />
+              <ChatUiActionCard v-else-if="isUiActionCard(card)" :card="card" />
+              <ChatDataCard v-else-if="isDataCard(card)" :card="card" />
+            </template>
+          </template>
+        </div>
+
+        <div v-if="chat.loadingSession.value" class="muted ws__loading">加载会话…</div>
+      </div>
     </div>
 
     <div class="ws__composer">
-      <div v-if="chat.queueWaiting.value || livePhaseLabel" class="ws__status-row">
-        <span v-if="chat.queueWaiting.value" class="ws__queue">
-          <span class="ws__queue-dot" /> 模型槽位排队中…
-        </span>
-        <span v-if="livePhaseLabel" class="ws__phase mono" title="当前执行阶段">
-          <span class="ws__phase-dot" /> {{ livePhaseLabel }}
-        </span>
-      </div>
-      <button
-        v-if="pageContext"
-        class="ws__ctx"
-        :class="{
-          'ws__ctx--on': chat.includePageContext.value && !contextRedacted && !contextRedactedByCeiling,
-          'ws__ctx--dim': contextRedacted || contextRedactedByCeiling,
-        }"
-        type="button"
-        :title="contextTooltip"
-        @click="chat.includePageContext.value = !chat.includePageContext.value"
-      >
-        附带上下文: {{ contextLabel }}
-        <span v-if="!chat.includePageContext.value" class="muted">(已停用)</span>
-        <span v-else-if="contextRedacted" class="muted">(上下文已按策略脱敏)</span>
-        <span v-else-if="contextRedactedByCeiling" class="muted">
-          ({{ chat.runtimeMeta.value?.data_class_ceiling }} 端点将脱敏)
-        </span>
-      </button>
-      <div v-if="chat.error.value" class="ws__error" role="alert">
-        {{ chat.error.value }}
-        <button class="icon-btn" type="button" aria-label="关闭错误" @click="chat.error.value = ''">
-          <Icon name="x" :size="12" />
+      <div class="ws__composer-inner">
+        <div v-if="chat.queueWaiting.value || livePhaseLabel" class="ws__status-row">
+          <span v-if="chat.queueWaiting.value" class="ws__queue">
+            <span class="ws__queue-dot" /> 模型槽位排队中…
+          </span>
+          <span v-if="livePhaseLabel" class="ws__phase mono" title="当前执行阶段">
+            <span class="ws__phase-dot" /> {{ livePhaseLabel }}
+          </span>
+        </div>
+        <button
+          v-if="pageContext"
+          class="ws__ctx"
+          :class="{
+            'ws__ctx--on': chat.includePageContext.value && !contextRedacted && !contextRedactedByCeiling,
+            'ws__ctx--dim': contextRedacted || contextRedactedByCeiling,
+          }"
+          type="button"
+          :title="contextTooltip"
+          @click="chat.includePageContext.value = !chat.includePageContext.value"
+        >
+          附带上下文: {{ contextLabel }}
+          <span v-if="!chat.includePageContext.value" class="muted">(已停用)</span>
+          <span v-else-if="contextRedacted" class="muted">(上下文已按策略脱敏)</span>
+          <span v-else-if="contextRedactedByCeiling" class="muted">
+            ({{ chat.runtimeMeta.value?.data_class_ceiling }} 端点将脱敏)
+          </span>
         </button>
-      </div>
-      <div v-if="attachments.length" class="ws__attachments">
-        <span v-for="item in attachments" :key="item.attachment_id" class="ws__attachment">
-          {{ item.filename }}
-          <button
-            type="button"
-            class="ws__attachment-x"
-            :aria-label="`移除 ${item.filename}`"
-            @click="removeAttachment(item.attachment_id)"
-          >
-            <Icon name="x" :size="10" />
+        <div
+          v-if="activeBackend && !activeBackend.available && !chat.error.value"
+          class="ws__warn"
+          role="status"
+        >
+          <Icon name="alert-circle" :size="13" />
+          <span>{{ activeBackend.reason || '当前对话后端不可用' }}</span>
+        </div>
+        <div v-if="chat.error.value" class="ws__error" role="alert">
+          {{ chat.error.value }}
+          <button class="icon-btn" type="button" aria-label="关闭错误" @click="chat.error.value = ''">
+            <Icon name="x" :size="12" />
           </button>
-        </span>
-      </div>
-      <div class="ws__inputrow">
-        <input
-          ref="attachInput"
-          type="file"
-          accept=".csv,.tsv"
-          class="ws__attach-input"
-          @change="onAttachment"
-        />
-        <button
-          class="btn btn--ghost ws__attach"
-          type="button"
-          :title="supportsAttachments ? '上传 CSV/TSV，用于 gaxis 出图' : '当前对话后端不支持上传附件'"
-          :disabled="uploading || !supportsAttachments"
-          @click="pickAttachment"
-        >
-          <Icon :name="uploading ? 'refresh-cw' : 'upload'" :size="14" />
-        </button>
-        <textarea
-          v-model="input"
-          class="input ws__input"
-          rows="2"
-          aria-label="消息输入框"
-          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-          @keydown.enter="onEnter"
-        />
-        <button
-          v-if="chat.streaming.value"
-          class="btn btn--danger ws__send"
-          type="button"
-          title="停止"
-          @click="chat.stopStreaming()"
-        >
-          <Icon name="square" :size="14" />
-        </button>
-        <button
-          v-else
-          class="btn btn--primary ws__send"
-          type="button"
-          title="发送"
-          :disabled="(!input.trim() && !attachments.length) || uploading"
-          @click="submit"
-        >
-          <Icon name="send" :size="14" />
-        </button>
+        </div>
+        <div class="ws__composer-box">
+          <div v-if="attachments.length" class="ws__attachments">
+            <span v-for="item in attachments" :key="item.attachment_id" class="ws__attachment mono">
+              {{ item.filename }}
+              <button
+                type="button"
+                class="ws__attachment-x"
+                :aria-label="`移除 ${item.filename}`"
+                @click="removeAttachment(item.attachment_id)"
+              >
+                <Icon name="x" :size="10" />
+              </button>
+            </span>
+          </div>
+          <textarea
+            ref="inputEl"
+            v-model="input"
+            class="ws__input"
+            rows="1"
+            aria-label="消息输入框"
+            placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+            @keydown.enter="onEnter"
+          />
+          <div class="ws__inputrow">
+            <input
+              ref="attachInput"
+              type="file"
+              accept=".csv,.tsv"
+              class="ws__attach-input"
+              @change="onAttachment"
+            />
+            <button
+              class="btn btn--ghost btn--sm ws__attach"
+              type="button"
+              :title="supportsAttachments ? '上传 CSV/TSV，用于 gaxis 出图' : '当前对话后端不支持上传附件'"
+              :disabled="uploading || !supportsAttachments"
+              @click="pickAttachment"
+            >
+              <Icon :name="uploading ? 'refresh-cw' : 'upload'" :size="14" />
+            </button>
+            <span class="ws__composer-spacer" />
+            <button
+              v-if="chat.streaming.value"
+              class="btn btn--danger btn--sm ws__send"
+              type="button"
+              title="停止"
+              @click="chat.stopStreaming()"
+            >
+              <Icon name="square" :size="13" />
+              <span>停止</span>
+            </button>
+            <button
+              v-else
+              class="btn btn--primary btn--sm ws__send"
+              type="button"
+              title="发送"
+              :disabled="(!input.trim() && !attachments.length) || uploading"
+              @click="submit"
+            >
+              <Icon name="send" :size="13" />
+              <span>发送</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -754,17 +855,27 @@ function backendLabel(id: string): string {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--panel);
+  background: var(--bg);
   color: var(--text-1);
+}
+.ws--drawer {
+  background: var(--panel);
 }
 .ws__bar {
   position: relative;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
-  min-height: 44px;
+  padding: 10px 14px;
+  min-height: 48px;
+  background: var(--panel);
   border-bottom: 1px solid var(--border);
+}
+.ws--drawer .ws__bar {
+  min-height: var(--topbar-height);
+}
+.ws--page .ws__bar {
+  padding: 10px 20px;
 }
 .ws__more-btn[aria-expanded='true'] {
   background: var(--surface-hover);
@@ -781,9 +892,9 @@ function backendLabel(id: string): string {
   max-height: 60vh;
   overflow-y: auto;
   padding: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: var(--r-card);
-  background: var(--panel);
+  background: var(--surface-raised);
   box-shadow: var(--shadow-pop);
 }
 .ws__more-section {
@@ -795,13 +906,13 @@ function backendLabel(id: string): string {
   color: var(--text-4);
   font-size: var(--fs-2xs);
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 .ws__more-item {
   padding: 6px 8px;
   border: 0;
-  border-radius: var(--r-ctl);
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-2);
   font: inherit;
@@ -811,6 +922,9 @@ function backendLabel(id: string): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition:
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
 .ws__more-item:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -819,6 +933,7 @@ function backendLabel(id: string): string {
 .ws__more-item.is-active {
   background: var(--accent-soft);
   color: var(--text-1);
+  font-weight: 560;
 }
 .ws__more-item:disabled {
   color: var(--text-4);
@@ -834,9 +949,11 @@ function backendLabel(id: string): string {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
-  gap: var(--sp-1);
-  font-size: var(--fs-label);
-  font-weight: 600;
+  gap: 7px;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
   color: var(--text-1);
   white-space: nowrap;
 }
@@ -844,37 +961,68 @@ function backendLabel(id: string): string {
   color: var(--accent);
 }
 .ws__backend {
-  max-width: 150px;
+  max-width: 156px;
   min-width: 0;
+  min-height: 30px;
+  height: 30px;
   flex: 0 1 auto;
-  font-size: var(--fs-caption);
-  padding: 2px var(--sp-2);
+  font-size: var(--fs-xs);
+  padding: 0 8px;
+  border-radius: var(--r-sm);
 }
 .ws__sessions {
-  max-width: 120px;
+  max-width: 132px;
   min-width: 0;
+  min-height: 30px;
+  height: 30px;
   flex: 0 1 auto;
-  font-size: var(--fs-caption);
-  padding: 2px var(--sp-2);
+  font-size: var(--fs-xs);
+  padding: 0 8px;
+  border-radius: var(--r-sm);
 }
 .ws__runtime {
-  font-size: var(--fs-caption);
+  font-size: var(--fs-2xs);
   color: var(--text-3);
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  padding: 0 var(--sp-1);
+  border-radius: 999px;
+  padding: 2px 9px;
 }
 .ws__spacer {
   flex: 1;
 }
 .ws__feed {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: var(--sp-3);
+  padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.ws__feed::-webkit-scrollbar {
+  width: 6px;
+}
+.ws__feed::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ws__feed::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border);
+}
+.ws__feed-inner {
+  width: 100%;
+  max-width: 840px;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: var(--sp-6) var(--sp-6) var(--sp-8);
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
-  scroll-behavior: smooth;
+  gap: var(--sp-5);
+}
+.ws--drawer .ws__feed-inner {
+  max-width: 100%;
+  padding: var(--sp-4) var(--sp-4) var(--sp-6);
+  gap: var(--sp-4);
 }
 .ws__empty {
   margin: auto;
@@ -883,181 +1031,346 @@ function backendLabel(id: string): string {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--sp-2);
-  max-width: 340px;
+  gap: var(--sp-3);
+  max-width: 640px;
+  width: 100%;
+  padding: var(--sp-3) 0;
+}
+.ws--drawer .ws__empty {
+  max-width: 440px;
+}
+.ws__empty-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--accent);
 }
 .ws__empty-title {
   margin: 0;
-  font-size: var(--fs-body);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--text-1);
 }
 .ws__empty-sub {
   margin: 0;
-  line-height: 1.6;
+  max-width: 48ch;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
 }
 .ws__limits {
   list-style: none;
-  margin: var(--sp-2) 0 0;
-  padding: var(--sp-2) var(--sp-3);
+  margin: 0;
+  padding: 8px 12px;
   width: 100%;
   display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 18px;
   text-align: left;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
   border-radius: var(--r-ctl);
-  background: var(--surface-soft);
-  font-size: var(--fs-caption);
+  background: var(--surface);
+  font-size: var(--fs-xs);
+}
+.ws--drawer .ws__limits {
+  flex-direction: column;
+  gap: 6px;
 }
 .ws__limits li {
   display: flex;
-  align-items: flex-start;
-  gap: var(--sp-2);
-  line-height: 1.5;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.45;
 }
 .ws__limits svg {
   flex-shrink: 0;
-  margin-top: 2px;
-  color: var(--text-3);
+  color: var(--accent);
 }
 .ws__starters {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+.ws--drawer .ws__starters {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+@media (max-width: 680px) {
+  .ws__starters {
+    grid-template-columns: 1fr;
+  }
 }
 .ws__starter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text-2);
   border-radius: var(--r-ctl);
-  padding: var(--sp-2) var(--sp-3);
+  padding: 9px 12px;
   cursor: pointer;
-  font-size: var(--fs-label);
+  font-size: var(--fs-sm);
+  text-align: left;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
 .ws__starter:hover {
-  border-color: var(--control-border-hover);
+  border-color: var(--border-strong);
   background: var(--surface-hover);
+  color: var(--text-1);
+}
+.ws__starter-arrow {
+  color: var(--text-4);
+  flex-shrink: 0;
+  transition:
+    color var(--t-micro) var(--ease-out),
+    transform var(--t-micro) var(--ease-out);
+}
+.ws__starter:hover .ws__starter-arrow {
+  color: var(--accent);
+  transform: translateX(2px);
 }
 .ws__msg {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
+  gap: var(--sp-2);
 }
 .ws__msg--user {
   align-items: flex-end;
 }
+.ws__msg--assistant {
+  align-items: stretch;
+}
+.ws__asst-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+.ws__asst-kicker {
+  font-size: 10px;
+}
+.ws__asst-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--border-subtle);
+}
 .ws__bubble {
-  max-width: 88%;
-  border-radius: var(--r-card);
-  padding: var(--sp-2) var(--sp-3);
   font-size: var(--fs-body);
-  line-height: 1.55;
+  line-height: 1.65;
   word-break: break-word;
 }
 .ws__bubble--user {
-  background: var(--accent);
-  color: var(--on-accent);
+  max-width: min(86%, 580px);
+  padding: 10px 15px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  color: var(--text-1);
+  line-height: 1.6;
   white-space: pre-wrap;
 }
 .ws__bubble--assistant {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  align-self: flex-start;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  width: 100%;
   max-width: 100%;
+  color: var(--text-2);
+  line-height: 1.72;
 }
 .ws__md :deep(p) {
-  margin: 0 0 var(--sp-2);
+  margin: 0 0 0.85em;
 }
 .ws__md :deep(p:last-child) {
   margin-bottom: 0;
 }
+.ws__md :deep(strong) {
+  color: var(--text-1);
+  font-weight: 600;
+}
+.ws__md :deep(h1),
+.ws__md :deep(h2),
+.ws__md :deep(h3),
+.ws__md :deep(h4),
+.ws__md :deep(h5),
+.ws__md :deep(h6) {
+  font-family: var(--font-display);
+  font-weight: 520;
+  color: var(--text-1);
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  margin: 1.1em 0 0.45em;
+}
+.ws__md :deep(h3) {
+  font-size: 18px;
+}
+.ws__md :deep(h4) {
+  font-size: 16px;
+}
+.ws__md :deep(h5),
+.ws__md :deep(h6) {
+  font-size: var(--fs-body);
+}
+.ws__md :deep(:first-child) {
+  margin-top: 0;
+}
+.ws__md :deep(blockquote) {
+  margin: var(--sp-3) 0;
+  padding: 4px var(--sp-4);
+  border-left: 2px solid var(--accent);
+  color: var(--text-3);
+  font-style: italic;
+}
+.ws__md :deep(hr) {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: var(--sp-4) 0;
+}
 .ws__md :deep(pre) {
+  margin: var(--sp-3) 0;
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: var(--r-ctl);
-  padding: var(--sp-2);
+  padding: 12px 14px;
   overflow-x: auto;
+  color: var(--text-2);
   font-family: var(--font-mono);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums lining-nums;
 }
 .ws__md :deep(code) {
   font-family: var(--font-mono);
-  font-size: 0.92em;
-  background: var(--code-bg);
-  border-radius: var(--r-sm);
-  padding: 0 3px;
+  font-size: 0.88em;
+  background: var(--surface-faint);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--text-1);
 }
 .ws__md :deep(pre code) {
   background: none;
+  border: 0;
   padding: 0;
+  color: inherit;
 }
 .ws__md :deep(.md-table-wrap) {
   max-width: 100%;
   overflow-x: auto;
-  margin: 0 0 var(--sp-2);
+  margin: var(--sp-3) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
 }
 .ws__md :deep(.md-table-wrap:last-child) {
   margin-bottom: 0;
 }
 .ws__md :deep(table) {
+  width: 100%;
   border-collapse: collapse;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums lining-nums;
 }
 .ws__md :deep(th),
 .ws__md :deep(td) {
-  border: 1px solid var(--border);
-  padding: 2px var(--sp-2);
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 7px 11px;
+  text-align: left;
+}
+.ws__md :deep(th) {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.ws__md :deep(tbody tr:last-child td) {
+  border-bottom: 0;
+}
+.ws__md :deep(tbody tr:hover) {
+  background: var(--surface-hover);
 }
 .ws__md :deep(a) {
   color: var(--link);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-line);
+  text-underline-offset: 3px;
 }
-.ws__md :deep(h3),
-.ws__md :deep(h4),
-.ws__md :deep(h5),
-.ws__md :deep(h6) {
-  margin: var(--sp-2) 0 var(--sp-1);
-  font-size: var(--fs-body);
+.ws__md :deep(a:hover) {
+  text-decoration-color: var(--accent);
 }
 .ws__md :deep(ul),
 .ws__md :deep(ol) {
-  margin: 0 0 var(--sp-2);
-  padding-left: var(--sp-5);
+  margin: 0 0 0.85em;
+  padding-left: 1.4em;
+}
+.ws__md :deep(li + li) {
+  margin-top: 0.25em;
 }
 .ws__thinking summary,
 .ws__tool summary {
   cursor: pointer;
   color: var(--text-3);
-  font-size: var(--fs-caption);
-  display: flex;
+  font-size: var(--fs-xs);
+  display: inline-flex;
   gap: var(--sp-2);
   align-items: center;
 }
+.ws__thinking summary:hover,
+.ws__tool summary:hover {
+  color: var(--text-1);
+}
 .ws__thinking-body {
   color: var(--text-3);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
   white-space: pre-wrap;
   border-left: 2px solid var(--border);
-  padding-left: var(--sp-2);
-  margin-top: var(--sp-1);
+  padding-left: var(--sp-3);
+  margin-top: 6px;
 }
 .ws__tools {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
+  gap: 4px;
+}
+.ws__tool {
+  border-left: 2px solid var(--border-subtle);
+  padding-left: var(--sp-3);
 }
 .ws__tool-running {
   color: var(--st-running-text);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-2xs);
 }
 .ws__tool-pre {
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: var(--r-ctl);
-  padding: var(--sp-2);
+  padding: 8px 10px;
+  margin: 6px 0 0;
   font-family: var(--font-mono);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 180px;
@@ -1066,20 +1379,57 @@ function backendLabel(id: string): string {
 .ws__taskref {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-1);
+  gap: 6px;
   color: var(--link);
+  background: var(--surface);
   border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
   border-radius: var(--r-sm);
-  padding: 1px var(--sp-2);
-  font-size: var(--fs-caption);
+  padding: 4px 10px;
+  font-size: var(--fs-xs);
   align-self: flex-start;
+  transition:
+    background-color var(--t-micro) var(--ease-out),
+    border-color var(--t-micro) var(--ease-out);
+}
+.ws__taskref:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  border-left-color: var(--accent);
 }
 .ws__composer {
-  border-top: 1px solid var(--border);
-  padding: var(--sp-2) var(--sp-3);
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--sp-3) var(--sp-6) var(--sp-4);
+  background: var(--bg);
+}
+.ws--drawer .ws__composer {
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  background: var(--panel);
+}
+.ws__composer-inner {
+  width: 100%;
+  max-width: 840px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
+}
+.ws__composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    box-shadow var(--t-micro) var(--ease-out);
+}
+.ws__composer-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 .ws__status-row {
   display: flex;
@@ -1092,11 +1442,11 @@ function backendLabel(id: string): string {
   align-items: center;
   gap: var(--sp-2);
   color: var(--st-await-text);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
 }
 .ws__queue-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--st-await-dot);
   animation: ws-pulse 1.2s infinite;
@@ -1105,10 +1455,10 @@ function backendLabel(id: string): string {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1px 8px;
+  padding: 2px 9px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface-faint);
+  background: var(--surface);
   color: var(--st-running-text);
   font-size: var(--fs-2xs);
 }
@@ -1127,20 +1477,44 @@ function backendLabel(id: string): string {
 .ws__ctx {
   align-self: flex-start;
   border: 1px solid var(--border);
-  background: var(--surface-faint);
+  background: var(--surface);
   color: var(--text-3);
   border-radius: 999px;
-  padding: 1px var(--sp-2);
-  font-size: var(--fs-caption);
+  padding: 2px 10px;
+  font-size: var(--fs-xs);
   cursor: pointer;
+  transition:
+    border-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
+}
+.ws__ctx:hover {
+  border-color: var(--border-strong);
 }
 .ws__ctx--on {
   color: var(--accent);
   border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 .ws__ctx--dim {
   opacity: 0.65;
   border-style: dashed;
+}
+.ws__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  background: var(--st-await-bg);
+  border: 1px solid var(--st-await-line);
+  border-left: 3px solid var(--st-await-dot);
+  color: var(--st-await-text);
+  border-radius: var(--r-ctl);
+  padding: 6px 10px;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.ws__warn :deep(.icon) {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 .ws__error {
   display: flex;
@@ -1149,51 +1523,73 @@ function backendLabel(id: string): string {
   gap: var(--sp-2);
   background: var(--st-fail-bg);
   border: 1px solid var(--st-fail-line);
+  border-left: 3px solid var(--st-fail-dot);
   color: var(--st-fail-text);
   border-radius: var(--r-ctl);
-  padding: var(--sp-1) var(--sp-2);
-  font-size: var(--fs-caption);
+  padding: 6px 10px;
+  font-size: var(--fs-xs);
 }
 .ws__inputrow {
   display: flex;
   gap: var(--sp-2);
-  align-items: flex-end;
+  align-items: center;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
 }
 .ws__input {
-  flex: 1;
+  width: 100%;
+  min-height: 40px;
+  max-height: 160px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
   resize: none;
+  overflow-y: hidden;
   font-size: var(--fs-body);
+  line-height: 1.55;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.ws__input::placeholder {
+  color: var(--text-4);
+}
+.ws__input:focus,
+.ws__input:focus-visible {
+  outline: none;
+}
+.ws__composer-spacer {
+  flex: 1;
 }
 .ws__send {
   flex-shrink: 0;
 }
 .ws__loading {
   text-align: center;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-xs);
 }
 .ws__attach-input {
   display: none;
 }
 .ws__attach {
   flex: 0 0 auto;
-  width: 34px;
+  width: 30px;
   padding: 0;
 }
 .ws__attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 0 0 6px;
 }
 .ws__attachment {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   max-width: 100%;
-  padding: 2px 6px;
+  padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--surface-faint);
+  border-radius: 999px;
+  background: var(--panel);
   color: var(--text-2);
   font-size: var(--fs-2xs);
 }
@@ -1206,5 +1602,7 @@ function backendLabel(id: string): string {
   cursor: pointer;
   padding: 0;
 }
-
+.ws__attachment-x:hover {
+  color: var(--text-1);
+}
 </style>

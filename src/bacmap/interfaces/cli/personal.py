@@ -8,12 +8,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 from bacmap.store.personal import create_personal, personal_status
 
@@ -32,17 +31,14 @@ def run_init(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        safe_print(
-            json.dumps(
-                {
-                    "status": "rotated" if rotate else "created",
-                    "username": access.username,
-                    "access_key": key,
-                    "path": str(Path(args.home) / "personal.json"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+        safe_print_json(
+            {
+                "status": "rotated" if rotate else "created",
+                "username": access.username,
+                "access_key": key,
+                "path": str(Path(args.home) / "personal.json"),
+            },
+            indent=2,
         )
         return
     safe_print(T("personal access key created", "个人模式访问密钥已创建"))
@@ -59,7 +55,7 @@ def run_init(args: argparse.Namespace) -> None:
 def run_status(args: argparse.Namespace) -> None:
     payload = personal_status(Path(args.home))
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     if not payload["ready"]:
         safe_print(

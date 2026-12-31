@@ -21,11 +21,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, JsonValue
 
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.migrations import migrate
 from bacmap.tasks.spec import TASKS_MIGRATIONS
 from bacmap.tools.spec import DataClass
 
 MAX_PAGE = 500
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_MAX_PRUNE_DAYS = 365_000
 
 
 class EventType(StrEnum):
@@ -50,6 +53,8 @@ class EventType(StrEnum):
     IMPORT_REJECTED = "import.rejected"
     HOTSPOT_MATCH = "hotspot.match"
     SNV_ALERT = "snv.alert"
+    GENOME_QC_ALERT = "genome.qc_alert"
+    SPECIES_CONFLICT = "species.conflict"
     CHAT_MESSAGE = "chat.message"
 
 
@@ -71,14 +76,30 @@ class EventLog:
         migrate(self._db, TASKS_MIGRATIONS)
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db, timeout=30)
-        conn.row_factory = sqlite3.Row
+    def _conn(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = connect_sqlite(
+            self._db,
+            timeout=30.0,
+            wal=not read_only,
+            isolation_level=None,
+            read_only=read_only,
+        )
         try:
-            with conn:
-                yield conn
+            yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def _txn(self) -> Iterator[sqlite3.Connection]:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
     def append(
         self,
@@ -91,7 +112,7 @@ class EventLog:
         data_class: DataClass = DataClass.D0,
         idempotency_key: str | None = None,
     ) -> int:
-        with self._conn() as conn:
+        with self._txn() as conn:
             return self.append_on(
                 conn,
                 type_,
@@ -140,6 +161,7 @@ class EventLog:
             if key is not None
             else uuid.uuid4().hex
         )
+        payload_json = json.dumps(body, ensure_ascii=False, allow_nan=False)
         cur = conn.execute(
             "INSERT OR IGNORE INTO events (event_id, type, occurred_at, actor, task_id, plan_id,"
             " data_class, payload_json) VALUES (?,?,?,?,?,?,?,?)",
@@ -151,7 +173,7 @@ class EventLog:
                 task_id,
                 plan_id,
                 int(data_class),
-                json.dumps(body, ensure_ascii=False),
+                payload_json,
             ),
         )
         if key is not None and cur.rowcount == 0:
@@ -174,16 +196,22 @@ class EventLog:
         plan_id: str | None = None,
         max_data_class: DataClass = DataClass.D4,
     ) -> list[Event]:
+        if isinstance(after, bool) or not isinstance(after, int):
+            raise ValueError(f"after must be an integer, got {after!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(f"limit must be an integer, got {limit!r}")
+        clamped_after = max(0, min(after, _SQLITE_INT64_MAX))
+        clamped_limit = max(1, min(limit, MAX_PAGE))
         clauses = ["seq > ?", "data_class <= ?"]
-        args: list[object] = [after, int(max_data_class)]
+        args: list[object] = [clamped_after, int(max_data_class)]
         if task_id is not None:
             clauses.append("task_id = ?")
             args.append(task_id)
         if plan_id is not None:
             clauses.append("plan_id = ?")
             args.append(plan_id)
-        args.append(max(1, min(limit, MAX_PAGE)))
-        with self._conn() as conn:
+        args.append(clamped_limit)
+        with self._conn(read_only=True) as conn:
             rows = conn.execute(
                 f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY seq LIMIT ?",  # noqa: S608
                 args,
@@ -194,22 +222,32 @@ class EventLog:
         """按保留期删除事件，返回删除条数（审计保留策略由管理员决定；见文档）。"""
         from datetime import timedelta
 
-        if isinstance(older_than_days, bool) or older_than_days < 0:
+        if (
+            isinstance(older_than_days, bool)
+            or not isinstance(older_than_days, int)
+            or older_than_days < 0
+        ):
             raise ValueError(
                 f"older_than_days must be >= 0, got {older_than_days!r}"
             )
-        with self._conn() as conn:
-            if older_than_days == 0:
+        if older_than_days == 0:
+            with self._txn() as conn:
                 cur = conn.execute("DELETE FROM events")
                 return int(cur.rowcount)
-            cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
+        if older_than_days > _MAX_PRUNE_DAYS:
+            return 0
+        cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
+        with self._conn(read_only=True) as conn:
             rows = conn.execute("SELECT seq, occurred_at FROM events").fetchall()
-            to_delete: list[int] = []
-            for row in rows:
-                parsed = _parse_utc_instant(str(row["occurred_at"] or ""))
-                if parsed is not None and parsed < cutoff:
-                    to_delete.append(int(row["seq"]))
-            deleted = 0
+        to_delete: list[int] = []
+        for row in rows:
+            parsed = _parse_utc_instant(str(row["occurred_at"] or ""))
+            if parsed is not None and parsed < cutoff:
+                to_delete.append(int(row["seq"]))
+        if not to_delete:
+            return 0
+        deleted = 0
+        with self._txn() as conn:
             for start in range(0, len(to_delete), 500):
                 chunk = to_delete[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
@@ -218,10 +256,10 @@ class EventLog:
                     chunk,
                 )
                 deleted += int(cur.rowcount)
-            return deleted
+        return deleted
 
     def last_seq(self) -> int:
-        with self._conn() as conn:
+        with self._conn(read_only=True) as conn:
             row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
         return int(row[0])
 

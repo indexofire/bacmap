@@ -11,6 +11,7 @@ built-in themes remain compiled into the Vue bundle.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import logging
@@ -113,8 +114,50 @@ class ThemeService:
     def _theme_dir(self, theme_id: str) -> Path:
         return self.root / _validate_id(theme_id)
 
+    def _confined_theme_dir(self, theme_id: str) -> Path | None:
+        validated = _validate_id(theme_id)
+        if self.root.is_symlink() or not self.root.is_dir():
+            return None
+        path = self.root / validated
+        if path.is_symlink() or not path.is_dir():
+            return None
+        try:
+            if not path.resolve().is_relative_to(self.root.resolve()):
+                return None
+        except OSError:
+            return None
+        return path
+
+    @staticmethod
+    def _read_bounded_regular(path: Path, root: Path, limit: int, label: str) -> str:
+        if path.is_symlink():
+            raise FileNotFoundError(f"refusing symlinked {label}: {path}")
+        root_resolved = root.resolve()
+        if not path.resolve().is_relative_to(root_resolved):
+            raise FileNotFoundError(f"{label} escapes theme directory: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FileNotFoundError(f"{label} is not a regular file: {path}")
+            if st.st_size > limit:
+                raise ValidationFailed(f"{label} is too large (max {limit} bytes)")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(limit + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw) > limit:
+            raise ValidationFailed(f"{label} is too large (max {limit} bytes)")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationFailed(f"{label} must be UTF-8") from exc
+
     def list(self) -> list[ThemeInfo]:
-        if not self.root.is_dir():
+        if self.root.is_symlink() or not self.root.is_dir():
             return []
         items: list[ThemeInfo] = []
         try:
@@ -133,39 +176,88 @@ class ThemeService:
                 _logger.warning("skipping theme with mismatched id: %s", child)
                 continue
             try:
-                validate_theme_css(
-                    (child / "theme.css").read_text(encoding="utf-8"), manifest.id
+                css = self._read_bounded_regular(
+                    child / "theme.css", child, MAX_CSS_BYTES, "theme.css"
                 )
-            except (OSError, ValidationFailed):
+                validate_theme_css(css, manifest.id)
+            except (OSError, ValidationFailed, UnicodeDecodeError):
                 _logger.warning("skipping invalid theme CSS: %s", child, exc_info=True)
                 continue
             items.append(_manifest_info(manifest))
         items.sort(key=lambda item: (item.order, item.id))
         return items
 
+    def _ensure_confined_root(self) -> Path:
+        if self.root.is_symlink():
+            raise ValidationFailed(f"refusing symlinked themes directory: {self.root}")
+        try:
+            home_resolved = self.home.resolve()
+            root_resolved = self.root.resolve()
+        except OSError as exc:
+            raise ValidationFailed(f"cannot resolve themes directory: {exc}") from exc
+        if not root_resolved.is_relative_to(home_resolved):
+            raise ValidationFailed(f"themes directory escapes home: {self.root}")
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValidationFailed(f"cannot create themes directory: {exc}") from exc
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise ValidationFailed(f"refusing non-directory themes root: {self.root}")
+        try:
+            if not self.root.resolve().is_relative_to(home_resolved):
+                raise ValidationFailed(f"themes directory escapes home: {self.root}")
+        except OSError as exc:
+            raise ValidationFailed(f"cannot resolve themes directory: {exc}") from exc
+        return self.root
+
     def get(self, theme_id: str) -> ThemeInfo | None:
-        path = self.root / _validate_id(theme_id)
-        if not path.is_dir():
+        validated = _validate_id(theme_id)
+        path = self._confined_theme_dir(validated)
+        if path is None:
             return None
         try:
-            return _manifest_info(self._read_manifest(path))
+            manifest = self._read_manifest(path)
         except (ValidationFailed, OSError, ValidationError, UnicodeDecodeError):
             return None
+        if manifest.id != validated:
+            return None
+        try:
+            css = self._read_bounded_regular(
+                path / "theme.css", path, MAX_CSS_BYTES, "theme.css"
+            )
+            validate_theme_css(css, manifest.id)
+        except (OSError, ValidationFailed, UnicodeDecodeError):
+            return None
+        return _manifest_info(manifest)
 
     def css_path(self, theme_id: str) -> Path:
-        path = self._theme_dir(theme_id) / "theme.css"
-        if not path.is_file():
+        directory = self._confined_theme_dir(theme_id)
+        if directory is None:
             raise NotFound(f"theme not found: {theme_id}")
+        path = directory / "theme.css"
+        try:
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or not path.resolve().is_relative_to(directory.resolve())
+            ):
+                raise NotFound(f"theme not found: {theme_id}")
+        except OSError as exc:
+            raise NotFound(f"theme not found: {theme_id}") from exc
         return path
 
     def read_css(self, theme_id: str) -> str:
+        validated = _validate_id(theme_id)
+        path = self.css_path(validated)
         try:
-            css = self.css_path(theme_id).read_text(encoding="utf-8")
+            css = self._read_bounded_regular(
+                path, path.parent, MAX_CSS_BYTES, "theme.css"
+            )
         except OSError as exc:
             raise NotFound(f"theme not found: {theme_id}") from exc
         # Re-validate on read so a manually placed file cannot bypass install
         # validation (the API route also uses this path).
-        validate_theme_css(css, _validate_id(theme_id))
+        validate_theme_css(css, validated)
         return css
 
     def install(self, package: bytes) -> ThemeInfo:
@@ -196,11 +288,11 @@ class ThemeService:
             raise ValidationFailed("theme.css must be UTF-8") from exc
         validate_theme_css(css, manifest.id)
 
-        self.root.mkdir(parents=True, exist_ok=True)
-        target = self.root / manifest.id
-        if target.exists():
+        root = self._ensure_confined_root()
+        target = root / manifest.id
+        if target.exists() or target.is_symlink():
             raise Conflict(f"theme already installed: {manifest.id}")
-        temp = self.root / f".install-{uuid.uuid4().hex}"
+        temp = root / f".install-{uuid.uuid4().hex}"
         try:
             temp.mkdir()
             (temp / "theme.json").write_text(
@@ -211,22 +303,30 @@ class ThemeService:
             os.rename(temp, target)
         except OSError as exc:
             shutil.rmtree(temp, ignore_errors=True)
+            if (
+                exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR)
+                or target.exists()
+                or target.is_symlink()
+            ):
+                raise Conflict(f"theme already installed: {manifest.id}") from exc
             raise ValidationFailed(f"cannot install theme: {exc}") from exc
         return _manifest_info(manifest)
 
     def delete(self, theme_id: str) -> None:
-        path = self._theme_dir(theme_id)
-        if not path.is_dir():
+        path = self._confined_theme_dir(theme_id)
+        if path is None:
             raise NotFound(f"theme not found: {theme_id}")
         shutil.rmtree(path)
 
     def _read_manifest(self, directory: Path) -> ThemeManifest:
         path = directory / "theme.json"
-        if not path.is_file():
-            raise ValidationFailed(f"theme.json missing in {directory.name}")
-        if path.stat().st_size > MAX_MANIFEST_BYTES:
-            raise ValidationFailed("theme.json is too large")
-        return ThemeManifest.model_validate_json(path.read_text(encoding="utf-8"))
+        try:
+            raw = self._read_bounded_regular(
+                path, directory, MAX_MANIFEST_BYTES, "theme.json"
+            )
+        except OSError as exc:
+            raise ValidationFailed(f"theme.json missing in {directory.name}") from exc
+        return ThemeManifest.model_validate_json(raw)
 
     @staticmethod
     def _read_bounded(

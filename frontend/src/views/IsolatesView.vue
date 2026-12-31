@@ -68,6 +68,7 @@ const offset = ref(intQuery(route.query.offset, 0, 0))
 const limit = ref(normalizeLimit(intQuery(route.query.limit, 50, 1)))
 const total = ref(0)
 let applyingRoute = false
+let unmounted = false
 const newIsolate = ref({
   isolate_id: '',
   specimen_id: '',
@@ -123,6 +124,7 @@ function stateFromRoute(): IsolatesQueryState {
 const ROUTE_KEYS = ['q', 'offset', 'limit', 'sort', 'order'] as const
 
 function writeRoute() {
+  if (unmounted) return
   const next = buildQueryFromState()
   const current = queryRecordFromRoute(route.query, ROUTE_KEYS)
   if (sameStringRecord(next, current)) return
@@ -160,6 +162,7 @@ function applyRoute() {
 }
 
 async function load() {
+  if (unmounted) return
   const params = {
     offset: offset.value,
     limit: limit.value,
@@ -180,7 +183,7 @@ async function load() {
       params.order,
       params.species,
     )
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     rows.value = page.items
     total.value = page.total
     if (params.offset >= page.total && page.total > 0) {
@@ -190,10 +193,10 @@ async function load() {
       return
     }
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载菌株失败'
   } finally {
-    if (requestGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
@@ -266,20 +269,26 @@ const canEdit = computed(() => canWrite.value || canPropose.value)
 async function createIsolate() {
   const isolateId = newIsolate.value.isolate_id.trim()
   if (!isolateId || creating.value || pendingTaskId.value) return
+  const passageRaw = newIsolate.value.passage.trim()
+  if (passageRaw && !/^\d+$/.test(passageRaw)) {
+    error.value = '传代必须为非负整数'
+    return
+  }
   creating.value = true
   createMessage.value = ''
   error.value = ''
   try {
-    const passage = newIsolate.value.passage.trim()
     const payload = {
       isolate_id: isolateId,
       specimen_id: newIsolate.value.specimen_id.trim(),
       lineage_id: newIsolate.value.lineage_id.trim() || null,
-      passage: passage ? Number(passage) : null,
+      passage: passageRaw ? Number(passageRaw) : null,
     }
     if (canWrite.value) {
       const result = await api.createIsolate(payload)
-      const waited = await waitForTask(result.task_id)
+      if (unmounted) return
+      const waited = await waitForTask(result.task_id, { shouldCancel: () => unmounted })
+      if (unmounted) return
       if (waited.outcome === 'pending') {
         pendingTaskId.value = waited.taskId
         createMessage.value = waited.reason
@@ -290,17 +299,19 @@ async function createIsolate() {
       pendingTaskId.value = ''
     } else if (canPropose.value) {
       await api.proposeWetlab({ kind: 'isolate_create', ...payload })
+      if (unmounted) return
       createMessage.value = `已提交新建菌株提案：${isolateId}，等待审核`
     } else {
       throw new Error('当前角色无提交权限')
     }
+    if (unmounted) return
     newIsolate.value = { isolate_id: '', specimen_id: '', lineage_id: '', passage: '' }
     createOpen.value = false
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '创建菌株失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '创建菌株失败'
   } finally {
-    creating.value = false
+    if (!unmounted) creating.value = false
   }
 }
 
@@ -349,6 +360,8 @@ onMounted(() => {
   void load()
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  requestGuard.invalidate()
   if (timer) clearTimeout(timer)
 })
 </script>
@@ -357,13 +370,13 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
-        <div v-if="species" class="inline-actions" style="margin-bottom: 8px">
+        <div v-if="species" class="inline-actions" style="margin-bottom: 10px">
           <RouterLink to="/isolates" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
             全部物种
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="circle-dot" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="circle-dot" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title inline-actions">
           <SpeciesName v-if="species" :value="species" />
           <span v-else>菌株</span>
@@ -396,12 +409,12 @@ onBeforeUnmount(() => {
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
-    <section v-if="canEdit && createOpen" class="card card--pad" style="margin-bottom: 16px">
+    <section v-if="canEdit && createOpen" class="card" style="margin-bottom: 20px">
       <div class="card__head">
         <h2 class="card__title"><Icon name="plus" /> 新建菌株</h2>
         <span class="card__hint">可先创建空菌株，再关联测序数据或补充湿实验信息</span>
       </div>
-      <form class="form" @submit.prevent="createIsolate">
+      <form class="card__body form" @submit.prevent="createIsolate">
         <div class="meta-grid">
           <div class="field">
             <label class="field__label" for="new-isolate-id">菌株 ID</label>
@@ -453,74 +466,72 @@ onBeforeUnmount(() => {
     </section>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--toolbar">
         <label class="search-mini">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索菌株 / 样本 / 谱系…" />
         </label>
-        <span class="filter-spacer" />
+        <span class="filters__spacer" />
         <span class="card__hint">{{ total }} 株</span>
       </div>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
-      <div v-else-if="rows.length" class="table-wrap">
-        <p
-          v-if="emptyColumnLabels.length && !forcedShow"
-          class="card__hint"
-          style="padding: 8px 12px 0; margin: 0"
-        >
+      <template v-else-if="rows.length">
+        <p v-if="emptyColumnLabels.length && !forcedShow" class="card__hint table-notice">
           本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
           ·
           <button class="link-btn" type="button" @click="forcedShow = true"><Icon name="eye" :size="14" />显示</button>
         </p>
-        <table class="table">
-          <thead>
-            <tr>
-              <SortableTh label="菌株" field="isolate_id" :active="sort" :order="order" hint="菌株编号" @sort="changeSort('isolate_id')" />
-              <SortableTh label="样本" field="specimen_id" :active="sort" :order="order" hint="所属样本编号" @sort="changeSort('specimen_id')" />
-              <SortableTh v-if="showCol('species')" label="物种" field="species" :active="sort" :order="order" hint="结果索引中的物种" @sort="changeSort('species')" />
-              <SortableTh v-if="showCol('st')" label="ST" field="st" :active="sort" :order="order" hint="MLST 序列型" @sort="changeSort('st')" />
-              <SortableTh v-if="showCol('serotype')" label="血清型" field="serotype" :active="sort" :order="order" hint="血清型判定" @sort="changeSort('serotype')" />
-              <SortableTh label="测序数据" field="n_libraries" :active="sort" :order="order" hint="关联的测序数据条数" @sort="changeSort('n_libraries')" />
-              <SortableTh label="结果数" field="n_results" :active="sort" :order="order" hint="结果索引中的分析结果数" @sort="changeSort('n_results')" />
-              <SortableTh v-if="showCol('last')" label="最近分析" field="last_analysis" :active="sort" :order="order" hint="最近一次分析完成时间" @sort="changeSort('last_analysis')" />
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="row in rows"
-              :key="row.isolate_id"
-              class="row-click"
-              tabindex="0"
-              @click="goRow($event, `/isolates/${row.isolate_id}`)"
-              @keydown.enter="goRow($event, `/isolates/${row.isolate_id}`)"
-            >
-              <td data-label="菌株">
-                <RouterLink class="link-cell" :to="`/isolates/${row.isolate_id}`">
-                  <code>{{ row.isolate_id }}</code>
-                </RouterLink>
-              </td>
-              <td data-label="样本">
-                <RouterLink
-                  v-if="row.specimen_id"
-                  class="link-cell"
-                  :to="`/specimens/${row.specimen_id}`"
-                >
-                  {{ row.specimen_id }}
-                </RouterLink>
-                <span v-else class="muted">未关联</span>
-              </td>
-              <td v-if="showCol('species')" data-label="物种"><SpeciesName :value="row.species" /></td>
-              <td v-if="showCol('st')" data-label="ST"><span class="mono">{{ joinOrDash(row.sts) }}</span></td>
-              <td v-if="showCol('serotype')" data-label="血清型">{{ joinOrDash(row.serotypes) }}</td>
-              <td data-label="测序数据"><span class="mono">{{ row.n_libraries ?? 0 }}</span></td>
-              <td data-label="结果数"><span class="mono">{{ row.n_results ?? 0 }}</span></td>
-              <td v-if="showCol('last')" data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <SortableTh label="菌株" field="isolate_id" :active="sort" :order="order" hint="菌株编号" @sort="changeSort('isolate_id')" />
+                <SortableTh label="样本" field="specimen_id" :active="sort" :order="order" hint="所属样本编号" @sort="changeSort('specimen_id')" />
+                <SortableTh v-if="showCol('species')" label="物种" field="species" :active="sort" :order="order" hint="结果索引中的物种" @sort="changeSort('species')" />
+                <SortableTh v-if="showCol('st')" label="ST" field="st" :active="sort" :order="order" hint="MLST 序列型" @sort="changeSort('st')" />
+                <SortableTh v-if="showCol('serotype')" label="血清型" field="serotype" :active="sort" :order="order" hint="血清型判定" @sort="changeSort('serotype')" />
+                <SortableTh class="num" label="测序数据" field="n_libraries" :active="sort" :order="order" hint="关联的测序数据条数" @sort="changeSort('n_libraries')" />
+                <SortableTh class="num" label="结果数" field="n_results" :active="sort" :order="order" hint="结果索引中的分析结果数" @sort="changeSort('n_results')" />
+                <SortableTh v-if="showCol('last')" label="最近分析" field="last_analysis" :active="sort" :order="order" hint="最近一次分析完成时间" @sort="changeSort('last_analysis')" />
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="row in rows"
+                :key="row.isolate_id"
+                class="row-click"
+                tabindex="0"
+                @click="goRow($event, `/isolates/${row.isolate_id}`)"
+                @keydown.enter="goRow($event, `/isolates/${row.isolate_id}`)"
+              >
+                <td data-label="菌株">
+                  <RouterLink class="link-cell" :to="`/isolates/${row.isolate_id}`">
+                    <code>{{ row.isolate_id }}</code>
+                  </RouterLink>
+                </td>
+                <td data-label="样本">
+                  <RouterLink
+                    v-if="row.specimen_id"
+                    class="link-cell"
+                    :to="`/specimens/${row.specimen_id}`"
+                  >
+                    {{ row.specimen_id }}
+                  </RouterLink>
+                  <span v-else class="muted">未关联</span>
+                </td>
+                <td v-if="showCol('species')" data-label="物种"><SpeciesName :value="row.species" /></td>
+                <td v-if="showCol('st')" data-label="ST"><span class="mono">{{ joinOrDash(row.sts) }}</span></td>
+                <td v-if="showCol('serotype')" data-label="血清型">{{ joinOrDash(row.serotypes) }}</td>
+                <td data-label="测序数据" class="num">{{ row.n_libraries ?? 0 }}</td>
+                <td data-label="结果数" class="num">{{ row.n_results ?? 0 }}</td>
+                <td v-if="showCol('last')" data-label="最近分析" class="mono muted">{{ formatDate(row.last_analysis) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
 
       <EmptyState
         v-else-if="!query"
@@ -539,3 +550,12 @@ onBeforeUnmount(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.table-notice {
+  margin: 0;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-soft);
+}
+</style>

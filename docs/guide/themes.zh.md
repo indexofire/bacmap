@@ -1,33 +1,37 @@
 # 控制台主题
 
-Vue 控制台内置四套主题：
+Vue 控制台采用 **FOLIO** 编辑出版风设计系统，收敛为两套内置主题：
 
-- **INK** —— 生物发光观测台（默认）：深海墨绿画布、荧光黄绿交互光、水青/琥珀/珊瑚数据色、
-  编辑体衬线点睛、等宽仪器读数、实时轨道式首页英雄区、侧栏 LOCAL NODE 状态卡与分屏登录页；
-  每页独立图标磁贴，状态徽章、任务类型标签与操作按钮全面图标化
-- **PAPER** —— 清朗浅色文档风格
-- **CONCRETE** —— 瑞士/粗野主义灰色模板（保留自己的海报式英雄区）
-- **MIST** —— 水彩浅色主题：带纸感的卡片在淡紫纸面上，角部有水彩色晕（蓝 / 薰衣草 / 薄荷 /
-  蜜桃 / 玫瑰），标题用衬线体；主色为蓝→紫渐变，状态各有专属色相（蓝 / 琥珀 / 翠绿 / 玫瑰 /
-  石板灰），图表用六色分类调色板、渐变填充与圆角环形段（参考图：`frontend/theme.webp`）
+- **FOLIO**（`light`，默认）—— 暖档案纸底色（`#f6f3ec`）、深墨印刷排版（`#16150f`）、
+  单朱砂红编辑强调色（`#b4371f`）、本地自托管衬线标题与等宽数据、去框化细线 KPI 数据带、
+  8/4 非对称阅读版式、点阵绘图纸流程/DAG 画布与期刊头版式仪表盘
+- **FOLIO NIGHT**（`dark`）—— 暖炭黑纸面（`#121110`）、米白墨色文字与朱红亮色强调
+  （`#f0704f`），在暗光复核环境下保持一致的编辑层级
 
-在 **设置 → 主题** 中切换。选择存入 `localStorage`（`bacmap-theme`），并同步到
-`bacmap-theme` cookie，独立 HTML 报告也会跟随同一主题。
+旧主题 ID `gray` 与 `mist` 继续作为保留别名透明映射至 `light`（FOLIO）；此前保存在
+`localStorage` 中的 `gray`/`mist` 偏好会在加载时自动迁移。
+
+在 **设置 → 主题** 中切换（支持跟随系统浅色/深色偏好）。选择存入 `localStorage`
+（`bacmap-theme`），并同步到 `bacmap-theme` cookie，独立 HTML 报告也会跟随同一主题。
 
 ## 内置主题（开发者）
 
 在 `frontend/src/styles/themes/<id>.css` 新增主题 CSS，在
 `frontend/src/themes.ts` 注册元数据，并在 `frontend/src/main.ts` import 该 CSS。
-dark 使用 `tokens.css` 的基础 token；INK 专属氛围、发光与暗色细节在 `themes/ink.css`
-（限定在 `:root[data-theme="dark"]`）；light/gray/mist 是主题文件。图表读取标准 CSS token，
-因此内置主题只需要 CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台；
-完整视觉系统与 token 表见仓库根目录的 `DESIGN.md`。
+FOLIO（`light`）是 `tokens.css` 中 `:root` 的默认 token 集（配合 `themes/light.css`），
+FOLIO NIGHT（`dark`）位于 `themes/night.css`（严格限定在 `:root[data-theme="dark"]`）；
+旧 `ink.css`、`gray.css`、`mist.css` 已移除。图表读取标准 CSS token，因此内置主题只需要
+CSS 和注册表元数据。用 `pixi run -e web web-build` 重新构建控制台；完整视觉系统与 token 表
+见仓库根目录的 `DESIGN.md`。
 
 图表配色来自主题而非 JavaScript：`lib/themeColors.ts` 读取 `--accent`、六个状态色
-`--st-*-dot`，以及可选的分类调色板 `--chart-1` … `--chart-7`。基础 token 与 MIST 都定义了
-完整调色板（MIST 使用自己的水彩色相），状态环、多色分布条与彩色物种计数标签都依赖这些
-token；未定义的主题自动回落到 `--accent`。主题 CSS 不得引用外部资源（`@import`、
-`url(http…)`、webfont）——控制台是离线优先的（ADR-16），并有契约测试把关。
+`--st-*-dot`，以及分类调色板 `--chart-1` … `--chart-7`（定义于 `tokens.css` 基础 token，
+并在 `themes/night.css` 中适配暗色），驱动状态环、多色分布条与物种图版；未定义的主题自动
+回落到 `--accent`。控制台内置的拉丁与等宽字体（`Newsreader`、`Instrument Sans`、
+`IBM Plex Mono`，OFL-1.1，仅 Latin 子集共 6 个 WOFF2 文件、约 361 KB）随前端产物本地打包，
+中文沿用本地系统字体栈，严格零外部网络请求（ADR-16）。主题 CSS 不得引用外部资源
+（`@import`、`url(http…)`、远程 webfont），第三方主题 CSS 亦不允许使用 `@font-face`——
+契约测试严格把关这两条红线。
 
 ## 第三方主题
 
@@ -73,12 +77,12 @@ ocean.zip
 
 | 字段 | 含义 |
 |---|---|
-| `id` | 小写 slug，`[a-z][a-z0-9-]{1,31}`；保留值：`dark`、`light`、`gray`、`system` |
+| `id` | 小写 slug，`[a-z][a-z0-9-]{1,31}`；保留值：`dark`、`light`、`gray`、`mist`、`system` |
 | `name` | 展示名称（1–60 字符） |
 | `description` | 一行说明（≤240 字符） |
 | `author` / `version` | 主题列表显示的来源信息 |
 | `color_scheme` | `dark` 或 `light`；决定表单/滚动条配色与报告配色 |
-| `order` | 主题列表排序；内置主题为 0、1、2 |
+| `order` | 主题列表排序；内置主题为 0、1 |
 | `swatch` | 主题选择器使用的十六进制颜色 |
 
 ### CSS 约束
@@ -110,6 +114,8 @@ ocean.zip
   --text-2: #c6e2f2;
   --text-3: #89aec4;
   --text-4: #6f92a8;
+  --ink: #eaf6ff;
+  --on-ink: #05131f;
   --accent: #35b6ff;
   --accent-hover: #58c6ff;
   --accent-soft: rgba(53, 182, 255, 0.14);
@@ -143,7 +149,7 @@ ocean.zip
 1. 打开控制台 **设置**。
 2. 管理员点击 **安装第三方主题**，选择 zip。
 3. 安装完成后主题立即出现在列表中并自动选中。
-4. 点击已安装主题右侧的垃圾桶按钮删除；删除当前主题会回退到 INK。
+4. 点击已安装主题右侧的垃圾桶按钮删除；删除当前主题会回退到 FOLIO（`light`）。
    同 ID 主题不能直接覆盖安装，先删除旧版本。
 
 直接打开报告（`/samples/<id>/report`）时，服务端会把已安装主题的 CSS 内联进报告；

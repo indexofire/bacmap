@@ -12,6 +12,16 @@ def _preflight_inputs(wc=None):
         _CONFIG_LOCAL,
         _SAMPLES_FILE,
     ]
+    request_manifest = WORKDIR / ".bacmap_request.json"
+    if request_manifest.is_file():
+        candidates.append(request_manifest)
+    pipeline_manifest_raw = str(os.environ.get("BACMAP_PIPELINE_MANIFEST") or "").strip()
+    if pipeline_manifest_raw:
+        pm_path = Path(pipeline_manifest_raw).expanduser()
+        if not pm_path.is_file() and not pm_path.is_absolute():
+            pm_path = PROJECT_ROOT / pm_path
+        if pm_path.is_file():
+            candidates.append(pm_path)
     try:
         if TOOL_SELECTION_PATH.is_file():
             candidates.append(TOOL_SELECTION_PATH)

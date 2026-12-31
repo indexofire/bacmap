@@ -54,6 +54,43 @@ def _task_types(cfg: dict[str, Any]) -> set[str]:
     return types if types <= allowed else set()
 
 
+_SCRIPT_DAG_OPS = frozenset({"script.python", "env.build"})
+
+
+def _parse_int_limit(cfg: dict[str, Any], key: str, default: int) -> int | None:
+    raw = cfg.get(key, default)
+    if isinstance(raw, (bool, float)):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _research_requires_script_approval(task: Any) -> bool:
+    """True when a research task executes external code/containers/network (fail-closed)."""
+    analysis = str(getattr(task, "analysis", "") or "").strip().lower()
+    if analysis == "session":
+        return False
+    if analysis == "dag":
+        dag = getattr(task, "dag", None)
+        if not isinstance(dag, dict):
+            return True
+        nodes = dag.get("nodes")
+        if not isinstance(nodes, list) or not nodes:
+            return True
+        for node in nodes:
+            if not isinstance(node, dict):
+                return True
+            op_name = str(node.get("op") or "").partition("@")[0].strip().lower()
+            if not op_name or op_name in _SCRIPT_DAG_OPS:
+                return True
+        return False
+    # gaxis (ingest/reproduce), advstats (container execution with caller image),
+    # and any unknown research analysis all fail closed behind allow_scripts.
+    return True
+
+
 def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
     """服务端预授权策略（v1.10.4 起支持按任务类型放宽）。
 
@@ -62,12 +99,14 @@ def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
 
     - ``task_types``：允许自动确认的任务类型；
     - ``allow_directory_ingestion``：允许 ``fasta_dir``/``fastq_dir``；
-    - ``allow_scripts``：允许 ``mine`` 生成的脚本；
+    - ``allow_scripts``：允许 ``mine`` 或研究 DAG/gaxis 执行脚本；
     - ``allow_drafts``：允许 ``write`` 生成的草稿；
     - ``max_tasks``：一个计划中的任务数上限。
 
     配置非法或任一任务不满足策略时返回 False（fail-closed）。
     """
+    if not tasks:
+        return False
     root = _read_config(home)
     plans = root.get("plans", {})
     if not isinstance(plans, dict):
@@ -75,10 +114,9 @@ def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
     cfg = plans.get("auto_confirm", {})
     if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
         return False
-    try:
-        sample_limit = int(cfg.get("max_samples", 20))
-        task_limit = int(cfg.get("max_tasks", 10))
-    except (TypeError, ValueError):
+    sample_limit = _parse_int_limit(cfg, "max_samples", 20)
+    task_limit = _parse_int_limit(cfg, "max_tasks", 10)
+    if sample_limit is None or task_limit is None:
         return False
     if sample_limit < 1 or task_limit < 1 or task_limit > 10 or len(tasks) > task_limit:
         return False
@@ -100,6 +138,10 @@ def auto_confirm_allows(home: Path, tasks: list[Any]) -> bool:
                 return False
         required_flag = {"mine": "allow_scripts", "write": "allow_drafts"}.get(kind)
         if required_flag and not _bool(cfg, required_flag):
+            return False
+        if kind == "research" and _research_requires_script_approval(t) and not _bool(
+            cfg, "allow_scripts"
+        ):
             return False
     return True
 

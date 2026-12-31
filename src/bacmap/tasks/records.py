@@ -13,12 +13,41 @@
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from bacmap.store.strain_metadata import METADATA_FIELDS
+
+
+def _reject_bool_int(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("integer field must not be a boolean")
+    return v
+
+
+def _require_non_blank(v: str) -> str:
+    if "\x00" in v:
+        raise ValueError("value must not contain NUL bytes")
+    cleaned = v.strip()
+    if not cleaned:
+        raise ValueError("value must not be blank")
+    return cleaned
+
+
+def _optional_non_blank(v: str | None) -> str | None:
+    if v is None:
+        return None
+    return _require_non_blank(v)
+
+
+def _clean_id_list(values: list[str]) -> list[str]:
+    out: list[str] = []
+    for item in values:
+        out.append(_require_non_blank(item))
+    return out
 
 
 class RecordKind(StrEnum):
@@ -58,12 +87,30 @@ class MetadataRecord(_RecordModel):
     # 审核通过后把无主数据归属到提交人（空值不改变归属）。
     owner_user_id: str = Field(default="", max_length=64)
 
+    @field_validator("strain_id")
+    @classmethod
+    def _strain_id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
     def model_post_init(self, __context: Any) -> None:
         unknown = sorted(set(self.fields) - set(METADATA_FIELDS))
         if unknown:
             raise ValueError(f"unknown metadata field(s): {unknown}")
         if "strain_id" in self.fields or "sample_id" in self.fields:
             raise ValueError("strain_id/sample_id are top-level, not part of fields")
+        for key, val in self.fields.items():
+            if val is None:
+                continue
+            if not isinstance(val, (str, int, float, bool)):
+                raise ValueError(
+                    f"metadata field {key!r} must be a scalar value, got {type(val).__name__}"
+                )
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"metadata field {key!r} must be a finite number")
+            if isinstance(val, str) and "\x00" in val:
+                raise ValueError(f"metadata field {key!r} must not contain NUL bytes")
+            if key == "patient_age" and isinstance(val, bool):
+                raise ValueError("metadata field 'patient_age' must not be a boolean")
         reserved = set(METADATA_FIELDS) | {"strain_id", "sample_id", "extra"}
         bad_extra = sorted(set(self.extra) & reserved)
         if bad_extra:
@@ -90,6 +137,11 @@ class LabResultRecord(_RecordModel):
     extra: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
     owner_user_id: str = Field(default="", max_length=64)
 
+    @field_validator("strain_id", "category", "test_name", "result")
+    @classmethod
+    def _required_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
 
 class LabResultUpdate(_RecordModel):
     """部分更新一条化验结果；只改给出的字段。"""
@@ -111,6 +163,16 @@ class LabResultUpdate(_RecordModel):
     subject_id: str | None = Field(default=None, max_length=128)
     extra: dict[str, str | int | float | bool | None] | None = None
 
+    @field_validator("result_id")
+    @classmethod
+    def _result_id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
+    @field_validator("category", "test_name", "result")
+    @classmethod
+    def _optional_required_ok(cls, v: str | None) -> str | None:
+        return _optional_non_blank(v)
+
     def model_post_init(self, __context: Any) -> None:
         changed = [
             value
@@ -126,11 +188,21 @@ class LabResultDelete(_RecordModel):
     kind: Literal["lab_result_delete"] = "lab_result_delete"
     result_id: str = Field(min_length=1, max_length=64)
 
+    @field_validator("result_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
 
 class MetadataDelete(_RecordModel):
 
     kind: Literal["metadata_delete"] = "metadata_delete"
     strain_id: str = Field(min_length=1, max_length=128)
+
+    @field_validator("strain_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class SpecimenMetadataDelete(_RecordModel):
@@ -138,11 +210,21 @@ class SpecimenMetadataDelete(_RecordModel):
     kind: Literal["specimen_metadata_delete"] = "specimen_metadata_delete"
     specimen_id: str = Field(min_length=1, max_length=128)
 
+    @field_validator("specimen_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
 
 class LibraryMetadataDelete(_RecordModel):
 
     kind: Literal["library_metadata_delete"] = "library_metadata_delete"
     library_id: str = Field(min_length=1, max_length=128)
+
+    @field_validator("library_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class SpecimenCreate(_RecordModel):
@@ -152,6 +234,11 @@ class SpecimenCreate(_RecordModel):
     origin: str = Field(default="manual", max_length=64)
     note: str = Field(default="", max_length=2000)
     owner_user_id: str = Field(default="", max_length=64)
+
+    @field_validator("specimen_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class IsolateCreate(_RecordModel):
@@ -163,12 +250,27 @@ class IsolateCreate(_RecordModel):
     passage: int | None = Field(default=None, ge=0)
     owner_user_id: str = Field(default="", max_length=64)
 
+    @field_validator("isolate_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
+    @field_validator("passage", mode="before")
+    @classmethod
+    def _no_bool_passage(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
 
 class IsolateDelete(_RecordModel):
     """安全删除空菌株（无测序数据/元数据/化验/GOM/运行记录；经任务层审计写入）。"""
 
     kind: Literal["isolate_delete"] = "isolate_delete"
     isolate_id: str = Field(min_length=1, max_length=128)
+
+    @field_validator("isolate_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class SpecimenDelete(_RecordModel):
@@ -177,6 +279,11 @@ class SpecimenDelete(_RecordModel):
     kind: Literal["specimen_delete"] = "specimen_delete"
     specimen_id: str = Field(min_length=1, max_length=128)
     force: bool = False
+
+    @field_validator("specimen_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class SpecimenMetadataRecord(_RecordModel):
@@ -187,6 +294,11 @@ class SpecimenMetadataRecord(_RecordModel):
     data: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
     replace: bool = False
     owner_user_id: str = Field(default="", max_length=64)
+
+    @field_validator("specimen_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
 
 
 class LibraryMetadataRecord(_RecordModel):
@@ -200,6 +312,11 @@ class LibraryMetadataRecord(_RecordModel):
     replace: bool = False
     owner_user_id: str = Field(default="", max_length=64)
 
+    @field_validator("library_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
 
 class KnowledgeImport(_RecordModel):
 
@@ -212,6 +329,16 @@ class KnowledgeImport(_RecordModel):
     content: str = ""
     entry_kind: Literal["literature", "method", "report"] = "literature"
 
+    @field_validator("title")
+    @classmethod
+    def _title_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
+    @field_validator("year", mode="before")
+    @classmethod
+    def _no_bool_year(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
+
 
 class SpecimenAssign(_RecordModel):
     """把测序数据/菌株关联到样本（v1.10.27 身份模型，经任务层审计写入）。"""
@@ -222,6 +349,16 @@ class SpecimenAssign(_RecordModel):
     datasets: list[str] = Field(default_factory=list)
     owner_user_id: str = Field(default="", max_length=64)
 
+    @field_validator("specimen_id")
+    @classmethod
+    def _id_ok(cls, v: str) -> str:
+        return _require_non_blank(v)
+
+    @field_validator("isolates", "datasets")
+    @classmethod
+    def _items_ok(cls, v: list[str]) -> list[str]:
+        return _clean_id_list(v)
+
     def model_post_init(self, __context: Any) -> None:
         if not self.isolates and not self.datasets:
             raise ValueError("give at least one isolate or dataset to assign")
@@ -231,6 +368,11 @@ class KnowledgeApprove(_RecordModel):
 
     kind: Literal["knowledge_approve"] = "knowledge_approve"
     entry_id: int = Field(ge=1)
+
+    @field_validator("entry_id", mode="before")
+    @classmethod
+    def _no_bool_entry_id(cls, v: Any) -> Any:
+        return _reject_bool_int(v)
 
 
 class BatchRecord(_RecordModel):

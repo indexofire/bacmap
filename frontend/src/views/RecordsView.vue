@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -10,13 +10,17 @@ import { api } from '../api'
 import type { TaskRow } from '../types'
 import { fmtTime, shortId } from '../lib/format'
 import { validateMetadataValue } from '../lib/metadata'
+import { useAuth } from '../composables/useAuth'
 import { useToast } from '../composables/useToast'
 import { useTableSort } from '../composables/useTableSort'
 import { useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToast()
 const router = useRouter()
+const { hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('record.write'))
 const requestGuard = useLatestRequest()
+let unmounted = false
 const tabs = [
   { key: 'metadata', label: '元数据' },
   { key: 'lab', label: '化验结果' },
@@ -58,7 +62,8 @@ function goRow(event: Event, path: string) {
 
 async function loadSchema() {
   try {
-    schema.value = await api.recordSchema()
+    const data = await api.recordSchema()
+    if (!unmounted) schema.value = data
   } catch {
     // 旧服务端没有 schema 接口：退化为只做 key=value 形状校验
   }
@@ -67,16 +72,17 @@ async function loadSchema() {
 async function load() {
   const token = requestGuard.next()
   loading.value = true
+  error.value = ''
   try {
     const page = await api.recordPage(offset.value, limit.value, sort.value, order.value)
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     tasks.value = page.items
     total.value = page.total
   } catch (err) {
-    if (!requestGuard.isCurrent(token)) return
+    if (unmounted || !requestGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载记录任务失败'
   } finally {
-    if (requestGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && requestGuard.isCurrent(token)) loading.value = false
   }
 }
 
@@ -126,7 +132,7 @@ function formProblem(): string {
 }
 
 async function submit() {
-  if (busy.value) return
+  if (busy.value || !canWrite.value || unmounted) return
   const problem = formProblem()
   if (problem) {
     error.value = problem
@@ -142,28 +148,32 @@ async function submit() {
         sample_id: metadata.value.sample_id,
         fields: { ...metadataFields.value },
       })
+      if (unmounted) return
       metadata.value = { strain_id: '', sample_id: '' }
       metadataFields.value = {}
       metadataEditor.value?.reset()
     } else if (active.value === 'lab') {
       task = await api.createRecord('lab', { ...lab.value })
+      if (unmounted) return
       lab.value = { strain_id: '', category: '', test_name: '', result: '', unit: '' }
     } else if (active.value === 'knowledge-import') {
       task = await api.createRecord('knowledge-import', { ...knowledge.value })
+      if (unmounted) return
       knowledge.value = { title: '', identifier: '', content: '' }
     } else {
       task = await api.createRecord('knowledge-approve', {
         entry_id: approve.value.entry_id.trim(),
       })
+      if (unmounted) return
       approve.value = { entry_id: '' }
     }
     toast.ok(`记录任务已提交：${task.task_id.slice(0, 12)}…`)
     offset.value = 0
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '提交记录失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '提交记录失败'
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
 
@@ -176,13 +186,18 @@ onMounted(() => {
   void loadSchema()
   void load()
 })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  requestGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="database" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="database" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">数据记录</h1>
         <p class="pagehead__sub">
           元数据、化验结果与知识库写入都经 record 任务与证据链，不直接改库。
@@ -194,17 +209,21 @@ onMounted(() => {
 
     <div class="detail-grid">
       <section class="card">
-        <div class="filters">
-          <button
-            v-for="tab in tabs"
-            :key="tab.key"
-            type="button"
-            class="chip"
-            :class="{ 'is-active': active === tab.key }"
-            @click="active = tab.key"
-          >
-            {{ tab.label }}
-          </button>
+        <div class="filters filters--toolbar">
+          <div class="filters__scroll" role="tablist" aria-label="记录类型">
+            <button
+              v-for="tab in tabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              :aria-selected="active === tab.key"
+              class="chip"
+              :class="{ 'is-active': active === tab.key }"
+              @click="active = tab.key"
+            >
+              {{ tab.label }}
+            </button>
+          </div>
         </div>
 
         <form class="card__body form" novalidate @submit.prevent="submit">
@@ -226,7 +245,7 @@ onMounted(() => {
                 ref="metadataEditor"
                 v-model="metadataFields"
                 :allowed="schema.metadata"
-                :disabled="busy"
+                :disabled="busy || !canWrite"
               />
               <p class="field__hint">
                 点下方字段名快速添加；日期、年龄、电话有格式校验。
@@ -291,12 +310,13 @@ onMounted(() => {
           </template>
 
           <div class="form__actions">
-            <button class="btn btn--primary" type="submit" :disabled="busy">
+            <button class="btn btn--primary" type="submit" :disabled="busy || !canWrite">
               <span v-if="busy" class="spinner" />
               <Icon v-else name="plus" />
               提交记录任务
             </button>
           </div>
+          <p v-if="!canWrite" class="field__hint">当前账号无 record.write 权限（只读模式）。</p>
         </form>
       </section>
 

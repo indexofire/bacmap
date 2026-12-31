@@ -5,6 +5,7 @@ Strict Red -> Fix -> Green tests covering 12 confirmed defects from Wave 4 Subag
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -138,7 +139,7 @@ def test_w4_s3_2_trace_exchange_st_normalization_skf_relocation_and_species_case
         species_name="Klebsiella pneumoniae",
         profile_key="KPN:k31:default",
         skf_path="/nonexistent/old/home/results/S1/snv/S1.skf",
-        skf_sha256="a" * 64,
+        skf_sha256=hashlib.sha256(b"SKFDATA").hexdigest(),
         gate_status="ok",
         mlst_st="ST-11",
     )

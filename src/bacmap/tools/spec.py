@@ -58,11 +58,10 @@ class ToolResult(BaseModel):
         with errors rendered as ``{"error": ...}``; the typed envelope remains
         available to in-process callers via :attr:`ok`/``error``/``evidence``.
         """
-        if self.data:
-            return dict(self.data)
-        if not self.ok:
-            return {"error": self.error or "tool_error"}
-        return {}
+        payload = dict(self.data)
+        if not self.ok and not payload.get("error"):
+            payload["error"] = self.error or "tool_error"
+        return payload
 
 
 class ToolContext(BaseModel):

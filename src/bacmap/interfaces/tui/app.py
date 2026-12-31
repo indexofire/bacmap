@@ -15,11 +15,12 @@ v1.6（ADR-21）：对话交互已外置到外部 Harness（Hermes / Pi / DSH，
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 from typing import Any, ClassVar, Literal
 
 from rich.text import Text
 from textual import events, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, ScreenStackError
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.theme import Theme
@@ -146,7 +147,7 @@ _HELP = (
     "  本界面只做任务/样本查看与签批；对话与计划请用外部 Harness（Hermes / Pi / DSH）经 MCP，"
     "计划在 `bacmap plan` 或 Web /plans 确认。\n"
     "  斜杠命令：/help /clear /tasks /samples /search <kw> /result <样本> /model "
-    "/approve <ID> [审批人] /analyze <样本> /curate [scope] /quit\n"
+    "/approve <ID> \\[审批人] /analyze <样本> /curate \\[scope] /quit\n"
     "  Leader（Ctrl+G）：i 输入框 · l 任务 · s 样本 · m 端点 · t 主题 · a 签批选中任务 · "
     "h 帮助 · q 退出\n"
     "  其它：Enter 执行命令 · Ctrl+Y 确认签批 · Ctrl+B 侧栏 · Ctrl+R 刷新 · Ctrl+L 清屏"
@@ -232,9 +233,21 @@ class BacmapTUI(App[None]):
 
     def _apply_sidebar(self) -> None:
         visible = self._sidebar_wanted and self.size.width >= _SIDEBAR_MIN_WIDTH
-        self.query_one("#sidebar").set_class(not visible, "hidden")
+        try:
+            self.query_one("#sidebar").set_class(not visible, "hidden")
+        except (NoMatches, ScreenStackError):
+            return
 
     # -- 状态/渲染 ----------------------------------------------------------
+
+    def _safe_call_from_thread(self, fn: Any, *args: Any) -> None:
+        if not self.is_running:
+            return
+        try:
+            self.call_from_thread(fn, *args)
+        except RuntimeError:
+            if self.is_running:
+                raise
 
     @work(thread=True, exclusive=False)
     def _show_endpoint(self) -> None:
@@ -244,24 +257,40 @@ class BacmapTUI(App[None]):
             status = endpoint_status(self.engine)
         except Exception as exc:
             status = f"检查失败（{type(exc).__name__}）"
-        self.call_from_thread(self._logline, f"[#8b949e]LLM 端点：{_esc(status)}[/]")
-        self.call_from_thread(setattr, self, "sub_title", f"LLM · {status}")
+        self._safe_call_from_thread(self._logline, f"[#8b949e]LLM 端点：{_esc(status)}[/]")
+        self._safe_call_from_thread(setattr, self, "sub_title", f"LLM · {_clean(status)}")
 
     @work(thread=True, exclusive=True)
     def refresh_data(self) -> None:
         from bacmap.interfaces.views import sample_rows
 
-        tasks = self.engine.list_tasks(50)
-        samples = sample_rows(self.engine)
-        self.call_from_thread(self._render_tasks, tasks)
-        self.call_from_thread(self._render_samples, samples)
+        try:
+            tasks = self.engine.list_tasks(50)
+            samples = sample_rows(self.engine)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            self._safe_call_from_thread(
+                self._set_hint, f"刷新失败：{_esc(type(exc).__name__)}：{_esc(str(exc)[:120])}"
+            )
+            return
+        self._safe_call_from_thread(self._render_tasks, tasks)
+        self._safe_call_from_thread(self._render_samples, samples)
 
-    @work(thread=True, exclusive=False)
+    @work(thread=True, exclusive=True)
     def refresh_tasks(self) -> None:
-        self.call_from_thread(self._render_tasks, self.engine.list_tasks(50))
+        try:
+            tasks = self.engine.list_tasks(50)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            self._safe_call_from_thread(
+                self._set_hint, f"任务刷新失败：{_esc(type(exc).__name__)}：{_esc(str(exc)[:120])}"
+            )
+            return
+        self._safe_call_from_thread(self._render_tasks, tasks)
 
     def _render_tasks(self, tasks: list[dict[str, Any]]) -> None:
-        table = self.query_one("#tasks-table", DataTable)
+        try:
+            table = self.query_one("#tasks-table", DataTable)
+        except NoMatches:
+            return
         prev = self._selected_key(table)
         table.clear()
         self._tasks_cache = {str(t["task_id"]): dict(t) for t in tasks}
@@ -300,7 +329,10 @@ class BacmapTUI(App[None]):
             self._task_states[tid] = state
 
     def _render_samples(self, rows: list[dict[str, Any]]) -> None:
-        table = self.query_one("#samples-table", DataTable)
+        try:
+            table = self.query_one("#samples-table", DataTable)
+        except NoMatches:
+            return
         prev = self._selected_key(table)
         table.clear()
         for r in rows:
@@ -505,11 +537,15 @@ class BacmapTUI(App[None]):
             if pre_resolved and pre_resolved != raw_id:
                 task_id = TaskId(pre_resolved)
             else:
-                try:
-                    resolved = self.engine.resolve_task_id(raw_id)
-                    task_id = TaskId(str(resolved))
-                except KeyError:
-                    # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
+                resolve_fn = getattr(self.engine, "resolve_task_id", None)
+                if callable(resolve_fn):
+                    try:
+                        resolved = resolve_fn(raw_id)
+                        task_id = TaskId(str(resolved))
+                    except KeyError:
+                        # 非 hex/旧式 ID（或测试替身）：交给 approve 报未知任务，保持既有行为。
+                        task_id = TaskId(raw_id)
+                else:
                     task_id = TaskId(raw_id)
             fallback = pending.get("snapshot")
             snapshot = load_task_snapshot(
@@ -566,10 +602,10 @@ class BacmapTUI(App[None]):
                 f"[green]已签批 {_esc(str(task_id)[:10])} · "
                 f"签名 {_esc(signature)}[/green]"
             )
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
             msg = f"[#f85149]签批失败：{_esc(str(exc))}[/]"
-        self.call_from_thread(self._logline, msg)
-        self.call_from_thread(self.refresh_tasks)
+        self._safe_call_from_thread(self._logline, msg)
+        self._safe_call_from_thread(self.refresh_tasks)
 
     def handle_leader_key(self, event: Any) -> None:
         """Leader 和弦的唯一入口（App.on_key 与 _CommandInput 都转发到这里）。"""
@@ -654,9 +690,16 @@ class BacmapTUI(App[None]):
     def _result_worker(self, sample: str) -> None:
         from bacmap.interfaces.views import report_path, sample_detail
 
-        detail = sample_detail(self.engine.home, sample)
+        try:
+            detail = sample_detail(self.engine.home, sample)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            self._safe_call_from_thread(
+                self._logline,
+                f"[#f85149]读取样本 {_esc(sample)} 失败：{_esc(str(exc)[:200])}[/]",
+            )
+            return
         if detail is None:
-            self.call_from_thread(
+            self._safe_call_from_thread(
                 self._logline, f"[#f85149]样本 {_esc(sample)} 无结果（未完成或不存在）[/]"
             )
             return
@@ -680,7 +723,7 @@ class BacmapTUI(App[None]):
             f"  毒力: {d.get('n_virulence') or d['n_vfdb']}  |  质粒: {d['n_plasmid']}{marks}",
             f"  报告: [underline]{_esc(str(report_path(self.engine, sample)))}[/underline]",
         ]
-        self.call_from_thread(self._logline, "\n".join(lines))
+        self._safe_call_from_thread(self._logline, "\n".join(lines))
 
     def _slash_approve(self, arg: str) -> None:
         """``/approve [任务ID短前缀] [审批人]``——无参时签批任务表选中项。"""
@@ -696,9 +739,17 @@ class BacmapTUI(App[None]):
     def _slash_search(self, query: str) -> None:
         from bacmap.interfaces.views import sample_rows, search_rows
 
-        hits = search_rows(sample_rows(self.engine), query=query)
+        try:
+            hits = search_rows(sample_rows(self.engine), query=query)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            self._safe_call_from_thread(
+                self._logline, f"[#f85149]检索失败：{_esc(str(exc)[:200])}[/]"
+            )
+            return
         text = "、".join(r["sample_id"] for r in hits) or "无命中"
-        self.call_from_thread(self._logline, f"[#8b949e]检索 {_esc(query)!r}：{_esc(text)}[/]")
+        self._safe_call_from_thread(
+            self._logline, f"[#8b949e]检索 {_esc(repr(query))}：{_esc(text)}[/]"
+        )
 
     @work(thread=True, exclusive=False)
     def _slash_submit(self, task_type: str, arg: str) -> None:
@@ -714,7 +765,7 @@ class BacmapTUI(App[None]):
         if task_type == "analyze":
             samples = [s.strip() for s in arg.replace(",", " ").split() if s.strip()]
             if not samples:
-                self.call_from_thread(self._logline, "[#f85149]用法：/analyze <样本ID>[/]")
+                self._safe_call_from_thread(self._logline, "[#f85149]用法：/analyze <样本ID>[/]")
                 return
             params["samples"] = samples
         elif task_type == "curate":
@@ -722,18 +773,18 @@ class BacmapTUI(App[None]):
                 try:
                     raw_scope = json.loads(arg)
                 except ValueError:
-                    self.call_from_thread(self._logline, "[#f85149]scope 不是合法 JSON[/]")
+                    self._safe_call_from_thread(self._logline, "[#f85149]scope 不是合法 JSON[/]")
                     return
                 try:
                     params["scope"] = validate_scope_object(raw_scope)
                 except ValueError:
-                    self.call_from_thread(
+                    self._safe_call_from_thread(
                         self._logline,
                         "[#f85149]scope 必须是 JSON 对象（scope must be a JSON object）[/]",
                     )
                     return
         else:
-            self.call_from_thread(
+            self._safe_call_from_thread(
                 self._logline, f"[#f85149]不支持的任务类型：{_esc(task_type)}[/]"
             )
             return
@@ -741,7 +792,7 @@ class BacmapTUI(App[None]):
             validate_task_params(task_type, params)
             tid = self.engine.submit(TaskType(task_type), params, "tui")
             msg = f"[green]已提交 {_esc(task_type)}：{_esc(tid)}[/green]"
-        except (ValueError, NotImplementedError) as exc:
+        except (ValueError, NotImplementedError, OSError, sqlite3.Error) as exc:
             msg = f"[#f85149]提交失败：{_esc(str(exc))}[/]"
-        self.call_from_thread(self._logline, msg)
-        self.call_from_thread(self.refresh_tasks)
+        self._safe_call_from_thread(self._logline, msg)
+        self._safe_call_from_thread(self.refresh_tasks)

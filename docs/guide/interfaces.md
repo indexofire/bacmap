@@ -21,14 +21,15 @@ built-in chat) drafts a plan that a human confirms on `/plans` or via CLI; the T
 `提交任务` drawer remains the explicit manual `analyze`/`curate` entry point and does not replace
 plans. The top bar deliberately has no global “新建任务” shortcut.
 
-The console ships **INK / PAPER / CONCRETE / MIST themes**: the theme picker in **Settings**
-switches instantly and persists the choice in `localStorage` (`bacmap-theme`). **INK** is the
-default **bioluminescent observatory** — deep blue-green ink canvas, chartreuse interaction light,
-aqua/amber/coral data hues, editorial serif accents, mono instrument readouts, a local-node status
-card and the orbital dashboard hero. **PAPER** is a calm light document surface, **CONCRETE** is a
-Swiss/brutalist gray template (grid paper, hard rules, Helvetica display, monospaced data,
-split-screen dashboard poster), and **MIST** is a pastel watercolor light theme with soft blue,
-lavender, mint and peach washes on paper white. Charts and sample HTML reports follow the theme:
+The console ships two curated built-in themes under the **FOLIO** Editorial Research Journal
+design system: the theme picker in **Settings** switches instantly (including system preference)
+and persists the choice in `localStorage` (`bacmap-theme`). **FOLIO** (`light`, default) pairs
+warm archival paper (`#f6f3ec`) with deep ink typography (`#16150f`), a single vermilion accent
+(`#b4371f`), self-hosted Latin/mono typography (zero remote network requests, ADR-16), unboxed
+hairline KPI ribbons, asymmetric 8/4 reading layouts, and drafting-paper pipeline/DAG canvases.
+**FOLIO NIGHT** (`dark`) translates the same editorial hierarchy onto warm charcoal (`#121110`)
+with a luminous vermilion accent (`#f0704f`). Legacy `gray` and `mist` theme IDs remain reserved
+aliases that map transparently to `light`. Charts and sample HTML reports follow the theme:
 console links pass the current theme id, and direct report URLs fall back to the `bacmap-theme`
 cookie set by the console. Administrators can install global third-party themes from **Settings**;
 see [Console Themes](themes.md) for the package format and CSS contract.

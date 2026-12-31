@@ -12,7 +12,10 @@ mining/citation（第 10 步，citation 后端为 store.knowledge 持久知识�
 from __future__ import annotations
 
 import logging
+import math
 import re
+from collections import deque
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -138,6 +141,46 @@ def evaluate_analysis_claims(
             evaluated_at=now,
         )
 
+    from bacmap.core.analysis.genome_qc import (
+        extract_genome_qc_from_summary,
+        is_red_genome_summary,
+    )
+
+    raw_red = _raw_red_genome_qc(summary, steps)
+    if is_red_genome_summary(summary) or raw_red is not None:
+        gqc = extract_genome_qc_from_summary(summary)
+        raw_reasons = raw_red.get("reasons") if raw_red is not None else None
+        reasons = (
+            list(gqc.reasons)
+            if gqc is not None
+            else (
+                [str(item) for item in raw_reasons]
+                if isinstance(raw_reasons, list) and raw_reasons
+                else ["CheckM2 质控未通过（红色）"]
+            )
+        )
+        return GateResult(
+            gate="analysis_claims",
+            verdict=GateVerdict.REJECT,
+            details={
+                "reason": "genome_qc_red",
+                "sample_id": sample_id,
+                "qc_status": "red",
+                "completeness": (
+                    gqc.completeness
+                    if gqc is not None
+                    else (raw_red.get("completeness") if raw_red is not None else None)
+                ),
+                "contamination": (
+                    gqc.contamination
+                    if gqc is not None
+                    else (raw_red.get("contamination") if raw_red is not None else None)
+                ),
+                "reasons": reasons,
+            },
+            evaluated_at=now,
+        )
+
     species = ""
     sp = steps.get("species", {}) or {}
     if isinstance(sp, dict):
@@ -253,6 +296,69 @@ def _canonical_species(value: str) -> str:
     return canonical_from_verdict(raw)
 
 
+def _raw_red_genome_qc(
+    summary: dict[str, Any], steps: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Detect minimal ``genome_qc`` red dicts even when ``label`` is omitted."""
+    for candidate in (summary.get("genome_qc"), steps.get("genome_qc")):
+        if (
+            isinstance(candidate, dict)
+            and str(candidate.get("status") or "").strip().lower() == "red"
+        ):
+            return candidate
+    return None
+
+
+_MAX_D4_SCAN_DEPTH = 16
+_D4_DEPTH_SENTINEL = "<max_depth_exceeded>"
+_D4_CYCLE_SENTINEL = "<cyclic_reference>"
+
+
+def _non_empty_field(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(
+        value, (Mapping, list, tuple, set, frozenset, deque, bytes, bytearray)
+    ):
+        return False
+    return bool(str(value).strip())
+
+
+def _find_d4_keys(
+    obj: Any,
+    *,
+    depth: int = 0,
+    _active: set[int] | None = None,
+) -> set[str]:
+    is_mapping = isinstance(obj, Mapping)
+    is_seq = isinstance(obj, (list, tuple, set, frozenset, deque))
+    if not (is_mapping or is_seq):
+        return set()
+    if depth > _MAX_D4_SCAN_DEPTH:
+        return {_D4_DEPTH_SENTINEL}
+    oid = id(obj)
+    active = _active if _active is not None else set()
+    if oid in active:
+        return {_D4_CYCLE_SENTINEL}
+    found: set[str] = set()
+    active.add(oid)
+    try:
+        if is_mapping:
+            for key, val in obj.items():
+                key_s = str(key)
+                if key_s.strip().lower() in _D4_KEYS_FOLD:
+                    found.add(key_s)
+                found.update(_find_d4_keys(val, depth=depth + 1, _active=active))
+        else:
+            for item in obj:
+                found.update(_find_d4_keys(item, depth=depth + 1, _active=active))
+    finally:
+        active.discard(oid)
+    return found
+
+
 def _record_list(value: Any) -> list[dict[str, Any]]:
     """把候选/产物字段收敛为 dict 列表；调用方必须同时对非 dict 项记问题
     （门按 fail-closed 处理：畸形候选 → REJECT，而非静默丢弃或抛异常）。"""
@@ -286,6 +392,11 @@ def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:  # noqa:
         not isinstance(item, dict) for item in raw_strains
     ):
         problems.append("malformed_strains")
+    top_leaked = sorted(
+        _find_d4_keys({k: v for k, v in candidate.items() if k != "strains"})
+    )
+    if top_leaked:
+        problems.append(f"d4_leak:manifest:{top_leaked}")
     seen: set[str] = set()
     for rec in strains:
         raw_sid = rec.get("strain_id", "")
@@ -300,17 +411,13 @@ def evaluate_baseline_release(candidate: dict[str, Any]) -> GateResult:  # noqa:
         species = str(f.get("species", "")).strip()
         if _canonical_species(species) == SPECIES_UNKNOWN:
             problems.append(f"species:{sid}")
-        if not f.get("isolation_date"):
+        if not _non_empty_field(f.get("isolation_date")):
             problems.append(f"isolation_date:{sid}")
-        if not f.get("sample_source"):
+        if not _non_empty_field(f.get("sample_source")):
             problems.append(f"sample_source:{sid}")
-        if not (f.get("province") or f.get("city")):
+        if not (_non_empty_field(f.get("province")) or _non_empty_field(f.get("city"))):
             problems.append(f"region:{sid}")
-        leaked = sorted(
-            str(key)
-            for key in f
-            if str(key).strip().lower() in _D4_KEYS_FOLD
-        )
+        leaked = sorted(_find_d4_keys(rec))
         if leaked:
             problems.append(f"d4_leak:{sid}:{leaked}")
     if not strains:
@@ -374,25 +481,27 @@ def evaluate_mining(payload: dict[str, Any]) -> GateResult:
     return GateResult(gate="mining", verdict=verdict, details=details, evaluated_at=now)
 
 
-_CITE_RE = re.compile(r"PMID:\s?(\d{6,9})|\[(\d{4,8})\]", re.IGNORECASE)
+_CITE_RE = re.compile(r"PMID(?::\s*|\s+)(\d{6,9})|\[(\d{4,9})\]", re.IGNORECASE)
 _DOI_RE = re.compile(r"(?<![0-9A-Za-z.])(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 _KNOWN_PMID_RE = re.compile(r"(?i)^pmid[:\s]*(\d+)$")
+_KNOWN_DOI_PREFIX_RE = re.compile(r"(?i)^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)")
 
 
 def _normalize_known(citation: str) -> str:
     """知识库侧标识符归一，与成稿侧提取结果可比：
-    - ``PMID:12345678`` / ``pmid 12345678`` → ``12345678``（纯数字）
+    - ``PMID:12345678`` / ``pmid 12345678`` / ``[PMID:12345678]`` → ``12345678``（纯数字）
     - 方括号包裹 ``[12345678]`` → ``12345678``
-    - DOI（``10.…``）→ 小写
+    - DOI（``10.…`` / ``doi:10.…`` / ``https://doi.org/10.…``）→ 小写
     """
     k = str(citation).strip()
+    if k.startswith("[") and k.endswith("]"):
+        k = k[1:-1].strip()
     m = _KNOWN_PMID_RE.match(k)
     if m:
         return m.group(1)
-    if k.startswith("[") and k.endswith("]"):
-        k = k[1:-1].strip()
+    k = _KNOWN_DOI_PREFIX_RE.sub("", k).strip()
     if k[:3].lower() == "10.":
-        return k.lower()
+        return k.rstrip(".,;:)]}。，；：）】》〉」』").lower()
     return k
 
 
@@ -410,6 +519,17 @@ def evaluate_citation(payload: dict[str, Any]) -> GateResult:
     if bypass is not None:
         return bypass
     now = datetime.now(UTC)
+    if not isinstance(payload, dict):
+        return GateResult(
+            gate="citation",
+            verdict=GateVerdict.REJECT,
+            details={
+                "reason": "malformed_payload",
+                "citations_found": [],
+                "unknown": [],
+            },
+            evaluated_at=now,
+        )
     draft = str(payload.get("draft", ""))
     known_raw = payload.get("known_citations", [])
     known = {

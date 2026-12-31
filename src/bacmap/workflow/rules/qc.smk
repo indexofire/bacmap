@@ -2,11 +2,12 @@ import sys
 
 # Step 1: fastp 质控 (project.md §7.1 step 1)
 
-FASTP_Q = config["tools"]["fastp"]["qualified_quality_phred"]
-FASTP_LEN = config["tools"]["fastp"]["length_required"]
+_FASTP_CFG = (config.get("tools") or {}).get("fastp") or {}
+FASTP_Q = _FASTP_CFG.get("qualified_quality_phred", 20)
+FASTP_LEN = _FASTP_CFG.get("length_required", 50)
 FASTP_ADAPTER_FLAG = (
     "--detect_adapter_for_pe"
-    if bool(config["tools"]["fastp"].get("detect_adapter_for_pe", True))
+    if bool(_FASTP_CFG.get("detect_adapter_for_pe", True))
     else ""
 )
 

@@ -80,27 +80,6 @@ def _record(
                 if not changed:
                     conn.execute("ROLLBACK")
                     return
-                row = conn.execute(
-                    "SELECT state, current_step, task_type, created_at, updated_at"
-                    " FROM tasks WHERE task_id = ?",
-                    (task_id,),
-                ).fetchone()
-                if row is not None:
-                    state = str(row["state"])
-                    try:
-                        from bacmap.tasks.progress import compute as compute_progress
-
-                        raw = compute_progress(conn, row).get("progress_pct")
-                        progress_pct = (
-                            int(raw) if isinstance(raw, (int, float)) else None
-                        )
-                    except Exception:  # 进度计算失败不回滚 current_step 更新
-                        logger.warning(
-                            "progress compute failed for %s/%s",
-                            task_id,
-                            step,
-                            exc_info=True,
-                        )
                 # 观察性事件/通知：各自 SAVEPOINT，失败不回滚 task.current_step。
                 try:
                     conn.execute("SAVEPOINT ev_step")
@@ -120,6 +99,27 @@ def _record(
                         "step event append failed for %s/%s", task_id, step, exc_info=True
                     )
                 if notify:
+                    row = conn.execute(
+                        "SELECT state, current_step, task_type, created_at, updated_at"
+                        " FROM tasks WHERE task_id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    if row is not None:
+                        state = str(row["state"])
+                        try:
+                            from bacmap.tasks.progress import compute as compute_progress
+
+                            raw = compute_progress(conn, row).get("progress_pct")
+                            progress_pct = (
+                                int(raw) if isinstance(raw, (int, float)) else None
+                            )
+                        except Exception:  # 进度计算失败不回滚 current_step 更新
+                            logger.warning(
+                                "progress compute failed for %s/%s",
+                                task_id,
+                                step,
+                                exc_info=True,
+                            )
                     try:
                         from bacmap.tasks import notifications
 

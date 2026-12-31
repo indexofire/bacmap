@@ -24,6 +24,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,10 @@ from bacmap.store._sqlite import connect_sqlite
 
 _CHUNK = 8 * 1024 * 1024
 _CLASS_RANK = {"D0": 0, "D1": 1, "D2": 2, "D3": 3, "D4": 4}
+# 同内核粗粒度时钟滴答（约 1–4 ms）内原地等长改写可能共享相同 mtime_ns/ctime_ns；
+# 仅当目标最近修改时间早于当前时刻至少 50 ms 时才允许跨路径复用无锁预校验指纹。
+_RACY_STAT_WINDOW_NS = 50_000_000
+_DatasetFingerprint = tuple[tuple[str, int, int, int, int, int], ...]
 
 # 仅作为 GOM 迁移 1 的基线 DDL 来源引用；DatasetRegistry 自身绝不执行这些 DDL。
 _SCHEMA = [
@@ -57,12 +62,56 @@ _SCHEMA = [
 ]
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
+def _hash_regular_file(path: Path) -> tuple[str, os.stat_result]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"cannot open regular dataset file {path}: {exc}") from exc
+    fh = None
+    try:
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
+            raise ValueError(f"dataset file is not regular: {path}")
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+        h = hashlib.sha256()
+        bytes_read = 0
         for chunk in iter(lambda: fh.read(_CHUNK), b""):
             h.update(chunk)
-    return h.hexdigest()
+            bytes_read += len(chunk)
+        st_after = os.fstat(fh.fileno())
+        if bytes_read != int(st_before.st_size) or (
+            int(st_before.st_dev),
+            int(st_before.st_ino),
+            int(st_before.st_size),
+            int(st_before.st_mtime_ns),
+            int(st_before.st_ctime_ns),
+        ) != (
+            int(st_after.st_dev),
+            int(st_after.st_ino),
+            int(st_after.st_size),
+            int(st_after.st_mtime_ns),
+            int(st_after.st_ctime_ns),
+        ):
+            raise ValueError(f"dataset file changed while hashing: {path}")
+        return h.hexdigest(), st_after
+    finally:
+        if fh is not None:
+            fh.close()
+        elif fd >= 0:
+            os.close(fd)
+
+
+def _sha256_file(path: Path) -> str:
+    digest, _ = _hash_regular_file(path)
+    return digest
 
 
 def _manifest_sha256(entries: list[dict[str, Any]]) -> str:
@@ -131,6 +180,102 @@ def _collect_regular_files(root: Path, kind: str) -> list[tuple[Path, str]]:
     return files
 
 
+def _dataset_fingerprint(root: Path, kind: str) -> _DatasetFingerprint:
+    """无符号链接跟随的 lstat 结构指纹，覆盖文件或目录树内全部目录与常规文件。"""
+    root_stat = os.lstat(root)
+    if kind == "file":
+        if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISREG(root_stat.st_mode):
+            raise ValueError(f"dataset path is not a regular file: {root}")
+        return (
+            (
+                ".",
+                int(root_stat.st_dev),
+                int(root_stat.st_ino),
+                int(root_stat.st_mtime_ns),
+                int(root_stat.st_ctime_ns),
+                int(root_stat.st_size),
+            ),
+        )
+    if kind != "dir":
+        raise ValueError(f"unsupported dataset kind: {kind!r}")
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise ValueError(f"dataset path is not a directory: {root}")
+    items: list[tuple[str, int, int, int, int, int]] = [
+        (
+            ".",
+            int(root_stat.st_dev),
+            int(root_stat.st_ino),
+            int(root_stat.st_mtime_ns),
+            int(root_stat.st_ctime_ns),
+            int(root_stat.st_size),
+        )
+    ]
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as iterator:
+            entries = list(iterator)
+        for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            mode = st.st_mode
+            path = Path(entry.path)
+            if stat.S_ISLNK(mode):
+                raise ValueError(
+                    f"symbolic link is not allowed in dataset directory: {entry.path}"
+                )
+            rel = str(path.relative_to(root))
+            if stat.S_ISDIR(mode):
+                stack.append(path)
+                items.append(
+                    (
+                        f"d:{rel}",
+                        int(st.st_dev),
+                        int(st.st_ino),
+                        int(st.st_mtime_ns),
+                        int(st.st_ctime_ns),
+                        int(st.st_size),
+                    )
+                )
+            elif stat.S_ISREG(mode):
+                items.append(
+                    (
+                        f"f:{rel}",
+                        int(st.st_dev),
+                        int(st.st_ino),
+                        int(st.st_mtime_ns),
+                        int(st.st_ctime_ns),
+                        int(st.st_size),
+                    )
+                )
+            else:
+                raise ValueError(
+                    f"special file is not allowed in dataset directory: {entry.path}"
+                )
+    items.sort(key=lambda item: item[0])
+    return tuple(items)
+
+
+def _fingerprint_is_settled(fp: _DatasetFingerprint, now_ns: int) -> bool:
+    """检查指纹内所有条目均早于粗粒度时钟抖动窗口，排除同滴答等长原地篡改。"""
+    return all(
+        now_ns - max(mtime_ns, ctime_ns) >= _RACY_STAT_WINDOW_NS
+        for _, _, _, mtime_ns, ctime_ns, _ in fp
+    )
+
+
+def _fingerprint_regular_stats(fp: _DatasetFingerprint, kind: str) -> tuple[int, int]:
+    """返回指纹内常规文件的 ``(文件数, 总字节数)``。"""
+    if kind == "file":
+        return (1, fp[0][5]) if fp else (0, 0)
+    count = 0
+    total = 0
+    for tag, _, _, _, _, size in fp:
+        if tag.startswith("f:"):
+            count += 1
+            total += size
+    return count, total
+
+
 def _hash_dataset(
     root: Path, kind: str
 ) -> tuple[list[dict[str, Any]], str, int]:
@@ -139,17 +284,12 @@ def _hash_dataset(
         raise ValueError(f"dataset path has no files: {root}")
     entries: list[dict[str, Any]] = []
     for path, rel in files:
-        try:
-            st = os.lstat(path)
-        except OSError as exc:
-            raise ValueError(f"cannot inspect dataset file {path}: {exc}") from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"dataset file is not regular: {path}")
+        digest, st = _hash_regular_file(path)
         entries.append(
             {
                 "relpath": rel,
                 "size": int(st.st_size),
-                "sha256": _sha256_file(path),
+                "sha256": digest,
                 "type": "regular",
                 "device": int(st.st_dev),
                 "inode": int(st.st_ino),
@@ -217,6 +357,53 @@ class DatasetRegistry:
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.close()
 
+    def _precheck_candidates(
+        self,
+        *,
+        manifest: str,
+        kind: str,
+        resolved: Path,
+        total: int,
+        src_fp_after: _DatasetFingerprint,
+    ) -> tuple[dict[str, _DatasetFingerprint], dict[str, _DatasetFingerprint]]:
+        """先在无锁状态下哈希校验既有候选，避免持 BEGIN IMMEDIATE 锁期间做重 I/O。"""
+        pre_candidates = self._conn.execute(
+            "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
+            " ORDER BY registered_at ASC, dataset_id ASC",
+            (manifest, kind),
+        ).fetchall()
+        verified_ids: dict[str, _DatasetFingerprint] = {}
+        invalid_ids: dict[str, _DatasetFingerprint] = {}
+        for row in pre_candidates:
+            ds_cand = self._row(row)
+            cand_path = Path(ds_cand.resolved_path)
+            # 幂等重登记同一路径：已刚刚完成全量哈希，无需再二次重读重算。
+            if cand_path == resolved and ds_cand.total_size == total:
+                verified_ids[ds_cand.dataset_id] = src_fp_after
+                break
+            try:
+                fp_before = _dataset_fingerprint(cand_path, ds_cand.kind)
+            except (OSError, ValueError):
+                continue
+            file_count, fp_total = _fingerprint_regular_stats(fp_before, ds_cand.kind)
+            if file_count == 0 or fp_total != ds_cand.total_size:
+                if _fingerprint_is_settled(fp_before, time.time_ns()):
+                    invalid_ids[ds_cand.dataset_id] = fp_before
+                continue
+            is_valid = self._candidate_valid(row)
+            try:
+                fp_after = _dataset_fingerprint(cand_path, ds_cand.kind)
+            except (OSError, ValueError):
+                continue
+            if fp_before == fp_after and _fingerprint_is_settled(
+                fp_after, time.time_ns()
+            ):
+                if is_valid:
+                    verified_ids[ds_cand.dataset_id] = fp_after
+                    break
+                invalid_ids[ds_cand.dataset_id] = fp_after
+        return verified_ids, invalid_ids
+
     # ------------------------------------------------------------------ 登记
     def register(
         self, source_path: str | Path, *, registered_by: str, data_class: str = "D3"
@@ -239,38 +426,18 @@ class DatasetRegistry:
             raise ValueError(
                 f"dataset path must be a regular file or directory: {resolved}"
             )
+        src_fp_before = _dataset_fingerprint(resolved, kind)
         entries, manifest, total = _hash_dataset(resolved, kind)
-        # 先在无锁状态下哈希校验既有候选，避免持 BEGIN IMMEDIATE 锁期间做重 I/O。
-        pre_candidates = self._conn.execute(
-            "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
-            " ORDER BY registered_at ASC, dataset_id ASC",
-            (manifest, kind),
-        ).fetchall()
-        verified_ids: dict[str, tuple[int, int, int, int]] = {}
-        for row in pre_candidates:
-            ds_cand = self._row(row)
-            cand_path = Path(ds_cand.resolved_path)
-            try:
-                st_before = cand_path.stat()
-            except OSError:
-                continue
-            if self._candidate_valid(row):
-                try:
-                    st_after = cand_path.stat()
-                except OSError:
-                    continue
-                if (
-                    st_before.st_dev == st_after.st_dev
-                    and st_before.st_ino == st_after.st_ino
-                    and st_before.st_mtime_ns == st_after.st_mtime_ns
-                    and st_before.st_size == st_after.st_size
-                ):
-                    verified_ids[ds_cand.dataset_id] = (
-                        st_after.st_dev,
-                        st_after.st_ino,
-                        st_after.st_mtime_ns,
-                        st_after.st_size,
-                    )
+        src_fp_after = _dataset_fingerprint(resolved, kind)
+        if src_fp_before != src_fp_after:
+            raise ValueError(f"dataset changed during hashing: {resolved}")
+        verified_ids, invalid_ids = self._precheck_candidates(
+            manifest=manifest,
+            kind=kind,
+            resolved=resolved,
+            total=total,
+            src_fp_after=src_fp_after,
+        )
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             result = self._register_locked(
@@ -283,6 +450,8 @@ class DatasetRegistry:
                 registered_by=registered_by,
                 data_class=data_class,
                 verified_ids=verified_ids,
+                invalid_ids=invalid_ids,
+                src_fp=src_fp_after,
             )
             self._conn.execute("COMMIT")
             return result
@@ -293,11 +462,43 @@ class DatasetRegistry:
 
     def _candidate_valid(self, row: sqlite3.Row) -> bool:
         ds = self._row(row)
+        cand_path = Path(ds.resolved_path)
         try:
-            _, manifest, total = _hash_dataset(Path(ds.resolved_path), ds.kind)
+            fp = _dataset_fingerprint(cand_path, ds.kind)
+            file_count, fp_total = _fingerprint_regular_stats(fp, ds.kind)
+            if file_count == 0 or fp_total != ds.total_size:
+                return False
+            _, manifest, total = _hash_dataset(cand_path, ds.kind)
         except (OSError, ValueError):
             return False
         return manifest == ds.manifest_sha256 and total == ds.total_size
+
+    @staticmethod
+    def _verify_root_for_insert(
+        resolved: Path,
+        kind: str,
+        src_fp: _DatasetFingerprint | None,
+    ) -> os.stat_result:
+        try:
+            current_fp = _dataset_fingerprint(resolved, kind)
+            st = os.lstat(resolved)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(
+                f"dataset path changed during registration: {resolved}: {exc}"
+            ) from exc
+        if src_fp is not None and current_fp != src_fp:
+            raise ValueError(f"dataset changed during registration: {resolved}")
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or (kind == "dir" and not stat.S_ISDIR(st.st_mode))
+            or (kind == "file" and not stat.S_ISREG(st.st_mode))
+        ):
+            raise ValueError(
+                f"dataset path changed type during registration: {resolved}"
+            )
+        return st
 
     def _register_locked(
         self,
@@ -310,7 +511,9 @@ class DatasetRegistry:
         total: int,
         registered_by: str,
         data_class: str,
-        verified_ids: dict[str, tuple[int, int, int, int]] | None = None,
+        verified_ids: dict[str, _DatasetFingerprint] | None = None,
+        invalid_ids: dict[str, _DatasetFingerprint] | None = None,
+        src_fp: _DatasetFingerprint | None = None,
     ) -> Dataset:
         candidates = self._conn.execute(
             "SELECT * FROM datasets WHERE manifest_sha256 = ? AND kind = ?"
@@ -319,20 +522,22 @@ class DatasetRegistry:
         ).fetchall()
         for row in candidates:
             cand_id = str(row["dataset_id"])
+            cand_path = Path(str(row["resolved_path"]))
             fp = verified_ids.get(cand_id) if verified_ids else None
             valid = False
             if fp is not None:
                 try:
-                    st_now = Path(str(row["resolved_path"])).stat()
-                    valid = (
-                        st_now.st_dev,
-                        st_now.st_ino,
-                        st_now.st_mtime_ns,
-                        st_now.st_size,
-                    ) == fp
-                except OSError:
+                    valid = _dataset_fingerprint(cand_path, kind) == fp
+                except (OSError, ValueError):
                     valid = False
             if not valid:
+                invalid_fp = invalid_ids.get(cand_id) if invalid_ids else None
+                if invalid_fp is not None:
+                    try:
+                        if _dataset_fingerprint(cand_path, kind) == invalid_fp:
+                            continue
+                    except (OSError, ValueError):
+                        continue
                 valid = self._candidate_valid(row)
             if not valid:
                 continue
@@ -356,7 +561,7 @@ class DatasetRegistry:
                 )
             return updated
 
-        st = resolved.stat()
+        st = self._verify_root_for_insert(resolved, kind, src_fp)
         base_id = f"ds-{kind}-{manifest[:16]}"
         dataset_id = base_id
         if self.get(dataset_id) is not None:
@@ -406,11 +611,8 @@ class DatasetRegistry:
         ).fetchall()
         return [self._row(r) for r in rows]
 
-    def check(self, dataset_id: str) -> tuple[bool, str]:
-        """只读重算清单并比对（不改写数据库），返回 ``(ok, status)``。"""
-        ds = self.get(dataset_id)
-        if ds is None:
-            return False, "missing"
+    @staticmethod
+    def _check_dataset(ds: Dataset) -> tuple[bool, str]:
         root = Path(ds.resolved_path)
         try:
             _, manifest, total = _hash_dataset(root, ds.kind)
@@ -421,13 +623,21 @@ class DatasetRegistry:
         ok = manifest == ds.manifest_sha256 and total == ds.total_size
         return ok, ("registered" if ok else "changed")
 
+    def check(self, dataset_id: str) -> tuple[bool, str]:
+        """只读重算清单并比对（不改写数据库），返回 ``(ok, status)``。"""
+        ds = self.get(dataset_id)
+        if ds is None:
+            return False, "missing"
+        return self._check_dataset(ds)
+
     def verify(self, dataset_id: str) -> bool:
         """重算清单并比对；路径缺失/内容变化时更新 status，返回是否与登记一致。"""
         ds = self.get(dataset_id)
         if ds is None:
             return False
-        ok, status = self.check(dataset_id)
-        self._set_status(dataset_id, status)
+        ok, status = self._check_dataset(ds)
+        if ds.status != status:
+            self._set_status(dataset_id, status)
         return ok
 
     def _set_status(self, dataset_id: str, status: str) -> None:
@@ -443,14 +653,14 @@ class DatasetRegistry:
         ds = self.get(dataset_id)
         if ds is None:
             raise KeyError(f"unknown dataset: {dataset_id}")
-        ok = self.verify(dataset_id)
-        current = self.get(dataset_id)
-        if not ok or current is None or current.status != "registered":
-            status = current.status if current is not None else "missing"
+        ok, status = self._check_dataset(ds)
+        if ds.status != status:
+            self._set_status(dataset_id, status)
+        if not ok or status != "registered":
             raise ValueError(
                 f"dataset {dataset_id} is {status}; refusing to mount unverified data"
             )
-        return {current.resolved_path: current.mount_guest}
+        return {ds.resolved_path: ds.mount_guest}
 
     def _row(self, row: sqlite3.Row) -> Dataset:
         return Dataset(

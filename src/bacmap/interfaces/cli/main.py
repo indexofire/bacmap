@@ -24,20 +24,30 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json as _json
+import math
 import os
 import signal
 import sys
+import tempfile
 from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
 
 from bacmap.config import BACMAP_HOME
-from bacmap.core.analysis.species_modes import SPECIES_MODES
+from bacmap.core.analysis.species_modes import (
+    SPECIES_MODES,
+    normalize_species_mode,
+    parse_species_dbs,
+)
 from bacmap.core.tool_selection import SelectionError
 from bacmap.interfaces.cli import selection as selection_cli
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print, sanitize_terminal_text
+from bacmap.interfaces.cli.terminal import (
+    safe_print,
+    safe_print_json,
+    sanitize_terminal_text,
+)
 from bacmap.interfaces.i18n import T
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -64,7 +74,26 @@ def _engine(home: str) -> Any:
 
 
 def _emit_json(data: Any) -> None:
-    safe_print(_json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    safe_print_json(data, indent=2, default=str)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _console() -> Any:
@@ -89,10 +118,61 @@ def _safe(value: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _validate_port(raw_port: Any) -> int:
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+        raise SystemExit(
+            T(
+                f"invalid --port {raw_port!r}; expected 1-65535",
+                f"无效 --port {raw_port!r}；范围应为 1-65535",
+            )
+        )
+    return raw_port
+
+
+def _parse_port_arg(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            T(
+                f"invalid --port {raw!r}; expected 1-65535",
+                f"无效 --port {raw!r}；范围应为 1-65535",
+            )
+        ) from exc
+    if not (1 <= value <= 65535):
+        raise argparse.ArgumentTypeError(
+            T(
+                f"invalid --port {raw!r}; expected 1-65535",
+                f"无效 --port {raw!r}；范围应为 1-65535",
+            )
+        )
+    return value
+
+
+def _validate_timeout(raw_timeout: Any) -> float:
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise SystemExit(
+            T(
+                f"invalid --timeout {raw_timeout!r}; expected a finite number >= 0",
+                f"无效 --timeout {raw_timeout!r}；应为 >= 0 的有限数值",
+            )
+        )
+    timeout = float(raw_timeout)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise SystemExit(
+            T(
+                f"invalid --timeout {raw_timeout!r}; expected a finite number >= 0",
+                f"无效 --timeout {raw_timeout!r}；应为 >= 0 的有限数值",
+            )
+        )
+    return timeout
+
+
 def _run_mcp(args: argparse.Namespace) -> None:
     from bacmap.interfaces.mcp.launch import serve
 
     if args.transport != "stdio":
+        _validate_port(args.port)
         _warn_if_exposed(args.host)
     serve(
         home=Path(args.home),
@@ -225,11 +305,45 @@ def _web_daemon_pids(home: Path) -> list[int]:
     return found
 
 
+def _proc_environ(entry: Path) -> dict[str, str] | None:
+    try:
+        raw = (entry / "environ").read_bytes()
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if b"=" not in item:
+            continue
+        k, _, v = item.partition(b"=")
+        key = k.decode("utf-8", "replace")
+        if key in {"BACMAP_HOME", "HOME"}:
+            env[key] = v.decode("utf-8", "replace").strip()
+    return env
+
+
+def _resolve_proc_path(entry: Path, raw: str, proc_home: str | None) -> Path | None:
+    if raw == "~":
+        base = Path(proc_home) if proc_home else Path.home()
+        return base.resolve()
+    if raw.startswith("~/"):
+        base = Path(proc_home) if proc_home else Path.home()
+        candidate = base / raw[2:]
+    else:
+        candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        try:
+            proc_cwd = Path(os.readlink(entry / "cwd"))
+        except OSError:
+            return None
+        candidate = proc_cwd / candidate
+    return candidate.resolve()
+
+
 def _daemon_home(entry: Path, parts: list[str]) -> Path | None:
     """解析守护进程实际使用的 BACMAP_HOME（argv --home 优先，其次 /proc environ）。
 
-    不能拿调用方进程的 ``BACMAP_HOME`` 兜底：在另一个 home 下执行
-    ``bacmap stop/start`` 会因此误认并停掉默认 home 的服务（实测事故）。
+    不能拿调用方进程的 ``BACMAP_HOME`` 或 CWD 兜底：在另一个 home 或工作目录下
+    执行 ``bacmap stop/start`` 会因此误认/漏认守护进程（实测事故）。
     """
     cli_home: str | None = None
     idx = 0
@@ -250,18 +364,20 @@ def _daemon_home(entry: Path, parts: list[str]) -> Path | None:
             continue
         idx += 1
     if cli_home is not None:
-        return Path(cli_home).expanduser().resolve()
-    try:
-        raw = (entry / "environ").read_bytes()
-    except OSError:
+        proc_home = None
+        if cli_home == "~" or cli_home.startswith("~/"):
+            env = _proc_environ(entry)
+            proc_home = env.get("HOME") if env else None
+        return _resolve_proc_path(entry, cli_home, proc_home)
+    env = _proc_environ(entry)
+    if env is None:
         return None
-    for item in raw.split(b"\0"):
-        if item.startswith(b"BACMAP_HOME="):
-            value = item.split(b"=", 1)[1].decode("utf-8", "replace").strip()
-            if value:
-                return Path(value).expanduser().resolve()
-            break
-    return (Path.home() / ".local" / "share" / "bacmap").resolve()
+    proc_home = env.get("HOME") or None
+    env_home = env.get("BACMAP_HOME")
+    if env_home:
+        return _resolve_proc_path(entry, env_home, proc_home)
+    base_home = Path(proc_home) if proc_home else Path.home()
+    return (base_home / ".local" / "share" / "bacmap").resolve()
 
 
 def _port_in_use(host: str, port: int) -> bool:
@@ -284,6 +400,8 @@ def _terminate_pid(pid: int, timeout: float) -> bool:
     """SIGTERM → 超时 SIGKILL；返回进程是否确认退出。"""
     import time
 
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"timeout must be a finite non-negative number, got {timeout!r}")
     if pid <= 0:
         return False
     try:
@@ -460,22 +578,27 @@ def _save_daemon_state(home: Path, args: argparse.Namespace) -> None:
         "token_env": str(args.token_env),
     }
     with contextlib.suppress(OSError):
-        (home / _WEB_DAEMON_STATE).write_text(
-            _json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            home / _WEB_DAEMON_STATE,
+            _json.dumps(payload, ensure_ascii=False) + "\n",
         )
 
 
 def _run_stop(args: argparse.Namespace) -> None:
-    raise SystemExit(_stop_web_daemon(_web_daemon_home(args), timeout=args.timeout))
+    timeout = _validate_timeout(args.timeout)
+    raise SystemExit(_stop_web_daemon(_web_daemon_home(args), timeout=timeout))
 
 
 def _run_restart(args: argparse.Namespace) -> None:
     """停止（若在运行）后按上次的启动参数重新拉起守护进程。"""
+    timeout = _validate_timeout(args.timeout)
     home = _web_daemon_home(args)
     state = _load_daemon_state(home)
     host = args.host or str(state.get("host") or "127.0.0.1")
-    port = args.port
-    if not port:
+    raw_override_port = args.port
+    if raw_override_port is None or (
+        not isinstance(raw_override_port, bool) and raw_override_port == 0
+    ):
         raw_port = state.get("port")
         try:
             parsed_port = (
@@ -486,8 +609,16 @@ def _run_restart(args: argparse.Namespace) -> None:
         except (TypeError, ValueError):
             parsed_port = 0
         port = parsed_port if 1 <= parsed_port <= 65535 else 8800
+    else:
+        port = _validate_port(raw_override_port)
     token_env = args.token_env or str(state.get("token_env") or "BACMAP_WEB_TOKEN")
-    rc = _stop_web_daemon(home, timeout=args.timeout)
+    if args.host or _run_web is _ORIG_RUN_WEB:
+        from bacmap.interfaces.web.auth import require_auth_when_exposed
+
+        _load_web_env(home)
+        token = os.environ.get(token_env, "")
+        require_auth_when_exposed(host, token or None)
+    rc = _stop_web_daemon(home, timeout=timeout)
     if rc != 0:
         raise SystemExit(rc)
     _run_web(
@@ -507,6 +638,36 @@ def _tail_lines(path: Path, count: int) -> list[str]:
     except OSError:
         return []
     return text.splitlines()[-count:]
+
+
+def _close_inherited_fds(keep_fd: int) -> None:
+    """Close all inherited file descriptors >= 3 except ``keep_fd``."""
+    proc_fd = Path("/proc/self/fd")
+    if proc_fd.is_dir():
+        try:
+            open_fds = [
+                int(entry.name)
+                for entry in proc_fd.iterdir()
+                if entry.name.isdigit()
+            ]
+        except OSError:
+            open_fds = []
+        if open_fds:
+            for fd in open_fds:
+                if fd >= 3 and fd != keep_fd:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            return
+    try:
+        import resource
+
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        max_fd = min(soft, 65536) if soft > 0 else 4096
+    except (ImportError, OSError, ValueError):
+        max_fd = 4096
+    if keep_fd > 3:
+        os.closerange(3, keep_fd)
+    os.closerange(keep_fd + 1, max_fd)
 
 
 def _daemonize(log_path: Path, pid_path: Path) -> int:
@@ -548,6 +709,12 @@ def _daemonize(log_path: Path, pid_path: Path) -> int:
     if os.fork() > 0:
         os._exit(0)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_fd <= 2:
+        import fcntl
+
+        new_fd = fcntl.fcntl(write_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        os.close(write_fd)
+        write_fd = new_fd
     devnull = os.open(os.devnull, os.O_RDONLY)
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
     os.dup2(devnull, 0)
@@ -557,10 +724,11 @@ def _daemonize(log_path: Path, pid_path: Path) -> int:
         os.close(devnull)
     if log_fd > 2:
         os.close(log_fd)
+    _close_inherited_fds(write_fd)
     my_pid = os.getpid()
     starttime = _proc_starttime(my_pid)
     pid_content = f"{my_pid}\n{starttime}\n" if starttime else f"{my_pid}\n"
-    pid_path.write_text(pid_content, encoding="utf-8")
+    _atomic_write_text(pid_path, pid_content)
 
     def _remove_pidfile() -> None:
         with contextlib.suppress(OSError):
@@ -594,11 +762,44 @@ def _load_web_env(home: Path) -> None:
             os.environ.setdefault(key, value.strip().strip('"').strip("'"))
 
 
+def _web_auth_hint(host: str, port: int, token_env: str, token: str) -> str:
+    mode = (os.environ.get("BACMAP_WEB_AUTH") or "bearer").strip().lower()
+    if mode == "accounts":
+        return T(
+            f"browser login: http://{host}:{port}/console/login (local accounts)",
+            f"浏览器登录：http://{host}:{port}/console/login（本地账号）",
+        )
+    if mode == "personal":
+        return T(
+            f"browser login: http://{host}:{port}/console/login (personal access key)",
+            f"浏览器登录：http://{host}:{port}/console/login（个人访问密钥）",
+        )
+    if not token:
+        return T(
+            f"auth disabled ({token_env} not set; local-only is safe)",
+            f"鉴权关闭（未设置 {token_env}；仅本机安全）",
+        )
+    if mode == "cookie":
+        return T(
+            f"browser login: http://{host}:{port}/login (token in {token_env})",
+            f"浏览器登录：http://{host}:{port}/login（令牌见 {token_env}）",
+        )
+    return T(
+        f"bearer mode (API clients); for browser login set BACMAP_WEB_AUTH=cookie "
+        f"and restart, or use Authorization: Bearer <{token_env}>",
+        f"bearer 模式（API 客户端）；浏览器登录请设 BACMAP_WEB_AUTH=cookie 后重启，"
+        f"或用 Authorization: Bearer <{token_env}>",
+    )
+
+
 def _run_web(args: argparse.Namespace) -> None:
     import uvicorn
 
     from bacmap.interfaces.web.app import create_app
     from bacmap.interfaces.web.auth import require_auth_when_exposed
+
+    raw_port = getattr(args, "port", 8800)
+    _validate_port(raw_port)
 
     home = Path(args.home or BACMAP_HOME)
     _load_web_env(home)
@@ -643,59 +844,44 @@ def _run_web(args: argparse.Namespace) -> None:
         )
         ready_fd = _daemonize(log_path, pid_path)
 
+    uvicorn_config: Any = None
+    bound_sock: Any = None
     try:
-        engine = _engine(args.home)
+        engine = _engine(str(home))
         app = create_app(engine, auth_token=token or None, host=args.host)
         if is_daemon:
-            # 仅在鉴权、引擎与 app 初始化全部通过后再持久化守护状态，
-            # 避免失败启动覆盖上次可用的 web.daemon.json。
+            # 绑定监听套接字成功后再落盘状态并握手，防止 EACCES/EADDRNOTAVAIL/
+            # TOCTOU 竞争导致父进程误报 0 且损坏上次可用的 web.daemon.json。
+            uvicorn_config = uvicorn.Config(app, host=args.host, port=args.port)
+            bound_sock = uvicorn_config.bind_socket()
             _save_daemon_state(home, args)
         if ready_fd is not None:
-            # 初始化成功 → 握手；父进程据此判定启动成功并返回 0。
+            # 初始化与端口绑定全部成功 → 握手；父进程据此判定启动成功并返回 0。
             with contextlib.suppress(OSError):
                 os.write(ready_fd, b"1")
                 os.close(ready_fd)
             ready_fd = None
     except BaseException:
+        if bound_sock is not None:
+            with contextlib.suppress(OSError):
+                bound_sock.close()
         with contextlib.suppress(OSError):
             if ready_fd is not None:
                 os.close(ready_fd)
         raise
-    mode = (os.environ.get("BACMAP_WEB_AUTH") or "bearer").strip().lower()
-    if mode == "accounts":
-        hint = T(
-            f"browser login: http://{args.host}:{args.port}/console/login (local accounts)",
-            f"浏览器登录：http://{args.host}:{args.port}/console/login（本地账号）",
-        )
-    elif mode == "personal":
-        hint = T(
-            f"browser login: http://{args.host}:{args.port}/console/login "
-            f"(personal access key)",
-            f"浏览器登录：http://{args.host}:{args.port}/console/login（个人访问密钥）",
-        )
-    elif not token:
-        hint = T(
-            f"auth disabled ({args.token_env} not set; local-only is safe)",
-            f"鉴权关闭（未设置 {args.token_env}；仅本机安全）",
-        )
-    elif mode == "cookie":
-        hint = T(
-            f"browser login: http://{args.host}:{args.port}/login (token in {args.token_env})",
-            f"浏览器登录：http://{args.host}:{args.port}/login（令牌见 {args.token_env}）",
-        )
-    else:
-        hint = T(
-            f"bearer mode (API clients); for browser login set BACMAP_WEB_AUTH=cookie "
-            f"and restart, or use Authorization: Bearer <{args.token_env}>",
-            f"bearer 模式（API 客户端）；浏览器登录请设 BACMAP_WEB_AUTH=cookie 后重启，"
-            f"或用 Authorization: Bearer <{args.token_env}>",
-        )
+    hint = _web_auth_hint(args.host, args.port, args.token_env, token)
     from bacmap.config import debug_mode, debug_warning
 
     if debug_mode():
         safe_print(debug_warning("bacmap start web"), file=sys.stderr)
     safe_print(f"bacmap start web → http://{args.host}:{args.port}/  ·  {hint}")
-    uvicorn.run(app, host=args.host, port=args.port)
+    if is_daemon and uvicorn_config is not None and bound_sock is not None:
+        uvicorn.Server(uvicorn_config).run(sockets=[bound_sock])
+    else:
+        uvicorn.run(app, host=args.host, port=args.port)
+
+
+_ORIG_RUN_WEB = _run_web
 
 
 def _run_tui(args: argparse.Namespace) -> None:
@@ -970,15 +1156,21 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
         or args.species_mode is not None
         or args.species_escalation is not None
         or args.species_mode_max is not None
+        or bool(getattr(args, "species_db", None))
         or args.taxonomy_validation is not None
         or bool(getattr(args, "pipeline", ""))
+        or bool(getattr(args, "skip_steps", ""))
+        or bool(getattr(args, "tool_params", ""))
+        or bool(getattr(args, "assumption", None))
     ):
         raise SystemExit(
             T(
                 "--annotation/--species/--species-mode/--species-escalation/"
-                "--species-mode-max/--taxonomy-validation/--pipeline only apply to --type analyze",
+                "--species-mode-max/--species-db/--taxonomy-validation/--pipeline/--skip-steps/"
+                "--tool-params/--assumption only apply to --type analyze",
                 "--annotation/--species/--species-mode/--species-escalation/"
-                "--species-mode-max/--taxonomy-validation/--pipeline 仅适用于 --type analyze",
+                "--species-mode-max/--species-db/--taxonomy-validation/--pipeline/--skip-steps/"
+                "--tool-params/--assumption 仅适用于 --type analyze",
             )
         )
     if args.type != "analyze" and args.panel_databases:
@@ -1048,12 +1240,43 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
     if args.type == "analyze" and args.annotation is not None:
         params["annotation"] = args.annotation
     if args.type == "analyze":
-        if args.species_mode:
-            params["species_mode"] = args.species_mode
+        if args.species_mode is not None:
+            try:
+                params["species_mode"] = normalize_species_mode(args.species_mode)
+            except ValueError as exc:
+                raise SystemExit(
+                    T(f"Invalid --species-mode: {exc}", f"无效 --species-mode：{exc}")
+                ) from exc
         if args.species_escalation is not None:
             params["species_escalation"] = args.species_escalation
         if args.species_mode_max:
             params["species_mode_max"] = args.species_mode_max
+        raw_species_dbs = getattr(args, "species_db", None)
+        if raw_species_dbs is not None:
+            parsed_dbs: list[str] = []
+            try:
+                for raw_item in raw_species_dbs:
+                    item_str = str(raw_item)
+                    if any(ch in item_str for ch in ("\x00", "\r", "\n")):
+                        raise ValueError(
+                            "species_db entries must not contain control characters"
+                        )
+                    if not item_str.strip():
+                        raise ValueError("species_db entry cannot be empty")
+                    sub_items = parse_species_dbs(item_str)
+                    if not sub_items:
+                        raise ValueError(
+                            f"invalid species_db selector {item_str!r}: empty value"
+                        )
+                    for sel in sub_items:
+                        if sel not in parsed_dbs:
+                            parsed_dbs.append(sel)
+            except ValueError as exc:
+                raise SystemExit(
+                    T(f"Invalid --species-db: {exc}", f"无效 --species-db：{exc}")
+                ) from exc
+            if parsed_dbs:
+                params["species_db"] = parsed_dbs
         if args.taxonomy_validation is not None:
             params["taxonomy_validation"] = args.taxonomy_validation
         if getattr(args, "pipeline", ""):
@@ -1066,7 +1289,40 @@ def _run_task_submit(args: argparse.Namespace) -> None:  # noqa: C901
             if not p_val.valid:
                 raise SystemExit("invalid pipeline: " + "; ".join(p_val.errors))
             cand_p = Path(args.pipeline).expanduser()
-            params["pipeline"] = str(cand_p.resolve()) if cand_p.is_file() else p_defn.name
+            params["pipeline"] = (
+                str(cand_p.resolve())
+                if cand_p.is_file() and cand_p.suffix.lower() in {".yaml", ".yml"}
+                else p_defn.name
+            )
+        raw_skips = str(getattr(args, "skip_steps", "") or "").strip()
+        if raw_skips:
+            params["skip_steps"] = [
+                item.strip() for item in raw_skips.split(",") if item.strip()
+            ]
+        raw_tool_params = str(getattr(args, "tool_params", "") or "").strip()
+        if raw_tool_params:
+            try:
+                parsed_tp = _json.loads(raw_tool_params)
+            except ValueError as exc:
+                raise SystemExit(
+                    T(
+                        f"--tool-params is not valid JSON: {exc}",
+                        f"--tool-params 不是合法 JSON: {exc}",
+                    )
+                ) from exc
+            if not isinstance(parsed_tp, dict):
+                raise SystemExit(
+                    T(
+                        "--tool-params must be a JSON object",
+                        "--tool-params 必须是 JSON 对象",
+                    )
+                )
+            params["tool_params"] = parsed_tp
+        raw_assumptions = getattr(args, "assumption", None) or []
+        if raw_assumptions:
+            params["input_assumptions"] = [
+                str(item).strip() for item in raw_assumptions if str(item).strip()
+            ]
     if args.resource_profile and args.type in ("analyze", "reanalyze"):
         params["resource_profile"] = args.resource_profile
     if args.panel_databases and args.type == "analyze":
@@ -1241,10 +1497,24 @@ def _run_task_resume(args: argparse.Namespace) -> None:
 def _run_sample_ls(args: argparse.Namespace) -> None:
     from bacmap.interfaces.views import sample_rows
 
-    rows = sample_rows(_engine(args.home))
     # 分页（PLAN #15）：显式给 --limit/--offset 时返回分页信封，否则保持纯列表（兼容）
     offset = getattr(args, "offset", 0) or 0
     limit = getattr(args, "limit", 0) or 0
+    if isinstance(offset, bool) or offset < 0:
+        raise SystemExit(
+            T(
+                f"--offset must be >= 0, got {offset!r}",
+                f"--offset 不能为负：{offset!r}",
+            )
+        )
+    if isinstance(limit, bool) or limit < 0:
+        raise SystemExit(
+            T(
+                f"--limit must be >= 0, got {limit!r}",
+                f"--limit 不能为负：{limit!r}",
+            )
+        )
+    rows = sample_rows(_engine(args.home))
     if offset or limit:
         total = len(rows)
         if offset:
@@ -1502,7 +1772,12 @@ def _add_daemon_parsers(sub: Any) -> None:
         )
         if command == "restart":
             p.add_argument("--host", default="", help=T("override host", "覆盖绑定地址"))
-            p.add_argument("--port", type=int, default=0, help=T("override port", "覆盖端口"))
+            p.add_argument(
+                "--port",
+                type=_parse_port_arg,
+                default=None,
+                help=T("override port", "覆盖端口"),
+            )
             p.add_argument(
                 "--token-env",
                 default="",
@@ -1612,12 +1887,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_sub.add_argument(
         "--species-mode",
-        choices=SPECIES_MODES,
         default=None,
         help=T(
-            "species identification mode (marker/ani/mash/sourmash/gtdbtk/all; "
-            "default: deployed config)",
-            "物种鉴定模式（marker/ani/mash/sourmash/gtdbtk/all；缺省用部署配置）",
+            "species identification mode: single tier (marker/ani/mash/sourmash/gtdbtk/all) "
+            "or '+' combination (e.g. marker+ani, marker+ani+sourmash; default: deployed config)",
+            "物种鉴定模式：单档（marker/ani/mash/sourmash/gtdbtk/all）或 '+' 组合并发仲裁"
+            "（如 marker+ani、marker+ani+sourmash；缺省用部署配置）",
         ),
     )
     t_sub.add_argument(
@@ -1636,6 +1911,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=T(
             "highest species mode in the escalation ladder (default: deployed config)",
             "物种升级阶梯的最高模式（缺省用部署配置）",
+        ),
+    )
+    t_sub.add_argument(
+        "--species-db",
+        action="append",
+        default=None,
+        help=T(
+            "explicit gside database selector ([LAYER:]NAME_OR_PATH, e.g. marker:cpin "
+            "or ani:default; repeatable or comma-separated)",
+            "显式指定 gside 数据库选择器（[LAYER:]NAME_OR_PATH，如 marker:cpin 或 ani:default；"
+            "可重复传参或逗号分隔）",
         ),
     )
     t_sub.add_argument(
@@ -1714,6 +2000,34 @@ def build_parser() -> argparse.ArgumentParser:
         help=T(
             "analyze pipeline template name or local YAML file (default: admin default)",
             "analyze 分析流程模板名或本地 YAML 文件（缺省使用管理员默认流程）",
+        ),
+    )
+    t_sub.add_argument(
+        "--skip-steps",
+        default="",
+        help=T(
+            "comma-separated optional analyze steps to omit for this run "
+            "(e.g. qc,annotation; core steps cannot be skipped)",
+            "本次分析临时省略的可选步骤，逗号分隔（如 qc,annotation；核心步骤不可跳过）",
+        ),
+    )
+    t_sub.add_argument(
+        "--tool-params",
+        default="",
+        help=T(
+            "JSON object of typed tool overrides (fastp/shovill/flye/unicycler), "
+            "e.g. '{\"flye\":{\"ont_mode\":\"hq\",\"min_overlap\":0}}'",
+            "类型化外部工具参数覆盖 JSON（fastp/shovill/flye/unicycler），"
+            "例如 '{\"flye\":{\"ont_mode\":\"hq\",\"min_overlap\":0}}'",
+        ),
+    )
+    t_sub.add_argument(
+        "--assumption",
+        action="append",
+        default=[],
+        help=T(
+            "input data assumption/rationale note recorded in run metadata (repeatable)",
+            "输入数据前提或调参说明，写入运行元数据留痕（可重复传参）",
         ),
     )
     t_sub.add_argument("--by", default="cli", help=T("submitter", "提交者"))

@@ -27,7 +27,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 _INSTALL_META = "install.json"
@@ -36,6 +36,9 @@ _TAG_GLOB = "v*"
 _BIO_TOOLS = ("gmlst", "gside", "gspec", "gseek", "gmeta", "gaxis")
 _EXACT_SPEC_RE = re.compile(r"^==\s*([0-9A-Za-z._+-]+)$")
 _NORM_PKG_RE = re.compile(r"[-_.]+")
+_RESTART_TIMEOUT_S = 60
+_PIXI_INSTALL_TIMEOUT_S = 1800
+_MIGRATION_TIMEOUT_S = 300
 
 
 # ── 定位 checkout ───────────────────────────────────────────────────────────
@@ -86,9 +89,10 @@ def repo_root(home: Path) -> Path | None:
 
 # ── git ─────────────────────────────────────────────────────────────────────
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-C", str(repo), *args]
     try:
         return subprocess.run(
-            ["git", "-C", str(repo), *args],
+            cmd,
             capture_output=True,
             text=True,
             timeout=120,
@@ -98,6 +102,20 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
         raise SystemExit(
             T("git is required for `bacmap update`", "`bacmap update` 需要 git")
         ) from exc
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise SystemExit(
+                T(
+                    f"git command timed out after {exc.timeout:g}s: {' '.join(args)}",
+                    f"git 命令超时（{exc.timeout:g}s）：{' '.join(args)}",
+                )
+            ) from exc
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr=f"timed out after {exc.timeout:g}s",
+        )
 
 
 def _git_out(repo: Path, *args: str) -> str:
@@ -522,12 +540,23 @@ def restart_daemon(
         prev = env.get("PYTHONPATH", "")
         src_dir = str((repo / "src").resolve())
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev}" if prev else src_dir
-    result = subprocess.run(
-        [sys.executable, "-m", "bacmap.interfaces.cli", "restart", "--home", str(home)],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "bacmap.interfaces.cli", "restart", "--home", str(home)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=_RESTART_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        if not quiet:
+            safe_print(
+                T(
+                    f"  restart timed out after {_RESTART_TIMEOUT_S}s",
+                    f"  重启超时（超过 {_RESTART_TIMEOUT_S} 秒）",
+                )
+            )
+        return False
     if result.returncode != 0 and not quiet:
         detail = (result.stderr or result.stdout).strip().splitlines()
         safe_print(T("  restart failed: ", "  重启失败：") + (detail[-1] if detail else "?"))
@@ -750,7 +779,7 @@ def add_parser(sub: Any, add_home: Any, add_json: Any) -> None:
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
     if as_json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        safe_print_json(payload, indent=2, default=str)
 
 
 def _pixi_install_cmd(pixi: str, repo: Path, env: str) -> list[str]:
@@ -765,13 +794,20 @@ def _pixi_install_cmd(pixi: str, repo: Path, env: str) -> list[str]:
 def _update_deps(
     repo: Path, plan: dict[str, Any], args: argparse.Namespace, *, quiet: bool = False
 ) -> tuple[bool, list[str]]:
+    force_sync = bool(getattr(args, "sync_deps", False))
+    if args.skip_deps and force_sync:
+        raise SystemExit(
+            T(
+                "--skip-deps and --sync-deps cannot be used together",
+                "--skip-deps 与 --sync-deps 不能同时使用",
+            )
+        )
     if args.skip_deps:
         if not quiet:
             safe_print(T("dependencies skipped (--skip-deps)", "已跳过依赖（--skip-deps）"))
         return False, []
     envs = installed_environments(repo)
     post_drift = env_tool_drift(repo, envs)
-    force_sync = bool(getattr(args, "sync_deps", False))
     if not (plan["deps_changed"] or post_drift or force_sync):
         if not quiet:
             safe_print(T("dependencies unchanged", "依赖未变化"))
@@ -804,16 +840,28 @@ def _update_deps(
                     f"正在同步 pixi 环境「{env}」（pixi install）…",
                 )
             )
-        result = subprocess.run(
-            _pixi_install_cmd(pixi, repo, env),
-            capture_output=quiet,
-            text=quiet,
-        )
-        if result.returncode != 0:
+        try:
+            result = subprocess.run(
+                _pixi_install_cmd(pixi, repo, env),
+                capture_output=quiet,
+                text=quiet,
+                timeout=_PIXI_INSTALL_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired as exc:
             raise SystemExit(
                 T(
-                    f"pixi install failed for environment '{env}'",
-                    f"pixi 环境「{env}」依赖同步失败",
+                    f"pixi install timed out for environment '{env}' "
+                    f"after {_PIXI_INSTALL_TIMEOUT_S}s",
+                    f"pixi 环境「{env}」依赖同步超时（超过 {_PIXI_INSTALL_TIMEOUT_S} 秒）",
+                )
+            ) from exc
+        if result.returncode != 0:
+            detail_lines = ((result.stderr or "") or (result.stdout or "")).strip().splitlines()
+            tail = f": {detail_lines[-1]}" if detail_lines else ""
+            raise SystemExit(
+                T(
+                    f"pixi install failed for environment '{env}'{tail}",
+                    f"pixi 环境「{env}」依赖同步失败{tail}",
                 )
             )
         synced.append(env)
@@ -850,7 +898,21 @@ def _run_migrations_subprocess(home: Path, repo: Path | None) -> list[dict[str, 
         "--apply-migrations-json",
         str(home),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=_MIGRATION_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            T(
+                f"database migration timed out after checkout (>{_MIGRATION_TIMEOUT_S}s)",
+                f"切换版本后数据库迁移超时（超过 {_MIGRATION_TIMEOUT_S} 秒）",
+            )
+        ) from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise SystemExit(
@@ -873,7 +935,7 @@ def _update_databases(
     quiet: bool = False,
 ) -> list[dict[str, Any]]:
     error_rows = [row for row in rows if row.get("error")]
-    if error_rows:
+    if error_rows and (not code_updated or args.dry_run):
         detail = "; ".join(f"{r.get('db', '?')}: {r['error']}" for r in error_rows)
         raise SystemExit(
             T(
@@ -1029,6 +1091,15 @@ def _apply_release(
 
 
 def run_update(args: argparse.Namespace) -> None:
+    if bool(getattr(args, "skip_deps", False)) and bool(
+        getattr(args, "sync_deps", False)
+    ):
+        raise SystemExit(
+            T(
+                "--skip-deps and --sync-deps cannot be used together",
+                "--skip-deps 与 --sync-deps 不能同时使用",
+            )
+        )
     home = Path(args.home).expanduser()
     as_json = bool(getattr(args, "json", False))
 

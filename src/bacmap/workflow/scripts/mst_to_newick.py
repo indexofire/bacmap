@@ -38,22 +38,78 @@ def _unwrap(payload: dict) -> dict:
     return payload
 
 
+def _is_valid_node_id(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return True
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
 def to_newick(payload: dict) -> str:
     payload = _unwrap(payload)
     raw_nodes = payload.get("nodes") if isinstance(payload, dict) else None
-    nodes = [n for n in raw_nodes if isinstance(n, dict) and "id" in n] if isinstance(raw_nodes, list) else []
+    nodes = (
+        [
+            n
+            for n in raw_nodes
+            if isinstance(n, dict) and "id" in n and _is_valid_node_id(n["id"])
+        ]
+        if isinstance(raw_nodes, list)
+        else []
+    )
     if not nodes:
         return ";"
     raw_edges = payload.get("edges") if isinstance(payload, dict) else None
     edges = [e for e in raw_edges if isinstance(e, dict)] if isinstance(raw_edges, list) else []
 
-    node_ids = [n["id"] for n in nodes]
-    node_id_set = set(node_ids)
+    node_ids: list[object] = []
+    node_id_set: set[object] = set()
+    members_by_id: dict[object, list[str]] = {}
+    for n in nodes:
+        nid = n["id"]
+        raw_members = n.get("members")
+        if isinstance(raw_members, list) and raw_members:
+            members = [
+                _sanitize(str(m))
+                for m in raw_members
+                if m is not None and str(m).strip()
+            ]
+        else:
+            members = []
+        if not members:
+            raw_label = n.get("label")
+            fallback_label = (
+                raw_label
+                if raw_label is not None and str(raw_label).strip()
+                else nid
+            )
+            members = [_sanitize(str(fallback_label))]
+        if nid not in node_id_set:
+            node_id_set.add(nid)
+            node_ids.append(nid)
+            members_by_id[nid] = members
+        else:
+            existing = members_by_id[nid]
+            for m in members:
+                if m not in existing:
+                    existing.append(m)
+
     # Deduplicate undirected edges (keeping smallest weight) and drop invalid endpoints.
     edge_weights: dict[tuple[object, object], float] = {}
     for e in edges:
         src, dst = e.get("source"), e.get("target")
-        if src not in node_id_set or dst not in node_id_set or src == dst:
+        if (
+            not _is_valid_node_id(src)
+            or not _is_valid_node_id(dst)
+            or src not in node_id_set
+            or dst not in node_id_set
+            or src == dst
+        ):
             continue
         raw_w = e.get("weight", 0)
         if isinstance(raw_w, bool):
@@ -64,7 +120,13 @@ def to_newick(payload: dict) -> str:
             continue
         if not math.isfinite(w) or w < 0:
             continue
-        key = (src, dst) if str(src) <= str(dst) else (dst, src)
+        if w == 0.0:
+            w = 0.0
+        key = (
+            (src, dst)
+            if (str(src), type(src).__name__) <= (str(dst), type(dst).__name__)
+            else (dst, src)
+        )
         if key not in edge_weights or w < edge_weights[key]:
             edge_weights[key] = w
 
@@ -73,35 +135,31 @@ def to_newick(payload: dict) -> str:
         adj[src].append((dst, w))
         adj[dst].append((src, w))
 
-    members_by_id: dict[object, list[str]] = {}
-    for n in nodes:
-        nid = n["id"]
-        raw_members = n.get("members")
-        if isinstance(raw_members, list) and raw_members:
-            members = [_sanitize(str(m)) for m in raw_members if str(m).strip()]
-        else:
-            members = []
-        if not members:
-            members = [_sanitize(str(n.get("label", nid)))]
-        members_by_id[nid] = members
-
     visited: set[object] = set()
 
-    def build(node: object) -> str:
-        visited.add(node)
-        children: list[tuple[object, float]] = []
-        for nb, w in sorted(adj[node], key=lambda item: (str(item[0]), item[1])):
-            if nb not in visited:
-                visited.add(nb)
-                children.append((nb, w))
-        members = members_by_id[node]
-        parts = [f"{build(nb)}:{w:g}" for nb, w in children]
-        if len(members) > 1:
-            parts.extend(f"{m}:0" for m in members[1:])
-        primary = members[0]
-        if not parts:
-            return primary
-        return f"({','.join(parts)}){primary}"
+    def build(root: object) -> str:
+        visited.add(root)
+        results: dict[object, str] = {}
+        stack: list[tuple[object, list[tuple[object, float]] | None]] = [(root, None)]
+        while stack:
+            node, children = stack.pop()
+            if children is None:
+                discovered: list[tuple[object, float]] = []
+                for nb, w in sorted(adj[node], key=lambda item: (str(item[0]), item[1])):
+                    if nb not in visited:
+                        visited.add(nb)
+                        discovered.append((nb, w))
+                stack.append((node, discovered))
+                for nb, _w in reversed(discovered):
+                    stack.append((nb, None))
+            else:
+                members = members_by_id[node]
+                parts = [f"{results[nb]}:{w:g}" for nb, w in children]
+                if len(members) > 1:
+                    parts.extend(f"{m}:0" for m in members[1:])
+                primary = members[0]
+                results[node] = primary if not parts else f"({','.join(parts)}){primary}"
+        return results[root]
 
     trees: list[str] = []
     for nid in node_ids:

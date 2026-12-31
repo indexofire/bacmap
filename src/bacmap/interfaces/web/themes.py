@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
@@ -43,6 +44,19 @@ def build_theme_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
             headers={"Cache-Control": "no-cache"},
         )
 
+    def _ensure_confined_themes_dir() -> None:
+        home_raw = Path(engine.home)
+        themes_dir = home_raw / "themes"
+        if themes_dir.is_symlink():
+            raise HTTPException(409, "themes directory must not be a symlink")
+        if themes_dir.exists():
+            try:
+                resolved = themes_dir.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise HTTPException(409, "invalid themes directory") from exc
+            if not resolved.is_relative_to(home_raw.resolve()):
+                raise HTTPException(409, "themes directory escapes bacmap home")
+
     @router.post("/themes")
     async def install_theme(
         request: Request,
@@ -50,6 +64,7 @@ def build_theme_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     ) -> dict[str, Any]:
         require_permission(request, Permission.THEME_MANAGE)
         _require_csrf(request)
+        _ensure_confined_themes_dir()
         data = await file.read(MAX_PACKAGE_BYTES + 1)
         if len(data) > MAX_PACKAGE_BYTES:
             raise HTTPException(413, "theme package is too large (max 2 MiB)")

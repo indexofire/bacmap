@@ -11,6 +11,7 @@ stdio 仍是默认传输（本机客户端，如 Hermes/Claude/Codex）；HTTP �
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -39,18 +40,24 @@ def build_http_app(
     host: str = "127.0.0.1",
     port: int | None = None,
     allowed_hosts: list[str] | None = None,
+    *,
+    home: Path | None = None,
+    uds: str | None = None,
 ) -> Any:
     """构建带 Bearer 鉴权的 Streamable HTTP ASGI 应用（ADR-12）。
 
     ``allowed_hosts`` 默认放行 ``host``、``host:port`` 与回环名，配合 mcp SDK
     的 DNS-rebinding 防护（Host 头校验包含端口）。
     """
+    validate_http_host(host, uds=uds)
+    effective_host = host if host in _LOOPBACK_HOSTS else "127.0.0.1"
     if allowed_hosts is None:
-        validate_http_host(host)
         # 通配端口模式（mcp SDK 支持 "host:*"）——绑定回环时放行任意本地端口；
         # IPv6 字面量按 RFC 3986/9110 加方括号以匹配真实 Host 头。
         host_token = (
-            f"[{host}]" if ":" in host and not host.startswith("[") else host
+            f"[{effective_host}]"
+            if ":" in effective_host and not effective_host.startswith("[")
+            else effective_host
         )
         allowed_hosts = [
             host_token,
@@ -68,12 +75,12 @@ def build_http_app(
         enable_dns_rebinding_protection=True,
         allowed_hosts=list(dict.fromkeys(allowed_hosts)),
     )
-    app = server.streamable_http_app(host=host, transport_security=security)
-    from bacmap.config import debug_mode
+    app = server.streamable_http_app(host=effective_host, transport_security=security)
+    from bacmap.interfaces.mcp.profiles import _is_debug_mode
 
     if token:
         return SecurityHeadersMiddleware(BearerTokenMiddleware(app, token))
-    if not debug_mode():
+    if not _is_debug_mode(home):
         raise ValueError("MCP HTTP 需要非空 Bearer token")
     return SecurityHeadersMiddleware(app)
 
@@ -84,12 +91,16 @@ def run_http(
     host: str = "127.0.0.1",
     port: int = 8765,
     uds: str | None = None,
+    *,
+    home: Path | None = None,
 ) -> None:
     """在 127.0.0.1:port 或 unix socket 上运行 MCP Streamable HTTP。"""
     import uvicorn
 
     validate_http_host(host, uds=uds)
-    app = build_http_app(server, token=token, host=host, port=None if uds else port)
+    app = build_http_app(
+        server, token=token, host=host, port=None if uds else port, home=home, uds=uds
+    )
     if uds:
         uvicorn.run(app, uds=uds)
     else:

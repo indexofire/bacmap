@@ -21,6 +21,7 @@ EXPECTED_CODES = set(code_map(list(GSIDE_MARKER_LABELS))) | {
     "SFL",
     "SBY",
     "SSO",
+    "KOX",
 }
 
 GOLDEN_MLST_SCHEMES = {
@@ -63,6 +64,7 @@ GOLDEN_AMRFINDER_ORGANISMS = {
 GOLDEN_GSPEC_SCREENS = {
     "SAL": ["sen_sero"],  # v1.10.24：沙门菌血清型迁移到 gspec
     "SEN": ["sen_sero"],
+    "SBO": ["sen_sero"],
     "SHI": ["shi_sero"],
     "SDY": ["shi_sero"],
     "SFL": ["shi_sero"],
@@ -72,8 +74,9 @@ GOLDEN_GSPEC_SCREENS = {
     "VPA": ["vpa_vf", "vpa_ok", "vpa_pai"],
     "VCH": ["vch_oagc", "vch_vf"],
     "LMO": ["lmo_sero"],
-    "KPN": ["kpsc_k", "kpsc_o"],
-    "ABA": ["ab_k", "ab_o"],
+    "KPN": ["kpn_ok"],
+    "KOX": ["kox_ok"],
+    "ABA": ["aba_ok"],
     "PAE": ["pau_sero"],
     "SPN": ["spn_sero"],
     "SPY": ["spy_emm"],
@@ -83,6 +86,7 @@ GOLDEN_GSPEC_SCREENS = {
     "LPN": ["lpn_sero", "lpn_vf"],
     "SAU": ["sau_ent", "sau_spa"],
     "CJE": ["cje_penner", "cam_vf"],
+    "CCO": ["cam_vf"],
 }
 GOLDEN_SNP_GROUPS = {
     "salmonella": (DATA_DIR / "reference/genomes/salmonella_LT2.fasta", ["SAL", "SEN"]),
@@ -143,8 +147,8 @@ class TestDefaultRegistryLoads:
 
         reg = load_registry()
         assert set(reg.pathogens) == EXPECTED_CODES
-        # 40 条历史 gside 标签 + 6 个新增种级码（SEN/SBO/SDY/SFL/SBY/SSO）
-        assert len(EXPECTED_CODES) == 44
+        # 40 条历史 gside 标签 + 7 个新增种级码（SEN/SBO/SDY/SFL/SBY/SSO/KOX）
+        assert len(EXPECTED_CODES) == 45
 
     def test_all_default_pathogens_enabled(self):
         from bacmap.core.pathogen_registry import load_registry
@@ -259,10 +263,14 @@ class TestResolveDualAccept:
         assert gspec_screens_for("Listeria_monocytogenes") == ["lmo_sero"]
         assert gspec_screens_for("Salmonella") == ["sen_sero"]  # v1.10.24
         assert gspec_screens_for("Salmonella_enterica") == ["sen_sero"]
-        assert gspec_screens_for("Salmonella_bongori") == []
+        assert gspec_screens_for("Salmonella_bongori") == ["sen_sero"]
         # v1.10.72：其余常见病原的分子血清型 / 毒素 / 分型库
         assert gspec_screens_for("Vibrio_cholerae") == ["vch_oagc", "vch_vf"]
         assert gspec_screens_for("Campylobacter_jejuni") == ["cje_penner", "cam_vf"]
+        assert gspec_screens_for("Campylobacter_coli") == ["cam_vf"]
+        assert gspec_screens_for("Klebsiella_pneumoniae") == ["kpn_ok"]
+        assert gspec_screens_for("Klebsiella_oxytoca") == ["kox_ok"]
+        assert gspec_screens_for("Acinetobacter_baumannii") == ["aba_ok"]
         assert gspec_screens_for("Streptococcus_pneumoniae") == ["spn_sero"]
         assert gspec_screens_for("Neisseria_meningitidis") == ["nme_sero"]
         assert gspec_screens_for("Pseudomonas_aeruginosa") == ["pau_sero"]

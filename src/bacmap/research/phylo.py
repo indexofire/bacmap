@@ -11,23 +11,31 @@ coalescent.  Other combinations are rejected with a clear message and belong to 
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
+import zlib
 from datetime import date
 from html import escape
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PROFILE_SCHEMA: Literal["bacmap.phylo_profile/1"] = "bacmap.phylo_profile/1"
 PLAN_SCHEMA: Literal["bacmap.phylo_plan/1"] = "bacmap.phylo_plan/1"
 XML_SCHEMA: Literal["bacmap.phylo_xml/1"] = "bacmap.phylo_xml/1"
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BEAST_VALIDATE_TIMEOUT_S = 120.0
+_PROFILE_SITE_BLOCK = 65_536
 
 Goal = Literal["ml", "bayesian"]
 ClockModel = Literal["strict", "relaxed_lognormal", "random_local", ""]
@@ -59,6 +67,36 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _has_invalid_xml_chars(text: str) -> bool:
+    """Return True if *text* contains control/surrogate chars illegal in XML 1.0."""
+    for char in text:
+        code = ord(char)
+        if (
+            code < 0x20
+            or code == 0x7F
+            or 0xD800 <= code <= 0xDFFF
+            or code in (0xFFFE, 0xFFFF)
+        ):
+            return True
+    return False
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    payload = text.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+
+
 def _parse_fasta_lines(lines: Any, source: Path) -> dict[str, str]:
     records: dict[str, list[str]] = {}
     name = ""
@@ -71,6 +109,10 @@ def _parse_fasta_lines(lines: Any, source: Path) -> dict[str, str]:
             name = parts[0] if parts else ""
             if not name:
                 raise PhyloError("empty FASTA header")
+            if _has_invalid_xml_chars(name):
+                raise PhyloError(
+                    f"FASTA taxon contains invalid control characters: {name!r}"
+                )
             if name in records:
                 raise PhyloError(f"duplicate FASTA taxon: {name}")
             records[name] = []
@@ -86,11 +128,16 @@ def _parse_fasta_lines(lines: Any, source: Path) -> dict[str, str]:
 def _read_fasta(path: Path) -> dict[str, str]:
     if not path.is_file():
         raise PhyloError(f"alignment not found: {path}")
-    if path.suffix.lower() == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
+    try:
+        if path.suffix.lower() == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                return _parse_fasta_lines(handle, path)
+        with path.open("rt", encoding="utf-8") as handle:
             return _parse_fasta_lines(handle, path)
-    with path.open("rt", encoding="utf-8") as handle:
-        return _parse_fasta_lines(handle, path)
+    except PhyloError:
+        raise
+    except (OSError, gzip.BadGzipFile, zlib.error, EOFError, UnicodeDecodeError) as exc:
+        raise PhyloError(f"failed to read alignment {path}: {exc}") from exc
 
 
 def _read_dates(path: Path | None) -> dict[str, str]:
@@ -159,6 +206,44 @@ class AlignmentProfile(BaseModel):
         return _sha256_text(_canonical(self.model_dump(mode="json", by_alias=True)))
 
 
+def _profile_site_counts(
+    records: dict[str, str], taxa: list[str], n_sites: int
+) -> tuple[int, int, int, int]:
+    """Vectorized site-level gap/ambiguous/variable/informative counts (U normalized to T)."""
+    encoded = [records[taxon].encode("ascii", errors="replace") for taxon in taxa]
+    gap = 0
+    ambiguous = 0
+    variable = 0
+    informative = 0
+    for start in range(0, n_sites, _PROFILE_SITE_BLOCK):
+        width = min(_PROFILE_SITE_BLOCK, n_sites - start)
+        mat = np.vstack(
+            [
+                np.frombuffer(buf, dtype=np.uint8, count=width, offset=start)
+                for buf in encoded
+            ]
+        )
+        is_gap = (mat == ord("-")) | (mat == ord("."))
+        is_a = mat == ord("A")
+        is_c = mat == ord("C")
+        is_g = mat == ord("G")
+        is_t = (mat == ord("T")) | (mat == ord("U"))
+        gap_block = int(np.count_nonzero(is_gap))
+        known_block = int(np.count_nonzero(is_a | is_c | is_g | is_t))
+        gap += gap_block
+        ambiguous += int(mat.size) - gap_block - known_block
+
+        c_a = np.count_nonzero(is_a, axis=0)
+        c_c = np.count_nonzero(is_c, axis=0)
+        c_g = np.count_nonzero(is_g, axis=0)
+        c_t = np.count_nonzero(is_t, axis=0)
+        n_present = (c_a > 0).astype(np.uint8) + (c_c > 0) + (c_g > 0) + (c_t > 0)
+        variable += int(np.count_nonzero(n_present > 1))
+        n_ge2 = (c_a >= 2).astype(np.uint8) + (c_c >= 2) + (c_g >= 2) + (c_t >= 2)
+        informative += int(np.count_nonzero(n_ge2 >= 2))
+    return gap, ambiguous, variable, informative
+
+
 def profile_alignment(
     alignment: str | Path,
     *,
@@ -178,25 +263,9 @@ def profile_alignment(
     if n_sites == 0:
         raise PhyloError("alignment has zero sites")
 
-    gap = 0
-    ambiguous = 0
-    variable = 0
-    informative = 0
-    for site in range(n_sites):
-        states: dict[str, int] = {}
-        for taxon in taxa:
-            char = records[taxon][site]
-            if char in {"-", "."}:
-                gap += 1
-                continue
-            if char not in {"A", "C", "G", "T", "U"}:
-                ambiguous += 1
-                continue
-            states[char] = states.get(char, 0) + 1
-        if len(states) > 1:
-            variable += 1
-            if sum(1 for count in states.values() if count >= 2) >= 2:
-                informative += 1
+    gap, ambiguous, variable, informative = _profile_site_counts(
+        records, taxa, n_sites
+    )
 
     total = n_taxa * n_sites
     gap_pct = 100.0 * gap / total
@@ -487,6 +556,10 @@ def render_iqtree_command(
 def _beast_sequences(records: dict[str, str]) -> str:
     lines: list[str] = []
     for taxon in sorted(records):
+        if _has_invalid_xml_chars(taxon):
+            raise PhyloError(
+                f"FASTA taxon contains invalid control characters: {taxon!r}"
+            )
         value = "".join(
             "?" if char not in {"A", "C", "G", "T"} else char
             for char in records[taxon].replace("U", "T")
@@ -775,7 +848,7 @@ def render_beast2_xml(
 '''
     target = Path(output).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(xml, encoding="utf-8")
+    _atomic_write_text(target, xml)
 
     validation: dict[str, Any] = {"requested": validate, "ok": False, "output": ""}
     if validate:
@@ -783,17 +856,9 @@ def render_beast2_xml(
         if not beast:
             validation["output"] = "beast/beast2 not found in PATH"
         else:
-            proc = subprocess.run(
-                [beast, "-validate", str(target)],
-                capture_output=True,
-                text=True,
-                timeout=120,
+            validation = _validate_beast2_xml(
+                beast, target, timeout_s=BEAST_VALIDATE_TIMEOUT_S
             )
-            validation = {
-                "requested": True,
-                "ok": proc.returncode == 0,
-                "output": (proc.stdout + proc.stderr)[-2000:],
-            }
     return {
         "schema": XML_SCHEMA,
         "xml": str(target),
@@ -805,4 +870,61 @@ def render_beast2_xml(
         "burn_in": plan.burn_in,
         "frequency_model": "uniform-fixed-0.25",
         "validation": validation,
+    }
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate an entire subprocess session group so wrapper children do not leak."""
+    pgid = proc.pid
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1.0)
+    # Also SIGKILL the process group in case the wrapper exited on SIGTERM while
+    # a child process (e.g. JVM) trapped or ignored SIGTERM.
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5.0)
+
+
+def _validate_beast2_xml(
+    beast: str, target: Path, *, timeout_s: float = BEAST_VALIDATE_TIMEOUT_S
+) -> dict[str, Any]:
+    try:
+        proc = subprocess.Popen(
+            [beast, "-validate", str(target)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {
+            "requested": True,
+            "ok": False,
+            "output": f"failed to run beast -validate: {exc}",
+        }
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        return {
+            "requested": True,
+            "ok": False,
+            "output": f"beast -validate timed out after {timeout_s:g}s",
+        }
+    return {
+        "requested": True,
+        "ok": proc.returncode == 0,
+        "output": ((stdout or "") + (stderr or ""))[-2000:],
     }

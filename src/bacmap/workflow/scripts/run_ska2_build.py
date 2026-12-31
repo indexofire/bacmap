@@ -17,26 +17,44 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from bacmap.core.analysis.snv_gate import SnvGateConfig, evaluate_snv_gate
+from bacmap.workflow.proc import run_process_group
 from bacmap.workflow.snv_surveillance import find_ska_binary
 
 _VER_RE = re.compile(r"(\d+\.\d+(?:\.\d+)*)")
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess[str], bool]:
+    bounded = max(1, int(timeout))
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=bounded,
+        )
+        return proc, False
+    return run_process_group(cmd, timeout=bounded)
 
 
 def _ska_version(ska_bin: str) -> str:
     try:
-        proc = subprocess.run(
-            [ska_bin, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        proc, timed_out = _run_cmd([ska_bin, "--version"], timeout=15)
     except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if timed_out:
         return "unknown"
     text = (proc.stdout or proc.stderr or "").strip()
     match = _VER_RE.search(text)
@@ -63,9 +81,31 @@ def _read_json(path: Path | None) -> dict[str, Any] | None:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _is_red_checkm2_payload(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("qc_status") or "").strip().lower() == "red":
+        return True
+    if payload.get("blocks_downstream") is True:
+        return True
+    nested = payload.get("genome_qc")
+    if isinstance(nested, dict):
+        if str(nested.get("status") or "").strip().lower() == "red":
+            return True
+        if nested.get("blocks_downstream") is True:
+            return True
+    return False
 
 
 def _remove_stale_skf(skf_path: Path) -> None:
@@ -117,6 +157,22 @@ def run(
         _write_json(out_status, {**base_payload, "status": verdict.status})
         return 0
 
+    if _is_red_checkm2_payload(checkm2_payload):
+        _remove_stale_skf(out_skf)
+        _write_json(
+            out_status,
+            {
+                **base_payload,
+                "gate_passed": False,
+                "status": "skipped_gate",
+                "reasons": [
+                    *base_payload["reasons"],
+                    "genome_qc_red: CheckM2 基因组质控未通过（红色），禁止构图",
+                ],
+            },
+        )
+        return 0
+
     if not contigs.is_file():
         _remove_stale_skf(out_skf)
         _write_json(
@@ -147,8 +203,10 @@ def run(
 
     out_skf.parent.mkdir(parents=True, exist_ok=True)
     _remove_stale_skf(out_skf)
-    prefix = out_skf.with_suffix("") if out_skf.suffix == ".skf" else out_skf
-    manifest = out_skf.parent / f".{sample}.ska_input.tsv"
+    token = f"{os.getpid()}.{secrets.token_hex(6)}"
+    stage_prefix = out_skf.parent / f".{out_skf.stem}.{token}"
+    produced = Path(f"{stage_prefix}.skf")
+    manifest = out_skf.parent / f".{sample}.{token}.ska_input.tsv"
     manifest.write_text(f"{sample}\t{contigs.resolve()}\n", encoding="utf-8")
     cmd = [
         ska_bin,
@@ -158,49 +216,57 @@ def run(
         "--threads",
         str(max(1, int(threads))),
         "-o",
-        str(prefix),
+        str(stage_prefix),
         "-f",
         str(manifest),
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=max(1, int(timeout)),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        _remove_stale_skf(out_skf)
-        _write_json(
-            out_status,
-            {
-                **base_payload,
-                "status": "failed",
-                "reasons": [f"ska build failed: {type(exc).__name__}"],
-            },
-        )
-        return 0
+        try:
+            proc, timed_out = _run_cmd(cmd, timeout=max(1, int(timeout)))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _remove_stale_skf(out_skf)
+            _write_json(
+                out_status,
+                {
+                    **base_payload,
+                    "status": "failed",
+                    "reasons": [f"ska build failed: {type(exc).__name__}"],
+                },
+            )
+            return 0
+
+        if timed_out:
+            _remove_stale_skf(out_skf)
+            _write_json(
+                out_status,
+                {
+                    **base_payload,
+                    "status": "failed",
+                    "reasons": [f"ska build timed out after {max(1, int(timeout))}s"],
+                },
+            )
+            return 0
+
+        if proc.returncode != 0 or not produced.is_file():
+            _remove_stale_skf(out_skf)
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = detail[-1][:300] if detail else f"exit {proc.returncode}"
+            _write_json(
+                out_status,
+                {
+                    **base_payload,
+                    "status": "failed",
+                    "reasons": [f"ska build exited {proc.returncode}: {tail}"],
+                },
+            )
+            return 0
+
+        os.replace(produced, out_skf)
     finally:
         with contextlib.suppress(OSError):
             manifest.unlink(missing_ok=True)
-
-    produced = Path(f"{prefix}.skf")
-    if proc.returncode != 0 or not produced.is_file():
         _remove_stale_skf(produced)
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = detail[-1][:300] if detail else f"exit {proc.returncode}"
-        _write_json(
-            out_status,
-            {
-                **base_payload,
-                "status": "failed",
-                "reasons": [f"ska build exited {proc.returncode}: {tail}"],
-            },
-        )
-        return 0
-
-    if produced != out_skf:
-        os.replace(produced, out_skf)
+        _remove_stale_skf(stage_prefix)
     version = _ska_version(ska_bin)
     profile_key = f"ska2:{version}:k{conf.kmer_size}:fasta"
     _write_json(

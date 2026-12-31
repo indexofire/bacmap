@@ -1,19 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import { ApiError, api } from '../api'
 import type { ResearchReference } from '../types'
+import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 import { useToast } from '../composables/useToast'
 
 const toast = useToast()
+const { hasPermission } = useAuth()
+const canWrite = computed(() => hasPermission('research.write'))
+const loadGuard = useLatestRequest()
+let unmounted = false
 const LIST_LIMIT = 200
 const rows = ref<ResearchReference[]>([])
 const loading = ref(true)
 const busy = ref(false)
 const error = ref('')
 const query = ref('')
+const filtersOpen = ref(false)
 const showAdd = ref(false)
 const showImport = ref(false)
 const importFormat = ref<'auto' | 'bibtex' | 'ris'>('auto')
@@ -45,20 +52,27 @@ const exportLinks = computed(() => [
   { label: 'RIS', href: api.researchReferenceExportUrl({ q: query.value, format: 'ris' }) },
   { label: 'Markdown', href: api.researchReferenceExportUrl({ q: query.value, format: 'markdown' }) },
 ])
+const doiCount = computed(() => rows.value.filter((row) => Boolean(row.doi)).length)
+const pmidCount = computed(() => rows.value.filter((row) => Boolean(row.pmid)).length)
 
 async function load() {
+  const token = loadGuard.next()
   loading.value = true
   error.value = ''
   try {
-    rows.value = await api.listResearchReferences(query.value.trim(), LIST_LIMIT)
+    const items = await api.listResearchReferences(query.value.trim(), LIST_LIMIT)
+    if (unmounted || !loadGuard.isCurrent(token)) return
+    rows.value = items
   } catch (err) {
+    if (unmounted || !loadGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载文献库失败'
   } finally {
-    loading.value = false
+    if (!unmounted && loadGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function addReference() {
+  if (busy.value || !canWrite.value) return
   if (!form.value.title.trim()) return
   busy.value = true
   error.value = ''
@@ -75,6 +89,7 @@ async function addReference() {
           : null,
       url: form.value.url.trim(),
     })
+    if (unmounted) return
     toast.ok(
       result.deduplicated
         ? `文献已存在，复用：${result.reference_id}`
@@ -92,15 +107,16 @@ async function addReference() {
     showAdd.value = false
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '登记文献失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '登记文献失败'
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
 
 async function probeLookupAvailability() {
   try {
     const cap = await api.capabilities()
+    if (unmounted) return
     if (typeof cap.literature_online === 'boolean') {
       lookupAvailable.value = cap.literature_online
       return
@@ -116,18 +132,19 @@ async function probeLookupAvailability() {
     // 后端在参数校验阶段返回 400（doi or pmid is required）。
     try {
       await api.lookupResearchReference({})
-      lookupAvailable.value = true
+      if (!unmounted) lookupAvailable.value = true
     } catch (err) {
-      lookupAvailable.value = err instanceof ApiError && err.status === 400
+      if (!unmounted) lookupAvailable.value = err instanceof ApiError && err.status === 400
     }
   } catch {
-    lookupAvailable.value = false
+    if (!unmounted) lookupAvailable.value = false
   } finally {
-    lookupChecked.value = true
+    if (!unmounted) lookupChecked.value = true
   }
 }
 
 async function lookupReference() {
+  if (lookupBusy.value || !canWrite.value) return
   if (!lookupAvailable.value) {
     lookupError.value = '在线查询当前已关闭；需在服务端设置 BACMAP_LITERATURE_ONLINE=1 并重启。'
     return
@@ -143,6 +160,7 @@ async function lookupReference() {
       doi: lookupDoi.value.trim(),
       pmid: lookupPmid.value.trim(),
     })
+    if (unmounted) return
     toast.ok(
       result.deduplicated
         ? `文献已存在，复用：${result.reference_id}`
@@ -152,13 +170,14 @@ async function lookupReference() {
     lookupPmid.value = ''
     await load()
   } catch (err) {
-    lookupError.value = err instanceof Error ? err.message : '在线查询失败'
+    if (!unmounted) lookupError.value = err instanceof Error ? err.message : '在线查询失败'
   } finally {
-    lookupBusy.value = false
+    if (!unmounted) lookupBusy.value = false
   }
 }
 
 async function importReferences() {
+  if (busy.value || !canWrite.value) return
   if (!importText.value.trim()) return
   busy.value = true
   error.value = ''
@@ -168,13 +187,14 @@ async function importReferences() {
       text: importText.value,
       format: importFormat.value,
     })
+    if (unmounted) return
     importResult.value = result
     toast.ok(`解析 ${result.parsed} 条，导入 ${result.imported} 条（去重 ${result.deduplicated}）`)
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '导入文献失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '导入文献失败'
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
 
@@ -182,18 +202,24 @@ onMounted(() => {
   void load()
   void probeLookupAvailability()
 })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  loadGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <div class="crumbs">
-          <RouterLink to="/research" class="muted">研究</RouterLink>
-          <Icon name="chevron-right" :size="12" />
-          <span>文献库</span>
+        <div class="detail-back-row">
+          <RouterLink to="/research" class="detail-back">
+            <Icon name="arrow-left" :size="13" />
+            返回研究
+          </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="book-open" :size="25" /></span>
+        <span class="pagehead__overline"><Icon name="book-open" :size="14" /> 工作台</span>
         <h1 class="pagehead__title">文献库</h1>
         <p class="pagehead__sub">
           本地登记/导入文献元数据，供 Claim 引用与投稿包导出；不联网抓取全文。
@@ -203,10 +229,10 @@ onMounted(() => {
         <button class="btn btn--ghost" type="button" :disabled="loading" @click="load">
           <Icon name="refresh-cw" /> 刷新
         </button>
-        <button class="btn btn--ghost" type="button" @click="showImport = !showImport">
+        <button v-if="canWrite" class="btn btn--ghost" type="button" @click="showImport = !showImport">
           <Icon name="upload" /> 批量导入
         </button>
-        <button class="btn btn--primary" type="button" @click="showAdd = !showAdd">
+        <button v-if="canWrite" class="btn btn--primary" type="button" @click="showAdd = !showAdd">
           <Icon name="plus" /> 登记文献
         </button>
       </div>
@@ -214,9 +240,37 @@ onMounted(() => {
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
-    <section v-if="showAdd" class="card" style="margin-bottom: 16px">
-      <div class="card__body">
+    <section class="kpi-grid" aria-label="文献库统计">
+      <div class="kpi">
+        <span class="kpi__label"><Icon name="book-open" :size="14" />已加载文献</span>
+        <strong class="kpi__value">{{ rows.length >= LIST_LIMIT ? `${LIST_LIMIT}+` : rows.length }}</strong>
+        <span class="kpi__foot">本地元数据索引</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi__label"><Icon name="link" :size="14" />含 DOI</span>
+        <strong class="kpi__value">{{ doiCount }}</strong>
+        <span class="kpi__foot">可跨平台去重</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi__label"><Icon name="file-text" :size="14" />含 PMID</span>
+        <strong class="kpi__value">{{ pmidCount }}</strong>
+        <span class="kpi__foot">PubMed 标识</span>
+      </div>
+      <div class="kpi" :class="lookupAvailable ? 'kpi--ok' : ''">
+        <span class="kpi__label"><Icon name="search" :size="14" />在线查询</span>
+        <strong class="kpi__value ref-kpi-status">
+          {{ lookupChecked ? (lookupAvailable ? '已启用' : '仅离线') : '检测中' }}
+        </strong>
+        <span class="kpi__foot">BACMAP_LITERATURE_ONLINE</span>
+      </div>
+    </section>
+
+    <section v-if="showAdd && canWrite" class="card form-card--accent" style="margin-bottom: 20px">
+      <div class="card__head">
         <h2 class="card__title"><Icon name="book-open" /> 登记文献</h2>
+        <span class="card__hint">手工条目</span>
+      </div>
+      <div class="card__body form">
         <div class="form-grid">
           <div class="field field--wide">
             <label class="field__label" for="ref-title">标题</label>
@@ -258,13 +312,16 @@ onMounted(() => {
       </div>
     </section>
 
-    <section v-if="showImport" class="card" style="margin-bottom: 16px">
-      <div class="card__body">
+    <section v-if="showImport && canWrite" class="card form-card--accent" style="margin-bottom: 20px">
+      <div class="card__head">
         <h2 class="card__title"><Icon name="upload" /> 批量导入 BibTeX / RIS</h2>
+        <span class="card__hint">按 DOI/PMID 自动去重</span>
+      </div>
+      <div class="card__body form">
         <p class="muted">粘贴 BibTeX 或 RIS 文本；按 DOI/PMID 自动去重，缺少标题的条目会列入错误。</p>
         <div class="field" style="max-width: 220px">
           <label class="field__label" for="ref-import-format">格式</label>
-          <select id="ref-import-format" v-model="importFormat" class="input">
+          <select id="ref-import-format" v-model="importFormat" class="select">
             <option value="auto">auto</option>
             <option value="bibtex">bibtex</option>
             <option value="ris">ris</option>
@@ -272,7 +329,7 @@ onMounted(() => {
         </div>
         <div class="field">
           <label class="field__label" for="ref-import-text">文献文本</label>
-          <textarea id="ref-import-text" v-model="importText" class="input mono" rows="10" spellcheck="false" />
+          <textarea id="ref-import-text" v-model="importText" class="textarea textarea--mono" rows="10" spellcheck="false" />
         </div>
         <div class="form__actions">
           <button class="btn btn--ghost" type="button" @click="showImport = false"><Icon name="x" :size="14" />取消</button>
@@ -282,7 +339,7 @@ onMounted(() => {
             导入
           </button>
         </div>
-        <div v-if="importResult" class="preview" style="margin-top: 12px">
+        <div v-if="importResult" class="preview">
           <p>
             解析 <strong>{{ importResult.parsed }}</strong> 条，导入
             <strong>{{ importResult.imported }}</strong> 条，去重
@@ -293,12 +350,12 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="card" style="margin-bottom: 16px">
+    <section v-if="canWrite" class="card" style="margin-bottom: 20px">
       <div class="card__head">
         <h2 class="card__title"><Icon name="search" /> 在线查询 DOI/PMID</h2>
         <span class="card__hint">默认关闭；需 BACMAP_LITERATURE_ONLINE=1</span>
       </div>
-      <div class="card__body">
+      <div class="card__body form">
         <p class="muted">
           只向 Crossref/PubMed/Europe PMC 发送 DOI 或 PMID 标识符，不发送本地菌株、样本或化验数据。
         </p>
@@ -306,7 +363,7 @@ onMounted(() => {
           在线查询当前已关闭（服务端未启用 BACMAP_LITERATURE_ONLINE=1）；表单已禁用，可继续使用手工登记或批量导入。
         </p>
         <p v-else-if="!lookupChecked" class="card__hint" role="status">正在检查在线查询是否可用…</p>
-        <div v-if="lookupError" class="form-error" style="margin-bottom: 12px">{{ lookupError }}</div>
+        <div v-if="lookupError" class="form-error">{{ lookupError }}</div>
         <div class="form-grid">
           <div class="field">
             <label class="field__label" for="lookup-doi">DOI</label>
@@ -347,14 +404,31 @@ onMounted(() => {
     <section class="card">
       <div class="card__head">
         <h2 class="card__title"><Icon name="book-open" /> 文献列表</h2>
-        <div class="inline-actions">
+        <span class="card__hint">{{ rows.length }}{{ rows.length >= LIST_LIMIT ? '+' : '' }} 条</span>
+      </div>
+      <div class="filters filters--toolbar">
+        <label class="search-mini">
+          <Icon name="search" />
           <input
             v-model="query"
-            class="input select--sm"
+            type="search"
             placeholder="标题/作者/DOI/PMID"
             @keyup.enter="load"
           />
-          <button class="btn btn--ghost btn--sm" type="button" :disabled="loading" @click="load"><Icon name="search" :size="14" />搜索</button>
+        </label>
+        <button class="btn btn--ghost btn--sm" type="button" :disabled="loading" @click="load">
+          <Icon name="search" :size="14" />搜索
+        </button>
+        <button
+          class="btn btn--ghost btn--sm filters__toggle"
+          type="button"
+          :aria-expanded="filtersOpen"
+          @click="filtersOpen = !filtersOpen"
+        >
+          <Icon name="download" :size="13" />
+          导出
+        </button>
+        <div class="filters__group filters__scroll" :class="{ 'is-open': filtersOpen }">
           <a
             v-for="link in exportLinks"
             :key="link.label"
@@ -366,25 +440,27 @@ onMounted(() => {
             <Icon name="download" /> {{ link.label }}
           </a>
         </div>
+        <span class="filter-spacer" />
+        <span class="card__hint filters__count">共 {{ rows.length }}{{ rows.length >= LIST_LIMIT ? '+' : '' }} 条</span>
       </div>
-      <p v-if="!loading && rows.length >= LIST_LIMIT" class="card__hint" style="padding: 8px 16px 0; margin: 0">
+      <p v-if="!loading && rows.length >= LIST_LIMIT" class="card__hint" style="padding: 10px 18px 0; margin: 0">
         仅显示最近 {{ LIST_LIMIT }} 条文献（服务端文献列表上限，无总数）；可使用上方搜索限定标题/作者/DOI/PMID。
       </p>
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 180px" /></div>
       <div v-else-if="rows.length" class="table-wrap">
         <table class="table">
-          <thead><tr><th>标题</th><th>作者/期刊</th><th>年份</th><th>DOI/PMID</th><th>来源</th></tr></thead>
+          <thead><tr><th>标题</th><th>作者/期刊</th><th class="num">年份</th><th>DOI/PMID</th><th>来源</th></tr></thead>
           <tbody>
             <tr v-for="row in rows" :key="row.reference_id">
               <td data-label="标题" class="research-wrap">
                 <strong>{{ row.title }}</strong>
-                <div class="muted mono" style="font-size: var(--fs-2xs)">{{ row.reference_id }}</div>
+                <div class="muted mono text-2xs">{{ row.reference_id }}</div>
               </td>
               <td data-label="作者/期刊" class="research-wrap">
                 {{ row.authors || '—' }}
                 <div class="muted">{{ row.journal || '—' }}</div>
               </td>
-              <td data-label="年份"><span class="mono">{{ row.year ?? '—' }}</span></td>
+              <td data-label="年份" class="num">{{ row.year ?? '—' }}</td>
               <td data-label="DOI/PMID" class="mono break">{{ row.doi || row.pmid || '—' }}</td>
               <td data-label="来源"><code>{{ row.source }}</code></td>
             </tr>
@@ -397,28 +473,59 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.detail-back-row {
+  margin-bottom: 10px;
+}
+
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  transition: color var(--t-micro) var(--ease-out);
+}
+
+.detail-back:hover {
+  color: var(--accent);
+}
+
+.ref-kpi-status {
+  font-size: clamp(22px, 2.2vw, 28px);
+}
+
+.form-card--accent {
+  border-top: 2px solid var(--accent);
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
 }
+
 .field--wide {
   grid-column: 1 / -1;
 }
+
 .break {
   overflow-wrap: anywhere;
 }
+
 .research-wrap {
   max-width: 46ch;
   overflow-wrap: anywhere;
   white-space: normal;
 }
+
 .preview {
   padding: 12px 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
   background: var(--surface-inset);
 }
+
 .form-warning {
   margin-top: 6px;
   color: var(--st-await-text);

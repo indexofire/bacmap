@@ -222,22 +222,33 @@ class ImportJobService:
         return sheet_text, summary_text, errors_text, payload_text
 
     @staticmethod
-    def _summary_operation(row: sqlite3.Row) -> str:
+    def _row_operations(row: sqlite3.Row) -> set[str]:
+        ops: set[str] = set()
         try:
-            summary = json.loads(str(row["summary_json"] or "{}"))
+            payload = json.loads(str(row["payload_json"] or "[]"))
         except ValueError:
-            summary = {}
-        operation = (
-            str(summary.get("operation") or "") if isinstance(summary, dict) else ""
-        )
-        if not operation:
+            payload = []
+        if isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict):
+                    kind = str(item.get("kind") or "")
+                    if kind:
+                        ops.add(kind)
+        if not ops:
             try:
-                payload = json.loads(str(row["payload_json"] or "[]"))
+                summary = json.loads(str(row["summary_json"] or "{}"))
             except ValueError:
-                payload = []
-            if isinstance(payload, list) and payload and isinstance(payload[0], dict):
-                operation = str(payload[0].get("kind") or "")
-        return operation
+                summary = {}
+            if isinstance(summary, dict):
+                op = str(summary.get("operation") or "")
+                if op:
+                    ops.add(op)
+        return ops
+
+    @staticmethod
+    def _summary_operation(row: sqlite3.Row) -> str:
+        ops = ImportJobService._row_operations(row)
+        return sorted(ops)[0] if ops else ""
 
     def create(
         self,
@@ -285,21 +296,32 @@ class ImportJobService:
             base_version=base_version,
         )
         now = datetime.now(UTC).isoformat()
-        operation = str(
-            summary.get("operation")
-            or (payload_rows[0].get("kind") if payload_rows else "")
-            or ""
-        )
+        new_ops = {
+            str(item.get("kind") or "")
+            for item in payload_rows
+            if str(item.get("kind") or "")
+        }
+        if not new_ops:
+            summary_op = str(summary.get("operation") or "")
+            if summary_op:
+                new_ops.add(summary_op)
+        non_lab_ops = {op for op in new_ops if op != "lab_result"}
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            if kind == "edit" and operation != "lab_result":
+            if kind == "edit" and (non_lab_ops or not new_ops):
                 pending = self._conn.execute(
                     "SELECT * FROM import_jobs WHERE target_type = ?"
                     " AND target_id = ? AND status = 'pending_review'",
                     (target_type, target_id),
                 ).fetchall()
                 for row in pending:
-                    if self._summary_operation(row) == operation:
+                    existing_ops = self._row_operations(row)
+                    conflict = (
+                        bool(existing_ops & non_lab_ops)
+                        if non_lab_ops
+                        else not existing_ops
+                    )
+                    if conflict:
                         if str(row["created_by"] or "") == created_by:
                             raise ValueError(
                                 "a pending proposal already exists for this target: "
@@ -349,7 +371,29 @@ class ImportJobService:
         ).fetchone()
         return self._payload(row) if row else None
 
+    def _home(self) -> Path:
+        return (
+            self.db_path.parent.parent
+            if self.db_path.parent.name == "data"
+            else self.db_path.parent
+        )
+
+    @staticmethod
+    def _has_symlink_segment(base: Path, rel: Path) -> bool:
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+
     def file_path(self, job_id: str) -> Path | None:
+        if (
+            not isinstance(job_id, str)
+            or job_id in {".", ".."}
+            or not _SAFE_JOB_ID_RE.fullmatch(job_id)
+        ):
+            return None
         row = self._conn.execute(
             "SELECT file_path FROM import_jobs WHERE job_id = ?", (job_id,)
         ).fetchone()
@@ -359,9 +403,46 @@ class ImportJobService:
         if not raw or "\x00" in raw:
             return None
         candidate = Path(raw)
-        if ".." in candidate.parts or candidate.is_symlink():
+        if (
+            not candidate.is_absolute()
+            or ".." in candidate.parts
+            or candidate.is_symlink()
+        ):
             return None
-        return candidate
+        imports_dir = self._home() / "imports"
+        job_dir = imports_dir / job_id
+        try:
+            if imports_dir.is_symlink() or job_dir.is_symlink():
+                return None
+            resolved_imports = imports_dir.resolve()
+            resolved_job_dir = job_dir.resolve()
+            if (
+                not resolved_job_dir.is_relative_to(resolved_imports)
+                or resolved_job_dir == resolved_imports
+            ):
+                return None
+            resolved_candidate = candidate.resolve()
+            if (
+                not resolved_candidate.is_relative_to(resolved_job_dir)
+                or resolved_candidate == resolved_job_dir
+            ):
+                return None
+            rel = resolved_candidate.relative_to(resolved_job_dir)
+            if self._has_symlink_segment(job_dir, rel):
+                return None
+            if candidate.is_relative_to(job_dir):
+                if self._has_symlink_segment(job_dir, candidate.relative_to(job_dir)):
+                    return None
+            elif candidate.is_relative_to(resolved_job_dir):
+                if self._has_symlink_segment(
+                    resolved_job_dir, candidate.relative_to(resolved_job_dir)
+                ):
+                    return None
+            else:
+                return None
+        except OSError:
+            return None
+        return resolved_candidate
 
     def list(
         self,

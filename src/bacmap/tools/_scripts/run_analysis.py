@@ -98,12 +98,23 @@ def run_snakemake(
         start_new_session=True,
     )
 
-    def _kill_group() -> None:
+    def _pgrp_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def _kill_group(grace: float = 2.0) -> None:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(proc.pid, signal.SIGTERM)
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            if proc.poll() is not None and not _pgrp_alive(proc.pid):
                 return
             time.sleep(0.05)
         with contextlib.suppress(ProcessLookupError, OSError):
@@ -115,7 +126,10 @@ def run_snakemake(
     in_main_thread = threading.current_thread() is threading.main_thread()
     if in_main_thread:
         def _on_sigterm(_signum: int, _frame: Any) -> None:
-            _kill_group()
+            # Shorter grace than _common._terminate_pgrp (3.0s) so this handler
+            # always finishes escalating SIGKILL to Snakemake's separate session
+            # before the parent SIGKILLs run_analysis.py.
+            _kill_group(grace=0.8)
             raise SystemExit(143)
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)

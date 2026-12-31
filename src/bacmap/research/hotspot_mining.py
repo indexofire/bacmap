@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -176,22 +177,40 @@ def _lab_tests(subjects: list[QuerySubject]) -> list[dict[str, Any]]:
 
 
 def _gene_pairs(subjects: list[QuerySubject], *, min_count: int = 2) -> list[dict[str, Any]]:
+    gene_freq = _gene_counts(subjects)
+    frequent = {gene for gene, count in gene_freq.items() if count >= min_count}
+    if len(frequent) < 2:
+        return []
     counts: Counter[tuple[str, str]] = Counter()
     for subject in subjects:
-        genes = sorted({gene for gene in subject.amr_genes if gene})
+        genes = sorted({gene for gene in subject.amr_genes if gene in frequent})
         for index, left in enumerate(genes):
             for right in genes[index + 1 :]:
                 counts[(left, right)] += 1
     total = len(subjects)
+    ordered = sorted(
+        ((pair, count) for pair, count in counts.items() if count >= min_count),
+        key=lambda item: (-item[1], item[0][0], item[0][1]),
+    )[:20]
     return [
         {
             "genes": [left, right],
             "count": count,
             "pct": _pct(count, total),
         }
-        for (left, right), count in counts.most_common(20)
-        if count >= min_count
+        for (left, right), count in ordered
     ]
+
+
+def _load_background_subjects(home: Path | str) -> list[QuerySubject]:
+    """Load background subjects without metadata when load_subjects supports it."""
+    params = inspect.signature(load_subjects).parameters
+    supports_kw = "include_metadata" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if supports_kw:
+        return load_subjects(home, include_metadata=False)
+    return load_subjects(home)
 
 
 def summarize_hotspot(
@@ -274,15 +293,20 @@ def summarize_hotspot(
     match_subjects = [current[strain_id] for strain_id in subject_ids if strain_id in current]
     missing = len(subject_ids) - len(match_subjects)
 
-    all_subjects = load_subjects(home)
     known_ids = all_hotspot_subject_ids | dismissed_subject_ids
     match_species = {subject.species for subject in match_subjects if subject.species}
-    background_subjects = [
-        subject
-        for subject in all_subjects
-        if subject.strain_id not in known_ids
-        and (background != "same_species" or subject.species in match_species)
-    ]
+    if background == "same_species" and not match_species:
+        background_subjects: list[QuerySubject] = []
+    else:
+        # Background enrichment only uses strain_id, species, and amr_genes; skip
+        # loading full strain/specimen metadata and lab_results for all strains.
+        all_subjects = _load_background_subjects(home)
+        background_subjects = [
+            subject
+            for subject in all_subjects
+            if subject.strain_id not in known_ids
+            and (background != "same_species" or subject.species in match_species)
+        ]
     if len(background_subjects) > MAX_BACKGROUND:
         background_subjects = background_subjects[:MAX_BACKGROUND]
         warnings.append(

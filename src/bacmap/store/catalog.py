@@ -18,7 +18,7 @@ from __future__ import annotations
 import csv
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -33,9 +33,9 @@ def samples_tsv(home: Path | str) -> Path:
 
 
 def _read_rows(path: Path) -> list[dict[str, str]]:
-    with path.open(encoding="utf-8", newline="") as fh:
+    with path.open(encoding="utf-8-sig", newline="") as fh:
         return [
-            {str(k): str(v or "") for k, v in row.items()}
+            {str(k): str(v or "") for k, v in row.items() if k is not None}
             for row in csv.DictReader(fh, delimiter="\t")
         ]
 
@@ -253,16 +253,34 @@ def _load_owner_column(
     return owners
 
 
+@contextmanager
+def _ro_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open a read-only SQLite connection pinned to a single MVCC read snapshot."""
+    from bacmap.store._sqlite import connect_sqlite
+
+    conn = connect_sqlite(
+        db_path,
+        timeout=10.0,
+        wal=False,
+        foreign_keys=False,
+        row_factory=True,
+        read_only=True,
+    )
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+        conn.close()
+
+
 def _apply_data_owners(
     result: dict[str, dict[str, str]],
     isolate_ids: set[str],
     data_db: Path,
 ) -> None:
-    from bacmap.store._sqlite import sqlite_ro_uri
-
-    with closing(
-        sqlite3.connect(sqlite_ro_uri(data_db), uri=True, timeout=10)
-    ) as conn:
+    with _ro_snapshot(data_db) as conn:
         isolate_rows = _load_isolate_rows(conn, sorted(isolate_ids))
         specimen_ids = {
             info["specimen_id"] for info in result.values() if info["specimen_id"]
@@ -407,12 +425,7 @@ def owner_for_isolate(home: Path | str, isolate_id: str) -> str:
     db = Path(home) / "data" / "bacmap.sqlite"
     if not db.is_file():
         return ""
-    from bacmap.store._sqlite import sqlite_ro_uri
-
-    with closing(
-        sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10)
-    ) as conn:
-        conn.row_factory = sqlite3.Row
+    with _ro_snapshot(db) as conn:
         row = conn.execute(
             "SELECT owner_user_id, specimen_id FROM isolates WHERE isolate_id = ?",
             (isolate_id,),

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 withDefaults(defineProps<{ name: string; size?: number; strokeWidth?: number }>(), {
   size: 16,
-  strokeWidth: 1.7,
+  strokeWidth: 1.5,
 })
 
 const icons: Record<string, string[]> = {

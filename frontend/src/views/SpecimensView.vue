@@ -294,6 +294,8 @@ onMounted(() => {
   void loadIsolates()
 })
 onBeforeUnmount(() => {
+  requestGuard.invalidate()
+  isolatesGuard.invalidate()
   if (timer) clearTimeout(timer)
 })
 </script>
@@ -302,7 +304,7 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="test-tube" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="test-tube" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">样本</h1>
         <p class="pagehead__sub">
           送检样本（specimen）：样本来源与类型属于样本本身；一份样本可分离出多个菌株（也可暂时没有菌株），
@@ -328,117 +330,117 @@ onBeforeUnmount(() => {
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--toolbar">
         <label class="search-mini">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索样本编号 / 来源 / 备注…" />
         </label>
-        <span class="filter-spacer" />
+        <span class="filters__spacer" />
         <span class="card__hint">{{ total }} 份</span>
       </div>
-      <p v-if="isolatesError" class="card__hint" style="padding: 0 16px 8px">
+      <p v-if="isolatesError" class="card__hint table-notice">
         菌株选择列表加载失败：{{ isolatesError }}
         <button class="link-btn" type="button" :disabled="isolatesLoading" @click="loadIsolates"><Icon name="refresh-cw" :size="14" />重试</button>
       </p>
 
       <div v-if="loading" class="card__body"><div class="skeleton" style="height: 220px" /></div>
 
-      <div v-else-if="rows.length" class="table-wrap">
-        <p
-          v-if="emptyColumnLabels.length && !forcedShow"
-          class="card__hint"
-          style="padding: 8px 12px 0; margin: 0"
-        >
+      <template v-else-if="rows.length">
+        <p v-if="emptyColumnLabels.length && !forcedShow" class="card__hint table-notice">
           本页 {{ emptyColumnLabels.length }} 列全部为空，已自动隐藏：{{ emptyColumnLabels.join('、') }}
           ·
           <button class="link-btn" type="button" @click="forcedShow = true"><Icon name="eye" :size="14" />显示</button>
         </p>
-        <table class="table">
-          <thead>
-            <tr>
-              <SortableTh
-                label="样本"
-                field="specimen_id"
-                :active="sort"
-                :order="order"
-                hint="样本编号"
-                @sort="changeSort('specimen_id')"
-              />
-              <SortableTh
-                v-if="showCol('sample_type')"
-                label="类型"
-                field="sample_type"
-                :active="sort"
-                :order="order"
-                hint="样本类型（粪便、咽拭子、血清…），来自样本元数据"
-                @sort="changeSort('sample_type')"
-              />
-              <SortableTh
-                label="菌株数"
-                field="n_isolates"
-                :active="sort"
-                :order="order"
-                hint="该样本下的菌株数"
-                @sort="changeSort('n_isolates')"
-              />
-              <SortableTh
-                label="结果数"
-                field="n_results"
-                :active="sort"
-                :order="order"
-                hint="结果索引中的分析结果数"
-                @sort="changeSort('n_results')"
-              />
-              <SortableTh
-                v-if="showCol('last')"
-                label="最近分析"
-                field="last_analysis"
-                :active="sort"
-                :order="order"
-                hint="最近一次分析完成时间"
-                @sort="changeSort('last_analysis')"
-              />
-              <SortableTh
-                label="样本来源"
-                field="origin"
-                :active="sort"
-                :order="order"
-                @sort="changeSort('origin')"
-              />
-              <SortableTh
-                v-if="showCol('note')"
-                label="备注"
-                field="note"
-                :active="sort"
-                :order="order"
-                @sort="changeSort('note')"
-              />
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="row in rows"
-              :key="row.specimen_id"
-              class="row-click"
-              tabindex="0"
-              @click="goRow($event, `/specimens/${row.specimen_id}`)"
-              @keydown.enter="goRow($event, `/specimens/${row.specimen_id}`)"
-            >
-              <td data-label="样本">
-                <RouterLink class="link-cell" :to="`/specimens/${row.specimen_id}`">
-                  {{ row.specimen_id }}
-                </RouterLink>
-              </td>
-              <td v-if="showCol('sample_type')" data-label="类型">{{ row.sample_type || '—' }}</td>
-              <td data-label="菌株数"><span class="mono">{{ row.n_isolates ?? 0 }}</span></td>
-              <td data-label="结果数"><span class="mono">{{ row.n_results ?? 0 }}</span></td>
-              <td v-if="showCol('last')" data-label="最近分析">{{ formatDate(row.last_analysis) }}</td>
-              <td data-label="样本来源">{{ row.origin || '—' }}</td>
-              <td v-if="showCol('note')" data-label="备注" class="muted">{{ row.note || '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <SortableTh
+                  label="样本"
+                  field="specimen_id"
+                  :active="sort"
+                  :order="order"
+                  hint="样本编号"
+                  @sort="changeSort('specimen_id')"
+                />
+                <SortableTh
+                  v-if="showCol('sample_type')"
+                  label="类型"
+                  field="sample_type"
+                  :active="sort"
+                  :order="order"
+                  hint="样本类型（粪便、咽拭子、血清…），来自样本元数据"
+                  @sort="changeSort('sample_type')"
+                />
+                <SortableTh
+                  class="num"
+                  label="菌株数"
+                  field="n_isolates"
+                  :active="sort"
+                  :order="order"
+                  hint="该样本下的菌株数"
+                  @sort="changeSort('n_isolates')"
+                />
+                <SortableTh
+                  class="num"
+                  label="结果数"
+                  field="n_results"
+                  :active="sort"
+                  :order="order"
+                  hint="结果索引中的分析结果数"
+                  @sort="changeSort('n_results')"
+                />
+                <SortableTh
+                  v-if="showCol('last')"
+                  label="最近分析"
+                  field="last_analysis"
+                  :active="sort"
+                  :order="order"
+                  hint="最近一次分析完成时间"
+                  @sort="changeSort('last_analysis')"
+                />
+                <SortableTh
+                  label="样本来源"
+                  field="origin"
+                  :active="sort"
+                  :order="order"
+                  @sort="changeSort('origin')"
+                />
+                <SortableTh
+                  v-if="showCol('note')"
+                  label="备注"
+                  field="note"
+                  :active="sort"
+                  :order="order"
+                  @sort="changeSort('note')"
+                />
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="row in rows"
+                :key="row.specimen_id"
+                class="row-click"
+                tabindex="0"
+                @click="goRow($event, `/specimens/${row.specimen_id}`)"
+                @keydown.enter="goRow($event, `/specimens/${row.specimen_id}`)"
+              >
+                <td data-label="样本">
+                  <RouterLink class="link-cell" :to="`/specimens/${row.specimen_id}`">
+                    {{ row.specimen_id }}
+                  </RouterLink>
+                </td>
+                <td v-if="showCol('sample_type')" data-label="类型">{{ row.sample_type || '—' }}</td>
+                <td data-label="菌株数" class="num">{{ row.n_isolates ?? 0 }}</td>
+                <td data-label="结果数" class="num">{{ row.n_results ?? 0 }}</td>
+                <td v-if="showCol('last')" data-label="最近分析" class="mono muted">{{ formatDate(row.last_analysis) }}</td>
+                <td data-label="样本来源">{{ row.origin || '—' }}</td>
+                <td v-if="showCol('note')" data-label="备注" class="muted">{{ row.note || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
 
       <EmptyState
         v-else-if="!query"
@@ -466,3 +468,12 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.table-notice {
+  margin: 0;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-soft);
+}
+</style>

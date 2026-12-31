@@ -40,7 +40,13 @@ def order_clause(
 def _scalar(value: Any) -> Any:
     """列表字段（如菌株的 ST/血清型集合）按其首项比较，空集合视为缺失。"""
     if isinstance(value, (list, tuple, set)):
-        items = sorted(str(item) for item in value if str(item))
+        items = sorted(
+            str(item)
+            for item in value
+            if item is not None
+            and not (isinstance(item, float) and math.isnan(item))
+            and str(item)
+        )
         return items[0] if items else None
     return value
 
@@ -48,7 +54,7 @@ def _scalar(value: Any) -> Any:
 def _value_key(value: Any) -> tuple[int, Any]:
     value = _scalar(value)
     if isinstance(value, bool):
-        return (1, str(value))
+        return (1, str(value).casefold())
     if isinstance(value, (int, float)):
         return (0, float(value))
     return (1, str(value).casefold())

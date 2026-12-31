@@ -13,6 +13,7 @@ const props = defineProps<{
 
 const colors = useThemeColors()
 
+const chartsEl = ref<HTMLElement>()
 const lengthEl = ref<HTMLElement>()
 const gcEl = ref<HTMLElement>()
 const nxEl = ref<HTMLElement>()
@@ -21,13 +22,17 @@ let gcChart: ECharts | undefined
 let nxChart: ECharts | undefined
 
 const palette = computed(() => ({
-  bar: colors.value.accent,
+  lengthBar: colors.value.chart1,
+  gcBar: colors.value.chart5,
+  nxLine: colors.value.chart2,
+  textStrong: colors.value.textStrong,
   text: colors.value.text,
   muted: colors.value.muted,
   axis: colors.value.axis,
   split: colors.value.split,
   tooltipBg: colors.value.tooltipBg,
   tooltipBorder: colors.value.tooltipBorder,
+  fontSans: colors.value.fontSans,
 }))
 
 function fmtBp(value: unknown): string {
@@ -53,31 +58,44 @@ function categoryAxis(labels: string[]) {
     data: labels,
     axisLabel: {
       color: palette.value.muted,
-      fontSize: 10,
+      fontFamily: palette.value.fontSans,
+      fontSize: 12,
       interval: 0,
       rotate: labels.length > 7 ? 30 : 0,
     },
     axisLine: { lineStyle: { color: palette.value.axis } },
     axisTick: { show: false },
+    splitLine: { show: false },
   }
 }
 
 function valueAxis() {
   return {
     type: 'value',
-    axisLabel: { color: palette.value.muted, fontSize: 10 },
-    splitLine: { lineStyle: { color: palette.value.split } },
+    axisLine: { show: false },
+    axisTick: { show: false },
+    axisLabel: {
+      color: palette.value.muted,
+      fontFamily: palette.value.fontSans,
+      fontSize: 12,
+    },
+    splitLine: { show: true, lineStyle: { color: palette.value.split } },
   }
 }
 
 const baseOption = computed(() => ({
+  backgroundColor: 'transparent',
   animationDuration: 280,
   grid: { left: 10, right: 14, top: 18, bottom: 26, containLabel: true },
   tooltip: {
     trigger: 'axis',
     backgroundColor: palette.value.tooltipBg,
     borderColor: palette.value.tooltipBorder,
-    textStyle: { color: palette.value.text, fontSize: 12 },
+    textStyle: {
+      color: palette.value.textStrong,
+      fontFamily: palette.value.fontSans,
+      fontSize: 12,
+    },
   },
 }))
 
@@ -94,7 +112,7 @@ const lengthOption = computed<Record<string, unknown>>(() => {
         name: 'contig 数',
         data: bins.map((bin) => bin.count),
         barMaxWidth: 30,
-        itemStyle: { color: palette.value.bar, borderRadius: [3, 3, 0, 0] },
+        itemStyle: { color: palette.value.lengthBar, borderRadius: [3, 3, 0, 0] },
       },
     ],
   }
@@ -113,7 +131,7 @@ const gcOption = computed<Record<string, unknown>>(() => {
         name: 'contig 数',
         data: bins.map((bin) => bin.count),
         barMaxWidth: 30,
-        itemStyle: { color: palette.value.bar, borderRadius: [3, 3, 0, 0] },
+        itemStyle: { color: palette.value.gcBar, borderRadius: [3, 3, 0, 0] },
       },
     ],
   }
@@ -127,15 +145,22 @@ const nxOption = computed<Record<string, unknown>>(() => {
     xAxis: {
       type: 'category',
       data: points.map((point) => `${point.x}%`),
-      axisLabel: { color: palette.value.muted, fontSize: 10, interval: 3 },
+      axisLabel: {
+        color: palette.value.muted,
+        fontFamily: palette.value.fontSans,
+        fontSize: 12,
+        interval: 3,
+      },
       axisLine: { lineStyle: { color: palette.value.axis } },
       axisTick: { show: false },
+      splitLine: { show: false },
     },
     yAxis: {
       ...valueAxis(),
       axisLabel: {
         color: palette.value.muted,
-        fontSize: 10,
+        fontFamily: palette.value.fontSans,
+        fontSize: 12,
         formatter: (value: number) => fmtBp(value),
       },
     },
@@ -155,8 +180,9 @@ const nxOption = computed<Record<string, unknown>>(() => {
         data: points.map((point) => point.length),
         showSymbol: false,
         smooth: false,
-        lineStyle: { color: palette.value.bar, width: 2 },
-        areaStyle: { color: palette.value.bar, opacity: 0.12 },
+        itemStyle: { color: palette.value.nxLine },
+        lineStyle: { color: palette.value.nxLine, width: 2 },
+        areaStyle: { color: palette.value.nxLine, opacity: 0.1 },
       },
     ],
   }
@@ -181,6 +207,13 @@ const kpis = computed(() => {
 
 let unmounted = false
 let renderSeq = 0
+let rendering = false
+let rerenderRequested = false
+let resizeObserver: ResizeObserver | null = null
+
+function disposeChart(chart: ECharts | undefined): void {
+  if (chart && !chart.isDisposed()) chart.dispose()
+}
 
 async function syncChart(
   el: HTMLElement | undefined,
@@ -188,54 +221,96 @@ async function syncChart(
   option: Record<string, unknown>,
   seq: number,
 ): Promise<ECharts | undefined> {
-  if (!el) {
-    current?.dispose()
+  if (unmounted || seq !== renderSeq || !el) {
+    disposeChart(current)
     return undefined
   }
-  if (current && current.getDom() === el) {
+  if (current && !current.isDisposed() && current.getDom() === el) {
     current.setOption(option)
     return current
   }
-  current?.dispose()
+  disposeChart(current)
   const mounted = await mountChart(el, option)
   if (unmounted || seq !== renderSeq) {
-    mounted.dispose()
+    disposeChart(mounted)
     return undefined
   }
   return mounted
 }
 
 async function renderCharts() {
-  const seq = ++renderSeq
-  await nextTick()
-  if (unmounted || seq !== renderSeq) return
-  lengthChart = await syncChart(lengthEl.value, lengthChart, lengthOption.value, seq)
-  if (unmounted || seq !== renderSeq) return
-  gcChart = await syncChart(gcEl.value, gcChart, gcOption.value, seq)
-  if (unmounted || seq !== renderSeq) return
-  nxChart = await syncChart(nxEl.value, nxChart, nxOption.value, seq)
+  if (unmounted) return
+  if (rendering) {
+    rerenderRequested = true
+    return
+  }
+  rendering = true
+  try {
+    do {
+      rerenderRequested = false
+      const seq = ++renderSeq
+      await nextTick()
+      if (unmounted || seq !== renderSeq) break
+      const nextLength = await syncChart(lengthEl.value, lengthChart, lengthOption.value, seq)
+      if (unmounted || seq !== renderSeq) {
+        disposeChart(nextLength)
+        break
+      }
+      lengthChart = nextLength
+      const nextGc = await syncChart(gcEl.value, gcChart, gcOption.value, seq)
+      if (unmounted || seq !== renderSeq) {
+        disposeChart(nextGc)
+        break
+      }
+      gcChart = nextGc
+      const nextNx = await syncChart(nxEl.value, nxChart, nxOption.value, seq)
+      if (unmounted || seq !== renderSeq) {
+        disposeChart(nextNx)
+        break
+      }
+      nxChart = nextNx
+    } while (rerenderRequested && !unmounted)
+  } finally {
+    rendering = false
+  }
 }
 
 function onResize() {
-  lengthChart?.resize()
-  gcChart?.resize()
-  nxChart?.resize()
+  if (lengthChart && !lengthChart.isDisposed()) lengthChart.resize()
+  if (gcChart && !gcChart.isDisposed()) gcChart.resize()
+  if (nxChart && !nxChart.isDisposed()) nxChart.resize()
 }
+
+function syncResizeObserver() {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (unmounted || typeof ResizeObserver === 'undefined' || !chartsEl.value) return
+  resizeObserver = new ResizeObserver(() => onResize())
+  resizeObserver.observe(chartsEl.value)
+}
+
+watch(chartsEl, () => {
+  syncResizeObserver()
+})
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  syncResizeObserver()
   void renderCharts()
 })
 
 onBeforeUnmount(() => {
   unmounted = true
   renderSeq += 1
+  rerenderRequested = false
   window.removeEventListener('resize', onResize)
-  lengthChart?.dispose()
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  disposeChart(lengthChart)
   lengthChart = undefined
-  gcChart?.dispose()
+  disposeChart(gcChart)
   gcChart = undefined
-  nxChart?.dispose()
+  disposeChart(nxChart)
   nxChart = undefined
 })
 
@@ -252,39 +327,49 @@ watch([() => props.stats, colors], () => {
     </div>
     <div class="card__body">
       <template v-if="props.stats">
-        <div class="qc-kpis">
+        <div class="qc-kpis" aria-label="组装指标">
           <div v-for="item in kpis" :key="item.label" class="qc-kpi">
             <span class="qc-kpi__label">{{ item.label }}</span>
-            <strong class="qc-kpi__value mono">{{ item.value }}</strong>
-            <span class="qc-kpi__hint">{{ item.hint }}</span>
+            <strong class="qc-kpi__value">{{ item.value }}</strong>
+            <span class="qc-kpi__hint mono">{{ item.hint }}</span>
           </div>
         </div>
 
-        <div class="qc-charts">
-          <div class="qc-chart">
-            <h3 class="qc-chart__title">Contig 长度分布</h3>
-            <div ref="lengthEl" class="qc-chart__canvas" role="img" aria-label="Contig 长度分布" />
-          </div>
-          <div class="qc-chart">
-            <h3 class="qc-chart__title">GC 分布（按 contig）</h3>
-            <div ref="gcEl" class="qc-chart__canvas" role="img" aria-label="GC 分布" />
-          </div>
-          <div class="qc-chart qc-chart--wide">
-            <h3 class="qc-chart__title">Nx 曲线（累计长度）</h3>
-            <div ref="nxEl" class="qc-chart__canvas" role="img" aria-label="Nx 曲线" />
-          </div>
+        <div ref="chartsEl" class="qc-charts">
+          <figure class="figure qc-chart">
+            <div class="qc-chart__plate">
+              <div ref="lengthEl" class="qc-chart__canvas" role="img" aria-label="Contig 长度分布" />
+            </div>
+            <figcaption>Contig 长度分布</figcaption>
+          </figure>
+          <figure class="figure qc-chart">
+            <div class="qc-chart__plate">
+              <div ref="gcEl" class="qc-chart__canvas" role="img" aria-label="GC 分布" />
+            </div>
+            <figcaption>GC 分布（按 contig）</figcaption>
+          </figure>
+          <figure class="figure qc-chart qc-chart--wide">
+            <div class="qc-chart__plate">
+              <div ref="nxEl" class="qc-chart__canvas" role="img" aria-label="Nx 曲线" />
+            </div>
+            <figcaption>Nx 曲线（累计长度）</figcaption>
+          </figure>
         </div>
 
         <div v-if="props.stats.top_contigs.length" class="qc-top table-wrap">
-          <table class="table">
+          <table class="table table--compact">
             <thead>
-              <tr><th scope="col">最长 contig</th><th scope="col">长度</th><th scope="col">GC</th></tr>
+              <tr>
+                <th scope="col">最长 contig</th>
+                <th scope="col" class="num">长度</th>
+                <th scope="col" class="num">GC</th>
+              </tr>
             </thead>
             <tbody>
               <tr v-for="contig in props.stats.top_contigs.slice(0, 5)" :key="contig.name">
-                <td><code>{{ contig.name }}</code></td>
-                <td class="mono">{{ fmtBp(contig.length) }}</td>
-                <td class="mono">{{ contig.gc != null ? `${contig.gc}%` : '—' }}</td>
+                <td data-label="最长 contig"><code>{{ contig.name }}</code></td>
+                <td data-label="长度" class="num">{{ fmtBp(contig.length) }}</td>
+                <td data-label="GC" class="num">{{ contig.gc != null ? `${contig.gc}%` : '—' }}</td>
               </tr>
             </tbody>
           </table>
@@ -292,9 +377,14 @@ watch([() => props.stats, colors], () => {
       </template>
 
       <details v-if="props.quastText" class="qc-raw">
-        <summary>原始 QUAST 汇总数据</summary>
+        <summary class="qc-raw__summary">
+          <Icon name="chevron-right" class="qc-raw__chevron" :size="14" />
+          <span>原始 QUAST 汇总数据</span>
+        </summary>
         <pre class="code-block">{{ props.quastText }}</pre>
       </details>
+
+      <p v-if="!props.stats && !props.quastText" class="muted">暂无组装质控数据。</p>
     </div>
   </section>
 </template>
@@ -302,31 +392,36 @@ watch([() => props.stats, colors], () => {
 <style scoped>
 .qc-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
-  gap: 10px;
-  margin-bottom: 16px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  margin-bottom: 20px;
+  background: var(--border-subtle);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .qc-kpi {
   display: grid;
-  gap: 2px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-soft);
+  gap: 4px;
+  padding: 12px 14px;
+  background: var(--surface);
 }
 
 .qc-kpi__label {
   color: var(--text-3);
   font-size: var(--fs-2xs);
-  letter-spacing: 0.04em;
+  font-weight: 600;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
 }
 
 .qc-kpi__value {
   color: var(--text-1);
-  font-size: var(--fs-md);
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  line-height: 1.15;
 }
 
 .qc-kpi__hint {
@@ -337,50 +432,87 @@ watch([() => props.stats, colors], () => {
 .qc-charts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 18px;
 }
 
 .qc-chart {
   min-width: 0;
-  padding: 12px 12px 6px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface-soft);
 }
 
 .qc-chart--wide {
   grid-column: 1 / -1;
 }
 
-.qc-chart__title {
-  margin: 0 0 6px;
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-weight: 600;
+.qc-chart__plate {
+  padding: 12px 12px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-ctl);
+  background: var(--panel);
 }
 
 .qc-chart__canvas {
   width: 100%;
-  height: 210px;
+  height: 220px;
 }
 
 .qc-top {
-  margin-top: 14px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .qc-raw {
-  margin-top: 14px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
 }
 
-.qc-raw summary {
+.qc-raw__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   cursor: pointer;
   color: var(--text-3);
   font-size: var(--fs-xs);
+  font-weight: 560;
+  list-style: none;
+}
+
+.qc-raw__summary::-webkit-details-marker {
+  display: none;
+}
+
+.qc-raw__summary:hover {
+  color: var(--text-1);
+}
+
+.qc-raw__chevron {
+  transition: transform var(--t-micro) var(--ease-out);
+}
+
+.qc-raw[open] .qc-raw__chevron {
+  transform: rotate(90deg);
+}
+
+.qc-raw .code-block {
+  margin-top: 12px;
+}
+
+@media (max-width: 1100px) {
+  .qc-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 900px) {
   .qc-charts {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .qc-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

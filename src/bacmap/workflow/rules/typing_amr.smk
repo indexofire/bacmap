@@ -9,8 +9,9 @@ from bacmap.core.pathogen_registry import get_workflow_tables, resolve_species  
 
 _TABLES = get_workflow_tables()
 
-ABRICATE_MINID = config["tools"]["abricate"]["minid"]
-ABRICATE_MINCOV = config["tools"]["abricate"]["mincov"]
+_ABRICATE_CFG = (config.get("tools") or {}).get("abricate") or {}
+ABRICATE_MINID = _ABRICATE_CFG.get("minid", 80)
+ABRICATE_MINCOV = _ABRICATE_CFG.get("mincov", 60)
 _GMLST_SCRIPT = str(PROJECT_ROOT / "workflows/bacmap/scripts/run_gmlst_typing.py")
 
 _AMRFINDER_ORGANISMS = _TABLES.amrfinder_organisms
@@ -46,11 +47,20 @@ def _amr_org_flag(sample):
 # `amrfinder_update`; pick the latest. Override with BACMAP_AMRFINDER_DB.
 from bacmap.core.pipeline.resources import resolve_amrfinder_db
 
-_AMRFINDER_DB_BASE = Path(
-    os.environ.get("BACMAP_AMRFINDER_DB", str(PROJECT_ROOT / "data/db/amrfinderplus"))
+_AMRFINDER_DB_ENV = str(os.environ.get("BACMAP_AMRFINDER_DB") or "").strip()
+_AMRFINDER_DB_RAW = (
+    Path(_AMRFINDER_DB_ENV).expanduser()
+    if _AMRFINDER_DB_ENV
+    else (PROJECT_ROOT / "data/db/amrfinderplus")
+)
+_AMRFINDER_DB_BASE = (
+    _AMRFINDER_DB_RAW
+    if _AMRFINDER_DB_RAW.is_absolute()
+    else (PROJECT_ROOT / _AMRFINDER_DB_RAW)
 )
 AMRFINDER_DB = str(resolve_amrfinder_db(_AMRFINDER_DB_BASE) or _AMRFINDER_DB_BASE)
-AMRFINDER_MINCOV = config["tools"]["amrfinderplus"]["min_coverage"]
+_AMRFINDER_CFG = (config.get("tools") or {}).get("amrfinderplus") or {}
+AMRFINDER_MINCOV = _AMRFINDER_CFG.get("min_coverage", 0.5)
 
 
 rule typing_mlst:

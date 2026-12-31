@@ -24,6 +24,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -45,19 +46,48 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> int:
-    pid, fd = pty.fork()
-    if pid == 0:  # 子进程：exec 真实 TUI
-        os.environ["TERM"] = "xterm-256color"
-        os.environ.pop("COLUMNS", None)
-        os.environ.pop("LINES", None)
-        os.execvp(
-            sys.executable,
-            [sys.executable, "-m", "bacmap.interfaces.cli", "start", "tui", "--home", home],
-        )
-        os._exit(127)
+def _signal_pgrp(pgid: int, sig: int) -> None:
+    """Signal the PTY child's process group, falling back to direct PID."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pgid, sig)
+    except PermissionError:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pgid, sig)
 
+
+def _build_tui_cmd(home: str) -> list[str]:
+    return [sys.executable, "-m", "bacmap.interfaces.cli", "start", "tui", "--home", home]
+
+
+def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> int:
+    fd, slave_fd = pty.openpty()
     _set_winsize(fd, rows, cols)
+    child_env = dict(os.environ)
+    child_env["TERM"] = "xterm-256color"
+    child_env.pop("COLUMNS", None)
+    child_env.pop("LINES", None)
+    try:
+        proc = subprocess.Popen(
+            _build_tui_cmd(home),
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            env=child_env,
+            close_fds=True,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(slave_fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    os.close(slave_fd)
+    pid = proc.pid
+
     os.set_blocking(fd, False)
     captured = bytearray()
     start = time.monotonic()
@@ -67,6 +97,8 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
         """读一次；返回 False 表示 EOF。"""
         try:
             chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return True
         except OSError:
             return False
         if not chunk:
@@ -84,8 +116,7 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
                 continue
             if marker in _render(bytes(captured)):
                 return True
-            wpid, _ = os.waitpid(pid, os.WNOHANG)
-            if wpid == pid:
+            if proc.poll() is not None:
                 exited = True
                 return False
         return marker is None
@@ -95,8 +126,7 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
             r, _, _ = select.select([fd], [], [], 0.2)
             if r:
                 _drain()
-            wpid, _ = os.waitpid(pid, os.WNOHANG)
-            if wpid == pid:
+            if proc.poll() is not None:
                 return True
         return False
 
@@ -116,10 +146,18 @@ def run(home: str, timeout: float = 60.0, rows: int = 45, cols: int = 140) -> in
             exited = _wait_exit(time.monotonic() + 2)
     finally:
         if not exited:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+            _signal_pgrp(pid, signal.SIGTERM)
+            term_deadline = time.monotonic() + 2.0
+            reaped = False
+            while time.monotonic() < term_deadline:
+                if proc.poll() is not None:
+                    reaped = True
+                    break
+                time.sleep(0.05)
+            _signal_pgrp(pid, signal.SIGKILL)
+            if not reaped:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
         os.close(fd)
 
     frame = _render(bytes(captured))

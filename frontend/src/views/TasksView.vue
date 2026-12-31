@@ -409,6 +409,7 @@ watch(
   [stateFilter, typeFilter, range],
   () => {
     if (applyingRoute) return
+    clearQueryTimer()
     offset.value = 0
     writeRoute()
     void load()
@@ -478,6 +479,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  requestGuard.invalidate()
   if (queryTimer) {
     clearTimeout(queryTimer)
     queryTimer = undefined
@@ -489,7 +491,10 @@ onBeforeUnmount(() => {
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="tasks" :size="25" /></span>
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="tasks" :size="14" /></span>
+          工作台
+        </div>
         <h1 class="pagehead__title">任务</h1>
         <p class="pagehead__sub">提交分析任务、跟踪运行状态，并在审批门完成签名。</p>
       </div>
@@ -518,7 +523,7 @@ onBeforeUnmount(() => {
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--toolbar tasks-toolbar">
         <label class="search-mini">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索 ID / 提交人 / 步骤…" />
@@ -533,7 +538,7 @@ onBeforeUnmount(() => {
           筛选
           <span v-if="activeFilterCount" class="chip__count">{{ activeFilterCount }}</span>
         </button>
-        <div class="filters__group" :class="{ 'is-open': filtersOpen }">
+        <div class="filters__group filters__scroll" :class="{ 'is-open': filtersOpen }">
           <button
             v-for="chip in stateChips"
             :key="chip.value"
@@ -557,16 +562,15 @@ onBeforeUnmount(() => {
           </button>
           <select
             v-model="typeFilter"
-            class="select text-xs"
+            class="select text-xs tasks-type-select"
             aria-label="类型筛选"
-            style="width: 150px; height: 28px; padding: 0 28px 0 9px"
           >
             <option value="all">全部类型</option>
             <option v-for="type in types" :key="type" :value="type">{{ type }}</option>
           </select>
         </div>
         <span class="filter-spacer" />
-        <span class="card__hint">{{ countHint }}</span>
+        <span class="card__hint filters__count">{{ countHint }}</span>
       </div>
 
       <div v-if="viewLoading" class="card__body">
@@ -688,3 +692,42 @@ onBeforeUnmount(() => {
 
   </div>
 </template>
+
+<style scoped>
+.tasks-toolbar {
+  border-radius: var(--r-card) var(--r-card) 0 0;
+}
+
+.tasks-toolbar .filters__group {
+  flex-wrap: nowrap;
+}
+
+.tasks-toolbar .filter-divider {
+  flex: none;
+}
+
+.tasks-type-select {
+  flex: none;
+  width: 140px;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 28px 0 10px;
+}
+
+@media (max-width: 900px) {
+  .tasks-toolbar .filters__group {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}
+
+@media (max-width: 640px) {
+  .tasks-toolbar .filters__group {
+    display: none;
+  }
+
+  .tasks-toolbar .filters__group.is-open {
+    display: flex;
+  }
+}
+</style>

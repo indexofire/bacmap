@@ -35,7 +35,10 @@ const samples = ref<PaletteItem[]>([])
 const specimens = ref<PaletteItem[]>([])
 const isolates = ref<PaletteItem[]>([])
 const taskRows = ref<TaskRow[]>([])
+const recentVersion = ref(0)
 let seq = 0
+let openSeq = 0
+let unmounted = false
 let debounceTimer: ReturnType<typeof setTimeout> | undefined
 
 interface RecentEntry {
@@ -58,6 +61,7 @@ function recordRecent(item: PaletteItem) {
   const list = readRecent().filter((entry) => entry.to !== item.to)
   list.unshift({ label: item.label, sub: item.sub, to: item.to })
   safeSetStorage('bacmap-palette-recent', JSON.stringify(list.slice(0, 6)))
+  recentVersion.value += 1
 }
 
 const pageItems = computed<PaletteItem[]>(() => {
@@ -76,6 +80,7 @@ const pageItems = computed<PaletteItem[]>(() => {
 })
 
 const recentItems = computed<PaletteItem[]>(() => {
+  void recentVersion.value
   if (query.value.trim()) return []
   return readRecent()
     .slice(0, 6)
@@ -104,7 +109,7 @@ const taskItems = computed<PaletteItem[]>(() => {
       group: '任务',
       label: `${taskTypeLabel(task.task_type)} · ${shortId(task.task_id)}`,
       sub: task.submitted_by ?? '',
-      to: `/tasks/${task.task_id}`,
+      to: `/tasks/${encodeURIComponent(task.task_id)}`,
       icon: 'tasks',
       state: task.state,
     }))
@@ -149,7 +154,7 @@ function itemIndex(key: string): number {
 async function searchRemote() {
   const q = query.value.trim()
   const mine = ++seq
-  if (q.length < 2) {
+  if (q.length < 2 || unmounted || !props.open) {
     samples.value = []
     specimens.value = []
     isolates.value = []
@@ -157,59 +162,77 @@ async function searchRemote() {
     return
   }
   loading.value = true
-  const stale = () => mine !== seq
-  try {
-    const page = await api.searchPage({ q, limit: 5 })
-    if (stale()) return
-    samples.value = page.items.map((row) => ({
+  const stale = () => unmounted || !props.open || mine !== seq
+  const [pageRes, identityRes] = await Promise.allSettled([
+    api.searchPage({ q, limit: 5 }),
+    api.searchIdentityPage({ q, specimen_limit: 5, isolate_limit: 5 }),
+  ])
+  if (stale()) return
+  if (pageRes.status === 'fulfilled') {
+    samples.value = pageRes.value.items.map((row) => ({
       key: `sample:${row.sample_id}`,
       group: '测序数据',
       label: row.sample_id,
       sub: row.st && row.st !== 'N/A' ? row.st : '',
-      to: `/samples/${row.sample_id}`,
+      to: `/samples/${encodeURIComponent(row.sample_id)}`,
       icon: 'activity',
       species: row.verdict,
     }))
-  } catch {
-    if (!stale()) samples.value = []
+  } else {
+    samples.value = []
   }
-  try {
-    const identity = await api.searchIdentityPage({ q, specimen_limit: 5, isolate_limit: 5 })
-    if (stale()) return
-    specimens.value = identity.specimens.map((row) => ({
+  if (identityRes.status === 'fulfilled') {
+    specimens.value = identityRes.value.specimens.map((row) => ({
       key: `specimen:${row.specimen_id}`,
       group: '样本',
       label: row.specimen_id,
       sub: displaySpecies(row.species ?? '', ''),
-      to: `/specimens/${row.specimen_id}`,
+      to: `/specimens/${encodeURIComponent(row.specimen_id)}`,
       icon: 'test-tube',
     }))
-    isolates.value = identity.isolates.map((row) => ({
+    isolates.value = identityRes.value.isolates.map((row) => ({
       key: `isolate:${row.isolate_id}`,
       group: '菌株',
       label: row.isolate_id,
       sub: displaySpecies(row.species ?? '', ''),
-      to: `/isolates/${row.isolate_id}`,
+      to: `/isolates/${encodeURIComponent(row.isolate_id)}`,
       icon: 'circle-dot',
     }))
-  } catch {
-    if (!stale()) {
-      specimens.value = []
-      isolates.value = []
-    }
+  } else {
+    specimens.value = []
+    isolates.value = []
   }
-  if (!stale()) loading.value = false
+  loading.value = false
+}
+
+async function loadTasks(myOpenSeq: number) {
+  try {
+    const rows = await api.listTasks(200)
+    if (unmounted || !props.open || myOpenSeq !== openSeq) return
+    taskRows.value = rows
+  } catch {
+    if (unmounted || !props.open || myOpenSeq !== openSeq) return
+    taskRows.value = []
+  }
 }
 
 watch(query, () => {
   active.value = 0
-  if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => void searchRemote(), 200)
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+  if (!props.open) return
+  debounceTimer = setTimeout(() => {
+    debounceTimer = undefined
+    void searchRemote()
+  }, 200)
 })
 
 watch(
   () => props.open,
   async (open) => {
+    const myOpenSeq = ++openSeq
     if (!open) {
       if (debounceTimer) {
         clearTimeout(debounceTimer)
@@ -224,18 +247,19 @@ watch(
     samples.value = []
     specimens.value = []
     isolates.value = []
-    // 任务列表每次打开拉一次（轻量：200 条摘要）。
-    try {
-      taskRows.value = await api.listTasks(200)
-    } catch {
-      taskRows.value = []
-    }
+    recentVersion.value += 1
+    // 任务列表并发拉取，不阻塞打开后的输入框立即聚焦。
+    void loadTasks(myOpenSeq)
     await nextTick()
+    if (unmounted || !props.open || myOpenSeq !== openSeq) return
     input.value?.focus()
   },
 )
 
 onBeforeUnmount(() => {
+  unmounted = true
+  seq += 1
+  openSeq += 1
   if (debounceTimer) {
     clearTimeout(debounceTimer)
     debounceTimer = undefined
@@ -280,6 +304,7 @@ function onInputKey(event: KeyboardEvent) {
     pick()
   } else if (event.key === 'Escape') {
     event.preventDefault()
+    event.stopPropagation()
     emit('close')
   }
 }
@@ -370,13 +395,13 @@ const empty = computed(() => !flat.value.length)
 <style scoped>
 .palette {
   position: fixed;
-  top: 12vh;
+  top: 11vh;
   left: 50%;
   z-index: 71;
   width: min(640px, 92vw);
   transform: translateX(-50%);
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
   background: var(--panel);
   box-shadow: var(--shadow-pop);
   overflow: hidden;
@@ -391,9 +416,10 @@ const empty = computed(() => !flat.value.length)
 .palette__head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border-subtle);
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
   color: var(--text-3);
 }
 .palette__head > .icon {
@@ -404,44 +430,68 @@ const empty = computed(() => !flat.value.length)
   border: none;
   background: transparent;
   color: var(--text-1);
-  font: inherit;
-  font-size: var(--fs-body);
+  font-family: var(--font-sans);
+  font-size: 18px;
+  font-weight: 450;
   outline: none;
 }
-.palette__kbd {
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+.palette__input::placeholder {
   color: var(--text-4);
-  font-size: var(--fs-2xs);
-  font-family: inherit;
+}
+.palette__kbd {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-inset);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
 }
 .palette__list {
-  max-height: min(420px, 60vh);
+  max-height: min(440px, 60vh);
   overflow-y: auto;
-  padding: 6px;
+  padding: 8px 10px 12px;
+}
+.palette__group + .palette__group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
 }
 .palette__group-label {
-  padding: 8px 10px 4px;
-  color: var(--text-4);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  padding: 6px 10px 4px;
+  color: var(--text-3);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-style: italic;
+  font-weight: 500;
 }
 .palette__item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border: 1px solid transparent;
   border-radius: var(--r-ctl);
   color: var(--text-2);
   cursor: pointer;
+  transition:
+    background-color var(--t-micro) var(--ease-out),
+    color var(--t-micro) var(--ease-out);
 }
 .palette__item--active {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
+  background: var(--surface-hover);
   color: var(--text-1);
+}
+.palette__item--active::before {
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  content: "";
 }
 .palette__item--active > .icon {
   color: var(--accent);
@@ -457,22 +507,28 @@ const empty = computed(() => !flat.value.length)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
 }
 .palette__item-label mark {
+  padding: 0 2px;
+  border-radius: 3px;
   background: var(--accent-soft);
-  color: inherit;
+  color: var(--accent);
 }
 .palette__item-sub {
   overflow: hidden;
   color: var(--text-4);
-  font-size: var(--fs-2xs);
+  font-family: var(--font-mono);
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .palette__empty {
-  padding: 24px;
+  padding: 28px;
   text-align: center;
-  font-size: var(--fs-sm);
+  font-family: var(--font-display);
+  font-style: italic;
+  font-size: 15px;
 }
 @media (max-width: 640px) {
   .palette {

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -56,7 +57,18 @@ def analyze_pathogen(args: dict[str, Any], **kwargs: Any) -> str:
     Works for Salmonella, DEC, Shigella, EIEC — species routing is automatic
     via three-gene identification (invA/uidA/ipaH)."""
     sample_id = args.get("sample_id", "")
-    cores = args.get("cores", 8)
+    raw_cores = args.get("cores")
+    if raw_cores is None:
+        cores = 8
+    elif isinstance(raw_cores, bool):
+        return json.dumps({"error": "invalid cores: must be an integer >= 1"})
+    else:
+        try:
+            cores = int(raw_cores)
+        except (TypeError, ValueError):
+            return json.dumps({"error": f"invalid cores: {raw_cores!r}"})
+        if cores < 1:
+            return json.dumps({"error": f"invalid cores: {cores} (must be >= 1)"})
 
     if not _validate_sample_id(sample_id):
         return json.dumps({"error": f"invalid sample_id: {sample_id!r}"})
@@ -289,14 +301,32 @@ def list_samples(args: dict[str, Any], **kwargs: Any) -> str:
 
 
 
+def _parse_pct(raw: Any, default: float, label: str) -> tuple[float | None, str]:
+    if raw is None:
+        return default, ""
+    if isinstance(raw, bool):
+        return None, f"invalid {label}: must be a number in [0, 100]"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, f"invalid {label}: {raw!r}"
+    if not math.isfinite(val) or val < 0.0 or val > 100.0:
+        return None, f"invalid {label}: must be in [0, 100]"
+    return val, ""
+
+
 @tool_handler
 def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
     """Scan contigs against gene database(s) via gspec (ADR-20). Returns JSON."""
 
     contigs_path = args.get("contigs_path", "")
-    database = args.get("database", "card")
-    min_identity = args.get("min_identity", 80.0)
-    min_coverage = args.get("min_coverage", 80.0)
+    database = str(args.get("database") or "card")
+    min_identity, id_err = _parse_pct(args.get("min_identity"), 80.0, "min_identity")
+    if min_identity is None:
+        return json.dumps({"error": id_err})
+    min_coverage, cov_err = _parse_pct(args.get("min_coverage"), 80.0, "min_coverage")
+    if min_coverage is None:
+        return json.dumps({"error": cov_err})
 
     contigs, err = _validate_input_file(str(contigs_path or ""), not_found_label="Contigs")
     if contigs is None:
@@ -315,7 +345,12 @@ def gene_scan(args: dict[str, Any], **kwargs: Any) -> str:
     )
 
     def run_one(db: str) -> dict[str, Any]:
-        if not db or not _VALID_GSPEC_DB_RE.fullmatch(db) or db.startswith("-"):
+        if (
+            not db
+            or db in (".", "..")
+            or not _VALID_GSPEC_DB_RE.fullmatch(db)
+            or db.startswith("-")
+        ):
             return {
                 "database": db,
                 "error": f"invalid database name: {db!r}",

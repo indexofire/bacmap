@@ -13,9 +13,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 import threading
 import uuid
 from collections.abc import Iterator, Sequence
@@ -29,6 +33,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from bacmap.application.errors import Conflict, NotFound, ValidationFailed
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.migrations import migrate
 from bacmap.tasks.events import EventLog, EventType
 from bacmap.tasks.params import (
@@ -94,26 +99,127 @@ def _brief(exc: PydanticValidationError) -> str:
     return "; ".join(parts)
 
 
+def _collect_dir_fingerprint_entries(
+    current: Path,
+    rel_prefix: tuple[str, ...],
+    ancestors: set[tuple[int, int]],
+    records: list[tuple[tuple[str, ...], bytes]],
+) -> None:
+    try:
+        with os.scandir(current) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as exc:
+        raise ValidationFailed(f"cannot read directory {current}: {exc}") from exc
+    for entry in entries:
+        rel_parts = (*rel_prefix, entry.name)
+        rel = "/".join(rel_parts)
+        try:
+            is_link = entry.is_symlink()
+        except OSError as exc:
+            raise ValidationFailed(f"cannot stat {entry.path}: {exc}") from exc
+        if is_link:
+            try:
+                target = os.readlink(entry.path)
+            except OSError as exc:
+                raise ValidationFailed(f"cannot readlink {entry.path}: {exc}") from exc
+            try:
+                st = os.stat(entry.path)
+            except OSError:
+                records.append((rel_parts, f"D\0{rel}\0{target}\n".encode()))
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                dir_key = (st.st_dev, st.st_ino)
+                if dir_key in ancestors:
+                    raise ValidationFailed(
+                        f"symlink cycle detected in input directory: {rel}"
+                    )
+                records.append((rel_parts, f"LD\0{rel}\0{target}\n".encode()))
+                ancestors.add(dir_key)
+                try:
+                    _collect_dir_fingerprint_entries(
+                        Path(entry.path), rel_parts, ancestors, records
+                    )
+                finally:
+                    ancestors.discard(dir_key)
+            elif stat.S_ISREG(st.st_mode):
+                records.append(
+                    (
+                        rel_parts,
+                        f"L\0{rel}\0{target}\0{st.st_size}\0{st.st_mtime_ns}\n".encode(),
+                    )
+                )
+            else:
+                records.append((rel_parts, f"LS\0{rel}\0{target}\n".encode()))
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise ValidationFailed(f"cannot stat {entry.path}: {exc}") from exc
+        if stat.S_ISDIR(st.st_mode):
+            dir_key = (st.st_dev, st.st_ino)
+            ancestors.add(dir_key)
+            try:
+                _collect_dir_fingerprint_entries(
+                    Path(entry.path), rel_parts, ancestors, records
+                )
+            finally:
+                ancestors.discard(dir_key)
+        elif stat.S_ISREG(st.st_mode):
+            records.append(
+                (rel_parts, f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+            )
+
+
 def directory_fingerprint(path: Path) -> str:
-    """目录内容指纹（相对路径 + 大小 + mtime_ns）：确认前复核输入未被替换。"""
-    if not path.is_dir():
+    """目录内容指纹（相对路径 + 大小 + mtime_ns；含符号链接目标与子目录遍历）。"""
+    try:
+        root_st = path.stat()
+    except OSError as exc:
+        raise ValidationFailed(f"directory not found: {path}") from exc
+    if not stat.S_ISDIR(root_st.st_mode):
         raise ValidationFailed(f"directory not found: {path}")
+    records: list[tuple[tuple[str, ...], bytes]] = []
+    ancestors: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+    if path.is_symlink():
+        try:
+            records.append(((), f"ROOTLINK\0{os.readlink(path)}\n".encode()))
+        except OSError as exc:
+            raise ValidationFailed(f"cannot readlink {path}: {exc}") from exc
+    _collect_dir_fingerprint_entries(path, (), ancestors, records)
+    records.sort(key=lambda item: item[0])
     digest = hashlib.sha256()
-    for f in sorted(p for p in path.rglob("*") if p.is_file()):
-        st = f.stat()
-        rel = f.relative_to(path).as_posix()
-        digest.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    for _, payload in records:
+        digest.update(payload)
     return f"files-v1:sha256:{digest.hexdigest()}"
 
 
 def path_fingerprint(path: Path) -> str:
-    """文件或目录指纹：确认前复核输入未被替换（目录递归；单文件取大小+mtime）。"""
-    if path.is_dir():
-        return directory_fingerprint(path)
-    if path.is_file():
+    """文件或目录指纹：确认前复核输入未被替换（目录递归；单文件取大小+mtime，链接含目标）。"""
+    try:
+        is_link = path.is_symlink()
         st = path.stat()
+    except OSError as exc:
+        raise ValidationFailed(f"input not found: {path}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        return directory_fingerprint(path)
+    if stat.S_ISREG(st.st_mode):
+        if is_link:
+            try:
+                target = os.readlink(path)
+            except OSError as exc:
+                raise ValidationFailed(f"cannot readlink {path}: {exc}") from exc
+            return f"symlink-v1:{target}:{st.st_size}:{st.st_mtime_ns}"
         return f"file-v1:{st.st_size}:{st.st_mtime_ns}"
     raise ValidationFailed(f"input not found: {path}")
+
+
+def _is_confined_regular_file(path: Path, root: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
 
 
 def _custom_pipeline_paths(home: Path, pipeline_spec: str) -> list[str]:  # noqa: C901
@@ -125,22 +231,24 @@ def _custom_pipeline_paths(home: Path, pipeline_spec: str) -> list[str]:  # noqa
         base_dir = yaml_path.parent
     else:
         pipe_root = home / "config" / "pipelines"
+        if pipe_root.is_symlink() or not pipe_root.is_dir():
+            return found
         yaml_path = pipe_root / f"{pipeline_spec}.yaml"
         if not yaml_path.is_file():
             alt = pipe_root / f"{pipeline_spec}.yml"
             if alt.is_file():
                 yaml_path = alt
-        if not yaml_path.is_file():
+        if not _is_confined_regular_file(yaml_path, pipe_root):
             return found
         found.append(str(yaml_path))
         base_dir = pipe_root
 
     if yaml_path.is_file():
-        try:
-            import yaml
+        import yaml
 
+        try:
             raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, yaml.YAMLError):
             raw = None
         if isinstance(raw, dict):
             modules = raw.get("modules")
@@ -173,10 +281,8 @@ def _custom_pipeline_paths(home: Path, pipeline_spec: str) -> list[str]:  # noqa
                     if meta_path.is_relative_to(custom_root) and meta_path.is_file():
                         found.append(str(meta_path))
                         try:
-                            import yaml
-
                             meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
+                        except (OSError, ValueError, yaml.YAMLError):
                             meta = None
                         if isinstance(meta, dict):
                             rf = meta.get("rule_file")
@@ -198,8 +304,11 @@ def _analyze_input_paths(t: AnalyzeParams, home: Path | None) -> list[str]:
         elif t.pipeline.startswith("/"):
             out.append(t.pipeline)
     elif home is not None:
-        default_json = home / "config" / "pipelines" / "_default.json"
-        if default_json.is_file():
+        pipe_root = home / "config" / "pipelines"
+        default_json = pipe_root / "_default.json"
+        if not pipe_root.is_symlink() and _is_confined_regular_file(
+            default_json, pipe_root
+        ):
             out.append(str(default_json))
             from bacmap.store.pipelines import get_default_pipeline_name
 
@@ -208,9 +317,11 @@ def _analyze_input_paths(t: AnalyzeParams, home: Path | None) -> list[str]:
                 out.extend(_custom_pipeline_paths(home, eff_default))
     if t.sample_sheet_id and home is not None:
         sheet_dir = home / "uploads" / "sample_sheets"
-        if sheet_dir.is_dir():
+        if not sheet_dir.is_symlink() and sheet_dir.is_dir():
             out.extend(
-                str(c) for c in sorted(sheet_dir.glob(f"{t.sample_sheet_id}*")) if c.is_file()
+                str(c)
+                for c in sorted(sheet_dir.glob(f"{t.sample_sheet_id}*"))
+                if _is_confined_regular_file(c, sheet_dir)
             )
     return out
 
@@ -292,10 +403,15 @@ class PlanService:
         self._events = EventLog(self._db)
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        """自动提交连接（单语句原子），用后关闭。"""
-        conn = sqlite3.connect(self._db, timeout=30, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+    def _conn(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        """数据库连接（只读路径使用 read_only=True，写路径使用 WAL），用后关闭。"""
+        conn = connect_sqlite(
+            self._db,
+            timeout=30.0,
+            wal=not read_only,
+            isolation_level=None,
+            read_only=read_only,
+        )
         try:
             yield conn
         finally:
@@ -309,7 +425,8 @@ class PlanService:
             try:
                 yield conn
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
 
@@ -318,9 +435,10 @@ class PlanService:
     def create(
         self, tasks: Sequence[PlanTask], rationale: str, actor: str
     ) -> PlanRecord:
+        prepared = self._prepare_insert(tasks, rationale)
         plan_id = uuid.uuid4().hex[:16]
         with self._txn() as conn:
-            self._insert(conn, plan_id, 1, tasks, rationale, actor)
+            self._insert_prepared(conn, plan_id, 1, prepared, actor)
             record = self._record_on(conn, plan_id, 1)
             self._emit(conn, EventType.PLAN_CREATED, record, actor)
         if _is_debug_for(self._db.parent):
@@ -334,6 +452,14 @@ class PlanService:
         rationale: str,
         actor: str,
     ) -> PlanRecord:
+        with self._conn(read_only=True) as conn:
+            latest_ro = self._latest_row(conn, plan_id)
+            ro_state = PlanState(latest_ro["state"])
+            if ro_state not in (PlanState.AWAITING_CONFIRMATION, PlanState.REJECTED):
+                raise Conflict(
+                    f"plan {plan_id} v{latest_ro['version']} is {ro_state.value}; cannot revise"
+                )
+        prepared = self._prepare_insert(tasks, rationale)
         with self._txn() as conn:
             latest = self._latest_row(conn, plan_id)
             state = PlanState(latest["state"])
@@ -344,7 +470,7 @@ class PlanService:
             version = int(latest["version"]) + 1
             if state is PlanState.AWAITING_CONFIRMATION:
                 self._set_state(conn, plan_id, version - 1, PlanState.SUPERSEDED, "")
-            self._insert(conn, plan_id, version, tasks, rationale, actor)
+            self._insert_prepared(conn, plan_id, version, prepared, actor)
             record = self._record_on(conn, plan_id, version)
             self._emit(conn, EventType.PLAN_REVISED, record, actor)
         if _is_debug_for(self._db.parent):
@@ -387,8 +513,11 @@ class PlanService:
             return lock
 
     def _verify_inputs_unchanged(self, record: PlanRecord) -> None:
+        expected_paths = set(record.inputs) | set(
+            _input_paths(record.tasks, home=self._db.parent)
+        )
         try:
-            current = {p: path_fingerprint(Path(p)) for p in record.inputs}
+            current = {p: path_fingerprint(Path(p)) for p in expected_paths}
         except ValidationFailed as exc:
             raise Conflict(
                 f"input of plan {record.plan_id} v{record.version} is gone: {exc.message}"
@@ -441,6 +570,45 @@ class PlanService:
                 self._emit(conn, EventType.PLAN_CONFIRMED, record, actor)
             return record, claimed
 
+    @contextmanager
+    def _acquire_confirm_lock(
+        self, plan_id: str, version: int
+    ) -> Iterator[bool]:
+        """进程内线程锁 + 跨进程非阻塞文件锁：防止多进程并发确认同一计划。"""
+        submit_lock = self._plan_submit_lock(self._db, plan_id, version)
+        if not submit_lock.acquire(blocking=False):
+            yield False
+            return
+        lock_handle: Any = None
+        acquired_flock = False
+        try:
+            lock_dir = self._db.parent / ".plan_confirm_locks"
+            if not lock_dir.is_symlink():
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                safe_key = hashlib.sha256(
+                    f"{plan_id}:{version}".encode()
+                ).hexdigest()[:24]
+                lock_path = lock_dir / f"{safe_key}.lock"
+                if not lock_path.is_symlink():
+                    lock_handle = lock_path.open("a+", encoding="utf-8")
+                    try:
+                        fcntl.flock(
+                            lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                        )
+                        acquired_flock = True
+                    except BlockingIOError:
+                        yield False
+                        return
+            yield True
+        finally:
+            if lock_handle is not None:
+                if acquired_flock:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    lock_handle.close()
+            submit_lock.release()
+
     def confirm(self, plan_id: str, version: int, hash_or_prefix: str, actor: str) -> PlanRecord:
         record = self.get(plan_id, version)
         if len(hash_or_prefix) < _MIN_HASH_PREFIX or not record.plan_hash.startswith(
@@ -452,15 +620,14 @@ class PlanService:
             )
         if record.state is PlanState.SUBMITTED:
             return record
-        submit_lock = self._plan_submit_lock(self._db, plan_id, version)
-        if not submit_lock.acquire(blocking=False):
-            return self._wait_for_submission(
-                plan_id,
-                version,
-                (PlanState.AWAITING_CONFIRMATION, PlanState.CONFIRMED),
-                "submitted",
-            )
-        try:
+        with self._acquire_confirm_lock(plan_id, version) as acquired:
+            if not acquired:
+                return self._wait_for_submission(
+                    plan_id,
+                    version,
+                    (PlanState.AWAITING_CONFIRMATION, PlanState.CONFIRMED),
+                    "submitted",
+                )
             record = self.get(plan_id, version)
             if record.state is PlanState.SUBMITTED:
                 return record
@@ -493,14 +660,32 @@ class PlanService:
                     )
                 raise
             return self._submit(record)
-        finally:
-            submit_lock.release()
+
+    def _record_submitted_task_ids(
+        self, record: PlanRecord, task_ids: list[str]
+    ) -> None:
+        with self._txn() as conn:
+            conn.execute(
+                "UPDATE plans SET task_ids_json = ?, updated_at = ?"
+                " WHERE plan_id = ? AND version = ? AND state = ?",
+                (
+                    json.dumps(task_ids),
+                    _now(),
+                    record.plan_id,
+                    record.version,
+                    PlanState.CONFIRMED.value,
+                ),
+            )
 
     def _submit(self, record: PlanRecord) -> PlanRecord:
-        submitted: list[str] = []
+        submitted: list[str] = list(dict.fromkeys(record.task_ids))
+        already_submitted = set(submitted)
         by = f"{record.confirmed_by} via plan {record.plan_id}@v{record.version}"
         for index, task in enumerate(record.tasks):
             tid = plan_task_id(record.plan_id, record.version, index)
+            tid_str = str(tid)
+            if tid_str in already_submitted:
+                continue
             try:
                 self._engine.submit(task_type_of(task), engine_params(task), by, task_id=tid)
             except (ValueError, NotImplementedError) as exc:
@@ -512,7 +697,9 @@ class PlanService:
                     EventType.PLAN_FAILED,
                     record.confirmed_by,
                 )
-            submitted.append(str(tid))
+            submitted.append(tid_str)
+            already_submitted.add(tid_str)
+            self._record_submitted_task_ids(record, submitted)
         return self._finish_and_emit(
             record,
             PlanState.SUBMITTED,
@@ -581,7 +768,7 @@ class PlanService:
         # 通配符（% / _）把非法输入解析成前缀命中（与 TaskEngine.resolve_task_id 一致）。
         if not prefix or any(c not in "0123456789abcdef" for c in prefix):
             raise NotFound(f"no such plan: {plan_id_or_prefix}")
-        with self._conn() as conn:
+        with self._conn(read_only=True) as conn:
             exact = conn.execute(
                 "SELECT plan_id FROM plans WHERE plan_id = ? LIMIT 1",
                 (prefix,),
@@ -603,7 +790,7 @@ class PlanService:
         return str(rows[0]["plan_id"])
 
     def get(self, plan_id: str, version: int | None = None) -> PlanRecord:
-        with self._conn() as conn:
+        with self._conn(read_only=True) as conn:
             if version is None:
                 row = self._latest_row(conn, plan_id)
             else:
@@ -617,7 +804,7 @@ class PlanService:
     def list_plans(
         self, limit: int = 20, *, created_by: str | None = None
     ) -> list[PlanRecord]:
-        with self._conn() as conn:
+        with self._conn(read_only=True) as conn:
             if created_by is None:
                 rows = conn.execute(
                     "SELECT p.* FROM plans p JOIN (SELECT plan_id, MAX(version) AS v FROM plans"
@@ -637,6 +824,49 @@ class PlanService:
 
     # ---- 内部 -------------------------------------------------------------------
 
+    def _prepare_insert(
+        self, tasks: Sequence[PlanTask], rationale: str
+    ) -> tuple[str, str, str, str]:
+        if not tasks:
+            raise ValidationFailed("a plan needs at least one task")
+        if len(tasks) > MAX_TASKS_PER_PLAN:
+            raise ValidationFailed(f"a plan holds at most {MAX_TASKS_PER_PLAN} tasks")
+        inputs = {
+            p: path_fingerprint(Path(p))
+            for p in _input_paths(tasks, home=self._db.parent)
+        }
+        tasks_json = json.dumps(
+            [t.model_dump(mode="json") for t in tasks], ensure_ascii=False
+        )
+        return tasks_json, canonical_json(tasks, inputs), plan_hash(tasks, inputs), rationale[:2000]
+
+    @staticmethod
+    def _insert_prepared(
+        conn: sqlite3.Connection,
+        plan_id: str,
+        version: int,
+        prepared: tuple[str, str, str, str],
+        actor: str,
+    ) -> None:
+        tasks_json, canon, digest, brief_rationale = prepared
+        now = _now()
+        conn.execute(
+            "INSERT INTO plans (plan_id, version, state, tasks_json, canonical_json, plan_hash,"
+            " rationale, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                plan_id,
+                version,
+                PlanState.AWAITING_CONFIRMATION.value,
+                tasks_json,
+                canon,
+                digest,
+                brief_rationale,
+                actor,
+                now,
+                now,
+            ),
+        )
+
     def _insert(
         self,
         conn: sqlite3.Connection,
@@ -646,31 +876,8 @@ class PlanService:
         rationale: str,
         actor: str,
     ) -> None:
-        if not tasks:
-            raise ValidationFailed("a plan needs at least one task")
-        if len(tasks) > MAX_TASKS_PER_PLAN:
-            raise ValidationFailed(f"a plan holds at most {MAX_TASKS_PER_PLAN} tasks")
-        inputs = {
-            p: path_fingerprint(Path(p))
-            for p in _input_paths(tasks, home=self._db.parent)
-        }
-        now = _now()
-        conn.execute(
-            "INSERT INTO plans (plan_id, version, state, tasks_json, canonical_json, plan_hash,"
-            " rationale, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                plan_id,
-                version,
-                PlanState.AWAITING_CONFIRMATION.value,
-                json.dumps([t.model_dump(mode="json") for t in tasks], ensure_ascii=False),
-                canonical_json(tasks, inputs),
-                plan_hash(tasks, inputs),
-                rationale[:2000],
-                actor,
-                now,
-                now,
-            ),
-        )
+        prepared = self._prepare_insert(tasks, rationale)
+        self._insert_prepared(conn, plan_id, version, prepared, actor)
 
     @staticmethod
     def _latest_row(conn: sqlite3.Connection, plan_id: str) -> sqlite3.Row:

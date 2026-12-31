@@ -93,12 +93,12 @@ async function submit() {
 </script>
 
 <template>
-  <form class="card card--pad" @submit.prevent="submit">
-    <div class="card__head">
+  <form class="card lab-editor" @submit.prevent="submit">
+    <div class="card__head lab-editor__head">
       <h3 class="card__title"><Icon name="clipboard-list" /> {{ initial?.id ? '编辑化验结果' : '新增化验结果' }}</h3>
-      <span class="card__hint">{{ subjectType === 'isolate' ? '菌株' : '样本' }} {{ subjectId }}</span>
+      <span class="lab-editor__subject mono">{{ subjectType === 'isolate' ? '菌株' : '样本' }} {{ subjectId }}</span>
     </div>
-    <div class="form">
+    <div class="form lab-editor__body">
       <div class="meta-grid">
         <div class="field">
           <label class="field__label">类别</label>
@@ -130,7 +130,7 @@ async function submit() {
         </div>
         <div class="field">
           <label class="field__label">检测日期</label>
-          <input v-model="form.tested_date" class="input" placeholder="2026-11-27" />
+          <input v-model="form.tested_date" class="input input--mono" placeholder="2026-11-27" />
         </div>
         <div class="field">
           <label class="field__label">检测人</label>
@@ -141,31 +141,90 @@ async function submit() {
           <input v-model="form.lab" class="input" />
         </div>
       </div>
-      <div class="field">
-        <label class="field__label">备注</label>
-        <textarea v-model="form.notes" class="textarea" rows="2" />
+
+      <div class="lab-editor__section">
+        <div class="field">
+          <label class="field__label">备注</label>
+          <textarea v-model="form.notes" class="textarea" rows="2" />
+        </div>
+        <div class="field">
+          <label class="field__label">扩展字段</label>
+          <KeyValueEditor v-model="extra" :disabled="busy" />
+        </div>
       </div>
-      <div class="field">
-        <label class="field__label">扩展字段</label>
-        <KeyValueEditor v-model="extra" :disabled="busy" />
-      </div>
+
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-      <p v-if="notice" class="card__hint" role="status">
+      <p v-if="notice" class="lab-editor__notice" role="status">
         {{ notice }}
         <RouterLink v-if="pendingTaskId" class="link-cell" :to="`/tasks/${pendingTaskId}`">
           查看任务 {{ pendingTaskId.slice(0, 12) }}
         </RouterLink>
       </p>
-      <div class="form__actions">
+
+      <div class="form__actions lab-editor__foot">
+        <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('cancel')">
+          <Icon name="x" />
+          取消
+        </button>
         <button class="btn btn--primary" type="submit" :disabled="busy || !!pendingTaskId">
           <span v-if="busy" class="spinner" />
           <Icon v-else name="check" />
           {{ proposal ? '提交修改提案' : '保存化验结果' }}
         </button>
-        <button class="btn btn--ghost" type="button" :disabled="busy" @click="emit('cancel')"><Icon name="x" />
-          取消
-        </button>
       </div>
     </div>
   </form>
 </template>
+
+<style scoped>
+.lab-editor {
+  background: var(--panel);
+  border-color: var(--border);
+}
+
+.lab-editor__head {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.lab-editor__subject {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.lab-editor__body {
+  padding: 18px 20px 20px;
+}
+
+.lab-editor__section {
+  display: grid;
+  gap: var(--sp-4);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.lab-editor__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.lab-editor__foot {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+</style>

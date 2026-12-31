@@ -40,22 +40,43 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 # 由 DEC 专用步骤承担的库（避免重复执行）：eco_dec 走 run_dec_typing.py。
 from bacmap.core.analysis.database_panels import PANEL_DATABASES
+from bacmap.workflow.proc import run_process_group
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # eco_dec 走 DEC 专用步骤；通用毒力/耐药/质粒面板走 panel_screens.smk。
 _HANDLED_ELSEWHERE = frozenset({"eco_dec", *PANEL_DATABASES})
 
 _NO_SCHEME_CODES = frozenset({"TYPING_NO_SCHEME"})
 _NO_DATA_CODES = frozenset({"TYPING_NO_DATA"})
+_SAFE_DB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_db_name(db: str) -> str | None:
+    cleaned = str(db or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SAFE_DB_RE.fullmatch(cleaned)
+    ):
+        return f"invalid gspec database name: {db!r}"
+    return None
 
 
 def _phenotypes(payload: dict[str, Any]) -> dict[str, str]:
@@ -257,10 +278,24 @@ def _derive_typing_tsv(screen_json: Path) -> Path | None:
         "ACCESSION", "PRODUCT", "RESISTANCE",
     ]
     fd, name = tempfile.mkstemp(suffix=".tsv", prefix=f"{screen_json.stem}_", text=True)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\t".join(header) + "\n")
-        for row in rows:
-            fh.write("\t".join(str(row.get(col, "")) for col in header) + "\n")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\t".join(header) + "\n")
+            for row in rows:
+                fh.write(
+                    "\t".join(
+                        str(row.get(col, ""))
+                        .replace("\t", " ")
+                        .replace("\r", " ")
+                        .replace("\n", " ")
+                        for col in header
+                    )
+                    + "\n"
+                )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
     return Path(name)
 
 
@@ -277,10 +312,23 @@ def _db_kind(catalog: dict[str, Any], db: str) -> str:
     return "cluster" if kind in {"cluster", "composite"} else "gene"
 
 
+def _safe_pct(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
+
+
 def _cluster_result(document: dict[str, Any]) -> dict[str, Any]:
     files = document.get("files")
-    entry = files[0] if isinstance(files, list) and files and isinstance(files[0], dict) else {}
-    best = entry.get("best") if isinstance(entry.get("best"), dict) else {}
+    entry: dict[str, Any] = (
+        files[0] if isinstance(files, list) and files and isinstance(files[0], dict) else {}
+    )
+    raw_best = entry.get("best")
+    best: dict[str, Any] = raw_best if isinstance(raw_best, dict) else {}
     raw_phenotypes = entry.get("phenotypes")
     phenotypes: dict[str, dict[str, Any]] = {}
     if isinstance(raw_phenotypes, dict):
@@ -295,9 +343,9 @@ def _cluster_result(document: dict[str, Any]) -> dict[str, Any]:
                 if call.get("winner_locus"):
                     detail["winner_locus"] = str(call.get("winner_locus"))
                 if call.get("winner_coverage_pct") is not None:
-                    detail["winner_coverage_pct"] = call.get("winner_coverage_pct")
+                    detail["winner_coverage_pct"] = _safe_pct(call.get("winner_coverage_pct"))
                 if call.get("winner_identity_pct") is not None:
-                    detail["winner_identity_pct"] = call.get("winner_identity_pct")
+                    detail["winner_identity_pct"] = _safe_pct(call.get("winner_identity_pct"))
                 if isinstance(call.get("notes"), list):
                     detail["notes"] = [str(note) for note in call["notes"]]
                 phenotypes[str(name)] = detail
@@ -328,8 +376,8 @@ def _cluster_result(document: dict[str, Any]) -> dict[str, Any]:
                 "locus": str(item.get("locus") or ""),
                 "label": str(item.get("label") or ""),
                 "type": str(item.get("type") or ""),
-                "coverage_pct": float(item.get("coverage_pct") or 0.0),
-                "identity_pct": float(item.get("identity_pct") or 0.0),
+                "coverage_pct": _safe_pct(item.get("coverage_pct")),
+                "identity_pct": _safe_pct(item.get("identity_pct")),
                 "genes_present": present,
                 "genes_partial": partial,
                 "genes_absent": max(0, len(calls) - present - partial),
@@ -360,6 +408,29 @@ def _run_error(exc: BaseException, timeout: int) -> str:
     return f"{type(exc).__name__}: {exc}"[-500:]
 
 
+def _timeout_error(proc: subprocess.CompletedProcess[str], timeout: int) -> str:
+    captured = proc.stderr or proc.stdout or ""
+    tail = str(captured).strip()[-500:]
+    message = f"timeout after {timeout}s"
+    return f"{message}: {tail}" if tail else message
+
+
+def _run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess[str], bool]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc, False
+    return run_process_group(cmd, timeout=timeout)
+
+
 def _screen_and_type(
     gspec: str,
     contigs: Path,
@@ -371,29 +442,58 @@ def _screen_and_type(
     threads: int = 1,
     datadir: str = "",
 ) -> dict[str, Any]:
+    db_err = _validate_db_name(db)
+    if db_err is not None:
+        return {
+            "kind": kind,
+            "status": "failed",
+            "stage": "screen",
+            "error": db_err,
+            "returncode": None,
+        }
+    workdir_resolved = workdir.resolve()
+    screen_json = workdir_resolved / f"{db}_screen.json"
+    if screen_json.is_symlink() or screen_json.resolve().parent != workdir_resolved:
+        return {
+            "kind": kind,
+            "status": "failed",
+            "stage": "screen",
+            "error": f"unsafe screen output path outside workdir for database {db!r}",
+            "returncode": None,
+        }
+
     common = [gspec, "screen", str(contigs), "--db", db, "-t", str(threads)]
     if datadir:
         common += ["--datadir", datadir]
 
     if kind == "cluster":
-        screen_json = workdir / f"{db}_screen.json"
+        with contextlib.suppress(OSError):
+            screen_json.unlink(missing_ok=True)
         try:
-            sp = subprocess.run(
+            sp, timed_out = _run_cmd(
                 [*common, "--format", "json", "-o", str(screen_json)],
-                capture_output=True,
-                text=True,
                 timeout=timeout,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
+            with contextlib.suppress(OSError):
+                screen_json.unlink(missing_ok=True)
             return {"kind": "cluster", "status": "failed", "stage": "screen",
                     "error": _run_error(exc, timeout), "returncode": None}
-        if sp.returncode != 0 or not screen_json.is_file():
-            code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
+        if timed_out:
+            with contextlib.suppress(OSError):
+                screen_json.unlink(missing_ok=True)
+            return {"kind": "cluster", "status": "failed", "stage": "screen",
+                    "error": _timeout_error(sp, timeout), "returncode": None}
+        screen_err = _gspec_error(sp.stdout) or _gspec_error(sp.stderr)
+        if sp.returncode != 0 or screen_err is not None or not screen_json.is_file():
+            with contextlib.suppress(OSError):
+                screen_json.unlink(missing_ok=True)
+            code, message = screen_err or ("", "")
             if code == "DATABASE_NOT_FOUND":
                 return {"kind": "cluster", "status": "unavailable",
                         "error": message or f"database {db} not installed",
                         "returncode": sp.returncode}
-            detail = (message or sp.stderr or "").strip()
+            detail = (message or sp.stderr or sp.stdout or "").strip()
             if not detail:
                 detail = f"gspec screen exited with {sp.returncode}"
             return {"kind": "cluster", "status": "failed", "stage": "screen",
@@ -414,34 +514,57 @@ def _screen_and_type(
     # 版本/参数 provenance，供智能体与读取层消费）；`gspec typing` 只吃表格
     # （FILE/%IDENTITY/%COVERAGE），故从 JSON 派生 TSV 到临时文件喂给它，
     # 用完即删——结果目录不再残留机器难读的 TSV 中间产物。
-    screen_json = workdir / f"{db}_screen.json"
+    with contextlib.suppress(OSError):
+        screen_json.unlink(missing_ok=True)
     try:
-        sp = subprocess.run(
+        sp, timed_out = _run_cmd(
             [*common, "--format", "json", "-o", str(screen_json)],
-            capture_output=True,
-            text=True,
             timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
+        with contextlib.suppress(OSError):
+            screen_json.unlink(missing_ok=True)
         return {"kind": "gene", "status": "failed", "stage": "screen",
                 "error": _run_error(exc, timeout), "returncode": None}
-    if sp.returncode != 0 or not screen_json.is_file():
-        code, message = _gspec_error(sp.stdout) or _gspec_error(sp.stderr) or ("", "")
+    if timed_out:
+        with contextlib.suppress(OSError):
+            screen_json.unlink(missing_ok=True)
+        return {"kind": "gene", "status": "failed", "stage": "screen",
+                "error": _timeout_error(sp, timeout), "returncode": None}
+    screen_err = _gspec_error(sp.stdout) or _gspec_error(sp.stderr)
+    if sp.returncode != 0 or screen_err is not None or not screen_json.is_file():
+        with contextlib.suppress(OSError):
+            screen_json.unlink(missing_ok=True)
+        code, message = screen_err or ("", "")
         if code == "DATABASE_NOT_FOUND":
             return {"kind": "gene", "status": "unavailable",
-                    "error": message or f"database {db} not installed"}
+                    "error": message or f"database {db} not installed",
+                    "returncode": sp.returncode}
+        detail = (message or sp.stderr or sp.stdout or "").strip()
+        if not detail:
+            detail = f"gspec screen exited with {sp.returncode}"
         return {"kind": "gene", "status": "failed", "stage": "screen",
-                "error": (message or sp.stderr or "")[-500:]}
+                "error": detail[-500:], "returncode": sp.returncode}
     try:
         screen_doc = json.loads(screen_json.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         screen_doc = None
     if isinstance(screen_doc, dict):
         schema_tag = str(screen_doc.get("schema") or "").lower()
+        files_raw = screen_doc.get("files")
+        first_entry = (
+            files_raw[0]
+            if isinstance(files_raw, list) and files_raw and isinstance(files_raw[0], dict)
+            else {}
+        )
+        has_cluster_keys = (
+            (("best" in screen_doc or "loci" in screen_doc) and "hits" not in screen_doc)
+            or (("best" in first_entry or "loci" in first_entry) and "hits" not in first_entry)
+        )
         is_cluster_doc = (
             "cluster" in schema_tag
             or "composite" in schema_tag
-            or (("best" in screen_doc or "loci" in screen_doc) and "hits" not in screen_doc)
+            or has_cluster_keys
         )
         if is_cluster_doc:
             return _cluster_result(screen_doc)
@@ -454,15 +577,13 @@ def _screen_and_type(
         typing_cmd += ["--datadir", datadir]
     try:
         try:
-            tp = subprocess.run(
-                typing_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            tp, tp_timed_out = _run_cmd(typing_cmd, timeout=timeout)
         except (subprocess.TimeoutExpired, OSError) as exc:
             return {"kind": "gene", "status": "failed", "stage": "typing",
                     "error": _run_error(exc, timeout), "returncode": None}
+        if tp_timed_out:
+            return {"kind": "gene", "status": "failed", "stage": "typing",
+                    "error": _timeout_error(tp, timeout), "returncode": None}
         payload: dict[str, Any] = {}
         if tp.stdout.strip():
             try:
@@ -532,15 +653,14 @@ def _screen_and_type(
 
 def _write_json_atomic(out: Path, data: dict[str, Any]) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
     try:
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, out)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, out)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
         raise
 
 
@@ -586,7 +706,7 @@ def run(
         return 0
 
     workdir.mkdir(parents=True, exist_ok=True)
-    catalog = _catalog(datadir) if (species_json is not None or datadir) else {}
+    catalog = _catalog(datadir) if (routed or species_json is not None or datadir) else {}
     results = {
         db: _screen_and_type(
             gspec,

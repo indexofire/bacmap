@@ -7,9 +7,23 @@ export function usePolling(
 ) {
   const busy = ref(false)
   let timer: number | undefined
+  let mounted = false
   let stopped = false
 
+  function clearTimer() {
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  function schedule() {
+    if (!mounted || stopped || timer !== undefined || busy.value || !active()) return
+    timer = window.setTimeout(tick, intervalMs)
+  }
+
   async function tick() {
+    timer = undefined
     if (stopped) return
     if (active() && !busy.value) {
       busy.value = true
@@ -21,23 +35,26 @@ export function usePolling(
         busy.value = false
       }
     }
-    if (!stopped) timer = window.setTimeout(tick, intervalMs)
+    schedule()
   }
 
   onMounted(() => {
+    mounted = true
     stopped = false
-    timer = window.setTimeout(tick, intervalMs)
+    schedule()
   })
 
   onBeforeUnmount(() => {
     stopped = true
-    if (timer) window.clearTimeout(timer)
+    mounted = false
+    clearTimer()
   })
 
   watch(
     () => active(),
     (on) => {
-      if (on && !timer && !stopped) timer = window.setTimeout(tick, intervalMs)
+      if (on) schedule()
+      else clearTimer()
     },
   )
 

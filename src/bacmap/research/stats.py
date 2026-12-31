@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import sys
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any
@@ -21,9 +22,57 @@ _Z95 = NormalDist().inv_cdf(1 - 0.05 / 2)
 def _open_ro(path: Path) -> sqlite3.Connection | None:
     if not path.is_file():
         return None
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(
+        f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0
+    )
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def red_qc_strain_ids(
+    home: Path | str, strain_ids: list[str] | None = None
+) -> set[str]:
+    """Return strain/isolate IDs flagged ``qc_status = 'red'`` (case-insensitive) in gom.sqlite."""
+    conn = _open_ro(Path(home) / "gom.sqlite")
+    if conn is None:
+        return set()
+    try:
+        cols = _table_columns(conn, "strain_genotype_index")
+        if "qc_status" not in cols:
+            return set()
+        has_iso = "isolate_id" in cols
+        select_sql = (
+            "SELECT strain_id, isolate_id FROM strain_genotype_index"
+            if has_iso
+            else "SELECT strain_id FROM strain_genotype_index"
+        )
+        rows = conn.execute(
+            select_sql + " WHERE LOWER(TRIM(COALESCE(qc_status, ''))) = 'red'"
+        ).fetchall()
+    except sqlite3.Error:
+        return set()
+    finally:
+        conn.close()
+    wanted = (
+        {str(item).strip() for item in strain_ids if str(item).strip()}
+        if strain_ids is not None
+        else set()
+    )
+    out: set[str] = set()
+    for row in rows:
+        sid = str(row["strain_id"] or "").strip()
+        iso = str(row["isolate_id"] or "").strip() if has_iso else ""
+        if not wanted:
+            if sid:
+                out.add(sid)
+            if iso:
+                out.add(iso)
+        else:
+            if sid and sid in wanted:
+                out.add(sid)
+            if iso and iso in wanted:
+                out.add(iso)
+    return out
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -159,18 +208,48 @@ def _is_degenerate_margin(a: int, b: int, c: int, d: int) -> bool:
     return a + b == 0 or c + d == 0 or a + c == 0 or b + d == 0
 
 
+def _validate_non_negative_counts(
+    a: int, b: int, c: int, d: int, *, label: str = "2x2 counts"
+) -> None:
+    for value in (a, b, c, d):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{label} must be non-negative integers")
+
+
+def _stirling_rem(z: float) -> float:
+    """Asymptotic Stirling remainder r(z) = lgamma(z+1) - (z*log(z) - z + 0.5*log(2*pi*z))."""
+    inv = 1.0 / z
+    inv2 = inv * inv
+    return inv * (
+        1.0 / 12.0
+        - inv2
+        * (
+            1.0 / 360.0
+            - inv2 * (1.0 / 1260.0 - inv2 * (1.0 / 1680.0 - inv2 / 1188.0))
+        )
+    )
+
+
 def _log_comb(n: int, k: int) -> float:
     if k < 0 or k > n:
         return -math.inf
     k = min(k, n - k)
     if k == 0:
         return 0.0
-    # Exact integer binomial for modest sizes avoids catastrophic cancellation in
-    # lgamma differences (notably at the 2000/2001 boundary); lgamma handles
-    # genuinely huge tables in O(1).
-    if n <= 10000 or k <= 50:
+    # Exact integer binomial for modest sizes; Stirling's cancellation-free form
+    # avoids O(n log n * eps) cancellation in lgamma(n+1) - lgamma(n-k+1) and
+    # removes the old k=50/51 discontinuity.
+    if k <= 20 or n <= 1000:
         return math.log(math.comb(n, k))
-    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+    m = n - k
+    return (
+        k * math.log(n / k)
+        - m * math.log1p(-k / n)
+        - 0.5 * math.log(2.0 * math.pi * k * (m / n))
+        + _stirling_rem(float(n))
+        - _stirling_rem(float(k))
+        - _stirling_rem(float(m))
+    )
 
 
 def _hypergeom_logpmf(x: int, row1: int, col1: int, n: int) -> float:
@@ -181,22 +260,57 @@ def _hypergeom_logpmf(x: int, row1: int, col1: int, n: int) -> float:
     )
 
 
+def _hypergeom_mode_info(
+    row1: int, col1: int, n: int, lo: int, hi: int
+) -> tuple[int, bool]:
+    """Return ``(upper_mode, tied_lower)`` via the exact integer hypergeometric identity.
+
+    ``P(x) >= P(x-1)`` iff ``(row1 + 1) * (col1 + 1) >= x * (n + 2)``, with exact
+    equality iff ``(n + 2)`` divides ``(row1 + 1) * (col1 + 1)``.
+    """
+    num = (row1 + 1) * (col1 + 1)
+    den = n + 2
+    q, rem = divmod(num, den)
+    mode = min(max(q, lo), hi)
+    tied_lower = rem == 0 and q == mode and mode > lo
+    return mode, tied_lower
+
+
 def _hypergeom_mode(row1: int, col1: int, n: int, lo: int, hi: int) -> int:
-    guess = int((row1 + 1) * (col1 + 1) // (n + 2))
-    guess = min(max(guess, lo), hi)
-    candidates = range(max(lo, guess - 2), min(hi, guess + 2) + 1)
-    return max(candidates, key=lambda x: _hypergeom_logpmf(x, row1, col1, n))
+    mode, _ = _hypergeom_mode_info(row1, col1, n, lo, hi)
+    return mode
+
+
+def _fisher_le_observed(
+    x: int,
+    a: int,
+    row1: int,
+    col1: int,
+    n: int,
+    log_obs: float,
+    tol: float,
+) -> bool:
+    diff = _hypergeom_logpmf(x, row1, col1, n) - log_obs
+    if diff < -tol:
+        return True
+    if diff > tol:
+        return False
+    if min(row1, col1, n - row1, n - col1) <= 10_000:
+        return math.comb(row1, x) * math.comb(n - row1, col1 - x) <= math.comb(
+            row1, a
+        ) * math.comb(n - row1, col1 - a)
+    return diff <= tol
 
 
 def _fisher_left_end(
-    row1: int, col1: int, n: int, lo: int, mode: int, threshold: float
+    row1: int, col1: int, n: int, lo: int, mode: int, a: int, log_obs: float, tol: float
 ) -> int:
-    if _hypergeom_logpmf(lo, row1, col1, n) > threshold:
+    if not _fisher_le_observed(lo, a, row1, col1, n, log_obs, tol):
         return lo - 1
     left, right = lo, mode
     while left < right:
         mid = (left + right) // 2
-        if _hypergeom_logpmf(mid, row1, col1, n) > threshold:
+        if not _fisher_le_observed(mid, a, row1, col1, n, log_obs, tol):
             right = mid
         else:
             left = mid + 1
@@ -204,14 +318,14 @@ def _fisher_left_end(
 
 
 def _fisher_right_start(
-    row1: int, col1: int, n: int, hi: int, mode: int, threshold: float
+    row1: int, col1: int, n: int, hi: int, mode: int, a: int, log_obs: float, tol: float
 ) -> int:
-    if _hypergeom_logpmf(hi, row1, col1, n) > threshold:
+    if not _fisher_le_observed(hi, a, row1, col1, n, log_obs, tol):
         return hi + 1
     left, right = mode, hi
     while left < right:
         mid = (left + right) // 2
-        if _hypergeom_logpmf(mid, row1, col1, n) <= threshold:
+        if _fisher_le_observed(mid, a, row1, col1, n, log_obs, tol):
             right = mid
         else:
             left = mid + 1
@@ -226,8 +340,11 @@ def _fisher_left_relative(
     log_weight = _hypergeom_logpmf(left_end, row1, col1, n) - log_obs
     total = 0.0
     for x in range(left_end, lo, -1):
-        if log_weight > -745.0:
-            total += math.exp(log_weight)
+        # Hypergeometric PMF decreases strictly away from the mode; once
+        # log_weight underflows below double precision, all remaining terms do too.
+        if log_weight <= -745.0:
+            return total
+        total += math.exp(log_weight)
         # P(x-1) / P(x)
         log_weight += (
             math.log(x)
@@ -248,8 +365,11 @@ def _fisher_right_relative(
     log_weight = _hypergeom_logpmf(right_start, row1, col1, n) - log_obs
     total = 0.0
     for x in range(right_start, hi):
-        if log_weight > -745.0:
-            total += math.exp(log_weight)
+        # Hypergeometric PMF decreases strictly away from the mode; once
+        # log_weight underflows below double precision, all remaining terms do too.
+        if log_weight <= -745.0:
+            return total
+        total += math.exp(log_weight)
         # P(x+1) / P(x)
         log_weight += (
             math.log(row1 - x)
@@ -280,17 +400,20 @@ def _fisher_two_sided(a: int, b: int, c: int, d: int) -> float | None:
         return 1.0
     lo = max(0, col1 - (n - row1))
     hi = min(row1, col1)
-    log_obs = _hypergeom_logpmf(a, row1, col1, n)
-    # Relative tolerance preserves the "<= observed probability" definition and
-    # handles tied tables whose log probabilities differ by rounding noise.
-    threshold = log_obs + 1e-12
-    mode = _hypergeom_mode(row1, col1, n, lo, hi)
-    if _hypergeom_logpmf(mode, row1, col1, n) <= threshold + 1e-15:
-        # The observed table is (tied for) the most likely table: every possible
+    mode, tied_lower = _hypergeom_mode_info(row1, col1, n, lo, hi)
+    if a == mode or (tied_lower and a == mode - 1):
+        # The observed table is (tied for) the exact mode: every possible
         # table qualifies, so the two-sided p-value is exactly 1.
         return 1.0
-    left_end = _fisher_left_end(row1, col1, n, lo, mode, threshold)
-    right_start = _fisher_right_start(row1, col1, n, hi, mode, threshold)
+    log_obs = _hypergeom_logpmf(a, row1, col1, n)
+    # Relative tolerance scaled to log_obs ULP magnitude for opposite-tail boundary.
+    tol = max(1e-12, 32.0 * sys.float_info.epsilon * max(1.0, abs(log_obs)))
+    if a < mode:
+        left_end = a
+        right_start = _fisher_right_start(row1, col1, n, hi, mode, a, log_obs, tol)
+    else:
+        left_end = _fisher_left_end(row1, col1, n, lo, mode, a, log_obs, tol)
+        right_start = a
     relative_total = _fisher_left_relative(row1, col1, n, lo, left_end, log_obs)
     relative_total += _fisher_right_relative(row1, col1, n, hi, right_start, log_obs)
     if relative_total <= 0.0:
@@ -315,8 +438,14 @@ def two_by_two_estimate(
     correction is applied only when a non-degenerate table has a zero cell, and
     only to OR/CI estimation (the caller's hypothesis test stays on raw counts).
     """
-    if min(a, b, c, d) < 0:
-        raise ValueError("2x2 counts must be non-negative")
+    _validate_non_negative_counts(a, b, c, d, label="2x2 counts")
+    if (
+        isinstance(z, bool)
+        or not isinstance(z, (int, float))
+        or not math.isfinite(z)
+        or z <= 0
+    ):
+        raise ValueError(f"z must be finite and positive, got {z!r}")
     if _is_degenerate_margin(a, b, c, d):
         return {
             "odds_ratio": None,
@@ -355,6 +484,15 @@ def analyze_amr_association(
     home = Path(home)
     diagnostics: list[str] = []
     strain_ids = _run_strains(home, run_id)
+    red_ids = red_qc_strain_ids(home, strain_ids)
+    if red_ids:
+        excluded_red = sorted({s for s in strain_ids if s in red_ids})
+        if excluded_red:
+            strain_ids = [s for s in strain_ids if s not in red_ids]
+            diagnostics.append(
+                f"excluded {len(excluded_red)} CheckM2 red-QC strain(s): "
+                + ", ".join(excluded_red)
+            )
     genes = _gene_present(home, strain_ids, gene, diagnostics)
     phenos = _phenotypes(home, strain_ids, test_name, diagnostics)
 
@@ -375,7 +513,13 @@ def benjamini_hochberg(p_values: list[float | None]) -> list[float | None]:
     count towards the number of hypotheses. Values outside ``[0, 1]`` are rejected.
     """
     for value in p_values:
-        if value is not None and not 0.0 <= value <= 1.0:
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0.0 <= value <= 1.0
+        ):
             raise ValueError(f"p-value out of range: {value}")
     indexed = [(i, p) for i, p in enumerate(p_values) if p is not None]
     m = len(indexed)
@@ -408,8 +552,7 @@ def mantel_haenszel(strata: list[tuple[int, int, int, int]]) -> dict:
     raw_strata: list[tuple[int, int, int, int]] = []
     observed_n = 0
     for a, b, c, d in strata:
-        if min(a, b, c, d) < 0:
-            raise ValueError("stratum counts must be non-negative")
+        _validate_non_negative_counts(a, b, c, d, label="stratum counts")
         n = a + b + c + d
         if n == 0:
             diagnostics.append("empty stratum skipped")
@@ -500,7 +643,13 @@ def e_value_odds_ratio(odds_ratio: float | None) -> float | None:
     minimum strength of association an unmeasured confounder would need with both
     exposure and outcome to explain away the observed association.
     """
-    if odds_ratio is None or not math.isfinite(odds_ratio) or odds_ratio <= 0:
+    if (
+        odds_ratio is None
+        or isinstance(odds_ratio, bool)
+        or not isinstance(odds_ratio, (int, float))
+        or not math.isfinite(odds_ratio)
+        or odds_ratio <= 0
+    ):
         return None
     rr = math.sqrt(odds_ratio) if odds_ratio >= 1 else math.sqrt(1 / odds_ratio)
     if rr < 1:
@@ -574,8 +723,7 @@ def associate_counts(
     a: int, b: int, c: int, d: int, diagnostics: list[str] | None = None
 ) -> StatResult:
     """纯 2×2 → OR/95% CI/Fisher p（供服务和科学基准复用）。"""
-    if min(a, b, c, d) < 0:
-        raise ValueError("2x2 counts must be non-negative")
+    _validate_non_negative_counts(a, b, c, d, label="2x2 counts")
     diagnostics = list(diagnostics or [])
     table = {
         "gene_pos_resistant": a,

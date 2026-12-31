@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 
 from bacmap.core.pathogen_registry import PathogenRegistry, load_registry
+from bacmap.core.species_codes import strip_bom, unwrap_gtdb_taxon
 
 SALMONELLA = "Salmonella"
 ECOLI = "E. coli"
@@ -54,10 +55,13 @@ _EXPLICIT_ALIASES: dict[str, str] = {
     "Escherichia_coli": "ECO",
     "E. coli": "ECO",
     "E.coli": "ECO",
+    "ecoli": "ECO",
     "Vibrio parahaemolyticus": "VPA",
     "Vibrio_parahaemolyticus": "VPA",
     "V. parahaemolyticus": "VPA",
     "V.parahaemolyticus": "VPA",
+    "vparahaemolyticus": "VPA",
+    "Salmonella": "SAL",
     "Salmonella enterica": "SEN",
     "Salmonella_enterica": "SEN",
     "Salmonella bongori": "SBO",
@@ -75,10 +79,21 @@ _EXPLICIT_ALIASES: dict[str, str] = {
 }
 
 _NORMALIZE_RE = re.compile(r"[\s._/]+")
+_ALIAS_CACHE: tuple[PathogenRegistry, dict[str, str], tuple[tuple[str, str], ...]] | None = None
 
 
-def _normalize_label(text: str) -> str:
-    return _NORMALIZE_RE.sub(" ", str(text or "").strip().casefold()).strip()
+def _normalize_label(text: str | None) -> str:
+    cleaned = strip_bom(text)
+    if not cleaned:
+        return ""
+    extracted, _rank, was_gtdb = unwrap_gtdb_taxon(cleaned)
+    if was_gtdb:
+        if not extracted:
+            return ""
+        cleaned = extracted
+    elif extracted:
+        cleaned = extracted
+    return _NORMALIZE_RE.sub(" ", cleaned.casefold()).strip()
 
 
 def canonical_name_for_code(code: str, registry: PathogenRegistry | None = None) -> str:
@@ -103,6 +118,7 @@ def canonical_name_for_code(code: str, registry: PathogenRegistry | None = None)
 def _registry_alias_index(registry: PathogenRegistry) -> dict[str, str]:
     """Build normalized alias → registered code from registry metadata only."""
     index: dict[str, str] = {}
+    abbrev_candidates: dict[str, set[str]] = {}
     for code, spec in registry.pathogens.items():
         aliases: set[str] = {code, spec.display_name}
         aliases.update(spec.gside_labels)
@@ -112,6 +128,14 @@ def _registry_alias_index(registry: PathogenRegistry) -> dict[str, str]:
             key = _normalize_label(alias)
             if key:
                 index.setdefault(key, code)
+        for label in spec.gside_labels:
+            toks = _normalize_label(label).split()
+            if len(toks) == 2 and len(toks[0]) > 1:
+                abbrev = f"{toks[0][0]} {toks[1]}"
+                abbrev_candidates.setdefault(abbrev, set()).add(code)
+    for abbrev, codes in abbrev_candidates.items():
+        if len(codes) == 1 and abbrev not in index:
+            index[abbrev] = next(iter(codes))
     for alias, code in _EXPLICIT_ALIASES.items():
         if code in registry.pathogens:
             key = _normalize_label(alias)
@@ -120,31 +144,48 @@ def _registry_alias_index(registry: PathogenRegistry) -> dict[str, str]:
     return index
 
 
-def _resolve_registered_code(verdict: str, registry: PathogenRegistry) -> str | None:
+def _cached_alias_tables(
+    registry: PathogenRegistry,
+) -> tuple[dict[str, str], tuple[tuple[str, str], ...]]:
+    global _ALIAS_CACHE
+    cached = _ALIAS_CACHE
+    if cached is not None and cached[0] is registry:
+        return cached[1], cached[2]
+    index = _registry_alias_index(registry)
+    multi_prefixes = tuple(
+        (f"{alias} ", index[alias])
+        for alias in sorted(index, key=len, reverse=True)
+        if len(alias.split()) >= 2
+    )
+    _ALIAS_CACHE = (registry, index, multi_prefixes)
+    return index, multi_prefixes
+
+
+def _resolve_registered_code(verdict: str | None, registry: PathogenRegistry) -> str | None:
     key = _normalize_label(verdict)
     if not key:
         return None
-    index = _registry_alias_index(registry)
+    index, multi_prefixes = _cached_alias_tables(registry)
     code = index.get(key)
     if code is not None:
         return code
     # Allow strain/serovar suffixes only after a known registered binomial
     # (e.g. "Escherichia coli O157:H7", "Salmonella enterica serovar ...").
-    for alias in sorted(index, key=len, reverse=True):
-        if len(alias.split()) >= 2 and key.startswith(f"{alias} "):
-            return index[alias]
+    for prefix, target_code in multi_prefixes:
+        if key.startswith(prefix):
+            return target_code
     return None
 
 
-def resolve_species_code(verdict: str) -> str | None:
+def resolve_species_code(verdict: str | None) -> str | None:
     """verdict / 标签 / 显示名 / NCBI 二名法 → 注册表三字母码（未知 → None）。"""
-    v = verdict.strip()
-    if not v or v.lower() in _UNKNOWN_TOKENS or v.lower().startswith("not_"):
+    v = strip_bom(verdict)
+    if not v or v.lower() in _UNKNOWN_TOKENS or v.lower().startswith(("not_", "not ", "not-")):
         return None
     return _resolve_registered_code(v, load_registry())
 
 
-def canonical_from_verdict(verdict: str, ipah: str = "") -> str:
+def canonical_from_verdict(verdict: str | None, ipah: str | None = "") -> str:
     """verdict → 规范物种名；not_X 按 ipaH 分流（阳性→Shigella，否则 E. coli）。
 
     解析统一经病原注册表词汇：码、gside 标签（含下划线/血清型变体）、显示名
@@ -152,11 +193,11 @@ def canonical_from_verdict(verdict: str, ipah: str = "") -> str:
     ``Listeria monocytogenes`` / ``Vibrio parahaemolyticus`` …）都会收敛到
     对应注册码的规范名；未注册/占位/否定字符串返回 :data:`UNKNOWN`。
     """
-    v = verdict.strip()
+    v = strip_bom(verdict)
     if v.lower() in _UNKNOWN_TOKENS:
         return UNKNOWN
     if v.lower().startswith("not_"):
-        return SHIGELLA if "positive" in ipah.lower() else ECOLI
+        return SHIGELLA if "positive" in str(ipah or "").lower() else ECOLI
     reg = load_registry()
     code = _resolve_registered_code(v, reg)
     if code is None:
@@ -164,13 +205,13 @@ def canonical_from_verdict(verdict: str, ipah: str = "") -> str:
     return canonical_name_for_code(code, reg)
 
 
-def collapse_binomial(verdict: str) -> str:
+def collapse_binomial(verdict: str | None) -> str:
     """二名形/别名 → verify_species 期望 token；not_ 前缀原样保留。
 
     可识别物种复用 :func:`canonical_from_verdict`；无法识别的字符串保持
     原样，让调用方的报错信息保留原始输入。
     """
-    v = verdict.strip()
+    v = strip_bom(verdict)
     if v.lower().startswith("not_"):
         return v
     canon = canonical_from_verdict(v)

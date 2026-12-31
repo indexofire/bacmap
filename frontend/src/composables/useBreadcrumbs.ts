@@ -1,5 +1,5 @@
 /** 面包屑的页面级扩展：视图在有数据后调用 set()，AppShell 负责渲染。 */
-import { ref } from 'vue'
+import { getCurrentInstance, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
 export interface Crumb {
@@ -16,10 +16,17 @@ export function activeCrumbs(path: string): Crumb[] {
 
 export function useBreadcrumbs() {
   const route = useRoute()
-  // 捕获组件挂载时的路径：异步加载在页面切换后才返回时，旧页面的 crumb
-  // 不会覆盖新页面（AppShell 只渲染与当前 path 完全匹配的 trail）。
+  // 捕获组件挂载时的路径并监听卸载：异步加载在页面切换或卸载后才返回时，
+  // 绝不能覆盖全局状态，避免把新页面的面包屑清空。
   const path = route.path
+  let disposed = false
+  if (getCurrentInstance()) {
+    onBeforeUnmount(() => {
+      disposed = true
+    })
+  }
   function set(crumbs: Crumb[]) {
+    if (disposed || route.path !== path) return
     state.value = { path, crumbs }
   }
   return { set }

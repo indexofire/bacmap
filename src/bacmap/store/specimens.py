@@ -68,6 +68,38 @@ class SpecimenService:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _home(self) -> Path:
+        return (
+            self.db_path.parent.parent
+            if self.db_path.parent.name == "data"
+            else self.db_path.parent
+        )
+
+    def _has_foreign_child_isolate(self, specimen_id: str, owner: str) -> bool:
+        conflict = self._conn.execute(
+            "SELECT 1 FROM isolates WHERE specimen_id = ?"
+            " AND owner_user_id IS NOT NULL AND owner_user_id != ''"
+            " AND owner_user_id != ? LIMIT 1",
+            (specimen_id, owner),
+        ).fetchone()
+        if conflict is not None:
+            return True
+        from bacmap.store.catalog import specimen_tsv_isolates
+
+        tsv_isolates = specimen_tsv_isolates(self._home(), specimen_id)
+        for start in range(0, len(tsv_isolates), 500):
+            chunk = tsv_isolates[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            tsv_conflict = self._conn.execute(
+                f"SELECT 1 FROM isolates WHERE isolate_id IN ({marks})"  # noqa: S608 — IN 占位符数量由列表长度决定，值参数化
+                " AND owner_user_id IS NOT NULL AND owner_user_id != ''"
+                " AND owner_user_id != ? LIMIT 1",
+                (*chunk, owner),
+            ).fetchone()
+            if tsv_conflict is not None:
+                return True
+        return False
+
     def ensure(
         self,
         specimen_id: str,
@@ -80,16 +112,35 @@ class SpecimenService:
 
         ``owner_user_id`` 只在新行写入时生效；旧数据/已有样本的归属不会被
         普通登记流程改写（显式改归属走 ``set_owner`` 或管理员接口）。
+        若目标样本尚不存在，但在 ``isolates`` 表或 ``samples.tsv`` 中已有属于
+        他人的子菌株，禁止以不同 ``owner_user_id`` 创建该样本（防止利用
+        specimen > isolate 优先级劫持他人菌株）。
         """
         if not validate_specimen_id(specimen_id):
             raise ValueError(f"invalid specimen id: {specimen_id!r}")
+        owner = (owner_user_id or "").strip() or None
         now = datetime.now(UTC).isoformat()
-        self._conn.execute(
-            "INSERT OR IGNORE INTO specimens"
-            " (specimen_id, origin, note, created_at, updated_at, owner_user_id)"
-            " VALUES (?,?,?,?,?,?)",
-            (specimen_id, origin, note, now, now, owner_user_id or None),
-        )
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.get(specimen_id) is not None:
+                self._conn.execute("COMMIT")
+                return
+            if owner and self._has_foreign_child_isolate(specimen_id, owner):
+                raise ValueError(
+                    f"specimen {specimen_id!r} has isolate(s) belonging to another user; "
+                    "cannot create specimen under a different owner"
+                )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO specimens"
+                " (specimen_id, origin, note, created_at, updated_at, owner_user_id)"
+                " VALUES (?,?,?,?,?,?)",
+                (specimen_id, origin, note, now, now, owner),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
 
     def set_owner(self, specimen_id: str, owner_user_id: str | None) -> bool:
         """显式改样本归属；返回是否命中该样本（管理员/导入脚本使用）。"""
@@ -202,6 +253,10 @@ class SpecimenService:
         return int(row[0]) if row else 0
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _specimen_filters(
     query: str, owner_user_id: str | None
 ) -> tuple[str, tuple[Any, ...]]:
@@ -212,9 +267,11 @@ def _specimen_filters(
         params.append(owner_user_id)
     q = query.strip().lower()
     if q:
-        like = f"%{q}%"
+        like = f"%{_escape_like(q)}%"
         clauses.append(
-            "(LOWER(s.specimen_id) LIKE ? OR LOWER(s.origin) LIKE ? OR LOWER(s.note) LIKE ?)"
+            "(LOWER(s.specimen_id) LIKE ? ESCAPE '\\'"
+            " OR LOWER(s.origin) LIKE ? ESCAPE '\\'"
+            " OR LOWER(s.note) LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like])
     return (" WHERE " + " AND ".join(clauses)) if clauses else "", tuple(params)

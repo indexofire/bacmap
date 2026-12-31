@@ -1,7 +1,7 @@
 import { nextTick } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import { hasFullAccess, refreshAuth } from './composables/useAuth'
-import { consolePath, consoleRootPath } from './lib/navigation'
+import { consolePath, consoleRootPath, safeNextPath } from './lib/navigation'
 
 const routerBase = consoleRootPath()
 
@@ -42,7 +42,7 @@ const router = createRouter({
       path: '/chat',
       name: 'chat',
       component: () => import('./views/ChatView.vue'),
-      meta: { title: 'AI 助手' },
+      meta: { title: 'AI 助手', fullBleed: true },
     },
     // 物种视图已并入「菌株」页（物种卡片 → 菌株列表）；旧链接重定向。
     { path: '/species', redirect: '/isolates' },
@@ -276,21 +276,26 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
+const CHUNK_RELOAD_KEY = 'bacmap-chunk-reload'
+
 router.beforeEach(async (to) => {
   // 登录页是裸页面：由 LoginView 自行刷新状态，避免重复请求。
   if (to.meta.bare === true) return true
   // 每次导航刷新共享鉴权状态：视图挂载前权限已就绪，角色变更也无需整页刷新。
   const status = await refreshAuth()
-  const roles = to.meta.roles as string[] | undefined
-  if (!roles?.length) return true
   // 旧服务端没有 /auth/status：不拦截（与 v1.4 行为一致），视图按只读处理。
   if (!status) return true
   // 鉴权未启用 = 单机本地模式；legacy cookie/bearer 单令牌 = 部署令牌即操作员。
   // 两者都具备完整权限；accounts/personal 模式必须由显式角色匹配路由。
   if (hasFullAccess(status)) return true
-  if (!status.authenticated) {
-    return { path: '/login', query: { next: consolePath(to.fullPath) } }
+  if (status.enabled && !status.authenticated) {
+    return {
+      path: '/login',
+      query: { next: safeNextPath(consolePath(to.fullPath), consoleRootPath()) },
+    }
   }
+  const roles = to.meta.roles as string[] | undefined
+  if (!roles?.length) return true
   if (!status.role || !roles.includes(status.role)) {
     return { path: '/', query: { denied: '1' } }
   }
@@ -306,18 +311,25 @@ router.onError((error, to) => {
   const chunkFailure =
     /dynamically imported module|Importing a module script failed|Failed to fetch/i.test(text)
   if (!chunkFailure) return
-  const key = 'bacmap-chunk-reload'
   const target = to?.fullPath ?? window.location.pathname
   try {
-    if (sessionStorage.getItem(key) === target) return // 已重载过同一目标：不再循环
-    sessionStorage.setItem(key, target)
+    if (sessionStorage.getItem(CHUNK_RELOAD_KEY) === target) return // 已重载过同一目标：不再循环
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, target)
   } catch {
-    // sessionStorage 不可用时直接重载（浏览器仍能拿到新壳）。
+    // sessionStorage 不可用时无法去重，放弃自动重载避免无限刷新循环。
+    return
   }
   window.location.assign(consoleRootPath())
 })
 
 router.afterEach((to) => {
+  try {
+    if (sessionStorage.getItem(CHUNK_RELOAD_KEY) === to.fullPath) {
+      sessionStorage.removeItem(CHUNK_RELOAD_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
   const title = (to.meta.title as string | undefined) ?? '控制台'
   document.title = `${title} · bacmap`
   void nextTick(() => {

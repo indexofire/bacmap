@@ -30,6 +30,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from bacmap.workflow.proc import run_process_group
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUTPUT_DIR = ROOT / "data" / "reference" / "cgmlst"
 DEFAULT_GMLST_BIN = "gmlst"
@@ -61,15 +64,30 @@ def _resolve_gmlst_bin(explicit: str | None) -> str:
     return found
 
 
-def _gmlst_version(gmlst_bin: str) -> str:
-    try:
-        out = subprocess.run(
-            [gmlst_bin, "--version"],
+def _run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess[str], bool]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
             check=False,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
+        return proc, False
+    return run_process_group(cmd, cwd=cwd, timeout=timeout)
+
+
+def _gmlst_version(gmlst_bin: str) -> str:
+    try:
+        out, timed_out = _run_cmd([gmlst_bin, "--version"], timeout=30)
+        if timed_out:
+            return "unknown"
         combined = (out.stdout + out.stderr).strip()
         return combined.splitlines()[0] if combined else "unknown"
     except (subprocess.SubprocessError, OSError) as exc:
@@ -88,11 +106,11 @@ def _count_loci(scheme_dir: Path) -> int:
         return 0
     candidates = [
         p for p in scheme_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in {".tfa", ".fasta", ".fa", ".fna"}
+        if not p.is_symlink() and p.is_file() and p.suffix.lower() in {".tfa", ".fasta", ".fa", ".fna"}
     ]
     if candidates:
         return len(candidates)
-    return sum(1 for p in scheme_dir.iterdir() if p.is_file())
+    return sum(1 for p in scheme_dir.iterdir() if not p.is_symlink() and p.is_file())
 
 
 def _content_sha256(scheme_dir: Path) -> str:
@@ -100,7 +118,7 @@ def _content_sha256(scheme_dir: Path) -> str:
     h = hashlib.sha256()
     if not scheme_dir.exists():
         return h.hexdigest()
-    for locus in sorted(p for p in scheme_dir.iterdir() if p.is_file()):
+    for locus in sorted(p for p in scheme_dir.iterdir() if not p.is_symlink() and p.is_file()):
         h.update(locus.name.encode("utf-8"))
         h.update(b"\0")
         with locus.open("rb") as fh:
@@ -109,7 +127,13 @@ def _content_sha256(scheme_dir: Path) -> str:
     return h.hexdigest()
 
 
-def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
+def _download_scheme(
+    gmlst_bin: str,
+    scheme: str,
+    scheme_dir: Path,
+    *,
+    timeout: int = 3600,
+) -> dict:
     """Download into a staging dir, validate, then atomically replace.
 
     The previously vendored scheme directory (and its ``.meta.json``) remains
@@ -134,16 +158,14 @@ def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
         print(f"  $ {' '.join(cmd)} -> {scheme_dir}")
         # 网络下载必须设上限：挂死的连接不会自行恢复。1 小时远超正常方案体积所需。
         try:
-            result = subprocess.run(
+            result, timed_out = _run_cmd(
                 cmd,
-                cwd=str(stage_parent),
-                capture_output=True,
-                text=True,
-                timeout=3600,
+                cwd=stage_parent,
+                timeout=max(1, int(timeout)),
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
-                f"gmlst scheme download timed out for {scheme} after 1h "
+                f"gmlst scheme download timed out for {scheme} after {timeout}s "
                 f"(network stall?); existing scheme at {scheme_dir} preserved"
             ) from exc
         except OSError as exc:
@@ -151,6 +173,11 @@ def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
                 f"cannot launch gmlst scheme download for {scheme}: "
                 f"{type(exc).__name__}: {exc}; existing scheme preserved"
             ) from exc
+        if timed_out:
+            raise RuntimeError(
+                f"gmlst scheme download timed out for {scheme} after {timeout}s "
+                f"(network stall?); existing scheme at {scheme_dir} preserved"
+            )
         if result.returncode != 0:
             msg = (
                 f"gmlst scheme download failed for {scheme} (exit {result.returncode})\n"
@@ -204,22 +231,27 @@ def _download_scheme(gmlst_bin: str, scheme: str, scheme_dir: Path) -> dict:
         )
 
         backup: Path | None = None
-        if scheme_dir.exists():
+        if scheme_dir.is_symlink() and not scheme_dir.exists():
+            scheme_dir.unlink()
+        elif scheme_dir.exists() or scheme_dir.is_symlink():
             backup = parent / f".{scheme}.old-{os.getpid()}-{_dt.datetime.now().timestamp()}"
             counter = 0
-            while backup.exists():
+            while backup.exists() or backup.is_symlink():
                 counter += 1
                 backup = parent / f".{scheme}.old-{os.getpid()}-{counter}"
             os.replace(scheme_dir, backup)
         try:
             os.replace(staged, scheme_dir)
         except OSError:
-            if backup is not None and backup.exists() and not scheme_dir.exists():
+            if backup is not None and (backup.exists() or backup.is_symlink()) and not scheme_dir.exists():
                 os.replace(backup, scheme_dir)
                 backup = None
             raise
         if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+            if backup.is_symlink() or backup.is_file():
+                backup.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
         return meta
     finally:
         shutil.rmtree(stage_parent, ignore_errors=True)
@@ -295,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     for scheme in schemes:
         try:
             vendor_scheme(scheme, args.output_dir, gmlst_bin)
-        except (RuntimeError, OSError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             failures.append((scheme, str(exc)))
             print(f"  ✗ failed to vendor {scheme}: {exc}", file=sys.stderr)
 

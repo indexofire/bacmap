@@ -80,6 +80,7 @@ class CohortFromRunParams(BaseModel):
     resources=ResourceSpec(cpu=1, mem_gb=1, timeout_s=60),
 )
 def cohort_from_run(ctx: OperatorContext) -> dict[str, Any]:
+    from bacmap.research.stats import red_qc_strain_ids
     from bacmap.store import runs
 
     run = runs.read_run(str(ctx.params["run_id"]), ctx.home / "runs.sqlite")
@@ -87,7 +88,14 @@ def cohort_from_run(ctx: OperatorContext) -> dict[str, Any]:
         raise OperatorError("not_found", f"no such run: {ctx.params['run_id']}")
     if not run.strain_ids:
         raise OperatorError("empty_cohort", f"run {run.run_id} has no strains")
-    return {"cohort": {"run_id": run.run_id, "isolate_ids": list(run.strain_ids)}}
+    red_ids = red_qc_strain_ids(ctx.home, list(run.strain_ids))
+    eligible = [sid for sid in run.strain_ids if sid not in red_ids]
+    if not eligible:
+        raise OperatorError(
+            "empty_cohort",
+            f"run {run.run_id} has no eligible strains after excluding CheckM2 red-QC genomes",
+        )
+    return {"cohort": {"run_id": run.run_id, "isolate_ids": eligible}}
 
 
 # ---------------------------------------------------------------------------
@@ -380,11 +388,18 @@ def _validated_env_image(env_payload: Any) -> tuple[str, str]:
             "env input must carry a digest-pinned image (tag@sha256:<digest>);"
             " mutable bare tags are rejected",
         )
-    if tag is not None and (
-        not isinstance(tag, str) or not tag.startswith("bacmap-env:")
+    pinned_tag = pinned[: -(len(digest) + 1)]
+    if not pinned_tag.startswith("bacmap-env:") or not _ENV_TAG_SUFFIX_RE.fullmatch(
+        pinned_tag[len("bacmap-env:") :]
     ):
         raise OperatorError(
-            "invalid_env", "env input image tag is outside the bacmap-env: namespace"
+            "invalid_env",
+            "env input image must use a valid 'bacmap-env:<tag>' name",
+        )
+    if tag is not None and (not isinstance(tag, str) or tag != pinned_tag):
+        raise OperatorError(
+            "invalid_env",
+            "env input tag must match the pinned 'bacmap-env:' image name",
         )
     return pinned, digest
 

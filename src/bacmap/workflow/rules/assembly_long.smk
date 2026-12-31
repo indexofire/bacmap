@@ -15,16 +15,44 @@
 
 import shlex
 
-FLYE_MINLEN = config.get("tools", {}).get("flye", {}).get("minlen", 1000)
+_FLYE_CFG = (config.get("tools") or {}).get("flye") or {}
+# 默认省略 --min-overlap，由 Flye 按读长分布自动选择 [auto]（推荐）；
+# 仅在用户显式设置正整数 min_overlap（或兼容旧 config.local.yaml 中的 minlen）时传入。
+_FLYE_MIN_OVERLAP_RAW = _FLYE_CFG.get("min_overlap")
+if _FLYE_MIN_OVERLAP_RAW is None and _FLYE_CFG.get("minlen") not in (None, "", 0):
+    _FLYE_MIN_OVERLAP_RAW = _FLYE_CFG.get("minlen")
+FLYE_MIN_OVERLAP_ARG = (
+    f"--min-overlap {int(_FLYE_MIN_OVERLAP_RAW)}"
+    if _FLYE_MIN_OVERLAP_RAW not in (None, "", 0) and int(_FLYE_MIN_OVERLAP_RAW) > 0
+    else ""
+)
 # genome_size 可选：flye 2.9+ 自动估计；仅在用户显式配置时传入
-FLYE_GENOMESIZE = str(config.get("tools", {}).get("flye", {}).get("genome_size", "") or "").strip()
+FLYE_GENOMESIZE = str(_FLYE_CFG.get("genome_size", "") or "").strip()
 FLYE_GENOME_SIZE_ARG = (
     f"--genome-size {shlex.quote(FLYE_GENOMESIZE)}" if FLYE_GENOMESIZE else ""
 )
-UNICYCLER_MODE = config.get("tools", {}).get("unicycler", {}).get("mode", "normal")
-TRYCYCLER_MIN_IDENTITY = (
-    config.get("tools", {}).get("trycycler", {}).get("min_identity", 98.0)
+_FLYE_ITER_RAW = _FLYE_CFG.get("iterations")
+FLYE_ITERATIONS_ARG = (
+    f"--iterations {int(_FLYE_ITER_RAW)}"
+    if _FLYE_ITER_RAW not in (None, "")
+    else ""
 )
+FLYE_META_ARG = "--meta" if bool(_FLYE_CFG.get("meta", False)) else ""
+_FLYE_EXTRA_PARTS = [
+    arg
+    for arg in (
+        FLYE_MIN_OVERLAP_ARG,
+        FLYE_GENOME_SIZE_ARG,
+        FLYE_ITERATIONS_ARG,
+        FLYE_META_ARG,
+    )
+    if arg
+]
+FLYE_EXTRA_ARGS = (" " + " ".join(_FLYE_EXTRA_PARTS)) if _FLYE_EXTRA_PARTS else ""
+_UNICYCLER_CFG = (config.get("tools") or {}).get("unicycler") or {}
+UNICYCLER_MODE = str(_UNICYCLER_CFG.get("mode", "normal") or "normal").strip()
+_TRYCYCLER_CFG = (config.get("tools") or {}).get("trycycler") or {}
+TRYCYCLER_MIN_IDENTITY = _TRYCYCLER_CFG.get("min_identity", 98.0)
 
 # 样本分类（在 Snakefile 顶部由 SAMPLES_DF 定义）
 # LONGREAD_SAMPLES: 有 longread 列且非空
@@ -59,8 +87,8 @@ def _detect_platform(sample):
 
 
 rule assembly_flye:
-    """长读单独组装（ONT R10.4+ SUP → --nano-hq；旧 R9.4 → --nano-raw；
-    PacBio HiFi → --pacbio-hifi）。"""
+    """长读单独组装（ONT R10.4+ SUP → --nano-hq；纠错 → --nano-corr；旧 R9.4 → --nano-raw；
+    PacBio HiFi → --pacbio-hifi；--min-overlap 缺省由 Flye 自动选择 [auto]）。"""
     input:
         reads = lambda wc: _longread_path(wc)
     output:
@@ -70,14 +98,12 @@ rule assembly_flye:
     params:
         outdir = str(WORKDIR) + "/{sample}/assembly/flye",
         platform_flag = lambda wc: _flye_platform_flag(wc.sample),
-        minlen = FLYE_MINLEN,
-        # 空串表示不传 --genome-size（flye 2.9+ 自动估计）
-        genome_size_arg = FLYE_GENOME_SIZE_ARG,
+        # 可选附加参数（--min-overlap / --genome-size / --iterations / --meta）
+        extra_args = FLYE_EXTRA_ARGS,
     shell:
-        "mkdir -p {params.outdir:q} && "
+        "rm -rf {params.outdir:q} && mkdir -p {params.outdir:q} && "
         "flye {params.platform_flag} {input.reads:q} "
-        "--out-dir {params.outdir:q} --threads {threads} "
-        "--min-overlap {params.minlen:q} {params.genome_size_arg} && "
+        "--out-dir {params.outdir:q} --threads {threads}{params.extra_args} && "
         "cp {params.outdir:q}/assembly.fasta {output.contigs:q}"
 
 
@@ -91,15 +117,16 @@ def _flye_platform_flag(sample: str) -> str:
     if platform == "pacbio_hifi":
         return "--pacbio-hifi"
     # ONT：读配置的 quality mode（默认 hq = R10.4+ SUP）
-    ont_mode = config.get("tools", {}).get("flye", {}).get("ont_mode", "hq")
+    flye_cfg = (config.get("tools") or {}).get("flye") or {}
+    ont_mode = str(flye_cfg.get("ont_mode", "hq") or "hq").strip()
     return f"--nano-{ont_mode}"
 
 
 rule assembly_unicycler:
     """混合组装：短读（SPAdes 骨架）+ 长读（补洞/桥接），输出完整基因组。"""
     input:
-        r1 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R1.fastq.gz",
-        r2 = str(WORKDIR) + "/{sample}/qc/{sample}_clean_R2.fastq.gz",
+        r1 = effective_r1,
+        r2 = effective_r2,
         long = lambda wc: _longread_path(wc)
     output:
         contigs = str(WORKDIR) + "/{sample}/assembly/unicycler/contigs.fa"
@@ -109,7 +136,7 @@ rule assembly_unicycler:
         outdir = str(WORKDIR) + "/{sample}/assembly/unicycler",
         mode = UNICYCLER_MODE,
     shell:
-        "mkdir -p {params.outdir:q} && "
+        "rm -rf {params.outdir:q} && mkdir -p {params.outdir:q} && "
         "unicycler -1 {input.r1:q} -2 {input.r2:q} -l {input.long:q} "
         "-o {params.outdir:q} -t {threads} --mode {params.mode:q} && "
         "cp {params.outdir:q}/assembly.fasta {output.contigs:q}"

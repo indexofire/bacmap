@@ -49,11 +49,11 @@ LEGACY_SELECTION_REL = Path("config") / "db_selection.yaml"
 
 GmlstMode = Literal["mlst", "cgmlst", "wgmlst", "tgmlst"]
 
-_SAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_CODE_RE = re.compile(r"^[A-Z]{3}$")
+_SAMPLE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_CODE_RE = re.compile(r"\A[A-Z]{3}\Z")
 # Database / gmlst scheme names are interpolated into workflow shell commands;
 # keep the same conservative character set as catalog validation.
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 class SelectionError(Exception):
@@ -216,6 +216,17 @@ class ToolSelection(BaseModel):
     samples: dict[str, SampleSelection] = Field(default_factory=dict)
     meta: SelectionMeta = Field(default_factory=SelectionMeta)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_null_sections(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        cleaned = dict(value)
+        for section in ("defaults", "panels", "species", "samples", "meta"):
+            if section in cleaned and cleaned[section] is None:
+                cleaned.pop(section)
+        return cleaned
+
     @field_validator("species", mode="before")
     @classmethod
     def _normalize_species(cls, value: Any) -> Any:
@@ -223,7 +234,12 @@ class ToolSelection(BaseModel):
             return value
         out: dict[str, Any] = {}
         for key, item in value.items():
-            out[str(key).strip().upper()] = _normalize_entry(item)
+            norm = str(key).strip().upper()
+            if norm in out:
+                raise ValueError(
+                    f"duplicate species key {norm!r} after normalization in tool selection"
+                )
+            out[norm] = _normalize_entry(item)
         return out
 
     @field_validator("samples", mode="before")
@@ -233,7 +249,12 @@ class ToolSelection(BaseModel):
             return value
         out: dict[str, Any] = {}
         for key, item in value.items():
-            out[str(key).strip()] = _normalize_entry(item)
+            norm = str(key).strip()
+            if norm in out:
+                raise ValueError(
+                    f"duplicate sample key {norm!r} after normalization in tool selection"
+                )
+            out[norm] = _normalize_entry(item)
         return out
 
     def effective_gspec_databases(
@@ -249,7 +270,7 @@ class ToolSelection(BaseModel):
         ``defaults.gspec.mode``): ``extend`` merges with the effective list
         below it, while ``replace`` swaps it out.
         """
-        key = code or UNK
+        key = _norm_code(code)
         reg = registry or load_registry()
         defaults = _registry_gspec_defaults(reg, key)
         spec = self.species.get(key)
@@ -286,7 +307,7 @@ class ToolSelection(BaseModel):
     ) -> GmlstPlan:
         """Sample override → species override → registry default."""
         reg = registry or load_registry()
-        key = code or UNK
+        key = _norm_code(code)
         base = _registry_gmlst_defaults(reg, key)
 
         species_plan = base
@@ -371,18 +392,23 @@ def _dedupe(values: Any) -> list[str]:
     return out
 
 
+def _norm_code(code: str | None) -> str:
+    cleaned = (code or "").strip().upper()
+    return cleaned or UNK
+
+
 def default_gspec_databases(
     code: str | None, *, registry: PathogenRegistry | None = None
 ) -> list[str]:
     """Registry default gspec databases for a species code (public helper)."""
-    return _registry_gspec_defaults(registry or load_registry(), code or UNK)
+    return _registry_gspec_defaults(registry or load_registry(), _norm_code(code))
 
 
 def default_gmlst_plan(
     code: str | None, *, registry: PathogenRegistry | None = None
 ) -> GmlstPlan:
     """Registry default gmlst modes/schemes for a species code."""
-    return _registry_gmlst_defaults(registry or load_registry(), code or UNK)
+    return _registry_gmlst_defaults(registry or load_registry(), _norm_code(code))
 
 
 def _assert_entry_safe(
@@ -390,17 +416,17 @@ def _assert_entry_safe(
 ) -> None:
     if entry.gspec is not None:
         for database in entry.gspec.databases:
-            if not database or not _SAFE_NAME_RE.match(database):
+            if not database or not _SAFE_NAME_RE.fullmatch(database):
                 raise SelectionError(
                     f"unsafe database name {database!r} in tool selection {kind} {key!r}"
                 )
     if entry.gmlst is not None:
         for mode_key, scheme in entry.gmlst.schemes.items():
-            if not mode_key or not _SAFE_NAME_RE.match(str(mode_key)):
+            if not mode_key or not _SAFE_NAME_RE.fullmatch(str(mode_key)):
                 raise SelectionError(
                     f"unsafe gmlst mode key {mode_key!r} in tool selection {kind} {key!r}"
                 )
-            if not scheme or not _SAFE_NAME_RE.match(scheme):
+            if not scheme or not _SAFE_NAME_RE.fullmatch(scheme):
                 raise SelectionError(
                     f"unsafe gmlst scheme {scheme!r} in tool selection {kind} {key!r}"
                 )
@@ -471,7 +497,7 @@ def load_selection(
         return ToolSelection()
     try:
         raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise SelectionError(f"cannot read tool selection {resolved}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise SelectionError(f"tool selection is not valid YAML ({resolved}): {exc}") from exc
@@ -550,17 +576,18 @@ def write_selection(
 
     selection.assert_safe()
     target = Path(path).expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    rendered = selection_to_yaml(selection)
     tmp_path: Path | None = None
     try:
-        if backup and target.is_file():
-            shutil.copy2(target, target.with_name(target.name + ".bak"))
+        target.parent.mkdir(parents=True, exist_ok=True)
         fd, raw_tmp = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
         )
         tmp_path = Path(raw_tmp)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(selection_to_yaml(selection))
+            fh.write(rendered)
+        if backup and target.is_file():
+            shutil.copy2(target, target.with_name(target.name + ".bak"))
         os.replace(tmp_path, target)
     except OSError as exc:
         raise SelectionError(f"cannot write tool selection {target}: {exc}") from exc
@@ -601,8 +628,8 @@ def is_legacy_path(path: str | Path | None) -> bool:
 
 def validate_sample_id(sample: str) -> bool:
     """Same conservative sample-id shape used by the tool layer."""
-    return bool(_SAMPLE_RE.match(sample))
+    return bool(_SAMPLE_RE.fullmatch(sample))
 
 
 def validate_species_code(code: str) -> bool:
-    return code == UNK or bool(_CODE_RE.match(code))
+    return code == UNK or bool(_CODE_RE.fullmatch(code))

@@ -14,7 +14,7 @@ import argparse
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -23,9 +23,7 @@ def run_stats(args: argparse.Namespace) -> None:
 
     stats = gather_stats(args.home)
     if args.json:
-        import json
-
-        safe_print(json.dumps(stats, ensure_ascii=False, indent=2))
+        safe_print_json(stats, indent=2)
         return
     safe_print(stats_markdown(stats))
 
@@ -38,9 +36,7 @@ def run_detect(args: argparse.Namespace) -> None:
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.json:
-        import json
-
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     safe_print(f"{result['directory']}: platform={result['platform']} ({result['n_files']} files)")
     for f in result["files"]:
@@ -74,9 +70,7 @@ def run_species_ls(args: argparse.Namespace) -> None:
             }
         )
     if args.json:
-        import json
-
-        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print_json(rows, indent=2)
         return
     from rich import box
     from rich.table import Table
@@ -108,15 +102,12 @@ def run_species_resolve(args: argparse.Namespace) -> None:
     code = resolve_species(args.name)
     if code is None:
         raise SystemExit(T(f"unknown species: {args.name}", f"未知物种：{args.name}"))
-    import json
-
-    safe_print(json.dumps({"input": args.name, "code": code}, ensure_ascii=False))
+    safe_print_json({"input": args.name, "code": code}, indent=None)
 
 
 def run_database_status(args: argparse.Namespace) -> None:
     """数据库/参考基因组预检（只读；缺库时退出码 1，便于 agent/CI 判断）。"""
     import csv
-    import json
     from pathlib import Path
 
     from bacmap.core.pipeline.resources import preflight_resources
@@ -140,7 +131,7 @@ def run_database_status(args: argparse.Namespace) -> None:
     report = preflight_resources(home, samples, annotation=args.annotation)
     payload = report.as_dict()
     if args.json:
-        safe_print(json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
     else:
         state = "ok" if report.ok else "missing"
         safe_print(T(f"database preflight: {state}", f"数据库预检：{state}"))
@@ -179,7 +170,7 @@ def run_reference_ls(args: argparse.Namespace) -> None:
         safe_print(raw)
         return
     if args.json:
-        safe_print(_json.dumps(payload, ensure_ascii=False, indent=2))
+        safe_print_json(payload, indent=2)
         return
     rows = payload.get("genomes") or payload.get("groups") or []
     for g in rows:

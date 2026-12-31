@@ -25,6 +25,7 @@ import tinycss2
 from bacmap.application.errors import ValidationFailed
 
 MAX_CSS_BYTES = 512 * 1024
+MAX_CSS_DEPTH = 32
 _THEME_ID = r"[a-z][a-z0-9-]{1,31}"
 _SCOPE_RE = re.compile(
     r"^\s*(?:(?:html|:root))?\s*"
@@ -37,6 +38,14 @@ _AT_RULES = frozenset({"media", "supports", "layer", "container", "keyframes"})
 _BAD_IDENTS = frozenset({"expression", "behavior", "-moz-binding"})
 _BAD_TEXT = ("javascript:", "vbscript:", "</style", "<!--")
 _URL_PREFIXES = ("data:", "#")
+_EXTERNAL_URL_PREFIXES = ("http:", "https:", "ftp:", "file:", "ws:", "wss:", "//")
+_DYNAMIC_URL_FUNCS = frozenset({"var", "env", "attr"})
+
+
+def _normalize_url_candidate(value: str) -> str:
+    """Strip WHATWG URL-ignorable C0/DEL controls and ASCII tabs/newlines."""
+    cleaned = "".join(ch for ch in value if ord(ch) > 0x1F and ord(ch) != 0x7F)
+    return cleaned.strip().lower()
 
 
 def _tokens_text(tokens: list[Any]) -> str:
@@ -71,13 +80,19 @@ def _check_selector(prelude: list[Any], theme_id: str) -> None:
             raise ValidationFailed(
                 f"theme selector must start with [data-theme=\"{theme_id}\"]: {text[:120]!r}"
             )
+        _walk_value(group, theme_id)
 
 
 def _check_url(value: str, theme_id: str) -> None:
     text = value.strip()
     if len(text) >= 2 and text[0] in {"\"", "'"} and text[-1] == text[0]:
         text = text[1:-1].strip()
-    if not text.lower().startswith(_URL_PREFIXES):
+    low = _normalize_url_candidate(text)
+    if any(marker in low for marker in _BAD_TEXT):
+        raise ValidationFailed(
+            f"theme CSS URL contains forbidden text (theme {theme_id})"
+        )
+    if not low.startswith(_URL_PREFIXES):
         raise ValidationFailed(
             f"theme CSS may only use data: or # URLs (theme {theme_id}): {text[:120]!r}"
         )
@@ -88,7 +103,52 @@ _URL_FUNCS = frozenset(
 )
 
 
-def _walk_value(tokens: list[Any], theme_id: str) -> None:  # noqa: C901
+def _walk_function_token(
+    token: Any,
+    theme_id: str,
+    *,
+    depth: int,
+    in_url_func: bool,
+) -> None:
+    lower = str(getattr(token, "lower_name", "") or "")
+    if lower in _BAD_IDENTS:
+        raise ValidationFailed(f"theme CSS uses forbidden function: {lower!r}")
+    if in_url_func and lower in _DYNAMIC_URL_FUNCS:
+        raise ValidationFailed(
+            f"theme CSS may not use {lower}() inside URL functions"
+        )
+    args = getattr(token, "arguments", None) or []
+    if lower == "url":
+        non_ws = [a for a in args if a.type != "whitespace"]
+        if len(non_ws) != 1 or non_ws[0].type != "string":
+            raise ValidationFailed(
+                "theme CSS url() must contain a single quoted data:/fragment URL"
+            )
+        _check_url(str(non_ws[0].value or ""), theme_id)
+    elif lower in _URL_FUNCS:
+        _walk_value(args, theme_id, depth=depth + 1, in_url_func=True)
+    elif in_url_func and lower == "type":
+        # image-set(..., type("image/png")) carries a MIME type string, not a URL,
+        # but must still reject dynamic substitution and external/forbidden strings.
+        non_ws = [a for a in args if a.type != "whitespace"]
+        if len(non_ws) != 1 or non_ws[0].type != "string":
+            raise ValidationFailed(
+                "theme CSS type() inside image-set() must contain a single string"
+            )
+        _walk_value(non_ws, theme_id, depth=depth + 1, in_url_func=False)
+    else:
+        _walk_value(args, theme_id, depth=depth + 1, in_url_func=in_url_func)
+
+
+def _walk_value(
+    tokens: list[Any],
+    theme_id: str,
+    *,
+    depth: int = 0,
+    in_url_func: bool = False,
+) -> None:
+    if depth > MAX_CSS_DEPTH:
+        raise ValidationFailed("theme CSS nesting is too deep")
     for token in tokens:
         kind = token.type
         if kind == "error":
@@ -101,33 +161,20 @@ def _walk_value(tokens: list[Any], theme_id: str) -> None:  # noqa: C901
             raise ValidationFailed(f"theme CSS uses forbidden identifier: {token.value!r}")
         elif kind == "string":
             text = str(token.value or "")
-            low = text.strip().lower()
+            if in_url_func:
+                _check_url(text, theme_id)
+                continue
+            low = _normalize_url_candidate(text)
             if any(marker in low for marker in _BAD_TEXT):
                 raise ValidationFailed("theme CSS contains a forbidden string value")
-            if low.startswith(("http:", "https:", "ftp:", "file:", "//")):
+            if low.startswith(_EXTERNAL_URL_PREFIXES):
                 raise ValidationFailed("theme CSS contains an external URL string")
         elif kind == "function":
-            lower = str(getattr(token, "lower_name", "") or "")
-            if lower in _BAD_IDENTS:
-                raise ValidationFailed(f"theme CSS uses forbidden function: {lower!r}")
-            args = getattr(token, "arguments", None) or []
-            if lower == "url":
-                non_ws = [a for a in args if a.type != "whitespace"]
-                if len(non_ws) != 1 or non_ws[0].type != "string":
-                    raise ValidationFailed(
-                        "theme CSS url() must contain a single quoted data:/fragment URL"
-                    )
-                _check_url(str(non_ws[0].value or ""), theme_id)
-            elif lower in _URL_FUNCS:
-                for arg in args:
-                    if arg.type == "string":
-                        _check_url(str(arg.value or ""), theme_id)
-                    else:
-                        _walk_value([arg], theme_id)
-            else:
-                _walk_value(args, theme_id)
+            _walk_function_token(
+                token, theme_id, depth=depth, in_url_func=in_url_func
+            )
         elif kind.endswith(" block"):
-            _walk_value(token.content, theme_id)
+            _walk_value(token.content, theme_id, depth=depth + 1, in_url_func=in_url_func)
 
 
 def _check_declarations(content: list[Any], theme_id: str) -> None:
@@ -150,7 +197,9 @@ def _check_declarations(content: list[Any], theme_id: str) -> None:
         _walk_value(declaration.value, theme_id)
 
 
-def _check_rules(rules: list[Any], theme_id: str) -> None:
+def _check_rules(rules: list[Any], theme_id: str, *, depth: int = 0) -> None:
+    if depth > MAX_CSS_DEPTH:
+        raise ValidationFailed("theme CSS nesting is too deep")
     for rule in rules:
         if rule.type == "error":
             raise ValidationFailed(f"theme CSS error: {rule.message}")
@@ -163,8 +212,17 @@ def _check_rules(rules: list[Any], theme_id: str) -> None:
             if keyword not in _AT_RULES:
                 raise ValidationFailed(f"theme CSS uses unsupported @{keyword or 'rule'}")
             if keyword == "keyframes":
-                name = _tokens_text(rule.prelude)
-                if not name.startswith(f"{theme_id}-"):
+                prelude_tokens = [
+                    tok
+                    for tok in rule.prelude
+                    if tok.type not in {"whitespace", "comment"}
+                ]
+                if (
+                    len(prelude_tokens) != 1
+                    or prelude_tokens[0].type != "ident"
+                    or not str(prelude_tokens[0].value or "").startswith(f"{theme_id}-")
+                ):
+                    name = _tokens_text(rule.prelude)
                     raise ValidationFailed(
                         f"@keyframes names must start with {theme_id!r}: {name[:80]!r}"
                     )
@@ -179,13 +237,14 @@ def _check_rules(rules: list[Any], theme_id: str) -> None:
                         _check_declarations(child.content, theme_id)
                 continue
             if rule.prelude:
-                _walk_value(rule.prelude, theme_id)
+                _walk_value(rule.prelude, theme_id, depth=depth + 1)
             if rule.content is not None:
                 _check_rules(
                     tinycss2.parse_rule_list(
                         rule.content, skip_comments=True, skip_whitespace=True
                     ),
                     theme_id,
+                    depth=depth + 1,
                 )
             continue
         raise ValidationFailed("theme CSS contains an unsupported CSS token")
@@ -205,6 +264,11 @@ def validate_theme_css(css: str, theme_id: str) -> None:
             raise ValidationFailed(f"theme CSS contains forbidden text: {marker!r}")
     try:
         rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
+    except RecursionError as exc:
+        raise ValidationFailed("theme CSS nesting is too deep") from exc
     except Exception as exc:  # pragma: no cover - tinycss2 is lenient
         raise ValidationFailed(f"theme CSS could not be parsed: {exc}") from exc
-    _check_rules(rules, theme_id)
+    try:
+        _check_rules(rules, theme_id)
+    except RecursionError as exc:
+        raise ValidationFailed("theme CSS nesting is too deep") from exc

@@ -55,11 +55,21 @@ class ExternalAgentConfig(BaseModel):
     # whitelist; BACMAP_WEB_*/BACMAP_MCP_*/BACMAP_DEBUG*/BACMAP_HOME filtered).
     env: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("id")
+    @classmethod
+    def _valid_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("外部后端 id 不能为空")
+        if cleaned.lower() == "builtin":
+            raise ValueError("外部后端 id 不得使用保留名 'builtin'")
+        return cleaned
+
     @field_validator("allowed_roles")
     @classmethod
     def _no_user_role(cls, value: list[str]) -> list[str]:
         cleaned = [str(item).strip() for item in value if str(item).strip()]
-        if "user" in cleaned:
+        if any(item.lower() == "user" for item in cleaned):
             raise ValueError(
                 "外部后端 allowed_roles 不得授予 user 角色（ADR-21）"
             )
@@ -82,9 +92,13 @@ class ExternalAgentConfig(BaseModel):
     def _loopback_only(cls, v: str) -> str:
         if not v:
             return v
+        if v != v.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise ValueError(
+                f"外部智能体 URL 含非法控制字符或首尾空白（ADR-16），收到 {v!r}"
+            )
         try:
             parts = urlsplit(v)
-            _port = parts.port
+            port = parts.port
         except ValueError as exc:
             raise ValueError(f"外部智能体 URL 解析失败（ADR-16），收到 {v!r}") from exc
         if (
@@ -92,6 +106,7 @@ class ExternalAgentConfig(BaseModel):
             or parts.username is not None
             or parts.password is not None
             or parts.hostname not in _LOOPBACK_HOSTS
+            or port == 0
         ):
             raise ValueError(
                 f"外部智能体 URL 仅允许回环 http(s) 且不得含凭据（ADR-16），收到 {v!r}"
@@ -151,6 +166,7 @@ def _parse_externals(raw: dict[str, Any]) -> list[ExternalAgentConfig] | str:
     if external_raw is not None and not isinstance(external_raw, list):
         return "web.chat.external 配置无效（应为数组），已禁用对话"
     externals: list[ExternalAgentConfig] = []
+    seen_ids: set[str] = set()
     for entry in external_raw or []:
         if not isinstance(entry, dict):
             logger.warning(
@@ -158,13 +174,22 @@ def _parse_externals(raw: dict[str, Any]) -> list[ExternalAgentConfig] | str:
             )
             continue
         try:
-            externals.append(ExternalAgentConfig(**entry))
+            parsed = ExternalAgentConfig(**entry)
         except (ValidationError, ValueError, TypeError) as exc:
             logger.warning(
                 "chat config: skipping invalid external agent %r: %s",
                 entry.get("id", "?"),
                 exc,
             )
+            continue
+        if parsed.id in seen_ids:
+            logger.warning(
+                "chat config: skipping duplicate external agent id %r",
+                parsed.id,
+            )
+            continue
+        seen_ids.add(parsed.id)
+        externals.append(parsed)
     return externals
 
 
@@ -200,9 +225,9 @@ def load_chat_config(config_path: Path) -> WebChatConfig:
         return WebChatConfig()
     try:
         data: dict[str, Any] = tomllib.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         logger.warning("chat config: %s unreadable; chat disabled", config_path)
-        return WebChatConfig()
+        return _invalid_chat_config("config.toml 不可读或编码无效，已禁用对话")
     web = data.get("web")
     if not isinstance(web, dict) or not isinstance(web.get("chat"), dict):
         return WebChatConfig()

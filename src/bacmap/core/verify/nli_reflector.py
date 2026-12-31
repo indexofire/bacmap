@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
 from contextlib import closing
@@ -68,20 +69,26 @@ def _build_species_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
     """
     patterns: list[tuple[re.Pattern[str], str]] = [
         (
-            re.compile(r"Salmonella(?:\s+enterica)?|沙门氏?菌", re.IGNORECASE),
+            re.compile(
+                r"(?<![A-Za-z])Salmonella(?:\s+enterica)?(?![A-Za-z])|沙门氏?菌",
+                re.IGNORECASE,
+            ),
             SALMONELLA,
         ),
         (
             re.compile(
-                r"(?:V\.?\s*|Vibrio\s+)parahaemolyticus|副溶血性弧菌",
+                r"(?<![A-Za-z])(?:V\.?\s*|Vibrio\s+)parahaemolyticus(?![A-Za-z])|副溶血性弧菌",
                 re.IGNORECASE,
             ),
             VPARA,
         ),
-        (re.compile(r"Shigella|志贺氏?菌", re.IGNORECASE), SHIGELLA),
+        (
+            re.compile(r"(?<![A-Za-z])Shigella(?![A-Za-z])|志贺氏?菌", re.IGNORECASE),
+            SHIGELLA,
+        ),
         (
             re.compile(
-                r"E\.?\s*coli|Escherichia\s+coli|大肠埃希菌|大肠杆菌",
+                r"(?<![A-Za-z])(?:E\.?\s*coli|Escherichia\s+coli)(?![A-Za-z])|大肠埃希菌|大肠杆菌",
                 re.IGNORECASE,
             ),
             ECOLI,
@@ -196,7 +203,8 @@ _NEGATION_ZH_RE = re.compile(
     r"(不是|并非|未检出|未检测到|未携带|不携带|不含|不带|排除|缺乏|未|无|非)"
 )
 _NEGATION_EN_RE = re.compile(r"\b(not|no|nor|without|absent|negative|lacks?)\b", re.IGNORECASE)
-_GAP_RE = re.compile(r"^[\s'\"“”‘’、，。,:：;；()（）\[\]-]*$")
+# 仅允许同行空白/标点；不含换行及句号/分号（\n/\r/。;；），防前一句/前一行否定越界。
+_GAP_RE = re.compile(r"^[ \t'\"“”‘’、，,:：()（）\[\]-]*$")
 
 
 def _is_negated(text: str, start: int) -> bool:
@@ -237,12 +245,25 @@ def _canonical_species(verdict: str, ipah: str) -> str:
 
 def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
     """从 summary.json（steps 结构）提取 Source of Truth 事实。"""
-    steps = summary.get("steps", {})
+    raw_steps = summary.get("steps") if isinstance(summary, dict) else None
+    steps: dict[str, Any] = raw_steps if isinstance(raw_steps, dict) else {}
 
     sp = steps.get("species", {})
     verdict = ""
     if isinstance(sp, dict):
-        verdict = str(sp.get("verdict") or sp.get("species") or "")
+        raw_verdict = sp.get("verdict")
+        if isinstance(raw_verdict, str) and raw_verdict.strip():
+            verdict = raw_verdict
+        elif isinstance(raw_verdict, dict) and isinstance(raw_verdict.get("species"), str):
+            verdict = raw_verdict["species"]
+        elif isinstance(sp.get("species"), str):
+            verdict = sp["species"]
+        elif isinstance(sp.get("gside_raw"), dict):
+            nested_v = sp["gside_raw"].get("verdict")
+            if isinstance(nested_v, dict) and isinstance(nested_v.get("species"), str):
+                verdict = nested_v["species"]
+    elif isinstance(sp, str):
+        verdict = sp
     dec = steps.get("dec", {})
     ipah = str(dec.get("ipaH", "")) if isinstance(dec, dict) else ""
 
@@ -262,7 +283,17 @@ def extract_facts(summary: dict[str, Any], sample_id: str) -> StrainFacts:
         if isinstance(sero, dict)
         else ""
     )
-    if serotype.casefold() in {"", "-", "n/a", "na", "none", "-:-"}:
+    if serotype.casefold() in {
+        "",
+        "-",
+        "n/a",
+        "na",
+        "none",
+        "-:-",
+        "unknown",
+        "unidentified",
+        "undetermined",
+    }:
         serotype = ""
 
     amr = steps.get("amr", {})
@@ -390,6 +421,17 @@ def reflect(
     必须计入分子并触发人审）；佐证回填（facts 基因在文本中的肯定提及）单列
     corroborated_count，不进分母（评审 A3：防佐证稀释已有矛盾）。
     """
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+        or not 0.0 <= float(threshold) <= 1.0
+    ):
+        raise ValueError(
+            f"threshold must be a finite number in [0, 1], got {threshold!r}"
+        )
+    threshold_val = float(threshold)
+
     decomposed = decompose_claims(text)
     decomposed_verdicts = tuple(
         ClaimVerdict(c, _compare(c, facts), _evidence(c, facts)) for c in decomposed
@@ -403,6 +445,8 @@ def reflect(
         (ClaimType.PLASMID, facts.plasmids),
     ):
         for gene in genes:
+            if not gene or not gene.strip():
+                continue
             pattern = rf"(?<![A-Za-z0-9_]){re.escape(gene)}(?![A-Za-z0-9_])"
             occurrences = list(re.finditer(pattern, text, re.IGNORECASE))
             if not occurrences:
@@ -440,8 +484,8 @@ def reflect(
         verifiable_count=verifiable_count,
         contradicted_count=contradicted_count,
         contradiction_rate=rate,
-        needs_human_review=contradicted_count > 0 and rate > threshold,
-        threshold=threshold,
+        needs_human_review=contradicted_count > 0 and rate > threshold_val,
+        threshold=threshold_val,
         corroborated_count=corroborated,
     )
 

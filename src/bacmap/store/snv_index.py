@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -93,7 +94,36 @@ SNV_MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=2,
+        name="snv_index_neighbor_and_cleanup_indexes",
+        statements=(
+            """
+            CREATE INDEX IF NOT EXISTS idx_snv_distances_sample_a
+                ON snv_distances (species_code, profile_key, sample_a, snps)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_snv_distances_sample_b
+                ON snv_distances (species_code, profile_key, sample_b, snps)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_snv_distances_clean_a
+                ON snv_distances (sample_a)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_snv_distances_clean_b
+                ON snv_distances (sample_b)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_snv_alerts_neighbor
+                ON snv_alerts (neighbor_id, status, created_at)
+            """,
+        ),
+    ),
 )
+
+
+_SQLITE_MAX_INT64 = (1 << 63) - 1
 
 
 def _now() -> str:
@@ -102,6 +132,49 @@ def _now() -> str:
 
 def _canonical_pair(a: str, b: str) -> tuple[str, str]:
     return (a, b) if a <= b else (b, a)
+
+
+def _norm_species_code(code: str) -> str:
+    return str(code or "").strip().upper()
+
+
+def _sanitize_snps(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed < 0 or parsed > _SQLITE_MAX_INT64:
+        return None
+    return parsed
+
+
+def _sanitize_mismatches(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _sanitize_shared_fraction(value: Any) -> float | None:
+    """Sanitize optional shared_fraction; non-finite values fail closed to 0.0."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(parsed):
+        return 0.0
+    return max(0.0, min(1.0, parsed))
 
 
 class SnvIndexStore:
@@ -166,6 +239,7 @@ class SnvIndexStore:
         snp_address: str = "",
         owner_user_id: str = "",
     ) -> None:
+        norm_code = _norm_species_code(species_code)
         with self._write_conn() as conn:
             conn.execute(
                 """
@@ -198,14 +272,14 @@ class SnvIndexStore:
                 (
                     sample_id,
                     run_id,
-                    species_code,
+                    norm_code,
                     species_name,
                     mlst_st,
                     skf_path,
                     skf_sha256,
                     profile_key,
-                    checkm2_completeness,
-                    checkm2_contamination,
+                    _sanitize_mismatches(checkm2_completeness),
+                    _sanitize_mismatches(checkm2_contamination),
                     checkm2_source,
                     gate_status,
                     json.dumps(list(gate_reasons), ensure_ascii=False),
@@ -232,6 +306,7 @@ class SnvIndexStore:
     ) -> list[dict[str, Any]]:
         """只返回同物种、同 ``profile_key`` 且已通过门控产出 ``.skf`` 的可比历史菌株。"""
         bounded = max(1, min(int(limit), 50_000))
+        norm_code = _norm_species_code(species_code)
         with self._conn() as conn:
             rows = conn.execute(
                 """
@@ -244,18 +319,22 @@ class SnvIndexStore:
                 ORDER BY indexed_at DESC, sample_id ASC
                 LIMIT ?
                 """,
-                (species_code, profile_key, exclude_sample, bounded),
+                (norm_code, profile_key, exclude_sample, bounded),
             ).fetchall()
         return [_profile_dict(r) for r in rows]
 
     def clear_sample_distances(self, sample_id: str) -> int:
         """清除指定菌株在 ``snv_distances`` 中的全部历史两两距离（用于重分析/门控失败清理）。"""
         with self._write_conn() as conn:
-            cur = conn.execute(
-                "DELETE FROM snv_distances WHERE sample_a = ? OR sample_b = ?",
-                (sample_id, sample_id),
+            cur_a = conn.execute(
+                "DELETE FROM snv_distances WHERE sample_a = ?",
+                (sample_id,),
             )
-            return int(cur.rowcount or 0)
+            cur_b = conn.execute(
+                "DELETE FROM snv_distances WHERE sample_b = ?",
+                (sample_id,),
+            )
+            return int(cur_a.rowcount or 0) + int(cur_b.rowcount or 0)
 
     def supersede_stale_alerts(
         self,
@@ -269,8 +348,10 @@ class SnvIndexStore:
             rows = conn.execute(
                 """
                 SELECT alert_id FROM snv_alerts
-                WHERE status = 'open'
-                  AND (sample_id = ? OR neighbor_id = ?)
+                WHERE sample_id = ? AND status = 'open'
+                UNION
+                SELECT alert_id FROM snv_alerts
+                WHERE neighbor_id = ? AND status = 'open'
                 """,
                 (sample_id, sample_id),
             ).fetchall()
@@ -299,6 +380,7 @@ class SnvIndexStore:
     ) -> int:
         if not pairs:
             return 0
+        norm_code = _norm_species_code(species_code)
         now = _now()
         written = 0
         with self._write_conn() as conn:
@@ -307,10 +389,12 @@ class SnvIndexStore:
                 b_raw = str(pair.get("sample_b") or "").strip()
                 if not a_raw or not b_raw or a_raw == b_raw:
                     continue
+                snps = _sanitize_snps(pair.get("snps"))
+                if snps is None:
+                    continue
                 a, b = _canonical_pair(a_raw, b_raw)
-                snps = int(pair["snps"])
-                mismatches = pair.get("mismatches")
-                shared = pair.get("shared_fraction")
+                mismatches = _sanitize_mismatches(pair.get("mismatches"))
+                shared = _sanitize_shared_fraction(pair.get("shared_fraction"))
                 conn.execute(
                     """
                     INSERT INTO snv_distances (
@@ -323,7 +407,7 @@ class SnvIndexStore:
                         shared_fraction = excluded.shared_fraction,
                         computed_at = excluded.computed_at
                     """,
-                    (species_code, profile_key, a, b, snps, mismatches, shared, now),
+                    (norm_code, profile_key, a, b, snps, mismatches, shared, now),
                 )
                 written += 1
         return written
@@ -337,6 +421,7 @@ class SnvIndexStore:
         min_shared_fraction: float = 0.8,
     ) -> dict[str, str]:
         """重算该 ``(species_code, profile_key)`` 桶内全部通过门控菌株的 7 级 SNP Address。"""
+        norm_code = _norm_species_code(species_code)
         with self._write_conn() as conn:
             sample_rows = conn.execute(
                 """
@@ -344,7 +429,7 @@ class SnvIndexStore:
                 WHERE species_code = ? AND profile_key = ? AND gate_status = 'ok'
                 ORDER BY sample_id ASC
                 """,
-                (species_code, profile_key),
+                (norm_code, profile_key),
             ).fetchall()
             sample_ids = [str(r["sample_id"]) for r in sample_rows]
             if not sample_ids:
@@ -354,7 +439,7 @@ class SnvIndexStore:
                 SELECT sample_a, sample_b, snps, shared_fraction FROM snv_distances
                 WHERE species_code = ? AND profile_key = ?
                 """,
-                (species_code, profile_key),
+                (norm_code, profile_key),
             ).fetchall()
             pairs = [dict(r) for r in dist_rows]
             addresses = compute_snp_addresses(
@@ -365,8 +450,9 @@ class SnvIndexStore:
             )
             for sid, addr in addresses.items():
                 conn.execute(
-                    "UPDATE snv_profiles SET snp_address = ? WHERE sample_id = ?",
-                    (addr, sid),
+                    "UPDATE snv_profiles SET snp_address = ?"
+                    " WHERE sample_id = ? AND snp_address != ?",
+                    (addr, sid, addr),
                 )
         return addresses
 
@@ -389,45 +475,77 @@ class SnvIndexStore:
                 or not profile.get("profile_key")
             ):
                 return []
-            params: list[Any] = [
-                profile["species_code"],
-                profile["profile_key"],
-                sample_id,
-                sample_id,
-            ]
             snp_clause = ""
+            snp_bound: int | None = None
             if max_snps is not None:
+                if isinstance(max_snps, bool):
+                    raise ValueError("max_snps must be an integer, not bool")
+                capped_snps = int(max_snps)
+                if capped_snps < 0:
+                    return []
                 snp_clause = "AND d.snps <= ?"
-                params.append(int(max_snps))
-            params.append(bounded)
+                snp_bound = min(capped_snps, _SQLITE_MAX_INT64)
+            species_code = profile["species_code"]
+            profile_key = profile["profile_key"]
+            branch_a: list[Any] = [species_code, profile_key, sample_id]
+            branch_b: list[Any] = [species_code, profile_key, sample_id]
+            if snp_bound is not None:
+                branch_a.append(snp_bound)
+                branch_b.append(snp_bound)
             rows = conn.execute(
                 f"""
+                WITH candidate_edges AS (
+                    SELECT
+                        d.species_code,
+                        d.profile_key,
+                        d.sample_b AS neighbor_id,
+                        d.snps,
+                        d.mismatches,
+                        d.shared_fraction,
+                        d.computed_at
+                    FROM snv_distances d
+                    WHERE d.species_code = ?
+                      AND d.profile_key = ?
+                      AND d.sample_a = ?
+                      {snp_clause}
+                    UNION ALL
+                    SELECT
+                        d.species_code,
+                        d.profile_key,
+                        d.sample_a AS neighbor_id,
+                        d.snps,
+                        d.mismatches,
+                        d.shared_fraction,
+                        d.computed_at
+                    FROM snv_distances d
+                    WHERE d.species_code = ?
+                      AND d.profile_key = ?
+                      AND d.sample_b = ?
+                      AND d.sample_a != d.sample_b
+                      {snp_clause}
+                )
                 SELECT
-                    CASE WHEN d.sample_a = ? THEN d.sample_b ELSE d.sample_a END AS neighbor_id,
-                    d.snps,
-                    d.mismatches,
-                    d.shared_fraction,
-                    d.computed_at,
+                    e.neighbor_id,
+                    e.snps,
+                    e.mismatches,
+                    e.shared_fraction,
+                    e.computed_at,
                     p.species_code,
                     p.species_name,
                     p.mlst_st,
                     p.snp_address,
                     p.checkm2_completeness,
                     p.checkm2_contamination
-                FROM snv_distances d
+                FROM candidate_edges e
                 INNER JOIN snv_profiles p
-                  ON p.sample_id = CASE WHEN d.sample_a = ? THEN d.sample_b ELSE d.sample_a END
+                  ON p.sample_id = e.neighbor_id
                  AND p.gate_status = 'ok'
-                 AND p.species_code = d.species_code
-                 AND p.profile_key = d.profile_key
-                WHERE d.species_code = ?
-                  AND d.profile_key = ?
-                  AND (d.sample_a = ? OR d.sample_b = ?)
-                  {snp_clause}
-                ORDER BY d.snps ASC, neighbor_id ASC
+                 AND p.species_code = e.species_code
+                 AND p.profile_key = e.profile_key
+                ORDER BY e.snps ASC, e.neighbor_id ASC
                 LIMIT ?
                 """,  # noqa: S608 — fixed static clause
-                (sample_id, sample_id, *params),
+                (*branch_a, *branch_b, bounded),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -442,7 +560,11 @@ class SnvIndexStore:
                 neighbor_id = str(item["neighbor_id"]).strip()
                 if not sample_id or not neighbor_id or sample_id == neighbor_id:
                     continue
-                species_code = str(item["species_code"])
+                snps = _sanitize_snps(item.get("snps"))
+                threshold = _sanitize_snps(item.get("threshold"))
+                if snps is None or threshold is None:
+                    continue
+                species_code = _norm_species_code(str(item["species_code"]))
                 profile_key = str(item["profile_key"])
                 a, b = _canonical_pair(sample_id, neighbor_id)
                 alert_id = f"{species_code}:{a}:{b}:{profile_key}"
@@ -452,16 +574,18 @@ class SnvIndexStore:
                     "neighbor_id": neighbor_id,
                     "species_code": species_code,
                     "profile_key": profile_key,
-                    "snps": int(item["snps"]),
-                    "threshold": int(item["threshold"]),
-                    "shared_fraction": item.get("shared_fraction"),
+                    "snps": snps,
+                    "threshold": threshold,
+                    "shared_fraction": _sanitize_shared_fraction(
+                        item.get("shared_fraction")
+                    ),
                     "snp_address": str(item.get("snp_address") or ""),
                     "run_id": str(item.get("run_id") or ""),
                     "task_id": str(item.get("task_id") or ""),
                     "status": "open",
                     "created_at": now,
                 }
-                conn.execute(
+                persisted = conn.execute(
                     """
                     INSERT INTO snv_alerts (
                         alert_id, sample_id, neighbor_id, species_code, profile_key,
@@ -481,6 +605,7 @@ class SnvIndexStore:
                             WHEN snv_alerts.status = 'superseded' THEN 'open'
                             ELSE snv_alerts.status
                         END
+                    RETURNING status, created_at
                     """,
                     (
                         record["alert_id"],
@@ -497,7 +622,10 @@ class SnvIndexStore:
                         record["status"],
                         record["created_at"],
                     ),
-                )
+                ).fetchone()
+                if persisted is not None:
+                    record["status"] = str(persisted["status"])
+                    record["created_at"] = str(persisted["created_at"])
                 stored.append(record)
         return stored
 

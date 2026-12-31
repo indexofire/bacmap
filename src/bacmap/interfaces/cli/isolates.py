@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.parsers import add_subcommands
-from bacmap.interfaces.cli.terminal import safe_print
+from bacmap.interfaces.cli.terminal import safe_print, safe_print_json
 from bacmap.interfaces.i18n import T
 
 
@@ -22,7 +21,7 @@ def run_ls(args: argparse.Namespace) -> None:
     with _service(args.home) as svc:
         rows = svc.list()
     if args.json:
-        safe_print(json.dumps(rows, ensure_ascii=False, indent=2))
+        safe_print_json(rows, indent=2)
         return
     for r in rows:
         lineage = r["lineage_id"] or "-"
@@ -38,7 +37,7 @@ def run_show(args: argparse.Namespace) -> None:
             T(f"isolate not found: {args.isolate_id}", f"isolate 不存在：{args.isolate_id}")
         )
     if args.json:
-        safe_print(json.dumps(row, ensure_ascii=False, indent=2))
+        safe_print_json(row, indent=2)
         return
     safe_print(f"isolate : {row['isolate_id']}")
     safe_print(f"lineage : {row['lineage_id'] or '-'}")
@@ -57,7 +56,7 @@ def run_delete(args: argparse.Namespace) -> None:
             T(f"isolate not found: {args.isolate_id}", f"isolate 不存在：{args.isolate_id}")
         )
     if args.json:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        safe_print_json(result, indent=2)
         return
     safe_print(
         T(

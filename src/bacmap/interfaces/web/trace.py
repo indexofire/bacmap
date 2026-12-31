@@ -55,6 +55,24 @@ class TraceCompareBody(BaseModel):
     prefilter_cgmlst_max: int = Field(default=100, ge=0, le=5000)
 
 
+def _ensure_confined_exports_dir(home: Path) -> None:
+    """Ensure ``home / 'exports' / 'trace'`` has no symlink segments inside ``home``."""
+    home_raw = Path(home)
+    home_resolved = home_raw.resolve()
+    cur = home_raw
+    for part in ("exports", "trace"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(409, "trace exports directory must not be a symlink")
+    if cur.exists():
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, "invalid trace exports directory") from exc
+        if not resolved.is_relative_to(home_resolved):
+            raise HTTPException(409, "trace exports directory escapes bacmap home")
+
+
 def _download_urls(bundle_id: str, manifest: dict[str, Any]) -> dict[str, str | None]:
     modalities = manifest.get("modalities") or {}
     cg_inc = bool((modalities.get("cgmlst") or {}).get("included"))
@@ -125,6 +143,8 @@ def _build_trace_compare_route(router: APIRouter, engine: DbosTaskEngine) -> Non
         except Exception as exc:
             raise HTTPException(422, f"invalid compare request body: {exc}") from exc
 
+        _ensure_confined_exports_dir(Path(engine.home))
+
         def _run_bundle_compare() -> dict[str, Any]:
             bundle_path = resolve_exported_bundle(engine.home, parsed.bundle_id)
             return compare_trace_bundle(
@@ -157,6 +177,7 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
         """导出指定样本的脱敏溯源交换包（cgMLST + 过门 SKA2 `.skf`）至 exports/trace/。"""
         require_permission(request, Permission.DATA_READ_ALL)
         require_csrf(request)
+        _ensure_confined_exports_dir(Path(engine.home))
         opts = body or TraceExportBody()
         try:
             res = export_trace_bundle(
@@ -184,6 +205,7 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     def trace_list_exports(request: Request, limit: int = 100) -> dict[str, Any]:
         """列出本节点已导出的脱敏溯源交换包（含 cgMLST 与 SKF 状态/校验和）。"""
         require_permission(request, Permission.DATA_READ_ALL)
+        _ensure_confined_exports_dir(Path(engine.home))
         items = list_exported_bundles(engine.home, limit=max(1, min(int(limit), 500)))
         for row in items:
             encoded_bid = quote(str(row["bundle_id"]), safe="")
@@ -212,6 +234,7 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     ) -> dict[str, Any]:
         """校验并查询单个已导出溯源交换包的 cgMLST 谱与 SKF 草图元数据。"""
         require_permission(request, Permission.DATA_READ_ALL)
+        _ensure_confined_exports_dir(Path(engine.home))
         try:
             info = inspect_exported_bundle(
                 engine.home,
@@ -234,6 +257,7 @@ def build_trace_routes(router: APIRouter, engine: DbosTaskEngine) -> None:
     ) -> Response:
         """下载已导出的完整交换包，或单独下载其中的 cgMLST JSON / SKA2 `.skf` 文件。"""
         require_permission(request, Permission.DATA_READ_ALL)
+        _ensure_confined_exports_dir(Path(engine.home))
         try:
             data, media_type, filename = read_exported_bundle_part(engine.home, bundle_id, part)
         except FileNotFoundError as exc:

@@ -8,17 +8,59 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import HTTPException
 
-from bacmap.core.analysis.species_modes import SPECIES_MODES
+from bacmap.core.analysis.species_modes import (
+    SINGLE_SPECIES_MODES,
+    SPECIES_MODES,
+    normalize_species_mode,
+    parse_species_dbs,
+)
 from bacmap.tasks.spec import Approval, TaskType
 from bacmap.tools._common import _validate_sample_id
 
 _WEB_TASK_TYPES = (TaskType.ANALYZE, TaskType.CURATE)
 _SAMPLE_SHEET_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_SPECIES_DB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def ensure_safe_species_db_selectors(
+    selectors: Sequence[str], *, allow_paths: bool
+) -> None:
+    """Reject filesystem-path ``species_db`` selectors for restricted users.
+
+    When ``allow_paths=False`` (e.g. ``Role.USER`` without ``DATA_READ_ALL``),
+    only named ``[LAYER:]NAME`` catalog selectors (with ``LAYER`` in
+    ``SINGLE_SPECIES_MODES``, no path separators, tilde, or ``..``) are allowed.
+    """
+    if allow_paths:
+        return
+    for raw in selectors:
+        token = str(raw).strip()
+        if not token:
+            continue
+        prefix, sep, rest = token.partition(":")
+        if sep and prefix not in SINGLE_SPECIES_MODES:
+            raise HTTPException(
+                403,
+                f"restricted users cannot specify filesystem paths in species_db: {token!r}",
+            )
+        name = rest if sep else prefix
+        if (
+            "/" in token
+            or "\\" in token
+            or "~" in token
+            or ".." in token
+            or not _SAFE_SPECIES_DB_NAME_RE.fullmatch(name)
+        ):
+            raise HTTPException(
+                403,
+                f"restricted users cannot specify filesystem paths in species_db: {token!r}",
+            )
 
 
 def _samples_from(value: str | list[str]) -> list[str]:
@@ -53,16 +95,25 @@ def _apply_species_options(
     species_mode: str | None,
     species_escalation: bool | None,
     species_mode_max: str | None,
+    species_db: list[str] | str | None,
     taxonomy_validation: bool | None,
 ) -> None:
-    for key, value in (
-        ("species_mode", species_mode),
-        ("species_mode_max", species_mode_max),
-    ):
-        if value is not None:
-            if value not in SPECIES_MODES:
-                raise HTTPException(400, f"未知物种鉴定模式: {value}")
-            params[key] = value
+    if species_mode is not None:
+        try:
+            params["species_mode"] = normalize_species_mode(species_mode)
+        except ValueError as exc:
+            raise HTTPException(400, f"未知物种鉴定模式: {species_mode} ({exc})") from exc
+    if species_mode_max is not None:
+        if species_mode_max not in SPECIES_MODES:
+            raise HTTPException(400, f"未知物种鉴定模式: {species_mode_max}")
+        params["species_mode_max"] = species_mode_max
+    if species_db is not None:
+        try:
+            parsed_dbs = parse_species_dbs(species_db)
+        except ValueError as exc:
+            raise HTTPException(400, f"非法 gside 数据库选择器: {exc}") from exc
+        if parsed_dbs:
+            params["species_db"] = parsed_dbs
     if species_escalation is not None:
         params["species_escalation"] = species_escalation
     if taxonomy_validation is not None:
@@ -79,8 +130,12 @@ def submit_task_payload(  # noqa: C901 — 任务类型与跨类型参数校验�
     species_mode: str | None = None,
     species_escalation: bool | None = None,
     species_mode_max: str | None = None,
+    species_db: list[str] | str | None = None,
     taxonomy_validation: bool | None = None,
     pipeline: str | None = None,
+    skip_steps: list[str] | None = None,
+    tool_params: dict[str, Any] | None = None,
+    input_assumptions: list[str] | None = None,
 ) -> tuple[TaskType, dict[str, Any]]:
     """提交表单/JSON → (任务类型, 引擎参数)；非法值抛 HTTPException。"""
     try:
@@ -94,17 +149,23 @@ def submit_task_payload(  # noqa: C901 — 任务类型与跨类型参数校验�
     if tt is not TaskType.ANALYZE and any(
         value is not None
         for value in (
+            panel_databases,
             species_mode,
             species_escalation,
             species_mode_max,
+            species_db,
             taxonomy_validation,
             pipeline,
+            skip_steps,
+            tool_params,
+            input_assumptions,
         )
     ):
         raise HTTPException(
             400,
-            "species_mode/species_escalation/species_mode_max/"
-            "taxonomy_validation/pipeline only apply to analyze tasks",
+            "panel_databases/species_mode/species_escalation/species_mode_max/"
+            "species_db/taxonomy_validation/pipeline/skip_steps/tool_params/"
+            "input_assumptions only apply to analyze tasks",
         )
     params: dict[str, Any] = {}
     sample_list = _samples_from(samples)
@@ -137,6 +198,7 @@ def submit_task_payload(  # noqa: C901 — 任务类型与跨类型参数校验�
         species_mode=species_mode,
         species_escalation=species_escalation,
         species_mode_max=species_mode_max,
+        species_db=species_db,
         taxonomy_validation=taxonomy_validation,
     )
     if pipeline is not None and str(pipeline).strip():
@@ -146,6 +208,51 @@ def submit_task_payload(  # noqa: C901 — 任务类型与跨类型参数校验�
         if not SAFE_PIPELINE_NAME_RE.match(slug):
             raise HTTPException(400, f"非法流程模板名称: {pipeline}")
         params["pipeline"] = slug
+    if skip_steps is not None:
+        from bacmap.core.pipeline.definitions import SKIPPABLE_ANALYZE_MODULE_SET
+
+        cleaned_skips = [str(s).strip() for s in skip_steps if str(s).strip()]
+        bad_skips = [s for s in cleaned_skips if s not in SKIPPABLE_ANALYZE_MODULE_SET]
+        if bad_skips:
+            raise HTTPException(400, f"不可跳过或未知步骤: {', '.join(bad_skips)}")
+        if cleaned_skips:
+            params["skip_steps"] = list(dict.fromkeys(cleaned_skips))
+    if tool_params is not None:
+        from pydantic import ValidationError
+
+        from bacmap.tasks.params import AnalyzeToolParams
+
+        try:
+            tp_model = AnalyzeToolParams.model_validate(tool_params)
+        except ValidationError as exc:
+            errors = exc.errors()
+            if errors:
+                first = errors[0]
+                loc = ".".join(str(x) for x in first.get("loc", ()))
+                msg = f"非法 tool_params: {loc}: {first.get('msg', '')}"
+            else:
+                msg = "非法 tool_params"
+            raise HTTPException(400, msg) from exc
+        if not tp_model.is_empty():
+            params["tool_params"] = {
+                k: v
+                for k, v in tp_model.model_dump(mode="json", exclude_none=True).items()
+                if isinstance(v, dict) and v
+            }
+    if input_assumptions is not None:
+        cleaned_notes: list[str] = []
+        for raw_note in input_assumptions:
+            text = str(raw_note).strip()
+            if not text:
+                continue
+            if any(ch in text for ch in ("\x00", "\r", "\n")) or len(text) > 240:
+                raise HTTPException(400, "input_assumptions 条目须为单行且不超过 240 字符")
+            if text not in cleaned_notes:
+                cleaned_notes.append(text)
+        if len(cleaned_notes) > 10:
+            raise HTTPException(400, "input_assumptions 最多 10 条")
+        if cleaned_notes:
+            params["input_assumptions"] = cleaned_notes
     return tt, params
 
 

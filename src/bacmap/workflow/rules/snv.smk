@@ -6,15 +6,18 @@
 #   gside 物种鉴定门，双门全通过才对 `contigs.fasta` 运行 `ska build`；
 #   未通过门控或本机尚未安装 `checkm2`/`ska` 时写出结构化状态 JSON 并优雅跳过。
 
+import os
 import shlex
 import sys
 
+from bacmap.core.analysis.genome_qc import GenomeQcConfig  # noqa: E402
 from bacmap.core.analysis.snv_gate import SnvGateConfig  # noqa: E402
 
+_GQC_CFG = GenomeQcConfig.from_workflow_config(config)
 _SNV_CFG = SnvGateConfig.from_workflow_config(config)
 _SNV_ACTIVE_MODS = globals().get("ACTIVE_MODULES")
 if _SNV_ACTIVE_MODS is None:
-    CHECKM2_QC_ACTIVE = bool(_SNV_CFG.enabled)
+    CHECKM2_QC_ACTIVE = bool(_GQC_CFG.enabled) or bool(_SNV_CFG.enabled)
     SNV_SKA_ACTIVE = bool(_SNV_CFG.enabled)
 else:
     CHECKM2_QC_ACTIVE = ("checkm2_qc" in _SNV_ACTIVE_MODS) or ("snv_ska" in _SNV_ACTIVE_MODS)
@@ -29,7 +32,12 @@ def _checkm2_inputs(wc):
     inputs = {
         "contigs": f"{WORKDIR}/{wc.sample}/assembly/{wc.sample}.fasta",
     }
-    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False) and _module_active("taxonomy_validate"):
+    _tax_env_on = str(os.environ.get("BACMAP_TAXONOMY_VALIDATION") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if globals().get("TAXONOMY_VALIDATION_ACTIVE", False) and (
+        _module_active("taxonomy_validate") or _tax_env_on
+    ):
         inputs["validation"] = f"{WORKDIR}/{wc.sample}/taxonomy/validation.json"
     return inputs
 
@@ -47,6 +55,10 @@ rule checkm2_qc:
             if hasattr(input, "validation") and input.validation
             else ""
         ),
+        green_min_comp = float(_GQC_CFG.green_min_completeness),
+        green_max_cont = float(_GQC_CFG.green_max_contamination),
+        yellow_min_comp = float(_GQC_CFG.yellow_min_completeness),
+        yellow_max_cont = float(_GQC_CFG.yellow_max_contamination),
         timeout = 1800,
     threads: _snv_thread_cap()
     resources: mem_mb=_mem_mb("checkm2_mb")
@@ -54,7 +66,12 @@ rule checkm2_qc:
         'mkdir -p "$(dirname {output.result:q})" && '
         "{params.python:q} {params.py_script:q} "
         "--contigs {input.contigs:q} --out {output.result:q} "
-        "{params.validation_arg} --threads {threads} --timeout {params.timeout}"
+        "{params.validation_arg} "
+        "--green-min-completeness {params.green_min_comp} "
+        "--green-max-contamination {params.green_max_cont} "
+        "--yellow-min-completeness {params.yellow_min_comp} "
+        "--yellow-max-contamination {params.yellow_max_cont} "
+        "--threads {threads} --timeout {params.timeout}"
 
 
 rule snv_ska_build:

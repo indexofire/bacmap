@@ -45,14 +45,23 @@ MIN_RASTER_DPI = 300
 _MAX_PNG_DIMENSION = 100_000
 _MAX_PNG_PIXELS = 100_000_000
 _SVG_NS = "http://www.w3.org/2000/svg"
-_CSS_URL_RE = re.compile(r"url\s*\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_URL_START_RE = re.compile(r"(?<![A-Za-z0-9_-])url\s*\(", re.IGNORECASE)
+_CSS_SAFE_FRAGMENT_URL_TAIL_RE = re.compile(
+    r"\s*(?:(['\"])#[^'\"()\s]+\1|#[^'\"()\s]+)\s*\)"
+)
+_CSS_IMAGE_SET_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:-webkit-)?image-set\s*\(", re.IGNORECASE
+)
+_CSS_IDENT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
 _SVG_BLOCKED_TAGS = frozenset(
     {
         "script",
         "foreignobject",
         "set",
         "animate",
+        "animatecolor",
         "animatetransform",
         "animatemotion",
         "handler",
@@ -196,32 +205,150 @@ def _is_external_url(value: str) -> bool:
     return not stripped.startswith("#")
 
 
-_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
-_CSS_SIMPLE_ESCAPE_RE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n]?|\n|(.))")
+
+
+def _consume_css_string(text: str, start: int, quote: str) -> int:
+    """Return index just past a CSS quoted string (respecting escapes and bad-string newlines)."""
+    index = start + 1
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            index += 2 if index + 1 < length else 1
+            continue
+        if char == quote or char == "\n":
+            return index + 1
+        index += 1
+    return length
+
+
+def _consume_unquoted_css_url(text: str, start: int) -> int | None:
+    """Return index past an unquoted CSS url(...) token, or None if not an unquoted url."""
+    match = _CSS_URL_START_RE.match(text, start)
+    if match is None:
+        return None
+    length = len(text)
+    pos = match.end()
+    while pos < length and text[pos] in " \t\n":
+        pos += 1
+    if pos >= length or text[pos] in ('"', "'"):
+        return None
+    while pos < length:
+        char = text[pos]
+        if char == "\\":
+            pos += 2 if pos + 1 < length else 1
+            continue
+        if char == ")" or char == "\n":
+            return pos + 1
+        pos += 1
+    return length
+
+
+def _strip_css_comments(text: str) -> str:
+    """Strip real CSS /*...*/ comments without erasing content inside strings or unquoted url()."""
+    if "/*" not in text:
+        return text
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            end = min(length, index + 2)
+            out.append(text[index:end])
+            index = end
+            continue
+        if char in ('"', "'"):
+            end = _consume_css_string(text, index, char)
+            out.append(text[index:end])
+            index = end
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            close = text.find("*/", index + 2)
+            index = length if close < 0 else close + 2
+            continue
+        if char in ("u", "U") and (
+            index == 0 or text[index - 1] not in _CSS_IDENT_CHARS
+        ):
+            url_end = _consume_unquoted_css_url(text, index)
+            if url_end is not None:
+                out.append(text[index:url_end])
+                index = url_end
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _decode_css_escapes(text: str) -> str:
+    """Decode CSS escapes in a single pass (hex, line continuation, simple).
+
+    A single-pass tokenizer consumes ``\\\\`` atomically as one literal backslash so
+    ``\\\\23`` decodes to ``\\23`` (not ``#``) and ``\\5c\\23`` decodes to ``\\#`` (not ``#``).
+    """
+    if "\\" not in text:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        hex_digits = match.group(1)
+        if hex_digits is not None:
+            codepoint = int(hex_digits, 16)
+            if 0 < codepoint <= 0x10FFFF and not (0xD800 <= codepoint <= 0xDFFF):
+                return chr(codepoint)
+            return "\ufffd"
+        simple = match.group(2)
+        if simple is not None:
+            return simple
+        return ""
+
+    return _CSS_ESCAPE_RE.sub(_sub, text)
 
 
 def _decode_css(text: str) -> str:
-    """Strip CSS comments and decode CSS backslash/hex escapes before inspection."""
-    no_comments = _CSS_COMMENT_RE.sub("", text)
+    """Normalize CSS newlines, strip real comments, and decode CSS escapes before inspection."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+    return _decode_css_escapes(_strip_css_comments(normalized))
 
-    def _hex_sub(match: re.Match[str]) -> str:
-        codepoint = int(match.group(1), 16)
-        if 0 < codepoint <= 0x10FFFF:
-            return chr(codepoint)
-        return "\ufffd"
 
-    decoded = _CSS_HEX_ESCAPE_RE.sub(_hex_sub, no_comments)
-    return _CSS_SIMPLE_ESCAPE_RE.sub(r"\1", decoded)
+def _css_inspection_views(text: str) -> tuple[str, ...]:
+    """Inspect undecoded, raw-decoded, and comment-stripped CSS views.
+
+    Checking undecoded text prevents escaped delimiters inside unquoted ``url()``
+    (e.g. ``url(\\22#foo\\22)``) from masquerading as quoted ``#fragment`` refs.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+    views: list[str] = [normalized]
+    raw_decoded = _decode_css_escapes(normalized)
+    if raw_decoded not in views:
+        views.append(raw_decoded)
+    if "/*" in normalized:
+        stripped = _strip_css_comments(normalized)
+        if stripped not in views:
+            views.append(stripped)
+        stripped_decoded = _decode_css_escapes(stripped)
+        if stripped_decoded not in views:
+            views.append(stripped_decoded)
+    return tuple(views)
+
+
+def _has_unsafe_css_url(cleaned: str) -> bool:
+    """Return True if any ``url(`` in *cleaned* is not a strict closed ``#fragment`` ref."""
+    for match in _CSS_URL_START_RE.finditer(cleaned):
+        if _CSS_SAFE_FRAGMENT_URL_TAIL_RE.match(cleaned, match.end()) is None:
+            return True
+    return False
 
 
 def _has_forbidden_css(text: str) -> bool:
-    cleaned = _decode_css(text)
-    if "@import" in cleaned.lower():
-        return True
-    return any(
-        _is_external_url(match.group(2))
-        for match in _CSS_URL_RE.finditer(cleaned)
-    )
+    for cleaned in _css_inspection_views(text):
+        if "@import" in cleaned.lower():
+            return True
+        if _CSS_IMAGE_SET_RE.search(cleaned) is not None:
+            return True
+        if _has_unsafe_css_url(cleaned):
+            return True
+    return False
 
 
 def _has_xml_dtd_or_entity(data: bytes) -> bool:
@@ -245,16 +372,24 @@ def _has_xml_dtd_or_entity(data: bytes) -> bool:
     return found
 
 
-_SVG_EXTERNAL_URL_ATTRS = frozenset({"href", "src", "data", "action", "formaction", "poster"})
+_SVG_EXTERNAL_URL_ATTRS = frozenset(
+    {"href", "src", "data", "action", "formaction", "poster", "base"}
+)
 
 
-def _check_svg_element(element: Any, problems: list[str]) -> None:
+def _check_svg_element(
+    element: Any,
+    problems: list[str],
+    *,
+    is_root: bool = False,
+    root_has_svg_ns: bool = True,
+) -> None:
     raw_tag = str(element.tag)
     if raw_tag.startswith("{"):
         ns, tag = raw_tag[1:].split("}", 1)
     else:
         ns, tag = "", raw_tag
-    if ns and ns != _SVG_NS:
+    if ns != _SVG_NS and (ns or (not is_root and root_has_svg_ns)):
         problems.append(f"SVG 不允许非 SVG 命名空间元素 {raw_tag!r}")
     if tag.lower() in _SVG_BLOCKED_TAGS:
         problems.append(f"SVG 不允许主动/嵌入内容元素 <{tag}>")
@@ -266,10 +401,17 @@ def _check_svg_element(element: Any, problems: list[str]) -> None:
             problems.append(f"SVG 不允许事件处理器属性 {local_name!r}")
         if lower_name in _SVG_EXTERNAL_URL_ATTRS and _is_external_url(value):
             problems.append(f"SVG 不允许外部或非片段引用 {local_name}={value!r}")
-        cleaned_val = _decode_css(value)
-        for match in _CSS_URL_RE.finditer(cleaned_val):
-            if _is_external_url(match.group(2)):
-                problems.append(f"SVG 不允许外部 url() 引用 {match.group(0)!r}")
+        for cleaned_val in _css_inspection_views(value):
+            if "@import" in cleaned_val.lower():
+                problems.append(f"SVG 属性不允许 @import 规则 {local_name!r}")
+            if _CSS_IMAGE_SET_RE.search(cleaned_val) is not None:
+                problems.append(f"SVG 不允许 CSS image-set() 引用 {local_name!r}")
+            if _has_unsafe_css_url(cleaned_val):
+                problems.append(f"SVG 不允许外部或非片段 url() 引用 {local_name!r}")
+    if tag.lower() == "style":
+        style_text = "".join(element.itertext())
+        if style_text and _has_forbidden_css(style_text):
+            problems.append("SVG 文本/CSS 不允许 @import 或外部 url() 引用")
     for chunk in (element.text, element.tail):
         if chunk and _has_forbidden_css(chunk):
             problems.append("SVG 文本/CSS 不允许 @import 或外部 url() 引用")
@@ -293,8 +435,14 @@ def _svg_problems(data: bytes) -> list[str]:
         problems.append(
             f"SVG 根元素必须是命名空间 {_SVG_NS} 的 <svg>（实际 {root.tag!r}）"
         )
+    root_has_svg_ns = str(root.tag).startswith(f"{{{_SVG_NS}}}")
     for element in root.iter():
-        _check_svg_element(element, problems)
+        _check_svg_element(
+            element,
+            problems,
+            is_root=(element is root),
+            root_has_svg_ns=root_has_svg_ns,
+        )
     if problems:
         # 去重并保持确定性顺序
         return list(dict.fromkeys(problems))

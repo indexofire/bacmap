@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -33,7 +33,9 @@ const uploading = ref(false)
 const error = ref('')
 const message = ref('')
 const file = ref<File | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 const dragOver = ref(false)
+let unmounted = false
 
 // 模板：带示例行的 CSV（UTF-8 BOM，Excel 直接可读）。用户按示例改编号即可。
 function csvCell(value: string): string {
@@ -79,6 +81,7 @@ function onDrop(event: DragEvent) {
 
 function clearFile() {
   file.value = null
+  if (fileInputRef.value) fileInputRef.value.value = ''
 }
 const specimenSheet = ref('')
 const isolateSheet = ref('')
@@ -89,7 +92,11 @@ const filter = ref('')
 const offset = ref(0)
 const limit = ref(25)
 const total = ref(0)
-const { auth, hasPermission } = useAuth()
+const { auth, fullAccess, hasPermission } = useAuth()
+const canSubmit = computed(() => hasPermission('import.submit'))
+const isReviewer = computed(() => hasPermission('import.review'))
+const isAdmin = computed(() => hasPermission('user.manage'))
+const currentActor = computed(() => auth.value?.username || (fullAccess.value ? 'web' : ''))
 const preview = ref<{ job: ImportJob; rows: Array<Record<string, unknown>> } | null>(null)
 const advice = ref<MappingAdvice | null>(null)
 const advising = ref(false)
@@ -133,13 +140,24 @@ const actionBusy = computed(
   () => !!pendingAction.value && Boolean(jobBusy.value[pendingAction.value.job.job_id]),
 )
 
+function canWithdraw(job: ImportJob): boolean {
+  return (
+    job.status === 'pending_review' &&
+    canSubmit.value &&
+    Boolean(currentActor.value) &&
+    job.created_by === currentActor.value
+  )
+}
+
 function requestAction(kind: ImportActionKind, job: ImportJob) {
   if (jobBusy.value[job.job_id]) return
+  if ((kind === 'approve' || kind === 'reject') && !isReviewer.value) return
+  if (kind === 'withdraw' && !canWithdraw(job)) return
   error.value = ''
   actionError.value = ''
   actionReason.value = ''
   if (kind === 'approve') {
-    const self = auth.value?.username === job.created_by
+    const self = Boolean(currentActor.value) && currentActor.value === job.created_by
     const force = self && isAdmin.value
     if (self && !force) {
       error.value = '提交人不能审核自己的导入；请由其他 analyst/admin 审核。'
@@ -157,9 +175,6 @@ function closeAction() {
   actionReason.value = ''
   actionError.value = ''
 }
-
-const isReviewer = computed(() => hasPermission('import.review'))
-const isAdmin = computed(() => hasPermission('user.manage'))
 
 const statusLabel: Record<string, string> = {
   pending_review: '待审核',
@@ -189,19 +204,19 @@ async function load() {
       sort.value,
       order.value,
     )
-    if (!listGuard.isCurrent(token)) return
+    if (unmounted || !listGuard.isCurrent(token)) return
     jobs.value = page.items
     total.value = page.total
   } catch (err) {
-    if (!listGuard.isCurrent(token)) return
+    if (unmounted || !listGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载导入提案失败'
   } finally {
-    if (listGuard.isCurrent(token)) loading.value = false
+    if (!unmounted && listGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function upload() {
-  if (!file.value || uploading.value) return
+  if (!canSubmit.value || !file.value || uploading.value) return
   uploading.value = true
   error.value = ''
   message.value = ''
@@ -213,14 +228,15 @@ async function upload() {
       lab_sheet: labSheet.value.trim(),
       lab_subject: labSubject.value,
     })
+    if (unmounted) return
     message.value = `已上传 ${job.filename}，等待审核（${job.job_id}）`
-    file.value = null
+    clearFile()
     offset.value = 0
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '上传失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '上传失败'
   } finally {
-    uploading.value = false
+    if (!unmounted) uploading.value = false
   }
 }
 
@@ -229,28 +245,36 @@ async function confirmAction() {
   if (!action) return
   const job = action.job
   if (jobBusy.value[job.job_id]) return
+  if ((action.kind === 'approve' || action.kind === 'reject') && !isReviewer.value) return
+  if (action.kind === 'withdraw' && !canWithdraw(job)) return
   actionError.value = ''
   jobBusy.value = { ...jobBusy.value, [job.job_id]: action.kind }
   try {
     if (action.kind === 'approve') {
       const updated = await api.approveImport(job.job_id, action.force === true)
+      if (unmounted) return
       message.value = `已通过并提交任务 ${updated.task_id}`
     } else if (action.kind === 'reject') {
       await api.rejectImport(job.job_id, actionReason.value.trim())
+      if (unmounted) return
       message.value = '已拒绝该导入'
     } else {
       await api.withdrawImport(job.job_id)
+      if (unmounted) return
       message.value = '已撤回该导入'
     }
     pendingAction.value = null
     actionReason.value = ''
+    if (preview.value?.job.job_id === job.job_id) closePreview()
     await load()
   } catch (err) {
-    actionError.value = err instanceof Error ? err.message : '审核操作失败'
+    if (!unmounted) actionError.value = err instanceof Error ? err.message : '审核操作失败'
   } finally {
-    const next = { ...jobBusy.value }
-    delete next[job.job_id]
-    jobBusy.value = next
+    if (!unmounted) {
+      const next = { ...jobBusy.value }
+      delete next[job.job_id]
+      jobBusy.value = next
+    }
   }
 }
 
@@ -274,10 +298,10 @@ async function openPreview(job: ImportJob) {
   error.value = ''
   try {
     const data = await api.previewImport(job.job_id, 20)
-    if (seq !== previewRequestSeq) return
+    if (unmounted || seq !== previewRequestSeq) return
     preview.value = { job, rows: data.rows }
   } catch (err) {
-    if (seq !== previewRequestSeq) return
+    if (unmounted || seq !== previewRequestSeq) return
     error.value = err instanceof Error ? err.message : '预览失败'
   }
 }
@@ -290,13 +314,13 @@ async function requestAdvice() {
   error.value = ''
   try {
     const result = await api.adviseImport(jobId)
-    if (seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
+    if (unmounted || seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
     advice.value = result
   } catch (err) {
-    if (seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
+    if (unmounted || seq !== adviceRequestSeq || preview.value?.job.job_id !== jobId) return
     error.value = err instanceof Error ? err.message : 'AI 映射建议不可用'
   } finally {
-    if (seq === adviceRequestSeq) advising.value = false
+    if (!unmounted && seq === adviceRequestSeq) advising.value = false
   }
 }
 
@@ -333,13 +357,19 @@ watch([sort, order], () => {
 })
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  unmounted = true
+  listGuard.invalidate()
+  previewRequestSeq += 1
+  adviceRequestSeq += 1
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <span class="pagehead__icon"><Icon name="upload" :size="25" /></span>
+        <div class="pagehead__overline"><span class="pagehead__icon"><Icon name="upload" :size="14" /></span>证据链</div>
         <h1 class="pagehead__title">数据导入</h1>
         <p class="pagehead__sub">
           上传 XLSX/CSV/TSV 生成导入提案；用户只能看自己的提案，analyst/admin 审核后才会写入。
@@ -362,14 +392,14 @@ onMounted(() => void load())
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="message" class="card__hint" style="margin-bottom: 16px">{{ message }}</div>
+    <div v-if="message" class="form-success" style="margin-bottom: 16px" role="status">{{ message }}</div>
 
-    <section class="card card--pad" style="margin-bottom: 16px">
+    <section v-if="canSubmit" class="card" style="margin-bottom: 20px">
       <div class="card__head">
         <h2 class="card__title"><Icon name="upload" /> 上传文件</h2>
         <span class="card__hint">上传只生成 pending_review 提案，不写业务数据</span>
       </div>
-      <form class="form" @submit.prevent="upload">
+      <form class="card__body form" @submit.prevent="upload">
         <div class="field">
           <label class="field__label" for="import-file">文件</label>
           <label
@@ -381,6 +411,7 @@ onMounted(() => void load())
           >
             <input
               id="import-file"
+              ref="fileInputRef"
               class="dropzone__input"
               type="file"
               accept=".xlsx,.xlsm,.csv,.tsv,.txt"
@@ -422,7 +453,7 @@ onMounted(() => void load())
           </div>
           <div class="field">
             <label class="field__label" for="lab-subject">化验结果归属</label>
-            <select id="lab-subject" v-model="labSubject" class="input">
+            <select id="lab-subject" v-model="labSubject" class="select">
               <option value="auto">自动</option>
               <option value="isolate">菌株</option>
               <option value="specimen">样本</option>
@@ -440,9 +471,14 @@ onMounted(() => void load())
     </section>
 
     <section class="card">
-      <div class="filters">
+      <div class="filters filters--toolbar">
         <span class="card__hint">状态</span>
-        <select v-model="filter" class="input" style="max-width: 160px" @change="offset = 0; load()">
+        <select
+          v-model="filter"
+          class="select import-status-select"
+          aria-label="状态筛选"
+          @change="offset = 0; load()"
+        >
           <option value="">全部</option>
           <option value="pending_review">待审核</option>
           <option value="submitted">已提交</option>
@@ -450,7 +486,7 @@ onMounted(() => void load())
           <option value="withdrawn">已撤回</option>
           <option value="expired">已过期</option>
         </select>
-        <span class="filter-spacer" />
+        <span class="filters__spacer" />
         <span class="card__hint">{{ total }} 个提案</span>
       </div>
 
@@ -472,7 +508,7 @@ onMounted(() => void load())
             <tr v-for="job in jobs" :key="job.job_id">
               <td data-label="类型 / 文件" class="import-file-cell">
                 <div class="inline-actions" style="gap: 6px">
-                  <span class="badge">{{ kindLabel(job) }}</span>
+                  <span class="badge import-kind-badge">{{ kindLabel(job) }}</span>
                   <span class="mono cell-trunc" :title="job.filename">{{ job.filename }}</span>
                 </div>
                 <div class="muted mono text-2xs" style="margin-top: 2px">
@@ -483,9 +519,9 @@ onMounted(() => void load())
                 </div>
               </td>
               <td data-label="状态" data-card="badge">
-                <span class="badge" :class="statusClass[job.status] ?? ''">{{ statusLabel[job.status] }}</span>
+                <span class="badge" :class="statusClass[job.status] ?? ''">{{ statusLabel[job.status] ?? job.status }}</span>
                 <div v-if="job.task_id" style="margin-top: 6px">
-                  <RouterLink class="link-cell" :to="`/tasks/${job.task_id}`">
+                  <RouterLink class="link-cell" :to="`/tasks/${encodeURIComponent(job.task_id)}`">
                     {{ job.task_id.slice(0, 10) }}
                   </RouterLink>
                 </div>
@@ -520,7 +556,7 @@ onMounted(() => void load())
                     </button>
                   </template>
                   <button
-                    v-if="job.status === 'pending_review' && job.created_by === auth?.username"
+                    v-if="canWithdraw(job)"
                     class="btn btn--ghost btn--sm"
                     type="button"
                     :disabled="!!jobBusy[job.job_id]"
@@ -553,7 +589,7 @@ onMounted(() => void load())
       />
     </section>
 
-    <section v-if="preview" class="card card--pad" style="margin-top: 16px">
+    <section v-if="preview" class="card" style="margin-top: 20px">
       <div class="card__head">
         <h2 class="card__title"><Icon name="eye" /> 预览：{{ preview.job.filename }}</h2>
         <div class="inline-actions">
@@ -571,39 +607,43 @@ onMounted(() => void load())
           <button class="btn btn--ghost btn--sm" type="button" @click="closePreview"><Icon name="x" :size="13" />关闭</button>
         </div>
       </div>
-      <p class="card__hint">仅显示前 20 行；D4 数据只在本地控制台可见。</p>
-      <div v-if="advice" class="card__hint" style="margin: 8px 0">
-        端点 {{ advice.endpoint }}（{{ advice.location }}）· 载荷 {{ advice.data_class }} ·
-        {{ advice.included_values ? '含截断样例值' : '仅列名与聚合统计' }}
+      <div class="card__body import-preview-body">
+        <p class="card__hint">仅显示前 20 行；D4 数据只在本地控制台可见。</p>
+        <div v-if="advice" class="card__hint">
+          端点 {{ advice.endpoint }}（{{ advice.location }}）· 载荷 {{ advice.data_class }} ·
+          {{ advice.included_values ? '含截断样例值' : '仅列名与聚合统计' }}
+        </div>
+        <div v-if="advice?.warnings?.length" class="form-error">
+          <div v-for="warning in advice.warnings" :key="warning">{{ warning }}</div>
+        </div>
+        <div v-if="advice?.columns?.length" class="table-wrap import-advice-table">
+          <table class="table">
+            <thead>
+              <tr>
+                <th scope="col">层级</th>
+                <th scope="col">原列</th>
+                <th scope="col">建议</th>
+                <th scope="col">置信度</th>
+                <th scope="col">理由</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="column in advice.columns" :key="`${column.layer}:${column.source_column}`">
+                <td data-label="层级">{{ column.layer }}</td>
+                <td data-label="原列" class="mono">{{ column.source_column }}</td>
+                <td data-label="建议">
+                  {{ column.action === 'map' ? column.suggested_field : column.action }}
+                </td>
+                <td data-label="置信度" class="mono">{{ column.confidence }}</td>
+                <td data-label="理由">{{ column.reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="advice?.notes" class="card__hint">{{ advice.notes }}</p>
+        <p v-if="advice" class="card__hint">AI 只给建议；写入仍由审核通过后的 record 任务执行。</p>
+        <pre class="code-block" style="max-height: 420px; overflow: auto">{{ JSON.stringify(preview.rows, null, 2) }}</pre>
       </div>
-      <div v-if="advice?.warnings?.length" class="form-error" style="margin: 8px 0">
-        <div v-for="warning in advice.warnings" :key="warning">{{ warning }}</div>
-      </div>
-      <table v-if="advice?.columns?.length" class="table" style="margin: 8px 0">
-        <thead>
-          <tr>
-            <th scope="col">层级</th>
-            <th scope="col">原列</th>
-            <th scope="col">建议</th>
-            <th scope="col">置信度</th>
-            <th scope="col">理由</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="column in advice.columns" :key="`${column.layer}:${column.source_column}`">
-            <td data-label="层级">{{ column.layer }}</td>
-            <td data-label="原列" class="mono">{{ column.source_column }}</td>
-            <td data-label="建议">
-              {{ column.action === 'map' ? column.suggested_field : column.action }}
-            </td>
-            <td data-label="置信度">{{ column.confidence }}</td>
-            <td data-label="理由">{{ column.reason }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-if="advice?.notes" class="card__hint">{{ advice.notes }}</p>
-      <p v-if="advice" class="card__hint">AI 只给建议；写入仍由审核通过后的 record 任务执行。</p>
-      <pre class="code-block" style="max-height: 420px; overflow: auto">{{ JSON.stringify(preview.rows, null, 2) }}</pre>
     </section>
 
     <ConfirmDialog
@@ -623,3 +663,29 @@ onMounted(() => void load())
     />
   </div>
 </template>
+
+<style scoped>
+.import-status-select {
+  width: 164px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 30px 0 10px;
+  font-size: var(--fs-xs);
+}
+
+.import-kind-badge {
+  border-color: var(--border);
+  background: var(--surface-inset);
+  color: var(--text-2);
+}
+
+.import-preview-body {
+  display: grid;
+  gap: 12px;
+}
+
+.import-advice-table {
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+}
+</style>

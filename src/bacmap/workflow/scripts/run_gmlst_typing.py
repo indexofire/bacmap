@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -22,14 +23,20 @@ from pathlib import Path
 from typing import Any
 
 _SCHEMA_VERSION = "gmlst-typing-v1"
+_SAFE_SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _single_envelope(
@@ -187,16 +194,19 @@ def _validate_output(
             return None, f"sample {sample} failed: {detail}"
     if expected_samples is not None:
         seen: list[str] = []
+        seen_set: set[str] = set()
         for row in rows:
             sid = str(row.get("sample_id") or "").strip()
             if not sid:
                 return None, "output row is missing sample_id"
-            if sid in seen:
+            if sid in seen_set:
                 return None, f"duplicate output row for sample {sid}"
             seen.append(sid)
+            seen_set.add(sid)
         expected = [str(sample) for sample in expected_samples]
-        missing = [sample for sample in expected if sample not in seen]
-        extra = [sample for sample in seen if sample not in expected]
+        expected_set = set(expected)
+        missing = [sample for sample in expected if sample not in seen_set]
+        extra = [sample for sample in seen if sample not in expected_set]
         if missing or extra or require_exact_samples:
             if missing:
                 return None, f"missing result rows for samples: {', '.join(missing)}"
@@ -366,6 +376,19 @@ def run_tgmlst(
             staged.unlink(missing_ok=True)
 
 
+def _validate_scheme_name(scheme: str) -> str | None:
+    cleaned = str(scheme or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SAFE_SCHEME_RE.fullmatch(cleaned)
+    ):
+        return f"invalid cgmlst scheme name: {scheme!r}"
+    return None
+
+
 def run_cgmlst_batch(
     contigs: list[str],
     output: Path,
@@ -377,6 +400,26 @@ def run_cgmlst_batch(
     candidate_cap: int,
     timeout: int = 3600,
 ) -> int:
+    scheme_err = _validate_scheme_name(scheme)
+    if scheme_err is not None:
+        _write_json(
+            output,
+            _batch_envelope(
+                samples, str(scheme or ""), "FAILED", stage="typing", error=scheme_err
+            ),
+        )
+        print(f"gmlst typing cgmlst failed: {scheme_err}", file=sys.stderr)
+        return 1
+    if not samples or not contigs:
+        message = "cgmlst batch requires at least one sample and contig file"
+        _write_json(
+            output,
+            _batch_envelope(
+                samples, scheme, "FAILED", stage="typing", error=message
+            ),
+        )
+        print(f"gmlst typing cgmlst failed for scheme {scheme}: {message}", file=sys.stderr)
+        return 1
     if len(samples) != len(contigs):
         message = f"sample list ({len(samples)}) and contig list ({len(contigs)}) differ"
         _write_json(
@@ -410,7 +453,7 @@ def run_cgmlst_batch(
         "-t",
         "1",
         "--max-workers",
-        str(max_workers or threads),
+        str(max(1, int(max_workers or threads or 1))),
         "-o",
         str(staged),
         *contigs,

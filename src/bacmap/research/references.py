@@ -64,6 +64,113 @@ def validate_reference_url(url: str) -> str:
     return cleaned
 
 
+def _prepare_reference_fields(
+    *,
+    title: str,
+    doi: str = "",
+    pmid: str = "",
+    year: int | None = None,
+    url: str = "",
+) -> tuple[str, str, str, str]:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("reference title is required")
+    if year is not None and (isinstance(year, bool) or not 0 <= year <= 3000):
+        raise ValueError("reference year is out of range")
+    clean_url = validate_reference_url(url) if url else ""
+    from bacmap.research.reference_format import normalize_pmid
+
+    raw_doi = doi.strip()
+    clean_doi = normalize_doi(raw_doi) if raw_doi else ""
+    clean_pmid = normalize_pmid(pmid) if pmid.strip() else ""
+    return clean_title, clean_doi, clean_pmid, clean_url
+
+
+def _insert_or_deduplicate_reference(
+    store: ResearchObjectStore,
+    *,
+    title: str,
+    doi: str,
+    pmid: str,
+    authors: str,
+    journal: str,
+    year: int | None,
+    abstract: str,
+    url: str,
+    source: str,
+    actor: str,
+) -> dict[str, Any]:
+    doi_match = store.find_reference(doi=doi) if doi else None
+    pmid_match = store.find_reference(pmid=pmid) if pmid else None
+    if (
+        doi_match is not None
+        and pmid_match is not None
+        and doi_match.reference_id != pmid_match.reference_id
+    ):
+        raise ValueError("conflicting DOI/PMID reference identifiers")
+    existing = doi_match or pmid_match
+    if existing is not None:
+        if (
+            doi and existing.doi and doi.casefold() != existing.doi.casefold()
+        ) or (pmid and existing.pmid and pmid != existing.pmid):
+            raise ValueError("conflicting DOI/PMID against existing reference")
+        if (doi and not existing.doi) or (pmid and not existing.pmid):
+            existing = store.update_reference_identifiers(
+                existing.reference_id,
+                doi=doi,
+                pmid=pmid,
+                actor=actor,
+            )
+        return {**existing.model_dump(mode="json"), "deduplicated": True}
+    reference = store.add_reference(
+        f"ref-{uuid.uuid4().hex[:12]}",
+        title=title,
+        doi=doi,
+        pmid=pmid,
+        authors=authors,
+        journal=journal,
+        year=year,
+        abstract=abstract,
+        url=url,
+        source=source,
+        actor=actor,
+    )
+    return {**reference.model_dump(mode="json"), "deduplicated": False}
+
+
+def add_reference_in_store(
+    store: ResearchObjectStore,
+    *,
+    title: str,
+    doi: str = "",
+    pmid: str = "",
+    authors: str = "",
+    journal: str = "",
+    year: int | None = None,
+    abstract: str = "",
+    url: str = "",
+    source: str = "manual",
+    actor: str = "cli",
+) -> dict[str, Any]:
+    """Validate and insert/deduplicate a reference inside an active store transaction."""
+    clean_title, clean_doi, clean_pmid, clean_url = _prepare_reference_fields(
+        title=title, doi=doi, pmid=pmid, year=year, url=url
+    )
+    return _insert_or_deduplicate_reference(
+        store,
+        title=clean_title,
+        doi=clean_doi,
+        pmid=clean_pmid,
+        authors=authors,
+        journal=journal,
+        year=year,
+        abstract=abstract,
+        url=clean_url,
+        source=source,
+        actor=actor,
+    )
+
+
 class ReferenceService:
     def __init__(self, home: Path | str) -> None:
         self.home = Path(home)
@@ -82,58 +189,24 @@ class ReferenceService:
         source: str = "manual",
         actor: str = "cli",
     ) -> dict[str, Any]:
-        title = title.strip()
-        if not title:
-            raise ValueError("reference title is required")
-        if year is not None and (isinstance(year, bool) or not 0 <= year <= 3000):
-            raise ValueError("reference year is out of range")
-        url = validate_reference_url(url) if url else ""
-        from bacmap.research.reference_format import normalize_pmid
-
-        raw_doi = doi.strip()
-        doi = normalize_doi(raw_doi) if raw_doi else ""
-        pmid = normalize_pmid(pmid) if pmid.strip() else ""
-        with ResearchObjectStore(self.home) as store:
-            doi_match = store.find_reference(doi=doi) if doi else None
-            pmid_match = store.find_reference(pmid=pmid) if pmid else None
-            if (
-                doi_match is not None
-                and pmid_match is not None
-                and doi_match.reference_id != pmid_match.reference_id
-            ):
-                raise ValueError(
-                    "conflicting DOI/PMID reference identifiers"
+        clean_title, clean_doi, clean_pmid, clean_url = _prepare_reference_fields(
+            title=title, doi=doi, pmid=pmid, year=year, url=url
+        )
+        with research_transaction(self.home) as conn:  # noqa: SIM117
+            with ResearchObjectStore(self.home, conn=conn) as store:
+                return _insert_or_deduplicate_reference(
+                    store,
+                    title=clean_title,
+                    doi=clean_doi,
+                    pmid=clean_pmid,
+                    authors=authors,
+                    journal=journal,
+                    year=year,
+                    abstract=abstract,
+                    url=clean_url,
+                    source=source,
+                    actor=actor,
                 )
-            existing = doi_match or pmid_match
-            if existing is not None:
-                if (
-                    doi and existing.doi and doi.casefold() != existing.doi.casefold()
-                ) or (pmid and existing.pmid and pmid != existing.pmid):
-                    raise ValueError(
-                        "conflicting DOI/PMID against existing reference"
-                    )
-                if (doi and not existing.doi) or (pmid and not existing.pmid):
-                    existing = store.update_reference_identifiers(
-                        existing.reference_id,
-                        doi=doi,
-                        pmid=pmid,
-                        actor=actor,
-                    )
-                return {**existing.model_dump(mode="json"), "deduplicated": True}
-            reference = store.add_reference(
-                f"ref-{uuid.uuid4().hex[:12]}",
-                title=title,
-                doi=doi,
-                pmid=pmid,
-                authors=authors,
-                journal=journal,
-                year=year,
-                abstract=abstract,
-                url=url,
-                source=source,
-                actor=actor,
-            )
-        return {**reference.model_dump(mode="json"), "deduplicated": False}
 
     def list_references(
         self, query: str = "", limit: int = 100

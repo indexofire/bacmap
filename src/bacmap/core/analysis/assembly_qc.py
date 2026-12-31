@@ -8,7 +8,9 @@ bacmap 只做聚合与呈现（Nx 曲线、长度/GC 直方图），不产生生
 
 from __future__ import annotations
 
+import heapq
 import math
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,19 @@ GC_BINS: list[tuple[float, float, str]] = [
 ]
 
 
+_LENGTH_BOUNDS: tuple[int, ...] = tuple(
+    high for _low, high, _label in LENGTH_BINS if high is not None
+)
+_GC_BOUNDS: tuple[float, ...] = tuple(high for _low, high, _label in GC_BINS[:-1])
+
+
+def _valid_gc(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    gc = float(value)
+    return gc if math.isfinite(gc) and 0.0 <= gc <= 100.0 else None
+
+
 def summarize(
     contigs: list[tuple[str, int, float | None]],
     source: str = "seqkit fx2tab",
@@ -46,53 +61,67 @@ def summarize(
 
     ``source`` records provenance (seqkit TSV vs. legacy FASTA fallback).
     """
-    rows = [(name, length, gc) for name, length, gc in contigs if length > 0]
+    rows: list[tuple[str, int, float | None]] = []
+    for name, length, gc in contigs:
+        if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+            continue
+        rows.append((name, length, _valid_gc(gc)))
     if not rows:
         return {}
+
     lengths = sorted((length for _name, length, _gc in rows), reverse=True)
     total = sum(lengths)
 
-    def nx(x: int) -> tuple[int, int]:
+    # Single two-pointer sweep over sorted descending lengths for all 21 Nx points.
+    nx_curve: list[dict[str, int]] = []
+    nx_l: dict[int, tuple[int, int]] = {}
+    idx = 0
+    acc = 0
+    n_lengths = len(lengths)
+    for x in range(0, 101, 5):
         target = total * x / 100
-        acc = 0
-        for index, length in enumerate(lengths, 1):
-            acc += length
-            if acc >= target:
-                return length, index
-        return lengths[-1], len(lengths)
+        while idx < n_lengths and (idx == 0 or acc < target):
+            acc += lengths[idx]
+            idx += 1
+        length_at_x = lengths[idx - 1]
+        nx_curve.append({"x": x, "length": length_at_x})
+        if x in (50, 75, 90):
+            nx_l[x] = (length_at_x, idx)
+    n50, l50 = nx_l[50]
+    n75, l75 = nx_l[75]
+    n90, l90 = nx_l[90]
 
-    n50, l50 = nx(50)
-    n75, l75 = nx(75)
-    n90, l90 = nx(90)
+    # Single O(N) pass for length histogram, GC histogram, and length-weighted GC mean.
+    len_counts = [0] * len(LENGTH_BINS)
+    len_bps = [0] * len(LENGTH_BINS)
+    gc_counts = [0] * len(GC_BINS)
+    gc_bps = [0] * len(GC_BINS)
+    gc_bases = 0
+    gc_weighted = 0.0
+    for _name, length, gc in rows:
+        lb = bisect_right(_LENGTH_BOUNDS, length)
+        len_counts[lb] += 1
+        len_bps[lb] += length
+        if gc is not None:
+            gb = bisect_right(_GC_BOUNDS, gc)
+            gc_counts[gb] += 1
+            gc_bps[gb] += length
+            gc_bases += length
+            gc_weighted += gc * length
 
-    length_bins: list[dict[str, Any]] = []
-    for low, high, label in LENGTH_BINS:
-        members = [L for L in lengths if low <= L and (high is None or high > L)]
-        length_bins.append(
-            {"label": label, "count": len(members), "bp": sum(members)}
-        )
-
-    gc_values: list[tuple[float, int]] = [
-        (gc, length)
-        for _name, length, gc in rows
-        if gc is not None and math.isfinite(gc)
+    length_bins: list[dict[str, Any]] = [
+        {"label": label, "count": len_counts[i], "bp": len_bps[i]}
+        for i, (_low, _high, label) in enumerate(LENGTH_BINS)
     ]
-    gc_bins: list[dict[str, Any]] = []
-    for gc_low, gc_high, gc_label in GC_BINS:
-        gc_members = [(gc, L) for gc, L in gc_values if gc_low <= gc < gc_high]
-        gc_bins.append(
-            {
-                "label": gc_label,
-                "count": len(gc_members),
-                "bp": sum(L for _gc, L in gc_members),
-            }
-        )
-    gc_bases = sum(L for _gc, L in gc_values)
-    gc_mean = (
-        round(sum(gc * L for gc, L in gc_values) / gc_bases, 2) if gc_bases else None
-    )
+    gc_bins: list[dict[str, Any]] = [
+        {"label": gc_label, "count": gc_counts[i], "bp": gc_bps[i]}
+        for i, (_gc_low, _gc_high, gc_label) in enumerate(GC_BINS)
+    ]
+    gc_mean = round(gc_weighted / gc_bases, 2) if gc_bases else None
 
-    top = sorted(rows, key=lambda item: item[1], reverse=True)[:8]
+    top_indexed = heapq.nlargest(
+        8, enumerate(rows), key=lambda pair: (pair[1][1], -pair[0])
+    )
     return {
         "source": source,
         "count": len(rows),
@@ -107,45 +136,56 @@ def summarize(
         "gc_mean": gc_mean,
         "length_bins": length_bins,
         "gc_bins": gc_bins,
-        "nx": [{"x": x, "length": nx(x)[0]} for x in range(0, 101, 5)],
+        "nx": nx_curve,
         "top_contigs": [
             {
                 "name": (name.split()[0] if name else ""),
                 "length": length,
-                "gc": round(gc, 2) if gc is not None and math.isfinite(gc) else None,
+                "gc": round(gc, 2) if gc is not None else None,
             }
-            for name, length, gc in top
+            for _i, (name, length, gc) in top_indexed
         ],
     }
 
 
 def from_seqkit_tsv(path: Path | str) -> dict[str, Any]:
     """``seqkit fx2tab -n -l -g -H``（#name/length/GC）→ 统计块。"""
-    try:
-        lines = Path(path).read_text(encoding="utf-8").strip().splitlines()
-    except OSError:
-        return {}
     contigs: list[tuple[str, int, float | None]] = []
-    for line in lines[1:]:
-        cells = line.split("\t")
-        if len(cells) < 3:
-            continue
-        try:
-            len_val = float(cells[1].replace(",", ""))
-        except ValueError:
-            continue
-        if not math.isfinite(len_val):
-            continue
-        length = int(len_val)
-        if length <= 0:
-            continue
-        try:
-            # seqkit -g 已是百分数（如 45.38），不再乘 100；全 N contig 输出 NaN 时置空。
-            gc_val = float(cells[2])
-            gc = gc_val if math.isfinite(gc_val) else None
-        except ValueError:
-            gc = None
-        contigs.append((cells[0], length, gc))
+    try:
+        with Path(path).open("r", encoding="utf-8") as handle:
+            saw_header = False
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if not saw_header:
+                    saw_header = True
+                    continue
+                cells = line.split("\t")
+                if len(cells) < 3:
+                    continue
+                try:
+                    len_val = float(cells[1].replace(",", ""))
+                except ValueError:
+                    continue
+                if not math.isfinite(len_val):
+                    continue
+                length = int(len_val)
+                if length <= 0:
+                    continue
+                try:
+                    # seqkit -g 已是百分数（如 45.38）；NaN 或越界时置空。
+                    gc_val = float(cells[2])
+                    gc = (
+                        gc_val
+                        if math.isfinite(gc_val) and 0.0 <= gc_val <= 100.0
+                        else None
+                    )
+                except ValueError:
+                    gc = None
+                contigs.append((cells[0], length, gc))
+    except (OSError, UnicodeDecodeError):
+        return {}
     return summarize(contigs)
 
 
@@ -191,22 +231,22 @@ def quast_metrics(text: str) -> dict[str, str]:
     ``transposed_report.tsv``（横向，首行指标名 + 单行值），分别对应
     collect_summary 嵌入的历史文本与测试夹具。
     """
-    lines = [line for line in text.strip().splitlines() if line.strip()]
-    first = lines[0].split("\t") if lines else []
-    # 转置布局：首行 "Assembly" + ≥2 个指标名，且数据行列数与表头一致；
+    lines = [line for line in text.strip("\r\n").splitlines() if line.strip()]
+    first = [cell.strip() for cell in lines[0].split("\t")] if lines else []
+    # 转置布局：首行 "Assembly" + ≥2 个指标名，数据行列数不超过表头
+    # （末列为空时 strip("\r\n") 保留尾随制表符，短行亦补空串）；
     # 纵向 report.tsv 首行是 "Assembly\t<样本名>"（恒 2 列），逐行解析。
-    if (
-        len(lines) >= 2
-        and first[0] == "Assembly"
-        and len(first) >= 3
-        and len(lines[1].split("\t")) == len(first)
-    ):
-        values = lines[1].split("\t")[1:]
-        return dict(zip(first[1:], values, strict=False))
+    if len(lines) >= 2 and first[0] == "Assembly" and len(first) >= 3:
+        raw_values = lines[1].split("\t")
+        if len(raw_values) <= len(first):
+            values = [cell.strip() for cell in raw_values[1:]]
+            if len(values) < len(first) - 1:
+                values += [""] * (len(first) - 1 - len(values))
+            return dict(zip(first[1:], values, strict=False))
     out: dict[str, str] = {}
     for line in lines:
         cells = line.split("\t")
-        if len(cells) == 2 and cells[0] != "Assembly":
+        if len(cells) == 2 and cells[0].strip() != "Assembly":
             out[cells[0].strip()] = cells[1].strip()
     return out
 
@@ -223,6 +263,16 @@ def _number(value: object, cast: type[int] | type[float]) -> int | float | None:
     return cast(val)
 
 
+def _nonneg_int(value: object) -> int | None:
+    val = _number(value, int)
+    return val if isinstance(val, int) and val >= 0 else None
+
+
+def _gc_pct(value: object) -> float | None:
+    val = _number(value, float)
+    return val if isinstance(val, float) and 0.0 <= val <= 100.0 else None
+
+
 def summary_metrics(steps: dict[str, Any]) -> dict[str, Any]:
     """summary.steps → 列表展示用的基因组大小 / contigs / GC。
 
@@ -231,15 +281,19 @@ def summary_metrics(steps: dict[str, Any]) -> dict[str, Any]:
     """
     stats = steps.get("assembly_contig_stats")
     if isinstance(stats, dict) and is_usable(stats):
-        return {
-            "genome_size": _number(stats.get("total_length"), int),
-            "contigs": _number(stats.get("count"), int),
-            "gc_pct": _number(stats.get("gc_mean"), float),
-        }
+        genome_size = _nonneg_int(stats.get("total_length"))
+        contigs = _nonneg_int(stats.get("count"))
+        gc_pct = _gc_pct(stats.get("gc_mean"))
+        if genome_size is not None or contigs is not None or gc_pct is not None:
+            return {
+                "genome_size": genome_size,
+                "contigs": contigs,
+                "gc_pct": gc_pct,
+            }
     quast = quast_metrics(str(steps.get("assembly_quast") or ""))
-    genome_size = _number(quast.get("Total length"), int)
-    contigs = _number(quast.get("# contigs"), int)
-    gc_pct = _number(quast.get("GC (%)"), float)
+    genome_size = _nonneg_int(quast.get("Total length"))
+    contigs = _nonneg_int(quast.get("# contigs"))
+    gc_pct = _gc_pct(quast.get("GC (%)"))
     if genome_size is not None or contigs is not None or gc_pct is not None:
         return {"genome_size": genome_size, "contigs": contigs, "gc_pct": gc_pct}
     # 旧运行只有 seqkit stats（无 GC）：num_seqs / sum_len。
@@ -248,8 +302,8 @@ def summary_metrics(steps: dict[str, Any]) -> dict[str, Any]:
         cells = lines[1].split("\t")
         if len(cells) >= 5:
             return {
-                "genome_size": _number(cells[4], int),
-                "contigs": _number(cells[3], int),
+                "genome_size": _nonneg_int(cells[4]),
+                "contigs": _nonneg_int(cells[3]),
                 "gc_pct": None,
             }
     return {"genome_size": None, "contigs": None, "gc_pct": None}
@@ -258,15 +312,20 @@ def summary_metrics(steps: dict[str, Any]) -> dict[str, Any]:
 def is_usable(stats: Any) -> bool:
     """summary 里的统计块是否可信（v1.10.29 修复前的 GC 被错误乘 100）。
 
-    ``gc_mean`` 应在 0–100；越界视为旧版错误数据，让调用方回退到磁盘重算。
+    ``gc_mean`` 应在 0–100（且非 bool/非有限值）；越界视为错误数据，让调用方回退重算。
     """
     if not isinstance(stats, dict) or not stats:
         return False
     gc = stats.get("gc_mean")
+    if gc is None:
+        return True
+    if isinstance(gc, bool):
+        return False
     try:
-        return gc is None or 0.0 <= float(gc) <= 100.0
+        val = float(gc)
     except (TypeError, ValueError):
         return False
+    return math.isfinite(val) and 0.0 <= val <= 100.0
 
 
 def load(sample_dir: Path) -> dict[str, Any]:

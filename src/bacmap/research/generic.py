@@ -14,6 +14,7 @@ P1 会话只支持「一个 run × 一个基因 × 一个表型」。本模块�
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from bacmap.research.stats import (
     load_lab_phenotypes,
 )
 from bacmap.store import runs
+from bacmap.store._sqlite import connect_sqlite
 
 _EXPOSURE_KINDS = {"gene", "plasmid", "metadata", "serotype", "mlst_st", "species"}
 _INDEX_COLUMNS = {"serotype", "mlst_st", "species"}
@@ -57,9 +59,14 @@ _METADATA_FIELDS = {
 def _open_ro(path: Path) -> sqlite3.Connection | None:
     if not path.is_file():
         return None
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_sqlite(
+        path,
+        timeout=30.0,
+        wal=False,
+        foreign_keys=False,
+        row_factory=True,
+        read_only=True,
+    )
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -84,7 +91,11 @@ def _cohort_refs(
     conn: sqlite3.Connection | None = None,
     expected_study_id: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    from bacmap.research.store import ResearchObjectStore
+    from bacmap.research.store import (
+        ResearchObjectStore,
+        _linked_libraries_by_isolate,
+        red_cohort_member_ids,
+    )
 
     with ResearchObjectStore(home, conn=conn) as store:
         try:
@@ -98,43 +109,105 @@ def _cohort_refs(
             )
     if not cohort.members:
         raise ResearchError("validation_error", f"cohort {cohort_id} has no members")
+    red_ids = set(red_cohort_member_ids(home, cohort.members))
+    isolate_only = {
+        str(member.isolate_id or "").strip()
+        for member in cohort.members
+        if str(member.isolate_id or "").strip()
+        and not str(member.dataset_id or "").strip()
+    }
+    libs_by_isolate = _linked_libraries_by_isolate(home, isolate_only)
+    run_strain_cache: dict[str, set[str]] = {}
+    excluded_red: list[str] = []
     refs: list[dict[str, Any]] = []
     for member in cohort.members:
-        ids = _dedupe([member.dataset_id, member.isolate_id])
-        if not ids:
+        dataset_id = str(member.dataset_id or "").strip()
+        isolate_id = str(member.isolate_id or "").strip()
+        run_id = str(member.run_id or "").strip()
+        base_ids = _dedupe([dataset_id, isolate_id])
+        if not base_ids:
             continue
+        if any(ident in red_ids for ident in base_ids):
+            excluded_red.append(isolate_id or dataset_id)
+            continue
+        if not dataset_id and isolate_id:
+            linked_libs = [
+                lib
+                for lib in libs_by_isolate.get(isolate_id, ())
+                if lib and lib not in red_ids
+            ]
+            if run_id and len(linked_libs) > 1:
+                if run_id not in run_strain_cache:
+                    run = runs.read_run(run_id, home / "runs.sqlite")
+                    run_strain_cache[run_id] = (
+                        {str(s).strip() for s in run.strain_ids if str(s).strip()}
+                        if run is not None
+                        else set()
+                    )
+                in_run = [
+                    lib for lib in linked_libs if lib in run_strain_cache[run_id]
+                ]
+                if in_run:
+                    linked_libs = in_run
+            ids = _dedupe([*linked_libs, isolate_id])
+        else:
+            ids = base_ids
         refs.append(
             {
-                "label": member.isolate_id or member.dataset_id,
+                "label": isolate_id or dataset_id,
                 "ids": ids,
-                "run_id": member.run_id,
+                "run_id": run_id,
             }
         )
-    run_ids = sorted({member.run_id for member in cohort.members if member.run_id})
-    return refs, {
+    run_ids = sorted(
+        {
+            str(member.run_id).strip()
+            for member in cohort.members
+            if str(member.run_id or "").strip()
+        }
+    )
+    scope: dict[str, Any] = {
         "cohort_id": cohort_id,
         "cohort_status": cohort.status.value,
         "cohort_snapshot_hash": cohort.snapshot_hash,
         "run_ids": run_ids,
         "n_members": len(refs),
     }
+    if excluded_red:
+        scope["excluded_red_qc"] = sorted(set(excluded_red))
+    return refs, scope
 
 
 def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    from bacmap.store.catalog import library_identity
+    from bacmap.store.catalog import library_identities
+    from bacmap.store.strain_index import red_strain_ids
 
-    refs: list[dict[str, Any]] = []
-    seen_members: set[str] = set()
-    duplicates: list[str] = []
-    duplicate_count = 0
+    loaded_runs: list[tuple[str, list[str]]] = []
+    all_strain_ids: list[str] = []
     for run_id in run_ids:
         run = runs.read_run(run_id, home / "runs.sqlite")
         if run is None:
             raise ResearchError("not_found", f"no such run: {run_id}")
-        for strain_id in run.strain_ids:
-            identity = library_identity(home, str(strain_id))
+        sids = [str(strain_id) for strain_id in run.strain_ids]
+        loaded_runs.append((run_id, sids))
+        all_strain_ids.extend(sids)
+
+    red_ids = red_strain_ids(home)
+    identities = library_identities(home, all_strain_ids) if all_strain_ids else {}
+    excluded_red: list[str] = []
+    refs: list[dict[str, Any]] = []
+    seen_members: set[str] = set()
+    duplicates: list[str] = []
+    duplicate_count = 0
+    for run_id, sids in loaded_runs:
+        for strain_id in sids:
+            identity = identities.get(strain_id) or {}
             isolate = str(identity.get("isolate_id") or "")
-            canonical = isolate or str(strain_id)
+            ids = _dedupe([strain_id, isolate])
+            if any(ident in red_ids for ident in ids):
+                excluded_red.append(isolate or strain_id)
+                continue
+            canonical = isolate or strain_id
             if canonical in seen_members:
                 duplicate_count += 1
                 duplicates.append(canonical)
@@ -142,8 +215,8 @@ def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dic
             seen_members.add(canonical)
             refs.append(
                 {
-                    "label": isolate or str(strain_id),
-                    "ids": _dedupe([str(strain_id), isolate]),
+                    "label": isolate or strain_id,
+                    "ids": ids,
                     "run_id": run_id,
                 }
             )
@@ -151,6 +224,8 @@ def _run_refs(home: Path, run_ids: list[str]) -> tuple[list[dict[str, Any]], dic
     if duplicates:
         scope["duplicate_members"] = sorted(set(duplicates))
         scope["n_duplicates"] = duplicate_count
+    if excluded_red:
+        scope["excluded_red_qc"] = sorted(set(excluded_red))
     return refs, scope
 
 
@@ -285,6 +360,105 @@ def _load_gene_sets(
         conn.close()
 
 
+def _parse_plasmid_json(raw: object) -> set[str]:
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(str(raw))
+    except (json.JSONDecodeError, TypeError):
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {
+        str(item).strip().casefold()
+        for item in parsed
+        if str(item or "").strip()
+    }
+
+
+def _merge_index_plasmids(
+    conn: sqlite3.Connection,
+    ids: list[str],
+    index_cols: set[str],
+    by_id: dict[str, set[str]],
+) -> None:
+    id_columns = ["strain_id"] + (["isolate_id"] if "isolate_id" in index_cols else [])
+    select_columns = ", ".join([*id_columns, "plasmid_types"])
+    for chunk in _id_chunks(ids):
+        placeholders = ",".join("?" for _ in chunk)
+        where = " OR ".join(f"{name} IN ({placeholders})" for name in id_columns)
+        rows = conn.execute(
+            f"SELECT {select_columns} FROM strain_genotype_index"  # noqa: S608
+            f" WHERE {where}",
+            [*chunk] * len(id_columns),
+        ).fetchall()
+        for row in rows:
+            replicons = _parse_plasmid_json(row["plasmid_types"])
+            if not replicons:
+                continue
+            for name in id_columns:
+                identifier = str(row[name] or "")
+                if identifier:
+                    by_id.setdefault(identifier, set()).update(replicons)
+
+
+def _merge_legacy_plasmid_genes(
+    conn: sqlite3.Connection,
+    ids: list[str],
+    by_id: dict[str, set[str]],
+) -> None:
+    for chunk in _id_chunks(ids):
+        placeholders = ",".join("?" for _ in chunk)
+        sql = (
+            "SELECT DISTINCT strain_id, lower(gene_name) AS gene"  # noqa: S608
+            f" FROM strain_amr_genes WHERE strain_id IN ({placeholders})"
+            " AND lower(database) = 'plasmidfinder'"
+        )
+        for row in conn.execute(sql, list(chunk)).fetchall():
+            gene = str(row["gene"] or "").strip()
+            if gene:
+                by_id.setdefault(str(row["strain_id"]), set()).add(gene)
+
+
+def _load_plasmid_sets(
+    home: Path,
+    refs: list[dict[str, Any]],
+    diagnostics: list[str] | None = None,
+) -> list[set[str] | None]:
+    """Load plasmid replicon sets from ``strain_genotype_index.plasmid_types``
+    unioned with any legacy ``strain_amr_genes`` rows where ``database='plasmidfinder'``.
+    """
+    conn = _open_ro(home / "gom.sqlite")
+    if conn is None:
+        if diagnostics is not None:
+            diagnostics.append("gom.sqlite missing; plasmid presence treated as unknown")
+        return [None for _ in refs]
+    try:
+        index_cols = _table_columns(conn, "strain_genotype_index")
+        amr_cols = _table_columns(conn, "strain_amr_genes")
+        has_plasmid_col = "plasmid_types" in index_cols
+        has_amr_table = bool(amr_cols)
+        if not has_plasmid_col and not has_amr_table:
+            if diagnostics is not None:
+                diagnostics.append(
+                    "plasmid_types and strain_amr_genes missing; "
+                    "plasmid presence treated as unknown"
+                )
+            return [None for _ in refs]
+        ids = _all_ids(refs)
+        by_id: dict[str, set[str]] = {}
+        if ids and has_plasmid_col:
+            _merge_index_plasmids(conn, ids, index_cols, by_id)
+        if ids and has_amr_table:
+            _merge_legacy_plasmid_genes(conn, ids, by_id)
+        return [
+            {p for identifier in _ref_ids(ref) for p in by_id.get(identifier, set())}
+            for ref in refs
+        ]
+    finally:
+        conn.close()
+
+
 def _load_index_values(
     home: Path,
     refs: list[dict[str, Any]],
@@ -329,7 +503,7 @@ def _load_index_values(
                     [*chunk] * len(id_columns),
                 ).fetchall()
                 for row in rows:
-                    value = str(row[column] or "")
+                    value = str(row[column] or "").strip()
                     if not value:
                         continue
                     for name in id_columns:
@@ -395,7 +569,7 @@ def _load_metadata_values(
                     [*chunk] * len(id_columns),
                 ).fetchall()
                 for row in rows:
-                    value = str(row[field] or "")
+                    value = str(row[field] or "").strip()
                     if not value:
                         continue
                     for name in id_columns:
@@ -527,6 +701,12 @@ def analyze_association(  # noqa: C901 — 多暴露 × 多结局的显式循环
         raise ResearchError("validation_error", "data scope contains no strain members")
 
     exposure_cache: dict[tuple[str, str, str], list[bool | None]] = {}
+    gene_sets_cache: list[set[str] | None] | None = None
+    gene_sets_loaded = False
+    plasmid_sets_cache: list[set[str] | None] | None = None
+    plasmid_sets_loaded = False
+    metadata_col_cache: dict[str, list[str | None]] = {}
+    index_col_cache: dict[str, list[str | None]] = {}
     outcome_values: dict[str, list[bool | None]] = {}
     rows: list[AssociationRow] = []
 
@@ -551,25 +731,43 @@ def analyze_association(  # noqa: C901 — 多暴露 × 多结局的显式循环
             raise ResearchError(
                 "validation_error", f"{kind} exposure needs a value",
             )
-        cache_key = (kind, name, feature["value"] if kind != "gene" else "")
+        cache_key = (kind, name, feature["value"] if kind not in {"gene", "plasmid"} else "")
         if cache_key not in exposure_cache:
             messages: list[str] = []
-            if kind in {"gene", "plasmid"}:
-                database = "plasmidfinder" if kind == "plasmid" else None
-                loaded_sets = _load_gene_sets(home, refs, database, messages)
+            if kind == "gene":
+                if not gene_sets_loaded:
+                    gene_sets_cache = _load_gene_sets(home, refs, None, messages)
+                    gene_sets_loaded = True
                 target_gene = name.casefold()
                 exposure_values: list[bool | None] = [
                     None if genes is None else target_gene in genes
-                    for genes in loaded_sets
+                    for genes in (gene_sets_cache or [])
+                ]
+            elif kind == "plasmid":
+                if not plasmid_sets_loaded:
+                    plasmid_sets_cache = _load_plasmid_sets(home, refs, messages)
+                    plasmid_sets_loaded = True
+                target_plasmid = name.casefold()
+                exposure_values = [
+                    None if plasmids is None else target_plasmid in plasmids
+                    for plasmids in (plasmid_sets_cache or [])
                 ]
             elif kind == "metadata":
-                raw_values = _load_metadata_values(home, refs, name, messages)
+                if name not in metadata_col_cache:
+                    metadata_col_cache[name] = _load_metadata_values(
+                        home, refs, name, messages
+                    )
+                raw_values = metadata_col_cache[name]
                 target = _norm(feature["value"])
                 exposure_values = [
                     None if raw is None else _norm(raw) == target for raw in raw_values
                 ]
             else:
-                raw_values = _load_index_values(home, refs, kind, messages)
+                if kind not in index_col_cache:
+                    index_col_cache[kind] = _load_index_values(
+                        home, refs, kind, messages
+                    )
+                raw_values = index_col_cache[kind]
                 target = _norm(feature["value"])
                 exposure_values = [
                     None if raw is None else _norm(raw) == target for raw in raw_values

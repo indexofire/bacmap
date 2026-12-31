@@ -43,15 +43,57 @@ def _default_file(home: Path) -> Path:
     return pipelines_dir(home) / "_default.json"
 
 
+def _confined_subdir(home: Path, rel_parts: tuple[str, ...]) -> Path:
+    """Resolve ``home / rel_parts`` while rejecting symlink components under ``home``.
+
+    Symlinks in ``home``'s own ancestor path (e.g. ``/var`` → ``/private/var``) remain
+    permitted; only components strictly beneath ``home`` are checked.
+    """
+    home_path = Path(home)
+    home_resolved = home_path.resolve()
+    cur = home_path
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinked directory is not allowed: {cur}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(home_resolved):
+        raise ValueError(f"directory escapes home: {cur}")
+    return cur
+
+
+def _confined_default_file(home: Path) -> Path:
+    root = _confined_subdir(home, ("config", "pipelines")).resolve()
+    candidate = root / "_default.json"
+    if candidate.is_symlink():
+        raise ValueError("symlink default pipeline pointer is not allowed")
+    target = candidate.resolve()
+    if target.parent != root:
+        raise ValueError("invalid default pipeline path")
+    return candidate
+
+
+def _parse_pipeline_yaml(
+    text: str, *, name_override: str | None = None
+) -> PipelineDefinition:
+    try:
+        return pipeline_from_yaml(text, name_override=name_override)
+    except RecursionError as exc:
+        raise ValueError("invalid pipeline YAML: nesting too deep") from exc
+
+
 def _template_path(home: Path, name: str) -> Path:
     slug = str(name or "").strip().lower()
     if not SAFE_PIPELINE_NAME_RE.match(slug):
         raise ValueError(f"invalid pipeline name: {name!r}")
-    root = pipelines_dir(home).resolve()
-    target = (root / f"{slug}.yaml").resolve()
+    root = _confined_subdir(home, ("config", "pipelines")).resolve()
+    candidate = root / f"{slug}.yaml"
+    if candidate.is_symlink():
+        raise ValueError(f"symlink pipeline template is not allowed: {name!r}")
+    target = candidate.resolve()
     if target.parent != root:
         raise ValueError(f"invalid pipeline path for: {name!r}")
-    return target
+    return candidate
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -72,15 +114,22 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def module_catalog_for(home: Path) -> dict[str, ModuleSpec]:
-    return build_module_catalog(custom_rules_dir(home))
+    try:
+        rules_dir = _confined_subdir(home, ("workflows", "custom_rules"))
+    except (OSError, ValueError):
+        return build_module_catalog(None)
+    return build_module_catalog(rules_dir)
 
 
 def get_default_pipeline_name(home: Path) -> str:
-    path = _default_file(home)
+    try:
+        path = _confined_default_file(home)
+    except (OSError, ValueError):
+        return DEFAULT_BUILTIN_PIPELINE
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             data = {}
         if isinstance(data, dict):
             name = str(data.get("default") or "").strip().lower()
@@ -93,8 +142,8 @@ def _pipeline_exists(home: Path, name: str) -> bool:
     if name in BUILTIN_PIPELINES:
         return True
     try:
-        return _template_path(home, name).is_file()
-    except ValueError:
+        return get_pipeline(home, name) is not None
+    except (OSError, ValueError):
         return False
 
 
@@ -110,7 +159,7 @@ def get_pipeline(home: Path, name: str) -> PipelineDefinition | None:
         return None
     if not path.is_file():
         return None
-    defn = pipeline_from_yaml(path.read_text(encoding="utf-8"), name_override=slug)
+    defn = _parse_pipeline_yaml(path.read_text(encoding="utf-8"), name_override=slug)
     return defn.model_copy(update={"builtin": False})
 
 
@@ -148,7 +197,10 @@ def list_pipelines(home: Path) -> list[dict[str, Any]]:
     for preset in BUILTIN_PIPELINES.values():
         rows.append(_entry(preset))
 
-    root_raw = pipelines_dir(home)
+    try:
+        root_raw = _confined_subdir(home, ("config", "pipelines"))
+    except (OSError, ValueError):
+        return rows
     if root_raw.is_dir():
         root = root_raw.resolve()
         for path in sorted(root.glob("*.yaml")):
@@ -167,7 +219,9 @@ def list_pipelines(home: Path) -> list[dict[str, Any]]:
             if slug in BUILTIN_PIPELINES or not SAFE_PIPELINE_NAME_RE.match(slug):
                 continue
             try:
-                defn = pipeline_from_yaml(resolved.read_text(encoding="utf-8"), name_override=slug)
+                defn = _parse_pipeline_yaml(
+                    resolved.read_text(encoding="utf-8"), name_override=slug
+                )
             except (OSError, ValueError):
                 continue
             rows.append(_entry(defn))
@@ -195,6 +249,7 @@ def save_pipeline(
 
 def set_default_pipeline(home: Path, name: str) -> str:
     slug = str(name or "").strip().lower()
+    default_target = _confined_default_file(home)
     defn = get_pipeline(home, slug)
     if defn is None:
         raise FileNotFoundError(f"pipeline not found: {name!r}")
@@ -202,7 +257,7 @@ def set_default_pipeline(home: Path, name: str) -> str:
     if not val.valid:
         raise ValueError("cannot set invalid pipeline as default: " + "; ".join(val.errors))
     _write_atomic(
-        _default_file(home),
+        default_target,
         json.dumps({"default": slug}, ensure_ascii=False, indent=2) + "\n",
     )
     return slug
@@ -239,7 +294,7 @@ def resolve_pipeline(
     if allow_file_path:
         cand = Path(token).expanduser()
         if cand.is_file() and cand.suffix.lower() in {".yaml", ".yml"}:
-            defn = pipeline_from_yaml(cand.read_text(encoding="utf-8"))
+            defn = _parse_pipeline_yaml(cand.read_text(encoding="utf-8"))
             return defn, validate_pipeline(defn, catalog)
     else:
         if (
@@ -267,6 +322,10 @@ def build_runtime_manifest(
     defn, val = resolve_pipeline(home, ref, allow_file_path=allow_file_path)
     if not val.valid:
         raise ValueError(f"pipeline {defn.name!r} failed validation: " + "; ".join(val.errors))
+    try:
+        rules_root = str(_confined_subdir(home, ("workflows", "custom_rules")).resolve())
+    except (OSError, ValueError):
+        rules_root = ""
     return {
         "schema": "bacmap.pipeline_runtime/1",
         "pipeline_name": defn.name,
@@ -276,5 +335,5 @@ def build_runtime_manifest(
         "compiled_config": dict(val.compiled_config),
         "custom_smk_files": list(val.custom_smk_files),
         "custom_targets": dict(val.custom_targets),
-        "custom_rules_root": str(custom_rules_dir(home).resolve()),
+        "custom_rules_root": rules_root,
     }

@@ -16,7 +16,11 @@ from typing import Literal
 from uuid import uuid4
 
 from bacmap.research import figure_checks, recipes
-from bacmap.research.claims import validate_evidence_references
+from bacmap.research.claims import (
+    _finite_nonneg_int,
+    _table_positive_total,
+    validate_evidence_references,
+)
 from bacmap.research.figures import (
     FigureArtifact,
     FigureSpec,
@@ -49,6 +53,7 @@ from bacmap.research.models import (
     ResearchRequestStatus,
     SessionStatus,
     SessionView,
+    StatResult,
     Study,
 )
 from bacmap.research.render import (
@@ -62,31 +67,85 @@ from bacmap.research.render import (
 )
 from bacmap.research.stats import analyze_amr_association
 from bacmap.research.store import (
+    SENSITIVE_METADATA_FIELDS,
     ResearchObjectStore,
     ResearchStore,
     compute_cohort_snapshot_hash,
     compute_plan_hash,
+    red_cohort_member_ids,
     research_transaction,
     run_belongs_to_cohort,
+    safe_confined_path,
+    safe_entity_root,
+)
+from bacmap.research.store import (
+    required_metadata_data_class as _required_metadata_data_class,
 )
 from bacmap.store import runs
 from bacmap.tools.spec import DataClass
 
-_SENSITIVE_METADATA_FIELDS = frozenset(
+_SENSITIVE_METADATA_FIELDS = SENSITIVE_METADATA_FIELDS
+
+_PROTECTED_HOME_DIRS = frozenset({"data", "accounts", "logs", "refs", "runs", "workflows"})
+_PROTECTED_FILENAMES = frozenset(
+    {"config.toml", "config.local.yaml", "personal.json", "samples.tsv"}
+)
+_PROTECTED_SUFFIXES = frozenset(
     {
-        "isolation_date",
-        "city",
-        "district",
-        "facility",
-        "hospital",
-        "patient_gender",
-        "symptoms",
-        "diagnosis",
-        "outcome",
-        "submitting_lab",
-        "cluster_note",
+        ".sqlite",
+        ".sqlite3",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".env",
+        ".key",
+        ".pem",
     }
 )
+_ALLOWED_CODE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".r",
+        ".sh",
+        ".jl",
+        ".js",
+        ".ts",
+        ".mjs",
+        ".cjs",
+        ".qmd",
+        ".rmd",
+        ".ipynb",
+        ".m",
+        ".pl",
+        ".awk",
+        ".txt",
+    }
+)
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _merge_scope_field(name: str, *values: object) -> str:
@@ -116,21 +175,6 @@ def _string_id_list(value: object) -> list[str]:
                     out.append(text)
         return list(dict.fromkeys(out))
     return []
-
-
-def _required_metadata_data_class(spec: dict) -> int:
-    exposures = spec.get("exposures") if isinstance(spec, dict) else None
-    if not isinstance(exposures, list):
-        return 0
-    for item in exposures:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("kind") or "").strip().casefold() != "metadata":
-            continue
-        field = str(item.get("name") or item.get("test_name") or "").strip().casefold()
-        if field in _SENSITIVE_METADATA_FIELDS:
-            return int(DataClass.D4)
-    return 0
 
 
 @dataclass(frozen=True)
@@ -348,9 +392,8 @@ class ResearchService:
             else SessionStatus.REVIEW_REQUIRED
         )
         label = "TEST/UNVERIFIED" if status is SessionStatus.COMPLETE_TEST else "REVIEW REQUIRED"
-        outdir = self.home / "research" / session_id
+        outdir = self._session_outdir(session_id)
         try:
-            outdir.mkdir(parents=True, exist_ok=True)
             fig_path = outdir / "figure.svg"
             report_path = outdir / "report.md"
             manuscript_path = outdir / "manuscript.md"
@@ -486,7 +529,7 @@ class ResearchService:
             else SessionStatus.REVIEW_REQUIRED
         )
         label = "TEST/UNVERIFIED" if status is SessionStatus.COMPLETE_TEST else "REVIEW REQUIRED"
-        outdir = self.home / "research" / session_id
+        outdir = self._session_outdir(session_id)
         payload = {
             "analysis_type": spec.get("analysis_type", "association"),
             "spec": spec,
@@ -496,7 +539,6 @@ class ResearchService:
             "p1": False,
         }
         try:
-            outdir.mkdir(parents=True, exist_ok=True)
             with self._bound() as svc:
                 with svc._store() as store:
                     session = store.create_session(
@@ -632,17 +674,31 @@ class ResearchService:
                 session = store.get_session(session_id)
             except KeyError as exc:
                 raise ResearchError("not_found", f"no such research session: {session_id}") from exc
+            try:
+                session_root = safe_entity_root(
+                    self.home / "research",
+                    session.session_id,
+                    "session",
+                    anchor=self.home,
+                )
+            except ValueError as exc:
+                raise ResearchError(
+                    "not_found",
+                    f"artifact {kind!r} not found for session {session.session_id}",
+                ) from exc
+            unres_root = self.home / "research" / session.session_id
             for art in store.list_artifacts(session_id):
                 if art.kind is k:
-                    path = Path(art.path)
-                    if path.is_symlink():
-                        continue
                     try:
-                        resolved = path.resolve()
-                    except (OSError, RuntimeError):
+                        resolved = safe_confined_path(
+                            session_root,
+                            art.path,
+                            unres_root=unres_root,
+                            label="artifact",
+                        )
+                    except ValueError:
                         continue
-                    session_root = (self.home / "research" / session.session_id).resolve()
-                    if resolved.is_file() and resolved.is_relative_to(session_root):
+                    if resolved.is_file():
                         if _sha256(resolved) != art.sha256:
                             raise ResearchError(
                                 "conflict",
@@ -662,19 +718,28 @@ class ResearchService:
             except KeyError as exc:
                 raise ResearchError("not_found", f"no such research session: {session_id}") from exc
             stat = store.get_stat(session_id)
+            try:
+                session_root = safe_entity_root(
+                    self.home / "research",
+                    session.session_id,
+                    "session",
+                    anchor=self.home,
+                )
+            except ValueError as exc:
+                raise ResearchError("validation_error", str(exc)) from exc
+            unres_root = self.home / "research" / session.session_id
             for art in store.list_artifacts(session_id):
                 if art.kind is ArtifactKind.FIGURE_SPEC:
-                    path = Path(art.path)
-                    if path.is_symlink():
-                        continue
                     try:
-                        resolved = path.resolve()
-                    except (OSError, RuntimeError):
+                        resolved = safe_confined_path(
+                            session_root,
+                            art.path,
+                            unres_root=unres_root,
+                            label="figure_spec",
+                        )
+                    except ValueError:
                         continue
-                    session_root = (self.home / "research" / session.session_id).resolve()
-                    if not resolved.is_file() or not resolved.is_relative_to(
-                        session_root
-                    ):
+                    if not resolved.is_file():
                         continue
                     if _sha256(resolved) != art.sha256:
                         raise ResearchError(
@@ -687,16 +752,104 @@ class ResearchService:
             raise ResearchError("not_found", f"session {session_id} has no statistics")
         return build_association_spec(session, stat)
 
-    def _home_path(self, raw: str | Path, what: str) -> Path:
+    def _session_outdir(self, session_id: str) -> Path:
+        research_dir = self.home / "research"
+        if research_dir.is_symlink():
+            raise ResearchError("validation_error", "research root cannot be a symlink")
+        research_dir.mkdir(parents=True, exist_ok=True)
         try:
-            resolved = Path(raw).expanduser().resolve()
+            outdir = safe_entity_root(
+                research_dir, session_id, "session", anchor=self.home
+            )
+        except ValueError as exc:
+            raise ResearchError("validation_error", str(exc)) from exc
+        outdir.mkdir(parents=True, exist_ok=True)
+        return outdir
+
+    def _drafts_outdir(self, session_id: str) -> Path:
+        session_root = self._session_outdir(session_id)
+        try:
+            drafts_dir = safe_entity_root(
+                session_root, "drafts", "figure drafts", anchor=self.home
+            )
+        except ValueError as exc:
+            raise ResearchError("validation_error", str(exc)) from exc
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        return drafts_dir
+
+    def _reject_symlink_traversal(
+        self, raw_path: Path, resolved: Path, root: Path, what: str
+    ) -> None:
+        if raw_path.is_symlink():
+            raise ResearchError(
+                "validation_error", f"{what} path cannot be a symlink"
+            )
+        for anchor in (root, self.home):
+            try:
+                raw_rel = raw_path.relative_to(anchor)
+            except ValueError:
+                continue
+            cursor = anchor
+            for part in raw_rel.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ResearchError(
+                        "validation_error", f"{what} path traverses a symlink"
+                    )
+        cursor = root
+        for part in resolved.relative_to(root).parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ResearchError(
+                    "validation_error", f"{what} path traverses a symlink"
+                )
+
+    def _home_path(
+        self, raw: str | Path, what: str, *, session_id: str = ""
+    ) -> Path:
+        raw_path = Path(raw).expanduser()
+        try:
+            root = self.home.resolve()
+            resolved = raw_path.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             raise ResearchError("validation_error", f"invalid {what} path") from exc
-        root = self.home.resolve()
-        if resolved != root and root not in resolved.parents:
+        if resolved == root or root not in resolved.parents:
             raise ResearchError(
                 "validation_error",
                 f"{what} path must be inside the bacmap home directory",
+            )
+        self._reject_symlink_traversal(raw_path, resolved, root, what)
+        parts = resolved.relative_to(root).parts
+        top = parts[0]
+        if top in _PROTECTED_HOME_DIRS:
+            raise ResearchError(
+                "validation_error",
+                f"{what} path cannot reference protected bacmap directory: {top}",
+            )
+        if top == "research":
+            allowed_sub = {"uploads", session_id} if session_id else {"uploads"}
+            if len(parts) < 2 or parts[1] not in allowed_sub:
+                raise ResearchError(
+                    "validation_error",
+                    f"{what} path cannot reference another research session or "
+                    "protected research directory",
+                )
+        name_lower = resolved.name.lower()
+        suffix_lower = resolved.suffix.lower()
+        if (
+            name_lower in _PROTECTED_FILENAMES
+            or suffix_lower in _PROTECTED_SUFFIXES
+            or ".sqlite" in name_lower
+        ):
+            raise ResearchError(
+                "validation_error",
+                f"{what} path cannot reference configuration, database, or "
+                "credential files",
+            )
+        if what == "code" and suffix_lower not in _ALLOWED_CODE_SUFFIXES:
+            raise ResearchError(
+                "validation_error",
+                f"unsupported figure script file extension: {resolved.suffix or '(none)'}",
             )
         return resolved
 
@@ -715,10 +868,16 @@ class ResearchService:
         view = self.get_session(session_id)
         if view.stat is None:
             raise ResearchError("not_found", f"session {session_id} has no statistics")
-        safe_output = self._home_path(output, "output")
-        safe_code = self._home_path(code, "code") if code is not None else None
+        safe_output = self._home_path(output, "output", session_id=session_id)
+        safe_code = (
+            self._home_path(code, "code", session_id=session_id)
+            if code is not None
+            else None
+        )
         if spec_path is not None:
-            spec = load_spec(self._home_path(spec_path, "spec"))
+            spec = load_spec(
+                self._home_path(spec_path, "spec", session_id=session_id)
+            )
             if spec.kind == "forest":
                 canonical = build_forest_spec(view.session, view.stat)
             elif spec.kind == "flow":
@@ -788,8 +947,7 @@ class ResearchService:
             )
         except ValueError as exc:
             raise ResearchError("validation_error", str(exc)) from exc
-        outdir = self.home / "research" / session_id
-        outdir.mkdir(parents=True, exist_ok=True)
+        outdir = self._session_outdir(session_id)
         token = f"{artifact.output_sha256[:8]}-{uuid4().hex[:8]}"
         src = Path(artifact.output)
         dest = (
@@ -801,7 +959,7 @@ class ResearchService:
         try:
             if src != dest:
                 existed = dest.exists()
-                shutil.copy2(src, dest)
+                _atomic_copy(src, dest)
                 if not existed:
                     created_paths.append(dest)
             updates: dict[str, str] = {"output": str(dest)}
@@ -814,7 +972,7 @@ class ResearchService:
                 )
                 if code_src != code_dest:
                     existed = code_dest.exists()
-                    shutil.copy2(code_src, code_dest)
+                    _atomic_copy(code_src, code_dest)
                     if not existed:
                         created_paths.append(code_dest)
                 updates["code_path"] = str(code_dest)
@@ -823,7 +981,7 @@ class ResearchService:
             manifest = json.dumps(
                 artifact.model_dump(mode="json", by_alias=True), ensure_ascii=False, indent=2
             )
-            manifest_path.write_text(manifest + "\n", encoding="utf-8")
+            _atomic_write_bytes(manifest_path, (manifest + "\n").encode("utf-8"))
             created_paths.append(manifest_path)
             with self._bound() as svc, svc._store() as store:
                 store.put_artifact(
@@ -866,7 +1024,7 @@ class ResearchService:
     ) -> FigureDraft:
         """Record an intermediate figure draft with its hash and note."""
         view = self.get_session(session_id)
-        source = self._home_path(output, "draft")
+        source = self._home_path(output, "draft", session_id=session_id)
         if not source.is_file():
             raise ResearchError("validation_error", f"draft not found: {source}")
         problems = [
@@ -880,12 +1038,13 @@ class ResearchService:
                 "figure draft failed quality gate: " + "; ".join(problems),
             )
         digest = _sha256(source)
-        outdir = self.home / "research" / session_id / "drafts"
-        outdir.mkdir(parents=True, exist_ok=True)
+        outdir = self._drafts_outdir(session_id)
         dest = outdir / f"draft-{digest[:8]}{source.suffix.lower()}"
+        if dest.is_symlink():
+            raise ResearchError("validation_error", f"draft path cannot be a symlink: {dest}")
         existed = dest.exists()
         if source != dest:
-            shutil.copy2(source, dest)
+            _atomic_copy(source, dest)
         try:
             draft = FigureDraft(
                 draft_id=f"fd-{uuid4().hex[:12]}",
@@ -979,6 +1138,31 @@ class ResearchService:
                 raise ResearchError(
                     "conflict", f"draft {draft_id} is already {draft.status.value}"
                 )
+            try:
+                session_root = safe_entity_root(
+                    svc.home / "research",
+                    draft.session_id,
+                    "session",
+                    anchor=svc.home,
+                )
+                drafts_root = safe_entity_root(
+                    session_root, "drafts", "figure drafts", anchor=svc.home
+                )
+                draft_file = safe_confined_path(
+                    drafts_root,
+                    draft.path,
+                    unres_root=svc.home / "research" / draft.session_id / "drafts",
+                    label="draft",
+                )
+            except ValueError as exc:
+                raise ResearchError("validation_error", str(exc)) from exc
+            if not draft_file.is_file():
+                raise ResearchError("not_found", f"draft file missing: {draft_id}")
+            if _sha256(draft_file) != draft.sha256:
+                raise ResearchError(
+                    "conflict",
+                    f"draft {draft_id} failed SHA256 verification",
+                )
             outdir = svc.home / "research" / draft.session_id
             before = (
                 {p.resolve() for p in outdir.rglob("*") if p.is_file()}
@@ -987,7 +1171,7 @@ class ResearchService:
             )
             artifact = svc.attach_figure(
                 draft.session_id,
-                draft.path,
+                draft_file,
                 code=code_path,
                 renderer="agent-script",
                 recipe_id=recipe_id or "custom",
@@ -1022,6 +1206,28 @@ class ResearchService:
         except ValueError as exc:
             raise ResearchError("conflict", str(exc)) from exc
 
+    def _render_builtin_recipe_svg(
+        self, session: AnalysisSession, stat: StatResult, recipe_id: str
+    ) -> tuple[FigureSpec, str]:
+        if recipe_id == "association_bar":
+            spec = build_association_spec(session, stat)
+            return spec, render_association_svg(spec)
+        if recipe_id == "forest":
+            spec = build_forest_spec(session, stat)
+            return spec, render_forest_svg(spec)
+        if recipe_id == "strobe_flow":
+            run = runs.read_run(session.run_id, self.home / "runs.sqlite")
+            if run is None:
+                raise ResearchError("not_found", f"no such run: {session.run_id}")
+            cohort_note = f"cohort {session.cohort_id}" if session.cohort_id else ""
+            spec = build_flow_spec(
+                session, stat, run_strains=len(run.strain_ids), cohort_note=cohort_note
+            )
+            return spec, render_flow_svg(spec)
+        raise ResearchError(  # pragma: no cover - guarded by registry
+            "validation_error", f"recipe {recipe_id} has no builtin renderer"
+        )
+
     def render_figure(
         self,
         session_id: str,
@@ -1053,55 +1259,54 @@ class ResearchService:
         view = self.get_session(session_id)
         if view.stat is None:
             raise ResearchError("not_found", f"session {session_id} has no statistics")
-        session, stat = view.session, view.stat
-        if recipe_id == "association_bar":
-            spec = build_association_spec(session, stat)
-            svg = render_association_svg(spec)
-        elif recipe_id == "forest":
-            spec = build_forest_spec(session, stat)
-            svg = render_forest_svg(spec)
-        elif recipe_id == "strobe_flow":
-            run = runs.read_run(session.run_id, self.home / "runs.sqlite")
-            if run is None:
-                raise ResearchError("not_found", f"no such run: {session.run_id}")
-            cohort_note = ""
-            if session.cohort_id:
-                cohort_note = f"cohort {session.cohort_id}"
-            spec = build_flow_spec(
-                session, stat, run_strains=len(run.strain_ids), cohort_note=cohort_note
-            )
-            svg = render_flow_svg(spec)
-        else:  # pragma: no cover - guarded by the registry above
-            raise ResearchError("validation_error", f"recipe {recipe_id} has no builtin renderer")
+        spec, svg = self._render_builtin_recipe_svg(view.session, view.stat, recipe_id)
 
-        outdir = self.home / "research" / session_id
-        outdir.mkdir(parents=True, exist_ok=True)
+        outdir = self._session_outdir(session_id)
         path = outdir / f"figure_{recipe_id}.svg"
-        path.write_text(svg, encoding="utf-8")
-        digest = _sha256(path)
+        if path.is_symlink():
+            raise ResearchError(
+                "validation_error", f"figure output cannot be a symlink: {path}"
+            )
+        previous_bytes: bytes | None = path.read_bytes() if path.is_file() else None
+        tmp_path = outdir / f".figure_{recipe_id}.{uuid4().hex}.tmp"
+        svg_bytes = svg.encode("utf-8")
+        digest = hashlib.sha256(svg_bytes).hexdigest()
         created_at = datetime.now(UTC).isoformat()
-        with ResearchStore(self.home) as store:
-            store.put_artifact(
-                Artifact(
-                    session_id=session_id,
-                    kind=ArtifactKind.FIGURE,
-                    path=str(path),
-                    sha256=digest,
-                    created_at=created_at,
+        replaced = False
+        try:
+            tmp_path.write_bytes(svg_bytes)
+            with self._bound() as svc, svc._store() as store:
+                store.put_artifact(
+                    Artifact(
+                        session_id=session_id,
+                        kind=ArtifactKind.FIGURE,
+                        path=str(path),
+                        sha256=digest,
+                        created_at=created_at,
+                    )
                 )
-            )
-            store.ledger(
-                session_id,
-                "figure.rendered",
-                actor,
-                {
-                    "recipe_id": recipe_id,
-                    "renderer": "bacmap-deterministic",
-                    "path": str(path),
-                    "sha256": digest,
-                    "spec_sha256": spec_sha256(spec),
-                },
-            )
+                store.ledger(
+                    session_id,
+                    "figure.rendered",
+                    actor,
+                    {
+                        "recipe_id": recipe_id,
+                        "renderer": "bacmap-deterministic",
+                        "path": str(path),
+                        "sha256": digest,
+                        "spec_sha256": spec_sha256(spec),
+                    },
+                )
+                os.replace(tmp_path, path)
+                replaced = True
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            if replaced:
+                if previous_bytes is not None:
+                    _atomic_write_bytes(path, previous_bytes)
+                else:
+                    path.unlink(missing_ok=True)
+            raise
         return {
             "session_id": session_id,
             "recipe_id": recipe_id,
@@ -1111,7 +1316,7 @@ class ResearchService:
         }
 
     def ledger(self, session_id: str) -> list[dict]:
-        with ResearchStore(self.home) as store:
+        with self._store() as store:
             return store.list_ledger(session_id)
 
 
@@ -1162,6 +1367,13 @@ class ResearchObjectService:
         self, study_id: str, members: list[dict], rules: dict | None = None,
         name: str = "", actor: str = "cli",
     ) -> Cohort:
+        red_hits = red_cohort_member_ids(self.home, members)
+        if red_hits:
+            raise ResearchError(
+                "validation_error",
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                + ", ".join(red_hits),
+            )
         with self._bound() as svc, svc._object_store() as store:
             try:
                 cohort = store.create_cohort(
@@ -1179,8 +1391,9 @@ class ResearchObjectService:
     def preview_cohort(
         self, study_id: str, members: list[dict], rules: dict | None = None
     ) -> dict:
-        """Cohort 预检：重复成员、缺失 run、孤立数据集；不写库。"""
+        """Cohort 预检：空队列/空 isolate/重复成员/缺失 run/不匹配/红灯；不写库。"""
         from bacmap.research.models import CohortMember
+        from bacmap.research.store import _run_identifier_set
         from bacmap.store import runs
 
         with self._object_store() as store:
@@ -1190,26 +1403,62 @@ class ResearchObjectService:
         seen_ds: set[str] = set()
         dup_iso: list[str] = []
         dup_ds: list[str] = []
+        blank_isolates = 0
         missing_runs: list[str] = []
+        mismatched_members: list[str] = []
+        checked_runs: dict[str, set[str] | None] = {}
         for m in parsed:
-            if m.isolate_id in seen_iso:
-                dup_iso.append(m.isolate_id)
-            seen_iso.add(m.isolate_id)
-            if m.dataset_id:
-                if m.dataset_id in seen_ds:
-                    dup_ds.append(m.dataset_id)
-                seen_ds.add(m.dataset_id)
-            if m.run_id and runs.read_run(m.run_id, self.home / "runs.sqlite") is None:
-                missing_runs.append(m.run_id)
+            iso = m.isolate_id.strip()
+            ds = m.dataset_id.strip()
+            run_id = m.run_id.strip()
+            if not iso:
+                blank_isolates += 1
+            else:
+                if iso in seen_iso:
+                    dup_iso.append(iso)
+                seen_iso.add(iso)
+            if ds:
+                if ds in seen_ds:
+                    dup_ds.append(ds)
+                seen_ds.add(ds)
+            if run_id:
+                if run_id not in checked_runs:
+                    run = runs.read_run(run_id, self.home / "runs.sqlite")
+                    if run is None:
+                        checked_runs[run_id] = None
+                    else:
+                        run_strains = list(getattr(run, "strain_ids", []) or [])
+                        checked_runs[run_id] = _run_identifier_set(
+                            self.home, run_strains
+                        )
+                run_id_set = checked_runs[run_id]
+                if run_id_set is None:
+                    missing_runs.append(run_id)
+                elif iso or ds:
+                    member_ids = {value for value in (iso, ds) if value}
+                    if not (member_ids & run_id_set):
+                        mismatched_members.append(f"{iso or ds} not in run {run_id}")
+        red_qc_strains = red_cohort_member_ids(self.home, parsed)
         return {
             "n_members": len(parsed),
             "n_isolates": len(seen_iso),
             "n_datasets": len(seen_ds),
             "duplicate_isolates": dup_iso,
             "duplicate_datasets": dup_ds,
+            "blank_isolates": blank_isolates,
             "missing_runs": missing_runs,
+            "mismatched_members": mismatched_members,
+            "red_qc_strains": red_qc_strains,
             "rules": rules or {},
-            "ok": not (dup_iso or dup_ds or missing_runs),
+            "ok": bool(parsed)
+            and not (
+                dup_iso
+                or dup_ds
+                or blank_isolates
+                or missing_runs
+                or mismatched_members
+                or red_qc_strains
+            ),
         }
 
     def freeze_cohort(self, cohort_id: str, actor: str = "cli") -> Cohort:
@@ -1287,7 +1536,7 @@ class ResearchObjectService:
                 raise ResearchError("not_found", str(exc)) from exc
             try:
                 refs = validate_evidence_references(
-                    svc.home, study, evidence_dict
+                    svc.home, study, evidence_dict, conn=store._conn
                 )
             except ValueError as exc:
                 raise ResearchError("validation_error", str(exc)) from exc
@@ -1361,12 +1610,9 @@ class ResearchObjectService:
             except ValueError as exc:
                 raise ResearchError("validation_error", str(exc)) from exc
             if view.stat is not None:
-                table_total = sum(
-                    int(value)
-                    for value in view.stat.table.values()
-                    if isinstance(value, (int, float))
-                )
-                if int(view.stat.n) <= 0 or table_total <= 0:
+                stat_n = _finite_nonneg_int(view.stat.n)
+                table_total = _table_positive_total(view.stat.table)
+                if stat_n is None or stat_n <= 0 or table_total <= 0:
                     raise ResearchError(
                         "validation_error",
                         f"session {session_id} has no analyzable evidence "
@@ -1379,13 +1625,8 @@ class ResearchObjectService:
                 }
             elif view.result is not None and view.result.rows:
                 if not any(
-                    int(row.n) > 0
-                    and sum(
-                        int(value)
-                        for value in row.table.values()
-                        if isinstance(value, (int, float))
-                    )
-                    > 0
+                    (_finite_nonneg_int(row.n) or 0) > 0
+                    and _table_positive_total(row.table) > 0
                     for row in view.result.rows
                 ):
                     raise ResearchError(
@@ -1420,23 +1661,37 @@ class ResearchObjectService:
         )
 
         with self._object_store() as store:
+            shared_conn = store._conn
             claim = store.get_claim(claim_id)
             edges = store.list_edges_for_id(claim_id)
             ledger = store.list_ledger("claim", claim_id, limit=None)
-        try:
-            max_class = claim_max_data_class(self.home, claim)
-        except KeyError as exc:
-            raise ResearchError("not_found", str(exc)) from exc
-        if max_class > 2:
-            raise ResearchError(
-                "validation_error",
-                f"claim {claim_id} evidence data_class=D{max_class} exceeds D2; "
-                "claim evidence export is limited to D0-D2",
-            )
-        evidence = claim.evidence or {}
-        refs = extract_evidence_refs(evidence)
-        missing_evidence: list[str] = []
-        with self._object_store() as store:
+            try:
+                max_class = claim_max_data_class(
+                    self.home, claim, conn=shared_conn
+                )
+            except KeyError as exc:
+                raise ResearchError("not_found", str(exc)) from exc
+            if max_class > 2:
+                raise ResearchError(
+                    "validation_error",
+                    f"claim {claim_id} evidence data_class=D{max_class} exceeds D2; "
+                    "claim evidence export is limited to D0-D2",
+                )
+            evidence = claim.evidence or {}
+            refs = extract_evidence_refs(evidence)
+            missing_evidence: list[str] = []
+            for cohort_id in refs.cohort_ids:
+                try:
+                    cohort = store.get_cohort(cohort_id)
+                except KeyError:
+                    missing_evidence.append(f"cohort:{cohort_id} is missing")
+                    continue
+                if cohort.study_id != claim.study_id:
+                    raise ResearchError(
+                        "validation_error",
+                        f"claim {claim_id} evidence cohort {cohort_id} belongs to study "
+                        f"{cohort.study_id}, not {claim.study_id}",
+                    )
             for plan_id in refs.plan_ids:
                 try:
                     plan = store.get_plan(plan_id)
@@ -1464,107 +1719,103 @@ class ResearchObjectService:
                         f"belongs to study {experiment.study_id}, "
                         f"not {claim.study_id}",
                     )
-        for run_id in refs.run_ids:
-            if runs.read_run(run_id, self.home / "runs.sqlite") is None:
-                missing_evidence.append(f"run:{run_id} is missing")
-        report_payload = None
-        from bacmap.research.hotspots import HotspotStore
+            for run_id in refs.run_ids:
+                if runs.read_run(run_id, self.home / "runs.sqlite") is None:
+                    missing_evidence.append(f"run:{run_id} is missing")
+            report_payload = None
+            if refs.report_ids:
+                from bacmap.research.hotspots import HotspotStore
 
-        with HotspotStore(self.home) as hotspot_store:
-            for report_id in refs.report_ids:
+                with HotspotStore(self.home, conn=shared_conn) as hotspot_store:
+                    for report_id in refs.report_ids:
+                        try:
+                            report, actual = _load_verified_report(
+                                self.home, report_id, conn=shared_conn
+                            )
+                        except KeyError as exc:
+                            if "outside" in str(exc):
+                                raise ResearchError("validation_error", str(exc)) from exc
+                            missing_evidence.append(f"report:{report_id} is missing")
+                            continue
+                        except ValueError as exc:
+                            raise ResearchError("conflict", str(exc)) from exc
+                        if refs.hotspot_id and report.hotspot_id != refs.hotspot_id:
+                            raise ResearchError(
+                                "validation_error",
+                                f"claim {claim_id} report {report_id} belongs to hotspot "
+                                f"{report.hotspot_id}, not {refs.hotspot_id}",
+                            )
+                        if refs.report_sha256 and refs.report_sha256 != actual:
+                            raise ResearchError(
+                                "conflict",
+                                f"claim {claim_id} report_sha256 for {report_id} does not "
+                                f"match the report ({actual})",
+                            )
+                        promotion = hotspot_store.latest_promotion(report.hotspot_id)
+                        promoted_study = str(promotion.get("study_id") or "")
+                        if promoted_study and promoted_study != claim.study_id:
+                            raise ResearchError(
+                                "validation_error",
+                                f"claim {claim_id} hotspot {report.hotspot_id} is promoted to "
+                                f"study {promoted_study}, not {claim.study_id}",
+                            )
+                        if report_payload is None:
+                            report_payload = report.model_dump(mode="json")
+                            report_payload["download_url"] = (
+                                f"/api/v1/research/hotspots/{report.hotspot_id}/report.md"
+                                f"?report_id={report_id}"
+                            )
+            session_payload = None
+            session_service = ResearchService(self.home, conn=shared_conn)
+            for session_id in refs.session_ids:
                 try:
-                    report, actual = _load_verified_report(self.home, report_id)
-                except KeyError as exc:
-                    if "outside" in str(exc):
-                        raise ResearchError("validation_error", str(exc)) from exc
-                    missing_evidence.append(f"report:{report_id} is missing")
+                    view = session_service.get_session(session_id)
+                except ResearchError:
+                    missing_evidence.append(f"session:{session_id} is missing")
                     continue
-                except ValueError as exc:
-                    raise ResearchError("conflict", str(exc)) from exc
-                if refs.hotspot_id and report.hotspot_id != refs.hotspot_id:
+                if view.session.study_id != claim.study_id:
                     raise ResearchError(
                         "validation_error",
-                        f"claim {claim_id} report {report_id} belongs to hotspot "
-                        f"{report.hotspot_id}, not {refs.hotspot_id}",
+                        f"claim {claim_id} evidence session {session_id} belongs to study "
+                        f"{view.session.study_id or '(none)'}, not {claim.study_id}",
                     )
-                if refs.report_sha256 and refs.report_sha256 != actual:
-                    raise ResearchError(
-                        "conflict",
-                        f"claim {claim_id} report_sha256 for {report_id} does not "
-                        f"match the report ({actual})",
-                    )
-                promotion = hotspot_store.latest_promotion(report.hotspot_id)
-                promoted_study = str(promotion.get("study_id") or "")
-                if promoted_study and promoted_study != claim.study_id:
+                if (
+                    view.session.profile is ResearchProfile.OPEN_TEST
+                    or view.session.status is SessionStatus.COMPLETE_TEST
+                ):
                     raise ResearchError(
                         "validation_error",
-                        f"claim {claim_id} hotspot {report.hotspot_id} is promoted to "
-                        f"study {promoted_study}, not {claim.study_id}",
+                        f"claim {claim_id} evidence session {session_id} is "
+                        "open-test/TEST/UNVERIFIED",
                     )
-                if report_payload is None:
-                    report_payload = report.model_dump(mode="json")
-                    report_payload["download_url"] = (
-                        f"/api/v1/research/hotspots/{report.hotspot_id}/report.md"
-                        f"?report_id={report_id}"
+                if view.session.status is not SessionStatus.REVIEWED:
+                    raise ResearchError(
+                        "validation_error",
+                        f"claim {claim_id} evidence session {session_id} is "
+                        f"{view.session.status.value}; review it before citing",
                     )
-        session_payload = None
-        for session_id in refs.session_ids:
-            try:
-                view = ResearchService(self.home).get_session(session_id)
-            except ResearchError:
-                missing_evidence.append(f"session:{session_id} is missing")
-                continue
-            if view.session.study_id != claim.study_id:
-                raise ResearchError(
-                    "validation_error",
-                    f"claim {claim_id} evidence session {session_id} belongs to study "
-                    f"{view.session.study_id or '(none)'}, not {claim.study_id}",
-                )
-            if (
-                view.session.profile is ResearchProfile.OPEN_TEST
-                or view.session.status is SessionStatus.COMPLETE_TEST
-            ):
-                raise ResearchError(
-                    "validation_error",
-                    f"claim {claim_id} evidence session {session_id} is "
-                    "open-test/TEST/UNVERIFIED",
-                )
-            if view.session.status is not SessionStatus.REVIEWED:
-                raise ResearchError(
-                    "validation_error",
-                    f"claim {claim_id} evidence session {session_id} is "
-                    f"{view.session.status.value}; review it before citing",
-                )
-            if view.stat is not None:
-                stat_total = sum(
-                    int(value)
-                    for value in view.stat.table.values()
-                    if isinstance(value, (int, float))
-                )
-                if int(view.stat.n) <= 0 or stat_total <= 0:
+                if view.stat is not None:
+                    stat_n = _finite_nonneg_int(view.stat.n)
+                    stat_total = _table_positive_total(view.stat.table)
+                    if stat_n is None or stat_n <= 0 or stat_total <= 0:
+                        raise ResearchError(
+                            "validation_error",
+                            f"claim {claim_id} evidence session {session_id} has no "
+                            "analyzable evidence",
+                        )
+                elif view.result is None or not any(
+                    (_finite_nonneg_int(row.n) or 0) > 0
+                    and _table_positive_total(row.table) > 0
+                    for row in view.result.rows
+                ):
                     raise ResearchError(
                         "validation_error",
                         f"claim {claim_id} evidence session {session_id} has no "
                         "analyzable evidence",
                     )
-            elif view.result is None or not any(
-                int(row.n) > 0
-                and sum(
-                    int(value)
-                    for value in row.table.values()
-                    if isinstance(value, (int, float))
-                )
-                > 0
-                for row in view.result.rows
-            ):
-                raise ResearchError(
-                    "validation_error",
-                    f"claim {claim_id} evidence session {session_id} has no "
-                    "analyzable evidence",
-                )
-            if session_payload is None:
-                session_payload = view.model_dump(mode="json")
-        from bacmap.research.references import ReferenceService
+                if session_payload is None:
+                    session_payload = view.model_dump(mode="json")
+            ref_rows = store.list_claim_references_with_details(claim_id)
 
         return {
             "claim": claim.model_dump(mode="json"),
@@ -1572,7 +1823,7 @@ class ResearchObjectService:
             "ledger": ledger,
             "report": report_payload,
             "session": session_payload,
-            "references": ReferenceService(self.home).claim_references(claim_id),
+            "references": ref_rows,
             "missing_evidence": sorted(dict.fromkeys(missing_evidence)),
         }
 
@@ -1639,6 +1890,21 @@ class ResearchObjectService:
                     "conflict",
                     f"plan {plan_id} hash does not match the frozen cohort snapshot",
                 )
+            red_hits = red_cohort_member_ids(self.home, cohort.members)
+            if red_hits:
+                raise ResearchError(
+                    "conflict",
+                    "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                    + ", ".join(red_hits),
+                )
+            study = store.get_study(plan.study_id)
+            required_dc = _required_metadata_data_class(plan.spec)
+            if required_dc > int(study.data_class):
+                raise ResearchError(
+                    "validation_error",
+                    f"metadata exposure requires data_class=D{required_dc} but "
+                    f"study {study.study_id} is D{study.data_class}",
+                )
             for run_id in dict.fromkeys(cleaned_runs):
                 run = runs.read_run(run_id, self.home / "runs.sqlite")
                 if run is None:
@@ -1690,7 +1956,7 @@ class ResearchObjectService:
     def publication_readiness(self, study_id: str) -> dict:
         from bacmap.research.publication import publication_readiness
 
-        return publication_readiness(self.home, study_id)
+        return publication_readiness(self.home, study_id, conn=self._conn)
 
     def run_plan(  # noqa: C901
         self, plan_id: str, actor: str = "cli", profile: ResearchProfile | None = None
@@ -1729,6 +1995,21 @@ class ResearchObjectService:
                 raise ResearchError(
                     "conflict",
                     f"plan {plan_id} hash does not match the frozen cohort snapshot",
+                )
+            red_hits = red_cohort_member_ids(self.home, cohort.members)
+            if red_hits:
+                raise ResearchError(
+                    "conflict",
+                    "以下基因组未通过 CheckM2 质控（红色），禁止纳入研究队列："
+                    + ", ".join(red_hits),
+                )
+            study = store.get_study(plan.study_id)
+            required_dc = _required_metadata_data_class(plan.spec)
+            if required_dc > int(study.data_class):
+                raise ResearchError(
+                    "validation_error",
+                    f"metadata exposure requires data_class=D{required_dc} but "
+                    f"study {study.study_id} is D{study.data_class}",
                 )
             spec = plan.spec
             generic = bool(spec.get("exposures")) or spec.get("analysis_type") not in (
@@ -1827,6 +2108,14 @@ class ResearchRequestService:
     def _object_store(self) -> ResearchObjectStore:
         return ResearchObjectStore(self.home, conn=self._conn)
 
+    @contextmanager
+    def _bound(self) -> Iterator[sqlite3.Connection]:
+        if self._conn is not None:
+            yield self._conn
+        else:
+            with research_transaction(self.home) as conn:
+                yield conn
+
     def propose_request(
         self,
         question: str,
@@ -1857,7 +2146,7 @@ class ResearchRequestService:
             proposed_by=actor,
             created_at=datetime.now(UTC).isoformat(),
         )
-        with self._object_store() as store:
+        with self._bound() as conn, ResearchObjectStore(self.home, conn=conn) as store:
             return store.create_request(request)
 
     def list_requests(
@@ -1884,7 +2173,7 @@ class ResearchRequestService:
     ) -> ResearchRequest:
         created_dirs: list[Path] = []
         try:
-            with research_transaction(self.home) as conn:
+            with self._bound() as conn:
                 store = ResearchObjectStore(self.home, conn=conn)
                 try:
                     request = store.get_request(request_id)
@@ -2034,7 +2323,7 @@ class ResearchRequestService:
     def reject_request(
         self, request_id: str, *, actor: str = "web", note: str = ""
     ) -> ResearchRequest:
-        with research_transaction(self.home) as conn:
+        with self._bound() as conn:
             store = ResearchObjectStore(self.home, conn=conn)
             try:
                 request = store.get_request(request_id)

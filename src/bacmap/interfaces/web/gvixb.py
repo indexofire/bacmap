@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -117,6 +118,22 @@ def _switcher_views(
     return keep
 
 
+def _resolve_gvixb_asset_path(path: str) -> Path:
+    if "\x00" in path:
+        raise HTTPException(404, "asset not found")
+    base = (STATIC_DIR / "gvixb").resolve()
+    try:
+        target = (base / path).resolve()
+        is_file = target.is_file()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(404, "asset not found") from exc
+    if target != base and base not in target.parents:
+        raise HTTPException(404, "asset path outside gvixb")
+    if not is_file:
+        raise HTTPException(404, "asset not found")
+    return target
+
+
 def build_gvixb_routes(
     app: FastAPI, engine: Any, templates: Jinja2Templates
 ) -> None:
@@ -152,12 +169,7 @@ def build_gvixb_routes(
         """版本化静态资源：整棵 JS 模块图 URL 随版本变化，彻底绕过旧缓存。"""
         if version != _asset_version():
             raise HTTPException(404, "stale gvixb asset version")
-        base = (STATIC_DIR / "gvixb").resolve()
-        target = (base / path).resolve()
-        if target != base and base not in target.parents:
-            raise HTTPException(404, "asset path outside gvixb")
-        if not target.is_file():
-            raise HTTPException(404, "asset not found")
+        target = _resolve_gvixb_asset_path(path)
         return FileResponse(
             target, headers={"Cache-Control": "public, max-age=31536000, immutable"}
         )

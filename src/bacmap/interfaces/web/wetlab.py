@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import threading
 import uuid
 from pathlib import Path
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bacmap.interfaces.web.auth import principal_of, verify_csrf
 from bacmap.interfaces.web.rbac import Permission, require_permission
+from bacmap.store._sqlite import connect_sqlite
 from bacmap.store.import_jobs import ImportJobService
 from bacmap.store.lab_results import LabResultService
 from bacmap.store.strain_metadata import METADATA_FIELDS
@@ -26,7 +28,6 @@ from bacmap.store.users import Role
 from bacmap.store.wetlab_targets import (
     assign_target_version,
     target_exists,
-    target_owner,
     target_version,
 )
 from bacmap.tasks.engine.dbos_engine import DbosTaskEngine
@@ -205,20 +206,382 @@ def _row_target(row: Any) -> tuple[str, str] | None:
     return None
 
 
-def _effective_lab_subject(
-    home: Any, row: LabResultUpdate
+def _fetch_rows_by_ids(
+    conn: sqlite3.Connection,
+    tables: frozenset[str],
+    table: str,
+    id_column: str,
+    ids: set[str],
+) -> dict[str, dict[str, Any]]:
+    if table not in tables or not ids:
+        return {}
+    ordered = sorted(ids)
+    rows_out: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(ordered), 500):
+        chunk = ordered[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        fetched = conn.execute(
+            f'SELECT * FROM "{table}" WHERE "{id_column}" IN ({marks})',  # noqa: S608 — 表/列名来自本模块常量，值参数化
+            tuple(chunk),
+        ).fetchall()
+        for row in fetched:
+            rows_out[str(row[id_column])] = dict(row)
+    return rows_out
+
+
+def _lab_update_subject_from_row(
+    row: LabResultUpdate, current: dict[str, Any] | None
 ) -> tuple[str, str] | None:
-    """LabResultUpdate 生效后的 (subject_type, subject_id)；结果不存在返回 None。"""
-    with LabResultService(Path(home) / "data" / "bacmap.sqlite") as store:
-        current = store.get_by_id(row.result_id)
     if current is None:
         return None
-    subject_type = row.subject_type or current.subject_type or "isolate"
+    subject_type = row.subject_type or str(current.get("subject_type") or "isolate")
     if row.subject_id is not None:
         subject_id = row.subject_id.strip()
     else:
-        subject_id = (current.subject_id or current.strain_id).strip()
+        subject_id = str(
+            current.get("subject_id") or current.get("strain_id") or ""
+        ).strip()
     return subject_type, subject_id
+
+
+def _effective_lab_subject(
+    home: Any, row: LabResultUpdate
+) -> tuple[str, str] | None:
+    """LabResultUpdate 生效后的 (subject_type, subject_id)；只读查询，结果不存在返回 None。"""
+    db_path = Path(home) / "data" / "bacmap.sqlite"
+    if not db_path.is_file():
+        return None
+    conn = connect_sqlite(
+        db_path,
+        timeout=10.0,
+        wal=False,
+        foreign_keys=False,
+        row_factory=True,
+        read_only=True,
+    )
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lab_results'"
+        ).fetchone()
+        if has_table is None:
+            return None
+        current = conn.execute(
+            "SELECT * FROM lab_results WHERE id = ?", (row.result_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return _lab_update_subject_from_row(
+        row, dict(current) if current is not None else None
+    )
+
+
+def _collect_row_targets(
+    rows: list[Any],
+) -> tuple[set[str], set[str], set[str], set[str], set[str], list[LabResultUpdate]]:
+    specimen_ids: set[str] = set()
+    checked_specimen_ids: set[str] = set()
+    isolate_ids: set[str] = set()
+    library_ids: set[str] = set()
+    lab_ids: set[str] = set()
+    lab_updates: list[LabResultUpdate] = []
+    buckets: dict[str, set[str]] = {
+        "specimen": specimen_ids,
+        "isolate": isolate_ids,
+        "library": library_ids,
+        "lab": lab_ids,
+    }
+
+    def _add_specimen(sid: str) -> None:
+        if sid:
+            specimen_ids.add(sid)
+            checked_specimen_ids.add(sid)
+
+    for row in rows:
+        if isinstance(row, SpecimenCreate):
+            _add_specimen(row.specimen_id)
+        elif isinstance(row, SpecimenAssign):
+            _add_specimen(row.specimen_id)
+            isolate_ids.update(iid for iid in row.isolates if iid)
+            library_ids.update(did for did in row.datasets if did)
+        elif isinstance(row, LabResultUpdate):
+            if row.result_id:
+                lab_ids.add(row.result_id)
+            if row.subject_type is not None or row.subject_id is not None:
+                lab_updates.append(row)
+        elif isinstance(row, IsolateCreate):
+            if row.isolate_id:
+                isolate_ids.add(row.isolate_id)
+            _add_specimen(row.specimen_id)
+        else:
+            target = _row_target(row)
+            if target is not None and target[1]:
+                bucket = buckets.get(target[0])
+                if bucket is not None:
+                    bucket.add(target[1])
+                if target[0] == "specimen":
+                    checked_specimen_ids.add(target[1])
+    return (
+        specimen_ids,
+        checked_specimen_ids,
+        isolate_ids,
+        library_ids,
+        lab_ids,
+        lab_updates,
+    )
+
+
+def _find_conflicting_specimens(
+    conn: sqlite3.Connection,
+    home_path: Path,
+    tables: frozenset[str],
+    checked_specimen_ids: set[str],
+    username: str,
+) -> set[str]:
+    """Batch-detect specimens owning any child isolate (DB or samples.tsv) owned by another user."""
+    if not checked_specimen_ids or "isolates" not in tables:
+        return set()
+    iso_cols = {
+        str(r[1])
+        for r in conn.execute("PRAGMA table_info(isolates)").fetchall()
+    }
+    if "owner_user_id" not in iso_cols:
+        return set()
+    from bacmap.store.catalog import specimen_tsv_isolates
+
+    conflicting: set[str] = set()
+    ordered_specs = sorted(checked_specimen_ids)
+    for start in range(0, len(ordered_specs), 500):
+        chunk = ordered_specs[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        bad = conn.execute(
+            "SELECT DISTINCT specimen_id FROM isolates"  # noqa: S608 — 占位符数量由列表决定，值全部参数化
+            f" WHERE specimen_id IN ({marks})"
+            " AND owner_user_id IS NOT NULL"
+            " AND owner_user_id != ''"
+            " AND owner_user_id != ?",
+            (*chunk, username),
+        ).fetchall()
+        for row in bad:
+            conflicting.add(str(row[0]))
+
+    tsv_iso_to_specs: dict[str, set[str]] = {}
+    for sid in ordered_specs:
+        if sid in conflicting:
+            continue
+        for tsv_iso in specimen_tsv_isolates(home_path, sid):
+            tsv_iso_to_specs.setdefault(tsv_iso, set()).add(sid)
+    if tsv_iso_to_specs:
+        ordered_isos = sorted(tsv_iso_to_specs)
+        for start in range(0, len(ordered_isos), 500):
+            chunk = ordered_isos[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            bad_isos = conn.execute(
+                "SELECT isolate_id FROM isolates"  # noqa: S608 — 占位符数量由列表决定，值全部参数化
+                f" WHERE isolate_id IN ({marks})"
+                " AND owner_user_id IS NOT NULL"
+                " AND owner_user_id != ''"
+                " AND owner_user_id != ?",
+                (*chunk, username),
+            ).fetchall()
+            for row in bad_isos:
+                conflicting.update(tsv_iso_to_specs.get(str(row[0]), ()))
+    return conflicting
+
+
+class _OwnershipSnapshot:
+    """Single-connection read-only batched ownership resolver for ``assert_rows_owned``."""
+
+    def __init__(self, home_path: Path, rows: list[Any], username: str) -> None:  # noqa: C901 — 单次只读快照批量装配
+        from bacmap.store.catalog import (
+            IdentityConflictError,
+            isolate_tsv_specimen,
+            library_exists,
+            library_links,
+        )
+
+        self._username = username
+        (
+            specimen_ids,
+            checked_specimen_ids,
+            isolate_ids,
+            library_ids,
+            lab_ids,
+            lab_updates,
+        ) = _collect_row_targets(rows)
+
+        self.lib_exists: dict[str, bool] = {}
+        self.lib_links: dict[str, tuple[str, str]] = {}
+        for lid in sorted(library_ids):
+            self.lib_exists[lid] = library_exists(home_path, lid)
+            links = library_links(home_path, lid)
+            l_iso = links["isolate_id"]
+            l_spec = links["specimen_id"]
+            if l_iso:
+                tsv_spec = isolate_tsv_specimen(home_path, l_iso)
+                if l_spec and tsv_spec and l_spec != tsv_spec:
+                    raise IdentityConflictError(
+                        f"conflicting specimen link for isolate {l_iso!r}: "
+                        f"library={l_spec!r}, samples.tsv={tsv_spec!r}"
+                    )
+                if not l_spec and tsv_spec:
+                    l_spec = tsv_spec
+                isolate_ids.add(l_iso)
+            if l_spec:
+                specimen_ids.add(l_spec)
+            self.lib_links[lid] = (l_iso, l_spec)
+
+        self.lab_rows: dict[str, dict[str, Any]] = {}
+        self.iso_rows: dict[str, dict[str, Any]] = {}
+        self.spec_rows: dict[str, dict[str, Any]] = {}
+        self.iso_tsv_spec: dict[str, str] = {}
+        self.conflicting_specimens: set[str] = set()
+
+        db_path = home_path / "data" / "bacmap.sqlite"
+        if not db_path.is_file():
+            for iid in sorted(isolate_ids):
+                self.iso_tsv_spec[iid] = isolate_tsv_specimen(home_path, iid)
+            return
+
+        conn = connect_sqlite(
+            db_path,
+            timeout=10.0,
+            wal=False,
+            foreign_keys=False,
+            row_factory=True,
+            read_only=True,
+        )
+        try:
+            conn.execute("BEGIN")
+            tables = frozenset(
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            )
+            self.lab_rows = _fetch_rows_by_ids(
+                conn, tables, "lab_results", "id", lab_ids
+            )
+            for lab in self.lab_rows.values():
+                sub_type = str(lab.get("subject_type") or "isolate")
+                sub_id = str(lab.get("subject_id") or lab.get("strain_id") or "")
+                if sub_id:
+                    if sub_type == "specimen":
+                        specimen_ids.add(sub_id)
+                    else:
+                        isolate_ids.add(sub_id)
+            for upd in lab_updates:
+                eff = _lab_update_subject_from_row(upd, self.lab_rows.get(upd.result_id))
+                if eff is None or not eff[1]:
+                    continue
+                if eff[0] == "specimen":
+                    specimen_ids.add(eff[1])
+                    checked_specimen_ids.add(eff[1])
+                else:
+                    isolate_ids.add(eff[1])
+
+            for iid in sorted(isolate_ids):
+                tsv_spec = isolate_tsv_specimen(home_path, iid)
+                self.iso_tsv_spec[iid] = tsv_spec
+                if tsv_spec:
+                    specimen_ids.add(tsv_spec)
+
+            self.iso_rows = _fetch_rows_by_ids(
+                conn, tables, "isolates", "isolate_id", isolate_ids
+            )
+            for iid, iso_row in self.iso_rows.items():
+                db_spec = str(iso_row.get("specimen_id") or "")
+                tsv_spec = self.iso_tsv_spec.get(iid, "")
+                if tsv_spec and db_spec and tsv_spec != db_spec:
+                    raise IdentityConflictError(
+                        f"conflicting specimen link for isolate {iid!r}: "
+                        f"samples.tsv={tsv_spec!r}, isolates={db_spec!r}"
+                    )
+                if db_spec:
+                    specimen_ids.add(db_spec)
+            for l_iso, l_spec in self.lib_links.values():
+                if not l_iso or not l_spec:
+                    continue
+                linked_iso = self.iso_rows.get(l_iso)
+                if linked_iso is None:
+                    continue
+                db_spec = str(linked_iso.get("specimen_id") or "")
+                if db_spec and db_spec != l_spec:
+                    raise IdentityConflictError(
+                        f"conflicting specimen link for isolate {l_iso!r}: "
+                        f"samples.tsv={l_spec!r}, isolates={db_spec!r}"
+                    )
+
+            self.spec_rows = _fetch_rows_by_ids(
+                conn, tables, "specimens", "specimen_id", specimen_ids
+            )
+            self.conflicting_specimens = _find_conflicting_specimens(
+                conn, home_path, tables, checked_specimen_ids, username
+            )
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.close()
+
+    def exists(self, target_type: str, target_id: str) -> bool:
+        if target_type == "library":
+            return self.lib_exists.get(target_id, False)
+        if target_type == "specimen":
+            return target_id in self.spec_rows
+        if target_type == "isolate":
+            return target_id in self.iso_rows
+        if target_type == "lab":
+            return target_id in self.lab_rows
+        return False
+
+    def _specimen_owner(self, specimen_id: str) -> str:
+        row = self.spec_rows.get(specimen_id)
+        return str(row.get("owner_user_id") or "") if row is not None else ""
+
+    def _isolate_owner(self, isolate_id: str) -> str:
+        iso_row = self.iso_rows.get(isolate_id)
+        db_spec = str(iso_row.get("specimen_id") or "") if iso_row is not None else ""
+        eff_spec = self.iso_tsv_spec.get(isolate_id, "") or db_spec
+        spec_owner = self._specimen_owner(eff_spec) if eff_spec else ""
+        iso_owner = (
+            str(iso_row.get("owner_user_id") or "") if iso_row is not None else ""
+        )
+        return spec_owner or iso_owner or ""
+
+    def owner(self, target_type: str, target_id: str) -> str:
+        if target_type == "specimen":
+            return self._specimen_owner(target_id)
+        if target_type == "isolate":
+            return self._isolate_owner(target_id)
+        if target_type == "library":
+            l_iso, l_spec = self.lib_links.get(target_id, (target_id, ""))
+            iso_row = self.iso_rows.get(l_iso) if l_iso else None
+            db_spec = (
+                str(iso_row.get("specimen_id") or "") if iso_row is not None else ""
+            )
+            eff_spec = l_spec or db_spec
+            spec_owner = self._specimen_owner(eff_spec) if eff_spec else ""
+            iso_owner = (
+                str(iso_row.get("owner_user_id") or "")
+                if iso_row is not None
+                else ""
+            )
+            return spec_owner or iso_owner or ""
+        if target_type == "lab":
+            lab = self.lab_rows.get(target_id)
+            if lab is None:
+                return ""
+            sub_type = str(lab.get("subject_type") or "isolate")
+            sub_id = str(lab.get("subject_id") or lab.get("strain_id") or "")
+            if sub_type == "specimen":
+                return self._specimen_owner(sub_id)
+            return self._isolate_owner(sub_id)
+        return ""
+
+    def specimen_children_owned(self, specimen_id: str) -> bool:
+        return specimen_id not in self.conflicting_specimens
+
+    def effective_lab_subject(self, row: LabResultUpdate) -> tuple[str, str] | None:
+        return _lab_update_subject_from_row(row, self.lab_rows.get(row.result_id))
 
 
 def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  # noqa: C901 — 行类型分派内聚
@@ -229,22 +592,10 @@ def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  
     新建路径（SpecimenCreate/IsolateCreate 的新 ID）允许目标尚不存在；若 ID
     已存在仍必须归 username 所有。
     """
+    if not rows:
+        return []
     denied: list[str] = []
-
-    def _check_specimen_children(specimen_id: str) -> None:
-        from bacmap.store.specimens import SpecimenService
-
-        db = Path(home) / "data" / "bacmap.sqlite"
-        if not db.is_file():
-            return
-        with SpecimenService(db) as store:
-            children = store.isolates(specimen_id)
-        if any(
-            str(child.get("owner_user_id") or "")
-            and str(child.get("owner_user_id")) != username
-            for child in children
-        ):
-            denied.append(specimen_id)
+    snapshot = _OwnershipSnapshot(Path(home), rows, username)
 
     def _check(
         target_type: str, target_id: str, *, require_exists: bool = False
@@ -252,28 +603,36 @@ def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  
         if not target_id:
             denied.append(target_id)
             return
-        if require_exists and not target_exists(home, target_type, target_id):
+        if require_exists and not snapshot.exists(target_type, target_id):
+            ok = False
+        else:
+            owner = snapshot.owner(target_type, target_id)
+            if not owner or owner != username:
+                ok = False
+            elif target_type == "specimen":
+                ok = snapshot.specimen_children_owned(target_id)
+            else:
+                ok = True
+        if not ok:
             denied.append(target_id)
-            return
-        owner = target_owner(home, target_type, target_id)
-        if not owner or owner != username:
-            denied.append(target_id)
-            return
-        if target_type == "specimen":
-            _check_specimen_children(target_id)
 
     def _check_create(target_type: str, target_id: str) -> None:
         """Explicit create path: new IDs are allowed; existing IDs must be owned."""
         if not target_id:
             denied.append(target_id)
             return
-        if target_exists(home, target_type, target_id):
-            owner = target_owner(home, target_type, target_id)
+        if snapshot.exists(target_type, target_id):
+            owner = snapshot.owner(target_type, target_id)
             if not owner or owner != username:
-                denied.append(target_id)
-                return
-            if target_type == "specimen":
-                _check_specimen_children(target_id)
+                ok = False
+            elif target_type == "specimen":
+                ok = snapshot.specimen_children_owned(target_id)
+            else:
+                ok = True
+        else:
+            ok = True
+        if not ok:
+            denied.append(target_id)
 
     for row in rows:
         if isinstance(row, SpecimenCreate):
@@ -289,7 +648,7 @@ def assert_rows_owned(home: Any, rows: list[Any], username: str) -> list[str]:  
         if isinstance(row, LabResultUpdate):
             _check("lab", row.result_id, require_exists=True)
             if row.subject_type is not None or row.subject_id is not None:
-                target = _effective_lab_subject(home, row)
+                target = snapshot.effective_lab_subject(row)
                 if target is None or not target[1]:
                     denied.append(row.result_id)
                 else:

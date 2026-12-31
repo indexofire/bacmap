@@ -17,10 +17,10 @@ def _cleanup_dbos() -> Any:
     shutdown_dbos()
 
 
-def _csrf(client: TestClient) -> tuple[str, dict[str, str], dict[str, str]]:
-    _ = client
+def _csrf(client: TestClient) -> tuple[str, dict[str, str]]:
     token = "a" * 32
-    return token, {"X-CSRF-Token": token}, {"bacmap_csrf": token}
+    client.cookies.set("bacmap_csrf", token)
+    return token, {"X-CSRF-Token": token}
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +63,32 @@ def test_w10_s5_1_sample_report_rejects_symlink_escape(tmp_path: Path) -> None:
     r2 = client.get("/samples/S2/report")
     assert r2.status_code == 404
     assert "ESCAPED DIR" not in r2.text
+
+    # Legitimate production layout: results/<sample> -> runs/<task_id>/<sample>
+    # MUST be allowed (while a symlink on the nested report HTML is still rejected).
+    run_sample = home / "results" / "runs" / "task-ok-1" / "S3" / "report"
+    run_sample.mkdir(parents=True)
+    (run_sample / "S3_report.html").write_text(
+        '<!doctype html><html lang="zh-CN"><head>'
+        '<meta name="bacmap-report" content="15"></head>'
+        "<body>OK RUN REPORT</body></html>",
+        encoding="utf-8",
+    )
+    (home / "results" / "S3").symlink_to(Path("runs") / "task-ok-1" / "S3")
+
+    r3 = client.get("/samples/S3/report?theme=light&embed=1")
+    assert r3.status_code == 200
+    assert "OK RUN REPORT" in r3.text
+
+    # Nested symlink inside a legitimate run alias must still fail closed.
+    run_bad = home / "results" / "runs" / "task-ok-1" / "S4" / "report"
+    run_bad.mkdir(parents=True)
+    (run_bad / "S4_report.html").symlink_to(secret)
+    (home / "results" / "S4").symlink_to(Path("runs") / "task-ok-1" / "S4")
+
+    r4 = client.get("/samples/S4/report")
+    assert r4.status_code == 404
+    assert "TOP SECRET" not in r4.text
 
 
 # ---------------------------------------------------------------------------
@@ -212,25 +238,22 @@ def test_w10_s5_6_web_research_form_posts_preserve_404_and_409(tmp_path: Path) -
     app = create_app(engine)
     client = TestClient(app)
 
-    csrf, _headers, cookies = _csrf(client)
+    csrf, _headers = _csrf(client)
     r1 = client.post(
         "/research/requests/nonexistent/approve",
         data={"csrf": csrf},
-        cookies=cookies,
     )
     assert r1.status_code == 404
 
     r2 = client.post(
         "/research/claims/nonexistent/review",
         data={"decision": "approve", "csrf": csrf},
-        cookies=cookies,
     )
     assert r2.status_code == 404
 
     r3 = client.post(
         "/research/plans/nonexistent/freeze",
         data={"csrf": csrf},
-        cookies=cookies,
     )
     assert r3.status_code == 404
 
@@ -255,13 +278,12 @@ def test_w10_s5_7_chat_run_releases_session_lock_on_sync_error(
     engine = DbosTaskEngine(home)
     app = create_app(engine)
     client = TestClient(app)
-    _csrf_tok, headers, cookies = _csrf(client)
+    _csrf_tok, headers = _csrf(client)
 
     sess = client.post(
         "/api/v1/chat/sessions",
         json={"title": "lock-test"},
         headers=headers,
-        cookies=cookies,
     )
     assert sess.status_code in (200, 201), sess.text
     sid = sess.json()["session_id"]
@@ -282,7 +304,6 @@ def test_w10_s5_7_chat_run_releases_session_lock_on_sync_error(
             f"/api/v1/chat/sessions/{sid}/run",
             json={"message": "hi"},
             headers=headers,
-            cookies=cookies,
         )
 
     # Lock MUST have been released: next run must NOT return 409 Conflict
@@ -290,7 +311,6 @@ def test_w10_s5_7_chat_run_releases_session_lock_on_sync_error(
         f"/api/v1/chat/sessions/{sid}/run",
         json={"message": "hi again"},
         headers=headers,
-        cookies=cookies,
     )
     assert r2.status_code != 409
 
@@ -315,12 +335,11 @@ def test_w10_s5_8_confirm_plan_blank_confirmer_defaults_to_web(
 
     app = create_app(engine)
     client = TestClient(app)
-    _csrf_tok, headers, cookies = _csrf(client)
+    _csrf_tok, headers = _csrf(client)
     resp = client.post(
         f"/api/v1/plans/{rec.plan_id}/confirm",
         json={"version": 1, "plan_hash": rec.plan_hash, "confirmer": ""},
         headers=headers,
-        cookies=cookies,
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["confirmed_by"] == "api:web"

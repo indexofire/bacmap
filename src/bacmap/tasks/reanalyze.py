@@ -24,11 +24,7 @@ class ReanalyzeError(ValueError):
     """base run / 快照不满足补跑条件。"""
 
 
-def _task_state(home: Path, task_id: str) -> str | None:
-    """读取任务行状态；库缺失/不可读抛 ReanalyzeError（不再当成“未知但可接受”）。
-
-    返回 None 仅表示任务行不存在（无法证明成功 → 调用方按不满足 succeeded 跳过）。
-    """
+def _open_tasks_ro(home: Path) -> sqlite3.Connection:
     db = home / "tasks.sqlite"
     if not db.is_file():
         raise ReanalyzeError(
@@ -37,17 +33,32 @@ def _task_state(home: Path, task_id: str) -> str | None:
     from bacmap.store._sqlite import sqlite_ro_uri
 
     try:
-        with contextlib.closing(
-            sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10.0)
-        ) as conn:
-            row = conn.execute(
-                "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone()
+        return sqlite3.connect(sqlite_ro_uri(db), uri=True, timeout=10.0)
+    except sqlite3.Error as exc:
+        raise ReanalyzeError(
+            f"cannot open task state database (tasks.sqlite): {exc}"
+        ) from exc
+
+
+def _task_state_on(conn: sqlite3.Connection, task_id: str) -> str | None:
+    try:
+        row = conn.execute(
+            "SELECT state FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
     except sqlite3.Error as exc:
         raise ReanalyzeError(
             f"cannot read task state for base run {task_id}: {exc}"
         ) from exc
     return str(row[0]) if row else None
+
+
+def _task_state(home: Path, task_id: str) -> str | None:
+    """读取任务行状态；库缺失/不可读抛 ReanalyzeError（不再当成“未知但可接受”）。
+
+    返回 None 仅表示任务行不存在（无法证明成功 → 调用方按不满足 succeeded 跳过）。
+    """
+    with contextlib.closing(_open_tasks_ro(home)) as conn:
+        return _task_state_on(conn, task_id)
 
 
 def _iter_run_candidates(
@@ -82,21 +93,28 @@ def resolve_base_run(home: Path, samples: list[str], base_run_id: str = "") -> d
         candidates = [run.model_dump(mode="json")]
     else:
         candidates = _iter_run_candidates(db, wanted)
-    for row in candidates:
-        task_id = str(row.get("task_id") or "")
-        if not task_id:
-            continue
-        if _task_state(home, task_id) != "succeeded":
-            continue
-        directory = run_results_dir(home, task_id)
-        if not directory.is_dir():
-            continue
-        if all((directory / sample).is_dir() for sample in samples):
-            return {
-                "run_id": str(row["run_id"]),
-                "task_id": task_id,
-                "run_dir": directory,
-            }
+    tasks_conn: sqlite3.Connection | None = None
+    try:
+        for row in candidates:
+            task_id = str(row.get("task_id") or "")
+            if not task_id:
+                continue
+            if tasks_conn is None:
+                tasks_conn = _open_tasks_ro(home)
+            if _task_state_on(tasks_conn, task_id) != "succeeded":
+                continue
+            directory = run_results_dir(home, task_id)
+            if not directory.is_dir():
+                continue
+            if all((directory / sample).is_dir() for sample in samples):
+                return {
+                    "run_id": str(row["run_id"]),
+                    "task_id": task_id,
+                    "run_dir": directory,
+                }
+    finally:
+        if tasks_conn is not None:
+            tasks_conn.close()
     raise ReanalyzeError(
         "no successful base run contains all requested samples; pass --base-run explicitly"
     )
@@ -171,6 +189,54 @@ _RUN_METADATA_COPY = (
 )
 
 
+def _is_red_sample_in_run(run_dir: Path, sample: str) -> bool:
+    from bacmap.core.analysis.genome_qc import (
+        evaluate_genome_qc,
+        is_red_genome_summary,
+    )
+
+    summary_path = run_dir / sample / "report" / f"{sample}_summary.json"
+    if summary_path.is_file() and not summary_path.is_symlink():
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            if is_red_genome_summary(loaded):
+                return True
+            steps = loaded.get("steps")
+            steps_map = steps if isinstance(steps, dict) else {}
+            for cand in (loaded.get("genome_qc"), steps_map.get("genome_qc")):
+                if (
+                    isinstance(cand, dict)
+                    and str(cand.get("status") or "").strip().lower() == "red"
+                ):
+                    return True
+
+    checkm2_path = run_dir / sample / "qc" / "checkm2.json"
+    if checkm2_path.is_file() and not checkm2_path.is_symlink():
+        try:
+            cm2 = json.loads(checkm2_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cm2 = None
+        if isinstance(cm2, dict) and evaluate_genome_qc(cm2).status == "red":
+            return True
+    return False
+
+
+def _assert_base_run_not_red_qc(
+    base_run_dir: Path, samples: list[str], base_run_id: str
+) -> None:
+    red = sorted(
+        sample for sample in samples if _is_red_sample_in_run(base_run_dir, sample)
+    )
+    if red:
+        raise ReanalyzeError(
+            f"cannot reanalyze sample(s) that failed CheckM2 red QC in base run "
+            f"{base_run_id}: {', '.join(red)}"
+        )
+
+
 def _decouple_file(path: Path) -> None:
     """Break any hardlink by replacing ``path`` with an independent copy."""
     if not path.is_file() or path.is_symlink():
@@ -222,6 +288,7 @@ def prepare_reanalysis(
                 and saved_base_run_id
             ):
                 base = resolve_base_run(home, samples, saved_base_run_id)
+                _assert_base_run_not_red_qc(base["run_dir"], samples, base["run_id"])
                 return {
                     "base": base,
                     "run_dir": target,
@@ -232,6 +299,7 @@ def prepare_reanalysis(
         shutil.rmtree(target)
 
     base = resolve_base_run(home, samples, base_run_id)
+    _assert_base_run_not_red_qc(base["run_dir"], samples, base["run_id"])
     snapshot_run(base["run_dir"], target)
     # 预检/请求/样本表等运行级元数据属于 base run，绝不能通过硬链接带给新任务。
     for meta_name in _RUN_METADATA_DROP:

@@ -25,13 +25,17 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import sqlite3
+import stat
 import threading
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import unquote, urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 from dbos import DBOS
@@ -406,23 +410,70 @@ def _verify_deployed_project_root(deployed: Path, home: Path) -> None:
         )
 
 
-def _prepare_pipeline_runtime(
+def _merge_task_tool_params(
+    compiled: dict[str, Any], raw_tool_params: Any
+) -> dict[str, Any]:
+    """把任务级类型化 ``tool_params`` 合并到 ``compiled_config``（任务显式覆盖优先于模板）。"""
+    if not isinstance(raw_tool_params, dict):
+        return {}
+    applied: dict[str, Any] = {}
+    tools_cfg = compiled.get("tools")
+    merged_tools: dict[str, dict[str, Any]] = (
+        {
+            str(k): dict(v)
+            for k, v in tools_cfg.items()
+            if isinstance(v, dict)
+        }
+        if isinstance(tools_cfg, dict)
+        else {}
+    )
+    for tool_name, section in raw_tool_params.items():
+        if not isinstance(section, dict) or not section:
+            continue
+        sec_clean = {k: v for k, v in section.items() if v is not None}
+        if not sec_clean:
+            continue
+        applied[str(tool_name)] = dict(sec_clean)
+        if tool_name == "fastp" and "kraken2_prefilter" in sec_clean:
+            compiled["kraken2_prefilter"] = bool(sec_clean.pop("kraken2_prefilter"))
+        if sec_clean:
+            merged_tools.setdefault(str(tool_name), {}).update(sec_clean)
+    if merged_tools:
+        compiled["tools"] = merged_tools
+    return applied
+
+
+def _resolve_analyze_pipeline_state(
     home: Path,
-    run_dir: Path,
     params: dict[str, Any],
     cfg: dict[str, Any],
-) -> tuple[dict[str, Any], set[str], dict[str, str], dict[str, Any]]:
-    """编译 analyze 声明式流程清单并合并默认选项（任务显式参数优先于流程模板）。"""
+) -> tuple[dict[str, Any], set[str], dict[str, Any]]:
+    """统一编译 analyze 运行期流程状态（供运行时清单与 preflight 共用，避免逻辑漂移）。"""
+    from bacmap.core.pipeline.definitions import apply_skip_steps
     from bacmap.store.pipelines import build_runtime_manifest
 
     manifest = build_runtime_manifest(home, params.get("pipeline"))
-    compiled = dict(manifest.get("compiled_config") or {})
+    compiled: dict[str, Any] = dict(manifest.get("compiled_config") or {})
+    if isinstance(compiled.get("tools"), dict):
+        compiled["tools"] = {
+            str(k): dict(v) if isinstance(v, dict) else v
+            for k, v in compiled["tools"].items()
+        }
     mods = set(manifest.get("enabled_modules") or [])
 
-    # 模板未包含 annotation 节点时（如 fast-surveillance/qc-assembly-only）即使
-    # AnalyzeParams 默认落出 annotation=True 也保持关闭；包含 annotation 节点时仍
-    # 允许任务显式传 annotation=False 临时跳过注释。
+    skip_steps = [
+        str(s).strip()
+        for s in (params.get("skip_steps") or [])
+        if str(s).strip()
+    ]
+    if skip_steps:
+        mods = apply_skip_steps(mods, skip_steps)
+
+    # 模板未包含 annotation 或任务显式跳过（annotation=False / skip_steps 含 annotation）时关闭。
     annotation = bool(params.get("annotation", True)) and ("annotation" in mods)
+    if not annotation:
+        mods.discard("annotation")
+
     species_mode = str(
         params.get("species_mode")
         or compiled.get("species_mode")
@@ -440,7 +491,21 @@ def _prepare_pipeline_runtime(
         or cfg.get("species_mode_max")
         or "all"
     )
-    if params.get("taxonomy_validation") is not None:
+    from bacmap.core.analysis.species_modes import parse_species_dbs
+
+    raw_species_db = (
+        params.get("species_db")
+        if params.get("species_db")
+        else (
+            compiled.get("species_db")
+            if compiled.get("species_db")
+            else cfg.get("species_db")
+        )
+    )
+    species_db = parse_species_dbs(raw_species_db) if raw_species_db else []
+    if "taxonomy_validate" in skip_steps:
+        taxonomy_validation = False
+    elif params.get("taxonomy_validation") is not None:
         taxonomy_validation = bool(params["taxonomy_validation"])
     elif "taxonomy_validate" in mods:
         taxonomy_validation = True
@@ -453,13 +518,57 @@ def _prepare_pipeline_runtime(
     else:
         mods.discard("taxonomy_validate")
 
+    applied_tool_params = _merge_task_tool_params(compiled, params.get("tool_params"))
+    input_assumptions = [
+        str(item).strip()
+        for item in (params.get("input_assumptions") or [])
+        if str(item).strip()
+    ]
+
     compiled["annotation"] = annotation
     compiled["species_mode"] = species_mode
     compiled["species_escalation"] = species_escalation
     compiled["species_mode_max"] = species_mode_max
+    if species_db:
+        compiled["species_db"] = species_db
     compiled["taxonomy_validation"] = taxonomy_validation
+    compiled["snv_enabled"] = ("snv_ska" in mods) or ("checkm2_qc" in mods)
+    compiled["snv_ska_enabled"] = "snv_ska" in mods
     manifest["enabled_modules"] = sorted(mods)
     manifest["compiled_config"] = compiled
+    manifest["skip_steps"] = skip_steps
+    manifest["tool_params"] = applied_tool_params
+    manifest["input_assumptions"] = input_assumptions
+
+    request_meta = {
+        "samples": list(params.get("samples") or []),
+        "pipeline": manifest["pipeline_name"],
+        "enabled_modules": sorted(mods),
+        "skip_steps": skip_steps,
+        "tool_params": applied_tool_params,
+        "input_assumptions": input_assumptions,
+        "annotation": annotation,
+        "species_mode": species_mode,
+        "species_escalation": species_escalation,
+        "species_mode_max": species_mode_max,
+        "species_db": species_db,
+        "taxonomy_validation": taxonomy_validation,
+    }
+    return manifest, mods, request_meta
+
+
+def _prepare_pipeline_runtime(
+    home: Path,
+    run_dir: Path,
+    params: dict[str, Any],
+    cfg: dict[str, Any],
+) -> tuple[dict[str, Any], set[str], dict[str, str], dict[str, Any]]:
+    """编译 analyze 声明式流程清单并合并默认选项（任务显式参数优先于流程模板）。"""
+    manifest, mods, request_meta = _resolve_analyze_pipeline_state(home, params, cfg)
+    compiled = manifest["compiled_config"]
+    annotation = bool(request_meta["annotation"])
+    species_escalation = bool(request_meta["species_escalation"])
+    taxonomy_validation = bool(request_meta["taxonomy_validation"])
 
     manifest_path = run_dir / ".bacmap_pipeline.json"
     manifest_path.write_text(
@@ -471,22 +580,291 @@ def _prepare_pipeline_runtime(
         "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
         "BACMAP_HOME": str(home),
         "BACMAP_PIPELINE_MANIFEST": str(manifest_path),
+        "BACMAP_TAXONOMY_VALIDATION": "1" if taxonomy_validation else "0",
     }
     if params.get("species_escalation") is not None or "species_escalation" in compiled:
         env_overrides["BACMAP_SPECIES_ESCALATION"] = "1" if species_escalation else "0"
-    if params.get("taxonomy_validation") is not None or taxonomy_validation:
-        env_overrides["BACMAP_TAXONOMY_VALIDATION"] = "1" if taxonomy_validation else "0"
-    request_meta = {
-        "samples": list(params.get("samples") or []),
-        "pipeline": manifest["pipeline_name"],
-        "enabled_modules": sorted(mods),
-        "annotation": annotation,
-        "species_mode": species_mode,
-        "species_escalation": species_escalation,
-        "species_mode_max": species_mode_max,
-        "taxonomy_validation": taxonomy_validation,
-    }
+    if request_meta.get("species_db"):
+        env_overrides["BACMAP_SPECIES_DB"] = json.dumps(
+            request_meta["species_db"], ensure_ascii=False
+        )
     return manifest, mods, env_overrides, request_meta
+
+
+def _effective_genome_qc_config(
+    cfg: dict[str, Any], compiled: dict[str, Any]
+) -> Any:
+    """合并工作流与流程模板的 ``genome_qc`` / ``snv`` 阈值。"""
+    from bacmap.core.analysis.genome_qc import GenomeQcConfig
+
+    merged_cfg: dict[str, Any] = {}
+    base_gqc = cfg.get("genome_qc")
+    comp_gqc = compiled.get("genome_qc")
+    if isinstance(base_gqc, dict) or isinstance(comp_gqc, dict):
+        gqc_map = dict(base_gqc) if isinstance(base_gqc, dict) else {}
+        if isinstance(comp_gqc, dict):
+            gqc_map.update(comp_gqc)
+        merged_cfg["genome_qc"] = gqc_map
+    base_snv = cfg.get("snv")
+    comp_snv = compiled.get("snv")
+    if isinstance(base_snv, dict) or isinstance(comp_snv, dict):
+        snv_map = dict(base_snv) if isinstance(base_snv, dict) else {}
+        if isinstance(comp_snv, dict):
+            snv_map.update(comp_snv)
+        merged_cfg["snv"] = snv_map
+    return GenomeQcConfig.from_workflow_config(merged_cfg)
+
+
+def _checkm2_gate_runtime_ready() -> bool:
+    """本机是否已安装 checkm2 与 CHECKM2DB（仅在就绪时激活 Stage 0 预门控）。"""
+    from bacmap.core.analysis.genome_qc import checkm2_runtime_ready
+
+    binary, db_path = checkm2_runtime_ready()
+    return binary is not None and db_path is not None
+
+
+def _emit_genome_qc_alert(
+    home: Path, task_id: str, sample_id: str, verdict: Any
+) -> None:
+    """将红/黄基因组质控警告写入事件日志（供 Web LIVE WIRE 与任务时间线即时提示）。"""
+    db = home / "tasks.sqlite"
+    if not db.is_file():
+        return
+    try:
+        from bacmap.tasks.events import EventLog, EventType
+        from bacmap.tools.spec import DataClass
+
+        EventLog(db).append(
+            EventType.GENOME_QC_ALERT,
+            task_id=task_id or None,
+            actor="checkm2_qc",
+            data_class=DataClass.D2,
+            idempotency_key=f"genome_qc:{task_id or 'run'}:{sample_id}:{verdict.status}",
+            payload={
+                "sample_id": sample_id,
+                "status": str(verdict.status),
+                "label": str(verdict.label),
+                "completeness": verdict.completeness,
+                "contamination": verdict.contamination,
+                "blocked": bool(verdict.blocks_downstream),
+                "reasons": list(verdict.reasons),
+            },
+        )
+    except Exception:
+        logger.warning("failed to record genome.qc_alert for %s", sample_id, exc_info=True)
+
+
+def _write_red_blocked_summary(
+    run_dir: Path,
+    sample: str,
+    checkm2_payload: dict[str, Any],
+    verdict: Any,
+) -> None:
+    """为红色未通过 CheckM2 质控的基因组写出阻断摘要，不含任何下游分型/耐药/注释结果。"""
+    from bacmap.core.analysis.assembly_qc import from_seqkit_tsv
+
+    sample_dir = run_dir / sample
+    asm_stats_path = sample_dir / "assembly" / "assembly_stats.tsv"
+    quast_path = sample_dir / "assembly" / "quast" / "report.tsv"
+    contig_stats_path = sample_dir / "assembly" / "contig_stats.tsv"
+
+    asm_text = (
+        asm_stats_path.read_text(encoding="utf-8", errors="replace").strip()
+        if asm_stats_path.is_file()
+        else ""
+    )
+    quast_text = (
+        quast_path.read_text(encoding="utf-8", errors="replace").strip()
+        if quast_path.is_file()
+        else ""
+    )
+    contig_metrics = (
+        from_seqkit_tsv(str(contig_stats_path)) if contig_stats_path.is_file() else None
+    )
+    verdict_dict = verdict.model_dump(mode="json")
+    steps: dict[str, Any] = {
+        "qc": {"after_filtering": {}, "before_filtering": {}},
+        "assembly": asm_text,
+        "checkm2": checkm2_payload,
+        "genome_qc": verdict_dict,
+        "species": {
+            "verdict": "QC_BLOCKED",
+            "status": "blocked_by_checkm2_qc",
+            "reasons": list(verdict.reasons),
+        },
+        "mlst": {"st": "N/A", "scheme": "", "alleles": {}},
+        "amr": {},
+        "plasmid": {},
+    }
+    if quast_text:
+        steps["assembly_quast"] = quast_text
+    if contig_metrics:
+        steps["assembly_contig_stats"] = contig_metrics
+    summary_payload = {
+        "sample": sample,
+        "qc_blocked": True,
+        "genome_qc": verdict_dict,
+        "steps": steps,
+    }
+    out_path = sample_dir / "report" / f"{sample}_summary.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(summary_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
+
+
+def _run_checkm2_pre_gate(
+    *,
+    runner: Any,
+    home: Path,
+    deployed: Path,
+    run_dir: Path,
+    task_id: str,
+    params: dict[str, Any],
+    pipeline_mods: set[str],
+    compiled_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    cores: int,
+    overrides: dict[str, str],
+    env_overrides: dict[str, str],
+) -> tuple[Any | None, list[str], list[str]]:
+    """Stage 0（仅在本机已安装 checkm2 + CHECKM2DB 时运行）：组装/直入 FASTA 先过 CheckM2 门。
+
+    返回 ``(early_result_or_None, passed_samples, red_samples)``：
+    - ``green`` / ``yellow`` / ``unchecked`` → 进入 ``passed_samples`` 继续下游分析（黄灯发警告）；
+    - ``red`` → 写入阻断摘要并从 ``passed_samples`` 剔除，绝不进入分型/耐药/cgMLST/SNP/注释/SKA2。
+    """
+    all_samples = list(params.get("samples") or [])
+    gqc_cfg = _effective_genome_qc_config(cfg, compiled_cfg)
+    if (
+        not all_samples
+        or "checkm2_qc" not in pipeline_mods
+        or not gqc_cfg.enabled
+        or not _checkm2_gate_runtime_ready()
+    ):
+        return None, all_samples, []
+
+    from bacmap.core.analysis.genome_qc import evaluate_genome_qc
+
+    _progress(params, "checkm2_qc")
+    qc_targets = [str(run_dir / s / "qc" / "checkm2.json") for s in all_samples]
+    qc_res = _run_targets_with_retry(
+        runner,
+        qc_targets,
+        cores,
+        overrides,
+        home,
+        task_id,
+        params,
+        env_overrides,
+        link_alias=False,
+    )
+    if (task_id and _task_state_cancelled(task_id, str(home))) or qc_res.returncode != 0:
+        return qc_res, [], []
+
+    passed_samples: list[str] = []
+    red_samples: list[str] = []
+    red_records: dict[str, tuple[dict[str, Any], Any]] = {}
+    for sample in all_samples:
+        cpath = run_dir / sample / "qc" / "checkm2.json"
+        raw_payload: dict[str, Any] = {}
+        if cpath.is_file():
+            try:
+                loaded = json.loads(cpath.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_payload = loaded
+            except (OSError, ValueError):
+                raw_payload = {}
+        verdict = evaluate_genome_qc(raw_payload, gqc_cfg)
+        if verdict.status in {"red", "yellow"}:
+            _emit_genome_qc_alert(home, task_id, sample, verdict)
+        if verdict.blocks_downstream:
+            red_samples.append(sample)
+            red_records[sample] = (raw_payload, verdict)
+        else:
+            passed_samples.append(sample)
+
+    if red_samples:
+        red_asm_targets: list[str] = []
+        for sample in red_samples:
+            red_asm_targets.extend(
+                [
+                    str(run_dir / sample / "assembly" / "assembly_stats.tsv"),
+                    str(run_dir / sample / "assembly" / "quast" / "report.tsv"),
+                    str(run_dir / sample / "assembly" / "contig_stats.tsv"),
+                ]
+            )
+        asm_res = _run_targets_with_retry(
+            runner,
+            red_asm_targets,
+            cores,
+            overrides,
+            home,
+            task_id,
+            params,
+            env_overrides,
+            link_alias=False,
+        )
+        if task_id and _task_state_cancelled(task_id, str(home)):
+            return asm_res, [], red_samples
+        for sample in red_samples:
+            raw_payload, verdict = red_records[sample]
+            _write_red_blocked_summary(run_dir, sample, raw_payload, verdict)
+        if not passed_samples:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(returncode=0, stdout="", stderr=""), [], red_samples
+
+    return None, passed_samples, red_samples
+
+
+def _filtered_cohort_targets(
+    deployed: Path,
+    params: dict[str, Any],
+    run_dir: Path,
+    pipeline_mods: set[str],
+) -> list[str]:
+    cohort_tgts = _cohort_targets(deployed, params, run_dir)
+    if "snp" not in pipeline_mods:
+        cohort_tgts = [t for t in cohort_tgts if "/snp/" not in t]
+    if "cgmlst" not in pipeline_mods:
+        cohort_tgts = [t for t in cohort_tgts if "/cgmlst/" not in t]
+    return cohort_tgts
+
+
+def _build_filtered_run_targets(
+    *,
+    deployed: Path,
+    run_dir: Path,
+    params: dict[str, Any],
+    request_meta: dict[str, Any],
+    pipeline_mods: set[str],
+    active_samples: list[str],
+    overrides: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """红色基因组剔除后，重建仅含通过样本的 samples.tsv、request manifest 与 Snakemake 目标。"""
+    filtered_params = {**params, "samples": active_samples}
+    filtered_samples_tsv = _write_run_samples(deployed, filtered_params, run_dir)
+    if filtered_samples_tsv is not None:
+        overrides["samples_file"] = str(filtered_samples_tsv)
+    try:
+        filtered_req = {**request_meta, "samples": active_samples}
+        (run_dir / ".bacmap_request.json").write_text(
+            json.dumps(filtered_req, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        logger.warning("cannot update filtered request manifest", exc_info=True)
+    prelim_targets = [
+        str(run_dir / s / "report" / f"{s}_summary.prelim.json")
+        for s in active_samples
+    ]
+    targets = [
+        str(run_dir / s / "report" / f"{s}_summary.json")
+        for s in active_samples
+    ]
+    targets += _filtered_cohort_targets(deployed, filtered_params, run_dir, pipeline_mods)
+    return prelim_targets, targets
 
 
 def _run_snakemake(params: dict[str, Any]) -> Any:
@@ -527,12 +905,7 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
         str(run_dir / s / "report" / f"{s}_summary.prelim.json") for s in params["samples"]
     ]
     targets = [str(run_dir / s / "report" / f"{s}_summary.json") for s in params["samples"]]
-    cohort_tgts = _cohort_targets(deployed, params, run_dir)
-    if "snp" not in pipeline_mods:
-        cohort_tgts = [t for t in cohort_tgts if "/snp/" not in t]
-    if "cgmlst" not in pipeline_mods:
-        cohort_tgts = [t for t in cohort_tgts if "/cgmlst/" not in t]
-    targets += cohort_tgts
+    targets += _filtered_cohort_targets(deployed, params, run_dir, pipeline_mods)
     # 同一部署目录有 Snakemake 目录锁：并发 analyze（TUI+CLI 同时提交是合法用户行为）
     # 会撞 LockException——退避重试而非直接失败（v1.4.39）。
 
@@ -604,26 +977,56 @@ def _run_snakemake(params: dict[str, Any]) -> Any:
     )
     watcher.start()
     try:
-        # 阶段1：prelim（快步骤）。失败不致命——最终阶段会重跑并补全；
-        # 成功即建立扁平别名（web 立即可读 live 步骤状态与 prelim 报告）。
-        prelim = _run_targets_with_retry(
-            runner,
-            prelim_targets,
-            cores,
-            overrides,
-            home,
-            task_id,
-            params,
-            env_overrides,
+        # 阶段0（条件启用）：本机安装 checkm2 时，FASTA 直入或组装完成后先过 CheckM2
+        # 红/黄/绿质控门；红色基因组生成阻断摘要并剔除出后续所有下游分析。
+        early_result, active_samples, red_samples = _run_checkm2_pre_gate(
+            runner=runner,
+            home=home,
+            deployed=deployed,
+            run_dir=run_dir,
+            task_id=task_id,
+            params=params,
+            pipeline_mods=pipeline_mods,
+            compiled_cfg=dict(_pm.get("compiled_config") or {}),
+            cfg=cfg,
+            cores=cores,
+            overrides=overrides,
+            env_overrides=env_overrides,
         )
-        if task_id and _task_state_cancelled(task_id, str(home)):
-            return prelim
-        if prelim.returncode == 0:
-            _progress(params, "prelim_ready")
-        # 阶段2：最终 summary（注释在此自然垫底）+ 失败语义与历史一致。
-        result = _run_targets_with_retry(
-            runner, targets, cores, overrides, home, task_id, params, env_overrides
-        )
+        if early_result is not None:
+            result = early_result
+        else:
+            if red_samples:
+                prelim_targets, targets = _build_filtered_run_targets(
+                    deployed=deployed,
+                    run_dir=run_dir,
+                    params=params,
+                    request_meta=request_meta,
+                    pipeline_mods=pipeline_mods,
+                    active_samples=active_samples,
+                    overrides=overrides,
+                )
+
+            # 阶段1：prelim（快步骤）。失败不致命——最终阶段会重跑并补全；
+            # 成功即建立扁平别名（web 立即可读 live 步骤状态与 prelim 报告）。
+            prelim = _run_targets_with_retry(
+                runner,
+                prelim_targets,
+                cores,
+                overrides,
+                home,
+                task_id,
+                params,
+                env_overrides,
+            )
+            if task_id and _task_state_cancelled(task_id, str(home)):
+                return prelim
+            if prelim.returncode == 0:
+                _progress(params, "prelim_ready")
+            # 阶段2：最终 summary（注释在此自然垫底）+ 失败语义与历史一致。
+            result = _run_targets_with_retry(
+                runner, targets, cores, overrides, home, task_id, params, env_overrides
+            )
     finally:
         # stop() 收尾会做最后一次强制扫描，补齐末段落盘产物的步级事件。
         watcher.stop()
@@ -974,16 +1377,50 @@ def wait_record_task(
     Falls back to running ``_step_record`` + ``mark_task_terminal`` only when
     ``DBOS.start_workflow`` was stubbed out in tests and registered no handle.
     """
+    from bacmap.tasks.engine.task_engine import _is_workflow_not_found
+
     try:
         handle: Any = DBOS.retrieve_workflow(str(task_id))
-    except Exception:
+    except Exception as exc:
+        if not _is_workflow_not_found(exc):
+            raise
         full = {
             **params,
             "home": str(engine.home),
             "task_id": str(task_id),
             "submitted_by": submitted_by,
         }
-        out = _step_record(full)
+        try:
+            out = _step_record(full)
+        except _TaskStopped:
+            return _stopped_output(full) or _stopped_envelope(str(task_id), "cancelled")
+        except Exception as step_exc:
+            logger.exception("wait_record_task fallback step failed for %s", task_id)
+            failed: dict[str, Any] = {
+                "status": "FAILED",
+                "message": f"{type(step_exc).__name__}: {step_exc}",
+            }
+            mark_task_terminal(Path(engine.home), str(task_id), failed)
+            return failed
+        if _status_is_stopped(out):
+            if _is_checkpoint_pause(out):
+                mark_task_terminal(Path(engine.home), str(task_id), out)
+            return out
+        if out.get("status") != "SUCCEEDED":
+            failed_out = {**out, "status": "FAILED"}
+            mark_task_terminal(Path(engine.home), str(task_id), failed_out)
+            return failed_out
+        if "affected_strain_ids" not in out:
+            try:
+                from bacmap.tasks.records import parse_record
+
+                affected_ids = _record_affected_strain_ids(
+                    Path(engine.home), parse_record(full), out
+                )
+                if affected_ids:
+                    out = {**out, "affected_strain_ids": affected_ids}
+            except Exception:
+                logger.warning("record affected-strain resolution failed", exc_info=True)
         mark_task_terminal(Path(engine.home), str(task_id), out)
         return out
     raw = handle.get_result()
@@ -1108,12 +1545,18 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
     原始结果供比较运行（compare_runs）与报告。
     """
     from bacmap.core.analysis.assembly_qc import summary_metrics
+    from bacmap.core.analysis.genome_qc import (
+        extract_genome_qc_from_summary,
+        is_red_genome_summary,
+    )
     from bacmap.store.catalog import library_identity
     from bacmap.store.strain_index import StrainGenotypeIndex, _extract_genotype
 
     home = Path(home_s)
     steps = summary.get("steps", {}) or {}
     metrics = summary_metrics(steps if isinstance(steps, dict) else {})
+    gqc = extract_genome_qc_from_summary(summary)
+    qc_blocked = is_red_genome_summary(summary)
     sp = steps.get("species", {}) or {}
     species = str(sp.get("verdict") or sp.get("species") or "") if isinstance(sp, dict) else str(sp)
     payload: dict[str, Any] = {
@@ -1126,6 +1569,8 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
         "amr": steps.get("amr") if isinstance(steps.get("amr"), dict) else {},
         "dec": steps.get("dec") if isinstance(steps.get("dec"), dict) else {},
         "plasmid": steps.get("plasmid") if isinstance(steps.get("plasmid"), dict) else {},
+        "genome_qc": gqc.model_dump(mode="json") if gqc is not None else None,
+        "qc_blocked": qc_blocked,
         "summary": summary,
     }
     provenance = _analysis_provenance(home, run_id)
@@ -1136,18 +1581,18 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
     # 同步本地菌株特征索引（ADR-19 读回/去重）：与 GOM 同库，供 bio_search_samples。
     genotype = _extract_genotype(payload)
     identity = library_identity(home, sample)
-    genes = genotype["amr_genes"]
+    genes = [] if qc_blocked else genotype["amr_genes"]
     idx = StrainGenotypeIndex(home / "gom.sqlite")
     try:
         idx.upsert(
             strain_id=sample,
-            organism=species,
-            species=genotype["species"],
-            serotype=genotype["serotype"],
-            serotype_method=genotype["serotype_method"],
-            mlst_scheme=genotype["mlst_scheme"],
-            mlst_st=genotype["mlst_st"],
-            plasmid_types=genotype["plasmid_types"],
+            organism="" if qc_blocked else species,
+            species="" if qc_blocked else genotype["species"],
+            serotype="" if qc_blocked else genotype["serotype"],
+            serotype_method="" if qc_blocked else genotype["serotype_method"],
+            mlst_scheme="" if qc_blocked else genotype["mlst_scheme"],
+            mlst_st="" if qc_blocked else genotype["mlst_st"],
+            plasmid_types=[] if qc_blocked else genotype["plasmid_types"],
             amr_genes=genes,
             object_id=object_id,
             analysis_date=datetime.now(UTC).isoformat(),
@@ -1176,22 +1621,79 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
                 for g in genes
                 if str(g.get("database", "")).lower() in {"vfdb", "victors"}
             ),
-            n_plasmid=len(genotype["plasmid_types"]),
+            n_plasmid=0 if qc_blocked else len(genotype["plasmid_types"]),
             owner_user_id=identity["owner_user_id"],
+            qc_status=gqc.status if gqc is not None else ("red" if qc_blocked else None),
+            checkm2_completeness=gqc.completeness if gqc is not None else None,
+            checkm2_contamination=gqc.contamination if gqc is not None else None,
+            qc_reasons=list(gqc.reasons) if gqc is not None else [],
         )
     finally:
         idx.close()
 
-    # CheckM2 + gside 双门控 SKA2 增量 SNV 溯源索引与预警（失败不阻断主分析入库）。
+    if qc_blocked and not isinstance(steps.get("snv"), dict):
+        return object_id
+
+    run_rec: Any = None
+    run_task_id: str | None = None
     try:
         from bacmap.store import runs as run_store
+
+        run_rec = run_store.read_run(run_id, home / "runs.sqlite")
+        if run_rec is not None and run_rec.task_id:
+            run_task_id = str(run_rec.task_id)
+    except Exception:
+        logger.warning("failed to resolve run record for %s", run_id, exc_info=True)
+
+    # 多档位物种鉴定跨种硬冲突事件（D2，仅含样本编号与档位摘要；复合群歧义不触发硬冲突事件）。
+    try:
+        from bacmap.core.analysis.species_modes import extract_species_diagnostics
+
+        sp_diag = extract_species_diagnostics(
+            steps.get("species") if isinstance(steps.get("species"), dict) else None
+        )
+        if sp_diag.conflict_level == "hard_conflict" and (home / "tasks.sqlite").is_file():
+            from bacmap.tasks.events import EventLog, EventType
+            from bacmap.tools.spec import DataClass
+
+            EventLog(home / "tasks.sqlite").append(
+                EventType.SPECIES_CONFLICT,
+                task_id=run_task_id,
+                actor="species_id",
+                data_class=DataClass.D2,
+                idempotency_key=f"species_conflict:{run_id}:{sample}",
+                payload={
+                    "sample_id": str(sample),
+                    "run_id": str(run_id),
+                    "species": str(sp_diag.species or ""),
+                    "agreement": str(sp_diag.agreement or ""),
+                    "scope": str(sp_diag.scope or ""),
+                    "basis": list(sp_diag.basis),
+                    "conflict_summary": str(sp_diag.conflict_summary or ""),
+                    "tier_results": [
+                        {
+                            "tier": tr.tier,
+                            "species": tr.species,
+                            "confidence": tr.confidence,
+                            "status": tr.status,
+                        }
+                        for tr in sp_diag.tier_results
+                    ],
+                },
+            )
+    except Exception:
+        logger.warning(
+            "failed to record species.conflict event for sample %s", sample, exc_info=True
+        )
+
+    # CheckM2 + gside 双门控 SKA2 增量 SNV 溯源索引与预警（失败不阻断主分析入库）。
+    try:
         from bacmap.store.results_layout import run_results_dir
         from bacmap.workflow.snv_surveillance import ingest_sample_snv, load_snv_config
 
         snv_overrides: dict[str, Any] | None = None
-        run_rec = run_store.read_run(run_id, home / "runs.sqlite")
-        if run_rec is not None and run_rec.task_id:
-            pm_file = run_results_dir(home, run_rec.task_id) / ".bacmap_pipeline.json"
+        if run_task_id:
+            pm_file = run_results_dir(home, run_task_id) / ".bacmap_pipeline.json"
             if pm_file.is_file():
                 try:
                     pm_data = json.loads(pm_file.read_text(encoding="utf-8"))
@@ -1219,6 +1721,7 @@ def _step_ingest_gom(home_s: str, sample: str, run_id: str, summary: dict[str, A
             for alert in alerts:
                 events.append(
                     EventType.SNV_ALERT,
+                    task_id=run_task_id,
                     actor="snv_surveillance",
                     data_class=DataClass.D2,
                     idempotency_key=f"snv_alert:{alert['alert_id']}",
@@ -1616,13 +2119,12 @@ def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
     """analyze 资源预检（DBOS 步骤：重放必须看到同一结果，不能在工作流体读盘分支）。"""
     from bacmap.core.pipeline.definitions import pipeline_preflight_stages
     from bacmap.core.pipeline.resources import preflight_resources, workflow_config
-    from bacmap.store.pipelines import build_runtime_manifest
 
     home = Path(str(params["home"]))
 
     cfg = workflow_config(home)
     try:
-        manifest = build_runtime_manifest(home, params.get("pipeline"))
+        manifest, mods, request_meta = _resolve_analyze_pipeline_state(home, params, cfg)
     except (FileNotFoundError, ValueError) as exc:
         return {
             "ok": False,
@@ -1631,33 +2133,11 @@ def _step_preflight_analyze(params: dict[str, Any]) -> dict[str, Any] | None:
             "warning": str(exc),
         }
     compiled = dict(manifest.get("compiled_config") or {})
-    mods = set(manifest.get("enabled_modules") or [])
-    annotation = bool(params.get("annotation", True)) and ("annotation" in mods)
-    if params.get("taxonomy_validation") is not None:
-        taxonomy_validation = bool(params["taxonomy_validation"])
-    elif "taxonomy_validate" in mods:
-        taxonomy_validation = True
-    else:
-        taxonomy_validation = bool(
-            compiled.get("taxonomy_validation", cfg.get("taxonomy_validation", False))
-        )
-    species_mode = str(
-        params.get("species_mode")
-        or compiled.get("species_mode")
-        or cfg.get("species_mode")
-        or "marker"
-    )
-    species_escalation = (
-        bool(params.get("species_escalation"))
-        if params.get("species_escalation") is not None
-        else bool(compiled.get("species_escalation", cfg.get("species_escalation", False)))
-    )
-    species_mode_max = str(
-        params.get("species_mode_max")
-        or compiled.get("species_mode_max")
-        or cfg.get("species_mode_max")
-        or "all"
-    )
+    annotation = bool(request_meta["annotation"])
+    taxonomy_validation = bool(request_meta["taxonomy_validation"])
+    species_mode = str(request_meta["species_mode"])
+    species_escalation = bool(request_meta["species_escalation"])
+    species_mode_max = str(request_meta["species_mode_max"])
     raw_compiled_panels = compiled.get("panel_databases")
     fallback_panels = (
         [str(d) for d in raw_compiled_panels]
@@ -1860,6 +2340,40 @@ def _sandbox_backend_name() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _clean_mine_workspace(workspace: Path) -> None:
+    """清理 mine 工作区中上一次失败尝试遗留的非 repairs 产物，避免污染新 manifest。"""
+    import shutil
+
+    if workspace.is_symlink() or not workspace.is_dir():
+        return
+    root = workspace.resolve()
+    for entry in list(workspace.iterdir()):
+        if entry.name == "repairs":
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink(missing_ok=True)
+                continue
+            try:
+                resolved_repairs = entry.resolve()
+            except OSError:
+                continue
+            if resolved_repairs == root or not resolved_repairs.is_relative_to(root):
+                continue
+            for child in list(entry.iterdir()):
+                if child.is_symlink():
+                    child.unlink(missing_ok=True)
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            entry.unlink(missing_ok=True)
+            continue
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            continue
+        if resolved == root or not resolved.is_relative_to(root):
+            continue
+        shutil.rmtree(entry)
+
+
 @DBOS.step()
 def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     """登记外部数据（零拷贝）→ 只读挂载 → 沙箱执行脚本（L2，ADR-11）。"""
@@ -1886,6 +2400,7 @@ def _step_mine_run(params: dict[str, Any]) -> dict[str, Any]:
     miner_role.ensure_task_type_allowed("mine")
     miner_role.ensure_network_allowed(requested=False)
     miner_role.ensure_fs_scope_path("write", workspace, role_placeholders)
+    _clean_mine_workspace(workspace)
     script = workspace / "analysis.py"
     script.write_text(params.get("script", "# no-op\n"), encoding="utf-8")
 
@@ -2008,6 +2523,55 @@ def _step_mining_gate(artifacts: list[dict[str, Any]], signed_by: str | None) ->
     return result.model_dump(mode="json")
 
 
+_MINE_CONTEXT_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _read_confined_mine_schema(workspace: Path) -> dict[str, Any]:
+    """Read ``workspace/context.json`` schema without following symlinks or special files."""
+    if workspace.is_symlink() or not workspace.is_dir():
+        return {}
+    try:
+        workspace_root = workspace.resolve(strict=True)
+    except OSError:
+        return {}
+    context_file = workspace / "context.json"
+    try:
+        st_l = context_file.lstat()
+    except OSError:
+        return {}
+    if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+        logger.warning("ignoring non-regular mine context.json: %s", context_file)
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(context_file, flags)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MINE_CONTEXT_MAX_BYTES:
+            return {}
+        if not context_file.resolve(strict=True).is_relative_to(workspace_root):
+            return {}
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_MINE_CONTEXT_MAX_BYTES + 1)
+    except OSError:
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MINE_CONTEXT_MAX_BYTES:
+        return {}
+    try:
+        loaded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    if isinstance(loaded, dict) and isinstance(loaded.get("schema"), dict):
+        return dict(loaded["schema"])
+    return {}
+
+
 @DBOS.step()
 def _step_mine_repair(
     params: dict[str, Any], result: dict[str, Any], attempt: int
@@ -2039,13 +2603,7 @@ def _step_mine_repair(
     purpose = "chat" if cfg.resolve("chat") is not None else "interpretation"
     if cfg.resolve(purpose) is None:
         return {"ok": False, "reason": "未配置可用的 LLM 端点"}
-    schema: dict[str, Any] = {}
-    context_file = workspace / "context.json"
-    if context_file.is_file():
-        try:
-            schema = json.loads(context_file.read_text(encoding="utf-8")).get("schema", {})
-        except (OSError, ValueError):
-            schema = {}
+    schema = _read_confined_mine_schema(workspace)
     prompt = build_repair_prompt(
         objective=str(params.get("objective", "")),
         script=str(params.get("script", "")),
@@ -2068,13 +2626,17 @@ def _step_mine_repair(
     script = clean_script(out.script)
     if not script:
         return {"ok": False, "reason": "LLM 返回了空脚本"}
-    record_repair(
-        workspace,
-        attempt=attempt,
-        script=script,
-        diagnosis=out.diagnosis,
-        stderr=str(result.get("stderr", "")),
-    )
+    try:
+        record_repair(
+            workspace,
+            attempt=attempt,
+            script=script,
+            diagnosis=out.diagnosis,
+            stderr=str(result.get("stderr", "")),
+        )
+    except (ValueError, OSError) as exc:
+        logger.warning("mine record_repair failed for %s: %s", workspace, exc)
+        return {"ok": False, "reason": f"修复留痕失败：{type(exc).__name__}: {exc}"[:300]}
     return {"ok": True, "script": script, "diagnosis": out.diagnosis}
 
 
@@ -2432,6 +2994,73 @@ def _step_research_advstats(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_local_or_private_gaxis_url(url: str) -> bool:
+    """ADR-16: gaxis task execution may only target loopback/private HTTP(S) endpoints."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except OSError:
+        return False
+    addresses = {str(info[4][0]).split("%", 1)[0] for info in infos}
+    if not addresses:
+        return False
+    for raw in addresses:
+        try:
+            ip = ip_address(raw)
+        except ValueError:
+            return False
+        eff = ip.ipv4_mapped if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None else ip
+        if eff.is_unspecified or eff.is_multicast or eff.is_reserved:
+            return False
+        if not (eff.is_loopback or (eff.is_private and not eff.is_link_local)):
+            return False
+    return True
+
+
+def _validate_gaxis_local_path(raw: str, home: Path | None, *, label: str) -> str:
+    """Validate local gaxis file path against sandbox input & protected-home rules."""
+    from bacmap.agent.sandbox.access import (
+        reject_protected_home_path,
+        validate_input_path,
+    )
+
+    resolved = validate_input_path(raw)
+    if home is not None:
+        reject_protected_home_path(resolved, home)
+    if not resolved.is_file():
+        raise ValueError(f"{label} does not exist or is not a regular file: {resolved}")
+    return str(resolved)
+
+
+def _resolve_gaxis_paths(
+    action: str, params: dict[str, Any], home: Path | None
+) -> tuple[str, str | None, str]:
+    """Resolve and confine local file paths referenced by a gaxis task."""
+    code_path_val = ""
+    data_path_val: str | None = None
+    source_val = str(params.get("source", "")).strip()
+    if action == "reproduce":
+        raw_code = str(params.get("code_path", "")).strip()
+        code_path_val = _validate_gaxis_local_path(raw_code, home, label="code_path")
+        raw_data = str(params.get("data_path", "")).strip()
+        if raw_data:
+            data_path_val = _validate_gaxis_local_path(raw_data, home, label="data_path")
+    elif source_val:
+        low = source_val.lower()
+        if low.startswith("file:"):
+            parsed_src = urlparse(source_val)
+            source_val = _validate_gaxis_local_path(
+                unquote(parsed_src.path), home, label="source"
+            )
+        elif source_val.startswith(("/", "~")) or (
+            not low.startswith(("http://", "https://")) and Path(source_val).exists()
+        ):
+            source_val = _validate_gaxis_local_path(source_val, home, label="source")
+    return code_path_val, data_path_val, source_val
+
+
 @DBOS.step()
 def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
     """Run a long gaxis action only after the plan/task was approved."""
@@ -2450,6 +3079,28 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
             "analysis": "gaxis",
             "message": "BACMAP_GAXIS_URL is not configured",
         }
+    if not _is_local_or_private_gaxis_url(url):
+        return {
+            "status": "FAILED",
+            "analysis": "gaxis",
+            "message": (
+                "ADR-16: BACMAP_GAXIS_URL must be a loopback or private HTTP(S) endpoint"
+            ),
+        }
+
+    action = str(params.get("gaxis_action", "ingest"))
+    home = Path(str(params["home"])) if params.get("home") else None
+    try:
+        code_path_val, data_path_val, source_val = _resolve_gaxis_paths(
+            action, params, home
+        )
+    except Exception as exc:
+        return {
+            "status": "FAILED",
+            "analysis": "gaxis",
+            "action": action,
+            "message": f"gaxis path rejected: {exc}",
+        }
 
     try:
         from gaxis.client import GaxisClient
@@ -2461,7 +3112,6 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
             "message": f"gaxis client unavailable: {exc}",
         }
 
-    action = str(params.get("gaxis_action", "ingest"))
     timeout = float(params.get("timeout_s") or 900)
 
     async def call() -> dict[str, Any]:
@@ -2470,8 +3120,8 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
                 result = await client.reproduce_chart_code(
                     ReproduceChartCodeRequest(
                         manifest_id=str(params.get("manifest_id", "")),
-                        code_path=str(params.get("code_path", "")),
-                        data_path=str(params.get("data_path", "")) or None,
+                        code_path=code_path_val,
+                        data_path=data_path_val,
                         engine=str(params.get("gaxis_engine", "podman")),
                     )
                 )
@@ -2490,7 +3140,7 @@ def _step_gaxis_action(params: dict[str, Any]) -> dict[str, Any]:
                 }
             result = await client.ingest_paper(
                 IngestPaperRequest(
-                    source=str(params.get("source", "")),
+                    source=source_val,
                     mode=str(params.get("gaxis_mode", "full")),
                     reproduce=str(params.get("gaxis_mode", "full")) == "full",
                 )
@@ -2867,6 +3517,19 @@ def _delete_library_metadata(home: Path, record: Any) -> dict[str, Any]:
     }
 
 
+def _lab_affected_strains(
+    home: Path, strain_id: str, subject_type: str, subject_id: str
+) -> list[str]:
+    """按 subject_type 把化验结果主体解析到 strain_genotype_index 中的实际 strain_id。"""
+    target = (subject_id or strain_id).strip()
+    if not target:
+        return []
+    if subject_type == "specimen":
+        return _resolve_affected_strains(home, specimens={target})
+    ids = {item for item in (strain_id.strip(), target) if item}
+    return _resolve_affected_strains(home, direct=ids, isolates=ids)
+
+
 def _update_lab_record(home: Path, record: Any) -> dict[str, Any]:
     from bacmap.store.lab_results import LabResultService
 
@@ -2875,7 +3538,6 @@ def _update_lab_record(home: Path, record: Any) -> dict[str, Any]:
         row = store.update(record.result_id, **payload)
     if row is None:
         raise ValueError(f"no such lab result: {record.result_id}")
-    direct = {row.strain_id, row.subject_id or row.strain_id}
     return {
         "status": "SUCCEEDED",
         "kind": record.kind,
@@ -2883,7 +3545,9 @@ def _update_lab_record(home: Path, record: Any) -> dict[str, Any]:
         "strain_id": row.strain_id,
         "subject_type": row.subject_type,
         "subject_id": row.subject_id,
-        "affected_strain_ids": _resolve_affected_strains(home, direct=direct),
+        "affected_strain_ids": _lab_affected_strains(
+            home, row.strain_id, row.subject_type, row.subject_id
+        ),
         "message": f"updated lab result {row.id}",
     }
 
@@ -2894,9 +3558,13 @@ def _delete_lab_record(home: Path, record: Any) -> dict[str, Any]:
     with LabResultService(home / "data" / "bacmap.sqlite") as store:
         existing = store.get_by_id(record.result_id)
         deleted = store.delete(record.result_id)
-    direct: set[str] = set()
-    if existing is not None:
-        direct.update({existing.strain_id, existing.subject_id or existing.strain_id})
+    affected = (
+        _lab_affected_strains(
+            home, existing.strain_id, existing.subject_type, existing.subject_id
+        )
+        if existing is not None
+        else []
+    )
     return {
         "status": "SUCCEEDED",
         "kind": record.kind,
@@ -2905,7 +3573,7 @@ def _delete_lab_record(home: Path, record: Any) -> dict[str, Any]:
         "strain_id": existing.strain_id if existing is not None else "",
         "subject_type": existing.subject_type if existing is not None else "",
         "subject_id": existing.subject_id if existing is not None else "",
-        "affected_strain_ids": _resolve_affected_strains(home, direct=direct),
+        "affected_strain_ids": affected,
         "message": f"deleted lab result {record.result_id}",
     }
 
@@ -2998,13 +3666,16 @@ def _resolve_affected_strains(
                 for column, ids in (("isolate_id", isolate_ids), ("specimen_id", specimen_ids)):
                     if not ids:
                         continue
-                    marks = ",".join("?" for _ in ids)
-                    rows = conn.execute(
-                        f"SELECT strain_id FROM strain_genotype_index"  # noqa: S608
-                        f" WHERE {column} IN ({marks})",
-                        tuple(sorted(ids)),
-                    ).fetchall()
-                    values.update(str(row[0]) for row in rows if row[0])
+                    ordered = sorted(ids)
+                    for start in range(0, len(ordered), 500):
+                        chunk = ordered[start : start + 500]
+                        marks = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT strain_id FROM strain_genotype_index"  # noqa: S608
+                            f" WHERE {column} IN ({marks})",
+                            tuple(chunk),
+                        ).fetchall()
+                        values.update(str(row[0]) for row in rows if row[0])
         except sqlite3.Error:
             logger.warning("affected-strain index lookup failed", exc_info=True)
     return sorted(values)
@@ -3041,6 +3712,7 @@ def _record_affected_strain_ids(
     for item in entries:
         if isinstance(item, (MetadataRecord, MetadataDelete)):
             direct.add(item.strain_id)
+            isolates.add(item.strain_id)
         elif isinstance(
             item, (SpecimenMetadataRecord, SpecimenMetadataDelete, SpecimenCreate, SpecimenDelete)
         ):
@@ -3048,7 +3720,13 @@ def _record_affected_strain_ids(
         elif isinstance(item, (LibraryMetadataRecord, LibraryMetadataDelete)):
             libraries.add(item.library_id)
         elif isinstance(item, LabResultRecord):
-            direct.add(item.subject_id or item.strain_id)
+            target = (item.subject_id or item.strain_id).strip()
+            if target:
+                if item.subject_type == "specimen":
+                    specimens.add(target)
+                else:
+                    direct.add(target)
+                    isolates.add(target)
         elif isinstance(item, IsolateCreate):
             isolates.add(item.isolate_id)
             if item.specimen_id:
@@ -3057,6 +3735,7 @@ def _record_affected_strain_ids(
             isolates.add(item.isolate_id)
         elif isinstance(item, SpecimenAssign):
             direct.update(item.isolates)
+            isolates.update(item.isolates)
             libraries.update(item.datasets)
             specimens.add(item.specimen_id)
     return _resolve_affected_strains(
@@ -3823,6 +4502,106 @@ def _step_prepare_reanalysis(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _update_reanalyze_pipeline_manifest(
+    run_dir: Path, steps: list[str], annotation: bool
+) -> list[str] | None:
+    """将本次补跑的 stage 并入新 run 目录的 ``.bacmap_pipeline.json``。
+
+    若 base run 由 fast-surveillance/qc-assembly-only 或 skip_steps 产出，其
+    ``enabled_modules`` 缺少本次要补跑的阶段（annotation/mlst/amr）；不并入的话，
+    Snakefile 的 ``ACTIVE_MODULES`` 会让 ``report.smk`` 丢弃新产物、preflight 跳过检查。
+    原子写入同时打破可能残留的硬链接，绝不修改 base run。
+    """
+    manifest_path = run_dir / ".bacmap_pipeline.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("cannot parse reanalyze pipeline manifest", exc_info=True)
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    raw_mods = loaded.get("enabled_modules")
+    if isinstance(raw_mods, list):
+        mods = {str(m).strip() for m in raw_mods if str(m).strip()}
+    else:
+        mods = set()
+    for step in steps:
+        token = str(step).strip()
+        if token:
+            mods.add(token)
+    updated_mods = sorted(mods)
+    loaded["enabled_modules"] = updated_mods
+    compiled = (
+        dict(loaded["compiled_config"])
+        if isinstance(loaded.get("compiled_config"), dict)
+        else {}
+    )
+    if annotation:
+        compiled["annotation"] = True
+    loaded["compiled_config"] = compiled
+    tmp = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(loaded, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, manifest_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        logger.warning("cannot update reanalyze pipeline manifest", exc_info=True)
+    return updated_mods
+
+
+def _reanalyze_env_flags(
+    run_dir: Path, samples: list[str], cfg: dict[str, Any]
+) -> tuple[bool, bool]:
+    """Derive ``(taxonomy_validation, species_escalation)`` from the base run manifest.
+
+    Always returns explicit booleans so ``_step_run_reanalyze`` overrides any inherited
+    ``BACMAP_TAXONOMY_VALIDATION`` / ``BACMAP_SPECIES_ESCALATION`` host env vars.
+    """
+    manifest_path = run_dir / ".bacmap_pipeline.json"
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            raw_mods = loaded.get("enabled_modules")
+            mods = (
+                {str(m).strip() for m in raw_mods if str(m).strip()}
+                if isinstance(raw_mods, list)
+                else None
+            )
+            compiled = (
+                dict(loaded["compiled_config"])
+                if isinstance(loaded.get("compiled_config"), dict)
+                else {}
+            )
+            if "taxonomy_validation" in compiled:
+                tax_enabled = bool(compiled["taxonomy_validation"])
+            elif mods is not None:
+                tax_enabled = "taxonomy_validate" in mods
+            else:
+                tax_enabled = bool(cfg.get("taxonomy_validation", False))
+            escalation_enabled = bool(
+                compiled.get("species_escalation", cfg.get("species_escalation", False))
+            )
+            return tax_enabled, escalation_enabled
+    has_existing_tax = any(
+        (run_dir / sample / "taxonomy" / "validation.json").is_file()
+        or (run_dir / sample / "species" / "taxonomy_validation.json").is_file()
+        for sample in samples
+    )
+    return (
+        has_existing_tax or bool(cfg.get("taxonomy_validation", False)),
+        bool(cfg.get("species_escalation", False)),
+    )
+
+
 @DBOS.step()
 def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dict[str, Any]:
     from bacmap.workflow.runner import WorkflowRunner
@@ -3838,14 +4617,18 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
     # prepare_reanalysis 在工作区展开为独立明文副本，保持关闭分支时
     # Snakemake 视既有 annotation.json 为最新产物，不会写 disabled 占位。
     annotation = "annotation" in steps
+    updated_mods = _update_reanalyze_pipeline_manifest(run_dir, steps, annotation)
     request = run_dir / ".bacmap_request.json"
     req_tmp = run_dir / f".bacmap_request.{os.getpid()}.tmp"
+    req_payload: dict[str, Any] = {
+        "samples": list(params["samples"]),
+        "annotation": annotation,
+    }
+    if updated_mods is not None:
+        req_payload["enabled_modules"] = updated_mods
     try:
         req_tmp.write_text(
-            json.dumps(
-                {"samples": list(params["samples"]), "annotation": annotation},
-                ensure_ascii=False,
-            ),
+            json.dumps(req_payload, ensure_ascii=False),
             encoding="utf-8",
         )
         os.replace(req_tmp, request)
@@ -3893,10 +4676,15 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
             )
             cores = resource_plan.cores
             overrides["threads"] = str(resource_plan.threads)
+            taxonomy_validation, species_escalation = _reanalyze_env_flags(
+                run_dir, list(params["samples"]), cfg
+            )
             env_overrides: dict[str, str] = {
                 "BACMAP_ANNOTATION_ENABLED": "1" if annotation else "0",
                 "BACMAP_HOME": str(home),
                 "BACMAP_SNAKEMAKE_MEM_MB": str(resource_plan.mem_budget_mb),
+                "BACMAP_TAXONOMY_VALIDATION": "1" if taxonomy_validation else "0",
+                "BACMAP_SPECIES_ESCALATION": "1" if species_escalation else "0",
             }
             pipeline_manifest_path = run_dir / ".bacmap_pipeline.json"
             if pipeline_manifest_path.is_file():
@@ -3946,17 +4734,105 @@ def _step_run_reanalyze(params: dict[str, Any], prepared: dict[str, Any]) -> dic
     }
 
 
+def _sample_is_red_in_dir(run_dir: Path, sample: str, gqc_cfg: Any) -> bool:
+    """检查指定结果目录中样本的 summary / checkm2 产物是否触发红色质控阻断。"""
+    from bacmap.core.analysis.genome_qc import evaluate_genome_qc, is_red_genome_summary
+
+    summary_path = run_dir / sample / "report" / f"{sample}_summary.json"
+    if summary_path.is_file():
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            if is_red_genome_summary(loaded, gqc_cfg):
+                return True
+            raw_steps = loaded.get("steps")
+            if isinstance(raw_steps, dict):
+                raw_cm2 = raw_steps.get("checkm2")
+                if (
+                    isinstance(raw_cm2, dict)
+                    and raw_cm2
+                    and evaluate_genome_qc(raw_cm2, gqc_cfg).status == "red"
+                ):
+                    return True
+    checkm2_path = run_dir / sample / "qc" / "checkm2.json"
+    if checkm2_path.is_file():
+        try:
+            loaded_cm2 = json.loads(checkm2_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded_cm2 = None
+        if (
+            isinstance(loaded_cm2, dict)
+            and loaded_cm2
+            and evaluate_genome_qc(loaded_cm2, gqc_cfg).status == "red"
+        ):
+            return True
+    return False
+
+
 @DBOS.step()
 def _step_preflight_reanalyze(params: dict[str, Any]) -> dict[str, Any] | None:
-    """reanalyze 资源预检（DBOS 步骤：重放结果确定性）。"""
+    """reanalyze 资源与质控预检（DBOS 步骤：重放结果确定性）。"""
     from bacmap.core.pipeline.resources import preflight_resources
+    from bacmap.store.strain_index import red_strain_ids
+    from bacmap.tasks.reanalyze import ReanalyzeError, resolve_base_run
 
     home = Path(str(params["home"]))
+    samples = list(params.get("samples") or [])
     steps = list(params.get("steps") or [])
+
+    base_run_dir: Path | None = None
+    base_compiled: dict[str, Any] = {}
+    if samples:
+        try:
+            base_info = resolve_base_run(
+                home, samples, str(params.get("base_run_id") or "")
+            )
+            base_run_dir = Path(base_info["run_dir"])
+        except ReanalyzeError:
+            base_run_dir = None
+    if base_run_dir is not None:
+        pm_path = base_run_dir / ".bacmap_pipeline.json"
+        if pm_path.is_file():
+            try:
+                pm_loaded = json.loads(pm_path.read_text(encoding="utf-8"))
+                if isinstance(pm_loaded, dict) and isinstance(
+                    pm_loaded.get("compiled_config"), dict
+                ):
+                    base_compiled = dict(pm_loaded["compiled_config"])
+            except (OSError, ValueError):
+                base_compiled = {}
+    gqc_cfg = _effective_genome_qc_config(
+        _deployed_config(home / "workflows" / "bacmap"), base_compiled
+    )
+
+    # 红色未通过 CheckM2 质控的基因组严禁纳入后续重分析（索引 + 实际 base run + 扁平别名）
+    red_hits: set[str] = red_strain_ids(home, samples)
+    for sample in samples:
+        if sample in red_hits:
+            continue
+        if base_run_dir is not None and _sample_is_red_in_dir(
+            base_run_dir, sample, gqc_cfg
+        ):
+            red_hits.add(sample)
+            continue
+        if _sample_is_red_in_dir(home / "results", sample, gqc_cfg):
+            red_hits.add(sample)
+    if red_hits:
+        return {
+            "ok": False,
+            "failure_message": (
+                "以下基因组未通过 CheckM2 质控（红色），禁止纳入后续重分析："
+                + ", ".join(sorted(red_hits))
+            ),
+            "decisions": [],
+        }
+
     try:
         preflight = preflight_resources(
             home,
-            list(params.get("samples") or []),
+            samples,
             annotation="annotation" in steps,
             stages=set(steps),
         )

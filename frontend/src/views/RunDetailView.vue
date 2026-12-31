@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
@@ -10,6 +10,7 @@ import type { GvixbLink, RunRow } from '../types'
 import { appUrl, fmtTime, jsonText, runDuration, shortId } from '../lib/format'
 import { useBreadcrumbs } from '../composables/useBreadcrumbs'
 import { useAuth } from '../composables/useAuth'
+import { useLatestRequest } from '../composables/useLatestRequest'
 
 interface ToolVersionRow {
   name: string
@@ -25,6 +26,9 @@ interface RefDatabaseRow {
 const route = useRoute()
 const id = String(route.params.id)
 const breadcrumbs = useBreadcrumbs()
+const loadGuard = useLatestRequest()
+const compareGuard = useLatestRequest()
+let unmounted = false
 
 const run = ref<RunRow | null>(null)
 const compareWith = ref('')
@@ -100,8 +104,11 @@ function clippedRows<T>(key: string, rows: T[], size = 10): T[] {
 }
 
 const strainsExpanded = computed(() => isExpanded('strains'))
+const strainIds = computed(() =>
+  Array.isArray(run.value?.strain_ids) ? run.value.strain_ids : [],
+)
 const shownStrains = computed(() => {
-  const ids = run.value?.strain_ids ?? []
+  const ids = strainIds.value
   if (strainsExpanded.value || ids.length <= 12) return ids
   return ids.slice(0, 12)
 })
@@ -137,45 +144,56 @@ const sections = computed(() => {
 
 
 async function load() {
+  const token = loadGuard.next()
   loading.value = true
   error.value = ''
   try {
-    run.value = await api.getRun(id)
+    const data = await api.getRun(id)
+    if (unmounted || !loadGuard.isCurrent(token)) return
+    run.value = data
   } catch (err) {
+    if (unmounted || !loadGuard.isCurrent(token)) return
     error.value = err instanceof Error ? err.message : '加载运行记录失败'
   } finally {
-    loading.value = false
+    if (!unmounted && loadGuard.isCurrent(token)) loading.value = false
   }
 }
 
 async function compareRuns() {
-  if (!compareWith.value) return
+  const other = compareWith.value
+  if (!other || unmounted) return
+  const token = compareGuard.next()
   comparing.value = true
   compareError.value = ''
   try {
-    compare.value = await api.compareRuns(id, compareWith.value)
+    const diff = await api.compareRuns(id, other)
+    if (unmounted || !compareGuard.isCurrent(token)) return
+    compare.value = diff
   } catch (err) {
+    if (unmounted || !compareGuard.isCurrent(token)) return
     compareError.value = err instanceof Error ? err.message : '比较失败'
     compare.value = null
   } finally {
-    comparing.value = false
+    if (!unmounted && compareGuard.isCurrent(token)) comparing.value = false
   }
 }
 
 function purgeArtifacts() {
-  if (purging.value) return
+  if (purging.value || !isAdmin.value) return
   confirmPurgeOpen.value = true
 }
 
 async function confirmPurgeRun() {
   confirmPurgeOpen.value = false
-  if (purging.value) return
+  if (purging.value || !isAdmin.value || unmounted) return
   purging.value = true
   error.value = ''
   purgeNotice.value = ''
   try {
     const result = await api.purgeRun(id)
-    const mb = (result.bytes / 1024 / 1024).toFixed(1)
+    if (unmounted) return
+    const bytes = Number.isFinite(result.bytes) ? result.bytes : 0
+    const mb = (bytes / 1024 / 1024).toFixed(1)
     purgeNotice.value = result.purged
       ? `已清理 ${result.files} 个文件（${mb} MiB）；运行记录与 GOM 保留。`
       : result.already_purged
@@ -183,9 +201,9 @@ async function confirmPurgeRun() {
         : '未找到可清理的产物目录。'
     await load()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '清理运行产物失败'
+    if (!unmounted) error.value = err instanceof Error ? err.message : '清理运行产物失败'
   } finally {
-    purging.value = false
+    if (!unmounted) purging.value = false
   }
 }
 
@@ -196,22 +214,36 @@ onMounted(async () => {
   ])
   await load()
 })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  loadGuard.invalidate()
+  compareGuard.invalidate()
+})
 </script>
 
 <template>
   <div>
     <div class="pagehead">
       <div>
-        <div class="inline-actions" style="margin-bottom: 8px">
+        <div class="masthead-back">
           <RouterLink to="/runs" class="btn btn--ghost btn--sm">
             <Icon name="arrow-left" />
             返回运行记录
           </RouterLink>
         </div>
-        <span class="pagehead__icon"><Icon name="history" :size="25" /></span>
+        <div class="pagehead__overline">
+          <span class="pagehead__icon"><Icon name="history" :size="14" /></span>
+          证据链
+        </div>
         <h1 class="pagehead__title">运行详情</h1>
-        <div v-if="run" class="run-id-row">
+        <div v-if="run" class="masthead-meta">
           <LongId :value="run.run_id" :head="12" :tail="8" label="运行 ID" />
+          <span class="badge" :class="run.finished_at ? 'badge--succeeded' : 'badge--running'">
+            <span class="badge__dot" />
+            {{ run.finished_at ? '已完成' : '运行中' }}
+          </span>
+          <span v-if="run.workflow" class="masthead-meta__note mono">{{ run.workflow }}</span>
         </div>
         <p class="pagehead__sub">不可变证据：工具版本、参考库、配置与输入指纹。</p>
       </div>
@@ -232,7 +264,7 @@ onMounted(async () => {
     </div>
 
     <div v-if="error" class="form-error" style="margin-bottom: 16px">{{ error }}</div>
-    <div v-if="purgeNotice" class="card card--pad" style="margin-bottom: 16px">
+    <div v-if="purgeNotice" class="card card--pad info-callout notice-banner" role="status">
       {{ purgeNotice }}
     </div>
 
@@ -241,14 +273,151 @@ onMounted(async () => {
     </template>
 
     <template v-else-if="run">
-      <div class="detail-grid">
+      <div class="article-grid">
         <div class="stack">
           <section class="card">
             <div class="card__head">
+              <h2 class="card__title"><Icon name="terminal" /> 工具版本</h2>
+              <span class="card__hint">{{ toolVersions.length }} 项</span>
+            </div>
+            <div v-if="toolVersions.length" class="card__body">
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th scope="col">工具</th>
+                      <th scope="col">版本</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in clippedRows('tools', toolVersions)" :key="item.name">
+                      <td data-label="工具"><code>{{ item.name }}</code></td>
+                      <td data-label="版本" class="mono">{{ item.version }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <button
+                v-if="toolVersions.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 10px"
+                @click="toggleExpanded('tools')"
+              >
+                {{ isExpanded('tools') ? '收起' : `显示全部（${toolVersions.length}）` }}
+              </button>
+            </div>
+            <div v-else class="card__body"><p class="muted">无工具版本记录。</p></div>
+          </section>
+
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="database" /> 参考数据库</h2>
+              <span class="card__hint">{{ refDatabases.length }} 项</span>
+            </div>
+            <div v-if="refDatabases.length" class="card__body">
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th scope="col">名称</th>
+                      <th scope="col">版本</th>
+                      <th scope="col">校验值</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="db in clippedRows('refdbs', refDatabases)" :key="db.name">
+                      <td data-label="名称"><code>{{ db.name }}</code></td>
+                      <td data-label="版本" class="mono">{{ db.version }}</td>
+                      <td data-label="校验值" class="mono muted" :title="db.checksum || undefined">
+                        {{ db.checksum ? shortId(db.checksum, 12) : '—' }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <button
+                v-if="refDatabases.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 10px"
+                @click="toggleExpanded('refdbs')"
+              >
+                {{ isExpanded('refdbs') ? '收起' : `显示全部（${refDatabases.length}）` }}
+              </button>
+            </div>
+            <div v-else class="card__body"><p class="muted">无参考数据库记录。</p></div>
+          </section>
+
+          <section class="card">
+            <div class="card__head">
+              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
+              <span class="card__hint">仅列出本次运行的实际产物</span>
+            </div>
+            <div v-if="gvixbViews.length" class="card__body">
+              <div class="table-wrap">
+                <table class="table">
+                  <tbody>
+                    <tr v-for="view in clippedRows('gvixb', gvixbViews)" :key="view.id">
+                      <td data-label="视图">{{ view.label }}</td>
+                      <td data-label="范围" class="muted">{{ view.context }}</td>
+                      <td data-label="操作"><a class="btn btn--ghost btn--sm" :href="appUrl(view.url)">查看</a></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <button
+                v-if="gvixbViews.length > 10"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                style="margin-top: 10px"
+                @click="toggleExpanded('gvixb')"
+              >
+                {{ isExpanded('gvixb') ? '收起' : `显示全部（${gvixbViews.length}）` }}
+              </button>
+            </div>
+            <div v-else class="card__body"><p class="muted">本次运行还没有可视化产物。</p></div>
+          </section>
+
+          <details
+            v-for="section in sections"
+            :key="section.key"
+            class="card run-details"
+            :open="sectionLines(section.value) <= 3"
+          >
+            <summary class="run-details__summary">
+              <span class="run-details__label">
+                <Icon name="chevron-right" class="run-details__chevron" :size="14" />
+                <span class="card__title"><Icon name="file-text" /> {{ section.label }}</span>
+              </span>
+              <span class="card__hint">{{ sectionHint(section.value) }}</span>
+            </summary>
+            <div class="card__body">
+              <pre class="code-block">{{ jsonText(section.value) }}</pre>
+            </div>
+          </details>
+
+          <details class="card run-details">
+            <summary class="run-details__summary">
+              <span class="run-details__label">
+                <Icon name="chevron-right" class="run-details__chevron" :size="14" />
+                <span class="card__title"><Icon name="terminal" /> 原始记录（JSON）</span>
+              </span>
+              <span class="card__hint">默认折叠</span>
+            </summary>
+            <div class="card__body">
+              <pre class="code-block">{{ jsonText(run) }}</pre>
+            </div>
+          </details>
+        </div>
+
+        <aside class="article-aside" aria-label="运行元数据与对比">
+          <section class="card">
+            <div class="card__head">
               <div class="run-head">
-                <LongId :value="run.run_id" :head="14" :tail="8" label="运行 ID" />
+                <LongId :value="run.run_id" :head="12" :tail="6" label="运行 ID" />
                 <span class="run-head__hint" :title="`${run.workflow || '—'} · ${fmtTime(run.started_at)}`">
-                  {{ run.workflow || '—' }} · {{ fmtTime(run.started_at) }}
+                  {{ fmtTime(run.started_at) }}
                 </span>
               </div>
             </div>
@@ -261,7 +430,7 @@ onMounted(async () => {
                 <div class="statuslist__row">
                   <dt>任务</dt>
                   <dd>
-                    <RouterLink v-if="run.task_id" class="link-cell" :to="`/tasks/${run.task_id}`">
+                    <RouterLink v-if="run.task_id" class="link-cell" :to="`/tasks/${encodeURIComponent(run.task_id)}`">
                       {{ run.task_id }}
                     </RouterLink>
                     <span v-else>—</span>
@@ -270,23 +439,23 @@ onMounted(async () => {
                 <div class="statuslist__row">
                   <dt>样本</dt>
                   <dd>
-                    <template v-if="run.strain_ids.length">
+                    <template v-if="strainIds.length">
                       <RouterLink
                         v-for="(strain, index) in shownStrains"
                         :key="`${strain}-${index}`"
                         class="link-cell"
-                        :to="`/samples/${strain}`"
+                        :to="`/samples/${encodeURIComponent(strain)}`"
                       >
                         {{ strain }}<span v-if="index < shownStrains.length - 1">, </span>
                       </RouterLink>
                       <button
-                        v-if="run.strain_ids.length > 12"
+                        v-if="strainIds.length > 12"
                         class="btn btn--ghost btn--sm"
                         type="button"
                         style="margin-left: 6px"
                         @click="toggleExpanded('strains')"
                       >
-                        {{ strainsExpanded ? '收起' : `显示全部（${run.strain_ids.length}）` }}
+                        {{ strainsExpanded ? '收起' : `显示全部（${strainIds.length}）` }}
                       </button>
                     </template>
                     <span v-else>—</span>
@@ -319,163 +488,37 @@ onMounted(async () => {
 
           <section class="card">
             <div class="card__head">
-              <h2 class="card__title"><Icon name="terminal" /> 工具版本</h2>
-              <span class="card__hint">{{ toolVersions.length }} 项</span>
+              <h2 class="card__title"><Icon name="chart" /> 与另一运行比较</h2>
             </div>
-            <div v-if="toolVersions.length" class="card__body">
-              <div class="table-wrap">
-                <table class="table">
-                  <thead>
-                    <tr>
-                      <th scope="col">工具</th>
-                      <th scope="col">版本</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="item in clippedRows('tools', toolVersions)" :key="item.name">
-                      <td><code>{{ item.name }}</code></td>
-                      <td class="mono">{{ item.version }}</td>
-                    </tr>
-                  </tbody>
-                </table>
+            <div class="card__body">
+              <p class="card__hint" style="margin-bottom: 14px">
+                选择另一条运行记录，比较来源字段差异。
+              </p>
+              <form class="form" @submit.prevent="compareRuns">
+                <div class="field">
+                  <label class="field__label">另一个运行</label>
+                  <RunPicker v-model="compareWith" :exclude-run-id="id" />
+                  <p class="field__hint">可按 run ID、样本编号搜索全部运行记录，或分页加载更早记录。</p>
+                </div>
+                <div v-if="compareError" class="form-error" role="alert">{{ compareError }}</div>
+                <div class="form__actions">
+                  <button
+                    class="btn btn--primary"
+                    type="submit"
+                    :disabled="comparing || !compareWith"
+                  >
+                    <span v-if="comparing" class="spinner" />
+                    <Icon v-else name="chart" />
+                    比较
+                  </button>
+                </div>
+              </form>
+              <div v-if="compare" style="margin-top: 16px">
+                <pre class="code-block">{{ jsonText(compare) }}</pre>
               </div>
-              <button
-                v-if="toolVersions.length > 10"
-                class="btn btn--ghost btn--sm"
-                type="button"
-                style="margin-top: 8px"
-                @click="toggleExpanded('tools')"
-              >
-                {{ isExpanded('tools') ? '收起' : `显示全部（${toolVersions.length}）` }}
-              </button>
-            </div>
-            <div v-else class="card__body"><p class="muted">无工具版本记录。</p></div>
-          </section>
-
-          <section class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="database" /> 参考数据库</h2>
-              <span class="card__hint">{{ refDatabases.length }} 项</span>
-            </div>
-            <div v-if="refDatabases.length" class="card__body">
-              <div class="table-wrap">
-                <table class="table">
-                  <thead>
-                    <tr>
-                      <th scope="col">名称</th>
-                      <th scope="col">版本</th>
-                      <th scope="col">校验值</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="db in clippedRows('refdbs', refDatabases)" :key="db.name">
-                      <td><code>{{ db.name }}</code></td>
-                      <td class="mono">{{ db.version }}</td>
-                      <td class="mono muted" :title="db.checksum || undefined">
-                        {{ db.checksum ? shortId(db.checksum, 12) : '—' }}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <button
-                v-if="refDatabases.length > 10"
-                class="btn btn--ghost btn--sm"
-                type="button"
-                style="margin-top: 8px"
-                @click="toggleExpanded('refdbs')"
-              >
-                {{ isExpanded('refdbs') ? '收起' : `显示全部（${refDatabases.length}）` }}
-              </button>
-            </div>
-            <div v-else class="card__body"><p class="muted">无参考数据库记录。</p></div>
-          </section>
-
-          <section class="card">
-            <div class="card__head">
-              <h2 class="card__title"><Icon name="layers" /> gvixb · 3D 可视化</h2>
-              <span class="card__hint">仅列出本次运行的实际产物</span>
-            </div>
-            <div v-if="gvixbViews.length" class="card__body">
-              <div class="table-wrap">
-                <table class="table">
-                  <tbody>
-                    <tr v-for="view in clippedRows('gvixb', gvixbViews)" :key="view.id">
-                      <td>{{ view.label }}</td>
-                      <td class="muted">{{ view.context }}</td>
-                      <td><a class="btn btn--ghost btn--sm" :href="appUrl(view.url)">查看</a></td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <button
-                v-if="gvixbViews.length > 10"
-                class="btn btn--ghost btn--sm"
-                type="button"
-                style="margin-top: 8px"
-                @click="toggleExpanded('gvixb')"
-              >
-                {{ isExpanded('gvixb') ? '收起' : `显示全部（${gvixbViews.length}）` }}
-              </button>
-            </div>
-            <div v-else class="card__body"><p class="muted">本次运行还没有可视化产物。</p></div>
-          </section>
-
-          <details
-            v-for="section in sections"
-            :key="section.key"
-            class="card card--pad"
-            :open="sectionLines(section.value) <= 3"
-          >
-            <summary class="card__title" style="cursor: pointer">
-              <Icon name="file-text" />
-              {{ section.label }}
-              <span class="muted text-2xs" style="font-weight: 400">
-                · {{ sectionHint(section.value) }}
-              </span>
-            </summary>
-            <pre class="code-block" style="margin-top: 14px">{{ jsonText(section.value) }}</pre>
-          </details>
-
-          <details class="card card--pad">
-            <summary class="card__title" style="cursor: pointer">
-              <Icon name="terminal" />
-              原始记录（JSON）
-            </summary>
-            <pre class="code-block" style="margin-top: 14px">{{ jsonText(run) }}</pre>
-          </details>
-        </div>
-
-        <div class="stack">
-          <section class="card card--pad">
-            <h2 class="card__title"><Icon name="chart" /> 与另一运行比较</h2>
-            <p class="card__hint" style="margin: 4px 0 14px">
-              选择另一条运行记录，比较来源字段差异。
-            </p>
-            <form class="form" @submit.prevent="compareRuns">
-              <div class="field">
-                <label class="field__label">另一个运行</label>
-                <RunPicker v-model="compareWith" :exclude-run-id="id" />
-                <p class="field__hint">可按 run ID、样本编号搜索全部运行记录，或分页加载更早记录。</p>
-              </div>
-              <div v-if="compareError" class="form-error" role="alert">{{ compareError }}</div>
-              <div class="form__actions">
-                <button
-                  class="btn btn--primary"
-                  type="submit"
-                  :disabled="comparing || !compareWith"
-                >
-                  <span v-if="comparing" class="spinner" />
-                  <Icon v-else name="chart" />
-                  比较
-                </button>
-              </div>
-            </form>
-            <div v-if="compare" style="margin-top: 16px">
-              <pre class="code-block">{{ jsonText(compare) }}</pre>
             </div>
           </section>
-        </div>
+        </aside>
       </div>
     </template>
     <ConfirmDialog
@@ -492,16 +535,35 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.run-id-row {
-  margin-top: 6px;
+.masthead-back {
+  margin-bottom: 12px;
 }
 
-/* 胶囊 + 复制在左，工作流/时间在右：保持一行，避免撑高卡片头。 */
+.masthead-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+}
+
+.masthead-meta__note {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.notice-banner {
+  margin-bottom: 18px;
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+}
+
+/* 胶囊 + 复制在左，时间在右：保持一行，避免撑高卡片头。 */
 .run-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   width: 100%;
   min-width: 0;
 }
@@ -510,8 +572,44 @@ onMounted(async () => {
   margin-left: auto;
   overflow: hidden;
   color: var(--text-3);
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.run-details__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 14px 22px;
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.run-details__summary::-webkit-details-marker {
+  display: none;
+}
+
+.run-details__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-details__chevron {
+  color: var(--text-3);
+  transition: transform var(--t-micro) var(--ease-out);
+}
+
+.run-details[open] .run-details__summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.run-details[open] .run-details__chevron {
+  transform: rotate(90deg);
 }
 </style>

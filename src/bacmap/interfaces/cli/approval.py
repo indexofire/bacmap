@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from bacmap.interfaces.cli.terminal import sanitize_terminal_text
+from bacmap.store._sqlite import sqlite_session
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -36,16 +37,12 @@ def _load_task_row(home: Path, task_id: str) -> dict[str, Any] | None:
     if not db.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        try:
+        with sqlite_session(db, read_only=True, timeout=10.0) as conn:
             row = conn.execute(
                 "SELECT task_id, task_type, state, submitted_by, current_step, message,"
                 " params_json FROM tasks WHERE task_id = ?",
                 (str(task_id),),
             ).fetchone()
-        finally:
-            conn.close()
     except sqlite3.Error:
         return None
     return dict(row) if row is not None else None

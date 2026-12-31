@@ -300,27 +300,57 @@ class TestWave2AgentWebCliBugfixes:
     def test_curate_preview_closes_metadata_service_connection(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import sqlite3
+
+        from bacmap.store import _sqlite as sqlite_mod
+
         home = tmp_path / "curate_home"
         home.mkdir()
         meta_db = home / "data" / "bacmap.sqlite"
         with StrainMetadataService(meta_db):
             pass
 
-        opened: list[object] = []
-        closed: list[object] = []
+        # Seed one strain summary missing metadata so preview reads meta_db.
+        rep_dir = home / "results" / "S_PREV_01" / "report"
+        rep_dir.mkdir(parents=True)
+        (rep_dir / "S_PREV_01_summary.json").write_text(
+            json.dumps(
+                {
+                    "sample_id": "S_PREV_01",
+                    "species": "Salmonella enterica",
+                    "species_code": "SEN",
+                    "assembly_qc": {"total_length": 4800000, "num_contigs": 40},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        rw_opened: list[object] = []
+        rw_closed: list[object] = []
         orig_init = StrainMetadataService.__init__
         orig_close = StrainMetadataService.close
 
         def tracked_init(self: Any, *a: Any, **kw: Any) -> None:
             orig_init(self, *a, **kw)
-            opened.append(self)
+            rw_opened.append(self)
 
         def tracked_close(self: Any) -> None:
-            closed.append(self)
+            rw_closed.append(self)
             orig_close(self)
+
+        ro_conns: list[tuple[sqlite3.Connection, bool]] = []
+        orig_connect = sqlite_mod.connect_sqlite
+        meta_resolved = meta_db.resolve()
+
+        def tracked_connect(path: Path, **kw: Any) -> sqlite3.Connection:
+            conn = orig_connect(path, **kw)
+            if Path(path).resolve() == meta_resolved:
+                ro_conns.append((conn, bool(kw.get("read_only"))))
+            return conn
 
         monkeypatch.setattr(StrainMetadataService, "__init__", tracked_init)
         monkeypatch.setattr(StrainMetadataService, "close", tracked_close)
+        monkeypatch.setattr(sqlite_mod, "connect_sqlite", tracked_connect)
         monkeypatch.setattr(task_engine.DBOS, "start_workflow", lambda wf, p: None)
         monkeypatch.setattr(task_engine.DBOS, "cancel_workflow", lambda wid: None)
 
@@ -329,8 +359,12 @@ class TestWave2AgentWebCliBugfixes:
             client = TestClient(create_app(engine), base_url="http://127.0.0.1:8800")
             resp = client.post("/api/v1/curate/preview", json={"scope": {}})
             assert resp.status_code == 200
-            assert len(opened) >= 1
-            assert len(closed) == len(opened)
+            assert len(rw_closed) == len(rw_opened)
+            assert len(ro_conns) >= 1
+            for conn, was_ro in ro_conns:
+                assert was_ro is True
+                with pytest.raises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
         finally:
             eng.shutdown_dbos()
 

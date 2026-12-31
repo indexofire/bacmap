@@ -10,8 +10,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import shutil
 import sqlite3
+import stat
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +26,7 @@ from bacmap.agent.llm.endpoints import load_llm_config
 from bacmap.agent.llm.gateway import DataClassViolationError, LlmGateway, LlmUnavailableError
 from bacmap.agent.llm.import_mapping import advise_import_mapping
 from bacmap.config import config_path
+from bacmap.interfaces._security import consteq
 from bacmap.interfaces.cli.wetlab import parse_import_file
 from bacmap.interfaces.web.auth import Principal, verify_csrf
 from bacmap.interfaces.web.rbac import Permission, actor, require_permission
@@ -69,6 +72,98 @@ def _release_approval_claim(
 
 def _imports_home(engine: DbosTaskEngine) -> Path:
     return Path(engine.home) / "imports"
+
+
+def _ensure_confined_imports_dir(engine: DbosTaskEngine) -> Path:
+    imports_root = _imports_home(engine)
+    if imports_root.is_symlink():
+        raise HTTPException(409, "imports directory must not be a symlink")
+    if imports_root.exists():
+        try:
+            resolved_imports = imports_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, "invalid imports directory") from exc
+        if not resolved_imports.is_relative_to(Path(engine.home).resolve()):
+            raise HTTPException(409, "imports directory escapes bacmap home")
+    return imports_root
+
+
+def _resolve_verified_import_path(  # noqa: C901 — 路径限域 + O_NOFOLLOW + 流式校验内聚
+    engine: DbosTaskEngine,
+    job: dict[str, Any],
+    raw_path: Path | None,
+) -> Path:
+    """Confine an import file to ``$BACMAP_HOME/imports/<job_id>/`` and verify size/SHA256."""
+    if raw_path is None:
+        raise HTTPException(409, "import file is missing")
+    job_id = str(job.get("job_id") or "").strip()
+    if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id:
+        raise HTTPException(409, "import file path is outside imports directory")
+    imports_root = _imports_home(engine)
+    if imports_root.is_symlink():
+        raise HTTPException(409, "imports directory must not be a symlink")
+    job_dir = imports_root / job_id
+    if job_dir.is_symlink():
+        raise HTTPException(409, "import job directory must not be a symlink")
+    if raw_path.is_symlink():
+        raise HTTPException(409, "import file must not be a symlink")
+    try:
+        imports_resolved = imports_root.resolve()
+        job_dir_resolved = job_dir.resolve()
+        resolved = raw_path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(409, "import file is missing") from exc
+    if job_dir_resolved.parent != imports_resolved:
+        raise HTTPException(409, "import job directory is outside imports directory")
+    if resolved == job_dir_resolved or not resolved.is_relative_to(job_dir_resolved):
+        raise HTTPException(409, "import file path is outside job directory")
+    abs_raw = Path(os.path.abspath(raw_path))
+    try:
+        rel_from_job = abs_raw.relative_to(job_dir_resolved)
+    except ValueError:
+        try:
+            rel_from_job = abs_raw.relative_to(Path(os.path.abspath(job_dir)))
+        except ValueError as exc:
+            raise HTTPException(409, "import file path traverses a symlink") from exc
+    probe = job_dir
+    for part in rel_from_job.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise HTTPException(409, "import file path must not traverse a symlink")
+    expected_sha = str(job.get("file_sha256") or "").strip()
+    if not expected_sha:
+        raise HTTPException(409, "import file checksum is missing")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(resolved, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(409, "import file is missing")
+        if st.st_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(409, "import file exceeds size limit")
+        digest = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(409, "import file exceeds size limit")
+                digest.update(chunk)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(409, "import file is missing") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not consteq(digest.hexdigest(), expected_sha):
+        raise HTTPException(409, "import file changed after upload")
+    return resolved
 
 
 def _job_service(engine: DbosTaskEngine) -> ImportJobService:
@@ -287,8 +382,9 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
         data = file.file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, "file too large (max 20 MB)")
+        imports_root = _ensure_confined_imports_dir(engine)
         job_id = "imp_" + uuid.uuid4().hex[:16]
-        root = _imports_home(engine) / job_id
+        root = imports_root / job_id
         committed = False
         job: dict[str, Any] | None = None
         try:
@@ -438,15 +534,14 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
             if job["kind"] != "import":
                 raise HTTPException(409, "AI mapping advice is only for file imports")
             path = svc.file_path(job_id)
-        if path is None or not path.is_file():
-            raise HTTPException(409, "import file is missing")
+        verified_path = _resolve_verified_import_path(engine, job, path)
         scoped_owner = (
             principal.username
             if principal is not None and principal.role is Role.USER
             else None
         )
         record, _summary, errors = _parse_or_http_error(
-            path,
+            verified_path,
             Path(engine.home),
             job["sheet_args"],
             status=409,
@@ -509,15 +604,14 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 "limit": max(1, min(limit, 50)),
                 "rows": payload[: max(1, min(limit, 50))],
             }
-        if path is None or not path.is_file():
-            raise HTTPException(409, "import file is missing")
+        verified_path = _resolve_verified_import_path(engine, job, path)
         scoped_owner = (
             principal.username
             if principal is not None and principal.role is Role.USER
             else None
         )
         record, summary, errors = _parse_or_http_error(
-            path,
+            verified_path,
             Path(engine.home),
             job["sheet_args"],
             status=409,
@@ -560,13 +654,11 @@ def build_import_routes(app: APIRouter, engine: DbosTaskEngine) -> None:  # noqa
                 )
             role = _submitter_role(engine, job["created_by"])
             if job["kind"] == "import":
-                path = svc.file_path(job_id)
-                if path is None or not path.is_file():
-                    raise HTTPException(409, "import file is missing")
-                if hashlib.sha256(path.read_bytes()).hexdigest() != job["file_sha256"]:
-                    raise HTTPException(409, "import file changed after upload")
+                verified_path = _resolve_verified_import_path(
+                    engine, job, svc.file_path(job_id)
+                )
                 record, summary, errors = _parse_or_http_error(
-                    path,
+                    verified_path,
                     Path(engine.home),
                     job["sheet_args"],
                     status=409,

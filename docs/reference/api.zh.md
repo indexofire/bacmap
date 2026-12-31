@@ -125,7 +125,7 @@ Origin: http://127.0.0.1:8800
 | GET | `/api/v1/search?q=&serotype=&mlst_st=&amr_gene=` | 按关键词/血清型/ST/基因检索样本 |
 | GET | `/api/v1/search/identity?q=` | 统一检索：样本与菌株 |
 | GET | `/api/v1/tasks?limit=` | 最近的任务 |
-| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`；Web XLSX 登记表改走 sample-sheet 上传接口）；`analyze` 另接受可选 `species_mode`（`marker|ani|mash|sourmash|gtdbtk|all`）、`species_escalation`、`species_mode_max`、`taxonomy_validation`（省略用部署配置；其他任务类型会返回 400） |
+| POST | `/api/v1/tasks` | 提交 analyze/curate（`task_type`、`samples`、`scope`；Web XLSX 登记表改走 sample-sheet 上传接口）；`analyze` 另接受可选 `species_mode`（单档 `marker|ani|mash|sourmash|gtdbtk|all` 或 `+` 多档组合如 `marker+ani`）、`species_escalation`、`species_mode_max`、`species_db`（`[LAYER:]NAME_OR_PATH` 选择器列表）、`taxonomy_validation`（省略用部署配置；其他任务类型会返回 400） |
 | GET | `/api/v1/sample-sheet/template.xlsx` | 下载测序数据登记表 XLSX 模板（`task.submit`；标准列 `sample/species/R1/R2/longread/assembly/isolate/platform/specimen`，附「填写说明」工作表） |
 | POST | `/api/v1/sample-sheet/import` | 上传填写后的 XLSX 登记表（multipart `file`，可选 `panel_databases`；`task.submit` + CSRF）→ 校验行/路径/物种，保存到 `uploads/sample_sheets/<id>/`，创建一个携带 `sample_sheet_id` 的 `analyze` 任务；登记在任务首步合并进 `samples.tsv` |
 | GET | `/api/v1/tasks/{id}` | 任务状态与元数据 |

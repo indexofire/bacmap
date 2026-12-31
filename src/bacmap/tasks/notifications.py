@@ -25,17 +25,20 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from bacmap.store._sqlite import connect_sqlite
+
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
+_DELIVER_BATCH_SIZE = 50
 
 
 def _db(home: Path) -> Path:
@@ -112,16 +115,26 @@ def append(
     db = _db(home)
     if not task_id or not db.is_file():
         return 0
-    with closing(sqlite3.connect(db, timeout=30)) as conn, conn:
-        return append_on(
-            conn,
-            task_id,
-            kind,
-            state=state,
-            step=step,
-            progress_pct=progress_pct,
-            payload=payload,
-        )
+    with closing(
+        connect_sqlite(db, timeout=30.0, wal=True, isolation_level=None)
+    ) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            seq = append_on(
+                conn,
+                task_id,
+                kind,
+                state=state,
+                step=step,
+                progress_pct=progress_pct,
+                payload=payload,
+            )
+            conn.execute("COMMIT")
+            return seq
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
 
 def _rows_to_notifications(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -165,7 +178,13 @@ def _plan_task_ids(conn: sqlite3.Connection, plan_id: str) -> list[str]:
     return [str(item) for item in loaded] if isinstance(loaded, list) else []
 
 
-def _actor_owns_task(conn: sqlite3.Connection, task_id: str, actor: str) -> bool:
+def _actor_owns_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    actor: str,
+    *,
+    _plan_owners: dict[str, str | None] | None = None,
+) -> bool:
     """任务归属：本主体直接提交，或本主体创建的计划派生的任务。"""
     row = conn.execute(
         "SELECT submitted_by FROM tasks WHERE task_id = ?", (task_id,)
@@ -180,11 +199,16 @@ def _actor_owns_task(conn: sqlite3.Connection, task_id: str, actor: str) -> bool
         return False
     plan_ref = by.rsplit(marker, 1)[1]
     plan_id = plan_ref.split("@", 1)[0]
+    if _plan_owners is not None and plan_id in _plan_owners:
+        return _plan_owners[plan_id] == actor
     plan_row = conn.execute(
         "SELECT created_by FROM plans WHERE plan_id = ? ORDER BY version DESC LIMIT 1",
         (plan_id,),
     ).fetchone()
-    return bool(plan_row is not None and str(plan_row["created_by"]) == actor)
+    creator = str(plan_row["created_by"]) if plan_row is not None else None
+    if _plan_owners is not None:
+        _plan_owners[plan_id] = creator
+    return creator == actor
 
 
 def list_after(
@@ -202,8 +226,7 @@ def list_after(
     limit = max(1, min(limit, 500))
     clauses = ["seq > ?"]
     args: list[Any] = [max(0, after)]
-    with closing(sqlite3.connect(db, timeout=30)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(connect_sqlite(db, timeout=30.0, read_only=True)) as conn:
         if task_id:
             clauses.append("task_id = ?")
             args.append(task_id)
@@ -221,10 +244,13 @@ def list_after(
                 args,
             ).fetchall()
             return _rows_to_notifications(rows)
-        # 按主体过滤：可能跨过大量他人通知，分块扫描直到收集满 limit。
+        # 按主体过滤：可能跨过大量他人通知，分块扫描直到收集满 limit；
+        # 同一 task_id / plan_id 在单次查询内记忆归属，避免逐行 N+1 查表。
         collected: list[sqlite3.Row] = []
         scan_after = max(0, after)
         fetch_size = max(limit, 200)
+        task_owned: dict[str, bool] = {}
+        plan_owners: dict[str, str | None] = {}
         while len(collected) < limit:
             chunk_args = [scan_after, *args[1:], fetch_size]
             rows = conn.execute(
@@ -236,7 +262,14 @@ def list_after(
                 break
             for row in rows:
                 scan_after = int(row["seq"])
-                if _actor_owns_task(conn, str(row["task_id"]), owner_actor):
+                row_tid = str(row["task_id"])
+                owned = task_owned.get(row_tid)
+                if owned is None:
+                    owned = _actor_owns_task(
+                        conn, row_tid, owner_actor, _plan_owners=plan_owners
+                    )
+                    task_owned[row_tid] = owned
+                if owned:
                     collected.append(row)
                     if len(collected) >= limit:
                         break
@@ -250,7 +283,6 @@ def register_watch(home: Path, scope: str, target_id: str, callback_url: str) ->
     if scope not in {"task", "plan"}:
         raise ValueError("scope must be 'task' or 'plan'")
     url = validate_callback_url(callback_url)
-    from bacmap.store._sqlite import connect_sqlite
     from bacmap.store.migrations import migrate
     from bacmap.tasks.spec import TASKS_MIGRATIONS
 
@@ -292,7 +324,7 @@ def register_watch(home: Path, scope: str, target_id: str, callback_url: str) ->
             raise
 
 
-def _watch_payload(watch: sqlite3.Row, notification: dict[str, Any]) -> dict[str, Any]:
+def _watch_payload(watch: Mapping[str, Any], notification: dict[str, Any]) -> dict[str, Any]:
     return {
         "task_id": notification["task_id"],
         "kind": notification["kind"],
@@ -414,8 +446,11 @@ def _plan_ids_for_task(conn: sqlite3.Connection, task_id: str) -> set[str]:
     """该任务所属的计划 ID（计划 watch 终态投递需要）。"""
     ids: set[str] = set()
     try:
+        escaped = task_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = conn.execute(
             "SELECT plan_id, task_ids_json FROM plans"
+            " WHERE task_ids_json LIKE ? ESCAPE '\\'",
+            (f"%{escaped}%",),
         ).fetchall()
         for row in rows:
             try:
@@ -439,6 +474,74 @@ def _plan_ids_for_task(conn: sqlite3.Connection, task_id: str) -> set[str]:
     return ids
 
 
+def _update_watch_cursor(
+    db: Path,
+    watch_id: int,
+    *,
+    last_seq: int | None = None,
+    last_error: str = "",
+) -> None:
+    with closing(
+        connect_sqlite(db, timeout=30.0, wal=True, isolation_level=None)
+    ) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if last_seq is not None:
+                conn.execute(
+                    "UPDATE task_watches SET last_seq=?, last_error=?, updated_at=?"
+                    " WHERE watch_id=?",
+                    (last_seq, last_error, _now(), watch_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE task_watches SET last_error=?, updated_at=?"
+                    " WHERE watch_id=?",
+                    (last_error, _now(), watch_id),
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
+def _fetch_watch_batch(
+    db: Path,
+    watch_id: int,
+    *,
+    only_task_id: str | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    with closing(connect_sqlite(db, timeout=30.0, read_only=True)) as conn:
+        watch = conn.execute(
+            "SELECT * FROM task_watches WHERE watch_id = ?", (int(watch_id),)
+        ).fetchone()
+        if watch is None:
+            return None, []
+        watch_dict = dict(watch)
+        last_seq = int(watch_dict["last_seq"])
+        if only_task_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM task_notifications WHERE seq > ? AND task_id = ?"
+                " ORDER BY seq LIMIT ?",
+                (last_seq, only_task_id, _DELIVER_BATCH_SIZE),
+            ).fetchall()
+        else:
+            task_ids = (
+                [str(watch_dict["target_id"])]
+                if watch_dict["scope"] == "task"
+                else _plan_task_ids(conn, str(watch_dict["target_id"]))
+            )
+            if not task_ids:
+                return watch_dict, []
+            marks = ",".join("?" for _ in task_ids)
+            rows = conn.execute(
+                f"SELECT * FROM task_notifications WHERE seq > ? AND task_id IN ({marks})"  # noqa: S608
+                " ORDER BY seq LIMIT ?",
+                [last_seq, *task_ids, _DELIVER_BATCH_SIZE],
+            ).fetchall()
+        return watch_dict, _rows_to_notifications(rows)
+
+
 def _deliver_watch(
     home: Path,
     watch_id: int,
@@ -446,6 +549,7 @@ def _deliver_watch(
     timeout: float,
     only_task_id: str | None = None,
     respect_backoff: bool = True,
+    drain_all: bool = False,
 ) -> int:
     db = _db(home)
     if not db.is_file():
@@ -453,64 +557,41 @@ def _deliver_watch(
     if respect_backoff and _watch_in_backoff(home, watch_id):
         return 0
     delivered = 0
-    with _watch_lock(home, watch_id), closing(sqlite3.connect(db, timeout=30)) as conn:
+    with _watch_lock(home, watch_id):
         if respect_backoff and _watch_in_backoff(home, watch_id):
             return 0
-        conn.row_factory = sqlite3.Row
-        watch = conn.execute(
-            "SELECT * FROM task_watches WHERE watch_id = ?", (int(watch_id),)
-        ).fetchone()
-        if watch is None:
-            return 0
-        last_seq = int(watch["last_seq"])
-        if only_task_id is not None:
-            rows = conn.execute(
-                "SELECT * FROM task_notifications WHERE seq > ? AND task_id = ?"
-                " ORDER BY seq LIMIT 50",
-                (last_seq, only_task_id),
-            ).fetchall()
-        else:
-            task_ids = (
-                [str(watch["target_id"])]
-                if watch["scope"] == "task"
-                else _plan_task_ids(conn, str(watch["target_id"]))
+        while True:
+            watch, batch = _fetch_watch_batch(
+                db, watch_id, only_task_id=only_task_id
             )
-            if not task_ids:
-                return 0
-            marks = ",".join("?" for _ in task_ids)
-            rows = conn.execute(
-                f"SELECT * FROM task_notifications WHERE seq > ? AND task_id IN ({marks})"  # noqa: S608
-                " ORDER BY seq LIMIT 50",
-                [last_seq, *task_ids],
-            ).fetchall()
-        for notification in _rows_to_notifications(rows):
-            try:
-                _post(
-                    str(watch["callback_url"]),
-                    _watch_payload(watch, notification),
-                    timeout,
-                )
-            except (
-                OSError,
-                urllib.error.URLError,
-                http.client.HTTPException,
-                ValueError,
-            ) as exc:
-                _record_watch_failure(home, int(watch["watch_id"]))
-                with conn:
-                    conn.execute(
-                        "UPDATE task_watches SET last_error=?, updated_at=? WHERE watch_id=?",
-                        (str(exc)[:300], _now(), int(watch["watch_id"])),
-                    )
+            if watch is None or not batch:
                 break
-            _reset_watch_backoff(home, int(watch["watch_id"]))
-            delivered += 1
-            with conn:
-                conn.execute(
-                    "UPDATE task_watches SET last_seq=?, last_error='', updated_at=?"
-                    " WHERE watch_id=?",
-                    (notification["seq"], _now(), int(watch["watch_id"])),
+            wid = int(watch["watch_id"])
+            failed = False
+            for notification in batch:
+                try:
+                    _post(
+                        str(watch["callback_url"]),
+                        _watch_payload(watch, notification),
+                        timeout,
+                    )
+                except (
+                    OSError,
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    ValueError,
+                ) as exc:
+                    _record_watch_failure(home, wid)
+                    _update_watch_cursor(db, wid, last_error=str(exc)[:300])
+                    failed = True
+                    break
+                _reset_watch_backoff(home, wid)
+                delivered += 1
+                _update_watch_cursor(
+                    db, wid, last_seq=int(notification["seq"]), last_error=""
                 )
+            if failed or not drain_all or len(batch) < _DELIVER_BATCH_SIZE:
+                break
     return delivered
 
 
@@ -519,7 +600,7 @@ def deliver_pending(home: Path, *, timeout: float = 3.0) -> int:
     db = _db(home)
     if not db.is_file():
         return 0
-    with closing(sqlite3.connect(db, timeout=30)) as conn:
+    with closing(connect_sqlite(db, timeout=30.0, read_only=True)) as conn:
         watch_ids = [
             int(row[0]) for row in conn.execute("SELECT watch_id FROM task_watches").fetchall()
         ]
@@ -533,23 +614,31 @@ def deliver_pending(home: Path, *, timeout: float = 3.0) -> int:
 
 
 def deliver_task(home: Path, task_id: str, *, timeout: float = 3.0) -> int:
-    """终态投递该任务的通知（覆盖 task watch 与包含该任务的 plan watch）。"""
+    """终态投递该任务的通知（覆盖 task watch 与包含该任务的 plan watch）。
+
+    终态路径允许一次新鲜探测（绕过历史退避/永久熔断，端点仍不可达时在首条失败即停），
+    并按批排空至终态通知（不受单批 LIMIT 50 截断）。若当前无任何 plan watch，直接跳过
+    plans 表扫描。
+    """
     db = _db(home)
     if not db.is_file():
         return 0
-    with closing(sqlite3.connect(db, timeout=30)) as conn:
-        conn.row_factory = sqlite3.Row
-        plan_ids = sorted(_plan_ids_for_task(conn, task_id))
-        clauses = ["(scope = 'task' AND target_id = ?)"]
-        args: list[Any] = [task_id]
-        if plan_ids:
-            clauses.append(f"(scope = 'plan' AND target_id IN ({','.join('?' for _ in plan_ids)}))")
-            args.extend(plan_ids)
-        rows = conn.execute(
-            f"SELECT watch_id, scope FROM task_watches WHERE {' OR '.join(clauses)}",  # noqa: S608
-            args,
+    with closing(connect_sqlite(db, timeout=30.0, read_only=True)) as conn:
+        task_rows = conn.execute(
+            "SELECT watch_id FROM task_watches WHERE scope = 'task' AND target_id = ?",
+            (task_id,),
         ).fetchall()
-        watches = [(int(row["watch_id"]), str(row["scope"])) for row in rows]
+        watches: list[tuple[int, str]] = [
+            (int(row["watch_id"]), "task") for row in task_rows
+        ]
+        plan_watch_rows = conn.execute(
+            "SELECT watch_id, target_id FROM task_watches WHERE scope = 'plan'"
+        ).fetchall()
+        if plan_watch_rows:
+            plan_ids = _plan_ids_for_task(conn, task_id)
+            for row in plan_watch_rows:
+                if str(row["target_id"]) in plan_ids:
+                    watches.append((int(row["watch_id"]), "plan"))
     delivered = 0
     for watch_id, scope in watches:
         delivered += _deliver_watch(
@@ -557,5 +646,7 @@ def deliver_task(home: Path, task_id: str, *, timeout: float = 3.0) -> int:
             watch_id,
             timeout=timeout,
             only_task_id=task_id if scope == "task" else None,
+            respect_backoff=False,
+            drain_all=True,
         )
     return delivered

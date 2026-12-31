@@ -22,6 +22,7 @@ import contextlib
 import getpass
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -31,8 +32,8 @@ import sys
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, TypeGuard
 
 from bacmap.agent.sandbox.env_build import (
     ENV_BUILD_TAG_PREFIX,
@@ -111,6 +112,8 @@ def _is_local_image_path(image: str) -> bool:
 
 
 def _resolve_local_image_file(image: str) -> Path:
+    from bacmap.agent.sandbox.access import _reject_sensitive
+
     path = Path(image).expanduser()
     try:
         resolved = path.resolve(strict=True)
@@ -118,6 +121,9 @@ def _resolve_local_image_file(image: str) -> Path:
         raise ValueError(f"local sandbox image not found: {image!r}") from exc
     if not resolved.is_file():
         raise ValueError(f"local sandbox image is not a regular file: {image!r}")
+    if resolved.suffix.lower() != ".sif":
+        raise ValueError(f"local sandbox image must be a .sif file: {image!r}")
+    _reject_sensitive(resolved)
     return resolved
 
 
@@ -202,6 +208,41 @@ def validate_sandbox_image(image: str) -> str:
     )
 
 
+def _is_positive_finite_number(value: Any) -> TypeGuard[int | float]:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _is_positive_int(value: Any) -> TypeGuard[int]:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _validate_mount_spec(host_p: Path, guest: str) -> None:
+    host_str = str(host_p)
+    if any(ord(ch) < 32 or ch in {":", ","} for ch in host_str):
+        raise ValueError(f"只读挂载宿主路径含非法字符: {host_p}")
+    if (
+        not isinstance(guest, str)
+        or not guest
+        or any(ord(ch) < 32 or ch.isspace() or ch in {":", ","} for ch in guest)
+    ):
+        raise ValueError(f"只读挂载容器路径非法: {guest!r}")
+    guest_p = PurePosixPath(guest)
+    if not guest_p.is_absolute() or ".." in guest_p.parts:
+        raise ValueError(f"只读挂载容器路径必须是规范绝对路径: {guest!r}")
+    workspace_p = PurePosixPath("/workspace")
+    if (
+        guest_p == PurePosixPath("/")
+        or guest_p == workspace_p
+        or workspace_p in guest_p.parents
+    ):
+        raise ValueError(f"只读挂载容器路径不得覆盖根目录或 /workspace: {guest!r}")
+
+
 @dataclass
 class SandboxSpec:
     image: str
@@ -222,12 +263,16 @@ class SandboxSpec:
         if self.resources is not None:
             res_cpu = getattr(self.resources, "cpu", None)
             res_mem_gb = getattr(self.resources, "mem_gb", None)
-            if isinstance(res_cpu, (int, float)) and res_cpu > 0:
+            if res_cpu is not None:
+                if not _is_positive_finite_number(res_cpu):
+                    raise ValueError("SandboxSpec resources.cpu 必须为正数")
                 self.cpu = float(res_cpu)
-            if isinstance(res_mem_gb, (int, float)) and res_mem_gb > 0:
+            if res_mem_gb is not None:
+                if not _is_positive_finite_number(res_mem_gb):
+                    raise ValueError("SandboxSpec resources.mem_gb 必须为正数")
                 self.memory_mb = int(res_mem_gb * 1024)
         if self.mem_gb is not None:
-            if not isinstance(self.mem_gb, (int, float)) or self.mem_gb <= 0:
+            if not _is_positive_finite_number(self.mem_gb):
                 raise ValueError("SandboxSpec mem_gb 必须为正数")
             if self.memory_mb == 2048:
                 self.memory_mb = int(self.mem_gb * 1024)
@@ -241,23 +286,27 @@ class SandboxSpec:
             raise ValueError("SandboxSpec command 参数非法")
         if not self.workspace.is_dir():
             raise ValueError(f"workspace 不存在: {self.workspace}")
-        if not isinstance(self.cpu, (int, float)) or self.cpu <= 0:
+        ws_str = str(Path(self.workspace).resolve())
+        if any(ord(ch) < 32 or ch in {":", ","} for ch in ws_str):
+            raise ValueError(f"workspace 路径含非法挂载字符: {self.workspace}")
+        if not _is_positive_finite_number(self.cpu):
             raise ValueError("SandboxSpec cpu 必须为正数")
-        if not isinstance(self.memory_mb, int) or self.memory_mb <= 0:
+        if not _is_positive_int(self.memory_mb):
             raise ValueError("SandboxSpec memory_mb 必须为正整数")
-        if not isinstance(self.pids_limit, int) or self.pids_limit <= 0:
+        if not _is_positive_int(self.pids_limit):
             raise ValueError("SandboxSpec pids_limit 必须为正整数")
-        if not isinstance(self.max_output_bytes, int) or self.max_output_bytes <= 0:
+        if not _is_positive_int(self.max_output_bytes):
             raise ValueError("SandboxSpec max_output_bytes 必须为正整数")
         if self.readonly_mounts:
             # D：只读挂载必须显式声明允许根，且宿主路径落在允许根内——否则越权。
             if not self.allowed_readonly_roots:
                 raise ValueError("readonly_mounts 需要 allowed_readonly_roots（fs_scope 白名单）")
             roots = [Path(r).resolve() for r in self.allowed_readonly_roots]
-            for host in self.readonly_mounts:
+            for host, guest in self.readonly_mounts.items():
                 host_p = Path(host).resolve()
                 if not any(host_p == r or r in host_p.parents for r in roots):
                     raise ValueError(f"只读挂载越权（越出 fs_scope 允许根）: {host}")
+                _validate_mount_spec(host_p, guest)
 
 
 def _which(binary: str) -> str | None:
@@ -312,10 +361,9 @@ def _local_sif_path(image: str) -> Path | None:
     if not _is_local_image_path(image):
         return None
     try:
-        path = Path(image).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
+        return _resolve_local_image_file(image)
+    except ValueError:
         return None
-    return path if path.is_file() else None
 
 
 def _local_env_build_parts(image: str) -> tuple[str, str] | None:
@@ -342,10 +390,10 @@ class PodmanRunner(ContainerRunner):
     def build_cmd(self, spec: SandboxSpec) -> list[str]:
         image = spec.image
         if _is_local_image_path(image):
-            local = _local_sif_path(image)
-            if local is None:
-                raise ValueError(f"local sandbox image not found: {image!r}")
-            image = str(local)
+            raise ValueError(
+                "Podman does not support local Apptainer .sif images; "
+                f"use Apptainer or a local OCI image reference (got {image!r})"
+            )
         cmd = [
             "podman",
             "run",
@@ -525,6 +573,11 @@ def _verify_local_image(runner: ContainerRunner, spec: SandboxSpec) -> None:
     """Verify the image is present locally before starting (no runtime pull)."""
     image = spec.image
     if _is_local_image_path(image):
+        if runner.backend_name == "podman":
+            raise ValueError(
+                "Podman does not support local Apptainer .sif images; "
+                f"use Apptainer or a local OCI image reference (got {image!r})"
+            )
         if _local_sif_path(image) is None:
             raise ValueError(f"local sandbox image not found: {image!r}")
         return
@@ -607,17 +660,23 @@ class SandboxExecutor:
         self, image: str | None = None
     ) -> tuple[ContainerRunner, None] | tuple[None, str]:
         candidates = self._runners
-        if image is not None and not _is_local_image_path(image):
-            # OCI / bacmap-env refs cannot run on Apptainer (which requires local
-            # SIF files); prefer Podman when both backends are installed.
-            podman_runners = [r for r in self._runners if r.backend_name == "podman"]
-            other_runners = [r for r in self._runners if r.backend_name != "podman"]
-            candidates = [*podman_runners, *other_runners]
+        if image is not None:
+            if _is_local_image_path(image):
+                # Local SIF images are Apptainer-only; Podman cannot execute .sif files.
+                candidates = [r for r in self._runners if r.backend_name != "podman"]
+            else:
+                # OCI / bacmap-env refs cannot run on Apptainer (which requires local
+                # SIF files); prefer Podman when both backends are installed.
+                podman_runners = [r for r in self._runners if r.backend_name == "podman"]
+                other_runners = [r for r in self._runners if r.backend_name != "podman"]
+                candidates = [*podman_runners, *other_runners]
         for runner in candidates:
             binary = runner.backend_name
             if _which(binary):
                 return runner, None
             logger.info("sandbox backend %s not found on PATH", binary)
+        if image is not None and _is_local_image_path(image):
+            return None, "no apptainer on PATH for local .sif image"
         return None, "no apptainer/podman on PATH"
 
     def backend_name(self) -> str:
@@ -635,20 +694,26 @@ class SandboxExecutor:
         runner: ContainerRunner,
         spec: SandboxSpec,
         env: dict[str, str],
-    ) -> SandboxResult:
+    ) -> tuple[SandboxResult, SandboxSpec]:
         _verify_local_image(runner, spec)
         host_cmd = runner.build_cmd(spec)
         extra: dict[str, Any] = {}
         if spec.max_output_bytes != MAX_OUTPUT_BYTES:
             extra["max_output_bytes"] = spec.max_output_bytes
         result = _run(host_cmd, self.timeout, env=env, **extra)
+        active_spec = spec
         if (
             runner.backend_name == "podman"
             and result.returncode == 125
             and _podman_cgroup_fallback_needed(result.stderr, result.returncode)
         ):
-            result = _run(_podman_cgroup_fallback(host_cmd), self.timeout, env=env, **extra)
-        return result
+            # Clean up any Created container left by the failed cgroup attempt, then
+            # retry with a fresh runtime_id/container name to avoid name collision.
+            _cleanup_container(runner, spec, env=env)
+            active_spec = replace(spec, runtime_id=uuid.uuid4().hex[:12])
+            retry_cmd = _podman_cgroup_fallback(runner.build_cmd(active_spec))
+            result = _run(retry_cmd, self.timeout, env=env, **extra)
+        return result, active_spec
 
     def run(self, spec: SandboxSpec) -> SandboxResult:
         """在工作区内以 container 内路径执行 command（cwd=/workspace）。"""
@@ -673,6 +738,7 @@ class SandboxExecutor:
             )
         # Unique container name per run, even when the same spec is retried.
         run_spec = replace(spec, runtime_id=uuid.uuid4().hex[:12])
+        active_spec = run_spec
         try:
             user = getpass.getuser()
         except OSError:
@@ -686,9 +752,11 @@ class SandboxExecutor:
         result: SandboxResult | None = None
         cleanup_needed = False
         try:
-            result = self._run_inner(runner, run_spec, env)
-            if result.timed_out or (
-                result.returncode == -1 and "timeout" in (result.stderr or "").lower()
+            result, active_spec = self._run_inner(runner, run_spec, env)
+            if (
+                result.timed_out
+                or (result.returncode == -1 and "timeout" in (result.stderr or "").lower())
+                or (runner.backend_name == "podman" and result.returncode == 125)
             ):
                 cleanup_needed = True
             return SandboxResult(
@@ -704,7 +772,7 @@ class SandboxExecutor:
             raise
         finally:
             if cleanup_needed:
-                _cleanup_container(runner, run_spec, env=env)
+                _cleanup_container(runner, active_spec, env=env)
 
 
 def _cleanup_container(
