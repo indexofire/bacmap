@@ -66,6 +66,26 @@ def test_lockfile_keeps_taxonomy_packages_out_of_default() -> None:
     assert "gtdbtk-" not in default_urls
 
 
+def test_ska2_is_packaged_in_default_and_dev_environments() -> None:
+    data = _manifest()
+    assert data["dependencies"]["ska2"] == "0.5.*"
+
+    lock = _lock()
+    environments = lock["environments"]
+
+    def urls(env: str) -> str:
+        out: list[str] = []
+        for item in environments[env]["packages"]["linux-64"]:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                out.extend(str(v) for v in item.values())
+        return "\n".join(out)
+
+    assert "ska2-0.5." in urls("default")
+    assert "ska2-0.5." in urls("dev")
+
+
 def test_installation_docs_document_taxonomy_validation() -> None:
     en = (ROOT / "docs" / "getting-started" / "installation.md").read_text(encoding="utf-8")
     zh = (ROOT / "docs" / "getting-started" / "installation.zh.md").read_text(encoding="utf-8")

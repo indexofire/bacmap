@@ -333,9 +333,10 @@ The same `config.yaml` also defines the `genome_qc` and `snv` blocks:
 Only `contigs.fasta` assemblies that pass both CheckM2 QC and gside species identification
 (known species, non-`UNK`) run `ska build`; assemblies that fail either gate record
 `status="skipped_gate"` without generating `.skf` sketches. When `taxonomy_validation=true`,
-`checkm2_qc` reuses CheckM2 metrics from `{sample}/taxonomy/validation.json` automatically; if
-`checkm2`/`CHECKM2DB` or `ska` is not yet installed, the stage degrades gracefully to
-`status="skipped_tool"` without failing the pipeline.
+`checkm2_qc` reuses CheckM2 metrics from `{sample}/taxonomy/validation.json` automatically; `ska2`
+(`ska`) is bundled in the default `pixi` runtime environment, and if `checkm2`/`CHECKM2DB` or
+`ska` is absent in custom setups, the stage degrades gracefully to `status="skipped_tool"` without
+failing the pipeline.
 
 ## 9. Web and API auth
 

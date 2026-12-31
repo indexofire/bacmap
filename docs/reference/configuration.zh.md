@@ -335,8 +335,8 @@ $BACMAP_HOME/
 仅当 `contigs.fasta` 同时通过 CheckM2 质控与 gside 物种鉴定门（已识别物种，非 `UNK`）时才会执行
 `ska build`；任一门未通过则记为 `status="skipped_gate"` 且不生成 `.skf` 草图。当开启
 `taxonomy_validation=true` 时，`checkm2_qc` 自动复用 `{sample}/taxonomy/validation.json` 中的
-CheckM2 指标避免重复运行；若环境中尚未安装 `checkm2`/`CHECKM2DB` 或 `ska`，阶段会优雅降级为
-`status="skipped_tool"` 而不会中断分析流程。
+CheckM2 指标避免重复运行；`ska2`（`ska`）已随默认 `pixi` 运行环境一并安装，若在自定义环境中尚未安装
+`checkm2`/`CHECKM2DB` 或 `ska`，阶段仍会优雅降级为 `status="skipped_tool"` 而不会中断分析流程。
 
 ## 9. Web 与 API 鉴权
 

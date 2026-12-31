@@ -142,8 +142,8 @@ pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 `pixi install` 提供的内容：
 
 - **Snakemake 与工具链**：fastp、shovill、flye、unicycler、bwa、minimap2、samtools、
-  bcftools、blast、bedtools、iqtree、**bakta**、**eggnog-mapper**、**QUAST** 等
-  （见 `pixi.toml`）。
+  bcftools、blast、bedtools、iqtree、**ska2**（增量 SNV 监测与模式 A 跨实验室溯源）、
+  **bakta**、**eggnog-mapper**、**QUAST** 等（见 `pixi.toml`）。
 - **常用分析工具**（ADR-20）：`gside`（物种鉴定）、`gspec`（基因筛查/分型）、
   `gmlst`（MLST/cgMLST/MST）。
 - **可选 mNGS**：`gmeta` 0.1.2（宏基因组分析与监测报告）已作为依赖安装，但未接入

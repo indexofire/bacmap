@@ -39,6 +39,8 @@ prodigal = ">=2.6.3,<3"
 kma = ">=1.4"
 ncbi-datasets-cli = ">=16"
 skani = "0.3.*"
+# SKA2 增量 SNV 溯源监控与模式 A 跨实验室脱敏交换包（v1.10.109-v1.10.110；纯静态 Rust 二进制，无额外依赖冲突）。
+ska2 = "0.5.*"
 kraken2 = ">=2.1"
 bracken = ">=2.9"
 mash = ">=2.3"

@@ -47,6 +47,26 @@ class TestDoctor:
         tools = next(c for c in collect_checks(home) if c["name"] == "tools")
         assert tools["status"] == "ok"
 
+    def test_doctor_reports_ska2_check(self, home, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "env_ska" / "bin"
+        bin_dir.mkdir(parents=True)
+        ska = bin_dir / "ska"
+        ska.write_text("#!/bin/sh\nexit 0\n")
+        ska.chmod(0o755)
+        monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+        monkeypatch.setenv("PATH", str(bin_dir))
+        monkeypatch.delenv("BACMAP_SKA_BIN", raising=False)
+        from bacmap.interfaces.cli.ops import collect_checks
+
+        ska_check = next(c for c in collect_checks(home) if c["name"] == "ska2")
+        assert ska_check["status"] == "ok"
+        assert str(ska) in ska_check["detail"]
+
+        ska.unlink()
+        monkeypatch.setattr("bacmap.workflow.snv_surveillance.find_ska_binary", lambda: None)
+        ska_missing = next(c for c in collect_checks(home) if c["name"] == "ska2")
+        assert ska_missing["status"] == "warn"
+
     def test_missing_home_fails(self, tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:
             cli.main(["doctor", "--home", str(tmp_path / "nope"), "--json"])

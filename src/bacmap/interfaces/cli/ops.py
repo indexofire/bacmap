@@ -236,6 +236,25 @@ def collect_checks(home: Path) -> list[dict[str, str]]:
         else T("gside/gspec/gmlst/snakemake available", "gside/gspec/gmlst/snakemake 可用")
     )
     checks.append(_check("tools", "ok" if not missing else "warn", tools_detail))
+
+    from bacmap.workflow.snv_surveillance import find_ska_binary
+
+    ska_bin = shutil.which("ska", path=tool_path) or find_ska_binary()
+    checks.append(
+        _check(
+            "ska2",
+            "ok" if ska_bin else "warn",
+            T(
+                f"ska available ({ska_bin})",
+                f"ska 可用（{ska_bin}）",
+            )
+            if ska_bin
+            else T(
+                "ska not found (SNV surveillance & Mode A SKA2 degrade to skipped_tool)",
+                "未找到 ska（SNV 监测与模式 A SKA2 比对将降级为 skipped_tool）",
+            ),
+        )
+    )
     return checks
 
 

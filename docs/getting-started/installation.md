@@ -151,8 +151,8 @@ pixi run python scripts/setup_databases.py --profile standard --species SEN,ECO
 What `pixi install` provides:
 
 - **Snakemake and the toolchain**: fastp, shovill, flye, unicycler, bwa, minimap2, samtools,
-  bcftools, blast, bedtools, iqtree, **bakta**, **eggnog-mapper**, **QUAST**, and more
-  (see `pixi.toml`).
+  bcftools, blast, bedtools, iqtree, **ska2** (incremental SNV surveillance & Mode A
+  traceability), **bakta**, **eggnog-mapper**, **QUAST**, and more (see `pixi.toml`).
 - **Common analysis tools** (ADR-20): `gside` (species identification), `gspec` (gene
   screening/typing), `gmlst` (MLST/cgMLST/MST).
 - **Optional mNGS**: `gmeta` 0.1.2 (metagenomic profiling and surveillance reports) is installed
