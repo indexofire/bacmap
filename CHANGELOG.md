@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+### 核心超大模块结构性解耦与 SQLite WAL 并发首开加固
+
+- **内置对话后端解耦（`agent/llm/chat.py` 3,210 → 1,060 行，-67%）**：按职责拆分为同包 5 个无环子模块（严格遵守 ADR-02 仅 `bacmap.agent.llm` 导入 LLM 依赖）——`_chat_context.py`（ADR-16 上下文脱敏、附件分级与角色映射）、`_chat_task_tools.py`（任务与版本化计划工具面）、`_chat_gaxis_tools.py`（Gaxis 绘图与 AMR 图形工具面）、`_chat_ui_tools.py`（生成式 UI 动作、数据卡片与 curate 预览）及 `chat.py`（`BuiltinChatBackend` 编排核与兼容 re-export）。
+- **DBOS 任务引擎解耦（`tasks/engine/dbos_engine.py` 4,988 → 1,970 行，-60.5%）**：将纯领域实现拆入 6 个零 `dbos` 依赖的无环助手模块——`_analyze_pipeline.py`（管线解析、队列目标与 CheckM2 预检）、`_ingest_helpers.py`（GOM/cgMLST/队列入库）、`_mine_helpers.py`（mine 沙箱与自修复）、`_research_gaxis_helpers.py`（advstats 与 gaxis 协作）、`_record_ops.py`（湿实验元数据/标本/分离株/化验/批量记录与 CAS）及 `_reanalyze_helpers.py`（部分重分析预检与执行）；全部 7 个 `@DBOS.workflow()`、32 个 `@DBOS.step()` 的 `__module__` 检查点身份与既有测试 monkeypatch 注入钩子 100% 保持不变。
+- **架构防回胀契约测试（`tests/unit/test_module_decomposition_contracts.py`）**：新增 5 项契约测试，锁定模块行数上限、无环边界、助手零 `dbos` 导入、全部 DBOS workflow/step 的 `__module__` 持久化身份及门面 re-export/钩子兼容性。
+- **SQLite 首次并发切 WAL 死锁修复（`store/_sqlite.py`）**：新增 `_enable_wal_mode()` 在已处于 `wal` 模式时跳过写锁 `PRAGMA`，并在多连接并发首次建库触发 SQLite `DELETE -> WAL` 锁升级 `SQLITE_BUSY` 竞态（绕过 `busy_timeout`）时以短指数退避重试并复核模式，消除并发 `personal.create_personal` / `UserService` 初始化偶发 `database is locked` 缺陷（新增回归测试）。
+
+### SKA2 正式接入默认 pixi 环境
+
+- **依赖打包与环境锁定（`pixi.toml`、`pixi.lock`）**：将 bioconda `ska2 = "0.5.*"`（纯静态 Rust 二进制，零额外冲突）正式加入默认 `[dependencies]`，`default` 与 `dev` 环境开箱内置 `ska` 可执行文件，无需单独安装 `recomb` 环境即可直接运行 CheckM2+gside 双门控增量 SNV 监测与模式 A 跨实验室溯源比对。
+- **体检检查与契约保障（`interfaces/cli/ops.py`、`tests/unit/test_pixi_environments.py`）**：`bacmap doctor` 新增 `ska2` 可用性检查项；新增环境锁契约测试确保 `ska2` 持续打包在 `default` 与 `dev` 环境中，并同步更新中英文安装与配置文档。
+
 ### Wave 11–13 二十路第一性原理全栈审计与收尾加固（300+ 项缺陷含 7 项 P0，+478 后端 / +50 前端测试）
 
 - **7 项 P0 级高危安全与 ADR-16 红线闭环**：

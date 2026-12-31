@@ -216,3 +216,40 @@ def test_interfaces_sqlite_helpers_pass_explicit_timeout_via_sqlite_session(
 
     assert len(observed_timeouts) >= 6
     assert all(isinstance(t, (int, float)) and t >= 10.0 for t in observed_timeouts)
+
+
+def test_connect_sqlite_concurrent_wal_first_open_avoids_busy_deadlock(
+    tmp_path: Path,
+) -> None:
+    """Concurrent first-open WAL transitions must not fail with SQLITE_BUSY."""
+    import threading
+
+    from bacmap.store._sqlite import connect_sqlite
+
+    for round_idx in range(15):
+        db = tmp_path / f"fresh_{round_idx}.sqlite"
+        barrier = threading.Barrier(8)
+        errors: list[BaseException] = []
+
+        def _opener(
+            target: Path = db,
+            gate: threading.Barrier = barrier,
+            out_errors: list[BaseException] = errors,
+        ) -> None:
+            try:
+                gate.wait(5)
+                conn = connect_sqlite(target, wal=True, timeout=5.0)
+                try:
+                    row = conn.execute("PRAGMA journal_mode").fetchone()
+                    assert row is not None and str(row[0]).lower() == "wal"
+                finally:
+                    conn.close()
+            except BaseException as exc:
+                out_errors.append(exc)
+
+        threads = [threading.Thread(target=_opener) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        assert not errors, f"round {round_idx} hit WAL race: {errors!r}"
