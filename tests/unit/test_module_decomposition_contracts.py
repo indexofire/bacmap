@@ -18,6 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_LLM_DIR = ROOT / "src" / "bacmap" / "agent" / "llm"
 TASKS_ENGINE_DIR = ROOT / "src" / "bacmap" / "tasks" / "engine"
+WEB_API_DIR = ROOT / "src" / "bacmap" / "interfaces" / "web"
+RESEARCH_DIR = ROOT / "src" / "bacmap" / "research"
 
 _CHAT_HELPERS = (
     "_chat_context.py",
@@ -33,6 +35,29 @@ _DBOS_HELPERS = (
     "_research_gaxis_helpers.py",
     "_record_ops.py",
     "_reanalyze_helpers.py",
+)
+
+_WEB_API_HELPERS = (
+    "_api_common.py",
+    "_api_auth_users.py",
+    "_api_meta.py",
+    "_api_selection.py",
+    "_api_tasks_plans.py",
+    "_api_identity_evidence.py",
+)
+
+_HOTSPOT_HELPERS = (
+    "_hotspot_dsl.py",
+    "_hotspot_subjects.py",
+    "_hotspot_store.py",
+)
+
+_RESEARCH_STORE_HELPERS = (
+    "_store_migrations.py",
+    "_store_rows.py",
+    "_store_sessions.py",
+    "_store_cohort_helpers.py",
+    "_store_evidence_mixin.py",
 )
 
 
@@ -206,3 +231,134 @@ def test_dbos_engine_facade_reexports_and_monkeypatch_seams() -> None:
         assert callable(getattr(dbos_engine, hook)), (
             f"monkeypatch seam {hook} missing from dbos_engine"
         )
+
+
+def test_web_api_decomposition_size_ceiling_and_acyclic() -> None:
+    api_file = WEB_API_DIR / "api.py"
+    assert _line_count(api_file) <= 400, (
+        f"web/api.py regrew beyond ceiling ({_line_count(api_file)} > 400); "
+        "keep route groups in sibling _api_*.py modules"
+    )
+    for filename in _WEB_API_HELPERS:
+        helper = WEB_API_DIR / filename
+        assert helper.is_file(), f"missing web api helper module: {filename}"
+        assert _line_count(helper) <= 750, f"{filename} exceeded 750 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.interfaces.web.api" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.interfaces.web.api"
+        )
+
+
+def test_web_api_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.interfaces.web import (
+        _api_auth_users,
+        _api_common,
+        _api_identity_evidence,
+        _api_meta,
+        _api_selection,
+        _api_tasks_plans,
+        api,
+    )
+
+    assert api.ConfirmBody is _api_common.ConfirmBody
+    assert api.TaskSubmitBody is _api_common.TaskSubmitBody
+    assert api._auth_routes is _api_auth_users._auth_routes
+    assert api._user_routes is _api_auth_users._user_routes
+    assert api._meta_routes is _api_meta._meta_routes
+    assert api._selection_routes is _api_selection._selection_routes
+    assert api._task_routes is _api_tasks_plans._task_routes
+    assert api._event_routes is _api_tasks_plans._event_routes
+    assert api._identity_routes is _api_identity_evidence._identity_routes
+    assert api._snv_routes is _api_identity_evidence._snv_routes
+    assert isinstance(api._SSE_POLL_S, float)
+    for hook in ("sample_rows", "sample_detail", "specimen_detail", "isolate_detail"):
+        assert callable(getattr(api, hook)), f"monkeypatch seam {hook} missing from web.api"
+
+
+def test_hotspots_decomposition_size_ceiling_and_zero_sqlite_in_dsl() -> None:
+    hotspots_file = RESEARCH_DIR / "hotspots.py"
+    assert _line_count(hotspots_file) <= 1150, (
+        f"research/hotspots.py regrew beyond ceiling ({_line_count(hotspots_file)} > 1150); "
+        "keep DSL, subject loading, and store in sibling _hotspot_*.py modules"
+    )
+    for filename in _HOTSPOT_HELPERS:
+        helper = RESEARCH_DIR / filename
+        assert helper.is_file(), f"missing hotspot helper module: {filename}"
+        imports = _imported_modules(helper)
+        assert "bacmap.research.hotspots" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.research.hotspots"
+        )
+    dsl_imports = _imported_modules(RESEARCH_DIR / "_hotspot_dsl.py")
+    assert "sqlite3" not in dsl_imports, (
+        "_hotspot_dsl.py must remain pure DSL/evaluator without sqlite3 imports"
+    )
+
+
+def test_hotspots_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.research import (
+        _hotspot_dsl,
+        _hotspot_store,
+        _hotspot_subjects,
+        hotspots,
+    )
+
+    assert hotspots.QueryDSL is _hotspot_dsl.QueryDSL
+    assert hotspots.QuerySubject is _hotspot_dsl.QuerySubject
+    assert hotspots.evaluate_dsl is _hotspot_dsl.evaluate_dsl
+    assert hotspots.validate_dsl is _hotspot_dsl.validate_dsl
+    assert hotspots._prefilter is _hotspot_subjects._prefilter
+    assert hotspots._read_metadata is _hotspot_subjects._read_metadata
+    assert hotspots._identity_ids is _hotspot_subjects._identity_ids
+    assert hotspots.HotspotStore is _hotspot_store.HotspotStore
+    assert isinstance(hotspots.MAX_BACKFILL, int)
+    assert callable(hotspots.load_subjects)
+    assert callable(hotspots.preview_query)
+
+
+def test_research_store_decomposition_size_ceiling_and_acyclic() -> None:
+    store_file = RESEARCH_DIR / "store.py"
+    assert _line_count(store_file) <= 750, (
+        f"research/store.py regrew beyond ceiling ({_line_count(store_file)} > 750); "
+        "keep migrations, row mappers, sessions, and mixins in sibling _store_*.py modules"
+    )
+    for filename in _RESEARCH_STORE_HELPERS:
+        helper = RESEARCH_DIR / filename
+        assert helper.is_file(), f"missing research store helper module: {filename}"
+        imports = _imported_modules(helper)
+        assert "bacmap.research.store" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.research.store"
+        )
+    row_imports = _imported_modules(RESEARCH_DIR / "_store_rows.py")
+    assert not any(m.startswith("bacmap.store") for m in row_imports), (
+        "_store_rows.py must stay pure row-to-model mapping without bacmap.store imports"
+    )
+
+
+def test_research_store_facade_reexports_preserve_identity() -> None:
+    from bacmap.research import (
+        _store_cohort_helpers,
+        _store_evidence_mixin,
+        _store_migrations,
+        _store_rows,
+        _store_sessions,
+        store,
+    )
+
+    assert store.RESEARCH_MIGRATIONS is _store_migrations.RESEARCH_MIGRATIONS
+    assert store.SENSITIVE_METADATA_FIELDS is _store_migrations.SENSITIVE_METADATA_FIELDS
+    assert store.safe_entity_root is _store_migrations.safe_entity_root
+    assert store.safe_confined_path is _store_migrations.safe_confined_path
+    assert store.research_transaction is _store_migrations.research_transaction
+    assert store._row_to_session is _store_rows._row_to_session
+    assert store._row_to_claim is _store_rows._row_to_claim
+    assert store.ResearchStore is _store_sessions.ResearchStore
+    assert store.compute_plan_hash is _store_cohort_helpers.compute_plan_hash
+    assert (
+        store.compute_cohort_snapshot_hash
+        is _store_cohort_helpers.compute_cohort_snapshot_hash
+    )
+    assert store.red_cohort_member_ids is _store_cohort_helpers.red_cohort_member_ids
+    assert store.run_belongs_to_cohort is _store_cohort_helpers.run_belongs_to_cohort
+    assert issubclass(
+        store.ResearchObjectStore, _store_evidence_mixin._ResearchEvidenceStoreMixin
+    )
