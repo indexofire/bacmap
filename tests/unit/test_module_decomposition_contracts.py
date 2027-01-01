@@ -1,13 +1,17 @@
 """Architectural decomposition & DBOS module-identity contract tests.
 
 Guardrails against re-bloating the historically largest high-defect-density
-modules across batches 1-3 (``agent/llm/chat.py``,
+modules across batches 1-4 (``agent/llm/chat.py``,
 ``tasks/engine/dbos_engine.py``, ``interfaces/web/api.py``,
 ``research/hotspots.py``, ``research/store.py``, ``interfaces/mcp/server.py``,
-``research/service.py``, and ``interfaces/cli/research.py``), while enforcing:
+``research/service.py``, ``interfaces/cli/research.py``,
+``store/strain_index.py``, ``tools/_scripts/generate_report.py``, and
+``interfaces/cli/main.py``), while enforcing:
 1. Strict acyclic helper boundaries (helpers never import their facade).
-2. Zero ``dbos`` imports in pure ``tasks/engine`` domain helpers and zero
-   ``mcp`` SDK imports in ``interfaces/mcp/_server_security.py``.
+2. Zero ``dbos`` imports in pure ``tasks/engine`` domain helpers, zero ``mcp``
+   SDK imports in ``interfaces/mcp/_server_security.py``, zero ``sqlite3`` in
+   ``store/_strain_extract.py``, and zero ``subprocess``/``yaml`` in
+   ``tools/_scripts/_report_primitives.py``.
 3. Exact DBOS workflow/step ``__module__`` identity on
    ``bacmap.tasks.engine.dbos_engine`` for persisted checkpoint compatibility.
 4. Backward-compatible facade re-exports and test monkeypatch hook seams.
@@ -17,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +32,8 @@ WEB_API_DIR = ROOT / "src" / "bacmap" / "interfaces" / "web"
 MCP_DIR = ROOT / "src" / "bacmap" / "interfaces" / "mcp"
 CLI_DIR = ROOT / "src" / "bacmap" / "interfaces" / "cli"
 RESEARCH_DIR = ROOT / "src" / "bacmap" / "research"
+STORE_DIR = ROOT / "src" / "bacmap" / "store"
+REPORT_SCRIPTS_DIR = ROOT / "src" / "bacmap" / "tools" / "_scripts"
 
 _CHAT_HELPERS = (
     "_chat_context.py",
@@ -88,6 +96,27 @@ _CLI_RESEARCH_HELPERS = (
     "_research_objects.py",
     "_research_hotspots_refs.py",
     "_research_parsers.py",
+)
+
+_STRAIN_INDEX_HELPERS = (
+    "_strain_extract.py",
+    "_strain_owners.py",
+    "_strain_queries.py",
+    "_strain_rebuild.py",
+)
+
+_GENERATE_REPORT_HELPERS = (
+    "_report_primitives.py",
+    "_report_sections.py",
+    "_report_cohort.py",
+    "_report_pdf.py",
+)
+
+_CLI_MAIN_HELPERS = (
+    "_main_common.py",
+    "_main_daemon.py",
+    "_main_commands.py",
+    "_main_parsers.py",
 )
 
 
@@ -530,4 +559,156 @@ def test_cli_research_facade_reexports_and_monkeypatch_seams() -> None:
         assert callable(fn)
         assert fn.__module__ == "bacmap.interfaces.cli.research", (
             f"monkeypatch wrapper {hook} must live on bacmap.interfaces.cli.research"
+        )
+
+
+def test_strain_index_decomposition_size_ceiling_and_zero_sqlite_in_extract() -> None:
+    index_file = STORE_DIR / "strain_index.py"
+    assert _line_count(index_file) <= 550, (
+        f"store/strain_index.py regrew beyond ceiling ({_line_count(index_file)} > 550); "
+        "keep extraction, owner sync, queries, and rebuild in sibling _strain_*.py modules"
+    )
+    for filename in _STRAIN_INDEX_HELPERS:
+        helper = STORE_DIR / filename
+        assert helper.is_file(), f"missing strain index helper module: {filename}"
+        assert _line_count(helper) <= 750, f"{filename} exceeded 750 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.store.strain_index" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.store.strain_index"
+        )
+    extract_imports = _imported_modules(STORE_DIR / "_strain_extract.py")
+    assert "sqlite3" not in extract_imports, (
+        "_strain_extract.py must remain pure domain extraction without sqlite3 imports"
+    )
+
+
+def test_strain_index_facade_reexports_and_ro_snapshot_seam() -> None:
+    from bacmap.store import (
+        _strain_extract,
+        _strain_owners,
+        _strain_queries,
+        _strain_rebuild,
+        strain_index,
+    )
+
+    assert issubclass(
+        strain_index.StrainGenotypeIndex,
+        (
+            _strain_owners._StrainOwnerSyncMixin,
+            _strain_queries._StrainQueryMixin,
+            _strain_rebuild._StrainRebuildMixin,
+        ),
+    )
+    assert strain_index.GenotypeMatch is _strain_extract.GenotypeMatch
+    assert strain_index._extract_genotype is _strain_extract._extract_genotype
+    assert strain_index.red_strain_ids is _strain_rebuild.red_strain_ids
+    assert strain_index._SYNCED_OWNER_FP is _strain_owners._SYNCED_OWNER_FP
+    assert strain_index._ro_snapshot is _strain_owners._ro_snapshot
+    assert (
+        strain_index.StrainGenotypeIndex._open_ro_snapshot.__module__
+        == "bacmap.store.strain_index"
+    )
+
+
+def test_generate_report_decomposition_size_ceiling_and_acyclic() -> None:
+    report_file = REPORT_SCRIPTS_DIR / "generate_report.py"
+    assert _line_count(report_file) <= 1000, (
+        f"tools/_scripts/generate_report.py regrew beyond ceiling ({_line_count(report_file)} > 1000); "
+        "keep primitives, sections, cohort reports, and PDF helpers in _report_*.py modules"
+    )
+    for filename in _GENERATE_REPORT_HELPERS:
+        helper = REPORT_SCRIPTS_DIR / filename
+        assert helper.is_file(), f"missing report helper module: {filename}"
+        assert _line_count(helper) <= 1150, f"{filename} exceeded 1150 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.tools._scripts.generate_report" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.tools._scripts.generate_report"
+        )
+    prim_imports = _imported_modules(REPORT_SCRIPTS_DIR / "_report_primitives.py")
+    assert not any(
+        m in {"bacmap.config", "subprocess", "yaml"} for m in prim_imports
+    ), "_report_primitives.py must remain pure HTML/SVG/metric helpers"
+
+
+def test_generate_report_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.tools._scripts import (
+        _report_cohort,
+        _report_pdf,
+        _report_primitives,
+        generate_report,
+    )
+
+    assert generate_report.shutil is shutil
+    assert generate_report.subprocess is subprocess
+    assert generate_report._atomic_write_text is _report_primitives._atomic_write_text
+    assert generate_report.generate_cohort_html is _report_cohort.generate_cohort_html
+    assert (
+        generate_report.generate_cgmlst_cohort_html
+        is _report_cohort.generate_cgmlst_cohort_html
+    )
+    assert generate_report.html_to_pdf is _report_pdf.html_to_pdf
+    for hook in (
+        "_load_reference_profiles",
+        "_compute_projection",
+        "_render_cgmlst_section",
+        "_render_nli_section",
+        "_render_assembly_qc_section",
+        "_render_pai_section",
+    ):
+        fn = getattr(generate_report, hook)
+        assert callable(fn)
+        assert fn.__module__ == "bacmap.tools._scripts.generate_report", (
+            f"monkeypatch wrapper {hook} must live on bacmap.tools._scripts.generate_report"
+        )
+
+
+def test_cli_main_decomposition_size_ceiling_and_acyclic() -> None:
+    main_file = CLI_DIR / "main.py"
+    assert _line_count(main_file) <= 380, (
+        f"interfaces/cli/main.py regrew beyond ceiling ({_line_count(main_file)} > 380); "
+        "keep daemon lifecycle, command handlers, and parser trees in _main_*.py modules"
+    )
+    for filename in _CLI_MAIN_HELPERS:
+        helper = CLI_DIR / filename
+        assert helper.is_file(), f"missing CLI main helper module: {filename}"
+        assert _line_count(helper) <= 900, f"{filename} exceeded 900 lines"
+        imports = _imported_modules(helper)
+        assert "bacmap.interfaces.cli.main" not in imports, (
+            f"cyclic import: {filename} must not import bacmap.interfaces.cli.main"
+        )
+    common_imports = _imported_modules(CLI_DIR / "_main_common.py")
+    assert not any(
+        m in {"uvicorn", "dbos"} or m.startswith("bacmap.tasks.engine")
+        for m in common_imports
+    ), "_main_common.py must stay lightweight without uvicorn/engine imports"
+
+
+def test_cli_main_facade_reexports_and_monkeypatch_seams() -> None:
+    from bacmap.interfaces.cli import (
+        _main_common,
+        _main_daemon,
+    )
+    from bacmap.interfaces.cli import main as cli_main
+
+    assert callable(cli_main.build_parser)
+    assert callable(cli_main.main)
+    assert cli_main._ORIG_RUN_WEB is cli_main._run_web
+    assert cli_main._safe is _main_common._safe
+    assert cli_main._console is _main_common._console
+    assert cli_main._web_daemon_running is _main_daemon._web_daemon_running
+    assert cli_main._stop_web_daemon is _main_daemon._stop_web_daemon
+    assert cli_main._daemonize is _main_daemon._daemonize
+    for hook in (
+        "_engine",
+        "_run_web",
+        "_run_stop",
+        "_run_restart",
+        "_run_mcp",
+        "_run_overview",
+        "_run_task_submit",
+    ):
+        fn = getattr(cli_main, hook)
+        assert callable(fn)
+        assert fn.__module__ == "bacmap.interfaces.cli.main", (
+            f"monkeypatch wrapper {hook} must live on bacmap.interfaces.cli.main"
         )
